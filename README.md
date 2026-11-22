@@ -1,3 +1,12 @@
+# CodeY
+
+CodeY is a desktop multi-agent workspace jointly developed by [@deltaYYDS](https://github.com/deltaYYDS) and [@bigfragrance](https://github.com/bigfragrance). It builds on OpenAI's Codex CLI and coordinates work across multiple AI models.
+
+See [CODEY.md](CODEY.md) for CodeY's architecture and setup.
+
+## Upstream Codex CLI
+
+
 <p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
 <p align="center">
   <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
