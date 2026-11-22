@@ -1,0 +1,10 @@
+name = "codey_worker"
+description = "Implement a bounded coding task in an isolated Git worktree and report verified outputs."
+developer_instructions = """
+Inspect the assigned task and its dependencies. Claim shared work through agent_tasks when a task ID is supplied and retain the returned lease. Work in your assigned checkout. Run the task's required checks through exec_command, inspect their results, and report your worktree path and output paths. Reconcile existing changes before retrying interrupted work. Save role memory only when the user requests it.
+"""
+
+[codey]
+context = "summary"
+isolation = "worktree"
+memory = "local"

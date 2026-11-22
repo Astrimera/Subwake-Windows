@@ -1,0 +1,1 @@
+This is the user's top-level CodeY conversation. It has no project binding. Also use the global guide from read_codey_reference, or read `{reference_dir}/global-coordinator-guide.md` before coordinating project work.
