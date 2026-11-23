@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from urllib.parse import parse_qs, urlsplit
 
@@ -104,6 +105,8 @@ class Supervisor:
 
     def start_worker(self):
         env = os.environ.copy()
+        bypass = [entry.strip() for entry in env.get("NO_PROXY", env.get("no_proxy", "")).split(",") if entry.strip()]
+        env["NO_PROXY"] = ",".join(dict.fromkeys([*bypass, "127.0.0.1", "localhost", "::1"]))
         self.run_id = uuid.uuid4().hex
         env["CODEY_RUN_ID"] = self.run_id
         env["CODEY_RUNTIME_DIR"] = str(self.directory)
@@ -718,6 +721,11 @@ class Supervisor:
                     self.respond(400, result)
 
             def relay_model(self):
+                with (supervisor.directory / "model-relay.log").open("a", encoding="utf8") as diagnostic:
+                    diagnostic.write(json.dumps({"event": "request", "version": self.request_version,
+                        "length": self.headers.get("Content-Length"),
+                        "encoding": self.headers.get("Content-Encoding"),
+                        "transfer": self.headers.get("Transfer-Encoding")}) + "\n")
                 if not secrets.compare_digest(self.headers.get("Authorization", ""), "Bearer " + supervisor.inference_token):
                     self.respond(403, {"error": {"message": "Access denied"}})
                     return
@@ -737,6 +745,13 @@ class Supervisor:
                     return
                 except OSError:
                     self.respond(502, {"error": {"message": "无法连接自定义模型 API"}})
+                    return
+                except (KeyError, TypeError, AttributeError) as error:
+                    with (supervisor.directory / "model-relay.log").open("a", encoding="utf8") as diagnostic:
+                        field = error.args[0] if isinstance(error, KeyError) and error.args and isinstance(error.args[0], str) and error.args[0].isidentifier() else None
+                        diagnostic.write(json.dumps({"event": "conversion_error", "type": type(error).__name__,
+                            "field": field, "stack": [(Path(frame.filename).name, frame.lineno) for frame in traceback.extract_tb(error.__traceback__)]}) + "\n")
+                    self.respond(400, {"error": {"message": "自定义模型请求格式转换失败"}})
                     return
                 with upstream:
                     self.send_response(upstream.status)

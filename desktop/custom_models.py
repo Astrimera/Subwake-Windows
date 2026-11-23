@@ -355,7 +355,10 @@ class CustomModels:
 
         def send(payload):
             request = urllib.request.Request(entry["url"], data=json.dumps(payload).encode("utf8"), headers=headers)
-            return urllib.request.build_opener(NoRedirect()).open(request, timeout=300)
+            handlers = [NoRedirect()]
+            if urlsplit(entry["url"]).hostname in {"127.0.0.1", "localhost", "::1"}:
+                handlers.append(urllib.request.ProxyHandler({}))
+            return urllib.request.build_opener(*handlers).open(request, timeout=300)
 
         while True:
             try:

@@ -24,6 +24,7 @@ class Backend:
         self.run_id = uuid.uuid4().hex
         self.models = [{"id": "test", "isDefault": True, "defaultReasoningEffort": "medium",
                         "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]}]
+        self.custom_models = None
         self.threads = {}
         self.calls = []
         self.sent = []

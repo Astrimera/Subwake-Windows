@@ -87,7 +87,7 @@ def chat_request(body, decode_reasoning=None):
             if isinstance(value, list):
                 tool_images.extend(part for part in value if part["type"] != "text")
                 value = "\n".join(part["text"] for part in value if part["type"] == "text")
-            call_id = item["call_id"]
+            call_id = item.get("call_id")
             if call_id in pending_ids:
                 messages.append({"role": "tool", "tool_call_id": call_id, "content": value})
                 pending_ids.remove(call_id)
@@ -212,9 +212,14 @@ def response_events(response, mapping, encode_reasoning=None, *, approval=None):
         if text:
             message["content"] = [{"type": "output_text", "text": "".join(text)}]
             yield event("output_item.done", output_index=0, item=message)
-        if finish in ("length", "content_filter"):
-            reason = "max_output_tokens" if finish == "length" else finish
-            yield event("incomplete", response={"id": response_id, "incomplete_details": {"reason": reason}})
+        if finish == "content_filter":
+            if not text:
+                message["content"] = [{"type": "output_text", "text": "服务方的内容筛选拦截了本次回复。请调整上下文后再试。"}]
+                yield event("output_item.done", output_index=0, item=message)
+            yield event("completed", response={"id": response_id})
+            return
+        if finish == "length":
+            yield event("incomplete", response={"id": response_id, "incomplete_details": {"reason": "max_output_tokens"}})
             return
         items = []
         for index in sorted(calls):

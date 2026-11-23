@@ -1,5 +1,7 @@
 import io
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -11,6 +13,8 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from runtime_supervisor import Supervisor
+from custom_models import CustomModels
+from chat_completions import chat_request
 
 
 BACKEND = r'''
@@ -25,6 +29,7 @@ for line in sys.stdin:
     if method=="initialize": result={"userAgent":"CodeY-test"}
     elif method=="model/list": result={"data":[{"id":"test-model","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}
     elif method=="thread/list": result={"data":[]}
+    elif method=="proxy-bypass": result={"no_proxy":os.environ.get("NO_PROXY","")}
     elif method=="stop-reading":
         print(json.dumps({"id":request["id"],"result":{}}),flush=True)
         time.sleep(60)
@@ -46,6 +51,23 @@ for line in sys.stdin:
     else: result={}
     if "id" in request: print(json.dumps({"id":request["id"],"result":result}),flush=True)
 '''
+
+
+class ChatFormattingTests(unittest.TestCase):
+    def test_injected_tool_context_can_omit_call_identifier(self):
+        for identifier in ({}, {"call_id": None}):
+            request, _ = chat_request({"model": "local-test", "input": [
+                {"type": "function_call_output", "output": "Desktop tool context", **identifier},
+                {"type": "message", "role": "user", "content": "Hello"}]})
+            self.assertEqual(request["messages"], [
+                {"role": "user", "content": "Prior tool output:\nDesktop tool context"},
+                {"role": "user", "content": "Hello"}])
+
+    def test_matched_tool_result_keeps_its_identifier(self):
+        request, _ = chat_request({"model": "local-test", "input": [
+            {"type": "function_call", "name": "calculate", "call_id": "call-test", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call-test", "output": "42"}]})
+        self.assertEqual(request["messages"][-1], {"role": "tool", "tool_call_id": "call-test", "content": "42"})
 
 
 class RuntimeTests(unittest.TestCase):
@@ -93,6 +115,34 @@ class RuntimeTests(unittest.TestCase):
         self.supervisor.load_models()
         self.assertEqual(self.supervisor.models[0]["id"], "test-model")
         self.assertEqual(self.supervisor.rpc("turn/settings/update", {"threadId": "thread", "turnId": "turn"})["status"], "applied")
+
+    def test_backend_bypasses_proxies_for_local_services(self):
+        bypass = self.supervisor.rpc("proxy-bypass")["no_proxy"].split(",")
+        self.assertTrue({"127.0.0.1", "localhost", "::1"}.issubset(bypass))
+
+    def test_local_model_relay_avoids_configured_proxy(self):
+        class Endpoint(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"LOCAL_MODEL_RELAY_OK")
+
+        endpoint = ThreadingHTTPServer(("127.0.0.1", 0), Endpoint)
+        threading.Thread(target=endpoint.serve_forever, daemon=True).start()
+        try:
+            models = CustomModels(self.directory / "models.json")
+            entry = models.add({"model": "local-test", "url": f"http://127.0.0.1:{endpoint.server_port}/v1"})
+            with patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:1", "NO_PROXY": ""}), patch("urllib.request.proxy_bypass", return_value=False):
+                upstream, _, chunks = models.relay({"model": entry["id"], "input": []})
+                with upstream:
+                    self.assertEqual(b"".join(chunks), b"LOCAL_MODEL_RELAY_OK")
+        finally:
+            endpoint.shutdown()
+            endpoint.server_close()
 
     def test_catalog_refresh_publishes_all_pages_and_preserves_previous_on_failure(self):
         first = {"data": [{"id": "old-model"}], "nextCursor": "next"}
