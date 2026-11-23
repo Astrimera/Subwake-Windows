@@ -28,11 +28,13 @@
 
 协调服务随启动器启动，后台持续运行，原生桌面关闭后仍可处理任务。会话、持久收件箱、模型与权限设置保存在 `desktop\coordinator-runtime\coordinator.sqlite3`，原生对话继续使用 rollout 存储。通过会话右上方“暂停协调”中断当前协调轮次并暂停派发，已运行的子代理可在各自卡片中中断。
 
-服务复用 `runtime_supervisor.py` 管理原生 app-server，通过本机鉴权接口与桌面私有 IPC 连接。渲染进程仅访问已限定的协调操作，服务连接凭据由主进程读取。启动器默认使用本机 Python 3.11，可用 `CODEY_PYTHON` 指定 Python 路径。
+Rust `codey-runtime` 管理协调服务和原生 app-server。会话、历史投递、自定义模型、附件预览和本机账号沿用已有存储。本机接口通过鉴权和桌面私有 IPC 连接，服务连接凭据由主进程读取。使用 `CodeY.exe --local-account` 可打开已有本机账号的独立工作区。
+
+任务结构中的卡片可展开任务说明、验收和结果。每条 CodeY 对话的菜单提供「对话摘要」。提交提示词后，后台用前一版摘要和新提交的提示词更新内容。历史会话第一次打开摘要时生成。可在「模型与连接」选择摘要模型。自动选模按可用订阅额度和已知 API 单价估算费用，单价可在自定义模型的高级设置填写。
 
 桌面接入脚本是 `desktop\apply-branding.py`，从 `desktop\branding-backup\app.asar` 重建桌面包。当前补丁适配桌面版本 `26.1103.7773.0` 的原生模块，升级桌面包后需重新核对补丁锚点。部署时退出 CodeY 桌面，再运行脚本和启动器。
 
-协调与原生后端集成测试使用 `desktop\test_coordinator.py`、`desktop\test_native_coordinator.py`、`desktop\test_dot_integration.js`。设置 `CODEY_NATIVE_TEST=1` 可运行本地脚本模型驱动的原生 app-server 测试，覆盖派发、执行中纠正、完成唤醒、产物验证和持久化恢复。语音录制及实时语音通话需单独验证。
+协调与原生后端的回归用例在 `codex-rs\codey-runtime` 和 `desktop\test_native_*.py`。原生集成用例使用本地模拟模型端点，覆盖派发、执行中纠正、完成唤醒、产物验证、摘要和恢复。桌面回归使用 `desktop\test_dot_integration.js`。
 
 ## 运行状态面板
 
@@ -150,9 +152,10 @@ Claude 模型名保存在 `codey.model_hint`。可在 CodeY 配置的 `[codey.mo
 在 `F:\codey\codex-rs` 使用已有 Rust 工具链构建。
 
 ```powershell
-& F:\cytools\run-cargo.ps1 -CargoArguments @('build', '--offline', '-p', 'codex-cli')
+& F:\cytools\run-cargo.ps1 -CargoArguments @('build', '--locked', '--offline', '--package', 'codex-cli', '--package', 'codey-runtime')
+& F:\cytools\run-cargo.ps1 -CargoArguments @('test', '--locked', '--offline', '--package', 'codey-runtime')
 ```
 
-在 `F:\codey\desktop` 运行 `build-launcher.ps1` 构建启动器和桥接程序，运行 `python -m unittest -v test_runtime_supervisor.py` 验证监控。`apply-branding.py` 用于已复制桌面的品牌与菜单补丁，运行前关闭该副本。
+在 `F:\codey\desktop` 运行 `build-launcher.ps1` 构建启动器和桥接程序。`apply-branding.py` 用于已复制桌面的品牌与菜单补丁，运行前关闭该副本。设置 `CODEY_NATIVE_TEST=1` 后运行 `python -m unittest discover -s . -p "test_native_*.py"` 测试已构建的 Rust 后端和桥接程序。
 
 Rust 依赖缓存已转存到 `D:\CodeYBuildCache\deps`，原构建目录保留文件链接。发布的可执行程序使用静态链接的代码。

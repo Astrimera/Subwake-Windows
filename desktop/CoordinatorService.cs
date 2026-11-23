@@ -14,6 +14,7 @@ internal static class CoordinatorService
         {
             string text = File.ReadAllText(Path.Combine(runtime, "connection.json"));
             var settings = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
+            if (!settings.ContainsKey("runtimeKind") || !Object.Equals("rust", settings["runtimeKind"])) return null;
             Uri address = new Uri((string)settings["url"]);
             if (address.Scheme != "http" || address.Host != "127.0.0.1" || address.Fragment.Length < 2)
                 return null;
@@ -71,33 +72,35 @@ internal static class CoordinatorService
         return "";
     }
 
-    internal static string Ensure(string root)
+    internal static string Ensure(string root, string runtime, string home)
     {
         string desktop = Path.Combine(root, "desktop");
-        string runtime = Path.Combine(desktop, "coordinator-runtime");
         string address = ReadAddress(runtime);
         if (address != null) return address;
         Directory.CreateDirectory(runtime);
         string native = Path.Combine(root, "codex-rs", "target", "debug", "codex.exe");
-        var start = new ProcessStartInfo();
+        var start = new ProcessStartInfo(Path.Combine(Path.GetDirectoryName(native), "codey-runtime.exe"));
         start.UseShellExecute = false;
         start.CreateNoWindow = true;
         start.WorkingDirectory = root;
-        start.Arguments = "\"" + Path.Combine(desktop, "runtime_supervisor.py") + "\" --standalone --native \"" + native +
+        start.Arguments = "--standalone --native \"" + native +
             "\" --runtime \"" + runtime + "\" -- app-server -c \"features.multi_agent_v2={enabled=true,non_code_mode_only=false}\"" +
             " -c features.code_mode=true -c features.step_model_switching=true -c agents.max_depth=2";
-        PythonRuntime.Configure(start);
+        if (home != null) start.EnvironmentVariables["CODEX_HOME"] = home;
         start.EnvironmentVariables["CODEY_RUNTIME_DIR"] = runtime;
         start.EnvironmentVariables["CODEY_AGENT_DIR"] = Path.Combine(desktop, "agents");
         start.EnvironmentVariables["PATH"] = Path.GetDirectoryName(native) + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
-        using (Process process = Process.Start(start)) { }
-        DateTime deadline = DateTime.UtcNow.AddSeconds(50);
-        while (DateTime.UtcNow < deadline)
+        using (Process process = Process.Start(start))
         {
-            address = ReadAddress(runtime);
-            if (address != null) return address;
-            Thread.Sleep(200);
+            DateTime deadline = DateTime.UtcNow.AddSeconds(60);
+            while (DateTime.UtcNow < deadline)
+            {
+                address = ReadAddress(runtime);
+                if (address != null) return address;
+                if (process.HasExited && process.ExitCode != 0) break;
+                Thread.Sleep(200);
+            }
         }
-        throw new IOException("CodeY coordinator startup timed out. Check desktop\\coordinator-runtime\\service.log.");
+        throw new IOException("CodeY coordinator could not start. Check " + Path.Combine(runtime, "service.log"));
     }
 }

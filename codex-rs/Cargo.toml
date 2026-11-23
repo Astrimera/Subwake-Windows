@@ -31,6 +31,7 @@ members = [
     "code-mode-host",
     "code-mode-protocol",
     "code-mode-runtime",
+    "codey-runtime",
     "plugin-host",
     "codex-home",
     "cloud-config",

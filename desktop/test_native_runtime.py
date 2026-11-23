@@ -12,7 +12,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from runtime_supervisor import Supervisor
+from runtime_test_support import RuntimeProcess
 
 
 @unittest.skipUnless(os.environ.get("CODEY_NATIVE_TEST"), "set CODEY_NATIVE_TEST=1 to run the built native CLI")
@@ -228,13 +228,10 @@ class NativeRuntimeTests(unittest.TestCase):
             ]), encoding="utf8")
             previous = {name: os.environ.get(name) for name in ("CODEX_HOME", "CODEY_RUNTIME_DIR", "NO_PROXY")}
             os.environ.update(CODEX_HOME=str(home), CODEY_RUNTIME_DIR=str(directory / "runtime"), NO_PROXY="127.0.0.1,localhost")
-            supervisor = Supervisor([str(native), "app-server"], directory / "runtime", io.BytesIO())
+            supervisor = RuntimeProcess([str(native), "app-server"], directory / "runtime", io.BytesIO())
             try:
                 supervisor.start()
-                supervisor.initialize_params = {"clientInfo": {"name": "codey_permission_test", "version": "1"},
-                                                "capabilities": {"experimentalApi": True}}
-                supervisor.rpc("initialize", supervisor.initialize_params)
-                supervisor.send({"method": "initialized"})
+                supervisor.initialize()
                 thread = supervisor.rpc("thread/start", {"cwd": str(directory), "sandbox": "danger-full-access", "approvalPolicy": "never"})["thread"]
                 supervisor.rpc("turn/start", {"threadId": thread["id"], "input": [{"type": "text", "text": "Run the nested permission probe.", "text_elements": []}]})
                 deadline = time.monotonic() + 60
@@ -270,7 +267,15 @@ class NativeRuntimeTests(unittest.TestCase):
             env = os.environ.copy()
             env["CODEX_HOME"] = temporary
             env["CODEY_RUNTIME_DIR"] = str(Path(temporary) / "runtime")
-            command = [str(root / "desktop/CodeYBackend.exe"), "app-server", "-c",
+            bridge = os.environ.get("CODEY_BRIDGE_UNDER_TEST") or str(root / "desktop/CodeYBackend.exe")
+            startup = subprocess.run([bridge, "app-server", "--print-startup-config", "--startup-client-info",
+                                      '{"name":"codey_bridge_test","version":"1"}'],
+                                     input="", capture_output=True, text=True, encoding="utf8", env=env, timeout=15)
+            self.assertEqual(startup.returncode, 0, startup.stderr)
+            config = json.loads(startup.stdout)
+            self.assertIn("appServerVersion", config)
+            self.assertIn("configRequirements", config)
+            command = [bridge, "app-server", "-c",
                        "model_catalog_json=" + json.dumps(str(root / "codex-rs/models-manager/models.json")),
                        "-c", "features.plugins=false", "-c", "features.recommended_plugins=false"]
             process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -420,16 +425,10 @@ class NativeRuntimeTests(unittest.TestCase):
             for setting in settings:
                 arguments.extend(["-c", setting])
             output = io.BytesIO()
-            supervisor = Supervisor(arguments, directory / "runtime", output, ping_interval=5)
+            supervisor = RuntimeProcess(arguments, directory / "runtime", output)
             try:
                 supervisor.start()
-                supervisor.initialize_params = {
-                    "clientInfo": {"name": "codey_native_test", "version": "1"},
-                    "capabilities": {"experimentalApi": True}}
-                supervisor.rpc("initialize", supervisor.initialize_params)
-                supervisor.send({"method": "initialized"})
-                supervisor.ready = True
-                supervisor.status = "running"
+                supervisor.initialize()
                 started = supervisor.rpc("thread/start", {"cwd": str(source), "model": primary})
                 thread_id = started["thread"]["id"]
                 supervisor.rpc("turn/start", {"threadId": thread_id, "input": [
@@ -444,7 +443,7 @@ class NativeRuntimeTests(unittest.TestCase):
                         last = requests[-1]["body"]
                         self.fail(json.dumps({"tools": [(tool.get("type"), tool.get("name")) for tool in requests[0]["body"].get("tools", [])],
                             "results": [item for item in last.get("input", []) if "output" in item.get("type", "")]}))
-                    supervisor.stop.wait(0.1)
+                    time.sleep(0.1)
                 snapshot = supervisor.snapshot()
                 self.assertEqual(len(counts), 3, {"requests": counts, "output": output.getvalue().decode("utf8", errors="replace")[-12000:]})
                 self.assertEqual(len(snapshot["tasks"]), 1)
@@ -465,19 +464,20 @@ class NativeRuntimeTests(unittest.TestCase):
                 supervisor.rpc("turn/start", {"threadId": thread_id, "input": [
                     {"type": "text", "text": "Exercise native process recovery.", "text_elements": []}]})
                 self.assertTrue(paused_request.wait(15), "native backend did not reach the paused model request")
-                previous_pid = supervisor.child.pid
-                previous_run = supervisor.run_id
+                before = supervisor.snapshot()
                 request_count = counts[thread_id]
-                supervisor.child.kill()
+                supervisor.terminate_native()
                 deadline = time.monotonic() + 45
                 while time.monotonic() < deadline:
-                    recovered = supervisor.threads.get(thread_id, {})
-                    if supervisor.restarts == 1 and supervisor.status == "running" and counts[thread_id] > request_count and recovered.get("status") == "completed":
+                    state = supervisor.snapshot()
+                    recovered = next((thread for thread in state["threads"] if thread["id"] == thread_id), {})
+                    if state["restarts"] == 1 and state["status"] == "running" and counts[thread_id] > request_count and recovered.get("status") == "completed":
                         break
-                    supervisor.stop.wait(0.1)
-                self.assertEqual(supervisor.restarts, 1)
-                self.assertNotEqual(supervisor.child.pid, previous_pid)
-                self.assertIn(previous_run, supervisor.recovered_runs)
+                    time.sleep(0.1)
+                state = supervisor.snapshot()
+                self.assertEqual(state["restarts"], 1)
+                self.assertNotEqual(state["pid"], before["pid"])
+                self.assertNotEqual(state["run_id"], before["run_id"])
                 self.assertEqual(supervisor.threads[thread_id]["status"], "completed", supervisor.snapshot())
                 recovered_request = next(item["body"] for item in reversed(requests) if item["thread"] == thread_id)
                 self.assertEqual(recovered_request["model"], secondary)
@@ -491,7 +491,7 @@ class NativeRuntimeTests(unittest.TestCase):
                 supervisor.rpc("turn/start", {"threadId": thread_id, "input": [
                     {"type": "text", "text": "Exercise the response header timeout.", "text_elements": []}]})
                 self.assertTrue(paused_request.wait(15))
-                backend_pid = supervisor.child.pid
+                backend_pid = supervisor.snapshot()["pid"]
                 sibling = supervisor.rpc("thread/start", {"cwd": str(source), "model": primary})["thread"]["id"]
                 supervisor.rpc("turn/start", {"threadId": sibling, "input": [
                     {"type": "text", "text": "Complete the independent healthy task.", "text_elements": []}]})
@@ -499,11 +499,12 @@ class NativeRuntimeTests(unittest.TestCase):
                 while time.monotonic() < deadline:
                     if supervisor.threads[thread_id].get("status") == "failed" and supervisor.threads[sibling].get("status") == "completed":
                         break
-                    supervisor.stop.wait(0.1)
+                    time.sleep(0.1)
                 self.assertEqual(supervisor.threads[thread_id]["status"], "failed", supervisor.snapshot())
                 self.assertEqual(supervisor.threads[sibling]["status"], "completed", supervisor.snapshot())
-                self.assertEqual(supervisor.child.pid, backend_pid)
-                self.assertEqual(supervisor.restarts, 1)
+                state = supervisor.snapshot()
+                self.assertEqual(state["pid"], backend_pid)
+                self.assertEqual(state["restarts"], 1)
             finally:
                 release_request.set()
                 supervisor.close()

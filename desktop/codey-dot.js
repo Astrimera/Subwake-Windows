@@ -100,16 +100,26 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
       background:var(--cy-surface); border:1.5px solid color-mix(in oklab, var(--cy-text) 30%, transparent); }
     .cy-plan-step-label { min-height:14px; margin-bottom:6px; font-size:11px; font-weight:600; color:var(--cy-muted); }
     .cy-plan-step-tags { display:flex; flex-direction:column; gap:8px; }
-    .cy-architecture[data-wide="true"] .cy-plan-step-tags { display:grid; grid-template-columns:repeat(auto-fill, minmax(240px, 1fr)); }
-    .cy-architecture[data-wide="true"] .cy-task-detail { grid-column:1 / -1; }
-    .cy-task-tag { display:flex; flex-direction:column; align-items:stretch; gap:6px; width:100%; padding:10px 12px; text-align:left;
+    .cy-architecture[data-wide="true"] .cy-plan-step-tags { display:grid; align-items:start;
+      grid-template-columns:repeat(auto-fill, minmax(min(240px, 100%), 1fr)); }
+    .cy-task {
       border:1px solid var(--cy-border); border-left:3px solid var(--cy-idle); border-radius:12px; background:var(--cy-surface);
       box-shadow:var(--cy-shadow); transition:border-color .15s, box-shadow .15s; }
-    .cy-task-tag:hover, .cy-task-tag[aria-expanded="true"] { border-color:color-mix(in oklab, var(--cy-text) 18%, transparent); }
-    .cy-task-tag[data-tone="active"] { border-left-color:var(--cy-active); }
-    .cy-task-tag[data-tone="done"] { border-left-color:var(--cy-done); }
-    .cy-task-tag[data-tone="warn"] { border-left-color:var(--cy-warn); }
-    .cy-task-tag[data-tone="error"] { border-left-color:var(--cy-error); }
+    .cy-task:hover, .cy-task[data-open="true"] { border-color:color-mix(in oklab, var(--cy-text) 18%, transparent); }
+    .cy-task[data-tone="active"] { border-left-color:var(--cy-active); }
+    .cy-task[data-tone="done"] { border-left-color:var(--cy-done); }
+    .cy-task[data-tone="warn"] { border-left-color:var(--cy-warn); }
+    .cy-task[data-tone="error"] { border-left-color:var(--cy-error); }
+    .cy-task-tag { display:flex; flex-direction:column; align-items:stretch; gap:6px; width:100%; padding:10px 12px;
+      border-radius:inherit; text-align:left; }
+    .cy-task-tag:focus-visible { outline:2px solid var(--cy-accent); outline-offset:2px; }
+    .cy-task-chevron { width:7px; height:7px; flex-shrink:0; margin:0 2px 3px; border:solid var(--cy-muted);
+      border-width:0 1.5px 1.5px 0; transform:rotate(45deg); transition:transform 200ms cubic-bezier(.23,1,.32,1); }
+    .cy-task[data-open="true"] .cy-task-chevron { transform:translateY(3px) rotate(225deg); }
+    .cy-task-disclosure { display:grid; grid-template-rows:0fr; opacity:0;
+      transition:grid-template-rows 200ms cubic-bezier(.23,1,.32,1), opacity 160ms ease-out; }
+    .cy-task[data-open="true"] .cy-task-disclosure { grid-template-rows:1fr; opacity:1; }
+    .cy-task-disclosure > div { min-height:0; overflow:hidden; }
     .cy-task-tag-head { display:flex; align-items:center; gap:8px; min-width:0; }
     .cy-task-tag-title { flex:1; min-width:0; font-size:13px; font-weight:550; line-height:18px; color:var(--cy-text); overflow-wrap:anywhere; }
     .cy-task-tag-summary { font-size:12px; line-height:1.5; color:var(--cy-muted); display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
@@ -117,7 +127,7 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
       overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--cy-muted); background:var(--cy-soft); }
     .cy-task-tag-agent[data-subagent="true"] { color:var(--cy-accent); background:color-mix(in oklab, var(--cy-accent) 10%, transparent); }
     .cy-task-tag-depends { font-size:11px; color:var(--cy-muted); overflow-wrap:anywhere; }
-    .cy-task-detail { padding:12px 14px; font-size:12.5px; }
+    .cy-task-detail { margin:0 12px; padding:11px 0 12px; border-top:1px solid var(--cy-border); font-size:12.5px; }
     .cy-eyebrow { font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.08em; color:var(--cy-muted); }
     .cy-path { display:block; margin-top:6px; font-family:ui-monospace,"Cascadia Code",Consolas,monospace; font-size:11.5px;
       color:var(--cy-muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; direction:rtl; text-align:left; }
@@ -198,6 +208,7 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
     @keyframes codey-breathe { 0%,100% { opacity:1; } 50% { opacity:.45; } }
     @keyframes codey-reply-pulse { 0%,60%,100% { opacity:.4; } 30% { opacity:1; } }
     @media (prefers-reduced-motion:reduce) {
+      .cy-task-disclosure, .cy-task-chevron { transition:none; }
       .codey-reply-dots > span { animation-name:codey-reply-pulse-reduced; animation-duration:2s; }
       .cy-dot, .codey-session-status::before { animation:none !important; }
       @keyframes codey-reply-pulse-reduced { 0%,100% { opacity:.65; } 50% { opacity:.85; } }
@@ -572,6 +583,9 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
       });
       const [renaming, setRenaming] = React.useState(null);
       const [title, setTitle] = React.useState("");
+      const [summaryId, setSummaryId] = React.useState(null);
+      const [summaryRequest, setSummaryRequest] = React.useState(null);
+      const [summaryFailure, setSummaryFailure] = React.useState(null);
       const [searching, setSearching] = React.useState(false);
       const [showAll, setShowAll] = React.useState({});
       const [looseRoots, setLooseRoots] = React.useState([]);
@@ -656,12 +670,26 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
           setFailure("");
         } catch (error) { setFailure(error.message); }
       }
+      async function requestSummary(sessionId, retry = false) {
+        const request = { sessionId };
+        setSummaryRequest(request);
+        setSummaryFailure(null);
+        try {
+          await api("/api/coordinator/summary", { session_id: sessionId, retry });
+        } catch (error) {
+          setSummaryFailure({ sessionId, message: error.message });
+        } finally {
+          setSummaryRequest((pending) => pending === request ? null : pending);
+        }
+      }
       function row(session, group) {
         const message = (id, text) => nativeRequire("Qgfj").zR({ id, defaultMessage: text });
         const items = [{ id: "pin", message: message(session.pinned ? "codey.sidebar.unpin" : "codey.sidebar.pin", session.pinned ? "取消置顶" : "置顶"),
           onSelect: () => update(session, { pinned: !session.pinned }) },
         { id: "rename", message: message("codey.sidebar.rename", "重命名"),
           onSelect: () => { setRenaming(session); setTitle(session.title); } },
+        { id: "summary", message: message("codey.sidebar.summary", "对话摘要"),
+          onSelect: () => { setSummaryId(session.id); void requestSummary(session.id); } },
         { id: "pause", message: message(session.paused ? "codey.sidebar.resume" : "codey.sidebar.pause", session.paused ? "继续协调" : "暂停协调"),
           onSelect: () => update(session, { paused: !session.paused }) }];
         return h(nativeRequire("rmk3").t, { key: group + session.id, items },
@@ -680,6 +708,10 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
       const groups = groupSessions(matches, { projects: nativeProjects, looseRoots });
       const projectGroups = query ? groups.projects.filter((project) => project.sessions.length) : groups.projects;
       const global = state.sessions.find((session) => session.scope === "global");
+      const summarySession = state.sessions.find((session) => session.id === summaryId);
+      const summary = summarySession?.prompt_summary;
+      const summaryBusy = summaryRequest?.sessionId === summaryId || ["pending", "running"].includes(summary?.status);
+      const summaryError = summaryFailure?.sessionId === summaryId ? summaryFailure.message : summary?.error;
       const drafting = selected === "new";
       const action = (key, label, icon, onClick, props = {}) => h(NativeRow, { key, label, icon: sidebarIcon(h, icon), onClick, "data-codey-action": key, ...props });
       const more = (key, total, limit) => {
@@ -730,7 +762,20 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
         h(Dialog, { open: !!renaming, onOpenChange: (open) => { if (!open) setRenaming(null); }, size: "compact", showDialogClose: true },
           h("form", { className: "p-5", onSubmit: async (event) => { event.preventDefault(); if (await update(renaming, { title: title.trim() })) setRenaming(null); } },
             h("label", { className: "mb-3 block text-sm font-medium" }, "重命名对话", h("input", { className: inputClass + " mt-2", value: title, required: true, maxLength: 120,
-              autoFocus: true, onChange: (event) => setTitle(event.target.value) })), button("保存", undefined, { type: "submit", color: "primary" }))));
+              autoFocus: true, onChange: (event) => setTitle(event.target.value) })), button("保存", undefined, { type: "submit", color: "primary" }))),
+        h(Dialog, { open: !!summarySession, onOpenChange: (open) => { if (!open) setSummaryId(null); },
+          size: "compact", showDialogClose: true },
+        summarySession && h("section", { className: "flex flex-col gap-3 p-5", "aria-label": "对话摘要" },
+          h("div", null, h("h2", { className: "text-base font-semibold" }, "对话摘要"),
+            h("p", { className: "mt-1 break-words text-xs text-secondary" }, summarySession.title)),
+          h("div", { "aria-live": "polite", className: "flex flex-col gap-2" },
+            summary?.text && h("p", { className: "whitespace-pre-wrap break-words text-sm leading-relaxed" }, summary.text),
+            summaryBusy && h("p", { className: "text-xs text-secondary" }, "正在更新摘要…"),
+            !summaryBusy && !summary?.text && !summaryError && h("p", { className: "text-sm text-secondary" }, "提交提示词后生成摘要。"),
+            summary?.model && h("p", { className: "text-xs text-secondary" }, summary.model)),
+          summaryError && !summaryBusy && h("div", { className: "flex flex-col items-start gap-2" },
+            h("p", { className: "cy-alert", role: "alert" }, summaryError),
+            button("重试", () => requestSummary(summaryId, true))))));
     }
 
     function ComposerChoices({ models, model, intensity, onModel, onIntensity }) {
@@ -1055,7 +1100,7 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
         if (panelTab === "agents") return workers.length ? h(AgentGroups, { key: selected, agents: workers, models,
           interrupt: (agent) => safely("/api/rpc", { method: "turn/interrupt", params: { threadId: agent.thread_id, turnId: agent.turn_id } }) }) :
           h("p", { className: "cy-aside-empty" }, "派发的执行代理会显示在这里");
-        return plans.length ? h(TaskArchitecture, { plans, status, openOutput, wide: asideMode === "expanded" }) :
+        return plans.length ? h(TaskArchitecture, { key: selected, plans, status, openOutput, wide: asideMode === "expanded" }) :
           h("p", { className: "cy-aside-empty" }, "协调代理拆分任务后，任务结构会显示在这里");
       };
       const right = asideMode === "collapsed" ? null : h("aside", { className: "cy-aside", "data-mode": asideMode, "aria-label": "CodeY 工作区" },
@@ -1143,22 +1188,29 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
 
     function TaskArchitecture({ plans, status, openOutput, wide }) {
       const [focused, setFocused] = React.useState(null);
-      function card(node) {
+      function card(node, planId) {
         const tone = statusTone(node.state);
-        return h("button", { key: node.id, type: "button", className: "cy-task-tag", "data-tone": tone, "data-codey-task": node.id,
-          "aria-expanded": focused === node.id, onClick: () => setFocused(focused === node.id ? null : node.id) },
-          h("span", { className: "cy-task-tag-head" },
-            h("span", { className: "cy-dot", "data-tone": tone }),
-            h("span", { className: "cy-task-tag-title" }, node.title),
-            h("span", { className: "cy-pill", "data-tone": tone }, status(node.state))),
-          node.summary && h("span", { className: "cy-task-tag-summary" }, node.summary),
-          h("span", { className: "cy-task-tag-agent", "data-subagent": node.subagent ? "true" : "false" },
-            node.subagent ? "子代理 · " + node.subagent.model : "无子代理"),
-          node.depends.length > 0 && h("span", { className: "cy-task-tag-depends" }, "依赖 · " + node.depends.join("、")));
+        const identity = planId + ":" + node.id;
+        const open = focused === identity;
+        const detailId = "codey-task-detail-" + identity;
+        return h("article", { key: node.id, className: "cy-task", "data-tone": tone, "data-open": open },
+          h("button", { type: "button", className: "cy-task-tag", "data-codey-task": node.id,
+            "aria-expanded": open, "aria-controls": detailId, onClick: () => setFocused(open ? null : identity) },
+            h("span", { className: "cy-task-tag-head" },
+              h("span", { className: "cy-dot", "data-tone": tone }),
+              h("span", { className: "cy-task-tag-title" }, node.title),
+              h("span", { className: "cy-pill", "data-tone": tone }, status(node.state)),
+              h("span", { className: "cy-task-chevron", "aria-hidden": true })),
+            node.summary && h("span", { className: "cy-task-tag-summary" }, node.summary),
+            h("span", { className: "cy-task-tag-agent", "data-subagent": node.subagent ? "true" : "false" },
+              node.subagent ? "子代理 · " + node.subagent.model : "无子代理"),
+            node.depends.length > 0 && h("span", { className: "cy-task-tag-depends" }, "依赖 · " + node.depends.join("、"))),
+          h("div", { id: detailId, className: "cy-task-disclosure", inert: !open, "aria-hidden": !open },
+            h("div", null, detail(node))));
       }
       function detail(node) {
         const task = node.task;
-        return h("div", { key: node.id + ":detail", className: "cy-card cy-task-detail" },
+        return h("div", { className: "cy-task-detail" },
           h("div", { className: "cy-field-label" }, "任务说明"),
           h("p", { className: "cy-field-value" }, task.instructions || "未记录"),
           (task.checks || []).length > 0 && h("div", { className: "cy-field" }, h("div", { className: "cy-field-label" }, "验收"),
@@ -1175,7 +1227,7 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
           h("div", { className: "cy-plan-steps" }, plan.steps.map((nodes, step) =>
             h("div", { key: step, className: "cy-plan-step", "data-codey-step": step },
               h("div", { className: "cy-plan-step-label" }, plan.steps.length > 1 ? "第 " + (step + 1) + " 步" + (nodes.length > 1 ? " · 并行 " + nodes.length : "") : (nodes.length > 1 ? "并行 " + nodes.length : "")),
-              h("div", { className: "cy-plan-step-tags" }, nodes.map((node) => [card(node), focused === node.id && detail(node)]))))))));
+              h("div", { className: "cy-plan-step-tags" }, nodes.map((node) => card(node, plan.id)))))))));
     }
 
     function AgentGroups({ agents, models, interrupt }) {

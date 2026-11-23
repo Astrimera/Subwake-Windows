@@ -2,7 +2,6 @@
 
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import io
 import json
 import os
 from pathlib import Path
@@ -12,8 +11,7 @@ import time
 import unittest
 import uuid
 
-from coordinator import Coordinator
-from runtime_supervisor import Supervisor
+from runtime_test_support import CoordinatorClient, RuntimeProcess
 
 
 @unittest.skipUnless(os.environ.get("CODEY_NATIVE_TEST"), "set CODEY_NATIVE_TEST=1")
@@ -30,9 +28,11 @@ class NativeGlobalTests(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 thread = self.headers.get("thread-id")
+                if "Dispatch the project and receive its result" in json.dumps(body):
+                    target.setdefault("global_thread", thread)
                 index = sum(entry[0] == thread for entry in requests)
                 requests.append((thread, body))
-                if thread == target["global_thread"] and index == 0:
+                if thread == target.get("global_thread") and index == 0:
                     script = 'text(await tools.codey__search_threads({codey:true}));\n' + \
                         'text(await tools.codey__send_to_thread({thread_id:' + json.dumps("codey:" + target["project"]) + ',text:"PROJECT_ASSIGNMENT"}));'
                     item = {"type": "custom_tool_call", "call_id": str(uuid.uuid4()), "name": "exec", "input": script}
@@ -41,7 +41,7 @@ class NativeGlobalTests(unittest.TestCase):
                             item["namespace"] = tool["name"]
                 else:
                     serialized = json.dumps(body)
-                    text = "PROJECT_RESULT" if thread != target["global_thread"] else "GLOBAL_RECEIVED" if "PROJECT_RESULT" in serialized else "GLOBAL_DISPATCHED"
+                    text = "PROJECT_RESULT" if thread != target.get("global_thread") else "GLOBAL_RECEIVED" if "PROJECT_RESULT" in serialized else "GLOBAL_DISPATCHED"
                     item = {"type": "message", "role": "assistant", "id": str(uuid.uuid4()),
                             "content": [{"type": "output_text", "text": text}]}
                 response = str(uuid.uuid4())
@@ -75,20 +75,12 @@ class NativeGlobalTests(unittest.TestCase):
                                 'features.enable_request_compression=false',
                                 'model_catalog_json=' + json.dumps(str(root / "codex-rs/models-manager/models.json"))]:
                     command.extend(["-c", setting])
-                supervisor = Supervisor(command, directory / "runtime", io.BytesIO())
-                supervisor.coordinator = Coordinator(supervisor)
+                supervisor = RuntimeProcess(command, directory / "runtime", standalone=True)
                 cleanup.callback(supervisor.close)
                 supervisor.start()
-                supervisor.initialize_params = {"clientInfo": {"name": "global_test", "version": "1"}, "capabilities": {"experimentalApi": True}}
-                supervisor.rpc("initialize", supervisor.initialize_params)
-                supervisor.send({"method": "initialized"})
-                supervisor.load_models()
-                supervisor.ready, supervisor.status = True, "running"
-                coordinator = supervisor.coordinator
+                coordinator = CoordinatorClient(supervisor)
                 target["project"] = coordinator.create(str(directory))["id"]
-                global_id = coordinator.global_session()["id"]
-                target["global_thread"] = coordinator.ensure_thread(coordinator.session(global_id))["thread_id"]
-                coordinator.start()
+                global_id = supervisor.request("/api/coordinator/global", {})["id"]
                 coordinator.message(global_id, "Dispatch the project and receive its result", str(uuid.uuid4()))
                 deadline = time.monotonic() + 35
                 while time.monotonic() < deadline:

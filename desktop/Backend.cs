@@ -39,18 +39,24 @@ internal static class Backend
         string directory = AppDomain.CurrentDomain.BaseDirectory;
         string root = Directory.GetParent(directory.TrimEnd(Path.DirectorySeparatorChar)).FullName;
         string native = Path.Combine(root, "codex-rs", "target", "debug", "codex.exe");
+        string supervisor = Path.Combine(Path.GetDirectoryName(native), "codey-runtime.exe");
         string runtime = Environment.GetEnvironmentVariable("CODEY_RUNTIME_DIR");
         if (String.IsNullOrWhiteSpace(runtime)) runtime = Path.Combine(directory, "runtime");
-        bool supervise = arguments.Contains("app-server");
-        ProcessStartInfo start = new ProcessStartInfo(native);
+        bool appServer = arguments.Contains("app-server");
+        // Desktop preflight reads a single config document with stdin already closed.
+        bool oneShot = arguments.Any(value => value == "--print-startup-config" || value == "--help" ||
+            value == "-h" || value == "--version" || value == "-V");
+        bool supervise = appServer && !oneShot;
+        ProcessStartInfo start = new ProcessStartInfo(supervise ? supervisor : native);
         string[] childArguments = arguments;
-        if (supervise)
+        if (appServer)
         {
-            childArguments = new[] { Path.Combine(directory, "runtime_supervisor.py"), "--native", native, "--runtime", runtime, "--" }
-                .Concat(arguments)
+            childArguments = arguments
                 .Concat(new[] { "-c", "features.multi_agent_v2={enabled=true,non_code_mode_only=false}", "-c", "features.step_model_switching=true" })
                 .ToArray();
         }
+        if (supervise)
+            childArguments = new[] { "--native", native, "--runtime", runtime, "--" }.Concat(childArguments).ToArray();
         start.Arguments = String.Join(" ", childArguments.Select(Quote));
         start.UseShellExecute = false;
         start.CreateNoWindow = true;
@@ -62,7 +68,6 @@ internal static class Backend
         start.EnvironmentVariables["PATH"] = Path.GetDirectoryName(native) + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
         try
         {
-            if (supervise) PythonRuntime.Configure(start);
             using (Process process = Process.Start(start))
             {
                 Task input = Pump(Console.OpenStandardInput(), process.StandardInput.BaseStream).ContinueWith(task => { try { process.StandardInput.Close(); } catch (IOException) { } });

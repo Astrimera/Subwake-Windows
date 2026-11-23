@@ -11,25 +11,14 @@ internal static class Launcher
         try
         {
             string root = AppDomain.CurrentDomain.BaseDirectory;
-            if (Array.IndexOf(arguments, "--local-account") >= 0)
-            {
-                var entry = new ProcessStartInfo
-                {
-                    Arguments = "\"" + Path.Combine(root, "desktop", "native_entry.py") + "\"",
-                    WorkingDirectory = root,
-                    UseShellExecute = false,
-                    CreateNoWindow = true
-                };
-                PythonRuntime.Configure(entry);
-                using (Process process = Process.Start(entry)) { }
-                return;
-            }
             string desktop = Path.Combine(root, "desktop", "app", "CodeY.exe");
             string cli = Path.Combine(root, "codex-rs", "target", "debug", "codex.exe");
+            string supervisor = Path.Combine(Path.GetDirectoryName(cli), "codey-runtime.exe");
             string codeModeHost = Path.Combine(Path.GetDirectoryName(cli), "codex-code-mode-host.exe");
             string profile = Path.Combine(root, "desktop", "profile");
             string logs = Path.Combine(root, "desktop", "logs");
             string runtime = Path.Combine(root, "desktop", "runtime");
+            string coordinator = Path.Combine(root, "desktop", "coordinator-runtime");
             if (Array.IndexOf(arguments, "--agents") >= 0)
             {
                 string connection = File.ReadAllText(Path.Combine(runtime, "connection.json"));
@@ -40,17 +29,36 @@ internal static class Launcher
             }
             string backend = Path.Combine(root, "desktop", "CodeYBackend.exe");
 
-            foreach (string component in new[] { desktop, cli, codeModeHost, backend })
+            if (Array.IndexOf(arguments, "--local-account") >= 0)
+            {
+                Application.EnableVisualStyles();
+                while (true)
+                {
+                    string accountProfile;
+                    using (var login = new LocalAccount(supervisor))
+                    {
+                        if (login.ShowDialog() != DialogResult.OK) return;
+                        accountProfile = login.Profile;
+                    }
+                    if (accountProfile == null) break;
+                    string address = CoordinatorService.Ensure(root, Path.Combine(accountProfile, "runtime"),
+                        Path.Combine(accountProfile, "codex-home"));
+                    using (var workspace = new LocalWorkspace(address, Path.Combine(accountProfile, "workspace")))
+                    {
+                        if (workspace.ShowDialog() != DialogResult.Retry) return;
+                    }
+                }
+            }
+            foreach (string component in new[] { desktop, cli, supervisor, codeModeHost, backend })
             {
                 if (!File.Exists(component))
                 {
                     throw new FileNotFoundException("Required CodeY component is missing.", component);
                 }
             }
-
             Directory.CreateDirectory(profile);
             Directory.CreateDirectory(logs);
-            string coordinatorAddress = CoordinatorService.Ensure(root);
+            string coordinatorAddress = CoordinatorService.Ensure(root, coordinator, null);
 
             ProcessStartInfo start = new ProcessStartInfo(desktop);
             start.UseShellExecute = false;
@@ -60,6 +68,7 @@ internal static class Launcher
             start.Arguments = "--user-data-dir=\"" + profile + "\"";
             start.EnvironmentVariables["CODEX_CLI_PATH"] = backend;
             start.EnvironmentVariables["CODEY_RUNTIME_DIR"] = runtime;
+            start.EnvironmentVariables["CODEY_COORDINATOR_DIR"] = coordinator;
             start.EnvironmentVariables["CODEY_AGENT_DIR"] = Path.Combine(root, "desktop", "agents");
             start.EnvironmentVariables["PATH"] = Path.GetDirectoryName(cli) + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
             start.EnvironmentVariables["CODEY_MENU_MODULE"] = Path.Combine(root, "desktop", "desktop-menu.js");

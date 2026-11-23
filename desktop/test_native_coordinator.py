@@ -13,8 +13,7 @@ import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from coordinator import Coordinator
-from runtime_supervisor import Supervisor
+from runtime_test_support import CoordinatorClient, RuntimeProcess
 
 
 @unittest.skipUnless(os.environ.get("CODEY_NATIVE_TEST"), "set CODEY_NATIVE_TEST=1 for the native integration")
@@ -86,17 +85,13 @@ class NativeCoordinatorTests(unittest.TestCase):
                                 'features.enable_request_compression=false']:
                     command.extend(["-c", setting])
                 output = io.BytesIO()
-                supervisor = Supervisor(command, directory / "runtime", output)
+                supervisor = RuntimeProcess(command, directory / "runtime", output)
                 cleanup.callback(supervisor.close)
                 cleanup.callback(release_stream.set)
                 cleanup.callback(release_catalog.set)
                 supervisor.start()
-                supervisor.initialize_params = {"clientInfo": {"name": "codey_stream_test", "version": "1"},
-                                                "capabilities": {"experimentalApi": True}}
-                supervisor.rpc("initialize", supervisor.initialize_params)
-                supervisor.send({"method": "initialized"})
-                supervisor.ready, supervisor.status = True, "running"
-                supervisor.load_models()
+                supervisor.initialize()
+                supervisor.rpc("model/list")
                 thread = supervisor.rpc("thread/start", {"cwd": str(directory)})["thread"]["id"]
                 first_turn = supervisor.rpc("turn/start", {"threadId": thread, "input": [{"type": "text", "text": "First"}]})["turn"]["id"]
                 self.assertTrue(catalog_blocked.wait(5), "the response etag must trigger catalog discovery")
@@ -134,6 +129,7 @@ class NativeCoordinatorTests(unittest.TestCase):
     def test_parallel_workers_steering_receipts_and_persistent_conversation(self):
         root = Path(__file__).resolve().parent.parent
         requests = []
+        summaries = []
         counts = {}
         lock = threading.Lock()
         release_workers = threading.Event()
@@ -154,15 +150,27 @@ class NativeCoordinatorTests(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 thread = self.headers.get("thread-id")
-                with lock:
-                    requests.append({"thread": thread, "body": body})
-                    index = counts.get(thread, 0)
-                    counts[thread] = index + 1
-                    is_root = thread == requests[0]["thread"]
                 serialized = json.dumps(body, ensure_ascii=False)
+                summary = "Update a short description of a user's CodeY conversation" in serialized
+                if summary and not thread:
+                    thread = "prompt-summary"
+                with lock:
+                    if summary:
+                        index = len(summaries)
+                        summaries.append(body)
+                        is_root = False
+                    else:
+                        requests.append({"thread": thread, "body": body})
+                        index = counts.get(thread, 0)
+                        counts[thread] = index + 1
+                        is_root = thread == requests[0]["thread"]
                 script = None
                 text = "执行结果已完成。"
-                if is_root and index == 0:
+                if summary:
+                    text = "实现并验证项目功能"
+                    if "CODEY_PRIORITIZE_WINDOWS" in serialized:
+                        text += "，优先验证 Windows"
+                elif is_root and index == 0:
                     script = root_script
                 elif is_root and "CODEY_PRIORITIZE_WINDOWS" in serialized and not correction_sent.is_set():
                     correction_sent.set()
@@ -207,6 +215,7 @@ class NativeCoordinatorTests(unittest.TestCase):
             directory = Path(temporary)
             home = directory / "home"
             home.mkdir()
+            (home / "auth.json").write_text(json.dumps({"OPENAI_API_KEY": "codey-synthetic-test"}), encoding="utf8")
             source = directory / "source"
             source.mkdir()
             os.environ["CODEX_HOME"] = str(home)
@@ -217,13 +226,12 @@ class NativeCoordinatorTests(unittest.TestCase):
                             'model="' + primary + '"', 'approval_policy="never"', 'sandbox_mode="danger-full-access"',
                             'features.multi_agent_v2={enabled=true,non_code_mode_only=false}', 'features.code_mode=true',
                             'features.code_mode_host_grpc=true', 'features.plugins=false', 'features.recommended_plugins=false',
+                            'cli_auth_credentials_store="file"',
                             'features.apps=false', 'features.enable_request_compression=false',
                             'model_catalog_json=' + json.dumps(str(root / "codex-rs/models-manager/models.json"))]:
                 command.extend(["-c", setting])
-            output = io.BytesIO()
-            supervisor = Supervisor(command, directory / "runtime", output, ping_interval=5)
-            supervisor.coordinator = Coordinator(supervisor)
-            coordinator = supervisor.coordinator
+            supervisor = RuntimeProcess(command, directory / "runtime", standalone=True)
+            coordinator = CoordinatorClient(supervisor)
             def wait_for(predicate, timeout=35):
                 deadline = time.monotonic() + timeout
                 while time.monotonic() < deadline:
@@ -234,17 +242,13 @@ class NativeCoordinatorTests(unittest.TestCase):
                 snapshot.pop("models", None)
                 snapshot["model_request_counts"] = counts
                 (root / "desktop/logs/coordinator-native-state.json").write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf8")
-                (root / "desktop/logs/coordinator-native-wire.jsonl").write_bytes(output.getvalue())
                 self.fail(json.dumps(snapshot, ensure_ascii=False, default=str)[-12000:])
             try:
                 supervisor.start()
-                supervisor.initialize_params = {"clientInfo": {"name": "codey_coordinator_test", "version": "1"}, "capabilities": {"experimentalApi": True}}
-                supervisor.rpc("initialize", supervisor.initialize_params)
-                supervisor.send({"method": "initialized"})
-                supervisor.ready = True
-                supervisor.status = "running"
-                supervisor.load_models()
-                coordinator.start()
+                supervisor.request("/api/custom-models/add", {
+                    "model": "codey-summary-test", "url": f"http://127.0.0.1:{server.server_port}/v1",
+                    "input_price": .01, "output_price": .01,
+                })
                 session_id = coordinator.create(str(source), primary)["id"]
                 attachment = source / "input.txt"
                 attachment.write_text("Native attachment contract regression", encoding="utf8")
@@ -262,15 +266,17 @@ class NativeCoordinatorTests(unittest.TestCase):
                 release_workers.set()
                 wait_for(lambda: len(coordinator.snapshot(session_id)["tasks"]) == 2 and all(task["state"] == "completed" for task in coordinator.snapshot(session_id)["tasks"]))
                 wait_for(lambda: any("产物已就绪" in message["text"] for message in coordinator.snapshot(session_id)["messages"]))
+                wait_for(lambda: (coordinator.session(session_id).get("prompt_summary") or {}).get("text") ==
+                         "实现并验证项目功能，优先验证 Windows")
+                self.assertTrue(all(not request.get("tools") for request in summaries))
                 child_requests = [item for item in requests if item["thread"] != requests[0]["thread"]]
                 self.assertTrue(any("CODEY_PRIORITIZE_WINDOWS" in json.dumps(item["body"]) for item in child_requests))
                 for task in coordinator.snapshot(session_id)["tasks"]:
                     self.assertEqual(coordinator.artifact(session_id, task["outputs"][0]["path"])["text"], "verified")
                 original_thread = coordinator.snapshot(session_id)["sessions"][0]["thread_id"]
-                coordinator.close()
-                coordinator = Coordinator(supervisor)
-                supervisor.coordinator = coordinator
-                coordinator.start()
+                supervisor.close()
+                supervisor.start()
+                self.assertIn("优先验证 Windows", coordinator.session(session_id)["prompt_summary"]["text"])
                 coordinator.message(session_id, "STATUS_AFTER_RESTART", str(uuid.uuid4()))
                 wait_for(lambda: not coordinator.snapshot(session_id)["inbox"])
                 self.assertEqual(coordinator.snapshot(session_id)["sessions"][0]["thread_id"], original_thread)

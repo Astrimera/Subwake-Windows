@@ -2,7 +2,6 @@
 
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import io
 import json
 import os
 from pathlib import Path
@@ -10,11 +9,9 @@ import tempfile
 import threading
 import time
 import unittest
-import urllib.request
 import uuid
 
-from coordinator import Coordinator
-from runtime_supervisor import Supervisor
+from runtime_test_support import CoordinatorClient, RuntimeProcess
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("CODEY_NATIVE_TEST"), "run on Windows with CODEY_NATIVE_TEST=1")
@@ -117,26 +114,11 @@ class CustomModelTests(unittest.TestCase):
                                'features.enable_request_compression=false',
                                'model_catalog_json=' + json.dumps(str(root / "codex-rs/models-manager/models.json"))]:
                     command.extend(["-c", option])
-                wire = io.BytesIO()
-                registry = directory / "custom-models.json"
-                supervisor = Supervisor(command, directory / "runtime", wire, custom_models_path=registry)
+                registry = directory / "runtime" / "custom-models.json"
+                supervisor = RuntimeProcess(command, directory / "runtime", standalone=True)
                 cleanup.callback(supervisor.close)
-                supervisor.coordinator = Coordinator(supervisor)
                 supervisor.start()
-                supervisor.initialize_params = {"clientInfo": {"name": "codey_custom_model_test", "version": "1"},
-                                                "capabilities": {"experimentalApi": True}}
-                supervisor.rpc("initialize", supervisor.initialize_params)
-                supervisor.send({"method": "initialized"})
-                supervisor.ready, supervisor.status = True, "running"
-                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-                def request(path, body=None):
-                    http_request = urllib.request.Request(supervisor.url + path,
-                        data=None if body is None else json.dumps(body).encode(), headers={
-                            "Authorization": "Bearer " + supervisor.token, "Origin": supervisor.url,
-                            "Content-Type": "application/json"})
-                    with opener.open(http_request, timeout=20) as response:
-                        return json.load(response)
+                request = supervisor.request
 
                 settings = {"url": origin + "/external/v1/responses", "api_key": "vendor-test-key"}
                 model, alternate = request("/api/custom-models/connect", settings)
@@ -152,8 +134,7 @@ class CustomModelTests(unittest.TestCase):
                 self.assertTrue({custom_id, alternate["id"]} <= available)
                 request("/api/custom-models/remove", {"id": alternate["id"]})
 
-                coordinator = supervisor.coordinator
-                coordinator.start()
+                coordinator = CoordinatorClient(supervisor)
                 session = coordinator.create(str(directory), "gpt-6.1-sol")["id"]
                 coordinator.message(session, "Choose the configured custom model for the worker", str(uuid.uuid4()))
 
@@ -171,7 +152,7 @@ class CustomModelTests(unittest.TestCase):
                 wait_for(lambda: coordinator.session(session)["turn_id"] is None
                          and not coordinator.snapshot(session)["inbox"]
                          and supervisor.threads[thread_id]["turn"]["status"] != "inProgress")
-                coordinator.settings(session, {"model": custom_id, "effort": "high"})
+                request("/api/coordinator/settings", {"session_id": session, "model": custom_id, "effort": "high"})
                 coordinator.message(session, "Use the custom model in this same conversation", str(uuid.uuid4()))
                 wait_for(lambda: any(message["role"] == "assistant" and message["text"] == "CUSTOM_MODEL_OK"
                                      for message in coordinator.snapshot(session)["messages"]))
@@ -180,7 +161,7 @@ class CustomModelTests(unittest.TestCase):
                 external = [body for path, _, body in calls if path.startswith("/external/")]
                 self.assertTrue(all(body["model"] == "vendor/model" and body["store"] is False for body in external))
                 self.assertEqual({body["reasoning"]["effort"] for body in external}, {"low", "high"})
-                self.assertNotIn(b"vendor-test-key", wire.getvalue())
+                self.assertNotIn("vendor-test-key", json.dumps(supervisor.snapshot()))
 
                 # A regular chat can select a model without an advertised reasoning level.
                 plain = request("/api/custom-models/add", {"model": "vendor/plain", "url": origin + "/plain/v1"})
@@ -201,7 +182,7 @@ class CustomModelTests(unittest.TestCase):
                 wait_for(lambda: supervisor.threads[chat_thread].get("turn", {}).get("status") == "completed")
                 chat_requests = [body for path, _, body in calls if path == "/chat/v1/chat/completions"]
                 self.assertEqual(len(chat_requests), 2)
-                self.assertIn(b"CHAT_OK", wire.getvalue())
+                self.assertTrue(chat_requests[1]["stream"])
                 self.assertEqual(chat_requests[1]["model"], "vendor/chat")
                 request("/api/custom-models/remove", {"id": chat["id"]})
                 simple = request("/api/custom-models/add", {"model": "vendor/text-only", "url": chat["url"]})

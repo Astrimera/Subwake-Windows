@@ -21,7 +21,7 @@ exports.install = function installCoordinatorBridge(electron) {
       "/api/coordinator/sessions",
       "/api/coordinator/session", "/api/coordinator/message", "/api/coordinator/settings", "/api/coordinator/reply",
       "/api/coordinator/retry",
-      "/api/coordinator/read",
+      "/api/coordinator/read", "/api/coordinator/summary", "/api/prompt-summary-settings",
       "/api/coordinator/global", "/api/coordinator/media", "/api/coordinator/open",
       "/api/custom-models", "/api/custom-models/connect", "/api/custom-models/remove",
       "/api/custom-models/details", "/api/custom-models/update", "/api/model-preferences",
@@ -43,7 +43,8 @@ exports.install = function installCoordinatorBridge(electron) {
 async function requestCoordinator(route, payload, timeout = 30000) {
   const target = new URL(route, "http://127.0.0.1");
   const runtime = process.env.CODEY_RUNTIME_DIR || path.join(__dirname, "runtime");
-  const connectionPath = path.join(path.dirname(runtime), "coordinator-runtime", "connection.json");
+  const directory = process.env.CODEY_COORDINATOR_DIR || path.join(path.dirname(runtime), "coordinator-runtime");
+  const connectionPath = path.join(directory, "connection.json");
   const connection = JSON.parse(fs.readFileSync(connectionPath, "utf8"));
   const address = new URL(connection.url);
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1" || !address.hash)

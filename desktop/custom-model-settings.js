@@ -2,7 +2,8 @@
 globalThis.CodeYCustomModels = globalThis.CodeYCustomModels || (() => {
   const components = new WeakMap();
   const request = (path, body) => window.codeyBridge.request({ path, body });
-  const blank = { name: "", model: "", url: "", protocol: "", api_key: "", context_window: "32768", efforts: [], vision: false };
+  const blank = { name: "", model: "", url: "", protocol: "", api_key: "", context_window: "32768",
+    input_price: "", output_price: "", efforts: [], vision: false };
   const providers = [
     ["OpenAI", "https://api.openai.com/v1", "responses"],
     ["Anthropic", "https://api.anthropic.com/v1", "chat_completions"],
@@ -46,6 +47,7 @@ globalThis.CodeYCustomModels = globalThis.CodeYCustomModels || (() => {
       const preferenceModels = (connection?.preferenceModels || []).filter((entry) =>
         entry.source !== "api" || models?.some((model) => model.id === entry.id));
       const preferencesChanged = preferenceSlots.some((id, index) => id !== savedPreferences[index]);
+      const summaryModel = connection?.promptSummaryModel || "";
       React.useEffect(() => {
         let active = true;
         let timer;
@@ -90,6 +92,8 @@ globalThis.CodeYCustomModels = globalThis.CodeYCustomModels || (() => {
             protocol: details.protocol || "responses",
             url: details.url.endsWith(suffix) ? details.url.slice(0, -suffix.length) : details.url,
             context_window: String(details.context_window || blank.context_window),
+            input_price: details.input_price == null ? "" : String(details.input_price),
+            output_price: details.output_price == null ? "" : String(details.output_price),
             efforts: details.efforts || [], vision: details.vision === true });
           setAdding(false);
           setProvider("");
@@ -133,7 +137,9 @@ globalThis.CodeYCustomModels = globalThis.CodeYCustomModels || (() => {
       const button = (text, fn, attributes = {}) => h(Button, { type: "button", color: "secondary", onClick: fn, disabled: busy, ...attributes }, text);
       const modelForm = (adding || editing) && h("form", { className: "flex flex-col gap-3 rounded-xl border border-default p-4", onSubmit: (event) => {
           event.preventDefault();
-          const settings = { ...draft, context_window: Number(draft.context_window) };
+          const unitPrice = (value) => draft.model.trim() && value !== "" ? Number(value) : null;
+          const settings = { ...draft, context_window: Number(draft.context_window),
+            input_price: unitPrice(draft.input_price), output_price: unitPrice(draft.output_price) };
           if (editing) {
             void save("/api/custom-models/update", { id: editing, ...settings }, (updated) => {
               setModels((previous) => previous.map((item) => item.id === updated.id ? updated : item));
@@ -167,6 +173,9 @@ globalThis.CodeYCustomModels = globalThis.CodeYCustomModels || (() => {
               { required: Boolean(editing), maxLength: 240, placeholder: editing ? "" : "留空时自动获取模型列表" }),
             draft.model.trim() && field("显示名称（选填）", "name", { maxLength: 120 }),
             field("上下文长度（Token）", "context_window", { required: true, type: "number", min: 1024, max: 10000000 }),
+            draft.model.trim() && h("div", { className: "grid grid-cols-2 gap-3" },
+              field("输入价（美元 / 百万 Token）", "input_price", { type: "number", min: 0, step: "any", placeholder: "选填" }),
+              field("输出价（美元 / 百万 Token）", "output_price", { type: "number", min: 0, step: "any", placeholder: "选填" })),
             h("fieldset", { className: "flex flex-wrap gap-2" }, h("legend", { className: "mb-1" }, "支持的思考等级（选填）"),
               ...levels.map((level) => h("label", { key: level, className: "inline-flex items-center gap-1" },
                 h("input", { type: "checkbox", checked: draft.efforts.includes(level), onChange: (event) =>
@@ -181,6 +190,18 @@ globalThis.CodeYCustomModels = globalThis.CodeYCustomModels || (() => {
           h("div", null, h("h2", { className: "text-base font-semibold" }, "配置模型"),
             h("p", { className: "mt-1 text-sm text-secondary" }, "连接 API 服务后，协调器可从可用模型中按任务选择。")),
           !adding && !editing && button("连接 API 服务", () => { setSavedModel(null); setAdding(true); })),
+        h("section", { className: "flex flex-col gap-2 rounded-xl border border-default p-4" },
+          h("label", { className: "flex min-w-0 flex-col gap-2 text-sm font-semibold" }, "对话摘要模型",
+            h("select", { className: inputStyle + " font-normal", value: summaryModel, disabled: busy || !connection,
+              "aria-describedby": "codey-summary-model-description",
+              onChange: (event) => save("/api/prompt-summary-settings", { model_id: event.target.value || null }, (result) =>
+                setConnection((previous) => ({ ...previous, promptSummaryModel: result.promptSummaryModel }))) },
+            h("option", { value: "" }, "自动 · 最低已知费用"),
+            summaryModel && !preferenceModels.some((entry) => entry.id === summaryModel) &&
+              h("option", { value: summaryModel, disabled: true }, "当前不可用 · " + summaryModel),
+            ...preferenceModels.map((entry) => h("option", { key: entry.id, value: entry.id }, entry.name)))),
+          h("p", { id: "codey-summary-model-description", className: "text-xs text-secondary" },
+            "按 API 单价和可用订阅额度估算。缺少价格时优先选轻量模型。")),
         h("section", { className: "flex flex-col gap-3 rounded-xl border border-default p-4", "aria-label": "偏好设置" },
           h("div", null, h("h3", { className: "text-sm font-semibold" }, "偏好设置"),
             h("p", { id: "codey-model-preferences-description", className: "mt-1 text-sm text-secondary" },

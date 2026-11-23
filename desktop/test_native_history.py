@@ -1,7 +1,8 @@
 import io
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import json
 import os
+import sqlite3
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import tempfile
@@ -10,7 +11,7 @@ import time
 import unittest
 import uuid
 
-from runtime_supervisor import Supervisor
+from runtime_test_support import RuntimeProcess
 
 
 @unittest.skipUnless(os.environ.get("CODEY_NATIVE_TEST") == "1", "set CODEY_NATIVE_TEST=1 to run the native backend")
@@ -83,15 +84,11 @@ class NativeHistoryTests(unittest.TestCase):
                                 'model_catalog_json=' + json.dumps(str(root / "codex-rs/models-manager/models.json"))]:
                     command.extend(["-c", setting])
                 for name in ("original", "coordinator"):
-                    service = Supervisor(command, directory / name, io.BytesIO())
+                    service = RuntimeProcess(command, directory / name, io.BytesIO())
                     services.append(service)
                     cleanup.callback(service.close)
                     service.start()
-                    service.initialize_params = {"clientInfo": {"name": "codey_history_test", "version": "1"},
-                                                "capabilities": {"experimentalApi": True}}
-                    service.rpc("initialize", service.initialize_params)
-                    service.send({"method": "initialized"})
-                    service.ready, service.status = True, "running"
+                    service.initialize()
                 original, coordinator = services
 
                 def wait_for(predicate):
@@ -106,16 +103,21 @@ class NativeHistoryTests(unittest.TestCase):
                 original.rpc("thread/name/set", {"threadId": target_id, "name": "历史搜索测试"})
                 original.rpc("turn/start", {"threadId": target_id, "input": [{"type": "text", "text": "CODEY_HISTORY_BODY_NEEDLE", "text_elements": []}]})
                 wait_for(lambda: original.threads[target_id].get("status") == "completed")
-                recent = coordinator.history.search({})
+                recent = coordinator.request("/api/history/search", {})
                 self.assertIn(target_id, [entry["thread"]["id"] for entry in recent["data"]])
-                scoped = coordinator.history.search({"project": str(directory)})
+                scoped = coordinator.request("/api/history/search", {"project": str(directory)})
                 self.assertIn(target_id, [entry["thread"]["id"] for entry in scoped["data"]])
                 coordinator.rpc("project/create", {"name": "CodeYHistoryProject", "roots": [{"path": str(directory)}], "idempotencyKey": str(uuid.uuid4())})
-                named = coordinator.history.search({"project": "CodeYHistoryProject"})
+                named = coordinator.request("/api/history/search", {"project": "CodeYHistoryProject"})
                 self.assertIn(target_id, [entry["thread"]["id"] for entry in named["data"]])
-                found = coordinator.history.search({"query": "CODEY_HISTORY_BODY_NEEDLE"})
+                found = coordinator.request("/api/history/search", {"query": "CODEY_HISTORY_BODY_NEEDLE"})
+                deadline = time.monotonic() + 20
+                while not found["data"] and found.get("pending") and time.monotonic() < deadline:
+                    time.sleep(.1)
+                    found = coordinator.request("/api/history/search", {
+                        "query": "CODEY_HISTORY_BODY_NEEDLE", "cursor": found["nextCursor"]})
                 self.assertIn(target_id, [entry["thread"]["id"] for entry in found["data"]])
-                self.assertEqual(coordinator.history.read({"thread_id": target_id})["thread"]["id"], target_id)
+                self.assertEqual(coordinator.request("/api/history/read", {"thread_id": target_id})["thread"]["id"], target_id)
                 source_id = coordinator.rpc("thread/start", {"cwd": str(directory)})["thread"]["id"]
                 coordinator.rpc("turn/start", {"threadId": source_id, "input": [{"type": "text", "text": "Run the history tool workflow.", "text_elements": []}]})
                 wait_for(lambda: coordinator.threads[source_id].get("status") == "completed" and counts.get(target_id, 0) >= 2)
@@ -130,15 +132,16 @@ class NativeHistoryTests(unittest.TestCase):
                 history = original.rpc("thread/read", {"threadId": target_id, "includeTurns": True})
                 self.assertIn(message_id, json.dumps(history))
                 source_history = coordinator.rpc("thread/read", {"threadId": source_id, "includeTurns": True})
-                delivery = coordinator.history.database.execute("SELECT status,response FROM deliveries WHERE id=?", (message_id,)).fetchone()
-                self.assertEqual(delivery["status"], "delivered")
-                self.assertEqual(json.loads(delivery["response"])["model"], secondary)
+                with closing(sqlite3.connect(coordinator.directory / "history.sqlite3")) as db:
+                    status, response = db.execute("SELECT status,response FROM deliveries WHERE id=?", (message_id,)).fetchone()
+                self.assertEqual(status, "delivered")
+                self.assertEqual(json.loads(response)["model"], secondary)
                 self.assertNotIn("History request failed", json.dumps(source_history))
                 self.assertNotIn("Historical conversation tools require", json.dumps(source_history))
                 original.rpc("thread/archive", {"threadId": target_id})
-                archived = coordinator.history.search({"query": "历史搜索测试", "archived": True})
+                archived = coordinator.request("/api/history/search", {"query": "历史搜索测试", "archived": True})
                 self.assertIn(target_id, [entry["thread"]["id"] for entry in archived["data"]])
-                cold = coordinator.history.send({"thread_id": target_id, "id": str(uuid.uuid4()), "text": "CODEY_ARCHIVED_RESUME"})
+                cold = coordinator.request("/api/history/send", {"thread_id": target_id, "id": str(uuid.uuid4()), "text": "CODEY_ARCHIVED_RESUME"})
                 self.assertEqual(cold["status"], "delivered")
                 wait_for(lambda: coordinator.threads.get(target_id, {}).get("status") == "completed")
         finally:
