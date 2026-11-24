@@ -3,6 +3,7 @@ import DOMPurify from "dompurify";
 import type { MediaPreview } from "../types/protocol";
 import { useI18n } from "../i18n";
 import { desktopBridge } from "../lib/ipc";
+import { v1Api } from "../lib/v1Client";
 import { basename, cn, formatBytes, isSvgPath } from "../lib/format";
 import { highlightCode } from "../lib/highlight";
 import {
@@ -20,7 +21,8 @@ import {
 } from "./Icons";
 
 export interface ArtifactPreviewModalProps {
-  preview: MediaPreview | null;
+  preview: (MediaPreview & { file_id?: string }) | null;
+  workspacePath?: string;
   onClose: () => void;
 }
 
@@ -50,6 +52,7 @@ function inferCodeLanguage(preview: MediaPreview): string {
 
 export function ArtifactPreviewModal({
   preview,
+  workspacePath,
   onClose,
 }: ArtifactPreviewModalProps) {
   const { t } = useI18n();
@@ -64,7 +67,7 @@ export function ArtifactPreviewModal({
     setBusyAction(null);
     setCopied(false);
     setZoomed(false);
-  }, [preview?.path, preview?.name, preview?.image_url]);
+  }, [preview?.file_id, preview?.path, preview?.name, preview?.image_url]);
 
   // Escape key closes modal
   useEffect(() => {
@@ -93,18 +96,22 @@ export function ArtifactPreviewModal({
 
   const handleOpenPath = useCallback(
     async (revealOnly: boolean) => {
-      if (!preview?.path || busyAction) return;
+      if ((!preview?.file_id && !preview?.path) || busyAction) return;
       setBusyAction(revealOnly ? "reveal" : "open");
       setActionError("");
       try {
-        await desktopBridge.openPathSafe(preview.path, revealOnly);
+        if (preview.file_id) {
+          await v1Api.openFile(preview.file_id, revealOnly, workspacePath);
+        } else if (preview.path) {
+          await desktopBridge.openPathSafe(preview.path, revealOnly);
+        }
       } catch (err) {
         setActionError(errorMessage(err));
       } finally {
         setBusyAction(null);
       }
     },
-    [preview?.path, busyAction]
+    [preview?.file_id, preview?.path, workspacePath, busyAction]
   );
 
   const handleCopyText = useCallback(async () => {
@@ -277,7 +284,7 @@ export function ArtifactPreviewModal({
           </div>
 
           <div className="cy-artifact-footer-actions">
-            {preview.path && (
+            {(preview.file_id || preview.path) && (
               <>
                 <button
                   type="button"

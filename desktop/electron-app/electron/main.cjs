@@ -32,6 +32,12 @@ const {
   abortRequest,
   abortAllRequests,
   ensureBackend,
+  shutdownBackend,
+  v1Request,
+  v1RequestBinary,
+  getBackendCapabilities,
+  startEventStream,
+  stopEventStream,
 } = require("./coordinatorClient.cjs");
 const {
   ALLOWED_NATIVE_RPC_METHODS,
@@ -171,6 +177,59 @@ const WINDOWS_RESERVED_DEVICE_RE =
 
 const MAX_AGENT_ROLE_BYTES = 512 * 1024;
 const MAX_MARKDOWN_SAVE_BYTES = 32 * 1024 * 1024;
+const V1_MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
+const V1_TEXT_PREVIEW_MAX_BYTES = 256 * 1024;
+const V1_TEXT_MEDIA_TYPES = new Set([
+  "application/json",
+  "application/xml",
+  "application/javascript",
+  "application/toml",
+  "application/yaml",
+  "application/x-yaml",
+  "image/svg+xml",
+]);
+const V1_TEXT_EXTENSIONS = new Set([
+  ".txt",
+  ".md",
+  ".markdown",
+  ".json",
+  ".svg",
+  ".toml",
+  ".yaml",
+  ".yml",
+  ".xml",
+  ".csv",
+  ".tsv",
+  ".html",
+  ".htm",
+  ".css",
+  ".js",
+  ".jsx",
+  ".ts",
+  ".tsx",
+  ".mjs",
+  ".cjs",
+  ".rs",
+  ".py",
+  ".go",
+  ".java",
+  ".c",
+  ".h",
+  ".cpp",
+  ".hpp",
+  ".cs",
+  ".sh",
+  ".ps1",
+  ".sql",
+  ".log",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".env",
+  ".lock",
+  ".diff",
+  ".patch",
+]);
 const SAFE_AGENT_ROLE_FILENAME_RE = /^[a-zA-Z0-9_-]{1,64}\.toml$/;
 const ALLOWED_NOTIFICATION_PAGES = new Set([
   "codey",
@@ -197,6 +256,8 @@ let tray = null;
 let ipcRegistered = false;
 let nativeEventsWired = false;
 let isQuitting = false;
+let backendShutdownDone = false;
+let backendShutdownInFlight = false;
 let desktopPreferences = {
   closeToTray: true,
   notificationsEnabled: true,
@@ -2654,6 +2715,324 @@ function registerIpcHandlers() {
         : { checkFailover: false }
     );
   });
+
+  // CodeY Rust v1 Backend IPC Handlers
+  ipcMain.handle("codey:v1-request", async (event, req) => {
+    assertTrustedSender(event);
+    if (
+      !req ||
+      typeof req !== "object" ||
+      typeof req.method !== "string" ||
+      typeof req.path !== "string"
+    ) {
+      throw new Error("Invalid CodeY v1 request");
+    }
+    const opts =
+      req.options && typeof req.options === "object" ? req.options : {};
+    const cleanOptions = {
+      requestId:
+        typeof opts.requestId === "string" && opts.requestId.length > 0
+          ? opts.requestId
+          : undefined,
+      timeout:
+        typeof opts.timeout === "number" &&
+        Number.isFinite(opts.timeout) &&
+        opts.timeout > 0
+          ? opts.timeout
+          : undefined,
+    };
+    return v1Request(req.method, req.path, req.body, cleanOptions);
+  });
+
+  ipcMain.handle("codey:v1-capabilities", async (event) => {
+    assertTrustedSender(event);
+    return getBackendCapabilities();
+  });
+
+  ipcMain.handle("codey:v1-file-content", async (event, fileId) => {
+    assertTrustedSender(event);
+    return handleV1FileContent(fileId);
+  });
+
+  ipcMain.handle("codey:v1-open-file", async (event, opts) => {
+    assertTrustedSender(event);
+    return handleV1OpenFile(opts);
+  });
+
+  ipcMain.handle("codey:v1-upload-local-file", async (event, payload) => {
+    assertTrustedSender(event);
+    return handleV1UploadLocalFile(payload);
+  });
+
+  ipcMain.handle("codey:v1-stream-start", async (event, afterSeq) => {
+    assertTrustedSender(event);
+    const cursor =
+      typeof afterSeq === "number" && Number.isFinite(afterSeq) && afterSeq > 0
+        ? Math.floor(afterSeq)
+        : 0;
+    return startEventStream({
+      afterSeq: cursor,
+      onEvent: (ev) => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        mainWindow.webContents.send("codey:v1-event", ev);
+      },
+      onStatus: (status) => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        mainWindow.webContents.send("codey:v1-stream-status", status);
+      },
+    });
+  });
+
+  ipcMain.handle("codey:v1-stream-stop", async (event) => {
+    assertTrustedSender(event);
+    stopEventStream();
+    return { ok: true };
+  });
+
+  ipcMain.handle("codey:v1-mcp-oauth-start", async (event, serverId) => {
+    assertTrustedSender(event);
+    return handleV1McpOAuthStart(serverId);
+  });
+
+  ipcMain.handle("codey:pick-single-file", async (event, options) => {
+    assertTrustedSender(event);
+    return handlePickSingleFile(options);
+  });
+}
+
+function assertValidV1OpaqueId(raw, label) {
+  if (typeof raw !== "string") {
+    throw new Error(`Invalid ${label}`);
+  }
+  const trimmed = raw.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed.length > 256 ||
+    trimmed.includes("\0") ||
+    trimmed.includes("/") ||
+    trimmed.includes("\\") ||
+    trimmed.includes("?") ||
+    trimmed.includes("#") ||
+    trimmed === "." ||
+    trimmed === ".."
+  ) {
+    throw new Error(`Invalid ${label}`);
+  }
+  return trimmed;
+}
+
+function isV1TextPreviewable(baseMime, fileName) {
+  if (baseMime.startsWith("text/") || V1_TEXT_MEDIA_TYPES.has(baseMime)) {
+    return true;
+  }
+  const ext =
+    typeof fileName === "string" ? path.extname(fileName).toLowerCase() : "";
+  return ext.length > 0 && V1_TEXT_EXTENSIONS.has(ext);
+}
+
+function sanitizeV1CacheSegment(raw, fallback) {
+  const cleaned =
+    typeof raw === "string"
+      ? raw.replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 128)
+      : "";
+  if (
+    !cleaned ||
+    cleaned === "." ||
+    cleaned === ".." ||
+    WINDOWS_RESERVED_DEVICE_RE.test(cleaned)
+  ) {
+    return fallback;
+  }
+  return cleaned;
+}
+
+async function handleV1FileContent(fileId) {
+  const safeId = assertValidV1OpaqueId(fileId, "fileId");
+  const encodedId = encodeURIComponent(safeId);
+  const file = await v1Request("GET", `/files/${encodedId}`);
+  const { buffer, contentType } = await v1RequestBinary(
+    `/files/${encodedId}/content`
+  );
+  const base64 = buffer.toString("base64");
+  const rawMime =
+    (file && typeof file.media_type === "string" && file.media_type) ||
+    contentType ||
+    "application/octet-stream";
+  const baseMime = rawMime.split(";")[0].trim().toLowerCase();
+
+  /** @type {{ file: unknown; base64: string; dataUrl?: string; text?: string; truncated?: boolean }} */
+  const result = { file, base64 };
+  if (baseMime.startsWith("image/") && /^[a-z0-9.+_-]+\/[a-z0-9.+_-]+$/i.test(baseMime)) {
+    result.dataUrl = `data:${baseMime};base64,${base64}`;
+  }
+  if (isV1TextPreviewable(baseMime, file?.name || "")) {
+    if (buffer.length <= V1_TEXT_PREVIEW_MAX_BYTES) {
+      result.text = buffer.toString("utf8");
+      result.truncated = false;
+    } else {
+      result.text = buffer.subarray(0, V1_TEXT_PREVIEW_MAX_BYTES).toString("utf8");
+      result.truncated = true;
+    }
+  }
+  return result;
+}
+
+async function handleV1OpenFile(opts) {
+  if (!opts || typeof opts !== "object") {
+    throw new Error("Invalid file open request");
+  }
+  const safeId = assertValidV1OpaqueId(opts.fileId, "fileId");
+  const encodedId = encodeURIComponent(safeId);
+  const reveal = Boolean(opts.reveal);
+  const file = await v1Request("GET", `/files/${encodedId}`);
+
+  if (
+    file &&
+    typeof file.workspace_path === "string" &&
+    file.workspace_path.trim().length > 0 &&
+    typeof opts.workspaceRoot === "string" &&
+    opts.workspaceRoot.trim().length > 0
+  ) {
+    const relWorkspacePath = file.workspace_path.trim();
+    if (relWorkspacePath.includes("\0") || path.isAbsolute(relWorkspacePath)) {
+      throw new Error("Invalid workspace file path");
+    }
+    const realRoot = await resolveExistingLocalDir(opts.workspaceRoot);
+    const resolvedTarget = path.resolve(realRoot, relWorkspacePath);
+    if (!isPathInsideDir(resolvedTarget, realRoot)) {
+      throw new Error("Workspace file escapes project root");
+    }
+    const realTarget = await fs.promises.realpath(resolvedTarget);
+    if (!isPathInsideDir(realTarget, realRoot)) {
+      throw new Error("Workspace file symlink escapes project root");
+    }
+    const openRes = await safeOpenLocalPath(realTarget, reveal);
+    return { ...openRes, path: realTarget };
+  }
+
+  const { buffer } = await v1RequestBinary(`/files/${encodedId}/content`);
+  const cacheRoot = path.join(os.tmpdir(), "codey-v1-files");
+  const cacheId = sanitizeV1CacheSegment(file?.id || safeId, "file");
+  const cacheName = sanitizeSaveFileName(
+    path.basename(typeof file?.name === "string" ? file.name : "attachment"),
+    "attachment"
+  );
+  const fileDir = path.join(cacheRoot, cacheId);
+  const cachePath = path.join(fileDir, cacheName);
+  if (!isPathInsideDir(cachePath, cacheRoot)) {
+    throw new Error("Cached file path escaped temp directory");
+  }
+  await fs.promises.mkdir(fileDir, { recursive: true });
+  await fs.promises.writeFile(cachePath, buffer);
+  const openRes = await safeOpenLocalPath(cachePath, reveal);
+  return { ...openRes, path: cachePath };
+}
+
+async function handleV1UploadLocalFile(payload) {
+  if (!payload || typeof payload !== "object") {
+    throw new Error("Invalid file upload payload");
+  }
+  const chatId = assertValidV1OpaqueId(payload.chatId, "chatId");
+  const safeInput = assertSafeLocalPathString(payload.filePath);
+  const realPath = await fs.promises.realpath(path.resolve(safeInput));
+  assertSafeLocalPathString(realPath);
+
+  const stat = await fs.promises.stat(realPath);
+  if (!stat.isFile()) {
+    throw new Error("Selected upload path is not a regular file");
+  }
+  if (stat.size > V1_MAX_UPLOAD_BYTES) {
+    throw new Error("Selected file exceeds 16 MiB upload limit");
+  }
+
+  const buffer = await fs.promises.readFile(realPath);
+  const data_base64 = buffer.toString("base64");
+  return v1Request("POST", `/chats/${encodeURIComponent(chatId)}/files`, {
+    name: path.basename(realPath),
+    data_base64,
+  });
+}
+
+async function handleV1McpOAuthStart(serverId) {
+  const safeServerId = assertValidV1OpaqueId(serverId, "serverId");
+  const res = await v1Request(
+    "POST",
+    `/extensions/mcp_servers/${encodeURIComponent(safeServerId)}/oauth/start`
+  );
+  const rawUrl =
+    res && typeof res === "object" && typeof res.authorization_url === "string"
+      ? res.authorization_url
+      : "";
+  if (!rawUrl || rawUrl.length > 8192) {
+    throw new Error("Invalid MCP OAuth authorization URL");
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid MCP OAuth authorization URL");
+  }
+
+  const isAllowedProtocol =
+    parsed.protocol === "https:" ||
+    (parsed.protocol === "http:" && parsed.hostname === "127.0.0.1");
+  if (!isAllowedProtocol || parsed.username !== "" || parsed.password !== "") {
+    throw new Error("Refused to open untrusted MCP OAuth authorization URL");
+  }
+
+  await shell.openExternal(parsed.href);
+  return {
+    ok: true,
+    ...(typeof res.expires_at === "number" ? { expires_at: res.expires_at } : {}),
+  };
+}
+
+async function handlePickSingleFile(options) {
+  /** @type {import("electron").OpenDialogOptions} */
+  const dialogOptions = {
+    properties: ["openFile"],
+  };
+  if (options && typeof options === "object") {
+    if (typeof options.title === "string" && options.title.trim().length > 0) {
+      dialogOptions.title = options.title.trim().slice(0, 120);
+    }
+    if (Array.isArray(options.filters)) {
+      const cleanFilters = [];
+      for (const item of options.filters.slice(0, 20)) {
+        if (!item || typeof item !== "object") continue;
+        const name =
+          typeof item.name === "string" && item.name.trim().length > 0
+            ? item.name.trim().slice(0, 80)
+            : "Files";
+        const extensions = Array.isArray(item.extensions)
+          ? item.extensions
+              .filter(
+                (ext) =>
+                  typeof ext === "string" && /^[a-zA-Z0-9*]{1,16}$/.test(ext)
+              )
+              .slice(0, 32)
+          : [];
+        if (extensions.length > 0) {
+          cleanFilters.push({ name, extensions });
+        }
+      }
+      if (cleanFilters.length > 0) {
+        dialogOptions.filters = cleanFilters;
+      }
+    }
+  }
+
+  const result = await dialog.showOpenDialog(mainWindow, dialogOptions);
+  if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+    return { canceled: true };
+  }
+  const selected = result.filePaths[0];
+  return {
+    canceled: false,
+    path: selected,
+    name: path.basename(selected),
+  };
 }
 
 function createMainWindow() {
@@ -2884,8 +3263,9 @@ if (!gotSingleInstanceLock) {
     });
   });
 
-  app.on("before-quit", () => {
+  app.on("before-quit", (event) => {
     isQuitting = true;
+    stopEventStream();
     abortAllRequests();
     clearLoginExpiryTimer();
     clearLoginPollTimer();
@@ -2900,6 +3280,18 @@ if (!gotSingleInstanceLock) {
       tray = null;
     }
     void nativeAppServerClient.shutdown();
+    if (!backendShutdownDone) {
+      event.preventDefault();
+      if (!backendShutdownInFlight) {
+        backendShutdownInFlight = true;
+        void shutdownBackend()
+          .catch(() => {})
+          .finally(() => {
+            backendShutdownDone = true;
+            app.quit();
+          });
+      }
+    }
   });
 
   app.on("window-all-closed", () => {

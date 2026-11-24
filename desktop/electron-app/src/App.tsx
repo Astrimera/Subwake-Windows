@@ -6,30 +6,61 @@ import type {
   CoordinatorState,
   LocalProject,
   MediaPreview,
-  ModelConnections,
   NativeBackendStatus,
-  NativeProject,
   NativeSkillMetadata,
   NewChatTarget,
   PermissionSelection,
   ResolvedTheme,
+  SessionEvent,
   SessionSummary,
-  SessionsResponse,
   SvgDocumentRef,
   TaskIntensity,
   ThemePreference,
   UiScale,
+  V1Approval,
+  V1Capabilities,
+  V1ChatListRow,
+  V1ChatSettings,
+  V1Event,
+  V1ExtensionsCatalog,
+  V1File,
+  V1InputReceipt,
+  V1Message,
+  V1Model,
+  V1ModelCapabilities,
+  V1Project,
+  V1Role,
+  V1Run,
+  V1StreamStatusPayload,
+  V1SummarySettings,
+  V1Task,
+  V1UncertainCall,
   WindowStateInfo,
 } from "./types/protocol";
 import { useI18n } from "./i18n";
 import {
-  apiRequest,
   desktopBridge,
   hasDesktopBridge,
   makeRequestId,
   nativeRpc,
 } from "./lib/ipc";
-import { basename, cn, isSvgPath, mergeCoordinatorState, normalizePath } from "./lib/format";
+import { hasV1Feature, v1Api } from "./lib/v1Client";
+import {
+  buildV1ConversationMessages,
+  classifyFileKind,
+  defaultV1ChatSettings,
+  isV1RunActive,
+  legacyPermissionsToV1,
+  mapV1ApprovalToPendingRequest,
+  mapV1ChatToSessionSummary,
+  mapV1ModelsToConnections,
+  mapV1ModelsToNativeList,
+  mapV1ProjectToLocal,
+  mapV1RunsToAgents,
+  mapV1TaskToAgentTask,
+  type StreamingDeltaState,
+} from "./lib/v1Adapters";
+import { basename, cn, isSvgPath, normalizePath } from "./lib/format";
 import { TitleBar } from "./components/TitleBar";
 import { NavRail } from "./components/NavRail";
 import { Sidebar } from "./components/Sidebar";
@@ -135,19 +166,19 @@ function resolveTheme(pref: ThemePreference): ResolvedTheme {
   return "dark";
 }
 
-function buildSandboxPolicy(mode: PermissionSelection["sandboxMode"]): Record<string, unknown> {
-  if (mode === "readOnly") return { type: "readOnly" };
-  if (mode === "dangerFullAccess") return { type: "dangerFullAccess" };
-  return { type: "workspaceWrite" };
+function stripDataUrlBase64(dataUrl: string): string {
+  const idx = dataUrl.indexOf(",");
+  return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
 }
 
-function isAbortError(error: unknown): boolean {
-  if (!error) return false;
-  if (error instanceof DOMException && error.name === "AbortError") return true;
-  if (error instanceof Error) {
-    return error.name === "AbortError" || /aborted/i.test(error.message);
-  }
-  return false;
+function formatEventText(ev: V1Event): string {
+  const data = ev.data || {};
+  if (typeof data.state === "string") return `${ev.kind} · ${data.state}`;
+  if (typeof data.model_id === "string") return `${ev.kind} · ${data.model_id}`;
+  if (typeof data.name === "string") return `${ev.kind} · ${data.name}`;
+  if (typeof data.decision === "string") return `${ev.kind} · ${data.decision}`;
+  if (typeof data.kind === "string") return `${ev.kind} · ${data.kind}`;
+  return ev.kind;
 }
 
 export function App() {
@@ -169,7 +200,7 @@ export function App() {
     return stored === "compact" || stored === "relaxed" ? stored : "default";
   });
 
-  // Layout & Navigation state (Keep-Alive visited pages + Resizable panes)
+  // Layout & Navigation state
   const [activePage, setActivePage] = useState<AppPageId>(() => {
     const stored = readStringStorage(LS_PAGE, "codey") as AppPageId;
     return VALID_PAGES.has(stored) ? stored : "codey";
@@ -186,6 +217,19 @@ export function App() {
     return Number.isFinite(n) && n >= 280 && n <= 620 ? n : DEFAULT_INSPECTOR_W;
   });
   const [draggingHandle, setDraggingHandle] = useState<"sidebar" | "inspector" | null>(null);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
+    readStorage<boolean>(LS_SIDEBAR, true)
+  );
+  const [asideMode, setAsideMode] = useState<AsideMode>(() => {
+    const stored = readStringStorage(LS_ASIDE, "normal");
+    return stored === "collapsed" || stored === "expanded" ? stored : "normal";
+  });
+  const [windowState, setWindowState] = useState<WindowStateInfo>({
+    maximized: false,
+    platform: "win32",
+  });
+
+  // Optional legacy Codex native status (never auto-started for CodeY operations)
   const [nativeStatus, setNativeStatus] = useState<NativeBackendStatus>({
     state: "stopped",
     pid: null,
@@ -204,27 +248,50 @@ export function App() {
     id: string;
     nonce: number;
   } | null>(null);
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
-    readStorage<boolean>(LS_SIDEBAR, true)
-  );
-  const [asideMode, setAsideMode] = useState<AsideMode>(() => {
-    const stored = readStringStorage(LS_ASIDE, "normal");
-    return stored === "collapsed" || stored === "expanded" ? stored : "normal";
-  });
-  const [windowState, setWindowState] = useState<WindowStateInfo>({
-    maximized: false,
-    platform: "win32",
-  });
 
-  // Backend readiness & connections
+  // Rust v1 Backend Readiness & Normalized Caches
   const [backendReady, setBackendReady] = useState<boolean>(false);
   const [backendBooting, setBackendBooting] = useState<boolean>(true);
   const [backendError, setBackendError] = useState<string>("");
-  const [connections, setConnections] = useState<ModelConnections | null>(null);
-  const [projects, setProjects] = useState<LocalProject[]>([]);
+  const [sseStatus, setSseStatus] = useState<V1StreamStatusPayload>({ state: "disconnected" });
+  const [v1Capabilities, setV1Capabilities] = useState<V1Capabilities | null>(null);
+  const [topChatId, setTopChatId] = useState<string>("top");
+  const [v1Projects, setV1Projects] = useState<V1Project[]>([]);
+  const [v1Chats, setV1Chats] = useState<V1ChatListRow[]>([]);
+  const [v1Runs, setV1Runs] = useState<V1Run[]>([]);
+  const [v1Tasks, setV1Tasks] = useState<V1Task[]>([]);
+  const [v1Approvals, setV1Approvals] = useState<V1Approval[]>([]);
+  const [v1Models, setV1Models] = useState<V1Model[]>([]);
+  const [v1CapabilitiesByModel, setV1CapabilitiesByModel] = useState<
+    Record<string, V1ModelCapabilities>
+  >({});
+  const [v1SummarySettings, setV1SummarySettings] = useState<V1SummarySettings | null>(null);
+  const [v1Extensions, setV1Extensions] = useState<V1ExtensionsCatalog | null>(null);
+  const [v1Roles, setV1Roles] = useState<V1Role[]>([]);
 
-  // Sessions & active chat state
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  // Per-chat caches (messages, input receipts, files, streaming deltas, recovery calls, recent events)
+  const [messagesByChat, setMessagesByChat] = useState<Record<string, V1Message[]>>({});
+  const [inputsByChat, setInputsByChat] = useState<Record<string, V1InputReceipt[]>>({});
+  const [filesById, setFilesById] = useState<Record<string, V1File>>({});
+  const [streamingDeltasByRun, setStreamingDeltasByRun] = useState<
+    Record<string, StreamingDeltaState>
+  >({});
+  const [recoveryCallsByRun, setRecoveryCallsByRun] = useState<Record<string, V1UncertainCall[]>>(
+    {}
+  );
+  const [recentEvents, setRecentEvents] = useState<SessionEvent[]>([]);
+
+  // Refresh nonces driven by SSE events
+  const [summaryRefreshNonce, setSummaryRefreshNonce] = useState<number>(0);
+  const [extensionsRefreshNonce, setExtensionsRefreshNonce] = useState<number>(0);
+  const [rolesRefreshNonce, setRolesRefreshNonce] = useState<number>(0);
+  const [v1OAuthEvent, setV1OAuthEvent] = useState<{
+    serverId: string;
+    status: string;
+    nonce: number;
+  } | null>(null);
+
+  // Selection & draft state
   const [sidebarError, setSidebarError] = useState<string>("");
   const [selectedSessionId, setSelectedSessionId] = useState<string | null>(() => {
     const raw = readStringStorage(LS_SESSION, "");
@@ -237,7 +304,7 @@ export function App() {
   const [newTarget, setNewTarget] = useState<NewChatTarget | null>(() =>
     readStorage<NewChatTarget | null>(LS_TARGET, { kind: "loose" })
   );
-  const [coordState, setCoordState] = useState<CoordinatorState | null>(null);
+  const [draftSettings, setDraftSettings] = useState<V1ChatSettings>(defaultV1ChatSettings);
   const [pollError, setPollError] = useState<string>("");
   const [operationError, setOperationError] = useState<string>("");
 
@@ -247,16 +314,13 @@ export function App() {
   const [modelsOpen, setModelsOpen] = useState<boolean>(false);
   const [modelsInitialAdding, setModelsInitialAdding] = useState<boolean>(false);
   const [modelsEditId, setModelsEditId] = useState<string | null>(null);
-  const [installedPlugins, setInstalledPlugins] = useState<
-    Array<{ id: string; name: string; displayName?: string }>
-  >([]);
   const [summarySessionId, setSummarySessionId] = useState<string | null>(null);
-  const [summaryRequesting, setSummaryRequesting] = useState<boolean>(false);
-  const [summaryError, setSummaryError] = useState<string>("");
   const [renameSession, setRenameSession] = useState<SessionSummary | null>(null);
   const [renameSaving, setRenameSaving] = useState<boolean>(false);
   const [renameError, setRenameError] = useState<string>("");
-  const [artifactPreview, setArtifactPreview] = useState<MediaPreview | null>(null);
+  const [artifactPreview, setArtifactPreview] = useState<(MediaPreview & { file_id?: string }) | null>(
+    null
+  );
   const [svgDocument, setSvgDocument] = useState<SvgDocumentRef | null>(null);
 
   // Toasts
@@ -280,7 +344,23 @@ export function App() {
     [pushToast]
   );
 
-  // Persist active page & mark page as mounted (Keep-Alive)
+  const dismissToast = useCallback((id: string) => {
+    const timer = toastTimers.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimers.current.delete(id);
+    }
+    setToasts((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      for (const timer of toastTimers.current.values()) clearTimeout(timer);
+      toastTimers.current.clear();
+    };
+  }, []);
+
+  // Persist active page & Keep-Alive mount
   useEffect(() => {
     setMountedPages((prev) => {
       if (prev.has(activePage)) return prev;
@@ -295,13 +375,28 @@ export function App() {
     }
   }, [activePage]);
 
-  // Apply UI font scale & chat message density tokens
+  // Apply theme, UI scale & chat density
   useEffect(() => {
-    if (uiScale === "default") {
-      delete document.documentElement.dataset.scale;
-    } else {
-      document.documentElement.dataset.scale = uiScale;
+    const apply = () => {
+      const next = resolveTheme(themePref);
+      setResolvedTheme(next);
+      document.documentElement.dataset.theme = next;
+    };
+    apply();
+    try {
+      localStorage.setItem(LS_THEME, themePref);
+    } catch {
+      // ignore
     }
+    if (themePref !== "system" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: light)");
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [themePref]);
+
+  useEffect(() => {
+    if (uiScale === "default") delete document.documentElement.dataset.scale;
+    else document.documentElement.dataset.scale = uiScale;
     try {
       localStorage.setItem(LS_UI_SCALE, uiScale);
     } catch {
@@ -310,11 +405,8 @@ export function App() {
   }, [uiScale]);
 
   useEffect(() => {
-    if (chatDensity === "default") {
-      delete document.documentElement.dataset.density;
-    } else {
-      document.documentElement.dataset.density = chatDensity;
-    }
+    if (chatDensity === "default") delete document.documentElement.dataset.density;
+    else document.documentElement.dataset.density = chatDensity;
     try {
       localStorage.setItem(LS_CHAT_DENSITY, chatDensity);
     } catch {
@@ -367,6 +459,45 @@ export function App() {
     [sidebarWidth, inspectorWidth]
   );
 
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarOpen((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(LS_SIDEBAR, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleChangeAsideMode = useCallback((mode: AsideMode) => {
+    setAsideMode(mode);
+    try {
+      localStorage.setItem(LS_ASIDE, mode);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Persist selection & draft target
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_SESSION, isNewDraft ? "new" : selectedSessionId || "");
+    } catch {
+      // ignore
+    }
+  }, [selectedSessionId, isNewDraft]);
+
+  useEffect(() => {
+    if (!newTarget) return;
+    try {
+      localStorage.setItem(LS_TARGET, JSON.stringify(newTarget));
+    } catch {
+      // ignore
+    }
+  }, [newTarget]);
+
   // Automations running badge subscription
   useEffect(() => {
     if (!bridgeAvailable) return;
@@ -410,9 +541,7 @@ export function App() {
     });
   }, [bridgeAvailable]);
 
-  // Native Codex app-server status & approval badge subscription
-  const createProjectRef = useRef<(() => Promise<void>) | null>(null);
-  const refreshConnectionsRef = useRef<(() => Promise<void>) | null>(null);
+  // Optional native Codex status subscription (ONLY lazy on Codex page; never started for CodeY!)
   const pendingApprovalIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!bridgeAvailable) return;
@@ -429,21 +558,6 @@ export function App() {
       } else if (ev.kind === "serverRequest" && ev.requestId !== undefined) {
         pendingApprovalIdsRef.current.add(String(ev.requestId));
         setPendingNativeApprovals(pendingApprovalIdsRef.current.size);
-        if (!document.hasFocus() || document.hidden) {
-          const reqThreadId =
-            ev.params && typeof ev.params.threadId === "string"
-              ? ev.params.threadId
-              : undefined;
-          void desktopBridge
-            .sendNotification({
-              title: t("notifications.approvalTitle"),
-              body: t("notifications.approvalBody", { title: "Codex" }),
-              threadId: reqThreadId,
-              page: "codex",
-              urgent: true,
-            })
-            .catch(() => {});
-        }
       } else if (
         ev.kind === "notification" &&
         ev.method === "serverRequest/resolved" &&
@@ -452,8 +566,6 @@ export function App() {
       ) {
         pendingApprovalIdsRef.current.delete(String(ev.params.requestId));
         setPendingNativeApprovals(pendingApprovalIdsRef.current.size);
-      } else if (ev.kind === "notification" && ev.method === "account/updated") {
-        void refreshConnectionsRef.current?.();
       }
     });
     return () => {
@@ -461,44 +573,6 @@ export function App() {
       offNative();
     };
   }, [bridgeAvailable]);
-
-  // Fetch installed plugins list lazily once native engine is ready (for per-turn Composer plugin toggles)
-  useEffect(() => {
-    if (!bridgeAvailable || nativeStatus.state !== "ready") return;
-    let active = true;
-    void nativeRpc<{
-      marketplaces?: Array<{
-        plugins?: Array<{
-          id: string;
-          name: string;
-          installed?: boolean;
-          enabled?: boolean;
-          interface?: { displayName?: string | null } | null;
-        }>;
-      }>;
-    }>("plugin/installed", {})
-      .then((res) => {
-        if (!active) return;
-        const list: Array<{ id: string; name: string; displayName?: string }> = [];
-        const seen = new Set<string>();
-        for (const mp of res?.marketplaces || []) {
-          for (const p of mp.plugins || []) {
-            if (!p.id || seen.has(p.id)) continue;
-            seen.add(p.id);
-            list.push({
-              id: p.id,
-              name: p.name,
-              displayName: p.interface?.displayName || undefined,
-            });
-          }
-        }
-        setInstalledPlugins(list);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [bridgeAvailable, nativeStatus.state]);
 
   const handleReconnectNative = useCallback(() => {
     if (!bridgeAvailable) return;
@@ -515,93 +589,8 @@ export function App() {
       });
   }, [bridgeAvailable, pushToast]);
 
-  // Warm up native Codex app-server lazily when user enters native-backed pages or once backend is ready
-  const nativeBootTriggeredRef = useRef(false);
-  useEffect(() => {
-    if (!bridgeAvailable || !backendReady) return;
-    if (nativeBootTriggeredRef.current) return;
-    nativeBootTriggeredRef.current = true;
-    void nativeRpc("account/read", { refreshToken: false }, { timeout: 12000 }).catch(() => {
-      // Status updates arrive via onNativeEvent
-    });
-  }, [bridgeAvailable, backendReady]);
-
-  const dismissToast = useCallback((id: string) => {
-    const timer = toastTimers.current.get(id);
-    if (timer) {
-      clearTimeout(timer);
-      toastTimers.current.delete(id);
-    }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      for (const timer of toastTimers.current.values()) clearTimeout(timer);
-      toastTimers.current.clear();
-    };
-  }, []);
-
-  // Theme application
-  useEffect(() => {
-    const apply = () => {
-      const next = resolveTheme(themePref);
-      setResolvedTheme(next);
-      document.documentElement.dataset.theme = next;
-    };
-    apply();
-    try {
-      localStorage.setItem(LS_THEME, themePref);
-    } catch {
-      // ignore
-    }
-    if (themePref !== "system" || !window.matchMedia) return;
-    const mq = window.matchMedia("(prefers-color-scheme: light)");
-    mq.addEventListener("change", apply);
-    return () => mq.removeEventListener("change", apply);
-  }, [themePref]);
-
-  // Persist sidebar & aside preferences
-  const handleToggleSidebar = useCallback(() => {
-    setSidebarOpen((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem(LS_SIDEBAR, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      return next;
-    });
-  }, []);
-
-  const handleChangeAsideMode = useCallback((mode: AsideMode) => {
-    setAsideMode(mode);
-    try {
-      localStorage.setItem(LS_ASIDE, mode);
-    } catch {
-      // ignore
-    }
-  }, []);
-
-  // Persist selection & draft target
-  useEffect(() => {
-    try {
-      localStorage.setItem(LS_SESSION, isNewDraft ? "new" : selectedSessionId || "");
-    } catch {
-      // ignore
-    }
-  }, [selectedSessionId, isNewDraft]);
-
-  useEffect(() => {
-    if (!newTarget) return;
-    try {
-      localStorage.setItem(LS_TARGET, JSON.stringify(newTarget));
-    } catch {
-      // ignore
-    }
-  }, [newTarget]);
-
   // Window state & native Electron menu subscriptions
+  const createProjectRef = useRef<(() => Promise<void>) | null>(null);
   useEffect(() => {
     if (!bridgeAvailable) return;
     let active = true;
@@ -655,55 +644,160 @@ export function App() {
     };
   }, [bridgeAvailable, handleToggleSidebar]);
 
-  // Load saved local projects and sync with native Codex project/list when available
-  useEffect(() => {
-    if (!bridgeAvailable) return;
-    void desktopBridge
-      .listProjects()
-      .then((list) => setProjects(Array.isArray(list) ? list : []))
-      .catch(() => {});
-  }, [bridgeAvailable]);
+  /* ============================================================================
+   * Rust v1 Backend Bootstrap, Snapshot Sync & SSE Event Engine
+   * ========================================================================== */
 
-  const syncedNativeProjectsRef = useRef(false);
-  useEffect(() => {
-    if (!bridgeAvailable || nativeStatus.state !== "ready" || syncedNativeProjectsRef.current) {
-      return;
+  const lastSeqRef = useRef<number>(0);
+  const activeChatIdRef = useRef<string | null>(null);
+  const v1CapabilitiesRef = useRef<V1Capabilities | null>(null);
+  v1CapabilitiesRef.current = v1Capabilities;
+
+  const loadModelCapabilities = useCallback(
+    async (models: V1Model[], caps: V1Capabilities | null) => {
+      if (!models.length) {
+        setV1CapabilitiesByModel({});
+        return;
+      }
+      if (caps && !hasV1Feature(caps, "model_capabilities")) {
+        return;
+      }
+      const entries = await Promise.all(
+        models.map(async (m) => {
+          try {
+            const c = await v1Api.getModelCapabilities(m.id);
+            return [m.id, c] as const;
+          } catch {
+            return null;
+          }
+        })
+      );
+      const next: Record<string, V1ModelCapabilities> = {};
+      for (const entry of entries) {
+        if (entry) next[entry[0]] = entry[1];
+      }
+      setV1CapabilitiesByModel(next);
+    },
+    []
+  );
+
+  const loadChatDetails = useCallback(async (chatId: string) => {
+    if (!chatId) return;
+    try {
+      const [msgRes, inpRes, fileRes, runRes] = await Promise.all([
+        v1Api.getChatMessages(chatId, { limit: 200 }),
+        v1Api.getChatInputs(chatId, { limit: 200 }),
+        v1Api.listChatFiles(chatId, { limit: 200 }),
+        v1Api.getChatRuns(chatId, { limit: 30 }),
+      ]);
+      setMessagesByChat((prev) => ({ ...prev, [chatId]: msgRes.messages || [] }));
+      setInputsByChat((prev) => ({ ...prev, [chatId]: inpRes.inputs || [] }));
+      if (fileRes.files?.length) {
+        setFilesById((prev) => {
+          const next = { ...prev };
+          for (const f of fileRes.files) next[f.id] = f;
+          return next;
+        });
+      }
+      if (runRes.runs?.length) {
+        setV1Runs((prev) => {
+          const map = new Map(prev.map((r) => [r.id, r]));
+          for (const r of runRes.runs) map.set(r.id, r);
+          return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
+        });
+        const needsRec = runRes.runs.find((r) => r.state === "needs_recovery");
+        if (needsRec) {
+          void v1Api
+            .getRunRecovery(needsRec.id)
+            .then((rec) =>
+              setRecoveryCallsByRun((prev) => ({ ...prev, [needsRec.id]: rec.calls || [] }))
+            )
+            .catch(() => {});
+        }
+      }
+      setPollError("");
+    } catch (err) {
+      setPollError(err instanceof Error ? err.message : String(err));
     }
-    syncedNativeProjectsRef.current = true;
-    void nativeRpc<{ data?: NativeProject[] }>("project/list", { limit: 100 })
-      .then((res) => {
-        const nativeList = Array.isArray(res?.data) ? res.data : [];
-        if (nativeList.length === 0) return;
-        setProjects((prev) => {
-          const seen = new Set(prev.map((p) => normalizePath(p.cwd)));
-          const merged = [...prev];
-          let changed = false;
-          for (const np of nativeList) {
-            const rootPath = np.roots?.[0]?.path;
-            if (!rootPath) continue;
-            const norm = normalizePath(rootPath);
-            if (!seen.has(norm)) {
-              seen.add(norm);
-              merged.push({
-                id: np.id || makeRequestId(),
-                cwd: rootPath,
-                label: np.name || basename(rootPath),
-                createdAt: (np.createdAt || Math.floor(Date.now() / 1000)) * 1000,
-              });
-              changed = true;
+  }, []);
+
+  const refreshV1Snapshot = useCallback(
+    async (options?: { startStream?: boolean }) => {
+      if (!bridgeAvailable) return;
+      try {
+        const [capsRes, snapRes, extRes, rolesRes] = await Promise.allSettled([
+          v1Api.capabilities(),
+          v1Api.state(),
+          v1Api.getExtensions(),
+          v1Api.listRoles(),
+        ]);
+
+        let resolvedCaps = v1CapabilitiesRef.current;
+        if (capsRes.status === "fulfilled") {
+          resolvedCaps = capsRes.value;
+          setV1Capabilities(capsRes.value);
+        }
+
+        if (extRes.status === "fulfilled") {
+          setV1Extensions(extRes.value);
+        }
+        if (rolesRes.status === "fulfilled") {
+          setV1Roles(rolesRes.value.roles || []);
+        }
+
+        if (snapRes.status === "fulfilled") {
+          const snap = snapRes.value;
+          lastSeqRef.current = Math.max(lastSeqRef.current, snap.cursor || 0);
+          setTopChatId(snap.top_chat_id || "top");
+          setV1Projects(snap.projects || []);
+          setV1Chats(snap.chats || []);
+          setV1Tasks(snap.tasks || []);
+          setV1Runs(snap.runs || []);
+          setV1Approvals(snap.approvals || []);
+          setV1Models(snap.models || []);
+          setV1SummarySettings(snap.summary_settings || null);
+          setSidebarError("");
+          setPollError("");
+
+          void loadModelCapabilities(snap.models || [], resolvedCaps);
+
+          // Ensure valid selected chat unless user is in a new draft
+          setSelectedSessionId((prev) => {
+            if (prev && snap.chats.some((c) => c.id === prev)) return prev;
+            return snap.top_chat_id || snap.chats[0]?.id || null;
+          });
+
+          // Load recovery calls for any run currently in needs_recovery
+          for (const run of snap.runs || []) {
+            if (run.state === "needs_recovery") {
+              void v1Api
+                .getRunRecovery(run.id)
+                .then((rec) =>
+                  setRecoveryCallsByRun((prev) => ({ ...prev, [run.id]: rec.calls || [] }))
+                )
+                .catch(() => {});
             }
           }
-          if (changed) {
-            void desktopBridge.saveProjects(merged).catch(() => {});
-            return merged;
-          }
-          return prev;
-        });
-      })
-      .catch(() => {});
-  }, [bridgeAvailable, nativeStatus.state]);
 
-  // Ensure Rust codey-runtime backend is alive
+          if (options?.startStream) {
+            void desktopBridge.v1StreamStart(snap.cursor || 0).catch(() => {});
+          }
+        } else {
+          const msg =
+            snapRes.reason instanceof Error
+              ? snapRes.reason.message
+              : String(snapRes.reason);
+          setSidebarError(msg);
+          setPollError(msg);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSidebarError(msg);
+      }
+    },
+    [bridgeAvailable, loadModelCapabilities]
+  );
+
   const bootstrapBackend = useCallback(async () => {
     if (!bridgeAvailable) {
       setBackendBooting(false);
@@ -717,6 +811,7 @@ export function App() {
       if (result.ok) {
         setBackendReady(true);
         setBackendError("");
+        await refreshV1Snapshot({ startStream: true });
       } else {
         setBackendReady(false);
         setBackendError(result.error || t("app.backendOffline"));
@@ -727,170 +822,596 @@ export function App() {
     } finally {
       setBackendBooting(false);
     }
-  }, [bridgeAvailable, t]);
+  }, [bridgeAvailable, refreshV1Snapshot, t]);
 
   useEffect(() => {
     void bootstrapBackend();
   }, [bootstrapBackend]);
 
-  // Load model connections
-  const refreshConnections = useCallback(async () => {
-    if (!bridgeAvailable) return;
-    try {
-      const data = await apiRequest<ModelConnections>("/api/model-connections", undefined, {
-        timeout: 8000,
-      });
-      setConnections(data);
-    } catch {
-      // Keep last known connections; poll errors surface separately
-    }
-  }, [bridgeAvailable]);
-
-  refreshConnectionsRef.current = refreshConnections;
-
-  useEffect(() => {
-    if (!backendReady) return;
-    void refreshConnections();
-    const onFocus = () => void refreshConnections();
-    window.addEventListener("focus", onFocus);
-    const offAccounts = bridgeAvailable
-      ? desktopBridge.onAccountsUpdated(() => {
-          void refreshConnections();
-        })
-      : () => {};
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      offAccounts();
-    };
-  }, [backendReady, bridgeAvailable, refreshConnections]);
-
-  // Long-poll sessions list (cancellable on unmount)
-  useEffect(() => {
-    if (!backendReady || !bridgeAvailable) return;
-    let cancelled = false;
-    let revision = -1;
-    let activeController: AbortController | null = null;
-    let backoffTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const loop = async () => {
-      while (!cancelled) {
-        activeController = new AbortController();
-        try {
-          const res = await apiRequest<SessionsResponse>(
-            `/api/coordinator/sessions?after=${revision}`,
-            undefined,
-            { signal: activeController.signal, timeout: 25000 }
-          );
-          if (cancelled) return;
-          revision = res.revision;
-          setSessions(res.sessions || []);
-          setSidebarError("");
-        } catch (error) {
-          if (cancelled || isAbortError(error)) return;
-          setSidebarError(error instanceof Error ? error.message : String(error));
-          await new Promise<void>((resolve) => {
-            backoffTimer = setTimeout(resolve, 1500);
-          });
-        }
-      }
-    };
-
-    void loop();
-    return () => {
-      cancelled = true;
-      activeController?.abort();
-      if (backoffTimer) clearTimeout(backoffTimer);
-    };
-  }, [backendReady, bridgeAvailable]);
-
-  // Long-poll active session state (cancels cleanly on session switch!)
-  const activeSessionQuery = isNewDraft ? null : selectedSessionId;
-  useEffect(() => {
-    if (!backendReady || !bridgeAvailable) return;
-    if (isNewDraft) {
-      setCoordState((prev) =>
-        prev ? { ...prev, selected: null, messages: [], tasks: [], agents: [], requests: [], inbox: [], events: [], awaitingReplySince: null } : null
-      );
-      setPollError("");
-      return;
-    }
-
-    let cancelled = false;
-    let revision = -1;
-    let stateToken = "";
-    let activeController: AbortController | null = null;
-    let backoffTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const loop = async () => {
-      while (!cancelled) {
-        activeController = new AbortController();
-        const params = new URLSearchParams();
-        if (activeSessionQuery) params.set("session", activeSessionQuery);
-        params.set("after", String(revision));
-        if (stateToken) params.set("base", stateToken);
-        try {
-          const snapshot = await apiRequest<CoordinatorState>(
-            `/api/coordinator/state?${params.toString()}`,
-            undefined,
-            { signal: activeController.signal, timeout: 25000 }
-          );
-          if (cancelled) return;
-          revision = snapshot.revision;
-          stateToken = snapshot.stateToken || String(snapshot.revision);
-          setPollError("");
-          setCoordState((prev) => mergeCoordinatorState(prev, snapshot));
-          if (snapshot.sessions) {
-            setSessions(snapshot.sessions);
-          }
-          if (!activeSessionQuery && snapshot.selected) {
-            setSelectedSessionId(snapshot.selected);
-          }
-        } catch (error) {
-          if (cancelled || isAbortError(error)) return;
-          setPollError(error instanceof Error ? error.message : String(error));
-          await new Promise<void>((resolve) => {
-            backoffTimer = setTimeout(resolve, 1500);
-          });
-        }
-      }
-    };
-
-    void loop();
-    return () => {
-      cancelled = true;
-      activeController?.abort();
-      if (backoffTimer) clearTimeout(backoffTimer);
-    };
-  }, [backendReady, bridgeAvailable, activeSessionQuery, isNewDraft]);
-
-  // Derived active session & workspace
-  const activeSession = useMemo(() => {
+  // Derived active chat & workspace
+  const activeChat = useMemo(() => {
     if (isNewDraft) return null;
-    const id = selectedSessionId || coordState?.selected || null;
-    if (!id) return null;
-    return (
-      sessions.find((s) => s.id === id) ||
-      coordState?.sessions.find((s) => s.id === id) ||
-      null
-    );
-  }, [isNewDraft, selectedSessionId, coordState, sessions]);
+    const id = selectedSessionId || topChatId;
+    return v1Chats.find((c) => c.id === id) || null;
+  }, [isNewDraft, selectedSessionId, topChatId, v1Chats]);
 
-  const looseRoots = useMemo(() => {
-    const roots: string[] = [];
-    if (connections?.looseWorkspace) roots.push(connections.looseWorkspace);
-    if (connections?.workspace) roots.push(connections.workspace);
-    return roots;
-  }, [connections]);
+  activeChatIdRef.current = activeChat?.id || null;
+
+  // Load messages/inputs/files whenever selected chat changes
+  useEffect(() => {
+    if (!backendReady || !activeChat?.id) return;
+    void loadChatDetails(activeChat.id);
+  }, [backendReady, activeChat?.id, loadChatDetails]);
+
+  // SSE Real-Time Event Loop (all documented v1 event kinds + resync)
+  useEffect(() => {
+    if (!bridgeAvailable || !backendReady) return;
+
+    const offStatus = desktopBridge.onV1StreamStatus((status) => {
+      setSseStatus(status);
+      if (status.state === "resync") {
+        // Clear stale streaming buffers and recover from fresh snapshot
+        setStreamingDeltasByRun({});
+        void refreshV1Snapshot({ startStream: false }).then(() => {
+          if (activeChatIdRef.current) {
+            void loadChatDetails(activeChatIdRef.current);
+          }
+        });
+      }
+    });
+
+    const offEvent = desktopBridge.onV1Event((ev: V1Event) => {
+      if (typeof ev.seq === "number" && ev.seq <= lastSeqRef.current) {
+        return;
+      }
+      if (typeof ev.seq === "number") {
+        lastSeqRef.current = ev.seq;
+      }
+
+      // Track recent timeline events (skip high-frequency model.delta)
+      if (ev.kind !== "model.delta") {
+        setRecentEvents((prev) => [
+          ...prev.slice(-119),
+          {
+            seq: ev.seq,
+            session_id: ev.chat_id || topChatId,
+            kind: ev.kind,
+            text: formatEventText(ev),
+            created: ev.created_at,
+          },
+        ]);
+      }
+
+      const activeId = activeChatIdRef.current;
+
+      switch (ev.kind) {
+        case "model.delta": {
+          const runId = ev.run_id;
+          const chatId = ev.chat_id;
+          const step = typeof ev.data?.step === "number" ? ev.data.step : 0;
+          const deltaText = typeof ev.data?.text === "string" ? ev.data.text : "";
+          if (runId && chatId && deltaText) {
+            setStreamingDeltasByRun((prev) => {
+              const existing = prev[runId];
+              const nextText =
+                existing && existing.step === step ? existing.text + deltaText : deltaText;
+              return {
+                ...prev,
+                [runId]: {
+                  runId,
+                  chatId,
+                  step,
+                  text: nextText,
+                  updatedAt: ev.created_at || Date.now(),
+                },
+              };
+            });
+          }
+          break;
+        }
+
+        case "model.started": {
+          if (ev.run_id) {
+            setStreamingDeltasByRun((prev) => {
+              if (!prev[ev.run_id!]) return prev;
+              const next = { ...prev };
+              delete next[ev.run_id!];
+              return next;
+            });
+          }
+          break;
+        }
+
+        case "model.completed":
+        case "message.appended": {
+          if (ev.run_id) {
+            setStreamingDeltasByRun((prev) => {
+              if (!prev[ev.run_id!]) return prev;
+              const next = { ...prev };
+              delete next[ev.run_id!];
+              return next;
+            });
+          }
+          if (ev.chat_id && ev.chat_id === activeId) {
+            void Promise.all([
+              v1Api.getChatMessages(ev.chat_id, { limit: 200 }),
+              v1Api.getChatInputs(ev.chat_id, { limit: 200 }),
+            ])
+              .then(([mRes, iRes]) => {
+                setMessagesByChat((prev) => ({ ...prev, [ev.chat_id!]: mRes.messages || [] }));
+                setInputsByChat((prev) => ({ ...prev, [ev.chat_id!]: iRes.inputs || [] }));
+              })
+              .catch(() => {});
+          }
+          void v1Api
+            .listChats({ limit: 200 })
+            .then((r) => setV1Chats(r.chats || []))
+            .catch(() => {});
+          break;
+        }
+
+        case "input.accepted":
+        case "input.applied": {
+          if (ev.chat_id && ev.chat_id === activeId) {
+            void v1Api
+              .getChatInputs(ev.chat_id, { limit: 200 })
+              .then((iRes) =>
+                setInputsByChat((prev) => ({ ...prev, [ev.chat_id!]: iRes.inputs || [] }))
+              )
+              .catch(() => {});
+          }
+          break;
+        }
+
+        case "run.queued":
+        case "run.state":
+        case "run.model_selected":
+        case "run.recovered":
+        case "run.recovery_resolved":
+        case "tool.started":
+        case "tool.completed": {
+          if (ev.run_id) {
+            void v1Api
+              .getRun(ev.run_id)
+              .then((run) => {
+                setV1Runs((prev) => {
+                  const map = new Map(prev.map((r) => [r.id, r]));
+                  map.set(run.id, run);
+                  return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
+                });
+                if (!isV1RunActive(run.state)) {
+                  setStreamingDeltasByRun((prev) => {
+                    if (!prev[run.id]) return prev;
+                    const next = { ...prev };
+                    delete next[run.id];
+                    return next;
+                  });
+                  setRecoveryCallsByRun((prev) => {
+                    if (!prev[run.id]) return prev;
+                    const next = { ...prev };
+                    delete next[run.id];
+                    return next;
+                  });
+                  // Background desktop notifications on completion or failure
+                  if (!document.hasFocus() || document.hidden) {
+                    if (run.state === "failed" && run.error) {
+                      void desktopBridge
+                        .sendNotification({
+                          title: t("notifications.errorTitle"),
+                          body: t("notifications.errorBody", {
+                            title: run.chat_id,
+                            error: run.error,
+                          }),
+                          sessionId: run.chat_id,
+                          page: "codey",
+                          urgent: true,
+                        })
+                        .catch(() => {});
+                    } else if (run.state === "succeeded") {
+                      void desktopBridge
+                        .sendNotification({
+                          title: t("notifications.completedTitle"),
+                          body: t("notifications.completedBody", { title: run.chat_id }),
+                          sessionId: run.chat_id,
+                          page: "codey",
+                        })
+                        .catch(() => {});
+                    }
+                  }
+                } else if (run.state === "needs_recovery") {
+                  void v1Api
+                    .getRunRecovery(run.id)
+                    .then((rec) =>
+                      setRecoveryCallsByRun((prev) => ({ ...prev, [run.id]: rec.calls || [] }))
+                    )
+                    .catch(() => {});
+                } else if (ev.kind === "run.recovery_resolved") {
+                  setRecoveryCallsByRun((prev) => {
+                    const next = { ...prev };
+                    delete next[run.id];
+                    return next;
+                  });
+                }
+              })
+              .catch(() => {});
+          }
+          if (ev.chat_id && ev.chat_id === activeId && ev.kind === "tool.completed") {
+            void v1Api
+              .getChatMessages(ev.chat_id, { limit: 200 })
+              .then((mRes) =>
+                setMessagesByChat((prev) => ({ ...prev, [ev.chat_id!]: mRes.messages || [] }))
+              )
+              .catch(() => {});
+          }
+          void v1Api
+            .listChats({ limit: 200 })
+            .then((r) => setV1Chats(r.chats || []))
+            .catch(() => {});
+          break;
+        }
+
+        case "approval.requested":
+        case "approval.resolved": {
+          void v1Api
+            .listApprovals(true)
+            .then((res) => setV1Approvals(res.approvals || []))
+            .catch(() => {});
+          if (ev.kind === "approval.requested" && (!document.hasFocus() || document.hidden)) {
+            void desktopBridge
+              .sendNotification({
+                title: t("notifications.approvalTitle"),
+                body: t("notifications.approvalBody", { title: ev.chat_id || "CodeY" }),
+                sessionId: ev.chat_id || undefined,
+                page: "codey",
+                urgent: true,
+              })
+              .catch(() => {});
+          }
+          break;
+        }
+
+        case "project.saved": {
+          void v1Api
+            .listProjects()
+            .then((r) => setV1Projects(r.projects || []))
+            .catch(() => {});
+          break;
+        }
+
+        case "chat.created":
+        case "chat.updated": {
+          void v1Api
+            .listChats({ limit: 200 })
+            .then((r) => setV1Chats(r.chats || []))
+            .catch(() => {});
+          break;
+        }
+
+        case "task.dispatched":
+        case "task.state":
+        case "task.continued":
+        case "task.completed": {
+          void v1Api
+            .listTasks({ limit: 200 })
+            .then((r) => setV1Tasks(r.tasks || []))
+            .catch(() => {});
+          if (ev.chat_id && ev.chat_id === activeId) {
+            void v1Api
+              .getChatMessages(ev.chat_id, { limit: 200 })
+              .then((mRes) =>
+                setMessagesByChat((prev) => ({ ...prev, [ev.chat_id!]: mRes.messages || [] }))
+              )
+              .catch(() => {});
+          }
+          break;
+        }
+
+        case "file.available": {
+          const fid = typeof ev.data?.file_id === "string" ? ev.data.file_id : null;
+          if (fid) {
+            void v1Api
+              .getFileMeta(fid)
+              .then((file) => setFilesById((prev) => ({ ...prev, [file.id]: file })))
+              .catch(() => {});
+          } else if (ev.chat_id && ev.chat_id === activeId) {
+            void v1Api
+              .listChatFiles(ev.chat_id, { limit: 200 })
+              .then((r) => {
+                setFilesById((prev) => {
+                  const next = { ...prev };
+                  for (const f of r.files || []) next[f.id] = f;
+                  return next;
+                });
+              })
+              .catch(() => {});
+          }
+          break;
+        }
+
+        case "summary.updated": {
+          setSummaryRefreshNonce((n) => n + 1);
+          break;
+        }
+
+        case "summary.settings": {
+          void v1Api
+            .getSummarySettings()
+            .then((s) => setV1SummarySettings(s))
+            .catch(() => {});
+          break;
+        }
+
+        case "model.saved":
+        case "model.removed":
+        case "model.service_changed": {
+          void v1Api
+            .listModels()
+            .then((r) => {
+              setV1Models(r.models || []);
+              void loadModelCapabilities(r.models || [], v1CapabilitiesRef.current);
+            })
+            .catch(() => {});
+          break;
+        }
+
+        case "model.capabilities_changed": {
+          const modelId = typeof ev.data?.id === "string" ? ev.data.id : null;
+          if (modelId) {
+            void v1Api
+              .getModelCapabilities(modelId)
+              .then((c) => setV1CapabilitiesByModel((prev) => ({ ...prev, [modelId]: c })))
+              .catch(() => {});
+          }
+          break;
+        }
+
+        case "extensions.changed": {
+          void v1Api
+            .getExtensions()
+            .then((ext) => setV1Extensions(ext))
+            .catch(() => {});
+          setExtensionsRefreshNonce((n) => n + 1);
+          break;
+        }
+
+        case "extensions.authenticated":
+        case "extensions.disconnected": {
+          const serverId = typeof ev.data?.id === "string" ? ev.data.id : "";
+          setV1OAuthEvent({
+            serverId,
+            status: ev.kind === "extensions.authenticated" ? "connected" : "disconnected",
+            nonce: Date.now(),
+          });
+          setExtensionsRefreshNonce((n) => n + 1);
+          break;
+        }
+
+        case "roles.changed": {
+          void v1Api
+            .listRoles()
+            .then((r) => setV1Roles(r.roles || []))
+            .catch(() => {});
+          setRolesRefreshNonce((n) => n + 1);
+          break;
+        }
+
+        case "legacy.imported": {
+          const kind = typeof ev.data?.kind === "string" ? ev.data.kind : "";
+          if (kind === "projects" || !kind) {
+            void v1Api
+              .listProjects()
+              .then((r) => setV1Projects(r.projects || []))
+              .catch(() => {});
+          }
+          if (kind === "models" || !kind) {
+            void v1Api
+              .listModels()
+              .then((r) => {
+                setV1Models(r.models || []);
+                void loadModelCapabilities(r.models || [], v1CapabilitiesRef.current);
+              })
+              .catch(() => {});
+          }
+          break;
+        }
+
+        default:
+          // Allow unknown future event kinds cleanly
+          break;
+      }
+    });
+
+    return () => {
+      offStatus();
+      offEvent();
+    };
+  }, [bridgeAvailable, backendReady, loadChatDetails, loadModelCapabilities, refreshV1Snapshot, t, topChatId]);
+
+  /* ============================================================================
+   * Derived View Models (Projects, Sessions, Connections, Active CoordState)
+   * ========================================================================== */
+
+  const projectsById = useMemo(() => new Map(v1Projects.map((p) => [p.id, p])), [v1Projects]);
+  const chatsById = useMemo(() => new Map(v1Chats.map((c) => [c.id, c])), [v1Chats]);
+  const tasksById = useMemo(() => new Map(v1Tasks.map((t) => [t.id, t])), [v1Tasks]);
+
+  const runsByChatId = useMemo(() => {
+    const map = new Map<string, V1Run[]>();
+    for (const r of v1Runs) {
+      const list = map.get(r.chat_id) || [];
+      list.push(r);
+      map.set(r.chat_id, list);
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => b.seq - a.seq);
+    }
+    return map;
+  }, [v1Runs]);
+
+  const projects = useMemo<LocalProject[]>(
+    () => v1Projects.map(mapV1ProjectToLocal),
+    [v1Projects]
+  );
+
+  const sessions = useMemo<SessionSummary[]>(
+    () =>
+      v1Chats
+        .filter((c) => !c.archived)
+        .map((c) => mapV1ChatToSessionSummary(c, projectsById, runsByChatId, v1Tasks)),
+    [v1Chats, projectsById, runsByChatId, v1Tasks]
+  );
+
+  const activeSession = useMemo(() => {
+    if (isNewDraft || !activeChat) return null;
+    return sessions.find((s) => s.id === activeChat.id) || null;
+  }, [isNewDraft, activeChat, sessions]);
+
+  const activeChatRun = useMemo<V1Run | null>(() => {
+    if (!activeChat) return null;
+    const chatRuns = runsByChatId.get(activeChat.id) || [];
+    return chatRuns.find((r) => isV1RunActive(r.state)) || chatRuns[0] || null;
+  }, [activeChat, runsByChatId]);
+
+  const activeRecoveryCalls = useMemo<V1UncertainCall[]>(() => {
+    if (!activeChatRun || activeChatRun.state !== "needs_recovery") return [];
+    return recoveryCallsByRun[activeChatRun.id] || [];
+  }, [activeChatRun, recoveryCallsByRun]);
+
+  const connections = useMemo(
+    () => mapV1ModelsToConnections(v1Models, v1SummarySettings, v1CapabilitiesByModel),
+    [v1Models, v1SummarySettings, v1CapabilitiesByModel]
+  );
+
+  const nativeModelsList = useMemo(
+    () => mapV1ModelsToNativeList(v1Models, v1CapabilitiesByModel),
+    [v1Models, v1CapabilitiesByModel]
+  );
+
+  const filesMap = useMemo(() => new Map(Object.entries(filesById)), [filesById]);
+
+  const coordState = useMemo<CoordinatorState | null>(() => {
+    if (!backendReady) return null;
+    const cid = activeChat?.id || null;
+    const activeDelta =
+      activeChatRun && streamingDeltasByRun[activeChatRun.id]
+        ? streamingDeltasByRun[activeChatRun.id]
+        : cid
+          ? Object.values(streamingDeltasByRun).find((d) => d.chatId === cid) || null
+          : null;
+
+    const messages = cid
+      ? buildV1ConversationMessages({
+          chatId: cid,
+          messages: messagesByChat[cid] || [],
+          inputs: inputsByChat[cid] || [],
+          filesById: filesMap,
+          streamingDelta: activeDelta,
+          activeRun: activeChatRun,
+        })
+      : [];
+
+    const scopedTasks = cid
+      ? v1Tasks
+          .filter(
+            (tk) =>
+              cid === topChatId ||
+              tk.source_chat_id === cid ||
+              tk.target_chat_id === cid
+          )
+          .map((tk) => mapV1TaskToAgentTask(tk, projectsById, chatsById))
+      : [];
+
+    const scopedRuns = cid
+      ? v1Runs.filter((r) => {
+          if (cid === topChatId) return true;
+          if (r.chat_id === cid) return true;
+          const chat = chatsById.get(r.chat_id);
+          return chat?.parent_id === cid;
+        })
+      : [];
+
+    const agents = mapV1RunsToAgents(scopedRuns, chatsById, projectsById, tasksById);
+
+    const scopedApprovals = cid
+      ? v1Approvals
+          .filter((a) => a.state === "pending" && a.chat_id === cid)
+          .map(mapV1ApprovalToPendingRequest)
+      : [];
+
+    const scopedEvents = cid
+      ? recentEvents.filter((e) => e.session_id === cid || cid === topChatId)
+      : [];
+
+    return {
+      runtime: "running",
+      revision: lastSeqRef.current,
+      stateToken: String(lastSeqRef.current),
+      full: true,
+      selected: cid,
+      sessions,
+      messages,
+      tasks: scopedTasks,
+      agents,
+      requests: scopedApprovals,
+      inbox: [],
+      events: scopedEvents,
+      models: nativeModelsList,
+      activity:
+        activeChatRun && isV1RunActive(activeChatRun.state)
+          ? {
+              id: activeChatRun.id,
+              status: activeChatRun.state,
+              activity: activeChatRun.state,
+              started_at: activeChatRun.started_at ?? activeChatRun.created_at,
+              updated_at: activeChatRun.updated_at,
+            }
+          : {},
+      awaitingReplySince:
+        activeChatRun && isV1RunActive(activeChatRun.state)
+          ? activeChatRun.started_at ?? activeChatRun.created_at
+          : null,
+    };
+  }, [
+    backendReady,
+    activeChat,
+    activeChatRun,
+    streamingDeltasByRun,
+    messagesByChat,
+    inputsByChat,
+    filesMap,
+    v1Tasks,
+    v1Runs,
+    v1Approvals,
+    topChatId,
+    projectsById,
+    chatsById,
+    tasksById,
+    sessions,
+    recentEvents,
+    nativeModelsList,
+  ]);
 
   const effectiveWorkspacePath = useMemo(() => {
-    if (activeSession) return activeSession.cwd;
+    if (activeChat?.project_id) {
+      return projectsById.get(activeChat.project_id)?.root || "";
+    }
     if (newTarget?.kind === "project") return newTarget.cwd;
-    return connections?.looseWorkspace || connections?.workspace || "";
-  }, [activeSession, newTarget, connections]);
+    return "";
+  }, [activeChat, projectsById, newTarget]);
 
-  // Visibility-aware monotonic read receipt tracking
-  const readAckRef = useRef<{ sessionId: string; seq: number; pending: boolean }>({
-    sessionId: "",
+  const installedPluginsForComposer = useMemo(
+    () =>
+      (v1Extensions?.plugins || []).map((p) => ({
+        id: p.id,
+        name: p.name,
+        displayName: p.name,
+      })),
+    [v1Extensions]
+  );
+
+  // Visibility-aware read receipt tracking (`PATCH /chats/{id} { read_through }`)
+  const readAckRef = useRef<{ chatId: string; seq: number; pending: boolean }>({
+    chatId: "",
     seq: 0,
     pending: false,
   });
@@ -905,43 +1426,35 @@ export function App() {
       Boolean(artifactPreview) ||
       Boolean(svgDocument);
 
-    if (
-      !backendReady ||
-      activePage !== "codey" ||
-      !activeSession ||
-      coordState?.selected !== activeSession.id ||
-      hasBlockingModal ||
-      activeSession.message_sequence <= activeSession.last_read_sequence
-    ) {
+    if (!backendReady || activePage !== "codey" || !activeChat || hasBlockingModal) {
       return;
     }
 
-    const sid = activeSession.id;
-    const targetSeq = activeSession.message_sequence;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let cancelled = false;
+    const chatMsgs = messagesByChat[activeChat.id] || [];
+    const maxMsgSeq = chatMsgs.reduce((max, m) => (m.seq > max ? m.seq : max), 0);
+    if (maxMsgSeq <= activeChat.read_seq) return;
 
+    const cid = activeChat.id;
+    let cancelled = false;
     const tryAck = async () => {
-      if (cancelled) return;
-      if (document.visibilityState !== "visible" || !document.hasFocus()) return;
+      if (cancelled || document.visibilityState !== "visible" || !document.hasFocus()) return;
       if (
         readAckRef.current.pending ||
-        (readAckRef.current.sessionId === sid && readAckRef.current.seq >= targetSeq)
+        (readAckRef.current.chatId === cid && readAckRef.current.seq >= maxMsgSeq)
       ) {
         return;
       }
-      readAckRef.current = { sessionId: sid, seq: targetSeq, pending: true };
+      readAckRef.current = { chatId: cid, seq: maxMsgSeq, pending: true };
       try {
-        await apiRequest("/api/coordinator/read", {
-          session_id: sid,
-          through_sequence: targetSeq,
-        });
+        const updated = await v1Api.patchChat(cid, { read_through: maxMsgSeq });
         readAckRef.current.pending = false;
+        setV1Chats((prev) =>
+          prev.map((c) =>
+            c.id === cid ? { ...c, read_seq: updated.read_seq, unread: 0 } : c
+          )
+        );
       } catch {
-        readAckRef.current = { sessionId: sid, seq: activeSession.last_read_sequence, pending: false };
-        if (!cancelled) {
-          timer = setTimeout(() => void tryAck(), 1500);
-        }
+        readAckRef.current.pending = false;
       }
     };
 
@@ -951,15 +1464,14 @@ export function App() {
     window.addEventListener("focus", onVisible);
     return () => {
       cancelled = true;
-      if (timer) clearTimeout(timer);
       document.removeEventListener("visibilitychange", onVisible);
       window.removeEventListener("focus", onVisible);
     };
   }, [
     backendReady,
     activePage,
-    activeSession,
-    coordState?.selected,
+    activeChat,
+    messagesByChat,
     commandOpen,
     historyOpen,
     modelsOpen,
@@ -969,77 +1481,7 @@ export function App() {
     svgDocument,
   ]);
 
-  // Background desktop notifications for coordinator approvals, completions & errors
-  const seenRequestIdsRef = useRef<Set<string>>(new Set());
-  const prevSessionSnapRef = useRef<Map<string, { running: boolean; error: string | null }>>(
-    new Map()
-  );
-
-  useEffect(() => {
-    if (!bridgeAvailable || !coordState) return;
-    const currentRequests = coordState.requests || [];
-    const unfocused = !document.hasFocus() || document.hidden;
-    for (const req of currentRequests) {
-      if (!seenRequestIdsRef.current.has(req.id)) {
-        seenRequestIdsRef.current.add(req.id);
-        if (unfocused) {
-          const title = activeSession?.title || t("app.name");
-          void desktopBridge
-            .sendNotification({
-              title: t("notifications.approvalTitle"),
-              body: t("notifications.approvalBody", { title }),
-              sessionId: activeSession?.id,
-              page: "codey",
-              urgent: true,
-            })
-            .catch(() => {});
-        }
-      }
-    }
-    const activeIds = new Set(currentRequests.map((r) => r.id));
-    for (const id of [...seenRequestIdsRef.current]) {
-      if (!activeIds.has(id)) seenRequestIdsRef.current.delete(id);
-    }
-  }, [bridgeAvailable, coordState, activeSession, t]);
-
-  useEffect(() => {
-    if (!bridgeAvailable) return;
-    const prevMap = prevSessionSnapRef.current;
-    const unfocused = !document.hasFocus() || document.hidden;
-    for (const s of sessions) {
-      const prev = prevMap.get(s.id);
-      if (prev && unfocused) {
-        if (!prev.error && s.error) {
-          void desktopBridge
-            .sendNotification({
-              title: t("notifications.errorTitle"),
-              body: t("notifications.errorBody", {
-                title: s.title || t("chat.defaultTitle"),
-                error: s.error,
-              }),
-              sessionId: s.id,
-              page: "codey",
-              urgent: true,
-            })
-            .catch(() => {});
-        } else if (prev.running && !s.running && !s.error && !s.paused) {
-          void desktopBridge
-            .sendNotification({
-              title: t("notifications.completedTitle"),
-              body: t("notifications.completedBody", {
-                title: s.title || t("chat.defaultTitle"),
-              }),
-              sessionId: s.id,
-              page: "codey",
-            })
-            .catch(() => {});
-        }
-      }
-      prevMap.set(s.id, { running: Boolean(s.running), error: s.error || null });
-    }
-  }, [bridgeAvailable, sessions, t]);
-
-  // Global keyboard shortcuts (guarded when any modal dialog/SVG editor is open)
+  // Global keyboard shortcuts
   useEffect(() => {
     const hasOpenModal =
       historyOpen ||
@@ -1060,8 +1502,7 @@ export function App() {
         e.preventDefault();
         setActivePage("settings");
       } else if (!e.shiftKey && !e.altKey && key >= "1" && key <= "8") {
-        const idx = Number(key) - 1;
-        const target = NUMBER_SHORTCUT_PAGES[idx];
+        const target = NUMBER_SHORTCUT_PAGES[Number(key) - 1];
         if (target) {
           e.preventDefault();
           setActivePage(target);
@@ -1097,11 +1538,15 @@ export function App() {
     svgDocument,
   ]);
 
-  // Actions
+  /* ============================================================================
+   * User Actions (Rust v1 Native Operations)
+   * ========================================================================== */
+
   const handleSelectSession = useCallback((id: string) => {
     setOperationError("");
     setIsNewDraft(false);
     setSelectedSessionId(id);
+    setActivePage("codey");
   }, []);
 
   const handleStartNewChat = useCallback((target: NewChatTarget) => {
@@ -1118,56 +1563,24 @@ export function App() {
       if (picked.canceled || !picked.path) return;
       const cwd = picked.path;
       const label = picked.label || basename(cwd);
-      const norm = normalizePath(cwd);
-      let existing = projects.find((p) => normalizePath(p.cwd) === norm);
-      if (!existing) {
-        existing = {
-          id: makeRequestId(),
-          cwd,
-          label,
-          createdAt: Date.now(),
-        };
-        const updated = await desktopBridge.saveProjects([existing, ...projects]);
-        setProjects(updated);
-        if (nativeStatus.state === "ready") {
-          void nativeRpc("project/create", {
-            name: label,
-            roots: [{ path: cwd }],
-            idempotencyKey: makeRequestId(),
-          }).catch(() => {});
-        }
-      }
+      const saved = await v1Api.createProject(label, cwd);
+      setV1Projects((prev) => {
+        const exists = prev.some((p) => p.id === saved.id);
+        return exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [...prev, saved];
+      });
       setActivePage("codey");
       handleStartNewChat({
         kind: "project",
-        projectId: existing.id,
-        cwd: existing.cwd,
-        label: existing.label,
+        projectId: saved.id,
+        cwd: saved.root,
+        label: saved.title,
       });
     } catch (error) {
       pushToast(error instanceof Error ? error.message : String(error), "error");
     }
-  }, [bridgeAvailable, projects, nativeStatus.state, handleStartNewChat, pushToast]);
+  }, [bridgeAvailable, handleStartNewChat, pushToast]);
 
   createProjectRef.current = handleCreateProject;
-
-  const handleRemoveProject = useCallback(
-    async (project: LocalProject) => {
-      if (!bridgeAvailable) return;
-      try {
-        const norm = normalizePath(project.cwd);
-        const remaining = projects.filter((p) => normalizePath(p.cwd) !== norm);
-        const saved = await desktopBridge.saveProjects(remaining);
-        setProjects(saved);
-        if (nativeStatus.state === "ready" && project.id) {
-          void nativeRpc("project/delete", { projectId: project.id }).catch(() => {});
-        }
-      } catch (error) {
-        pushToast(error instanceof Error ? error.message : String(error), "error");
-      }
-    },
-    [bridgeAvailable, projects, nativeStatus.state, pushToast]
-  );
 
   const handleUseSkillInCodey = useCallback(
     (skill: NativeSkillMetadata) => {
@@ -1191,52 +1604,32 @@ export function App() {
     setActivePage("codex");
   }, []);
 
-  const handleUseSkillInCodex = useCallback(
-    (skill: NativeSkillMetadata) => {
-      const prompt =
-        skill.interface?.defaultPrompt?.trim() ||
-        `Use skill "${skill.name}": `;
-      setCodexInitialPrompt({
-        text: prompt,
-        skillName: skill.name,
-        skillPath: skill.path,
-        nonce: Date.now(),
-      });
-      setActivePage("codex");
-    },
-    []
-  );
+  const handleUseSkillInCodex = useCallback((skill: NativeSkillMetadata) => {
+    const prompt = skill.interface?.defaultPrompt?.trim() || `Use skill "${skill.name}": `;
+    setCodexInitialPrompt({
+      text: prompt,
+      skillName: skill.name,
+      skillPath: skill.path,
+      nonce: Date.now(),
+    });
+    setActivePage("codex");
+  }, []);
 
-  const handleOpenGlobal = useCallback(async () => {
-    const existing = sessions.find((s) => s.scope === "global");
-    if (existing) {
-      handleSelectSession(existing.id);
-      return;
-    }
-    try {
-      const result = await apiRequest<{ id: string }>("/api/coordinator/global", {});
-      handleSelectSession(result.id);
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      setOperationError(msg);
-      pushToast(msg, "error");
-    }
-  }, [sessions, handleSelectSession, pushToast]);
+  const handleOpenGlobal = useCallback(() => {
+    handleSelectSession(topChatId);
+  }, [handleSelectSession, topChatId]);
 
   const handleTogglePin = useCallback(
     async (session: SessionSummary) => {
       const nextPinned = !session.pinned;
-      setSessions((prev) =>
-        prev.map((s) => (s.id === session.id ? { ...s, pinned: nextPinned ? 1 : 0 } : s))
+      setV1Chats((prev) =>
+        prev.map((c) => (c.id === session.id ? { ...c, pinned: nextPinned } : c))
       );
       try {
-        await apiRequest("/api/coordinator/settings", {
-          session_id: session.id,
-          pinned: nextPinned,
-        });
+        await v1Api.patchChat(session.id, { pinned: nextPinned });
       } catch (error) {
-        setSessions((prev) =>
-          prev.map((s) => (s.id === session.id ? { ...s, pinned: session.pinned } : s))
+        setV1Chats((prev) =>
+          prev.map((c) => (c.id === session.id ? { ...c, pinned: Boolean(session.pinned) } : c))
         );
         pushToast(error instanceof Error ? error.message : String(error), "error");
       }
@@ -1244,32 +1637,38 @@ export function App() {
     [pushToast]
   );
 
-  const handleTogglePause = useCallback(
-    async (session: SessionSummary) => {
-      const nextPaused = !session.paused;
+  const handleCancelRun = useCallback(
+    async (runId: string) => {
       try {
-        await apiRequest("/api/coordinator/settings", {
-          session_id: session.id,
-          paused: nextPaused,
-        });
-        setSessions((prev) =>
-          prev.map((s) => (s.id === session.id ? { ...s, paused: nextPaused ? 1 : 0 } : s))
-        );
+        const updated = await v1Api.cancelRun(runId);
+        setV1Runs((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        pushToast(t("v1.cancellingRun"), "info");
       } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        setOperationError(msg);
-        pushToast(msg, "error");
+        pushToast(error instanceof Error ? error.message : String(error), "error");
       }
     },
-    [pushToast]
+    [pushToast, t]
+  );
+
+  const handleTogglePause = useCallback(
+    async (session: SessionSummary) => {
+      const runs = runsByChatId.get(session.id) || [];
+      const activeRun = runs.find((r) => isV1RunActive(r.state));
+      if (activeRun) {
+        await handleCancelRun(activeRun.id);
+      }
+    },
+    [runsByChatId, handleCancelRun]
   );
 
   const handleSaveRename = useCallback(async (sessionId: string, title: string) => {
     setRenameSaving(true);
     setRenameError("");
     try {
-      await apiRequest("/api/coordinator/settings", { session_id: sessionId, title });
-      setSessions((prev) => prev.map((s) => (s.id === sessionId ? { ...s, title } : s)));
+      const updated = await v1Api.patchChat(sessionId, { title });
+      setV1Chats((prev) =>
+        prev.map((c) => (c.id === sessionId ? { ...c, title: updated.title } : c))
+      );
       setRenameSession(null);
     } catch (error) {
       setRenameError(error instanceof Error ? error.message : String(error));
@@ -1278,45 +1677,50 @@ export function App() {
     }
   }, []);
 
-  const requestSummary = useCallback(async (sessionId: string, retry: boolean) => {
-    setSummarySessionId(sessionId);
-    setSummaryRequesting(true);
-    setSummaryError("");
-    try {
-      await apiRequest("/api/coordinator/summary", { session_id: sessionId, retry });
-    } catch (error) {
-      setSummaryError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSummaryRequesting(false);
-    }
+  const handleOpenSummary = useCallback((session: SessionSummary) => {
+    setSummarySessionId(session.id);
   }, []);
-
-  const handleOpenSummary = useCallback(
-    (session: SessionSummary) => {
-      void requestSummary(session.id, false);
-    },
-    [requestSummary]
-  );
-
-  const handleRetryMessage = useCallback(
-    async (sessionId: string, messageId: string) => {
-      setOperationError("");
-      try {
-        await apiRequest("/api/coordinator/retry", { session_id: sessionId, id: messageId });
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        setOperationError(msg);
-        pushToast(msg, "error");
-      }
-    },
-    [pushToast]
-  );
 
   const handleReplyRequest = useCallback(
     async (body: Record<string, unknown>) => {
       setOperationError("");
       try {
-        await apiRequest("/api/coordinator/reply", body);
+        const approvalId =
+          typeof body.approval_id === "string"
+            ? body.approval_id
+            : typeof body.id === "string"
+              ? body.id
+              : "";
+        if (!approvalId) {
+          throw new Error("Missing approval ID");
+        }
+        const decision = body.decision;
+        let payload:
+          | { decision: "approve" }
+          | { decision: "deny" }
+          | { decision: "answer"; answer: string };
+        if (decision === "answer" || typeof body.answer === "string") {
+          payload = { decision: "answer", answer: String(body.answer || "") };
+        } else if (decision === "deny") {
+          payload = { decision: "deny" };
+        } else if (decision === "approve") {
+          payload = { decision: "approve" };
+        } else if (body.answers && typeof body.answers === "object") {
+          const vals = Object.values(body.answers as Record<string, unknown>)
+            .map((v) => String(v || "").trim())
+            .filter(Boolean);
+          payload = { decision: "answer", answer: vals.join("\n") };
+        } else {
+          payload = { decision: "approve" };
+        }
+
+        const run = await v1Api.resolveApproval(approvalId, payload);
+        setV1Approvals((prev) => prev.filter((a) => a.id !== approvalId));
+        setV1Runs((prev) => {
+          const map = new Map(prev.map((r) => [r.id, r]));
+          map.set(run.id, run);
+          return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
+        });
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         setOperationError(msg);
@@ -1327,36 +1731,13 @@ export function App() {
     [pushToast]
   );
 
-  const handleInterruptAgent = useCallback(
-    async (threadId: string, turnId: string) => {
+  const handleResolveRecovery = useCallback(
+    async (runId: string, callId: string, action: "skip" | "retry") => {
       try {
-        await apiRequest("/api/rpc", {
-          method: "turn/interrupt",
-          params: { threadId, turnId },
-        });
-        pushToast(t("monitor.interruptRequested"), "info");
-      } catch (error) {
-        pushToast(error instanceof Error ? error.message : String(error), "error");
-      }
-    },
-    [pushToast, t]
-  );
-
-  const handleOpenArtifact = useCallback(
-    async (sessionId: string, filePath: string) => {
-      if (isSvgPath(filePath)) {
-        setSvgDocument({ session_id: sessionId, path: filePath });
-        return;
-      }
-      try {
-        const params = new URLSearchParams({ session: sessionId, path: filePath });
-        const preview = await apiRequest<MediaPreview>(
-          `/api/coordinator/artifact?${params.toString()}`
-        );
-        if (preview.opened) {
-          return;
-        }
-        setArtifactPreview(preview);
+        const run = await v1Api.resolveRunRecovery(runId, callId, action);
+        setV1Runs((prev) => prev.map((r) => (r.id === run.id ? run : r)));
+        const remaining = await v1Api.getRunRecovery(runId).catch(() => ({ calls: [] }));
+        setRecoveryCallsByRun((prev) => ({ ...prev, [runId]: remaining.calls || [] }));
       } catch (error) {
         pushToast(error instanceof Error ? error.message : String(error), "error");
       }
@@ -1364,29 +1745,178 @@ export function App() {
     [pushToast]
   );
 
-  // Serialized session settings update queue
-  const settingsQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const handleChangeSettings = useCallback(
-    async (patch: Record<string, unknown>) => {
-      if (!activeSession) return;
-      const sid = activeSession.id;
-      const task = settingsQueueRef.current
-        .catch(() => {})
-        .then(async () => {
-          await apiRequest("/api/coordinator/settings", { session_id: sid, ...patch });
-        });
-      settingsQueueRef.current = task;
-      try {
-        await task;
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        setOperationError(msg);
+  const handleInterruptAgent = useCallback(
+    async (_threadId: string, turnId: string) => {
+      if (turnId) {
+        await handleCancelRun(turnId);
       }
     },
-    [activeSession]
+    [handleCancelRun]
   );
 
-  // Idempotent message submission
+  const handleOpenV1File = useCallback(
+    async (fileId: string, fallbackName?: string) => {
+      try {
+        let meta = filesById[fileId];
+        if (!meta) {
+          meta = await v1Api.getFileMeta(fileId);
+          setFilesById((prev) => ({ ...prev, [meta.id]: meta }));
+        }
+        const kind = classifyFileKind(meta);
+        if (kind === "svg") {
+          setSvgDocument({
+            file_id: meta.id,
+            session_id: meta.chat_id,
+            name: meta.name || fallbackName,
+            workspace_path: meta.workspace_path,
+          });
+          return;
+        }
+        const content = await v1Api.readFileContent(meta.id);
+        if (content.dataUrl || content.text !== undefined) {
+          setArtifactPreview({
+            file_id: meta.id,
+            name: meta.name || fallbackName || meta.id,
+            path: meta.workspace_path || undefined,
+            mime: meta.media_type,
+            size: meta.bytes,
+            image_url: content.dataUrl,
+            text: content.text,
+            truncated: content.truncated,
+          });
+          return;
+        }
+        await v1Api.openFile(meta.id, false, effectiveWorkspacePath || null);
+      } catch (error) {
+        pushToast(error instanceof Error ? error.message : String(error), "error");
+      }
+    },
+    [effectiveWorkspacePath, filesById, pushToast]
+  );
+
+  const handleOpenArtifact = useCallback(
+    async (sessionId: string, filePath: string) => {
+      try {
+        const registered = await v1Api.registerWorkspaceFile(sessionId, filePath);
+        setFilesById((prev) => ({ ...prev, [registered.id]: registered }));
+        await handleOpenV1File(registered.id, registered.name);
+      } catch (error) {
+        if (isSvgPath(filePath)) {
+          setSvgDocument({ session_id: sessionId, path: filePath });
+        } else {
+          pushToast(error instanceof Error ? error.message : String(error), "error");
+        }
+      }
+    },
+    [handleOpenV1File, pushToast]
+  );
+
+  const handleFollowUpTask = useCallback(
+    async (taskId: string, text: string) => {
+      const run = await v1Api.followUpTask(taskId, {
+        request_id: makeRequestId(),
+        input: { text, files: [] },
+      });
+      setV1Runs((prev) => {
+        const map = new Map(prev.map((r) => [r.id, r]));
+        map.set(run.id, run);
+        return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
+      });
+      pushToast(t("v1.taskFollowUpSend"), "done");
+    },
+    [pushToast, t]
+  );
+
+  const handleReviewTask = useCallback(
+    async (taskId: string, expectedRunId: string, note: string) => {
+      const updated = await v1Api.reviewTask(taskId, expectedRunId, note);
+      setV1Tasks((prev) => prev.map((tk) => (tk.id === updated.id ? updated : tk)));
+      pushToast(t("v1.taskReviewComplete"), "done");
+    },
+    [pushToast, t]
+  );
+
+  // Persist complete V1ChatSettings object (always preserving role_id!)
+  const handleChangeV1Settings = useCallback(
+    async (nextSettings: V1ChatSettings) => {
+      if (!activeChat) {
+        setDraftSettings(nextSettings);
+        return;
+      }
+      const prevSettings = activeChat.settings;
+      setV1Chats((prev) =>
+        prev.map((c) => (c.id === activeChat.id ? { ...c, settings: nextSettings } : c))
+      );
+      try {
+        const updated = await v1Api.patchChat(activeChat.id, { settings: nextSettings });
+        setV1Chats((prev) =>
+          prev.map((c) => (c.id === activeChat.id ? { ...c, settings: updated.settings } : c))
+        );
+        // If a run is active and model/effort changed, live-switch the run too!
+        if (
+          activeChatRun &&
+          isV1RunActive(activeChatRun.state) &&
+          nextSettings.model_id &&
+          (nextSettings.model_id !== prevSettings.model_id ||
+            nextSettings.effort !== prevSettings.effort)
+        ) {
+          const updatedRun = await v1Api.setRunModel(
+            activeChatRun.id,
+            nextSettings.model_id,
+            nextSettings.effort
+          );
+          setV1Runs((prev) => prev.map((r) => (r.id === updatedRun.id ? updatedRun : r)));
+        }
+      } catch (error) {
+        setV1Chats((prev) =>
+          prev.map((c) => (c.id === activeChat.id ? { ...c, settings: prevSettings } : c))
+        );
+        const msg = error instanceof Error ? error.message : String(error);
+        setOperationError(msg);
+        pushToast(msg, "error");
+      }
+    },
+    [activeChat, activeChatRun, pushToast]
+  );
+
+  // Backwards-compatible settings bridge from ChatWorkspace (model/effort/permissions)
+  const handleChangeSettings = useCallback(
+    async (patch: Record<string, unknown>) => {
+      const base = activeChat?.settings || draftSettings;
+      const next: V1ChatSettings = {
+        ...base,
+        role_id: base.role_id ?? null,
+        permissions: { ...base.permissions },
+        skills: [...(base.skills || [])],
+        mcp_servers: [...(base.mcp_servers || [])],
+        plugins: [...(base.plugins || [])],
+      };
+      if (typeof patch.model === "string") {
+        next.model_id = patch.model || null;
+      }
+      if ("effort" in patch) {
+        next.effort = typeof patch.effort === "string" && patch.effort ? patch.effort : null;
+      }
+      if (patch.sandboxPolicy || patch.approvalPolicy) {
+        const sandboxType =
+          typeof patch.sandboxPolicy === "object" && patch.sandboxPolicy
+            ? ((patch.sandboxPolicy as { type?: string }).type as PermissionSelection["sandboxMode"])
+            : "workspaceWrite";
+        const approvalPolicy =
+          typeof patch.approvalPolicy === "string"
+            ? (patch.approvalPolicy as PermissionSelection["approvalPolicy"])
+            : "on-request";
+        next.permissions = legacyPermissionsToV1({
+          sandboxMode: sandboxType || "workspaceWrite",
+          approvalPolicy,
+        });
+      }
+      await handleChangeV1Settings(next);
+    },
+    [activeChat, draftSettings, handleChangeV1Settings]
+  );
+
+  // Idempotent message submission (upload files -> steer active run OR submit new run)
   const pendingMsgRef = useRef<{ identity: string; id: string } | null>(null);
   const handleSendMessage = useCallback(
     async (payload: {
@@ -1399,115 +1929,165 @@ export function App() {
       permissions: PermissionSelection;
     }) => {
       setOperationError("");
-      await settingsQueueRef.current.catch(() => {});
+      let chatId = activeChat?.id || null;
+      const resolvedModelId = payload.model || v1Models[0]?.id || null;
+      const resolvedEffort = payload.effort || null;
 
-      let sid = activeSession?.id || null;
-      const cwd = effectiveWorkspacePath;
-      if (!sid) {
-        if (!cwd) {
-          const err = t("chat.noWorkspaceError");
-          setOperationError(err);
-          throw new Error(err);
+      if (!chatId) {
+        // Resolve project_id if drafting inside a project
+        let projectId: string | null = null;
+        if (newTarget?.kind === "project") {
+          const byId = newTarget.projectId
+            ? v1Projects.find((p) => p.id === newTarget.projectId)
+            : null;
+          const byRoot = v1Projects.find(
+            (p) => normalizePath(p.root) === normalizePath(newTarget.cwd)
+          );
+          if (byId) {
+            projectId = byId.id;
+          } else if (byRoot) {
+            projectId = byRoot.id;
+          } else if (newTarget.cwd) {
+            const createdProj = await v1Api.createProject(
+              newTarget.label || basename(newTarget.cwd),
+              newTarget.cwd
+            );
+            setV1Projects((prev) => [...prev, createdProj]);
+            projectId = createdProj.id;
+          }
         }
-        const created = await apiRequest<{ id: string }>("/api/coordinator/session", {
-          cwd,
-          ...(payload.model ? { model: payload.model } : {}),
-          ...(payload.effort ? { effort: payload.effort } : {}),
+        const initialSettings: V1ChatSettings = {
+          ...draftSettings,
+          model_id: resolvedModelId ?? draftSettings.model_id,
+          effort: resolvedEffort ?? draftSettings.effort,
+        };
+        const createdChat = await v1Api.createChat({
+          title: payload.text.trim().slice(0, 60) || undefined,
+          project_id: projectId,
+          settings: initialSettings,
         });
-        sid = created.id;
+        chatId = createdChat.id;
+        setV1Chats((prev) => [
+          { ...createdChat, unread: 0, run_state: null },
+          ...prev.filter((c) => c.id !== createdChat.id),
+        ]);
         setIsNewDraft(false);
-        setSelectedSessionId(sid);
+        setSelectedSessionId(chatId);
       }
 
-      const settingsBody: Record<string, unknown> = {
-        session_id: sid,
-        task_intensity: payload.taskIntensity,
-        approvalPolicy: payload.permissions.approvalPolicy,
-        sandboxPolicy: buildSandboxPolicy(payload.permissions.sandboxMode),
-        serviceTier: payload.permissions.serviceTier ?? null,
-        disabledPluginIds: payload.permissions.disabledPluginIds ?? [],
-      };
-      if (payload.permissions.approvalsReviewer) {
-        settingsBody.approvalsReviewer = payload.permissions.approvalsReviewer;
-      }
-      if (payload.model) settingsBody.model = payload.model;
-      if (payload.effort) settingsBody.effort = payload.effort;
-
-      await apiRequest("/api/coordinator/settings", settingsBody);
-
-      const fileAttachments = payload.attachments
-        .filter((a) => Boolean(a.path))
-        .map((a) => ({ path: a.path, label: a.name }));
-
-      const context: Record<string, unknown> = {
-        taskIntensity: payload.taskIntensity,
-      };
-      if (payload.input.length > 0) context.input = payload.input;
-      if (fileAttachments.length > 0) context.attachments = fileAttachments;
-      if (
-        payload.permissions.disabledPluginIds &&
-        payload.permissions.disabledPluginIds.length > 0
-      ) {
-        context.disabledPluginIds = payload.permissions.disabledPluginIds;
+      // Upload attached files to v1 /chats/{id}/files before submitting
+      const uploadedFileIds: string[] = [];
+      for (const att of payload.attachments) {
+        if (att.path) {
+          const uploaded = await v1Api.uploadLocalFile(chatId, att.path);
+          uploadedFileIds.push(uploaded.id);
+          setFilesById((prev) => ({ ...prev, [uploaded.id]: uploaded }));
+        } else if (att.dataUrl) {
+          const uploaded = await v1Api.uploadChatFile(
+            chatId,
+            att.name || "attachment.png",
+            stripDataUrlBase64(att.dataUrl)
+          );
+          uploadedFileIds.push(uploaded.id);
+          setFilesById((prev) => ({ ...prev, [uploaded.id]: uploaded }));
+        }
       }
 
-      const identity = JSON.stringify([sid, payload.text, context]);
-      let msgId: string;
+      const identity = JSON.stringify([chatId, payload.text, uploadedFileIds]);
+      let requestId: string;
       if (pendingMsgRef.current && pendingMsgRef.current.identity === identity) {
-        msgId = pendingMsgRef.current.id;
+        requestId = pendingMsgRef.current.id;
       } else {
-        msgId = makeRequestId();
-        pendingMsgRef.current = { identity, id: msgId };
+        requestId = makeRequestId();
+        pendingMsgRef.current = { identity, id: requestId };
       }
 
-      await apiRequest(
-        "/api/coordinator/message",
-        {
-          session_id: sid,
-          id: msgId,
+      const currentActiveRun =
+        chatId === activeChat?.id && activeChatRun && isV1RunActive(activeChatRun.state)
+          ? activeChatRun
+          : null;
+
+      let run: V1Run;
+      if (currentActiveRun) {
+        run = await v1Api.steerRun(currentActiveRun.id, requestId, {
           text: payload.text,
-          context,
-        },
-        { timeout: 45000 }
-      );
+          files: uploadedFileIds,
+        });
+      } else {
+        run = await v1Api.submitRun(chatId, {
+          request_id: requestId,
+          input: { text: payload.text, files: uploadedFileIds },
+          model_id: resolvedModelId,
+          effort: resolvedEffort,
+          max_steps: 32,
+        });
+      }
+
       pendingMsgRef.current = null;
+      setV1Runs((prev) => {
+        const map = new Map(prev.map((r) => [r.id, r]));
+        map.set(run.id, run);
+        return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
+      });
+      void loadChatDetails(chatId);
     },
-    [activeSession, effectiveWorkspacePath, t]
+    [
+      activeChat,
+      activeChatRun,
+      draftSettings,
+      loadChatDetails,
+      newTarget,
+      v1Models,
+      v1Projects,
+    ]
   );
 
-  const summarySession = useMemo(
-    () => (summarySessionId ? sessions.find((s) => s.id === summarySessionId) || null : null),
-    [summarySessionId, sessions]
+  const handleSendSvgAnnotation = useCallback(
+    async (text: string) => {
+      const chatId = activeChat?.id || topChatId;
+      const runs = runsByChatId.get(chatId) || [];
+      const running = runs.find((r) => isV1RunActive(r.state));
+      const reqId = makeRequestId();
+      if (running) {
+        await v1Api.steerRun(running.id, reqId, { text, files: [] });
+      } else {
+        await v1Api.submitRun(chatId, {
+          request_id: reqId,
+          input: { text, files: [] },
+          model_id: activeChat?.settings?.model_id || v1Models[0]?.id || null,
+          effort: activeChat?.settings?.effort || null,
+        });
+      }
+      void loadChatDetails(chatId);
+    },
+    [activeChat, loadChatDetails, runsByChatId, topChatId, v1Models]
   );
 
-  const backendStatus = !backendReady
-    ? backendBooting
-      ? "starting"
-      : "offline"
-    : coordState?.runtime || "running";
+  const handleWindowAction = useCallback(
+    (action: "minimize" | "maximize" | "close") => {
+      if (!bridgeAvailable) return;
+      void desktopBridge.windowAction(action).then((info) => {
+        if (info) setWindowState(info);
+      });
+    },
+    [bridgeAvailable]
+  );
 
-  const handleWindowAction = useCallback((action: "minimize" | "maximize" | "close") => {
-    if (!bridgeAvailable) return;
-    void desktopBridge.windowAction(action).then((info) => {
-      if (info) setWindowState(info);
-    });
-  }, [bridgeAvailable]);
-
+  // Sync dynamic tray tooltip with active runs, unread messages & pending approvals
   const unreadCodeyCount = useMemo(
     () => sessions.reduce((sum, s) => sum + (s.unread_count || 0), 0),
     [sessions]
   );
   const activeAgentsCount = useMemo(
-    () =>
-      sessions.reduce(
-        (sum, s) => sum + (s.active_agent_count || (s.running ? 1 : 0)),
-        0
-      ),
-    [sessions]
+    () => v1Runs.filter((r) => isV1RunActive(r.state)).length,
+    [v1Runs]
   );
+  const pendingV1ApprovalsCount = useMemo(
+    () => v1Approvals.filter((a) => a.state === "pending").length,
+    [v1Approvals]
+  );
+  const totalPendingApprovals = pendingV1ApprovalsCount + pendingNativeApprovals;
 
-  // Sync dynamic tray tooltip with active agents, unread messages & pending approvals
-  const totalPendingApprovals = pendingNativeApprovals + (coordState?.requests?.length || 0);
   useEffect(() => {
     if (!bridgeAvailable) return;
     void desktopBridge
@@ -1524,6 +2104,19 @@ export function App() {
     unreadCodeyCount,
     totalPendingApprovals,
   ]);
+
+  const summarySession = useMemo(
+    () => (summarySessionId ? sessions.find((s) => s.id === summarySessionId) || null : null),
+    [summarySessionId, sessions]
+  );
+
+  const backendStatus = !backendReady
+    ? backendBooting
+      ? "starting"
+      : "offline"
+    : sseStatus.state === "reconnecting"
+      ? "recovering"
+      : "running";
 
   return (
     <div className="cy-app-root">
@@ -1606,22 +2199,26 @@ export function App() {
           <NavRail
             activePage={activePage}
             onSelectPage={setActivePage}
-            nativeStatus={nativeStatus}
-            onReconnectNative={handleReconnectNative}
+            nativeStatus={
+              backendReady
+                ? { state: "ready", pid: null, error: null }
+                : nativeStatus
+            }
+            onReconnectNative={() => void refreshV1Snapshot({ startStream: true })}
             activeAgentsCount={activeAgentsCount}
-            pendingApprovalsCount={pendingNativeApprovals}
+            pendingApprovalsCount={totalPendingApprovals}
             runningAutomationsCount={runningAutomationsCount}
             unreadCodeyCount={unreadCodeyCount}
           />
 
-          {/* Keep-Alive: Your CodeY multi-agent workspace */}
+          {/* Keep-Alive: Your CodeY Rust v1 workspace */}
           <div className={cn("cy-keepalive-pane", activePage !== "codey" && "is-hidden")}>
             <ErrorBoundary label="Sidebar">
               <Sidebar
                 open={sidebarOpen}
                 sessions={sessions}
                 projects={projects}
-                looseRoots={looseRoots}
+                looseRoots={[]}
                 selectedSessionId={isNewDraft ? null : activeSession?.id || null}
                 newTarget={isNewDraft ? newTarget : null}
                 connections={connections}
@@ -1629,8 +2226,7 @@ export function App() {
                 onSelectSession={handleSelectSession}
                 onStartNewChat={handleStartNewChat}
                 onCreateProject={() => void handleCreateProject()}
-                onRemoveProject={(p) => void handleRemoveProject(p)}
-                onOpenGlobal={() => void handleOpenGlobal()}
+                onOpenGlobal={handleOpenGlobal}
                 onOpenHistory={() => setHistoryOpen(true)}
                 onOpenModels={() => {
                   setModelsInitialAdding(false);
@@ -1677,11 +2273,20 @@ export function App() {
                 projects={projects}
                 workspacePath={effectiveWorkspacePath}
                 connections={connections}
-                installedPlugins={installedPlugins}
+                installedPlugins={installedPluginsForComposer}
                 asideMode={asideMode}
                 pollError={pollError}
                 operationError={operationError}
                 prefill={codeyPrefill}
+                activeRun={activeChatRun}
+                recoveryCalls={activeRecoveryCalls}
+                v1ChatSettings={activeChat?.settings || draftSettings}
+                v1Roles={v1Roles}
+                v1Extensions={v1Extensions}
+                v1CapabilitiesByModel={v1CapabilitiesByModel}
+                onCancelRun={handleCancelRun}
+                onResolveRecovery={handleResolveRecovery}
+                onChangeV1Settings={handleChangeV1Settings}
                 onConsumePrefill={() => setCodeyPrefill(null)}
                 onToast={pushToast}
                 onClearError={() => setOperationError("")}
@@ -1697,7 +2302,9 @@ export function App() {
                 }}
                 onOpenSvg={setSvgDocument}
                 onOpenArtifactPreview={setArtifactPreview}
-                onRetryMessage={handleRetryMessage}
+                onRetryMessage={async () => {
+                  if (activeChat?.id) await loadChatDetails(activeChat.id);
+                }}
                 onReplyRequest={handleReplyRequest}
                 onChangeSettings={handleChangeSettings}
                 onSendMessage={handleSendMessage}
@@ -1736,12 +2343,16 @@ export function App() {
                 onInterruptAgent={handleInterruptAgent}
                 onOpenSvg={setSvgDocument}
                 onOpenArtifact={handleOpenArtifact}
+                onOpenChat={(chatId) => handleSelectSession(chatId)}
+                onOpenV1File={(fileId, name) => void handleOpenV1File(fileId, name)}
+                onFollowUpTask={handleFollowUpTask}
+                onReviewTask={handleReviewTask}
                 onReviewGitChanges={handleReviewGitChanges}
               />
             </ErrorBoundary>
           </div>
 
-          {/* Keep-Alive: Mounted secondary pages stay alive across tab switches */}
+          {/* Keep-Alive Secondary Pages */}
           <Suspense
             fallback={
               activePage !== "codey" ? (
@@ -1758,12 +2369,17 @@ export function App() {
             }
           >
             {mountedPages.has("codex") ? (
-              <div className={cn("cy-keepalive-pane cy-page-stage", activePage !== "codex" && "is-hidden")}>
+              <div
+                className={cn(
+                  "cy-keepalive-pane cy-page-stage",
+                  activePage !== "codex" && "is-hidden"
+                )}
+              >
                 <ErrorBoundary label="CodexWorkspace">
                   <CodexWorkspace
                     projects={projects}
                     connections={connections}
-                    models={coordState?.models || []}
+                    models={nativeModelsList}
                     defaultWorkspace={effectiveWorkspacePath}
                     nativeStatus={nativeStatus}
                     onReconnectNative={handleReconnectNative}
@@ -1777,11 +2393,17 @@ export function App() {
             ) : null}
 
             {mountedPages.has("skills") ? (
-              <div className={cn("cy-keepalive-pane cy-page-stage", activePage !== "skills" && "is-hidden")}>
+              <div
+                className={cn(
+                  "cy-keepalive-pane cy-page-stage",
+                  activePage !== "skills" && "is-hidden"
+                )}
+              >
                 <ErrorBoundary label="SkillsPage">
                   <SkillsPage
                     projects={projects}
                     activeWorkspace={effectiveWorkspacePath}
+                    v1RefreshNonce={extensionsRefreshNonce}
                     onUseSkillInCodey={handleUseSkillInCodey}
                     onUseSkillInCodex={handleUseSkillInCodex}
                     onNotify={handlePageNotify}
@@ -1791,11 +2413,17 @@ export function App() {
             ) : null}
 
             {mountedPages.has("plugins") ? (
-              <div className={cn("cy-keepalive-pane cy-page-stage", activePage !== "plugins" && "is-hidden")}>
+              <div
+                className={cn(
+                  "cy-keepalive-pane cy-page-stage",
+                  activePage !== "plugins" && "is-hidden"
+                )}
+              >
                 <ErrorBoundary label="PluginsPage">
                   <PluginsPage
                     projects={projects}
                     activeWorkspace={effectiveWorkspacePath}
+                    v1RefreshNonce={extensionsRefreshNonce}
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>
@@ -1803,19 +2431,36 @@ export function App() {
             ) : null}
 
             {mountedPages.has("mcp") ? (
-              <div className={cn("cy-keepalive-pane cy-page-stage", activePage !== "mcp" && "is-hidden")}>
+              <div
+                className={cn(
+                  "cy-keepalive-pane cy-page-stage",
+                  activePage !== "mcp" && "is-hidden"
+                )}
+              >
                 <ErrorBoundary label="McpPage">
-                  <McpPage onNotify={handlePageNotify} />
+                  <McpPage
+                    v1Capabilities={v1Capabilities}
+                    v1RefreshNonce={extensionsRefreshNonce}
+                    v1OAuthEvent={v1OAuthEvent}
+                    onNotify={handlePageNotify}
+                  />
                 </ErrorBoundary>
               </div>
             ) : null}
 
             {mountedPages.has("agents") ? (
-              <div className={cn("cy-keepalive-pane cy-page-stage", activePage !== "agents" && "is-hidden")}>
+              <div
+                className={cn(
+                  "cy-keepalive-pane cy-page-stage",
+                  activePage !== "agents" && "is-hidden"
+                )}
+              >
                 <ErrorBoundary label="AgentsHooksPage">
                   <AgentsHooksPage
                     projects={projects}
                     activeWorkspace={effectiveWorkspacePath}
+                    v1Models={v1Models}
+                    v1RefreshNonce={rolesRefreshNonce}
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>
@@ -1823,7 +2468,12 @@ export function App() {
             ) : null}
 
             {mountedPages.has("automations") ? (
-              <div className={cn("cy-keepalive-pane cy-page-stage", activePage !== "automations" && "is-hidden")}>
+              <div
+                className={cn(
+                  "cy-keepalive-pane cy-page-stage",
+                  activePage !== "automations" && "is-hidden"
+                )}
+              >
                 <ErrorBoundary label="AutomationsPage">
                   <AutomationsPage
                     projects={projects}
@@ -1836,16 +2486,24 @@ export function App() {
             ) : null}
 
             {mountedPages.has("monitor") ? (
-              <div className={cn("cy-keepalive-pane cy-page-stage", activePage !== "monitor" && "is-hidden")}>
+              <div
+                className={cn(
+                  "cy-keepalive-pane cy-page-stage",
+                  activePage !== "monitor" && "is-hidden"
+                )}
+              >
                 <ErrorBoundary label="MonitorPage">
                   <MonitorPage
                     sessions={sessions}
                     connections={connections}
-                    onSelectSession={(sid) => {
-                      handleSelectSession(sid);
-                      setActivePage("codey");
-                    }}
+                    v1Runs={v1Runs}
+                    v1Tasks={v1Tasks}
+                    v1Chats={v1Chats}
+                    v1Models={v1Models}
+                    onSelectSession={handleSelectSession}
+                    onOpenChat={(chatId) => handleSelectSession(chatId)}
                     onOpenCodexThread={handleOpenCodexThread}
+                    onV1Refresh={() => refreshV1Snapshot({ startStream: false })}
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>
@@ -1853,7 +2511,12 @@ export function App() {
             ) : null}
 
             {mountedPages.has("settings") ? (
-              <div className={cn("cy-keepalive-pane cy-page-stage", activePage !== "settings" && "is-hidden")}>
+              <div
+                className={cn(
+                  "cy-keepalive-pane cy-page-stage",
+                  activePage !== "settings" && "is-hidden"
+                )}
+              >
                 <ErrorBoundary label="SettingsPage">
                   <SettingsPage
                     themePref={themePref}
@@ -1863,11 +2526,15 @@ export function App() {
                     chatDensity={chatDensity}
                     onChangeChatDensity={setChatDensity}
                     connections={connections}
-                    onConnectionsUpdated={() => void refreshConnections()}
+                    onConnectionsUpdated={() => void refreshV1Snapshot({ startStream: false })}
                     projects={projects}
-                    onProjectsUpdated={setProjects}
+                    onProjectsUpdated={() => void refreshV1Snapshot({ startStream: false })}
                     nativeStatus={nativeStatus}
                     onReconnectNative={handleReconnectNative}
+                    v1Capabilities={v1Capabilities}
+                    v1Models={v1Models}
+                    summarySettings={v1SummarySettings}
+                    onV1Refresh={() => refreshV1Snapshot({ startStream: false })}
                     onOpenModelsModal={(startAdding, editModelId) => {
                       setModelsInitialAdding(Boolean(startAdding));
                       setModelsEditId(editModelId ?? null);
@@ -1885,13 +2552,12 @@ export function App() {
       {/* Modals */}
       <SummaryModal
         session={summarySession}
-        requesting={summaryRequesting}
-        error={summaryError}
-        onRetry={(sid) => void requestSummary(sid, true)}
-        onClose={() => {
-          setSummarySessionId(null);
-          setSummaryError("");
-        }}
+        chatId={summarySessionId}
+        summaryRefreshNonce={summaryRefreshNonce}
+        requesting={false}
+        error=""
+        onRetry={() => {}}
+        onClose={() => setSummarySessionId(null)}
       />
 
       <RenameModal
@@ -1909,20 +2575,14 @@ export function App() {
         open={commandOpen}
         sessions={sessions}
         onClose={() => setCommandOpen(false)}
-        onSelectSession={(id) => {
-          handleSelectSession(id);
-          setActivePage("codey");
-        }}
+        onSelectSession={handleSelectSession}
         onNavigatePage={setActivePage}
         onNewChat={() => {
           setActivePage("codey");
           handleStartNewChat({ kind: "loose" });
         }}
         onNewProject={() => void handleCreateProject()}
-        onOpenGlobal={() => {
-          setActivePage("codey");
-          void handleOpenGlobal();
-        }}
+        onOpenGlobal={handleOpenGlobal}
         onOpenHistory={() => setHistoryOpen(true)}
         onOpenModels={() => {
           setModelsInitialAdding(false);
@@ -1941,8 +2601,12 @@ export function App() {
         <HistoryModal
           open={historyOpen}
           onClose={() => setHistoryOpen(false)}
-          models={coordState?.models || []}
+          models={nativeModelsList}
           connections={connections}
+          onOpenChat={(chatId) => {
+            setHistoryOpen(false);
+            handleSelectSession(chatId);
+          }}
           onToast={pushToast}
         />
       </ErrorBoundary>
@@ -1959,7 +2623,11 @@ export function App() {
           initialAdding={modelsInitialAdding}
           initialEditModelId={modelsEditId}
           connections={connections}
-          onRefreshConnections={refreshConnections}
+          v1Models={v1Models}
+          v1Capabilities={v1Capabilities}
+          summarySettings={v1SummarySettings}
+          onV1Updated={() => refreshV1Snapshot({ startStream: false })}
+          onRefreshConnections={() => refreshV1Snapshot({ startStream: false })}
           onClose={() => {
             setModelsOpen(false);
             setModelsEditId(null);
@@ -1971,6 +2639,7 @@ export function App() {
       <ErrorBoundary label="SvgEditorModal" onReset={() => setSvgDocument(null)}>
         <SvgEditorModal
           document={svgDocument}
+          onSendAnnotation={handleSendSvgAnnotation}
           onClose={() => setSvgDocument(null)}
           onToast={pushToast}
         />
@@ -1978,6 +2647,7 @@ export function App() {
 
       <ArtifactPreviewModal
         preview={artifactPreview}
+        workspacePath={effectiveWorkspacePath}
         onClose={() => setArtifactPreview(null)}
       />
 

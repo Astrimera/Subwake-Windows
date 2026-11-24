@@ -24,6 +24,17 @@ import type {
   NativeWindowsSandboxReadiness,
   ThemePreference,
   UiScale,
+  V1Capabilities,
+  V1Health,
+  V1LegacyImportResponse,
+  V1Model,
+  V1ModelCapabilities,
+  V1ModelService,
+  V1Project,
+  V1ServiceDiscoverResponse,
+  V1ServiceInput,
+  V1SummarySettings,
+  V1Wire,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
 import {
@@ -33,6 +44,7 @@ import {
   makeRequestId,
   nativeRpc,
 } from "../../lib/ipc";
+import { hasV1Feature, v1Api } from "../../lib/v1Client";
 import { basename, cn, formatBytes, normalizePath } from "../../lib/format";
 import {
   IconActivity,
@@ -47,6 +59,7 @@ import {
   IconCopy,
   IconCpu,
   IconDatabase,
+  IconDownload,
   IconEdit,
   IconExternalLink,
   IconEye,
@@ -58,13 +71,16 @@ import {
   IconGauge,
   IconGripVertical,
   IconImage,
+  IconKey,
   IconLanguages,
   IconLayers,
   IconLogOut,
   IconMoon,
+  IconPlug,
   IconPlus,
   IconRefresh,
   IconSave,
+  IconSearch,
   IconShield,
   IconSliders,
   IconSparkles,
@@ -72,6 +88,7 @@ import {
   IconTrash,
   IconUsers,
   IconX,
+  IconZap,
 } from "../Icons";
 import "../../styles/modals.css";
 import "../../styles/settings.css";
@@ -91,6 +108,10 @@ export interface SettingsPageProps {
   onReconnectNative: () => void;
   onOpenModelsModal: (startAdding?: boolean, editModelId?: string | null) => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
+  v1Capabilities?: V1Capabilities | null;
+  v1Models?: V1Model[];
+  summarySettings?: V1SummarySettings | null;
+  onV1Refresh?: () => Promise<void> | void;
 }
 
 type SettingsSectionId =
@@ -107,8 +128,46 @@ interface MergedProjectEntry {
   label: string;
   nativeId?: string;
   localId?: string;
+  v1Id?: string;
   isNative: boolean;
   isLocal: boolean;
+  isV1: boolean;
+}
+
+interface V1ServiceDraft {
+  name: string;
+  url: string;
+  api_key: string;
+  api_key_env: string;
+  clear_secret: boolean;
+}
+
+const BLANK_V1_SERVICE_DRAFT: V1ServiceDraft = {
+  name: "",
+  url: "",
+  api_key: "",
+  api_key_env: "",
+  clear_secret: false,
+};
+
+function isV1ConflictError(error: unknown): boolean {
+  const msg = errorMessage(error).toLowerCase();
+  return msg.includes("409") || msg.includes("conflict") || msg.includes("in use") || msg.includes("linked");
+}
+
+function isV1NotFoundError(error: unknown): boolean {
+  const msg = errorMessage(error).toLowerCase();
+  return msg.includes("404") || msg.includes("not found");
+}
+
+function v1ModelFeatureKeys(model: V1Model): string[] {
+  return [
+    "text",
+    "streaming",
+    "tools",
+    "vision",
+    ...(model.spec.efforts || []).map((lvl) => `effort:${lvl}`),
+  ];
 }
 
 interface NativeConfigOriginMeta {
@@ -577,6 +636,10 @@ export function SettingsPage({
   onReconnectNative,
   onOpenModelsModal,
   onNotify,
+  v1Capabilities = null,
+  v1Models,
+  summarySettings = null,
+  onV1Refresh,
 }: SettingsPageProps) {
   const { t, locale, preference, setPreference } = useI18n();
   const bi = useCallback(
@@ -688,10 +751,65 @@ export function SettingsPage({
   );
   const [memoryLoading, setMemoryLoading] = useState(false);
 
+  // Rust v1 Backend State (Models, Shared Services, Capabilities, Summary, Projects & Legacy Import)
+  const [localV1Caps, setLocalV1Caps] = useState<V1Capabilities | null>(v1Capabilities);
+  const [v1Health, setV1Health] = useState<V1Health | null>(null);
+  const [v1DiagLoading, setV1DiagLoading] = useState(false);
+  const [v1ModelsList, setV1ModelsList] = useState<V1Model[]>(v1Models || []);
+  const [v1Services, setV1Services] = useState<V1ModelService[]>([]);
+  const [v1ServicesSupported, setV1ServicesSupported] = useState(
+    !v1Capabilities || hasV1Feature(v1Capabilities, "model_services")
+  );
+  const [v1CapsSupported, setV1CapsSupported] = useState(
+    !v1Capabilities || hasV1Feature(v1Capabilities, "model_capabilities")
+  );
+  const [v1Summary, setV1Summary] = useState<V1SummarySettings>(
+    summarySettings || { model_id: null, automatic: true }
+  );
+  const [v1Projects, setV1Projects] = useState<V1Project[]>([]);
+  const [v1BackendAvailable, setV1BackendAvailable] = useState(Boolean(v1Capabilities || v1Models));
+
+  // V1 Shared Model Services UI state
+  const [svcAdding, setSvcAdding] = useState(false);
+  const [svcEditingId, setSvcEditingId] = useState<string | null>(null);
+  const [svcEditingHasKey, setSvcEditingHasKey] = useState(false);
+  const [svcDraft, setSvcDraft] = useState<V1ServiceDraft>(BLANK_V1_SERVICE_DRAFT);
+  const [svcShowKey, setSvcShowKey] = useState(false);
+  const [svcRemovingId, setSvcRemovingId] = useState<string | null>(null);
+  const [svcDiscoveringId, setSvcDiscoveringId] = useState<string | null>(null);
+  const [svcDiscovered, setSvcDiscovered] = useState<Record<string, V1ServiceDiscoverResponse>>({});
+  const [svcExpandedDiscoverId, setSvcExpandedDiscoverId] = useState<string | null>(null);
+  const [svcDiscoverFilter, setSvcDiscoverFilter] = useState("");
+  const [svcDiscoverWire, setSvcDiscoverWire] = useState<V1Wire>("chat_completions");
+  const [svcRegisteringKey, setSvcRegisteringKey] = useState<string | null>(null);
+
+  // V1 Per-Model Probe & Capabilities UI state
+  const [v1ProbingModelId, setV1ProbingModelId] = useState<string | null>(null);
+  const [v1ProbePassedId, setV1ProbePassedId] = useState<string | null>(null);
+  const [v1OpenCapsId, setV1OpenCapsId] = useState<string | null>(null);
+  const [v1CapsByModel, setV1CapsByModel] = useState<Record<string, V1ModelCapabilities>>({});
+  const [v1LoadingCapsId, setV1LoadingCapsId] = useState<string | null>(null);
+  const [v1ProbingCapsId, setV1ProbingCapsId] = useState<string | null>(null);
+  const [v1SavingOverrideKey, setV1SavingOverrideKey] = useState<string | null>(null);
+
+  // V1 Legacy CodeY Config Import state
+  const [legacyIncludeCreds, setLegacyIncludeCreds] = useState(false);
+  const [legacyBusy, setLegacyBusy] = useState(false);
+  const [legacyError, setLegacyError] = useState("");
+  const [legacyPreview, setLegacyPreview] = useState<{
+    file: string;
+    kind: "projects" | "models";
+    includeCredentials: boolean;
+    committed: boolean;
+    response: V1LegacyImportResponse;
+  } | null>(null);
+
   const notifyRef = useRef(onNotify);
   notifyRef.current = onNotify;
   const connectionsUpdatedRef = useRef(onConnectionsUpdated);
   connectionsUpdatedRef.current = onConnectionsUpdated;
+  const onV1RefreshRef = useRef(onV1Refresh);
+  onV1RefreshRef.current = onV1Refresh;
   const confirmResetTimerRef = useRef<number | null>(null);
   const copiedLayerTimerRef = useRef<number | null>(null);
   const rawConfigDirty =
@@ -913,6 +1031,155 @@ export function SettingsPage({
       setMemoryLoading(false);
     }
   }, [nativeReady]);
+
+  // Keep local Rust v1 state synced with incoming props
+  useEffect(() => {
+    if (v1Capabilities) {
+      setLocalV1Caps(v1Capabilities);
+      setV1BackendAvailable(true);
+      setV1ServicesSupported(hasV1Feature(v1Capabilities, "model_services"));
+      setV1CapsSupported(hasV1Feature(v1Capabilities, "model_capabilities"));
+    }
+  }, [v1Capabilities]);
+
+  useEffect(() => {
+    if (v1Models) {
+      setV1ModelsList(v1Models);
+      setV1BackendAvailable(true);
+    }
+  }, [v1Models]);
+
+  useEffect(() => {
+    if (summarySettings) {
+      setV1Summary(summarySettings);
+    }
+  }, [summarySettings]);
+
+  const effectiveV1Caps = v1Capabilities ?? localV1Caps;
+  const hasV1Bridge =
+    hasDesktopBridge() && typeof window.codey?.v1Request === "function";
+
+  const loadV1Diagnostics = useCallback(async () => {
+    if (!hasV1Bridge) return;
+    setV1DiagLoading(true);
+    try {
+      const [capsRes, healthRes] = await Promise.allSettled([
+        v1Api.capabilities(),
+        v1Api.health(),
+      ]);
+      if (capsRes.status === "fulfilled" && capsRes.value) {
+        setLocalV1Caps(capsRes.value);
+        setV1BackendAvailable(true);
+        if (Array.isArray(capsRes.value.features) && capsRes.value.features.length > 0) {
+          setV1ServicesSupported(hasV1Feature(capsRes.value, "model_services"));
+          setV1CapsSupported(hasV1Feature(capsRes.value, "model_capabilities"));
+        }
+      }
+      if (healthRes.status === "fulfilled" && healthRes.value) {
+        setV1Health(healthRes.value);
+        setV1BackendAvailable(true);
+      }
+    } finally {
+      setV1DiagLoading(false);
+    }
+  }, [hasV1Bridge]);
+
+  const loadV1ModelsSection = useCallback(async () => {
+    if (!hasV1Bridge) return;
+    const shouldFetchServices =
+      !effectiveV1Caps ||
+      effectiveV1Caps.features.length === 0 ||
+      hasV1Feature(effectiveV1Caps, "model_services");
+    const [modelsRes, servicesRes, summaryRes] = await Promise.allSettled([
+      v1Api.listModels(),
+      shouldFetchServices ? v1Api.listModelServices() : Promise.resolve(null),
+      v1Api.getSummarySettings(),
+    ]);
+    if (modelsRes.status === "fulfilled" && Array.isArray(modelsRes.value?.models)) {
+      setV1ModelsList(modelsRes.value.models);
+      setV1BackendAvailable(true);
+    }
+    if (servicesRes.status === "fulfilled" && servicesRes.value) {
+      setV1Services(
+        Array.isArray(servicesRes.value.services) ? servicesRes.value.services : []
+      );
+      setV1ServicesSupported(true);
+    } else if (
+      servicesRes.status === "rejected" &&
+      isV1NotFoundError(servicesRes.reason)
+    ) {
+      setV1ServicesSupported(false);
+    }
+    if (summaryRes.status === "fulfilled" && summaryRes.value) {
+      setV1Summary(summaryRes.value);
+    }
+  }, [hasV1Bridge, effectiveV1Caps]);
+
+  const loadV1Projects = useCallback(async () => {
+    if (!hasV1Bridge) return;
+    try {
+      const res = await v1Api.listProjects();
+      if (Array.isArray(res?.projects)) {
+        setV1Projects(res.projects);
+        setV1BackendAvailable(true);
+      }
+    } catch {
+      // Keep local/native projects functional if v1 projects unavailable
+    }
+  }, [hasV1Bridge]);
+
+  // Fetch Rust v1 data lazily on section switch & initial mount
+  useEffect(() => {
+    if (!hasV1Bridge) return;
+    if (!effectiveV1Caps) {
+      void loadV1Diagnostics();
+    }
+    if (section === "models") {
+      void loadV1ModelsSection();
+    } else if (section === "projects") {
+      void loadV1Projects();
+    } else if (section === "memory") {
+      void loadV1Diagnostics();
+    }
+  }, [
+    section,
+    hasV1Bridge,
+    effectiveV1Caps,
+    loadV1ModelsSection,
+    loadV1Projects,
+    loadV1Diagnostics,
+  ]);
+
+  // Subscribe to Rust v1 SSE events for live settings sync
+  useEffect(() => {
+    if (!hasV1Bridge) return;
+    const unsubscribe = desktopBridge.onV1Event((evt) => {
+      if (
+        evt.kind === "model.saved" ||
+        evt.kind === "model.removed" ||
+        evt.kind === "model.service_changed" ||
+        evt.kind === "summary.settings"
+      ) {
+        void loadV1ModelsSection();
+      } else if (evt.kind === "model.capabilities_changed") {
+        const modelId = typeof evt.data?.id === "string" ? evt.data.id : null;
+        if (modelId && v1OpenCapsId === modelId) {
+          void v1Api
+            .getModelCapabilities(modelId)
+            .then((caps) => {
+              setV1CapsByModel((prev) => ({ ...prev, [modelId]: caps }));
+            })
+            .catch(() => {});
+        }
+      } else if (evt.kind === "project.saved") {
+        void loadV1Projects();
+      } else if (evt.kind === "legacy.imported") {
+        void loadV1Projects();
+        void loadV1ModelsSection();
+      }
+    });
+    return () => unsubscribe();
+  }, [hasV1Bridge, v1OpenCapsId, loadV1ModelsSection, loadV1Projects]);
 
   // Load multi-account pool whenever Account section is opened or connections change
   useEffect(() => {
@@ -1481,6 +1748,16 @@ export function SettingsPage({
     async (modelId: string) => {
       setModelsBusy(true);
       try {
+        if (hasV1Bridge && v1ModelsList.some((m) => m.id === modelId)) {
+          await v1Api.deleteModel(modelId);
+          setRemovingModelId(null);
+          if (v1OpenCapsId === modelId) setV1OpenCapsId(null);
+          await loadV1ModelsSection();
+          await onV1RefreshRef.current?.();
+          connectionsUpdatedRef.current();
+          notifyRef.current?.(t("models.savedBadge"), "success");
+          return;
+        }
         await apiRequest("/api/custom-models/remove", { id: modelId });
         await apiRequest("/api/model-connections", { apply: true }).catch(() => {});
         setRemovingModelId(null);
@@ -1492,7 +1769,295 @@ export function SettingsPage({
         setModelsBusy(false);
       }
     },
+    [hasV1Bridge, v1ModelsList, v1OpenCapsId, loadV1ModelsSection, t]
+  );
+
+  /* ------------------------------------------------------------------------ */
+  /* Rust v1 Models, Services, Summary & Capabilities Actions                 */
+  /* ------------------------------------------------------------------------ */
+
+  const v1ServicesById = useMemo(
+    () => new Map(v1Services.map((s) => [s.id, s])),
+    [v1Services]
+  );
+
+  const v1LinkedCountByService = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of v1ModelsList) {
+      if (m.service_id) {
+        counts.set(m.service_id, (counts.get(m.service_id) || 0) + 1);
+      }
+    }
+    return counts;
+  }, [v1ModelsList]);
+
+  const handleUpdateV1Summary = useCallback(
+    async (next: V1SummarySettings) => {
+      setModelsBusy(true);
+      setSummarySaved(false);
+      const prev = v1Summary;
+      setV1Summary(next);
+      try {
+        const saved = await v1Api.setSummarySettings(next);
+        setV1Summary(saved);
+        setSummarySaved(true);
+        await onV1RefreshRef.current?.();
+        connectionsUpdatedRef.current();
+        notifyRef.current?.(t("models.savedBadge"), "success");
+      } catch (err) {
+        setV1Summary(prev);
+        notifyRef.current?.(errorMessage(err), "error");
+      } finally {
+        setModelsBusy(false);
+      }
+    },
+    [v1Summary, t]
+  );
+
+  const handleProbeV1Model = useCallback(
+    async (modelId: string) => {
+      setV1ProbingModelId(modelId);
+      try {
+        await v1Api.probeModel(modelId);
+        setV1ProbePassedId(modelId);
+        notifyRef.current?.(t("v1.probeModelOk"), "success");
+      } catch (err) {
+        notifyRef.current?.(errorMessage(err), "error");
+      } finally {
+        setV1ProbingModelId(null);
+      }
+    },
     [t]
+  );
+
+  const handleToggleV1CapsDrawer = useCallback(
+    async (modelId: string) => {
+      if (v1OpenCapsId === modelId) {
+        setV1OpenCapsId(null);
+        return;
+      }
+      setV1OpenCapsId(modelId);
+      setV1LoadingCapsId(modelId);
+      try {
+        const caps = await v1Api.getModelCapabilities(modelId);
+        setV1CapsByModel((prev) => ({ ...prev, [modelId]: caps }));
+      } catch (err) {
+        if (isV1NotFoundError(err)) {
+          setV1CapsSupported(false);
+          setV1OpenCapsId(null);
+        } else {
+          notifyRef.current?.(errorMessage(err), "error");
+        }
+      } finally {
+        setV1LoadingCapsId((cur) => (cur === modelId ? null : cur));
+      }
+    },
+    [v1OpenCapsId]
+  );
+
+  const handleProbeV1Caps = useCallback(
+    async (modelId: string) => {
+      setV1ProbingCapsId(modelId);
+      try {
+        const updated = await v1Api.probeModelCapabilities(modelId);
+        setV1CapsByModel((prev) => ({ ...prev, [modelId]: updated }));
+        notifyRef.current?.(t("v1.probeModelOk"), "success");
+      } catch (err) {
+        notifyRef.current?.(errorMessage(err), "error");
+      } finally {
+        setV1ProbingCapsId((cur) => (cur === modelId ? null : cur));
+      }
+    },
+    [t]
+  );
+
+  const handleSetV1CapOverride = useCallback(
+    async (modelId: string, feature: string, value: boolean | null) => {
+      const current = v1CapsByModel[modelId] || { checks: {}, overrides: {} };
+      const nextOverrides: Record<string, boolean> = { ...current.overrides };
+      if (value === null) {
+        delete nextOverrides[feature];
+      } else {
+        nextOverrides[feature] = value;
+      }
+      const key = `${modelId}::${feature}`;
+      setV1SavingOverrideKey(key);
+      try {
+        const updated = await v1Api.setModelCapabilityOverrides(modelId, nextOverrides);
+        setV1CapsByModel((prev) => ({ ...prev, [modelId]: updated }));
+        await onV1RefreshRef.current?.();
+      } catch (err) {
+        notifyRef.current?.(errorMessage(err), "error");
+      } finally {
+        setV1SavingOverrideKey((cur) => (cur === key ? null : cur));
+      }
+    },
+    [v1CapsByModel]
+  );
+
+  const v1CapFeatureLabel = useCallback(
+    (feature: string): string => {
+      if (feature === "text") return t("v1.capText");
+      if (feature === "streaming") return t("v1.capStreaming");
+      if (feature === "tools") return t("v1.capTools");
+      if (feature === "vision") return t("v1.capVision");
+      if (feature.startsWith("effort:")) {
+        return t("v1.capEffort", { level: feature.slice("effort:".length) });
+      }
+      return feature;
+    },
+    [t]
+  );
+
+  const startAddV1Service = useCallback(() => {
+    setSvcEditingId(null);
+    setSvcEditingHasKey(false);
+    setSvcDraft(BLANK_V1_SERVICE_DRAFT);
+    setSvcShowKey(false);
+    setSvcAdding(true);
+  }, []);
+
+  const startEditV1Service = useCallback((svc: V1ModelService) => {
+    setSvcAdding(false);
+    setSvcEditingId(svc.id);
+    setSvcEditingHasKey(Boolean(svc.encrypted_key));
+    setSvcDraft({
+      name: svc.name || "",
+      url: svc.url || "",
+      api_key: "",
+      api_key_env: svc.api_key_env || "",
+      clear_secret: false,
+    });
+    setSvcShowKey(false);
+    setSvcRemovingId(null);
+  }, []);
+
+  const closeV1ServiceForm = useCallback(() => {
+    setSvcAdding(false);
+    setSvcEditingId(null);
+    setSvcEditingHasKey(false);
+    setSvcDraft(BLANK_V1_SERVICE_DRAFT);
+    setSvcShowKey(false);
+  }, []);
+
+  const handleSubmitV1Service = useCallback(
+    async (event: React.FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      const name = svcDraft.name.trim();
+      const url = svcDraft.url.trim();
+      if (!name || !url) return;
+      const payload: V1ServiceInput = {
+        name,
+        url,
+        api_key_env: svcDraft.api_key_env.trim() || null,
+        api_key: svcDraft.api_key.trim() || null,
+        clear_secret: svcDraft.clear_secret,
+      };
+      setModelsBusy(true);
+      try {
+        if (svcEditingId) {
+          await v1Api.updateModelService(svcEditingId, payload);
+        } else {
+          await v1Api.createModelService(payload);
+        }
+        await loadV1ModelsSection();
+        await onV1RefreshRef.current?.();
+        notifyRef.current?.(t("models.savedChanges"), "success");
+        closeV1ServiceForm();
+      } catch (err) {
+        notifyRef.current?.(errorMessage(err), "error");
+      } finally {
+        setModelsBusy(false);
+      }
+    },
+    [svcDraft, svcEditingId, loadV1ModelsSection, closeV1ServiceForm, t]
+  );
+
+  const handleDeleteV1Service = useCallback(
+    async (serviceId: string) => {
+      setModelsBusy(true);
+      try {
+        await v1Api.deleteModelService(serviceId);
+        setSvcRemovingId(null);
+        if (svcEditingId === serviceId) closeV1ServiceForm();
+        if (svcExpandedDiscoverId === serviceId) setSvcExpandedDiscoverId(null);
+        await loadV1ModelsSection();
+        await onV1RefreshRef.current?.();
+        notifyRef.current?.(t("models.savedBadge"), "success");
+      } catch (err) {
+        notifyRef.current?.(
+          isV1ConflictError(err) ? t("v1.servicesDeleteBlocked") : errorMessage(err),
+          "error"
+        );
+      } finally {
+        setModelsBusy(false);
+      }
+    },
+    [svcEditingId, svcExpandedDiscoverId, closeV1ServiceForm, loadV1ModelsSection, t]
+  );
+
+  const handleDiscoverV1Service = useCallback(async (svc: V1ModelService) => {
+    setSvcDiscoveringId(svc.id);
+    try {
+      const res = await v1Api.discoverServiceModels(svc.id);
+      setSvcDiscovered((prev) => ({ ...prev, [svc.id]: res }));
+      setSvcExpandedDiscoverId(svc.id);
+      setSvcDiscoverFilter("");
+    } catch (err) {
+      notifyRef.current?.(errorMessage(err), "error");
+    } finally {
+      setSvcDiscoveringId(null);
+    }
+  }, []);
+
+  const handleRegisterV1Discovered = useCallback(
+    async (svc: V1ModelService, upstreamId: string) => {
+      const key = `${svc.id}::${upstreamId}`;
+      setSvcRegisteringKey(key);
+      try {
+        const reg = await v1Api.registerServiceModel(svc.id, {
+          spec: {
+            name: upstreamId,
+            model: upstreamId,
+            url: svc.url,
+            wire: svcDiscoverWire,
+            context_tokens: 64000,
+            efforts: [],
+            image_input: false,
+            stream: true,
+          },
+        });
+        setSvcDiscovered((prev) => {
+          const cur = prev[svc.id];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [svc.id]: {
+              ...cur,
+              models: cur.models.map((item) =>
+                item.id === upstreamId
+                  ? {
+                      ...item,
+                      registered_model_ids: item.registered_model_ids.includes(reg.id)
+                        ? item.registered_model_ids
+                        : [...item.registered_model_ids, reg.id],
+                    }
+                  : item
+              ),
+            },
+          };
+        });
+        await loadV1ModelsSection();
+        await onV1RefreshRef.current?.();
+        connectionsUpdatedRef.current();
+        notifyRef.current?.(t("models.savedChanges"), "success");
+      } catch (err) {
+        notifyRef.current?.(errorMessage(err), "error");
+      } finally {
+        setSvcRegisteringKey(null);
+      }
+    },
+    [svcDiscoverWire, loadV1ModelsSection, t]
   );
 
   /* ------------------------------------------------------------------------ */
@@ -1725,19 +2290,41 @@ export function SettingsPage({
   const mergedProjects = useMemo<MergedProjectEntry[]>(() => {
     const map = new Map<string, MergedProjectEntry>();
 
+    for (const vp of v1Projects) {
+      if (!vp.root) continue;
+      const key = normalizePath(vp.root);
+      if (!key) continue;
+      map.set(key, {
+        key,
+        path: vp.root,
+        label: vp.title || basename(vp.root),
+        v1Id: vp.id,
+        isNative: false,
+        isLocal: false,
+        isV1: true,
+      });
+    }
+
     for (const np of nativeProjects) {
       const rootPath = np.roots?.[0]?.path;
       if (!rootPath) continue;
       const key = normalizePath(rootPath);
       if (!key) continue;
-      map.set(key, {
-        key,
-        path: rootPath,
-        label: np.name || basename(rootPath),
-        nativeId: np.id,
-        isNative: true,
-        isLocal: false,
-      });
+      const existing = map.get(key);
+      if (existing) {
+        existing.nativeId = np.id;
+        existing.isNative = true;
+      } else {
+        map.set(key, {
+          key,
+          path: rootPath,
+          label: np.name || basename(rootPath),
+          nativeId: np.id,
+          isNative: true,
+          isLocal: false,
+          isV1: false,
+        });
+      }
     }
 
     for (const lp of projects) {
@@ -1755,12 +2342,13 @@ export function SettingsPage({
           localId: lp.id,
           isNative: false,
           isLocal: true,
+          isV1: false,
         });
       }
     }
 
     return [...map.values()].sort((a, b) => a.label.localeCompare(b.label));
-  }, [nativeProjects, projects]);
+  }, [v1Projects, nativeProjects, projects]);
 
   const handleAddProject = useCallback(async () => {
     if (projectsBusy) return;
@@ -1771,6 +2359,14 @@ export function SettingsPage({
       const folderPath = picked.path;
       const label = picked.label || basename(folderPath);
       const normKey = normalizePath(folderPath);
+
+      if (hasV1Bridge) {
+        try {
+          await v1Api.createProject(label, folderPath);
+        } catch (err) {
+          notifyRef.current?.(errorMessage(err), "error");
+        }
+      }
 
       if (nativeReady) {
         try {
@@ -1799,13 +2395,22 @@ export function SettingsPage({
         onProjectsUpdated(saved);
       }
 
-      await loadNativeProjects();
+      await Promise.all([loadNativeProjects(), loadV1Projects()]);
+      await onV1RefreshRef.current?.();
     } catch (err) {
       notifyRef.current?.(errorMessage(err), "error");
     } finally {
       setProjectsBusy(false);
     }
-  }, [projectsBusy, nativeReady, projects, onProjectsUpdated, loadNativeProjects]);
+  }, [
+    projectsBusy,
+    hasV1Bridge,
+    nativeReady,
+    projects,
+    onProjectsUpdated,
+    loadNativeProjects,
+    loadV1Projects,
+  ]);
 
   const handleRemoveProject = useCallback(
     async (entry: MergedProjectEntry) => {
@@ -1839,6 +2444,119 @@ export function SettingsPage({
       notifyRef.current?.(errorMessage(err), "error");
     }
   }, []);
+
+  /* ------------------------------------------------------------------------ */
+  /* Legacy CodeY Config Import (Explicit Preview -> Commit)                  */
+  /* ------------------------------------------------------------------------ */
+
+  const runLegacyPreview = useCallback(
+    async (file: string, kind: "projects" | "models", includeCreds: boolean) => {
+      setLegacyBusy(true);
+      setLegacyError("");
+      try {
+        const response = await v1Api.importLegacy({
+          file,
+          kind,
+          preview: true,
+          include_credentials: kind === "models" ? includeCreds : false,
+        });
+        setLegacyPreview({
+          file,
+          kind,
+          includeCredentials: kind === "models" ? includeCreds : false,
+          committed: false,
+          response,
+        });
+      } catch (err) {
+        const msg = errorMessage(err);
+        setLegacyError(msg);
+        notifyRef.current?.(msg, "error");
+      } finally {
+        setLegacyBusy(false);
+      }
+    },
+    []
+  );
+
+  const handlePickLegacyImport = useCallback(
+    async (kind: "projects" | "models") => {
+      if (legacyBusy || !hasDesktopBridge()) return;
+      const picked = await desktopBridge.pickSingleFile({
+        title:
+          kind === "projects"
+            ? t("v1.legacyPickProjects")
+            : t("v1.legacyPickModels"),
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (picked.canceled || !picked.path) return;
+      await runLegacyPreview(picked.path, kind, legacyIncludeCreds);
+    },
+    [legacyBusy, legacyIncludeCreds, runLegacyPreview, t]
+  );
+
+  const handleToggleLegacyIncludeCreds = useCallback(
+    (checked: boolean) => {
+      setLegacyIncludeCreds(checked);
+      if (
+        legacyPreview &&
+        legacyPreview.kind === "models" &&
+        !legacyPreview.committed
+      ) {
+        void runLegacyPreview(legacyPreview.file, "models", checked);
+      }
+    },
+    [legacyPreview, runLegacyPreview]
+  );
+
+  const handleCommitLegacyImport = useCallback(async () => {
+    if (!legacyPreview || legacyBusy || legacyPreview.committed) return;
+    setLegacyBusy(true);
+    setLegacyError("");
+    try {
+      const response = await v1Api.importLegacy({
+        file: legacyPreview.file,
+        kind: legacyPreview.kind,
+        preview: false,
+        include_credentials:
+          legacyPreview.kind === "models"
+            ? legacyPreview.includeCredentials
+            : false,
+      });
+      setLegacyPreview((prev) =>
+        prev ? { ...prev, committed: true, response } : null
+      );
+      await Promise.all([loadV1Projects(), loadV1ModelsSection()]);
+      await onV1RefreshRef.current?.();
+      connectionsUpdatedRef.current();
+      notifyRef.current?.(t("v1.legacyStatusImported"), "success");
+    } catch (err) {
+      const msg = errorMessage(err);
+      setLegacyError(msg);
+      notifyRef.current?.(msg, "error");
+    } finally {
+      setLegacyBusy(false);
+    }
+  }, [legacyPreview, legacyBusy, loadV1Projects, loadV1ModelsSection, t]);
+
+  const legacyStatusMeta = useCallback(
+    (status: string): { label: string; tone: "done" | "active" | "warn" | "idle" } => {
+      const norm = status.trim().toLowerCase();
+      if (norm === "imported" || norm === "created" || norm === "updated") {
+        return { label: t("v1.legacyStatusImported"), tone: "done" };
+      }
+      if (norm === "reused" || norm === "existing") {
+        return { label: t("v1.legacyStatusReused"), tone: "active" };
+      }
+      if (norm === "needs_configuration" || norm === "needs_config") {
+        return { label: t("v1.legacyStatusNeedsConfig"), tone: "warn" };
+      }
+      if (norm === "skipped") {
+        return { label: t("v1.legacyStatusSkipped"), tone: "idle" };
+      }
+      return { label: status, tone: "idle" };
+    },
+    [t]
+  );
 
   /* ------------------------------------------------------------------------ */
   /* Memory & Experimental Feature Actions                                    */
@@ -3228,7 +3946,404 @@ export function SettingsPage({
         </div>
       </section>
 
-      {/* Summary Model Card */}
+      {/* Rust v1 Shared Model Services Card */}
+      {hasV1Bridge && v1ServicesSupported && (
+        <section className="cy-page-card" aria-label={t("v1.servicesTitle")}>
+          <div className="cy-page-card-head">
+            <div className="cy-page-card-title-row">
+              <span className="cy-page-card-icon">
+                <IconPlug size={15} />
+              </span>
+              <div>
+                <div className="cy-page-card-title-row">
+                  <h2 className="cy-page-card-title">{t("v1.servicesTitle")}</h2>
+                  <span className="cy-pill cy-tabular">{v1Services.length}</span>
+                </div>
+                <p className="cy-page-card-desc">{t("v1.servicesDesc")}</p>
+              </div>
+            </div>
+
+            {!svcAdding && !svcEditingId && (
+              <div className="cy-page-card-actions">
+                <button
+                  type="button"
+                  className="cy-btn cy-btn-sm"
+                  disabled={modelsBusy}
+                  onClick={startAddV1Service}
+                >
+                  <IconPlus size={13} />
+                  <span>{t("v1.servicesAdd")}</span>
+                </button>
+              </div>
+            )}
+          </div>
+
+          {(svcAdding || svcEditingId) && (
+            <form
+              className="cy-models-form cy-service-form"
+              onSubmit={(e) => void handleSubmitV1Service(e)}
+            >
+              <div className="cy-models-form-grid">
+                <label className="cy-field">
+                  <span className="cy-field-label">{t("v1.servicesName")}</span>
+                  <input
+                    type="text"
+                    className="cy-input"
+                    required
+                    maxLength={120}
+                    placeholder="OpenAI / OpenRouter / Local vLLM"
+                    value={svcDraft.name}
+                    disabled={modelsBusy}
+                    onChange={(e) =>
+                      setSvcDraft((prev) => ({ ...prev, name: e.target.value }))
+                    }
+                  />
+                </label>
+
+                <label className="cy-field">
+                  <span className="cy-field-label">{t("v1.servicesUrl")}</span>
+                  <input
+                    type="url"
+                    className="cy-input cy-mono"
+                    required
+                    maxLength={2048}
+                    placeholder="https://api.openai.com/v1"
+                    value={svcDraft.url}
+                    disabled={modelsBusy}
+                    onChange={(e) =>
+                      setSvcDraft((prev) => ({ ...prev, url: e.target.value }))
+                    }
+                  />
+                </label>
+              </div>
+
+              <div className="cy-models-form-grid">
+                <label className="cy-field">
+                  <span className="cy-field-label-row">
+                    <span className="cy-field-label">{t("v1.servicesApiKey")}</span>
+                    {svcEditingId && svcEditingHasKey && !svcDraft.clear_secret && (
+                      <span className="cy-pill cy-credential-pill" data-tone="done">
+                        <IconKey size={10} />
+                        <span>DPAPI</span>
+                      </span>
+                    )}
+                  </span>
+                  <div className="cy-input-secret-wrap">
+                    <input
+                      type={svcShowKey ? "text" : "password"}
+                      className="cy-input cy-mono cy-input-secret"
+                      autoComplete="off"
+                      spellCheck={false}
+                      maxLength={4096}
+                      placeholder={
+                        svcEditingId && svcEditingHasKey
+                          ? bi("留空以保留已加密密钥", "Leave blank to keep stored key")
+                          : "sk-..."
+                      }
+                      value={svcDraft.api_key}
+                      disabled={modelsBusy || svcDraft.clear_secret}
+                      onChange={(e) =>
+                        setSvcDraft((prev) => ({ ...prev, api_key: e.target.value }))
+                      }
+                    />
+                    <button
+                      type="button"
+                      className="cy-icon-btn cy-input-secret-toggle"
+                      aria-label={
+                        svcShowKey ? t("models.formHideKey") : t("models.formShowKey")
+                      }
+                      onClick={() => setSvcShowKey((v) => !v)}
+                    >
+                      {svcShowKey ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+                    </button>
+                  </div>
+                </label>
+
+                <label className="cy-field">
+                  <span className="cy-field-label">{t("v1.servicesApiKeyEnv")}</span>
+                  <input
+                    type="text"
+                    className="cy-input cy-mono"
+                    maxLength={128}
+                    placeholder="OPENAI_API_KEY"
+                    value={svcDraft.api_key_env}
+                    disabled={modelsBusy}
+                    onChange={(e) =>
+                      setSvcDraft((prev) => ({
+                        ...prev,
+                        api_key_env: e.target.value,
+                      }))
+                    }
+                  />
+                </label>
+              </div>
+
+              {svcEditingId && svcEditingHasKey && (
+                <label className="cy-checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={svcDraft.clear_secret}
+                    disabled={modelsBusy}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setSvcDraft((prev) => ({
+                        ...prev,
+                        clear_secret: checked,
+                        api_key: checked ? "" : prev.api_key,
+                      }));
+                    }}
+                  />
+                  <span>
+                    {bi("清除已存储的加密 API Key", "Clear stored encrypted API key")}
+                  </span>
+                </label>
+              )}
+
+              <div className="cy-models-form-actions">
+                <div className="cy-models-form-actions-right">
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-ghost cy-btn-sm"
+                    disabled={modelsBusy}
+                    onClick={closeV1ServiceForm}
+                  >
+                    {t("app.cancel")}
+                  </button>
+                  <button
+                    type="submit"
+                    className="cy-btn cy-btn-primary cy-btn-sm"
+                    disabled={modelsBusy}
+                  >
+                    {modelsBusy && <IconRefresh size={12} className="cy-spin" />}
+                    <span>{modelsBusy ? t("app.saving") : t("app.save")}</span>
+                  </button>
+                </div>
+              </div>
+            </form>
+          )}
+
+          {v1Services.length === 0 && !svcAdding ? (
+            <div className="cy-page-empty-box">
+              <p>{t("v1.servicesEmpty")}</p>
+            </div>
+          ) : (
+            <div className="cy-service-list">
+              {v1Services.map((svc) => {
+                const linkedCount = v1LinkedCountByService.get(svc.id) || 0;
+                const isSvcRemoving = svcRemovingId === svc.id;
+                const isDiscovering = svcDiscoveringId === svc.id;
+                const discovered = svcDiscovered[svc.id];
+                const isDiscoverOpen =
+                  svcExpandedDiscoverId === svc.id && Boolean(discovered);
+                const filteredDiscovered = discovered
+                  ? discovered.models.filter((item) =>
+                      !svcDiscoverFilter.trim()
+                        ? true
+                        : item.id
+                            .toLowerCase()
+                            .includes(svcDiscoverFilter.trim().toLowerCase())
+                    )
+                  : [];
+
+                return (
+                  <div
+                    key={svc.id}
+                    className={cn(
+                      "cy-service-item",
+                      svcEditingId === svc.id && "is-editing"
+                    )}
+                  >
+                    <div className="cy-service-top">
+                      <div className="cy-service-info">
+                        <div className="cy-custom-model-name-row">
+                          <span className="cy-custom-model-name">{svc.name}</span>
+                          {svc.encrypted_key && (
+                            <span className="cy-pill" data-tone="done">
+                              <IconKey size={10} />
+                              <span>DPAPI</span>
+                            </span>
+                          )}
+                          {svc.api_key_env && (
+                            <span className="cy-pill cy-mono" data-tone="active">
+                              {svc.api_key_env}
+                            </span>
+                          )}
+                          <span className="cy-pill cy-tabular">
+                            {t("v1.servicesLinkedModels", { count: linkedCount })}
+                          </span>
+                        </div>
+                        <div
+                          className="cy-custom-model-endpoint cy-mono"
+                          title={svc.url}
+                        >
+                          {svc.url}
+                        </div>
+                      </div>
+
+                      <div className="cy-custom-model-actions">
+                        {isSvcRemoving ? (
+                          <>
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-ghost cy-btn-sm"
+                              disabled={modelsBusy}
+                              onClick={() => setSvcRemovingId(null)}
+                            >
+                              {t("app.cancel")}
+                            </button>
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-danger cy-btn-sm"
+                              disabled={modelsBusy}
+                              onClick={() => void handleDeleteV1Service(svc.id)}
+                            >
+                              <IconTrash size={12} />
+                              <span>{t("models.confirmDelete")}</span>
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-sm"
+                              disabled={modelsBusy || isDiscovering}
+                              onClick={() => void handleDiscoverV1Service(svc)}
+                            >
+                              <IconRefresh
+                                size={12}
+                                className={isDiscovering ? "cy-spin" : undefined}
+                              />
+                              <span>
+                                {isDiscovering
+                                  ? t("v1.servicesDiscovering")
+                                  : t("v1.servicesDiscover")}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="cy-icon-btn"
+                              disabled={modelsBusy}
+                              aria-label={`${t("models.editModel")} ${svc.name}`}
+                              title={t("models.editModel")}
+                              onClick={() => startEditV1Service(svc)}
+                            >
+                              <IconEdit size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="cy-icon-btn cy-model-del-btn"
+                              disabled={modelsBusy}
+                              aria-label={`${t("app.delete")} ${svc.name}`}
+                              title={t("app.delete")}
+                              onClick={() => setSvcRemovingId(svc.id)}
+                            >
+                              <IconTrash size={13} />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {isDiscoverOpen && discovered && (
+                      <div className="cy-discover-panel">
+                        <div className="cy-discover-toolbar">
+                          <div className="cy-input-icon-wrap cy-discover-search">
+                            <IconSearch size={13} className="cy-input-leading-icon" />
+                            <input
+                              type="text"
+                              className="cy-input cy-input-with-icon"
+                              placeholder={t("monitor.filterPlaceholder")}
+                              value={svcDiscoverFilter}
+                              onChange={(e) => setSvcDiscoverFilter(e.target.value)}
+                            />
+                            {svcDiscoverFilter && (
+                              <button
+                                type="button"
+                                className="cy-input-clear-btn"
+                                aria-label={t("app.close")}
+                                onClick={() => setSvcDiscoverFilter("")}
+                              >
+                                <IconX size={11} />
+                              </button>
+                            )}
+                          </div>
+
+                          <select
+                            className="cy-select cy-discover-wire-select"
+                            aria-label={t("models.formProtocol")}
+                            value={svcDiscoverWire}
+                            onChange={(e) =>
+                              setSvcDiscoverWire(e.target.value as V1Wire)
+                            }
+                          >
+                            <option value="chat_completions">Chat Completions</option>
+                            <option value="responses">Responses</option>
+                          </select>
+
+                          <button
+                            type="button"
+                            className="cy-icon-btn"
+                            aria-label={t("app.collapse")}
+                            onClick={() => setSvcExpandedDiscoverId(null)}
+                          >
+                            <IconX size={13} />
+                          </button>
+                        </div>
+
+                        {filteredDiscovered.length === 0 ? (
+                          <div className="cy-discover-empty">
+                            {t("monitor.emptySearch")}
+                          </div>
+                        ) : (
+                          <div className="cy-discover-list">
+                            {filteredDiscovered.map((dm) => {
+                              const regKey = `${svc.id}::${dm.id}`;
+                              const isRegistering = svcRegisteringKey === regKey;
+                              const isRegistered = dm.registered_model_ids.length > 0;
+                              return (
+                                <div key={dm.id} className="cy-discover-row">
+                                  <div className="cy-discover-row-id">
+                                    <span className="cy-mono" title={dm.id}>
+                                      {dm.id}
+                                    </span>
+                                    {isRegistered && (
+                                      <span className="cy-pill" data-tone="done">
+                                        <IconCheck size={10} />
+                                        <span>{t("v1.servicesRegistered")}</span>
+                                      </span>
+                                    )}
+                                  </div>
+                                  <button
+                                    type="button"
+                                    className="cy-btn cy-btn-sm"
+                                    disabled={isRegistering}
+                                    onClick={() =>
+                                      void handleRegisterV1Discovered(svc, dm.id)
+                                    }
+                                  >
+                                    {isRegistering ? (
+                                      <IconRefresh size={11} className="cy-spin" />
+                                    ) : (
+                                      <IconPlus size={11} />
+                                    )}
+                                    <span>{t("v1.servicesRegisterModel")}</span>
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
+      {/* Summary Model & Auto Toggle Card */}
       <section className="cy-page-card">
         <div className="cy-page-card-head">
           <div>
@@ -3245,121 +4360,174 @@ export function SettingsPage({
           )}
         </div>
 
-        <select
-          className="cy-select"
-          value={summaryModel}
-          disabled={modelsBusy || !connections}
-          aria-label={t("models.summarySectionTitle")}
-          onChange={(e) => void handleSummaryModelChange(e.target.value)}
-        >
-          <option value="">{t("models.summaryAuto")}</option>
-          {summaryModel &&
-            !preferenceModels.some((entry) => entry.id === summaryModel) && (
-              <option value={summaryModel} disabled>
-                {t("models.unavailableModel", { id: summaryModel })}
-              </option>
-            )}
-          {preferenceModels.map((entry) => (
-            <option key={entry.id} value={entry.id}>
-              {entry.name}
-            </option>
-          ))}
-        </select>
-      </section>
-
-      {/* 5-Slot Model Preferences Card */}
-      <section className="cy-page-card">
-        <div className="cy-page-card-head">
-          <div>
-            <h2 className="cy-page-card-title">
-              {t("models.preferencesTitle")}
-            </h2>
-            <p className="cy-page-card-desc">{t("models.preferencesDesc")}</p>
-          </div>
-        </div>
-
-        {!preferenceModels.length && connections && (
-          <p className="cy-models-muted-hint">{t("models.preferencesEmpty")}</p>
-        )}
-
-        <div className="cy-pref-slots">
-          {preferenceSlots.map((id, index) => (
-            <label key={index} className="cy-pref-row">
-              <span
-                className={cn(
-                  "cy-pref-rank",
-                  index === 0 && "is-primary",
-                  "cy-tabular"
-                )}
-              >
-                {t("models.prioritySlot", { index: index + 1 })}
-              </span>
-              <select
-                className="cy-select"
-                value={id ?? ""}
-                disabled={
-                  modelsBusy || !connections || (!preferenceModels.length && !id)
-                }
-                onChange={(e) =>
-                  updatePreferenceSlot(index, e.target.value || null)
-                }
-              >
-                <option value="">{t("models.unset")}</option>
-                {id && !preferenceModels.some((entry) => entry.id === id) && (
-                  <option value={id}>
-                    {t("models.unavailableModel", { id })}
+        {hasV1Bridge ? (
+          <>
+            <select
+              className="cy-select"
+              value={v1Summary.model_id || ""}
+              disabled={modelsBusy}
+              aria-label={t("models.summarySectionTitle")}
+              onChange={(e) =>
+                void handleUpdateV1Summary({
+                  model_id: e.target.value || null,
+                  automatic: v1Summary.automatic,
+                })
+              }
+            >
+              <option value="">{t("models.summaryAuto")}</option>
+              {v1Summary.model_id &&
+                !v1ModelsList.some((m) => m.id === v1Summary.model_id) && (
+                  <option value={v1Summary.model_id} disabled>
+                    {t("models.unavailableModel", { id: v1Summary.model_id })}
                   </option>
                 )}
-                {preferenceModels.map((entry) => {
-                  const sourceLabel =
-                    entry.source === "openai"
-                      ? connections?.chatgpt
-                        ? t("models.sourceChatgpt")
-                        : t("models.sourceOpenai")
-                      : t("models.sourceApi");
-                  return (
-                    <option
-                      key={entry.id}
-                      value={entry.id}
-                      disabled={
-                        entry.id !== id && preferenceSlots.includes(entry.id)
-                      }
-                    >
-                      {`${entry.name} · ${sourceLabel}`}
-                    </option>
-                  );
-                })}
-              </select>
-            </label>
-          ))}
-        </div>
+              {v1ModelsList.map((entry) => (
+                <option key={entry.id} value={entry.id}>
+                  {`${entry.spec.name} (${entry.spec.model})`}
+                </option>
+              ))}
+            </select>
 
-        <div className="cy-models-card-footer">
-          {preferenceSaved && (
-            <span className="cy-pill" data-tone="done" role="status">
-              <IconCheck size={11} />
-              {t("models.savedBadge")}
-            </span>
-          )}
-          <button
-            type="button"
-            className="cy-btn cy-btn-primary cy-btn-sm"
-            disabled={modelsBusy || !connections || !preferencesChanged}
-            onClick={() => void handleSavePreferences()}
+            <div className="cy-summary-auto-row">
+              <span className="cy-summary-auto-label">
+                <IconSparkles size={13} />
+                <span>{t("v1.summaryAutoToggle")}</span>
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={v1Summary.automatic}
+                aria-label={t("v1.summaryAutoToggle")}
+                className="cy-switch cy-switch-sm"
+                disabled={modelsBusy}
+                onClick={() =>
+                  void handleUpdateV1Summary({
+                    model_id: v1Summary.model_id,
+                    automatic: !v1Summary.automatic,
+                  })
+                }
+              >
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+          </>
+        ) : (
+          <select
+            className="cy-select"
+            value={summaryModel}
+            disabled={modelsBusy || !connections}
+            aria-label={t("models.summarySectionTitle")}
+            onChange={(e) => void handleSummaryModelChange(e.target.value)}
           >
-            {t("models.savePreferences")}
-          </button>
-        </div>
+            <option value="">{t("models.summaryAuto")}</option>
+            {summaryModel &&
+              !preferenceModels.some((entry) => entry.id === summaryModel) && (
+                <option value={summaryModel} disabled>
+                  {t("models.unavailableModel", { id: summaryModel })}
+                </option>
+              )}
+            {preferenceModels.map((entry) => (
+              <option key={entry.id} value={entry.id}>
+                {entry.name}
+              </option>
+            ))}
+          </select>
+        )}
       </section>
 
-      {/* Custom API Models List */}
+      {/* 5-Slot Model Preferences Card (shown when legacy preferenceModels exist) */}
+      {preferenceModels.length > 0 && (
+        <section className="cy-page-card">
+          <div className="cy-page-card-head">
+            <div>
+              <h2 className="cy-page-card-title">
+                {t("models.preferencesTitle")}
+              </h2>
+              <p className="cy-page-card-desc">{t("models.preferencesDesc")}</p>
+            </div>
+          </div>
+
+          <div className="cy-pref-slots">
+            {preferenceSlots.map((id, index) => (
+              <label key={index} className="cy-pref-row">
+                <span
+                  className={cn(
+                    "cy-pref-rank",
+                    index === 0 && "is-primary",
+                    "cy-tabular"
+                  )}
+                >
+                  {t("models.prioritySlot", { index: index + 1 })}
+                </span>
+                <select
+                  className="cy-select"
+                  value={id ?? ""}
+                  disabled={
+                    modelsBusy || !connections || (!preferenceModels.length && !id)
+                  }
+                  onChange={(e) =>
+                    updatePreferenceSlot(index, e.target.value || null)
+                  }
+                >
+                  <option value="">{t("models.unset")}</option>
+                  {id && !preferenceModels.some((entry) => entry.id === id) && (
+                    <option value={id}>
+                      {t("models.unavailableModel", { id })}
+                    </option>
+                  )}
+                  {preferenceModels.map((entry) => {
+                    const sourceLabel =
+                      entry.source === "openai"
+                        ? connections?.chatgpt
+                          ? t("models.sourceChatgpt")
+                          : t("models.sourceOpenai")
+                        : t("models.sourceApi");
+                    return (
+                      <option
+                        key={entry.id}
+                        value={entry.id}
+                        disabled={
+                          entry.id !== id && preferenceSlots.includes(entry.id)
+                        }
+                      >
+                        {`${entry.name} · ${sourceLabel}`}
+                      </option>
+                    );
+                  })}
+                </select>
+              </label>
+            ))}
+          </div>
+
+          <div className="cy-models-card-footer">
+            {preferenceSaved && (
+              <span className="cy-pill" data-tone="done" role="status">
+                <IconCheck size={11} />
+                {t("models.savedBadge")}
+              </span>
+            )}
+            <button
+              type="button"
+              className="cy-btn cy-btn-primary cy-btn-sm"
+              disabled={modelsBusy || !connections || !preferencesChanged}
+              onClick={() => void handleSavePreferences()}
+            >
+              {t("models.savePreferences")}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Registered Models List (Rust v1 Catalog with Test Probe, Capabilities & Overrides) */}
       <section className="cy-page-card">
         <div className="cy-page-card-head">
           <div className="cy-page-card-title-row">
             <h2 className="cy-page-card-title">
               {t("models.customModelsTitle")}
             </h2>
-            <span className="cy-pill cy-tabular">{customModels.length}</span>
+            <span className="cy-pill cy-tabular">
+              {hasV1Bridge ? v1ModelsList.length : customModels.length}
+            </span>
           </div>
 
           <div className="cy-page-card-actions">
@@ -3374,7 +4542,336 @@ export function SettingsPage({
           </div>
         </div>
 
-        {customModels.length === 0 ? (
+        {hasV1Bridge ? (
+          v1ModelsList.length === 0 ? (
+            <div className="cy-page-empty-box">
+              <p>{t("models.customModelsEmpty")}</p>
+            </div>
+          ) : (
+            <div className="cy-custom-model-list">
+              {v1ModelsList.map((model) => {
+                const protocolLabel =
+                  model.spec.wire === "chat_completions"
+                    ? "Chat Completions"
+                    : "Responses";
+                const contextLabel = formatCompactTokens(model.spec.context_tokens);
+                const linkedSvc = model.service_id
+                  ? v1ServicesById.get(model.service_id)
+                  : undefined;
+                const isRemoving = removingModelId === model.id;
+                const isProbing = v1ProbingModelId === model.id;
+                const isCapsOpen = v1OpenCapsId === model.id;
+                const caps = v1CapsByModel[model.id];
+                const isLoadingCaps = v1LoadingCapsId === model.id;
+                const isProbingCaps = v1ProbingCapsId === model.id;
+                const features = v1ModelFeatureKeys(model);
+
+                return (
+                  <div key={model.id} className="cy-custom-model-item">
+                    <div className="cy-custom-model-top">
+                      <div className="cy-custom-model-info">
+                        <div className="cy-custom-model-name-row">
+                          <span className="cy-custom-model-name">
+                            {model.spec.name}
+                          </span>
+                          <span className="cy-pill cy-protocol-pill">
+                            {protocolLabel}
+                          </span>
+                          {linkedSvc && (
+                            <span className="cy-pill" data-tone="active">
+                              <IconPlug size={10} />
+                              <span>{linkedSvc.name}</span>
+                            </span>
+                          )}
+                          {!linkedSvc && model.encrypted_key && (
+                            <span className="cy-pill" data-tone="done">
+                              <IconKey size={10} />
+                              <span>DPAPI</span>
+                            </span>
+                          )}
+                          {!linkedSvc && model.spec.api_key_env && (
+                            <span className="cy-pill cy-mono">
+                              {model.spec.api_key_env}
+                            </span>
+                          )}
+                          {v1ProbePassedId === model.id && (
+                            <span className="cy-pill" data-tone="done" role="status">
+                              <IconCheck size={10} />
+                              <span>{t("v1.probeModelOk")}</span>
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="cy-custom-model-endpoint cy-mono">
+                          <span className="cy-custom-model-id">
+                            {model.spec.model}
+                          </span>
+                          <span className="cy-meta-sep" aria-hidden="true">
+                            ·
+                          </span>
+                          <span title={model.spec.url}>{model.spec.url}</span>
+                        </div>
+
+                        <div className="cy-custom-model-tags">
+                          {contextLabel && (
+                            <span className="cy-model-tag cy-tabular">
+                              <IconLayers size={11} />
+                              <span>{contextLabel}</span>
+                            </span>
+                          )}
+                          {model.spec.image_input && (
+                            <span className="cy-model-tag is-vision">
+                              <IconImage size={11} />
+                              <span>{t("models.formVision")}</span>
+                            </span>
+                          )}
+                          {model.spec.input_price != null && (
+                            <span className="cy-model-tag cy-tabular">
+                              {`↓ $${formatPriceTag(model.spec.input_price)}/1M`}
+                            </span>
+                          )}
+                          {model.spec.output_price != null && (
+                            <span className="cy-model-tag cy-tabular">
+                              {`↑ $${formatPriceTag(model.spec.output_price)}/1M`}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="cy-custom-model-actions">
+                        {isRemoving ? (
+                          <>
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-ghost cy-btn-sm"
+                              disabled={modelsBusy}
+                              onClick={() => setRemovingModelId(null)}
+                            >
+                              {t("app.cancel")}
+                            </button>
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-danger cy-btn-sm"
+                              disabled={modelsBusy}
+                              onClick={() =>
+                                void handleRemoveCustomModel(model.id)
+                              }
+                            >
+                              <IconTrash size={12} />
+                              <span>{t("models.confirmDelete")}</span>
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-sm"
+                              disabled={modelsBusy || isProbing}
+                              onClick={() => void handleProbeV1Model(model.id)}
+                            >
+                              {isProbing ? (
+                                <IconRefresh size={12} className="cy-spin" />
+                              ) : (
+                                <IconZap size={12} />
+                              )}
+                              <span>{t("v1.probeModelBtn")}</span>
+                            </button>
+                            {v1CapsSupported && (
+                              <button
+                                type="button"
+                                className={cn(
+                                  "cy-btn cy-btn-sm",
+                                  isCapsOpen && "is-active-cap-btn"
+                                )}
+                                aria-expanded={isCapsOpen}
+                                disabled={modelsBusy}
+                                onClick={() =>
+                                  void handleToggleV1CapsDrawer(model.id)
+                                }
+                              >
+                                <IconActivity size={12} />
+                                <span>{bi("能力", "Caps")}</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-sm"
+                              disabled={modelsBusy}
+                              aria-label={`${t("models.editModel")} ${model.spec.name}`}
+                              onClick={() => onOpenModelsModal(false, model.id)}
+                            >
+                              <IconEdit size={12} />
+                              <span>{t("models.editModel")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="cy-icon-btn cy-model-del-btn"
+                              disabled={modelsBusy}
+                              aria-label={`${t("app.delete")} ${model.spec.name}`}
+                              title={t("app.delete")}
+                              onClick={() => setRemovingModelId(model.id)}
+                            >
+                              <IconTrash size={13} />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {v1CapsSupported && (
+                      <div
+                        className="cy-accordion-body"
+                        data-open={isCapsOpen ? "true" : "false"}
+                      >
+                        <div className="cy-accordion-inner">
+                          {isCapsOpen && (
+                            <div className="cy-cap-drawer">
+                              <div className="cy-cap-drawer-head">
+                                <span className="cy-cap-drawer-title">
+                                  <IconShield size={13} />
+                                  <span>{t("v1.capTitle")}</span>
+                                </span>
+                                <button
+                                  type="button"
+                                  className="cy-btn cy-btn-primary cy-btn-sm"
+                                  disabled={isProbingCaps || isLoadingCaps}
+                                  onClick={() => void handleProbeV1Caps(model.id)}
+                                >
+                                  <IconRefresh
+                                    size={12}
+                                    className={isProbingCaps ? "cy-spin" : undefined}
+                                  />
+                                  <span>
+                                    {isProbingCaps
+                                      ? t("v1.capProbing")
+                                      : t("v1.capProbeAll")}
+                                  </span>
+                                </button>
+                              </div>
+
+                              {isLoadingCaps && !caps ? (
+                                <div className="cy-cap-loading">
+                                  <IconRefresh size={13} className="cy-spin" />
+                                  <span>{t("app.loading")}</span>
+                                </div>
+                              ) : (
+                                <div className="cy-cap-grid">
+                                  {features.map((feat) => {
+                                    const overrideVal = caps?.overrides?.[feat];
+                                    const check = caps?.checks?.[feat];
+                                    let stateKey:
+                                      | "override-allow"
+                                      | "override-deny"
+                                      | "verified"
+                                      | "failed"
+                                      | "pending" = "pending";
+                                    let statusLabel = t("v1.capStatusPending");
+                                    if (overrideVal === true) {
+                                      stateKey = "override-allow";
+                                      statusLabel = t("v1.capStatusOverrideAllow");
+                                    } else if (overrideVal === false) {
+                                      stateKey = "override-deny";
+                                      statusLabel = t("v1.capStatusOverrideDeny");
+                                    } else if (check?.status === "verified") {
+                                      stateKey = "verified";
+                                      statusLabel = t("v1.capStatusVerified");
+                                    } else if (check?.status === "failed") {
+                                      stateKey = "failed";
+                                      statusLabel = t("v1.capStatusFailed");
+                                    }
+
+                                    const isSavingThis =
+                                      v1SavingOverrideKey === `${model.id}::${feat}`;
+                                    const tooltip = check?.detail
+                                      ? `${statusLabel} — ${check.detail}`
+                                      : statusLabel;
+
+                                    return (
+                                      <div key={feat} className="cy-cap-row">
+                                        <div className="cy-cap-row-left">
+                                          <span className="cy-cap-feature-name">
+                                            {v1CapFeatureLabel(feat)}
+                                          </span>
+                                          <span
+                                            className="cy-cap-badge"
+                                            data-cap-state={stateKey}
+                                            title={tooltip}
+                                          >
+                                            {statusLabel}
+                                          </span>
+                                        </div>
+
+                                        <div className="cy-cap-controls">
+                                          <button
+                                            type="button"
+                                            className={cn(
+                                              "cy-cap-ctrl-btn",
+                                              overrideVal === true && "is-allow"
+                                            )}
+                                            disabled={isSavingThis || isProbingCaps}
+                                            title={t("v1.capStatusOverrideAllow")}
+                                            onClick={() =>
+                                              void handleSetV1CapOverride(
+                                                model.id,
+                                                feat,
+                                                overrideVal === true ? null : true
+                                              )
+                                            }
+                                          >
+                                            <IconCheck size={11} />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className={cn(
+                                              "cy-cap-ctrl-btn",
+                                              overrideVal === false && "is-deny"
+                                            )}
+                                            disabled={isSavingThis || isProbingCaps}
+                                            title={t("v1.capStatusOverrideDeny")}
+                                            onClick={() =>
+                                              void handleSetV1CapOverride(
+                                                model.id,
+                                                feat,
+                                                overrideVal === false ? null : false
+                                              )
+                                            }
+                                          >
+                                            <IconX size={11} />
+                                          </button>
+                                          {overrideVal !== undefined && (
+                                            <button
+                                              type="button"
+                                              className="cy-cap-clear-btn"
+                                              disabled={isSavingThis || isProbingCaps}
+                                              title={t("v1.capClearOverride")}
+                                              onClick={() =>
+                                                void handleSetV1CapOverride(
+                                                  model.id,
+                                                  feat,
+                                                  null
+                                                )
+                                              }
+                                            >
+                                              {t("v1.capClearOverride")}
+                                            </button>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : customModels.length === 0 ? (
           <div className="cy-page-empty-box">
             <p>{t("models.customModelsEmpty")}</p>
           </div>
@@ -4805,6 +6302,11 @@ export function SettingsPage({
                   <div className="cy-project-text">
                     <div className="cy-project-title-row">
                       <span className="cy-project-name">{item.label}</span>
+                      {item.isV1 && (
+                        <span className="cy-pill" data-tone="active">
+                          Rust v1
+                        </span>
+                      )}
                       {item.isNative && (
                         <span className="cy-pill" data-tone="done">
                           {t("settings.projectsNativeBadge")}
@@ -4849,6 +6351,190 @@ export function SettingsPage({
           </div>
         )}
       </section>
+
+      {/* Rust v1 Legacy CodeY Config Import Card */}
+      {hasV1Bridge &&
+        (hasV1Feature(effectiveV1Caps, "legacy_import") || v1BackendAvailable) && (
+          <section className="cy-page-card cy-legacy-import-card">
+            <div className="cy-page-card-head">
+              <div className="cy-page-card-title-row">
+                <span className="cy-page-card-icon">
+                  <IconDownload size={15} />
+                </span>
+                <div>
+                  <h2 className="cy-page-card-title">{t("v1.legacyTitle")}</h2>
+                  <p className="cy-page-card-desc">{t("v1.legacyDesc")}</p>
+                </div>
+              </div>
+            </div>
+
+            <label className="cy-checkbox-row cy-legacy-creds-toggle">
+              <input
+                type="checkbox"
+                checked={legacyIncludeCreds}
+                disabled={legacyBusy}
+                onChange={(e) =>
+                  handleToggleLegacyIncludeCreds(e.target.checked)
+                }
+              />
+              <IconKey size={13} />
+              <span>{t("v1.legacyIncludeCreds")}</span>
+            </label>
+
+            <div className="cy-legacy-actions">
+              <button
+                type="button"
+                className="cy-btn cy-btn-sm"
+                disabled={legacyBusy}
+                onClick={() => void handlePickLegacyImport("projects")}
+              >
+                {legacyBusy ? (
+                  <IconRefresh size={13} className="cy-spin" />
+                ) : (
+                  <IconFolder size={13} />
+                )}
+                <span>{t("v1.legacyPickProjects")}</span>
+              </button>
+
+              <button
+                type="button"
+                className="cy-btn cy-btn-sm"
+                disabled={legacyBusy}
+                onClick={() => void handlePickLegacyImport("models")}
+              >
+                {legacyBusy ? (
+                  <IconRefresh size={13} className="cy-spin" />
+                ) : (
+                  <IconCpu size={13} />
+                )}
+                <span>{t("v1.legacyPickModels")}</span>
+              </button>
+            </div>
+
+            {legacyError && (
+              <div className="cy-alert" role="alert">
+                <span className="cy-alert-inline">
+                  <IconAlert size={14} />
+                  <span>{legacyError}</span>
+                </span>
+                <button
+                  type="button"
+                  className="cy-icon-btn"
+                  aria-label={t("app.close")}
+                  onClick={() => setLegacyError("")}
+                >
+                  <IconX size={13} />
+                </button>
+              </div>
+            )}
+
+            {legacyPreview && (
+              <div className="cy-legacy-preview-box">
+                <div className="cy-legacy-preview-head">
+                  <div className="cy-legacy-preview-meta">
+                    <span className="cy-legacy-preview-title">
+                      {t("v1.legacyPreviewTitle")}
+                    </span>
+                    <span
+                      className="cy-pill"
+                      data-tone={legacyPreview.committed ? "done" : "active"}
+                    >
+                      {legacyPreview.committed
+                        ? t("v1.legacyStatusImported")
+                        : legacyPreview.kind === "projects"
+                          ? "projects.json"
+                          : "custom-models.json"}
+                    </span>
+                    <span className="cy-pill cy-tabular">
+                      {legacyPreview.response.entries.length}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="cy-icon-btn"
+                    aria-label={t("app.close")}
+                    onClick={() => setLegacyPreview(null)}
+                  >
+                    <IconX size={13} />
+                  </button>
+                </div>
+
+                <div
+                  className="cy-legacy-preview-path cy-mono"
+                  title={legacyPreview.file}
+                >
+                  {legacyPreview.file}
+                </div>
+
+                {legacyPreview.response.entries.length === 0 ? (
+                  <div className="cy-page-empty-box">
+                    <p>{t("agentsPage.migrationEmpty")}</p>
+                  </div>
+                ) : (
+                  <div className="cy-legacy-table-wrap">
+                    <table className="cy-legacy-table">
+                      <thead>
+                        <tr>
+                          <th>{bi("名称", "Name")}</th>
+                          <th>{bi("状态", "Status")}</th>
+                          <th>{bi("说明", "Detail")}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {legacyPreview.response.entries.map((entry, idx) => {
+                          const meta = legacyStatusMeta(entry.status);
+                          return (
+                            <tr key={`${entry.name}-${idx}`}>
+                              <td className="cy-legacy-cell-name cy-mono">
+                                {entry.name}
+                              </td>
+                              <td>
+                                <span className="cy-pill" data-tone={meta.tone}>
+                                  {meta.label}
+                                </span>
+                              </td>
+                              <td className="cy-legacy-cell-detail">
+                                {entry.detail || "—"}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {!legacyPreview.committed && (
+                  <div className="cy-legacy-preview-footer">
+                    <button
+                      type="button"
+                      className="cy-btn cy-btn-ghost cy-btn-sm"
+                      disabled={legacyBusy}
+                      onClick={() => setLegacyPreview(null)}
+                    >
+                      {t("app.cancel")}
+                    </button>
+                    <button
+                      type="button"
+                      className="cy-btn cy-btn-primary cy-btn-sm"
+                      disabled={
+                        legacyBusy || legacyPreview.response.entries.length === 0
+                      }
+                      onClick={() => void handleCommitLegacyImport()}
+                    >
+                      {legacyBusy ? (
+                        <IconRefresh size={12} className="cy-spin" />
+                      ) : (
+                        <IconCheck size={12} />
+                      )}
+                      <span>{t("v1.legacyCommitBtn")}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
+        )}
     </>
   );
 
@@ -5022,6 +6708,143 @@ export function SettingsPage({
           </div>
         )}
       </section>
+
+      {/* Rust v1 Backend & Capabilities Card */}
+      {hasV1Bridge && (
+        <section className="cy-page-card cy-v1-caps-card">
+          <div className="cy-page-card-head">
+            <div className="cy-page-card-title-row">
+              <span className="cy-page-card-icon">
+                <IconCpu size={15} />
+              </span>
+              <div>
+                <h2 className="cy-page-card-title">
+                  {t("v1.backendReady")}
+                </h2>
+                <p className="cy-page-card-desc">
+                  {bi(
+                    "CodeY 独立 Rust 后端协议版本、数据库 Schema 与能力清单（GET /capabilities）",
+                    "CodeY Rust v1 backend protocol version, schema version, and advertised capabilities (GET /capabilities)"
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="cy-page-card-actions">
+              <span
+                className="cy-pill"
+                data-tone={
+                  v1Health?.status === "ready" || effectiveV1Caps
+                    ? "done"
+                    : "idle"
+                }
+              >
+                <span
+                  className="cy-status-dot"
+                  data-tone={
+                    v1Health?.status === "ready" || effectiveV1Caps
+                      ? "done"
+                      : "idle"
+                  }
+                />
+                <span>
+                  {v1Health?.status === "ready" || effectiveV1Caps
+                    ? t("v1.backendReady")
+                    : t("status.unknown")}
+                </span>
+              </span>
+              <button
+                type="button"
+                className="cy-btn cy-btn-sm"
+                disabled={v1DiagLoading}
+                onClick={() => void loadV1Diagnostics()}
+              >
+                <IconRefresh
+                  size={12}
+                  className={v1DiagLoading ? "cy-spin" : undefined}
+                />
+                <span>{t("settings.diagnosticsRefresh")}</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="cy-diag-metrics">
+            <div className="cy-kpi-tile">
+              <span className="cy-kpi-label">API Version</span>
+              <span className="cy-kpi-value cy-mono cy-tabular">
+                {effectiveV1Caps?.api_version != null
+                  ? `v${effectiveV1Caps.api_version}`
+                  : v1Health?.api_version != null
+                    ? `v${v1Health.api_version}`
+                    : "—"}
+              </span>
+            </div>
+
+            <div className="cy-kpi-tile">
+              <span className="cy-kpi-label">Backend Version</span>
+              <span className="cy-kpi-value cy-mono cy-tabular">
+                {effectiveV1Caps?.backend_version || v1Health?.version || "—"}
+              </span>
+            </div>
+
+            <div className="cy-kpi-tile">
+              <span className="cy-kpi-label">Schema Version</span>
+              <span className="cy-kpi-value cy-mono cy-tabular">
+                {effectiveV1Caps?.schema_version != null
+                  ? `v${effectiveV1Caps.schema_version}`
+                  : "—"}
+              </span>
+            </div>
+          </div>
+
+          {effectiveV1Caps && (
+            <div className="cy-v1-caps-groups">
+              <div className="cy-v1-caps-group">
+                <div className="cy-field-label">
+                  {bi("后端能力特性（features）", "Advertised Features")}
+                </div>
+                {effectiveV1Caps.features.length === 0 ? (
+                  <span className="cy-models-muted-hint">—</span>
+                ) : (
+                  <div className="cy-v1-feature-chips">
+                    {effectiveV1Caps.features.map((feat) => (
+                      <span
+                        key={feat}
+                        className="cy-pill cy-mono"
+                        data-tone="done"
+                      >
+                        <IconCheck size={10} />
+                        <span>{feat}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="cy-v1-caps-group">
+                <div className="cy-field-label">
+                  {bi("支持的 MCP 协议版本（mcp_versions）", "Supported MCP Protocol Versions")}
+                </div>
+                {effectiveV1Caps.mcp_versions.length === 0 ? (
+                  <span className="cy-models-muted-hint">—</span>
+                ) : (
+                  <div className="cy-v1-feature-chips">
+                    {effectiveV1Caps.mcp_versions.map((ver) => (
+                      <span
+                        key={ver}
+                        className="cy-pill cy-mono"
+                        data-tone="active"
+                      >
+                        <span>{ver}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Native Server Diagnostics Card */}
       <section className="cy-page-card">

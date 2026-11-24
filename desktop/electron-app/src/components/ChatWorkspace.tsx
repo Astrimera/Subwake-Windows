@@ -15,6 +15,7 @@ import {
   statusTone,
 } from "../lib/format";
 import { desktopBridge } from "../lib/ipc";
+import { isV1RunActive, V1_TERMINAL_RUN_STATES } from "../lib/v1Adapters";
 import type {
   ComposerAttachment,
   CoordinatorState,
@@ -26,6 +27,12 @@ import type {
   SessionSummary,
   SvgDocumentRef,
   TaskIntensity,
+  V1ChatSettings,
+  V1ExtensionsCatalog,
+  V1ModelCapabilities,
+  V1Role,
+  V1Run,
+  V1UncertainCall,
 } from "../types/protocol";
 import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
@@ -34,8 +41,10 @@ import {
   CodeYMarkSmall,
   IconAlert,
   IconArrowDown,
+  IconCheck,
   IconChevronDown,
   IconChevronUp,
+  IconClock,
   IconCpu,
   IconDownload,
   IconExternalLink,
@@ -50,6 +59,7 @@ import {
   IconSidebarRight,
   IconSummary,
   IconSvgFile,
+  IconWrench,
   IconX,
 } from "./Icons";
 import { MessageItem, ProcessGroupItem, TimeDivider, WaitingBubble } from "./MessageItem";
@@ -81,6 +91,19 @@ export interface ChatWorkspaceProps {
   onRetryMessage: (sessionId: string, messageId: string) => Promise<void>;
   onReplyRequest: (body: Record<string, unknown>) => Promise<void>;
   onChangeSettings: (patch: Record<string, unknown>) => Promise<void>;
+  activeRun?: V1Run | null;
+  recoveryCalls?: V1UncertainCall[];
+  v1ChatSettings?: V1ChatSettings | null;
+  v1Roles?: V1Role[];
+  v1Extensions?: V1ExtensionsCatalog | null;
+  v1CapabilitiesByModel?: Record<string, V1ModelCapabilities>;
+  onCancelRun?: (runId: string) => Promise<void>;
+  onResolveRecovery?: (
+    runId: string,
+    callId: string,
+    action: "skip" | "retry"
+  ) => Promise<void>;
+  onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void>;
   onSendMessage: (payload: {
     text: string;
     attachments: ComposerAttachment[];
@@ -168,6 +191,16 @@ function sanitizeExportFilename(title: string): string {
   return `${cleaned || "codey-conversation"}-${stamp}.md`;
 }
 
+function formatCallArguments(raw: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "{}";
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2);
+  } catch {
+    return trimmed;
+  }
+}
+
 interface LightboxImage {
   src: string;
   name: string;
@@ -201,6 +234,15 @@ export function ChatWorkspace({
   onRetryMessage,
   onReplyRequest,
   onChangeSettings,
+  activeRun,
+  recoveryCalls,
+  v1ChatSettings,
+  v1Roles,
+  v1Extensions,
+  v1CapabilitiesByModel,
+  onCancelRun,
+  onResolveRecovery,
+  onChangeV1Settings,
   onSendMessage,
 }: ChatWorkspaceProps) {
   const { locale, t } = useI18n();
@@ -216,6 +258,8 @@ export function ChatWorkspace({
   const [pauseBusy, setPauseBusy] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({});
+  const [resolvingRecoveryIds, setResolvingRecoveryIds] = useState<Record<string, boolean>>({});
+  const [cancellingRun, setCancellingRun] = useState(false);
   const [localError, setLocalError] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showScrollBtn, setShowScrollBtn] = useState(false);
@@ -298,15 +342,23 @@ export function ChatWorkspace({
   ]);
 
   // Live 1-second timer while awaiting reply or actively running
+  const isV1Terminal = Boolean(activeRun && V1_TERMINAL_RUN_STATES.has(activeRun.state));
+  const isV1Active = Boolean(activeRun && isV1RunActive(activeRun.state));
+
   const shouldTickTimer = Boolean(
     !isDraftingNew &&
-      session &&
-      !session.paused &&
-      !session.error &&
-      (state?.awaitingReplySince ||
-        ACTIVE_AGENT_STATUSES.has(session.status) ||
-        state?.activity?.retrying ||
-        state?.activity?.stalled)
+      !isV1Terminal &&
+      (activeRun
+        ? activeRun.state === "running" ||
+          activeRun.state === "queued" ||
+          activeRun.state === "waiting_workers"
+        : session &&
+          !session.paused &&
+          !session.error &&
+          (state?.awaitingReplySince ||
+            ACTIVE_AGENT_STATUSES.has(session.status) ||
+            state?.activity?.retrying ||
+            state?.activity?.stalled))
   );
 
   useEffect(() => {
@@ -332,10 +384,42 @@ export function ChatWorkspace({
     return () => window.removeEventListener("keydown", handleKey);
   }, [lightbox]);
 
-  const replyActivity = useMemo(
-    () => (isDraftingNew ? null : computeReplyActivity(state, session, nowMs, t)),
-    [isDraftingNew, nowMs, session, state, t]
+  const pendingRequests = useMemo(
+    () => (isDraftingNew ? [] : state?.requests || []),
+    [isDraftingNew, state?.requests]
   );
+
+  const replyActivity = useMemo(() => {
+    if (isDraftingNew || isV1Terminal) return null;
+    if (activeRun) {
+      if (
+        pendingRequests.length > 0 ||
+        activeRun.state === "waiting_approval" ||
+        activeRun.state === "needs_recovery"
+      ) {
+        return null;
+      }
+      if (activeRun.state === "queued") {
+        return t("activity.waitingReply");
+      }
+      if (activeRun.state === "waiting_workers") {
+        return t("activity.waitingAgents");
+      }
+      if (activeRun.state === "running") {
+        const startedAt = activeRun.started_at || activeRun.created_at;
+        if (startedAt) {
+          const startedSec = startedAt > 1_000_000_000_000 ? startedAt / 1000 : startedAt;
+          const seconds = Math.max(0, Math.floor(nowMs / 1000 - startedSec));
+          return seconds >= 15
+            ? t("activity.thinkingElapsed", { seconds })
+            : t("activity.thinking");
+        }
+        return t("activity.thinking");
+      }
+      return null;
+    }
+    return computeReplyActivity(state, session, nowMs, t);
+  }, [activeRun, isDraftingNew, isV1Terminal, nowMs, pendingRequests.length, session, state, t]);
 
   const conversationBlocks = useMemo(
     () => (isDraftingNew ? [] : groupConversationMessages(state?.messages || [])),
@@ -352,26 +436,30 @@ export function ChatWorkspace({
     [isDraftingNew, state?.inbox]
   );
 
-  const pendingRequests = useMemo(
-    () => (isDraftingNew ? [] : state?.requests || []),
-    [isDraftingNew, state?.requests]
-  );
-
   const hasVisibleStreamingFinal = useMemo(
     () =>
       !isDraftingNew &&
+      !isV1Terminal &&
       conversationBlocks.some(
         (block) =>
           block.kind === "message" &&
           block.message.role === "assistant" &&
           block.message.status === "streaming"
       ),
-    [conversationBlocks, isDraftingNew]
+    [conversationBlocks, isDraftingNew, isV1Terminal]
   );
 
   const showWaitingBubble = Boolean(
-    replyActivity &&
+    !isV1Terminal &&
+      replyActivity &&
       (!hasVisibleStreamingFinal || state?.activity?.retrying || state?.activity?.stalled)
+  );
+
+  const showRecoveryCard = Boolean(
+    !isDraftingNew &&
+      activeRun?.state === "needs_recovery" &&
+      recoveryCalls &&
+      recoveryCalls.length > 0
   );
 
   const isEmptyView =
@@ -379,6 +467,7 @@ export function ChatWorkspace({
     (conversationBlocks.length === 0 &&
       pendingRequests.length === 0 &&
       failedInboxItems.length === 0 &&
+      !showRecoveryCard &&
       !showWaitingBubble);
 
   // In-chat search (Ctrl+F)
@@ -603,16 +692,25 @@ export function ChatWorkspace({
       // Reset effort if unsupported by newly selected model
       let nextEffort = selectedEffort;
       if (nextEffort) {
+        const customMatch = connections?.models?.find(
+          (m) => m.id === nextModel || m.model === nextModel
+        );
         const prefMatch = connections?.preferenceModels?.find(
           (m) => m.id === nextModel || m.model === nextModel
         );
         const nativeMatch = (state?.models || []).find(
           (m) => m.id === nextModel || m.model === nextModel
         );
-        const supported =
-          prefMatch?.efforts && prefMatch.efforts.length > 0
-            ? prefMatch.efforts
-            : modelEfforts(nativeMatch);
+        const baseSupported =
+          customMatch && customMatch.efforts.length > 0
+            ? customMatch.efforts
+            : prefMatch?.efforts && prefMatch.efforts.length > 0
+              ? prefMatch.efforts
+              : modelEfforts(nativeMatch);
+        const caps = v1CapabilitiesByModel?.[nextModel];
+        const supported = caps?.overrides
+          ? baseSupported.filter((lvl) => caps.overrides[`effort:${lvl}`] !== false)
+          : baseSupported;
         if (supported.length > 0 && !supported.includes(nextEffort)) {
           nextEffort = "";
           setSelectedEffort("");
@@ -626,12 +724,14 @@ export function ChatWorkspace({
       }
     },
     [
+      connections?.models,
       connections?.preferenceModels,
       isDraftingNew,
       onChangeSettings,
       selectedEffort,
       session,
       state?.models,
+      v1CapabilitiesByModel,
     ]
   );
 
@@ -709,6 +809,42 @@ export function ChatWorkspace({
     [onRetryMessage, retryingIds, session]
   );
 
+  const handleCancelRun = useCallback(
+    async (runId: string) => {
+      if (!onCancelRun || cancellingRun) return;
+      setCancellingRun(true);
+      setLocalError("");
+      try {
+        await onCancelRun(runId);
+      } catch (err) {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setCancellingRun(false);
+      }
+    },
+    [cancellingRun, onCancelRun]
+  );
+
+  const handleResolveRecoveryClick = useCallback(
+    async (runId: string, callId: string, action: "skip" | "retry") => {
+      if (!onResolveRecovery || resolvingRecoveryIds[callId]) return;
+      setResolvingRecoveryIds((prev) => ({ ...prev, [callId]: true }));
+      setLocalError("");
+      try {
+        await onResolveRecovery(runId, callId, action);
+      } catch (err) {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setResolvingRecoveryIds((prev) => {
+          const next = { ...prev };
+          delete next[callId];
+          return next;
+        });
+      }
+    },
+    [onResolveRecovery, resolvingRecoveryIds]
+  );
+
   const handleSubmit = useCallback(
     async (payload: {
       text: string;
@@ -768,18 +904,45 @@ export function ChatWorkspace({
 
   const headerTone = useMemo(() => {
     if (isDraftingNew || !session) return "idle";
+    if (activeRun) {
+      switch (activeRun.state) {
+        case "waiting_approval":
+        case "needs_recovery":
+          return "warn";
+        case "queued":
+        case "running":
+        case "waiting_workers":
+          return "active";
+        case "succeeded":
+          return "done";
+        case "failed":
+          return "error";
+        case "cancelled":
+          return "idle";
+        default:
+          break;
+      }
+    }
     if (session.paused) return session.running ? "active" : "warn";
     if (session.error) return "error";
     if (pendingRequests.length > 0 || session.status === "waiting_user") return "warn";
     if (replyActivity || session.running) return "active";
     return statusTone(session.status);
-  }, [isDraftingNew, pendingRequests.length, replyActivity, session]);
+  }, [activeRun, isDraftingNew, pendingRequests.length, replyActivity, session]);
 
   const headerStatusText = useMemo(() => {
     if (isDraftingNew || !session) return null;
+    if (activeRun) {
+      if (activeRun.state === "needs_recovery") return t("v1.recoveryTitle");
+      if (activeRun.state === "waiting_approval") return t("status.waiting_user");
+      if (activeRun.state === "succeeded") return t("status.completed");
+      if (activeRun.state === "failed") return t("status.failed");
+      if (activeRun.state === "cancelled") return t("status.cancelled");
+      if (replyActivity) return replyActivity;
+    }
     if (replyActivity) return replyActivity;
     return t(sessionActivityKey(session));
-  }, [isDraftingNew, replyActivity, session, t]);
+  }, [activeRun, isDraftingNew, replyActivity, session, t]);
 
   const draftKey = useMemo(() => {
     if (!isDraftingNew && selectedSessionId) return selectedSessionId;
@@ -1141,7 +1304,10 @@ export function ChatWorkspace({
                           summary={block.summary}
                           messages={block.messages}
                           sessionId={session?.id || selectedSessionId || ""}
-                          isStreaming={block.messages.some((m) => m.status === "streaming")}
+                          isStreaming={
+                            !isV1Terminal &&
+                            block.messages.some((m) => m.status === "streaming")
+                          }
                           workspacePath={effectiveWorkspacePath}
                           searchHighlight={isSearchMatch}
                           searchActive={isSearchActive}
@@ -1150,18 +1316,52 @@ export function ChatWorkspace({
                           onError={setLocalError}
                         />
                       ) : (
-                        <MessageItem
-                          message={block.message}
-                          sessionId={session?.id || selectedSessionId || ""}
-                          isStreaming={block.message.status === "streaming"}
-                          workspacePath={effectiveWorkspacePath}
-                          onQuote={handleQuoteMessage}
-                          searchHighlight={isSearchMatch}
-                          searchActive={isSearchActive}
-                          onOpenSvg={onOpenSvg}
-                          onOpenImageLightbox={handleOpenLightbox}
-                          onError={setLocalError}
-                        />
+                        <>
+                          <MessageItem
+                            message={block.message}
+                            sessionId={session?.id || selectedSessionId || ""}
+                            isStreaming={
+                              !isV1Terminal && block.message.status === "streaming"
+                            }
+                            workspacePath={effectiveWorkspacePath}
+                            onQuote={handleQuoteMessage}
+                            searchHighlight={isSearchMatch}
+                            searchActive={isSearchActive}
+                            onOpenSvg={onOpenSvg}
+                            onOpenImageLightbox={handleOpenLightbox}
+                            onError={setLocalError}
+                          />
+                          {block.message.role === "user" && block.message.input_state ? (
+                            <div
+                              className={cn(
+                                "cy-msg-receipt-row",
+                                `is-${block.message.input_state}`
+                              )}
+                            >
+                              <span
+                                className={cn(
+                                  "cy-msg-receipt-pill",
+                                  `is-${block.message.input_state}`
+                                )}
+                              >
+                                {block.message.input_state === "applied" ? (
+                                  <IconCheck size={10} />
+                                ) : block.message.input_state === "closed" ? (
+                                  <IconAlert size={10} />
+                                ) : (
+                                  <IconClock size={10} />
+                                )}
+                                <span>
+                                  {block.message.input_state === "applied"
+                                    ? t("v1.inputApplied")
+                                    : block.message.input_state === "closed"
+                                      ? t("v1.inputClosed")
+                                      : t("v1.inputAccepted")}
+                                </span>
+                              </span>
+                            </div>
+                          ) : null}
+                        </>
                       )}
                     </React.Fragment>
                   );
@@ -1230,6 +1430,68 @@ export function ChatWorkspace({
 
       <div className="cy-composer-dock">
         <div className="cy-composer-dock-inner">
+          {showRecoveryCard && activeRun && recoveryCalls ? (
+            <section
+              className="cy-recovery-card"
+              role="region"
+              aria-label={t("v1.recoveryTitle")}
+            >
+              <div className="cy-recovery-header">
+                <span className="cy-recovery-icon" aria-hidden="true">
+                  <IconWrench size={14} />
+                </span>
+                <div className="cy-recovery-titles">
+                  <h3 className="cy-recovery-title">{t("v1.recoveryTitle")}</h3>
+                  <p className="cy-recovery-desc">{t("v1.recoveryDesc")}</p>
+                </div>
+              </div>
+              <div className="cy-recovery-list">
+                {recoveryCalls.map((item) => {
+                  const busy = Boolean(resolvingRecoveryIds[item.id]);
+                  const formattedArgs = formatCallArguments(item.call.arguments);
+                  return (
+                    <div key={item.id} className="cy-recovery-item">
+                      <div className="cy-recovery-item-head">
+                        <span className="cy-recovery-call-name cy-mono">
+                          {item.call.name}
+                        </span>
+                        <div className="cy-recovery-item-actions">
+                          <button
+                            type="button"
+                            className="cy-btn cy-btn-sm"
+                            disabled={busy || !onResolveRecovery}
+                            onClick={() =>
+                              void handleResolveRecoveryClick(activeRun.id, item.id, "skip")
+                            }
+                          >
+                            <IconX size={12} />
+                            <span>
+                              {busy ? t("v1.recoveryResolving") : t("v1.recoverySkip")}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            className="cy-btn cy-btn-primary cy-btn-sm"
+                            disabled={busy || !onResolveRecovery}
+                            onClick={() =>
+                              void handleResolveRecoveryClick(activeRun.id, item.id, "retry")
+                            }
+                          >
+                            <IconRefresh size={12} className={cn(busy && "cy-spin")} />
+                            <span>
+                              {busy ? t("v1.recoveryResolving") : t("v1.recoveryRetry")}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                      <pre className="cy-recovery-call-args cy-mono">{formattedArgs}</pre>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
+
           <Composer
             mode="coordinator"
             draftKey={draftKey}
@@ -1248,6 +1510,16 @@ export function ChatWorkspace({
             workspaceLabel={effectiveWorkspaceLabel}
             workspaceRoot={effectiveWorkspacePath}
             installedPlugins={installedPlugins}
+            isRunning={isV1Active}
+            onInterrupt={
+              isV1Active && activeRun && onCancelRun
+                ? () => void handleCancelRun(activeRun.id)
+                : undefined
+            }
+            v1ChatSettings={v1ChatSettings}
+            v1Roles={v1Roles}
+            v1Extensions={v1Extensions}
+            onChangeV1Settings={onChangeV1Settings}
             prefill={forwardedPrefill}
             onConsumePrefill={handleConsumePrefill}
             onChangeModel={handleChangeModel}

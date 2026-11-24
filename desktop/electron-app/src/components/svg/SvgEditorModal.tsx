@@ -15,6 +15,7 @@ import type {
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
 import { apiRequest, desktopBridge, hasDesktopBridge, makeRequestId } from "../../lib/ipc";
+import { v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
 import {
   IconAlert,
@@ -61,6 +62,7 @@ export interface SvgEditorModalProps {
   document: SvgDocumentRef | null;
   onClose: () => void;
   onToast: (msg: string, tone?: "info" | "done" | "error") => void;
+  onSendAnnotation?: (text: string) => Promise<void>;
 }
 
 interface HistoryFrame {
@@ -345,12 +347,20 @@ function PropertyField({
 }
 
 function documentIdentity(doc: SvgDocumentRef): string {
+  if ("file_id" in doc) {
+    return `v1:${doc.file_id}`;
+  }
   return "message_id" in doc
     ? `msg:${doc.session_id}:${doc.message_id}:${doc.index}`
     : `art:${doc.session_id}:${doc.path}`;
 }
 
-export function SvgEditorModal({ document, onClose, onToast }: SvgEditorModalProps) {
+export function SvgEditorModal({
+  document,
+  onClose,
+  onToast,
+  onSendAnnotation,
+}: SvgEditorModalProps) {
   if (!document) return null;
   return (
     <SvgEditorStudio
@@ -358,6 +368,7 @@ export function SvgEditorModal({ document, onClose, onToast }: SvgEditorModalPro
       document={document}
       onClose={onClose}
       onToast={onToast}
+      onSendAnnotation={onSendAnnotation}
     />
   );
 }
@@ -366,9 +377,15 @@ interface SvgEditorStudioProps {
   document: SvgDocumentRef;
   onClose: () => void;
   onToast: (msg: string, tone?: "info" | "done" | "error") => void;
+  onSendAnnotation?: (text: string) => Promise<void>;
 }
 
-function SvgEditorStudio({ document: docRef, onClose, onToast }: SvgEditorStudioProps) {
+function SvgEditorStudio({
+  document: docRef,
+  onClose,
+  onToast,
+  onSendAnnotation,
+}: SvgEditorStudioProps) {
   const { t } = useI18n();
 
   const modalRef = useRef<HTMLDivElement | null>(null);
@@ -376,6 +393,9 @@ function SvgEditorStudio({ document: docRef, onClose, onToast }: SvgEditorStudio
   const addMenuRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<SvgCanvasController | null>(null);
   const observedRef = useRef<string | null>(null);
+  const resolvedFileIdRef = useRef<string | null>(
+    "file_id" in docRef ? docRef.file_id : null
+  );
   const incomingRef = useRef(0);
   const savingRef = useRef(false);
   const interactingRef = useRef(false);
@@ -402,9 +422,20 @@ function SvgEditorStudio({ document: docRef, onClose, onToast }: SvgEditorStudio
 
   const selected = source.selected;
   const dirty = isSourceDirty(source);
-  const filePath = source.disk?.path || ("path" in docRef ? docRef.path : "");
-  const notesStorageKey = source.disk?.path
-    ? makeNotesStorageKey(docRef.session_id, source.disk.path)
+  const filePath =
+    source.disk?.path ||
+    ("path" in docRef
+      ? docRef.path
+      : "workspace_path" in docRef
+        ? docRef.workspace_path || ""
+        : "");
+  const notesScopeId =
+    docRef.session_id || ("file_id" in docRef ? docRef.file_id : "v1");
+  const notesTargetKey =
+    source.disk?.path ||
+    ("file_id" in docRef ? docRef.file_id : "path" in docRef ? docRef.path : "");
+  const notesStorageKey = notesTargetKey
+    ? makeNotesStorageKey(notesScopeId, notesTargetKey)
     : null;
   const readOnly = !canSave;
 
@@ -496,14 +527,36 @@ function SvgEditorStudio({ document: docRef, onClose, onToast }: SvgEditorStudio
         controller?.abort();
         nextController = new AbortController();
         controller = nextController;
-        const next = await apiRequest<SvgReadResponse>(
-          "/api/coordinator/svg/read",
-          {
-            document: docRef,
-            revision: observedRef.current,
-          },
-          { signal: nextController.signal }
-        );
+
+        // Resolve workspace file path to a v1 file_id when running against Rust v1 backend
+        if (
+          !resolvedFileIdRef.current &&
+          "path" in docRef &&
+          hasDesktopBridge() &&
+          Boolean(window.codey?.v1Request)
+        ) {
+          const registered = await v1Api.registerWorkspaceFile(
+            docRef.session_id,
+            docRef.path
+          );
+          if (!active || nextController.signal.aborted) return;
+          resolvedFileIdRef.current = registered.id;
+        }
+
+        const activeFileId = resolvedFileIdRef.current;
+        const next: SvgReadResponse = activeFileId
+          ? ((await v1Api.readSvg(
+              activeFileId,
+              observedRef.current || undefined
+            )) as SvgReadResponse)
+          : await apiRequest<SvgReadResponse>(
+              "/api/coordinator/svg/read",
+              {
+                document: docRef,
+                revision: observedRef.current,
+              },
+              { signal: nextController.signal }
+            );
         if (
           !active ||
           nextController.signal.aborted ||
@@ -513,16 +566,24 @@ function SvgEditorStudio({ document: docRef, onClose, onToast }: SvgEditorStudio
           return;
         }
         if (!next.unchanged) {
-          parseSvgSource(next.text);
-          observedRef.current = next.revision;
+          const docData: SvgDocumentData = {
+            path: next.path,
+            name:
+              next.name ||
+              ("name" in docRef && docRef.name ? docRef.name : next.path),
+            revision: next.revision,
+            text: next.text,
+          };
+          parseSvgSource(docData.text);
+          observedRef.current = docData.revision;
           setSource((previous) => {
-            if (previous.disk?.revision === next.revision) {
+            if (previous.disk?.revision === docData.revision) {
               return { ...previous, external: null };
             }
             if (isSourceDirty(previous)) {
-              return { ...previous, external: next };
+              return { ...previous, external: docData };
             }
-            return createInitialSource(next);
+            return createInitialSource(docData);
           });
         }
         setFileError("");
@@ -688,11 +749,18 @@ function SvgEditorStudio({ document: docRef, onClose, onToast }: SvgEditorStudio
       setCanSave(false);
       incomingRef.current += 1;
       try {
-        const result = await apiRequest<SvgSaveResponse>("/api/coordinator/svg/save", {
-          document: docRef,
-          revision: source.disk.revision,
-          text: source.text,
-        });
+        const activeFileId = resolvedFileIdRef.current;
+        const result: SvgSaveResponse = activeFileId
+          ? ((await v1Api.saveSvg(
+              activeFileId,
+              source.disk.revision,
+              source.text
+            )) as SvgSaveResponse)
+          : await apiRequest<SvgSaveResponse>("/api/coordinator/svg/save", {
+              document: docRef,
+              revision: source.disk.revision,
+              text: source.text,
+            });
         if (!mountedRef.current) return;
         if ("conflict" in result && result.conflict) {
           parseSvgSource(result.document.text);
@@ -807,11 +875,20 @@ function SvgEditorStudio({ document: docRef, onClose, onToast }: SvgEditorStudio
           source.disk.revision,
           note
         );
-        await apiRequest("/api/coordinator/message", {
-          session_id: docRef.session_id,
-          id: note.id,
-          ...payload,
-        });
+        if (onSendAnnotation) {
+          await onSendAnnotation(payload.text);
+        } else if (resolvedFileIdRef.current && docRef.session_id) {
+          await v1Api.submitRun(docRef.session_id, {
+            request_id: note.id,
+            input: { text: payload.text, files: [] },
+          });
+        } else {
+          await apiRequest("/api/coordinator/message", {
+            session_id: docRef.session_id,
+            id: note.id,
+            ...payload,
+          });
+        }
         if (!mountedRef.current) return;
         updateNotes((current) =>
           current.map((entry) => (entry.id === note.id ? { ...entry, sent: true } : entry))
@@ -834,6 +911,7 @@ function SvgEditorStudio({ document: docRef, onClose, onToast }: SvgEditorStudio
       dirty,
       docRef.session_id,
       fileError,
+      onSendAnnotation,
       onToast,
       sendingNoteId,
       source.disk,
@@ -845,7 +923,11 @@ function SvgEditorStudio({ document: docRef, onClose, onToast }: SvgEditorStudio
 
   const handleOpenExternal = useCallback(async () => {
     try {
-      if ("message_id" in docRef) {
+      if (resolvedFileIdRef.current) {
+        await v1Api.openFile(resolvedFileIdRef.current, false);
+      } else if ("file_id" in docRef) {
+        await v1Api.openFile(docRef.file_id, false);
+      } else if ("message_id" in docRef) {
         const res = await apiRequest<MediaPreview>("/api/coordinator/open", docRef);
         if (!res?.opened && res?.path && hasDesktopBridge()) {
           await desktopBridge.openPathSafe(res.path);

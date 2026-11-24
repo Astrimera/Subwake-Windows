@@ -1,0 +1,502 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import fs from "node:fs";
+import os from "node:os";
+import http from "node:http";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const appRoot = path.resolve(__dirname, "..");
+const require = createRequire(import.meta.url);
+
+const client = require(path.join(appRoot, "electron", "coordinatorClient.cjs"));
+
+function startLoopbackServer(handler) {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(handler);
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        server,
+        port: addr.port,
+        close: () =>
+          new Promise((res) => {
+            server.close(() => res());
+          }),
+      });
+    });
+  });
+}
+
+describe("v1 connection-v1.json validation", () => {
+  it("parses valid connection-v1.json and rejects invalid/unsafe entries", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-v1-conn-"));
+    try {
+      const write = (obj) =>
+        fs.writeFileSync(
+          path.join(tmp, "connection-v1.json"),
+          JSON.stringify(obj),
+          "utf8"
+        );
+
+      write({
+        api_version: 1,
+        base_url: "http://127.0.0.1:47123/api/v1",
+        token: "secret-bearer-token-01",
+        pid: 4321,
+      });
+      const valid = await client.readV1Connection(tmp);
+      assert.equal(valid.apiVersion, 1);
+      assert.equal(valid.baseUrl, "http://127.0.0.1:47123/api/v1");
+      assert.equal(valid.origin, "http://127.0.0.1:47123");
+      assert.equal(valid.port, 47123);
+      assert.equal(valid.basePath, "/api/v1");
+      assert.equal(valid.token, "secret-bearer-token-01");
+      assert.equal(valid.pid, 4321);
+
+      // Trailing slash in base_url is stripped cleanly
+      write({
+        api_version: 1,
+        base_url: "http://127.0.0.1:47123/api/v1/",
+        token: "tok",
+        pid: 100,
+      });
+      const trailing = await client.readV1Connection(tmp);
+      assert.equal(trailing.basePath, "/api/v1");
+      assert.equal(trailing.baseUrl, "http://127.0.0.1:47123/api/v1");
+
+      // Reject non-v1 api_version
+      write({
+        api_version: 2,
+        base_url: "http://127.0.0.1:47123/api/v1",
+        token: "tok",
+        pid: 100,
+      });
+      await assert.rejects(() => client.readV1Connection(tmp));
+
+      // Reject non-loopback host
+      write({
+        api_version: 1,
+        base_url: "http://evil.example:47123/api/v1",
+        token: "tok",
+        pid: 100,
+      });
+      await assert.rejects(() => client.readV1Connection(tmp));
+
+      // Reject https scheme or wrong base_url path
+      write({
+        api_version: 1,
+        base_url: "http://127.0.0.1:47123/api/v2",
+        token: "tok",
+        pid: 100,
+      });
+      await assert.rejects(() => client.readV1Connection(tmp));
+
+      // Reject embedded userinfo
+      write({
+        api_version: 1,
+        base_url: "http://user:pass@127.0.0.1:47123/api/v1",
+        token: "tok",
+        pid: 100,
+      });
+      await assert.rejects(() => client.readV1Connection(tmp));
+
+      // Reject query / fragment in base_url
+      write({
+        api_version: 1,
+        base_url: "http://127.0.0.1:47123/api/v1?x=1",
+        token: "tok",
+        pid: 100,
+      });
+      await assert.rejects(() => client.readV1Connection(tmp));
+
+      // Reject missing/empty token
+      write({
+        api_version: 1,
+        base_url: "http://127.0.0.1:47123/api/v1",
+        token: "   ",
+        pid: 100,
+      });
+      await assert.rejects(() => client.readV1Connection(tmp));
+
+      // Reject invalid pid
+      write({
+        api_version: 1,
+        base_url: "http://127.0.0.1:47123/api/v1",
+        token: "tok",
+        pid: "not-a-pid",
+      });
+      await assert.rejects(() => client.readV1Connection(tmp));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("v1 route allowlist validation", () => {
+  it("allows every documented /api/v1 route and method", () => {
+    const allowedCases = [
+      ["GET", "/health"],
+      ["GET", "/capabilities"],
+      ["GET", "/state"],
+      ["GET", "/events?after=42"],
+      ["POST", "/admin/shutdown"],
+      ["GET", "/projects"],
+      ["POST", "/projects"],
+      ["GET", "/projects/proj_1/context?directory=src"],
+      ["GET", "/chats?archived=true&limit=50"],
+      ["POST", "/chats"],
+      ["GET", "/chats/top"],
+      ["PATCH", "/chats/chat_1"],
+      ["GET", "/chats/chat_1/messages?before=10&limit=50"],
+      ["GET", "/chats/chat_1/inputs?limit=50"],
+      ["GET", "/chats/chat_1/runs"],
+      ["POST", "/chats/chat_1/runs"],
+      ["GET", "/chats/chat_1/summary"],
+      ["POST", "/chats/chat_1/summary"],
+      ["POST", "/chats/chat_1/tasks"],
+      ["GET", "/chats/chat_1/files?limit=20"],
+      ["POST", "/chats/chat_1/files"],
+      ["POST", "/chats/chat_1/workspace-file"],
+      ["GET", "/runs/run_1"],
+      ["POST", "/runs/run_1/steer"],
+      ["PATCH", "/runs/run_1/model"],
+      ["POST", "/runs/run_1/cancel"],
+      ["GET", "/runs/run_1/recovery"],
+      ["POST", "/runs/run_1/recovery"],
+      ["GET", "/tasks?state=open"],
+      ["GET", "/tasks/task_1"],
+      ["POST", "/tasks/task_1/continue"],
+      ["POST", "/tasks/task_1/follow-up"],
+      ["POST", "/tasks/task_1/review"],
+      ["GET", "/approvals?pending_only=true"],
+      ["POST", "/approvals/app_1/resolve"],
+      ["GET", "/models"],
+      ["POST", "/models"],
+      ["PUT", "/models/mod_1"],
+      ["DELETE", "/models/mod_1"],
+      ["POST", "/models/mod_1/probe"],
+      ["GET", "/models/mod_1/capabilities"],
+      ["PUT", "/models/mod_1/capabilities"],
+      ["POST", "/models/mod_1/capabilities/probe"],
+      ["GET", "/model-services"],
+      ["POST", "/model-services"],
+      ["PUT", "/model-services/svc_1"],
+      ["DELETE", "/model-services/svc_1"],
+      ["GET", "/model-services/svc_1/discover"],
+      ["POST", "/model-services/svc_1/models"],
+      ["GET", "/summary-settings"],
+      ["PUT", "/summary-settings"],
+      ["GET", "/extensions"],
+      ["POST", "/extensions/skills"],
+      ["POST", "/extensions/plugins"],
+      ["POST", "/extensions/mcp_servers"],
+      ["POST", "/extensions/mcp_servers/import"],
+      ["POST", "/extensions/mcp_servers/mcp_1/probe"],
+      ["GET", "/extensions/mcp_servers/mcp_1/oauth"],
+      ["DELETE", "/extensions/mcp_servers/mcp_1/oauth"],
+      ["POST", "/extensions/mcp_servers/mcp_1/oauth/start"],
+      ["DELETE", "/extensions/skills/sk_1"],
+      ["DELETE", "/extensions/plugins/pl_1"],
+      ["DELETE", "/extensions/mcp_servers/mcp_1"],
+      ["GET", "/roles"],
+      ["POST", "/roles/import"],
+      ["DELETE", "/roles/role_1"],
+      ["POST", "/imports/legacy"],
+      ["GET", "/files/file_1"],
+      ["GET", "/files/file_1/content"],
+      ["GET", "/files/file_1/svg?revision=rev1"],
+      ["PUT", "/files/file_1/svg"],
+    ];
+
+    for (const [method, routePath] of allowedCases) {
+      const validated = client.validateV1Route(method, routePath);
+      assert.equal(validated.method, method);
+    }
+  });
+
+  it("rejects unknown routes, disallowed methods, and path traversal", () => {
+    const rejectedCases = [
+      ["GET", "/unknown/route"],
+      ["GET", "/api/v1/health"],
+      ["DELETE", "/health"],
+      ["GET", "/admin/shutdown"],
+      ["DELETE", "/extensions/unknown_kind/id1"],
+      ["GET", "/chats/../health"],
+      ["GET", "/chats/%2e%2e/health"],
+      ["GET", "/chats/a\\b"],
+      ["GET", "//evil.example/health"],
+      ["GET", "http://127.0.0.1/health"],
+      ["TRACE", "/health"],
+      ["GET", "/files/id1#frag"],
+    ];
+
+    for (const [method, routePath] of rejectedCases) {
+      assert.throws(
+        () => client.validateV1Route(method, routePath),
+        `Expected ${method} ${routePath} to be rejected`
+      );
+    }
+  });
+});
+
+describe("v1 SSE parser", () => {
+  it("handles split chunks, CRLF boundaries, comments, id, event, and multi-line data", () => {
+    const state = client.createSseParserState();
+
+    // Comment keepalive + partial event across chunks with split \r\n
+    let events = client.parseSseChunk(state, ":keepalive\r\n: another comment\n");
+    assert.equal(events.length, 0);
+
+    events = client.parseSseChunk(state, "id: 42\r");
+    assert.equal(events.length, 0);
+
+    events = client.parseSseChunk(
+      state,
+      '\nevent: codey\r\ndata: {"seq":42,"kind":"model.delta",\r\ndata: "text":"hi"}\r\n\r\n'
+    );
+    assert.equal(events.length, 1);
+    assert.equal(events[0].id, "42");
+    assert.equal(events[0].event, "codey");
+    assert.equal(
+      events[0].data,
+      '{"seq":42,"kind":"model.delta",\n"text":"hi"}'
+    );
+
+    // Split in the middle of a codey_error event
+    events = client.parseSseChunk(state, "event: codey_error\ndata: {\"err");
+    assert.equal(events.length, 0);
+    events = client.parseSseChunk(state, 'or":"stream lost"}\n\n');
+    assert.equal(events.length, 1);
+    assert.equal(events[0].event, "codey_error");
+    assert.equal(events[0].data, '{"error":"stream lost"}');
+  });
+});
+
+describe("v1 HTTP transport against mock loopback server", () => {
+  it("sends Bearer auth, never sends Origin, parses structured errors, and fetches binary content", async () => {
+    const expectedToken = "test-v1-token-abcdef";
+    const binaryPayload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    let observedOriginHeaders = 0;
+
+    const srv = await startLoopbackServer((req, res) => {
+      if (req.headers.origin !== undefined) {
+        observedOriginHeaders += 1;
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "unauthorized", message: "Origin forbidden" } }));
+        return;
+      }
+      if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "unauthorized", message: "Bad token" } }));
+        return;
+      }
+
+      if (req.method === "GET" && req.url === "/api/v1/health") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            status: "ready",
+            backend: "codey",
+            api_version: 1,
+            version: "0.2.0",
+          })
+        );
+        return;
+      }
+
+      if (req.method === "GET" && req.url === "/api/v1/capabilities") {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: { code: "not_found", message: "API route not found" },
+          })
+        );
+        return;
+      }
+
+      if (req.method === "POST" && req.url === "/api/v1/projects") {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: { code: "conflict", message: "Project root conflict" },
+          })
+        );
+        return;
+      }
+
+      if (req.method === "GET" && req.url === "/api/v1/files/f_img/content") {
+        res.writeHead(200, { "Content-Type": "image/png" });
+        res.end(binaryPayload);
+        return;
+      }
+
+      if (req.method === "GET" && req.url?.startsWith("/api/v1/events")) {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+        });
+        res.write(": keepalive\n\n");
+        res.write(
+          'id: 7\nevent: codey\ndata: {"seq":7,"kind":"chat.updated","chat_id":"top","run_id":null,"task_id":null,"data":{},"created_at":1730000000000}\n\n'
+        );
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "not_found", message: "Missing" } }));
+    });
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-v1-srv-"));
+    try {
+      fs.writeFileSync(
+        path.join(tmp, "connection-v1.json"),
+        JSON.stringify({
+          api_version: 1,
+          base_url: `http://127.0.0.1:${srv.port}/api/v1`,
+          token: expectedToken,
+          pid: process.pid,
+        }),
+        "utf8"
+      );
+
+      // 1. Health & v1Request
+      const health = await client.v1Request("GET", "/health", undefined, {
+        dataDir: tmp,
+      });
+      assert.equal(health.status, "ready");
+      assert.equal(health.api_version, 1);
+
+      // 2. Structured error parsing
+      await assert.rejects(
+        () =>
+          client.v1Request(
+            "POST",
+            "/projects",
+            { title: "Demo", root: "C:\\demo" },
+            { dataDir: tmp }
+          ),
+        (err) => {
+          assert.equal(err.statusCode, 409);
+          assert.equal(err.code, "conflict");
+          assert.equal(err.message, "Project root conflict");
+          return true;
+        }
+      );
+
+      // 3. Capabilities 404 fallback per HANDOFF.md Compat #1
+      const caps = await client.getBackendCapabilities(true, { dataDir: tmp });
+      assert.deepEqual(caps, {
+        api_version: 1,
+        features: [],
+        mcp_versions: [],
+      });
+
+      // 4. Binary file download
+      const bin = await client.v1RequestBinary("/files/f_img/content", {
+        dataDir: tmp,
+      });
+      assert.equal(bin.statusCode, 200);
+      assert.equal(bin.contentType, "image/png");
+      assert.deepEqual(bin.buffer, binaryPayload);
+
+      // 5. SSE stream receives codey event & never sends Origin
+      const receivedEvents = [];
+      const statuses = [];
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          client.stopEventStream();
+          reject(new Error("Timed out waiting for SSE event"));
+        }, 4000);
+        client.startEventStream({
+          afterSeq: 5,
+          dataDir: tmp,
+          onStatus: (st) => statuses.push(st),
+          onEvent: (ev) => {
+            receivedEvents.push(ev);
+            clearTimeout(timer);
+            client.stopEventStream();
+            resolve();
+          },
+        });
+      });
+
+      assert.equal(receivedEvents.length, 1);
+      assert.equal(receivedEvents[0].seq, 7);
+      assert.equal(receivedEvents[0].kind, "chat.updated");
+      assert.ok(statuses.some((s) => s.state === "connected"));
+      assert.equal(observedOriginHeaders, 0);
+    } finally {
+      client.stopEventStream();
+      await srv.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("main.cjs and preload.cjs v1 IPC contract", () => {
+  it("registers all required codey:v1-* IPC handlers guarded by assertTrustedSender", () => {
+    const mainSource = fs.readFileSync(
+      path.join(appRoot, "electron", "main.cjs"),
+      "utf8"
+    );
+
+    const requiredChannels = [
+      "codey:v1-request",
+      "codey:v1-capabilities",
+      "codey:v1-file-content",
+      "codey:v1-open-file",
+      "codey:v1-upload-local-file",
+      "codey:v1-stream-start",
+      "codey:v1-stream-stop",
+      "codey:v1-mcp-oauth-start",
+      "codey:pick-single-file",
+    ];
+
+    for (const channel of requiredChannels) {
+      const escaped = channel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(
+        `ipcMain\\.handle\\(\\s*"${escaped}"[\\s\\S]{0,160}assertTrustedSender\\(event\\)`
+      );
+      assert.match(
+        mainSource,
+        re,
+        `Missing trusted IPC handler for ${channel}`
+      );
+    }
+
+    assert.match(mainSource, /stopEventStream\(\)/);
+    assert.match(mainSource, /shutdownBackend\(\)/);
+  });
+
+  it("exposes all matching v1 bridge methods in preload.cjs", () => {
+    const preloadSource = fs.readFileSync(
+      path.join(appRoot, "electron", "preload.cjs"),
+      "utf8"
+    );
+
+    const requiredMethods = [
+      "v1Request(",
+      "v1Capabilities(",
+      "v1FileContent(",
+      "v1OpenFile(",
+      "v1UploadLocalFile(",
+      "v1StreamStart(",
+      "v1StreamStop(",
+      "onV1Event(",
+      "onV1StreamStatus(",
+      "v1StartMcpOAuth(",
+      "pickSingleFile(",
+    ];
+
+    for (const methodSig of requiredMethods) {
+      assert.ok(
+        preloadSource.includes(methodSig),
+        `preload.cjs missing bridge method ${methodSig}`
+      );
+    }
+  });
+});

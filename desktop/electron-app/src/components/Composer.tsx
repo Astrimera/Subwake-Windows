@@ -25,6 +25,10 @@ import type {
   NewChatTarget,
   PermissionSelection,
   TaskIntensity,
+  V1ChatSettings,
+  V1Decision,
+  V1ExtensionsCatalog,
+  V1Role,
 } from "../types/protocol";
 import {
   IconBot,
@@ -92,6 +96,10 @@ export interface ComposerProps {
   onChangeIntensity?: (intensity: TaskIntensity) => void;
   onChangePermissions?: (perm: PermissionSelection) => void;
   onOpenModels?: () => void;
+  v1ChatSettings?: V1ChatSettings | null;
+  v1Roles?: V1Role[];
+  v1Extensions?: V1ExtensionsCatalog | null;
+  onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void> | void;
   onSubmit: (payload: {
     text: string;
     attachments: ComposerAttachment[];
@@ -223,6 +231,24 @@ const SERVICE_TIERS: Array<{
   { value: "", labelKey: "chat.serviceTierDefault" },
   { value: "fast", labelKey: "chat.serviceTierFast" },
   { value: "flex", labelKey: "chat.serviceTierFlex" },
+];
+
+const V1_DECISIONS: Array<{
+  value: V1Decision;
+  labelKey: string;
+}> = [
+  { value: "ask", labelKey: "v1.permAsk" },
+  { value: "allow", labelKey: "v1.permAllow" },
+  { value: "deny", labelKey: "v1.permDeny" },
+];
+
+const V1_PERMISSION_ROWS: Array<{
+  key: "write" | "shell" | "mcp";
+  labelKey: string;
+}> = [
+  { key: "write", labelKey: "v1.permWrite" },
+  { key: "shell", labelKey: "v1.permShell" },
+  { key: "mcp", labelKey: "v1.permMcp" },
 ];
 
 interface UnifiedModelOption {
@@ -443,6 +469,10 @@ export function Composer({
   onChangeIntensity,
   onChangePermissions,
   onOpenModels,
+  v1ChatSettings,
+  v1Roles,
+  v1Extensions,
+  onChangeV1Settings,
   onSubmit,
 }: ComposerProps) {
   const { t, locale } = useI18n();
@@ -817,7 +847,8 @@ export function Composer({
     const seenIds = new Set<string>();
     const seenOpenaiSlugs = new Set<string>();
     const allowNativeOpenAI = Boolean(connections?.openai || connections?.chatgpt);
-    const customModelIds = new Set((connections?.models || []).map((m) => m.id));
+    const customModelById = new Map((connections?.models || []).map((m) => [m.id, m]));
+    const customModelIds = new Set(customModelById.keys());
 
     const isPlaceholderModel = (id: string | undefined | null, model?: string | null): boolean =>
       !id || id === "codey-unconfigured" || model === "codey-unconfigured";
@@ -833,9 +864,11 @@ export function Composer({
       if (isPlaceholderModel(pref.id, pref.model)) continue;
       if (pref.source === "openai" && !allowNativeOpenAI) continue;
       if (seenIds.has(pref.id)) continue;
+      const customMatch = customModelById.get(pref.id);
       const nativeMatch = nativeById.get(pref.id) || nativeById.get(pref.model);
-      const efforts =
-        pref.efforts && pref.efforts.length > 0
+      const efforts = customMatch
+        ? customMatch.efforts || []
+        : pref.efforts && pref.efforts.length > 0
           ? pref.efforts
           : modelEfforts(nativeMatch);
       list.push({
@@ -954,10 +987,77 @@ export function Composer({
     [taskIntensity]
   );
 
+  const isV1PermMode = Boolean(v1ChatSettings && onChangeV1Settings);
+
+  const emitV1Settings = useCallback(
+    (updater: (current: V1ChatSettings) => V1ChatSettings) => {
+      if (!v1ChatSettings || !onChangeV1Settings) return;
+      const base: V1ChatSettings = {
+        role_id: v1ChatSettings.role_id ?? null,
+        model_id: v1ChatSettings.model_id ?? null,
+        effort: v1ChatSettings.effort ?? null,
+        permissions: {
+          write: v1ChatSettings.permissions?.write ?? "ask",
+          shell: v1ChatSettings.permissions?.shell ?? "ask",
+          mcp: v1ChatSettings.permissions?.mcp ?? "ask",
+        },
+        skills: [...(v1ChatSettings.skills || [])],
+        mcp_servers: [...(v1ChatSettings.mcp_servers || [])],
+        plugins: [...(v1ChatSettings.plugins || [])],
+      };
+      void onChangeV1Settings(updater(base));
+    },
+    [onChangeV1Settings, v1ChatSettings]
+  );
+
+  const handleToggleV1Extension = useCallback(
+    (kind: "skills" | "mcp_servers" | "plugins", id: string) => {
+      emitV1Settings((curr) => {
+        const list = curr[kind];
+        const exists = list.includes(id);
+        return {
+          ...curr,
+          [kind]: exists ? list.filter((item) => item !== id) : [...list, id],
+        };
+      });
+    },
+    [emitV1Settings]
+  );
+
+  const activeV1Role = useMemo(() => {
+    if (!v1ChatSettings?.role_id || !v1Roles) return null;
+    return v1Roles.find((r) => r.id === v1ChatSettings.role_id) || null;
+  }, [v1ChatSettings?.role_id, v1Roles]);
+
+  const v1ExtCount = useMemo(() => {
+    if (!v1ChatSettings) return 0;
+    return (
+      (v1ChatSettings.skills?.length || 0) +
+      (v1ChatSettings.mcp_servers?.length || 0) +
+      (v1ChatSettings.plugins?.length || 0)
+    );
+  }, [v1ChatSettings]);
+
+  const v1PermSummaryLabel = useMemo(() => {
+    if (!v1ChatSettings) return "";
+    const p = v1ChatSettings.permissions;
+    if (p.write === "allow" && p.shell === "allow" && p.mcp === "allow") {
+      return t("v1.permAllow");
+    }
+    if (p.write === "deny" && p.shell === "deny" && p.mcp === "deny") {
+      return t("v1.permDeny");
+    }
+    if (p.write === "ask" && p.shell === "ask" && p.mcp === "ask") {
+      return t("v1.permAsk");
+    }
+    return t("chat.permissionsLabel");
+  }, [t, v1ChatSettings]);
+
   const activeSandboxLabel = useMemo(() => {
+    if (isV1PermMode) return v1PermSummaryLabel;
     const match = SANDBOX_MODES.find((s) => s.value === permissions.sandboxMode);
     return match ? t(match.labelKey) : t("chat.permWorkspaceWrite");
-  }, [permissions.sandboxMode, t]);
+  }, [isV1PermMode, permissions.sandboxMode, t, v1PermSummaryLabel]);
 
   const activeReviewer: NonNullable<PermissionSelection["approvalsReviewer"]> =
     permissions.approvalsReviewer || "user";
@@ -977,11 +1077,25 @@ export function Composer({
     );
   }, [disabledPluginSet, installedPlugins]);
 
-  const isGuardianActive = activeReviewer === "guardian_subagent";
-  const isFastTierActive = activeServiceTier === "fast";
-  const hasPermBadges = isGuardianActive || isFastTierActive || activeDisabledPluginCount > 0;
+  const isGuardianActive = !isV1PermMode && activeReviewer === "guardian_subagent";
+  const isFastTierActive = !isV1PermMode && activeServiceTier === "fast";
+  const hasPermBadges = isV1PermMode
+    ? Boolean(activeV1Role) || v1ExtCount > 0
+    : isGuardianActive || isFastTierActive || activeDisabledPluginCount > 0;
 
   const permTriggerTooltip = useMemo(() => {
+    if (isV1PermMode && v1ChatSettings) {
+      const p = v1ChatSettings.permissions;
+      const parts = [
+        `${t("v1.permWrite")}: ${t(`v1.perm${p.write[0].toUpperCase()}${p.write.slice(1)}`)}`,
+        `${t("v1.permShell")}: ${t(`v1.perm${p.shell[0].toUpperCase()}${p.shell.slice(1)}`)}`,
+        `${t("v1.permMcp")}: ${t(`v1.perm${p.mcp[0].toUpperCase()}${p.mcp.slice(1)}`)}`,
+      ];
+      if (activeV1Role) {
+        parts.push(`${t("v1.chatRoleLabel")}: ${activeV1Role.name}`);
+      }
+      return parts.join(" · ");
+    }
     const parts = [t("chat.permissionsLabel"), activeSandboxLabel];
     const reviewerEntry = APPROVAL_REVIEWERS.find((r) => r.value === activeReviewer);
     if (reviewerEntry && activeReviewer !== "user") {
@@ -995,7 +1109,16 @@ export function Composer({
       parts.push(t("chat.pluginsDisabledCount", { count: activeDisabledPluginCount }));
     }
     return parts.join(" · ");
-  }, [activeDisabledPluginCount, activeReviewer, activeSandboxLabel, activeServiceTier, t]);
+  }, [
+    activeDisabledPluginCount,
+    activeReviewer,
+    activeSandboxLabel,
+    activeServiceTier,
+    activeV1Role,
+    isV1PermMode,
+    t,
+    v1ChatSettings,
+  ]);
 
   const isBusy = sending || localSending;
   const isUnconfigured = mode === "coordinator" && Boolean(connections && !connections.ready);
@@ -1780,7 +1903,9 @@ export function Composer({
       {isRunning ? (
         <div className="cy-composer-steer-bar" role="status">
           <span className="cy-status-dot" data-tone="active" aria-hidden="true" />
-          <span className="cy-composer-steer-text">{t("codex.steerHint")}</span>
+          <span className="cy-composer-steer-text">
+            {mode === "coordinator" ? t("v1.steerHint") : t("codex.steerHint")}
+          </span>
         </div>
       ) : null}
 
@@ -2179,7 +2304,12 @@ export function Composer({
                 className={cn(
                   "cy-composer-trigger",
                   openMenu === "permissions" && "is-open",
-                  permissions.sandboxMode === "dangerFullAccess" && "is-warn",
+                  (!isV1PermMode && permissions.sandboxMode === "dangerFullAccess") ||
+                    (isV1PermMode &&
+                      v1ChatSettings?.permissions.write === "allow" &&
+                      v1ChatSettings?.permissions.shell === "allow")
+                    ? "is-warn"
+                    : false,
                   hasPermBadges && "has-perm-badges"
                 )}
                 disabled={disabled}
@@ -2190,6 +2320,24 @@ export function Composer({
               >
                 <IconShield size={13} />
                 <span className="cy-composer-trigger-label">{activeSandboxLabel}</span>
+                {isV1PermMode && activeV1Role ? (
+                  <span
+                    className="cy-perm-mini-badge is-guardian"
+                    title={`${t("v1.chatRoleLabel")}: ${activeV1Role.name}`}
+                    aria-label={activeV1Role.name}
+                  >
+                    <IconBot size={10} />
+                  </span>
+                ) : null}
+                {isV1PermMode && v1ExtCount > 0 ? (
+                  <span
+                    className="cy-perm-mini-badge is-plugins cy-tabular"
+                    title={`${t("v1.chatExtensionsLabel")} (${v1ExtCount})`}
+                    aria-label={`${t("v1.chatExtensionsLabel")} (${v1ExtCount})`}
+                  >
+                    <IconPuzzle size={10} />
+                  </span>
+                ) : null}
                 {isGuardianActive ? (
                   <span
                     className="cy-perm-mini-badge is-guardian"
@@ -2208,7 +2356,7 @@ export function Composer({
                     <IconZap size={10} />
                   </span>
                 ) : null}
-                {activeDisabledPluginCount > 0 ? (
+                {!isV1PermMode && activeDisabledPluginCount > 0 ? (
                   <span
                     className="cy-perm-mini-badge is-plugins cy-tabular"
                     title={t("chat.pluginsDisabledCount", {
@@ -2230,187 +2378,346 @@ export function Composer({
                   role="menu"
                   aria-label={t("chat.permissionsLabel")}
                 >
-                  <div className="cy-popover-section-label">
-                    {t("chat.permissionsLabel")}
-                  </div>
-                  {SANDBOX_MODES.map((item) => {
-                    const isSelected = permissions.sandboxMode === item.value;
-                    return (
-                      <button
-                        key={item.value}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={isSelected}
-                        className={cn("cy-popover-item", isSelected && "is-selected")}
-                        onClick={() => {
-                          onChangePermissions?.({
-                            ...permissions,
-                            sandboxMode: item.value,
-                          });
-                        }}
-                      >
-                        <div className="cy-popover-item-main">
-                          <span className="cy-popover-item-title">{t(item.labelKey)}</span>
-                        </div>
-                        {isSelected ? (
-                          <IconCheck size={13} className="cy-popover-check" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
+                  {isV1PermMode && v1ChatSettings ? (
+                    <div className="cy-v1-perm-matrix">
+                      <div className="cy-popover-section-label">
+                        {t("chat.permissionsLabel")}
+                      </div>
 
-                  <div className="cy-popover-divider" />
-
-                  {APPROVAL_POLICIES.map((item) => {
-                    const isSelected = permissions.approvalPolicy === item.value;
-                    return (
-                      <button
-                        key={item.value}
-                        type="button"
-                        role="menuitemradio"
-                        aria-checked={isSelected}
-                        className={cn("cy-popover-item", isSelected && "is-selected")}
-                        onClick={() => {
-                          onChangePermissions?.({
-                            ...permissions,
-                            approvalPolicy: item.value,
-                          });
-                        }}
-                      >
-                        <div className="cy-popover-item-main">
-                          <span className="cy-popover-item-title">{t(item.labelKey)}</span>
-                        </div>
-                        {isSelected ? (
-                          <IconCheck size={13} className="cy-popover-check" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-
-                  <div className="cy-popover-divider" />
-
-                  {/* Approval Reviewer segmented control */}
-                  <div className="cy-perm-seg-section">
-                    <div className="cy-popover-section-label">{t("chat.reviewerLabel")}</div>
-                    <div
-                      className="cy-perm-seg-group"
-                      role="radiogroup"
-                      aria-label={t("chat.reviewerLabel")}
-                    >
-                      {APPROVAL_REVIEWERS.map((opt) => {
-                        const isActive = activeReviewer === opt.value;
+                      {V1_PERMISSION_ROWS.map((row) => {
+                        const current = v1ChatSettings.permissions?.[row.key] || "ask";
                         return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            role="radio"
-                            aria-checked={isActive}
-                            className={cn(
-                              "cy-perm-seg-btn",
-                              isActive && "is-active",
-                              opt.value === "guardian_subagent" && isActive && "is-mint"
-                            )}
-                            title={t(opt.labelKey)}
-                            onClick={() => {
-                              onChangePermissions?.({
-                                ...permissions,
-                                approvalsReviewer: opt.value,
-                              });
-                            }}
-                          >
-                            <span>{t(opt.labelKey)}</span>
-                          </button>
+                          <div key={row.key} className="cy-v1-perm-row">
+                            <span className="cy-v1-perm-row-label">{t(row.labelKey)}</span>
+                            <div
+                              className="cy-perm-seg-group cy-v1-perm-pills"
+                              role="radiogroup"
+                              aria-label={t(row.labelKey)}
+                            >
+                              {V1_DECISIONS.map((dec) => {
+                                const active = current === dec.value;
+                                return (
+                                  <button
+                                    key={dec.value}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={active}
+                                    className={cn(
+                                      "cy-perm-seg-btn",
+                                      active && "is-active",
+                                      active && dec.value === "allow" && "is-mint",
+                                      active && dec.value === "deny" && "is-danger"
+                                    )}
+                                    onClick={() => {
+                                      emitV1Settings((curr) => ({
+                                        ...curr,
+                                        permissions: {
+                                          ...curr.permissions,
+                                          [row.key]: dec.value,
+                                        },
+                                      }));
+                                    }}
+                                  >
+                                    <span>{t(dec.labelKey)}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
                         );
                       })}
-                    </div>
-                  </div>
 
-                  {/* Service Tier segmented control */}
-                  <div className="cy-perm-seg-section">
-                    <div className="cy-popover-section-label">
-                      {t("chat.serviceTierLabel")}
-                    </div>
-                    <div
-                      className="cy-perm-seg-group"
-                      role="radiogroup"
-                      aria-label={t("chat.serviceTierLabel")}
-                    >
-                      {SERVICE_TIERS.map((opt) => {
-                        const isActive = activeServiceTier === opt.value;
-                        return (
-                          <button
-                            key={opt.value || "default"}
-                            type="button"
-                            role="radio"
-                            aria-checked={isActive}
-                            className={cn(
-                              "cy-perm-seg-btn",
-                              isActive && "is-active",
-                              opt.value === "fast" && isActive && "is-mint"
-                            )}
-                            title={t(opt.labelKey)}
-                            onClick={() => {
-                              onChangePermissions?.({
-                                ...permissions,
-                                serviceTier: opt.value || null,
-                              });
-                            }}
-                          >
-                            <span>{t(opt.labelKey)}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
+                      {v1Roles && v1Roles.length > 0 ? (
+                        <>
+                          <div className="cy-popover-divider" />
+                          <div className="cy-v1-role-section">
+                            <label
+                              className="cy-popover-section-label"
+                              htmlFor="cy-v1-chat-role-select"
+                            >
+                              {t("v1.chatRoleLabel")}
+                            </label>
+                            <select
+                              id="cy-v1-chat-role-select"
+                              className="cy-input cy-v1-role-select"
+                              value={v1ChatSettings.role_id || ""}
+                              onChange={(e) => {
+                                const nextRoleId = e.target.value || null;
+                                emitV1Settings((curr) => ({
+                                  ...curr,
+                                  role_id: nextRoleId,
+                                }));
+                              }}
+                            >
+                              <option value="">{t("v1.chatRoleNone")}</option>
+                              {v1Roles.map((role) => (
+                                <option key={role.id} value={role.id}>
+                                  {role.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </>
+                      ) : null}
 
-                  {/* Optional per-turn plugin toggles */}
-                  {installedPlugins && installedPlugins.length > 0 ? (
+                      {v1Extensions &&
+                      (v1Extensions.skills.length > 0 ||
+                        v1Extensions.mcp_servers.length > 0 ||
+                        v1Extensions.plugins.length > 0) ? (
+                        <>
+                          <div className="cy-popover-divider" />
+                          <div className="cy-v1-ext-section">
+                            <div className="cy-popover-section-label">
+                              {t("v1.chatExtensionsLabel")}
+                            </div>
+                            <div className="cy-v1-ext-chips">
+                              {v1Extensions.skills.map((skill) => {
+                                const selected = (v1ChatSettings.skills || []).includes(skill.id);
+                                return (
+                                  <button
+                                    key={`skill:${skill.id}`}
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={selected}
+                                    className={cn("cy-v1-ext-chip", selected && "is-active")}
+                                    title={skill.description || skill.name}
+                                    onClick={() => handleToggleV1Extension("skills", skill.id)}
+                                  >
+                                    <span className="cy-v1-ext-chip-kind">Skill</span>
+                                    <span className="cy-v1-ext-chip-name">{skill.name}</span>
+                                  </button>
+                                );
+                              })}
+                              {v1Extensions.mcp_servers.map((mcp) => {
+                                const selected = (v1ChatSettings.mcp_servers || []).includes(
+                                  mcp.id
+                                );
+                                return (
+                                  <button
+                                    key={`mcp:${mcp.id}`}
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={selected}
+                                    className={cn("cy-v1-ext-chip", selected && "is-active")}
+                                    title={mcp.spec.name}
+                                    onClick={() =>
+                                      handleToggleV1Extension("mcp_servers", mcp.id)
+                                    }
+                                  >
+                                    <span className="cy-v1-ext-chip-kind">MCP</span>
+                                    <span className="cy-v1-ext-chip-name">{mcp.spec.name}</span>
+                                  </button>
+                                );
+                              })}
+                              {v1Extensions.plugins.map((plugin) => {
+                                const selected = (v1ChatSettings.plugins || []).includes(
+                                  plugin.id
+                                );
+                                return (
+                                  <button
+                                    key={`plugin:${plugin.id}`}
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={selected}
+                                    className={cn("cy-v1-ext-chip", selected && "is-active")}
+                                    title={plugin.description || plugin.name}
+                                    onClick={() => handleToggleV1Extension("plugins", plugin.id)}
+                                  >
+                                    <span className="cy-v1-ext-chip-kind">Plugin</span>
+                                    <span className="cy-v1-ext-chip-name">{plugin.name}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </>
+                      ) : null}
+                    </div>
+                  ) : (
                     <>
+                      <div className="cy-popover-section-label">
+                        {t("chat.permissionsLabel")}
+                      </div>
+                      {SANDBOX_MODES.map((item) => {
+                        const isSelected = permissions.sandboxMode === item.value;
+                        return (
+                          <button
+                            key={item.value}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            className={cn("cy-popover-item", isSelected && "is-selected")}
+                            onClick={() => {
+                              onChangePermissions?.({
+                                ...permissions,
+                                sandboxMode: item.value,
+                              });
+                            }}
+                          >
+                            <div className="cy-popover-item-main">
+                              <span className="cy-popover-item-title">{t(item.labelKey)}</span>
+                            </div>
+                            {isSelected ? (
+                              <IconCheck size={13} className="cy-popover-check" />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+
                       <div className="cy-popover-divider" />
-                      <div className="cy-perm-plugins-section">
-                        <div className="cy-perm-plugins-header">
-                          <span className="cy-popover-section-label">
-                            {t("chat.pluginsScopeLabel")}
-                          </span>
-                          <span className="cy-perm-plugins-meta cy-tabular">
-                            {activeDisabledPluginCount === 0
-                              ? t("chat.pluginsAllEnabled")
-                              : t("chat.pluginsDisabledCount", {
-                                  count: activeDisabledPluginCount,
-                                })}
-                          </span>
-                        </div>
-                        <div className="cy-perm-plugins-list">
-                          {installedPlugins.map((plugin) => {
-                            const isEnabled = !disabledPluginSet.has(plugin.id);
-                            const label = plugin.displayName || plugin.name;
+
+                      {APPROVAL_POLICIES.map((item) => {
+                        const isSelected = permissions.approvalPolicy === item.value;
+                        return (
+                          <button
+                            key={item.value}
+                            type="button"
+                            role="menuitemradio"
+                            aria-checked={isSelected}
+                            className={cn("cy-popover-item", isSelected && "is-selected")}
+                            onClick={() => {
+                              onChangePermissions?.({
+                                ...permissions,
+                                approvalPolicy: item.value,
+                              });
+                            }}
+                          >
+                            <div className="cy-popover-item-main">
+                              <span className="cy-popover-item-title">{t(item.labelKey)}</span>
+                            </div>
+                            {isSelected ? (
+                              <IconCheck size={13} className="cy-popover-check" />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+
+                      <div className="cy-popover-divider" />
+
+                      {/* Approval Reviewer segmented control */}
+                      <div className="cy-perm-seg-section">
+                        <div className="cy-popover-section-label">{t("chat.reviewerLabel")}</div>
+                        <div
+                          className="cy-perm-seg-group"
+                          role="radiogroup"
+                          aria-label={t("chat.reviewerLabel")}
+                        >
+                          {APPROVAL_REVIEWERS.map((opt) => {
+                            const isActive = activeReviewer === opt.value;
                             return (
                               <button
-                                key={plugin.id}
+                                key={opt.value}
                                 type="button"
-                                role="switch"
-                                aria-checked={isEnabled}
+                                role="radio"
+                                aria-checked={isActive}
                                 className={cn(
-                                  "cy-perm-plugin-row",
-                                  !isEnabled && "is-off"
+                                  "cy-perm-seg-btn",
+                                  isActive && "is-active",
+                                  opt.value === "guardian_subagent" && isActive && "is-mint"
                                 )}
-                                onClick={() => handleTogglePluginForTurn(plugin.id)}
-                                title={label}
+                                title={t(opt.labelKey)}
+                                onClick={() => {
+                                  onChangePermissions?.({
+                                    ...permissions,
+                                    approvalsReviewer: opt.value,
+                                  });
+                                }}
                               >
-                                <span className="cy-perm-plugin-name">{label}</span>
-                                <span
-                                  className={cn("cy-perm-switch", isEnabled && "is-on")}
-                                  aria-hidden="true"
-                                >
-                                  <span className="cy-perm-switch-thumb" />
-                                </span>
+                                <span>{t(opt.labelKey)}</span>
                               </button>
                             );
                           })}
                         </div>
                       </div>
+
+                      {/* Service Tier segmented control */}
+                      <div className="cy-perm-seg-section">
+                        <div className="cy-popover-section-label">
+                          {t("chat.serviceTierLabel")}
+                        </div>
+                        <div
+                          className="cy-perm-seg-group"
+                          role="radiogroup"
+                          aria-label={t("chat.serviceTierLabel")}
+                        >
+                          {SERVICE_TIERS.map((opt) => {
+                            const isActive = activeServiceTier === opt.value;
+                            return (
+                              <button
+                                key={opt.value || "default"}
+                                type="button"
+                                role="radio"
+                                aria-checked={isActive}
+                                className={cn(
+                                  "cy-perm-seg-btn",
+                                  isActive && "is-active",
+                                  opt.value === "fast" && isActive && "is-mint"
+                                )}
+                                title={t(opt.labelKey)}
+                                onClick={() => {
+                                  onChangePermissions?.({
+                                    ...permissions,
+                                    serviceTier: opt.value || null,
+                                  });
+                                }}
+                              >
+                                <span>{t(opt.labelKey)}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      {/* Optional per-turn plugin toggles */}
+                      {installedPlugins && installedPlugins.length > 0 ? (
+                        <>
+                          <div className="cy-popover-divider" />
+                          <div className="cy-perm-plugins-section">
+                            <div className="cy-perm-plugins-header">
+                              <span className="cy-popover-section-label">
+                                {t("chat.pluginsScopeLabel")}
+                              </span>
+                              <span className="cy-perm-plugins-meta cy-tabular">
+                                {activeDisabledPluginCount === 0
+                                  ? t("chat.pluginsAllEnabled")
+                                  : t("chat.pluginsDisabledCount", {
+                                      count: activeDisabledPluginCount,
+                                    })}
+                              </span>
+                            </div>
+                            <div className="cy-perm-plugins-list">
+                              {installedPlugins.map((plugin) => {
+                                const isEnabled = !disabledPluginSet.has(plugin.id);
+                                const label = plugin.displayName || plugin.name;
+                                return (
+                                  <button
+                                    key={plugin.id}
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={isEnabled}
+                                    className={cn(
+                                      "cy-perm-plugin-row",
+                                      !isEnabled && "is-off"
+                                    )}
+                                    onClick={() => handleTogglePluginForTurn(plugin.id)}
+                                    title={label}
+                                  >
+                                    <span className="cy-perm-plugin-name">{label}</span>
+                                    <span
+                                      className={cn("cy-perm-switch", isEnabled && "is-on")}
+                                      aria-hidden="true"
+                                    >
+                                      <span className="cy-perm-switch-thumb" />
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </>
+                      ) : null}
                     </>
-                  ) : null}
+                  )}
                 </div>
               ) : null}
             </div>
@@ -2431,11 +2738,11 @@ export function Composer({
               className="cy-composer-interrupt-btn"
               disabled={disabled}
               onClick={onInterrupt}
-              title={t("codex.stopTurn")}
-              aria-label={t("codex.stopTurn")}
+              title={mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}
+              aria-label={mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}
             >
               <IconStop size={12} />
-              <span>{t("codex.stopTurn")}</span>
+              <span>{mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}</span>
             </button>
           ) : null}
 

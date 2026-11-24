@@ -1,0 +1,124 @@
+use super::Role;
+use crate::error::Result;
+use crate::types::{ChatSettings, Run};
+use sqlx::SqliteConnection;
+
+#[derive(serde::Serialize)]
+pub struct RoleScope {
+    pub roles: Vec<Role>,
+}
+
+pub async fn scopes(db: &mut SqliteConnection, run: &Run) -> Result<RoleScope> {
+    let settings = crate::store::scoped_settings(db, run).await?;
+    let mut ids = std::collections::BTreeSet::new();
+    let mut roles = vec![];
+    for ChatSettings { role_id, .. } in settings {
+        if let Some(id) = role_id
+            && ids.insert(id.clone())
+        {
+            roles.push(super::get(db, &id).await?);
+        }
+    }
+    Ok(RoleScope { roles })
+}
+
+impl RoleScope {
+    pub fn allows(&self, name: &str, label: Option<&str>, server_id: Option<&str>) -> bool {
+        self.roles.iter().all(|role| {
+            let valid = |pattern: &String| {
+                matches_pattern(pattern, name)
+                    || label.is_some_and(|label| matches_pattern(pattern, label))
+            };
+            let allow = role
+                .tools
+                .as_ref()
+                .is_none_or(|list| list.iter().any(valid));
+            let deny = role.disallowed_tools.iter().any(valid);
+            let server = server_id.is_none_or(|id| {
+                role.mcp_servers
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.iter().any(|value| value == id))
+            });
+            allow && !deny && server
+        })
+    }
+
+    pub fn allows_server(&self, server_id: &str) -> bool {
+        self.roles.iter().all(|role| {
+            role.mcp_servers
+                .as_ref()
+                .is_none_or(|allowed| allowed.iter().any(|value| value == server_id))
+                && role.tools.as_ref().is_none_or(|tools| {
+                    tools
+                        .iter()
+                        .any(|tool| tool.starts_with("mcp_") || tool.contains('*'))
+                })
+                && !role
+                    .disallowed_tools
+                    .iter()
+                    .any(|pattern| pattern == "*" || pattern == "mcp_*")
+        })
+    }
+}
+
+fn matches_pattern(pattern: &str, name: &str) -> bool {
+    let Some((prefix, after_first)) = pattern.split_once('*') else {
+        return name == pattern;
+    };
+    let (middle, suffix) = after_first.rsplit_once('*').unwrap_or(("", after_first));
+    let Some(mut rest) = name
+        .strip_prefix(prefix)
+        .and_then(|value| value.strip_suffix(suffix))
+    else {
+        return false;
+    };
+    for fragment in middle.split('*').filter(|part| !part.is_empty()) {
+        let Some((_, tail)) = rest.split_once(fragment) else {
+            return false;
+        };
+        rest = tail;
+    }
+    true
+}
+
+pub(super) fn normalize(values: Vec<String>, deny: bool, report: &mut Vec<String>) -> Vec<String> {
+    let mut result = Vec::new();
+    for value in values {
+        let base = value.trim();
+        let qualified = base.contains('(');
+        if qualified {
+            report.push(format!(
+                "argument-qualified tool restriction {base} requires an adapter"
+            ));
+            if !deny {
+                continue;
+            }
+        }
+        let base = base.split('(').next().unwrap_or(base).trim();
+        let mapped: &[&str] = match base.to_ascii_lowercase().as_str() {
+            "bash" | "shell" | "exec_command" | "shell_command" => &["run_command"],
+            "read" => &[
+                "read_file",
+                "list_files",
+                "read_attachment",
+                "read_skill",
+                "read_project_instructions",
+            ],
+            "write" | "edit" | "multiedit" | "apply_patch" => &["write_file"],
+            "skill" | "run_skill" => &["read_skill"],
+            "task" | "agent" => &["delegate_task", "spawn_agent"],
+            "askuserquestion" => &["ask_user"],
+            _ => &[],
+        };
+        if mapped.is_empty() {
+            if !base.is_empty() {
+                result.push(base.into());
+            }
+        } else {
+            result.extend(mapped.iter().map(|name| name.to_string()));
+        }
+    }
+    result.sort();
+    result.dedup();
+    result
+}

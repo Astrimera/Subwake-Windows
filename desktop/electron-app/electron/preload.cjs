@@ -549,6 +549,132 @@ const codeyBridge = Object.freeze({
       ipcRenderer.removeListener("codey:accounts-updated", handler);
     };
   },
+
+  // CodeY Rust Backend v1 IPC
+  v1Request(method, routePath, body, options) {
+    const cleanOptions =
+      options && typeof options === "object"
+        ? {
+            requestId:
+              typeof options.requestId === "string"
+                ? options.requestId
+                : undefined,
+            timeout:
+              typeof options.timeout === "number" &&
+              Number.isFinite(options.timeout)
+                ? options.timeout
+                : undefined,
+          }
+        : undefined;
+    return ipcRenderer.invoke("codey:v1-request", {
+      method: typeof method === "string" ? method : "",
+      path: typeof routePath === "string" ? routePath : "",
+      body,
+      options: cleanOptions,
+    });
+  },
+
+  v1Capabilities() {
+    return ipcRenderer.invoke("codey:v1-capabilities");
+  },
+
+  v1FileContent(fileId) {
+    return ipcRenderer.invoke(
+      "codey:v1-file-content",
+      typeof fileId === "string" ? fileId : ""
+    );
+  },
+
+  v1OpenFile(opts) {
+    const cleanOpts =
+      opts && typeof opts === "object"
+        ? {
+            fileId: typeof opts.fileId === "string" ? opts.fileId : "",
+            reveal: Boolean(opts.reveal),
+            workspaceRoot:
+              typeof opts.workspaceRoot === "string"
+                ? opts.workspaceRoot
+                : null,
+          }
+        : { fileId: "", reveal: false, workspaceRoot: null };
+    return ipcRenderer.invoke("codey:v1-open-file", cleanOpts);
+  },
+
+  v1UploadLocalFile(chatId, filePath) {
+    return ipcRenderer.invoke("codey:v1-upload-local-file", {
+      chatId: typeof chatId === "string" ? chatId : "",
+      filePath: typeof filePath === "string" ? filePath : "",
+    });
+  },
+
+  v1StreamStart(afterSeq) {
+    return ipcRenderer.invoke(
+      "codey:v1-stream-start",
+      typeof afterSeq === "number" && Number.isFinite(afterSeq) ? afterSeq : 0
+    );
+  },
+
+  v1StreamStop() {
+    return ipcRenderer.invoke("codey:v1-stream-stop");
+  },
+
+  onV1Event(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, payload) => {
+      if (payload && typeof payload === "object") {
+        listener(payload);
+      }
+    };
+    ipcRenderer.on("codey:v1-event", handler);
+    return () => {
+      ipcRenderer.removeListener("codey:v1-event", handler);
+    };
+  },
+
+  onV1StreamStatus(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, status) => {
+      if (status && typeof status === "object") {
+        listener(status);
+      }
+    };
+    ipcRenderer.on("codey:v1-stream-status", handler);
+    return () => {
+      ipcRenderer.removeListener("codey:v1-stream-status", handler);
+    };
+  },
+
+  v1StartMcpOAuth(serverId) {
+    return ipcRenderer.invoke(
+      "codey:v1-mcp-oauth-start",
+      typeof serverId === "string" ? serverId : ""
+    );
+  },
+
+  pickSingleFile(options) {
+    const cleanOptions =
+      options && typeof options === "object"
+        ? {
+            title:
+              typeof options.title === "string" ? options.title : undefined,
+            filters: Array.isArray(options.filters)
+              ? options.filters
+                  .filter((f) => f && typeof f === "object")
+                  .map((f) => ({
+                    name: typeof f.name === "string" ? f.name : "Files",
+                    extensions: Array.isArray(f.extensions)
+                      ? f.extensions.filter((e) => typeof e === "string")
+                      : [],
+                  }))
+              : undefined,
+          }
+        : undefined;
+    return ipcRenderer.invoke("codey:pick-single-file", cleanOptions);
+  },
 });
 
 contextBridge.exposeInMainWorld("codey", codeyBridge);

@@ -1,0 +1,260 @@
+use super::{Skill, Transport, import};
+use crate::error::{Fault, Result};
+use crate::store::{Store, emit};
+use crate::types::{ChatSettings, id, nonempty};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use sqlx::{AssertSqlSafe, SqliteConnection};
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillInstall {
+    pub directory: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpSpec {
+    pub name: String,
+    pub transport: Transport,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct McpEntry {
+    pub id: String,
+    pub spec: McpSpec,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpImport {
+    pub file: PathBuf,
+    #[serde(default)]
+    pub preview: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginInstall {
+    pub directory: PathBuf,
+    #[serde(default)]
+    pub preview: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Plugin {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub skills: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub report: Value,
+}
+
+pub struct Catalog {
+    pub skills: Vec<Skill>,
+    pub servers: Vec<McpEntry>,
+}
+
+impl Store {
+    pub async fn extension_revision(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM events WHERE kind IN
+            ('extensions.changed','extensions.authenticated','extensions.disconnected','roles.changed')")
+            .fetch_one(&self.pool).await?)
+    }
+
+    pub async fn extensions(&self) -> Result<Value> {
+        let skills: Vec<Skill> = all(self, "skills").await?;
+        let servers: Vec<McpEntry> = all(self, "mcp_servers").await?;
+        let plugins: Vec<Plugin> = all(self, "plugins").await?;
+        Ok(json!({"skills":skills,"mcp_servers":servers,"plugins":plugins}))
+    }
+
+    pub async fn add_skill(&self, request: SkillInstall) -> Result<Skill> {
+        if !request.directory.is_absolute() {
+            return Err(Fault::invalid("use an absolute skill directory"));
+        }
+        let skill = tokio::task::spawn_blocking(move || Skill::read(&request.directory))
+            .await
+            .map_err(Fault::internal)??;
+        let mut tx = self.write().await?;
+        insert(&mut tx, "skills", &skill.id, &skill).await?;
+        emit(&mut tx, "extensions.changed", json!({"id":skill.id})).await?;
+        self.commit(tx).await?;
+        Ok(skill)
+    }
+
+    pub async fn add_mcp(&self, spec: McpSpec) -> Result<McpEntry> {
+        validate_mcp(&spec)?;
+        let entry = McpEntry { id: id(), spec };
+        let mut tx = self.write().await?;
+        insert(&mut tx, "mcp_servers", &entry.id, &entry).await?;
+        emit(&mut tx, "extensions.changed", json!({"id":entry.id})).await?;
+        self.commit(tx).await?;
+        Ok(entry)
+    }
+
+    pub async fn import_mcp_servers(&self, request: McpImport) -> Result<Value> {
+        let preview = request.preview;
+        let parts = tokio::task::spawn_blocking(move || import::inspect_servers(&request.file))
+            .await
+            .map_err(Fault::internal)??;
+        if !preview && !parts.servers.is_empty() {
+            let mut tx = self.write().await?;
+            for server in &parts.servers {
+                insert(&mut tx, "mcp_servers", &server.id, server).await?;
+                emit(&mut tx, "extensions.changed", json!({"id":server.id})).await?;
+            }
+            self.commit(tx).await?;
+        }
+        Ok(json!({"preview":preview,"mcp_servers":parts.servers,"report":parts.report}))
+    }
+
+    pub async fn import_plugin(&self, request: PluginInstall) -> Result<Value> {
+        let preview = request.preview;
+        let (plugin, parts) =
+            tokio::task::spawn_blocking(move || import::inspect(&request.directory))
+                .await
+                .map_err(Fault::internal)??;
+        if preview {
+            return Ok(
+                json!({"plugin":plugin,"preview":true,"skills":parts.skills,"mcp_servers":parts.servers}),
+            );
+        }
+        let mut tx = self.write().await?;
+        for skill in parts.skills {
+            insert(&mut tx, "skills", &skill.id, &skill).await?;
+        }
+        for server in parts.servers {
+            insert(&mut tx, "mcp_servers", &server.id, &server).await?;
+        }
+        insert(&mut tx, "plugins", &plugin.id, &plugin).await?;
+        emit(&mut tx, "extensions.changed", json!({"id":plugin.id})).await?;
+        self.commit(tx).await?;
+        Ok(serde_json::to_value(plugin)?)
+    }
+
+    pub async fn mcp_entry(&self, id: &str) -> Result<McpEntry> {
+        one(self, "mcp_servers", id).await
+    }
+
+    pub async fn remove_extension(&self, kind: &str, id: &str) -> Result<()> {
+        let table = match kind {
+            "skills" | "mcp_servers" | "plugins" => kind,
+            _ => return Err(Fault::missing("extension kind")),
+        };
+        let mut tx = self.write().await?;
+        let shared: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chats c, json_each(c.settings,?) WHERE value=? UNION ALL
+             SELECT 1 FROM plugins p, json_each(p.spec,?) WHERE value=? UNION ALL
+             SELECT 1 FROM roles r, json_each(r.spec,?) WHERE value=?)",
+        )
+        .bind(format!("$.{table}"))
+        .bind(id)
+        .bind(format!("$.{table}"))
+        .bind(id)
+        .bind(format!("$.{table}"))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if shared {
+            return Err(Fault::conflict(
+                "disable references to the extension before removing it",
+            ));
+        }
+        // table is selected by the closed allowlist above; IDs use binds.
+        if sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            == 0
+        {
+            return Err(Fault::missing("extension"));
+        }
+        emit(&mut tx, "extensions.changed", json!({"id":id})).await?;
+        self.commit(tx).await
+    }
+
+    pub async fn catalog(&self, settings: &ChatSettings) -> Result<Catalog> {
+        let mut skills: BTreeSet<_> = settings.skills.iter().cloned().collect();
+        let mut servers: BTreeSet<_> = settings.mcp_servers.iter().cloned().collect();
+        let role = super::roles::optional(
+            &mut *self.pool.acquire().await?,
+            settings.role_id.as_deref(),
+        )
+        .await?;
+        if let Some(role) = &role {
+            skills.extend(role.skills.iter().cloned());
+            if let Some(selected) = &role.mcp_servers {
+                servers.extend(selected.iter().cloned());
+            }
+        }
+        for selected in &settings.plugins {
+            let plugin: Plugin = one(self, "plugins", selected).await?;
+            skills.extend(plugin.skills);
+            servers.extend(plugin.mcp_servers);
+        }
+        if skills.len() > 64 || servers.len() > 16 {
+            return Err(Fault::invalid("too many enabled skill or MCP entries"));
+        }
+        let mut result = Catalog {
+            skills: vec![],
+            servers: vec![],
+        };
+        for id in skills {
+            result.skills.push(one(self, "skills", &id).await?);
+        }
+        for id in servers {
+            result.servers.push(one(self, "mcp_servers", &id).await?);
+        }
+        Ok(result)
+    }
+}
+
+pub(super) fn validate_mcp(spec: &McpSpec) -> Result<()> {
+    nonempty(&spec.name, 128, "MCP server name")?;
+    spec.transport.validate()
+}
+
+// These private helpers receive static names from the catalog, never requests.
+async fn all<T: DeserializeOwned>(store: &Store, table: &'static str) -> Result<Vec<T>> {
+    let rows: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT spec FROM {table} ORDER BY id"
+    )))
+    .fetch_all(&store.pool)
+    .await?;
+    rows.iter().map(|r| Ok(serde_json::from_str(r)?)).collect()
+}
+
+async fn one<T: DeserializeOwned>(store: &Store, table: &'static str, id: &str) -> Result<T> {
+    let row: String = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT spec FROM {table} WHERE id=?"
+    )))
+    .bind(id)
+    .fetch_optional(&store.pool)
+    .await?
+    .ok_or_else(|| Fault::missing("extension"))?;
+    Ok(serde_json::from_str(&row)?)
+}
+
+async fn insert(
+    db: &mut SqliteConnection,
+    table: &'static str,
+    id: &str,
+    spec: &impl Serialize,
+) -> Result<()> {
+    sqlx::query(AssertSqlSafe(format!(
+        "INSERT INTO {table}(id,spec) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET spec=excluded.spec"
+    )))
+    .bind(id)
+    .bind(serde_json::to_string(spec)?)
+    .execute(db)
+    .await?;
+    Ok(())
+}

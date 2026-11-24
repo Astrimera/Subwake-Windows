@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   LocalProject,
-  NativeSkillListEntry,
   NativeSkillMetadata,
+  V1Project,
+  V1ProjectContext,
+  V1Skill,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
-import { cn, normalizePath } from "../../lib/format";
+import { basename, cn, normalizePath } from "../../lib/format";
 import { decodeBase64Utf8, desktopBridge, nativeRpc } from "../../lib/ipc";
+import { v1Api } from "../../lib/v1Client";
 import { MarkdownContent } from "../MarkdownContent";
 import {
   CodeYMarkSmall,
@@ -16,14 +19,14 @@ import {
   IconChevronRight,
   IconExternalLink,
   IconFile,
+  IconFileCode,
   IconFolder,
   IconFolderOpen,
   IconFolderPlus,
-  IconPuzzle,
   IconRefresh,
   IconSearch,
   IconTerminal,
-  IconWrench,
+  IconTrash,
   IconX,
 } from "../Icons";
 
@@ -33,51 +36,21 @@ export interface SkillsPageProps {
   onUseSkillInCodey: (skill: NativeSkillMetadata) => void;
   onUseSkillInCodex: (skill: NativeSkillMetadata) => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
+  v1RefreshNonce?: number;
 }
 
-type SkillScopeFilter = "all" | NativeSkillMetadata["scope"];
+type SkillSourceFilter = "all" | "installed" | "project";
 
-interface SkillLoadError {
-  path: string;
-  message: string;
+interface UnifiedSkillItem {
+  key: string;
+  source: "installed" | "project";
+  skill: V1Skill;
+  projectTitle?: string;
 }
 
 interface ParsedSkillMarkdown {
   frontmatter: Array<{ key: string; value: string }>;
   body: string;
-}
-
-const EXTRA_ROOTS_STORAGE_KEY = "codey-extra-skill-roots";
-const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
-
-function readStoredExtraRoots(): string[] {
-  try {
-    const raw = localStorage.getItem(EXTRA_ROOTS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const entry of parsed) {
-      if (typeof entry !== "string") continue;
-      const trimmed = entry.trim();
-      const key = normalizePath(trimmed);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      out.push(trimmed);
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-function writeStoredExtraRoots(roots: string[]): void {
-  try {
-    localStorage.setItem(EXTRA_ROOTS_STORAGE_KEY, JSON.stringify(roots));
-  } catch {
-    // ignore storage failures
-  }
 }
 
 function parseSkillMarkdown(raw: string): ParsedSkillMarkdown {
@@ -104,7 +77,6 @@ function parseSkillMarkdown(raw: string): ParsedSkillMarkdown {
     ) {
       value = value.slice(1, -1);
     }
-    // Skip fields already prominently presented in the skill detail hero card
     const lowerKey = key.toLowerCase();
     if (
       lowerKey === "name" ||
@@ -122,33 +94,39 @@ function parseSkillMarkdown(raw: string): ParsedSkillMarkdown {
   return { frontmatter, body };
 }
 
-function skillDisplayName(skill: NativeSkillMetadata): string {
-  return skill.interface?.displayName?.trim() || skill.name;
-}
-
-function skillShortDesc(skill: NativeSkillMetadata): string {
-  return (
-    skill.interface?.shortDescription?.trim() ||
-    skill.shortDescription?.trim() ||
-    skill.description
-  );
-}
-
-function scopeTone(scope: NativeSkillMetadata["scope"]): "mint" | "accent" | "active" | "warn" {
-  switch (scope) {
-    case "user":
-      return "mint";
-    case "repo":
-      return "accent";
-    case "system":
-      return "active";
-    case "admin":
-      return "warn";
-  }
-}
-
 function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err || "");
+}
+
+function skillLocation(skill: V1Skill): string {
+  return skill.path || skill.directory || "";
+}
+
+function toNativeSkillMetadata(
+  skill: V1Skill,
+  source: "installed" | "project"
+): NativeSkillMetadata {
+  return {
+    name: skill.name,
+    description: skill.description || "",
+    shortDescription: skill.description || "",
+    path: skill.path || skill.directory || skill.id,
+    scope: source === "project" ? "repo" : "user",
+    enabled: true,
+    pluginId: null,
+  };
+}
+
+function formatSkippedItem(
+  entry: { path?: string; reason?: string } | string
+): { path?: string; reason: string } {
+  if (typeof entry === "string") {
+    return { reason: entry };
+  }
+  return {
+    path: entry.path,
+    reason: entry.reason || entry.path || "",
+  };
 }
 
 export function SkillsPage({
@@ -157,119 +135,95 @@ export function SkillsPage({
   onUseSkillInCodey,
   onUseSkillInCodex,
   onNotify,
+  v1RefreshNonce,
 }: SkillsPageProps) {
   const { t } = useI18n();
 
-  const [skills, setSkills] = useState<NativeSkillMetadata[]>([]);
-  const [loadErrors, setLoadErrors] = useState<SkillLoadError[]>([]);
-  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [installedSkills, setInstalledSkills] = useState<V1Skill[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
+  const [installing, setInstalling] = useState(false);
 
   const [query, setQuery] = useState("");
-  const [scopeFilter, setScopeFilter] = useState<SkillScopeFilter>("all");
-  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [sourceFilter, setSourceFilter] = useState<SkillSourceFilter>("all");
+  const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
-  const [extraRoots, setExtraRoots] = useState<string[]>(readStoredExtraRoots);
-  const [rootsOpen, setRootsOpen] = useState(false);
-  const [updatingRoots, setUpdatingRoots] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const [errorsExpanded, setErrorsExpanded] = useState(false);
-  const [togglingMap, setTogglingMap] = useState<Record<string, boolean>>({});
+  // Project Context state (AGENTS.md / AGENTS.override.md + .agents/skills)
+  const [v1Projects, setV1Projects] = useState<V1Project[]>([]);
+  const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [contextOpen, setContextOpen] = useState(true);
+  const [contextLoading, setContextLoading] = useState(false);
+  const [contextError, setContextError] = useState<string | null>(null);
+  const [projectContext, setProjectContext] = useState<V1ProjectContext | null>(null);
+  const [expandedInstructions, setExpandedInstructions] = useState<Record<string, boolean>>({});
 
-  const [docContent, setDocContent] = useState<string | null>(null);
+  // Fallback SKILL.md read when body is absent
+  const [fallbackDoc, setFallbackDoc] = useState<string | null>(null);
   const [docLoading, setDocLoading] = useState(false);
-  const [docError, setDocError] = useState(false);
 
   const listReqIdRef = useRef(0);
+  const contextReqIdRef = useRef(0);
   const docReqIdRef = useRef(0);
-  const syncedInitialRootsRef = useRef(false);
+  const deleteTimerRef = useRef<number | null>(null);
 
-  const cwds = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    const pushPath = (raw: string | undefined | null) => {
-      const trimmed = String(raw || "").trim();
-      const key = normalizePath(trimmed);
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      list.push(trimmed);
+  useEffect(() => {
+    return () => {
+      if (deleteTimerRef.current !== null) {
+        window.clearTimeout(deleteTimerRef.current);
+      }
     };
-    pushPath(activeWorkspace);
-    for (const project of projects) {
-      pushPath(project.cwd);
-    }
-    return list;
-  }, [activeWorkspace, projects]);
+  }, []);
 
-  const cwdsKey = useMemo(() => cwds.map(normalizePath).join("\n"), [cwds]);
-
-  const loadSkills = useCallback(
-    async (forceReload = false) => {
+  const loadCatalogAndProjects = useCallback(
+    async (manual = false) => {
       const reqId = ++listReqIdRef.current;
-      if (forceReload) {
+      if (manual) {
         setRefreshing(true);
       } else {
-        setLoading((prev) => prev || skills.length === 0);
+        setLoading((prev) => prev || installedSkills.length === 0);
       }
       setFetchError(null);
 
       try {
-        if (!syncedInitialRootsRef.current) {
-          syncedInitialRootsRef.current = true;
-          const initialRoots = readStoredExtraRoots();
-          if (initialRoots.length > 0) {
-            try {
-              await nativeRpc("skills/extraRoots/set", { extraRoots: initialRoots });
-            } catch {
-              // continue to list skills even if extraRoots sync is unavailable
-            }
-          }
-        }
-
-        const res = await nativeRpc<{ data: NativeSkillListEntry[] }>("skills/list", {
-          cwds,
-          forceReload,
-        });
+        const [extRes, projRes] = await Promise.allSettled([
+          v1Api.getExtensions(),
+          v1Api.listProjects(),
+        ]);
         if (reqId !== listReqIdRef.current) return;
 
-        const skillMap = new Map<string, NativeSkillMetadata>();
-        const errSeen = new Set<string>();
-        const errs: SkillLoadError[] = [];
-
-        for (const entry of res?.data || []) {
-          for (const skill of entry.skills || []) {
-            const key = normalizePath(skill.path) || `${skill.scope}:${skill.name}`;
-            if (!skillMap.has(key)) {
-              skillMap.set(key, skill);
-            }
-          }
-          for (const err of entry.errors || []) {
-            const errKey = `${err.path}::${err.message}`;
-            if (!errSeen.has(errKey)) {
-              errSeen.add(errKey);
-              errs.push({ path: err.path, message: err.message });
-            }
-          }
+        if (extRes.status === "fulfilled") {
+          const nextSkills = Array.isArray(extRes.value?.skills)
+            ? [...extRes.value.skills].sort((a, b) => a.name.localeCompare(b.name))
+            : [];
+          setInstalledSkills(nextSkills);
+        } else {
+          setFetchError(formatError(extRes.reason));
         }
 
-        const nextSkills = [...skillMap.values()].sort((a, b) => {
-          const cmp = skillDisplayName(a).localeCompare(skillDisplayName(b));
-          return cmp !== 0 ? cmp : a.path.localeCompare(b.path);
-        });
-
-        setSkills(nextSkills);
-        setLoadErrors(errs);
-        setSelectedPath((prev) => {
-          if (prev && nextSkills.some((s) => normalizePath(s.path) === normalizePath(prev))) {
-            return prev;
-          }
-          return nextSkills[0]?.path ?? null;
-        });
+        if (projRes.status === "fulfilled") {
+          const list = Array.isArray(projRes.value?.projects)
+            ? projRes.value.projects
+            : [];
+          setV1Projects(list);
+          setSelectedProjectId((prev) => {
+            if (prev && list.some((p) => p.id === prev)) return prev;
+            const normWs = normalizePath(activeWorkspace);
+            const matched = normWs
+              ? list.find((p) => {
+                  const root = normalizePath(p.root);
+                  return root && (normWs === root || normWs.startsWith(`${root}/`));
+                })
+              : null;
+            return matched?.id || list[0]?.id || "";
+          });
+        }
       } catch (err) {
         if (reqId !== listReqIdRef.current) return;
-        const msg = formatError(err);
-        setFetchError(msg);
+        setFetchError(formatError(err));
       } finally {
         if (reqId === listReqIdRef.current) {
           setLoading(false);
@@ -278,226 +232,231 @@ export function SkillsPage({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cwdsKey]
+    [activeWorkspace]
   );
 
   useEffect(() => {
-    void loadSkills(false);
-  }, [loadSkills]);
+    void loadCatalogAndProjects(false);
+  }, [loadCatalogAndProjects, v1RefreshNonce]);
 
-  // React to backend skills/changed notifications
+  // Also sync default selected project if activeWorkspace changes
   useEffect(() => {
-    try {
-      return desktopBridge.onNativeEvent((event) => {
-        if (event.kind === "notification" && event.method === "skills/changed") {
-          void loadSkills(false);
-        }
-      });
-    } catch {
-      return undefined;
+    if (v1Projects.length === 0) return;
+    const normWs = normalizePath(activeWorkspace);
+    if (!normWs) return;
+    const matched = v1Projects.find((p) => {
+      const root = normalizePath(p.root);
+      return root && (normWs === root || normWs.startsWith(`${root}/`));
+    });
+    if (matched) {
+      setSelectedProjectId(matched.id);
     }
-  }, [loadSkills]);
+  }, [activeWorkspace, v1Projects]);
+
+  const loadProjectContext = useCallback(async (projectId: string) => {
+    const reqId = ++contextReqIdRef.current;
+    if (!projectId) {
+      setProjectContext(null);
+      setContextError(null);
+      setContextLoading(false);
+      return;
+    }
+    setContextLoading(true);
+    setContextError(null);
+    try {
+      const ctx = await v1Api.projectContext(projectId);
+      if (reqId !== contextReqIdRef.current) return;
+      setProjectContext(ctx);
+      if (ctx?.instructions?.length === 1) {
+        setExpandedInstructions({ [ctx.instructions[0].path]: true });
+      }
+    } catch (err) {
+      if (reqId !== contextReqIdRef.current) return;
+      setProjectContext(null);
+      setContextError(formatError(err));
+    } finally {
+      if (reqId === contextReqIdRef.current) {
+        setContextLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadProjectContext(selectedProjectId);
+  }, [loadProjectContext, selectedProjectId, v1RefreshNonce]);
+
+  const selectedProject = useMemo(
+    () => v1Projects.find((p) => p.id === selectedProjectId) ?? null,
+    [v1Projects, selectedProjectId]
+  );
+
+  const unifiedSkills = useMemo<UnifiedSkillItem[]>(() => {
+    const list: UnifiedSkillItem[] = installedSkills.map((skill) => ({
+      key: `installed:${skill.id}`,
+      source: "installed",
+      skill,
+    }));
+    const projSkills = projectContext?.skills || [];
+    for (const skill of projSkills) {
+      list.push({
+        key: `project:${selectedProjectId}:${skill.id || skill.path || skill.name}`,
+        source: "project",
+        skill,
+        projectTitle: selectedProject?.title || basename(selectedProject?.root),
+      });
+    }
+    return list;
+  }, [installedSkills, projectContext?.skills, selectedProject, selectedProjectId]);
 
   const searchMatchedSkills = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return skills;
-    return skills.filter((s) => {
+    if (!q) return unifiedSkills;
+    return unifiedSkills.filter(({ skill, projectTitle }) => {
       const hay = [
-        skillDisplayName(s),
-        s.name,
-        skillShortDesc(s),
-        s.description,
-        s.pluginId || "",
-        s.path,
+        skill.name,
+        skill.id,
+        skill.description,
+        skill.directory || "",
+        skill.path || "",
+        projectTitle || "",
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [skills, query]);
+  }, [unifiedSkills, query]);
 
-  const scopeCounts = useMemo(() => {
-    const counts: Record<SkillScopeFilter, number> = {
-      all: searchMatchedSkills.length,
-      user: 0,
-      repo: 0,
-      system: 0,
-      admin: 0,
-    };
-    for (const s of searchMatchedSkills) {
-      counts[s.scope] = (counts[s.scope] || 0) + 1;
+  const sourceCounts = useMemo(() => {
+    let installed = 0;
+    let project = 0;
+    for (const item of searchMatchedSkills) {
+      if (item.source === "installed") installed += 1;
+      else project += 1;
     }
-    return counts;
+    return {
+      all: searchMatchedSkills.length,
+      installed,
+      project,
+    };
   }, [searchMatchedSkills]);
 
   const filteredSkills = useMemo(() => {
-    if (scopeFilter === "all") return searchMatchedSkills;
-    return searchMatchedSkills.filter((s) => s.scope === scopeFilter);
-  }, [searchMatchedSkills, scopeFilter]);
+    if (sourceFilter === "all") return searchMatchedSkills;
+    return searchMatchedSkills.filter((item) => item.source === sourceFilter);
+  }, [searchMatchedSkills, sourceFilter]);
 
-  const selectedSkill = useMemo(() => {
+  const selectedItem = useMemo(() => {
     if (filteredSkills.length === 0) return null;
-    if (selectedPath) {
-      const norm = normalizePath(selectedPath);
-      const match = filteredSkills.find((s) => normalizePath(s.path) === norm);
+    if (selectedKey) {
+      const match = filteredSkills.find((item) => item.key === selectedKey);
       if (match) return match;
     }
     return filteredSkills[0] ?? null;
-  }, [filteredSkills, selectedPath]);
+  }, [filteredSkills, selectedKey]);
 
-  // Load SKILL.md via fs/readFile whenever selected skill path changes
+  // Reset confirm delete when switching selection
   useEffect(() => {
-    const path = selectedSkill?.path;
-    const reqId = ++docReqIdRef.current;
+    setConfirmDeleteId(null);
+  }, [selectedItem?.key]);
 
-    if (!path) {
-      setDocContent(null);
+  // Load SKILL.md via fs/readFile only if v1 skill didn't include inline body
+  useEffect(() => {
+    const reqId = ++docReqIdRef.current;
+    const skill = selectedItem?.skill;
+    if (!skill) {
+      setFallbackDoc(null);
       setDocLoading(false);
-      setDocError(false);
       return;
     }
-
+    if (skill.body && skill.body.trim()) {
+      setFallbackDoc(null);
+      setDocLoading(false);
+      return;
+    }
+    const targetPath = skill.path;
+    if (!targetPath) {
+      setFallbackDoc(null);
+      setDocLoading(false);
+      return;
+    }
     setDocLoading(true);
-    setDocError(false);
-    setDocContent(null);
-
-    void nativeRpc<{ dataBase64: string }>("fs/readFile", { path })
+    setFallbackDoc(null);
+    void nativeRpc<{ dataBase64: string }>("fs/readFile", { path: targetPath })
       .then((res) => {
         if (reqId !== docReqIdRef.current) return;
         const decoded = decodeBase64Utf8(res?.dataBase64 || "");
-        setDocContent(decoded);
-        setDocError(!decoded.trim());
+        setFallbackDoc(decoded.trim() ? decoded : null);
       })
       .catch(() => {
         if (reqId !== docReqIdRef.current) return;
-        setDocContent(null);
-        setDocError(true);
+        setFallbackDoc(null);
       })
       .finally(() => {
         if (reqId === docReqIdRef.current) {
           setDocLoading(false);
         }
       });
-  }, [selectedSkill?.path]);
+  }, [selectedItem?.key, selectedItem?.skill?.body, selectedItem?.skill?.path]);
 
+  const rawDocContent = selectedItem?.skill.body || fallbackDoc || "";
   const parsedDoc = useMemo(() => {
-    if (!docContent) return null;
-    return parseSkillMarkdown(docContent);
-  }, [docContent]);
+    if (!rawDocContent.trim()) return null;
+    return parseSkillMarkdown(rawDocContent);
+  }, [rawDocContent]);
 
-  const scopeLabel = useCallback(
-    (scope: SkillScopeFilter): string => {
-      switch (scope) {
-        case "all":
-          return t("skills.scopeAll");
-        case "user":
-          return t("skills.scopeUser");
-        case "repo":
-          return t("skills.scopeRepo");
-        case "system":
-          return t("skills.scopeSystem");
-        case "admin":
-          return t("skills.scopeAdmin");
-      }
-    },
-    [t]
-  );
-
-  const handleToggleSkill = useCallback(
-    async (skill: NativeSkillMetadata) => {
-      const pathKey = normalizePath(skill.path) || skill.path;
-      if (togglingMap[pathKey]) return;
-
-      const nextEnabled = !skill.enabled;
-      setTogglingMap((prev) => ({ ...prev, [pathKey]: true }));
-      setSkills((prev) =>
-        prev.map((item) =>
-          normalizePath(item.path) === pathKey ? { ...item, enabled: nextEnabled } : item
-        )
-      );
-
-      try {
-        // Strictly send ONLY `path` and `enabled` (never `name` simultaneously)
-        const res = await nativeRpc<{ effectiveEnabled?: boolean }>("skills/config/write", {
-          path: skill.path,
-          enabled: nextEnabled,
-        });
-        const effective =
-          typeof res?.effectiveEnabled === "boolean" ? res.effectiveEnabled : nextEnabled;
-        setSkills((prev) =>
-          prev.map((item) =>
-            normalizePath(item.path) === pathKey ? { ...item, enabled: effective } : item
-          )
-        );
-      } catch (err) {
-        // Roll back optimistic state on error
-        setSkills((prev) =>
-          prev.map((item) =>
-            normalizePath(item.path) === pathKey ? { ...item, enabled: skill.enabled } : item
-          )
-        );
-        onNotify?.(formatError(err), "error");
-      } finally {
-        setTogglingMap((prev) => {
-          const next = { ...prev };
-          delete next[pathKey];
-          return next;
-        });
-      }
-    },
-    [onNotify, togglingMap]
-  );
-
-  const applyExtraRoots = useCallback(
-    async (nextRoots: string[], prevRoots: string[]) => {
-      setUpdatingRoots(true);
-      setExtraRoots(nextRoots);
-      writeStoredExtraRoots(nextRoots);
-      try {
-        await nativeRpc("skills/extraRoots/set", { extraRoots: nextRoots });
-        await loadSkills(true);
-      } catch (err) {
-        setExtraRoots(prevRoots);
-        writeStoredExtraRoots(prevRoots);
-        onNotify?.(formatError(err), "error");
-      } finally {
-        setUpdatingRoots(false);
-      }
-    },
-    [loadSkills, onNotify]
-  );
-
-  const handleAddRoot = useCallback(async () => {
-    if (updatingRoots) return;
+  const handleInstallSkill = useCallback(async () => {
+    if (installing) return;
     try {
       const picked = await desktopBridge.pickFolder();
       if (picked.canceled || !picked.path) return;
-      const pickedPath = picked.path.trim();
-      const norm = normalizePath(pickedPath);
-      if (!norm) return;
-      if (extraRoots.some((r) => normalizePath(r) === norm)) {
-        setRootsOpen(true);
-        return;
+      setInstalling(true);
+      const created = await v1Api.addSkill(picked.path.trim());
+      await loadCatalogAndProjects(true);
+      if (created?.id) {
+        setSourceFilter("all");
+        setSelectedKey(`installed:${created.id}`);
       }
-      setRootsOpen(true);
-      await applyExtraRoots([...extraRoots, pickedPath], extraRoots);
+      onNotify?.(`${t("v1.extInstallSkill")}: ${created.name}`, "success");
     } catch (err) {
       onNotify?.(formatError(err), "error");
+    } finally {
+      setInstalling(false);
     }
-  }, [applyExtraRoots, extraRoots, onNotify, updatingRoots]);
+  }, [installing, loadCatalogAndProjects, onNotify, t]);
 
-  const handleRemoveRoot = useCallback(
-    async (targetRoot: string) => {
-      if (updatingRoots) return;
-      const norm = normalizePath(targetRoot);
-      const nextRoots = extraRoots.filter((r) => normalizePath(r) !== norm);
-      await applyExtraRoots(nextRoots, extraRoots);
+  const handleDeleteSkill = useCallback(
+    async (skill: V1Skill) => {
+      if (deletingId) return;
+      if (confirmDeleteId !== skill.id) {
+        setConfirmDeleteId(skill.id);
+        if (deleteTimerRef.current !== null) {
+          window.clearTimeout(deleteTimerRef.current);
+        }
+        deleteTimerRef.current = window.setTimeout(() => {
+          setConfirmDeleteId(null);
+          deleteTimerRef.current = null;
+        }, 4000);
+        return;
+      }
+
+      setDeletingId(skill.id);
+      try {
+        await v1Api.removeExtension("skills", skill.id);
+        setConfirmDeleteId(null);
+        await loadCatalogAndProjects(true);
+        onNotify?.(`${t("app.delete")}: ${skill.name}`, "success");
+      } catch (err) {
+        onNotify?.(formatError(err), "error");
+      } finally {
+        setDeletingId(null);
+      }
     },
-    [applyExtraRoots, extraRoots, updatingRoots]
+    [confirmDeleteId, deletingId, loadCatalogAndProjects, onNotify, t]
   );
 
   const handleOpenPath = useCallback(
     async (targetPath: string, revealOnly: boolean) => {
+      if (!targetPath) return;
       try {
         await desktopBridge.openPathSafe(targetPath, revealOnly);
       } catch (err) {
@@ -507,7 +466,19 @@ export function SkillsPage({
     [onNotify]
   );
 
-  const scopeOptions: SkillScopeFilter[] = ["all", "user", "repo", "system", "admin"];
+  const handleRefreshAll = useCallback(async () => {
+    await Promise.all([
+      loadCatalogAndProjects(true),
+      selectedProjectId ? loadProjectContext(selectedProjectId) : Promise.resolve(),
+    ]);
+  }, [loadCatalogAndProjects, loadProjectContext, selectedProjectId]);
+
+  const projectInstructionCount = projectContext?.instructions?.length || 0;
+  const projectSkillCount = projectContext?.skills?.length || 0;
+  const projectSkipped = useMemo(
+    () => (projectContext?.skipped || []).map(formatSkippedItem),
+    [projectContext?.skipped]
+  );
 
   return (
     <section className="cy-page" aria-label={t("skills.title")}>
@@ -525,8 +496,17 @@ export function SkillsPage({
         <div className="cy-page-actions">
           <button
             type="button"
+            className="cy-btn cy-btn-mint"
+            onClick={() => void handleInstallSkill()}
+            disabled={installing}
+          >
+            <IconFolderPlus size={14} />
+            <span>{t("v1.extInstallSkill")}</span>
+          </button>
+          <button
+            type="button"
             className="cy-btn"
-            onClick={() => void loadSkills(true)}
+            onClick={() => void handleRefreshAll()}
             disabled={refreshing || loading}
           >
             <IconRefresh size={14} className={cn((refreshing || loading) && "cy-spin")} />
@@ -535,7 +515,7 @@ export function SkillsPage({
         </div>
       </header>
 
-      {/* Search & Scope Filter Toolbar */}
+      {/* Search & Source Filter Toolbar */}
       <div className="cy-page-toolbar">
         <div className="cy-input-icon-wrap cy-page-search">
           <IconSearch size={14} className="cy-input-leading-icon" />
@@ -560,75 +540,240 @@ export function SkillsPage({
         </div>
 
         <div className="cy-page-filter-pills" role="group" aria-label={t("skills.scopeAll")}>
-          {scopeOptions.map((scope) => (
+          {(
+            [
+              { id: "all", label: t("skills.scopeAll"), count: sourceCounts.all },
+              { id: "installed", label: t("skills.scopeUser"), count: sourceCounts.installed },
+              { id: "project", label: t("skills.scopeRepo"), count: sourceCounts.project },
+            ] as const
+          ).map((opt) => (
             <button
-              key={scope}
+              key={opt.id}
               type="button"
-              className={cn("cy-filter-pill", scopeFilter === scope && "is-active")}
-              onClick={() => setScopeFilter(scope)}
-              aria-pressed={scopeFilter === scope}
+              className={cn("cy-filter-pill", sourceFilter === opt.id && "is-active")}
+              onClick={() => setSourceFilter(opt.id)}
+              aria-pressed={sourceFilter === opt.id}
             >
-              <span>{scopeLabel(scope)}</span>
-              <span className="cy-filter-pill-count">{scopeCounts[scope]}</span>
+              <span>{opt.label}</span>
+              <span className="cy-filter-pill-count">{opt.count}</span>
             </button>
           ))}
         </div>
       </div>
 
-      {/* Collapsible Extra Skill Roots Bar */}
-      <div className="cy-roots-bar">
+      {/* Collapsible Project Rules & Local Skills Panel (GET /projects/{id}/context) */}
+      <div className="cy-roots-bar cy-v1-context-bar">
         <button
           type="button"
           className="cy-roots-toggle"
-          onClick={() => setRootsOpen((v) => !v)}
-          aria-expanded={rootsOpen}
+          onClick={() => setContextOpen((v) => !v)}
+          aria-expanded={contextOpen}
         >
           <span className="cy-roots-toggle-left">
-            {rootsOpen ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
+            {contextOpen ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
             <IconFolder size={14} />
-            <span>{t("skills.extraRootsTitle")}</span>
-            <span className="cy-tag cy-tabular">{extraRoots.length}</span>
+            <span>{t("v1.extProjectContext")}</span>
+            <span className="cy-tag cy-tabular" data-tone={projectInstructionCount > 0 ? "mint" : undefined}>
+              AGENTS.md · {projectInstructionCount}
+            </span>
+            <span className="cy-tag cy-tabular" data-tone={projectSkillCount > 0 ? "accent" : undefined}>
+              .agents/skills · {projectSkillCount}
+            </span>
+            {projectSkipped.length > 0 ? (
+              <span className="cy-tag cy-tabular" data-tone="warn">
+                <IconAlert size={11} />
+                <span>{projectSkipped.length}</span>
+              </span>
+            ) : null}
           </span>
-          <span className="cy-tag" data-tone={rootsOpen ? "mint" : undefined}>
-            {rootsOpen ? t("app.collapse") : t("app.expand")}
+          <span className="cy-tag" data-tone={contextOpen ? "mint" : undefined}>
+            {contextOpen ? t("app.collapse") : t("app.expand")}
           </span>
         </button>
 
-        <div className="cy-accordion-body" data-open={rootsOpen ? "true" : "false"}>
+        <div className="cy-accordion-body" data-open={contextOpen ? "true" : "false"}>
           <div className="cy-accordion-inner">
-            <div className="cy-roots-panel">
-              <div className="cy-roots-head-row">
-                <p className="cy-roots-hint">{t("skills.extraRootsHint")}</p>
-                <button
-                  type="button"
-                  className="cy-btn cy-btn-sm"
-                  onClick={() => void handleAddRoot()}
-                  disabled={updatingRoots}
-                >
-                  <IconFolderPlus size={13} />
-                  <span>{t("skills.addRoot")}</span>
-                </button>
+            <div className="cy-roots-panel cy-v1-context-panel">
+              <div className="cy-v1-context-head">
+                <div className="cy-v1-context-picker">
+                  <label className="cy-field-label" htmlFor="cy-skill-project-select">
+                    {t("sidebar.projects")}
+                  </label>
+                  <select
+                    id="cy-skill-project-select"
+                    className="cy-select cy-v1-project-select"
+                    value={selectedProjectId}
+                    onChange={(e) => setSelectedProjectId(e.target.value)}
+                    disabled={v1Projects.length === 0}
+                  >
+                    {v1Projects.length === 0 ? (
+                      <option value="">
+                        {projects.length === 0
+                          ? t("sidebar.emptyProjects")
+                          : t("sidebar.emptyProjects")}
+                      </option>
+                    ) : (
+                      v1Projects.map((proj) => (
+                        <option key={proj.id} value={proj.id}>
+                          {proj.title || basename(proj.root)} — {proj.root}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                {selectedProject ? (
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-sm"
+                    onClick={() => void loadProjectContext(selectedProject.id)}
+                    disabled={contextLoading}
+                  >
+                    <IconRefresh size={12} className={cn(contextLoading && "cy-spin")} />
+                    <span>{t("skills.refresh")}</span>
+                  </button>
+                ) : null}
               </div>
 
-              {extraRoots.length > 0 ? (
-                <div className="cy-roots-chips">
-                  {extraRoots.map((root) => (
-                    <span key={root} className="cy-root-chip" title={root}>
-                      <IconFolderOpen size={13} />
-                      <span className="cy-root-chip-path">{root}</span>
-                      <button
-                        type="button"
-                        className="cy-icon-btn"
-                        style={{ width: 20, height: 20 }}
-                        onClick={() => void handleRemoveRoot(root)}
-                        disabled={updatingRoots}
-                        title={t("skills.removeRoot")}
-                        aria-label={t("skills.removeRoot")}
-                      >
-                        <IconX size={12} />
-                      </button>
+              {contextError ? (
+                <div className="cy-alert" role="alert">
+                  <span className="cy-alert-inline">
+                    <IconAlert size={14} />
+                    <span>{contextError}</span>
+                  </span>
+                </div>
+              ) : null}
+
+              {contextLoading && !projectContext ? (
+                <div className="cy-skeleton-stack">
+                  <div className="cy-skeleton" style={{ height: 34, borderRadius: 8 }} />
+                </div>
+              ) : selectedProject ? (
+                <div className="cy-v1-context-grid">
+                  {/* Instructions (AGENTS.override.md / AGENTS.md) */}
+                  <div className="cy-v1-context-col">
+                    <div className="cy-v1-context-col-head">
+                      <IconFileCode size={13} />
+                      <span>AGENTS.md / AGENTS.override.md</span>
+                      <span className="cy-tag cy-tabular">{projectInstructionCount}</span>
+                    </div>
+
+                    {projectInstructionCount === 0 ? (
+                      <p className="cy-roots-hint">{t("v1.extNoInstructions")}</p>
+                    ) : (
+                      <div className="cy-v1-instruction-list">
+                        {projectContext!.instructions.map((inst) => {
+                          const isExpanded = Boolean(expandedInstructions[inst.path]);
+                          return (
+                            <div key={inst.path} className="cy-v1-instruction-card">
+                              <div className="cy-v1-instruction-head">
+                                <button
+                                  type="button"
+                                  className="cy-v1-instruction-toggle"
+                                  aria-expanded={isExpanded}
+                                  onClick={() =>
+                                    setExpandedInstructions((prev) => ({
+                                      ...prev,
+                                      [inst.path]: !prev[inst.path],
+                                    }))
+                                  }
+                                >
+                                  {isExpanded ? (
+                                    <IconChevronDown size={13} />
+                                  ) : (
+                                    <IconChevronRight size={13} />
+                                  )}
+                                  <span className="cy-mono cy-truncate" title={inst.path}>
+                                    {inst.path}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  className="cy-icon-btn"
+                                  title={t("skills.openFile")}
+                                  aria-label={t("skills.openFile")}
+                                  onClick={() => void handleOpenPath(inst.path, false)}
+                                >
+                                  <IconExternalLink size={12} />
+                                </button>
+                              </div>
+
+                              <div
+                                className="cy-accordion-body"
+                                data-open={isExpanded ? "true" : "false"}
+                              >
+                                <div className="cy-accordion-inner">
+                                  <pre className="cy-v1-instruction-pre">{inst.text}</pre>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Project-Scoped Skills (.agents/skills) */}
+                  <div className="cy-v1-context-col">
+                    <div className="cy-v1-context-col-head">
+                      <IconBook size={13} />
+                      <span>.agents/skills</span>
+                      <span className="cy-tag cy-tabular">{projectSkillCount}</span>
+                    </div>
+
+                    {projectSkillCount === 0 ? (
+                      <p className="cy-roots-hint">{t("skills.noSkills")}</p>
+                    ) : (
+                      <div className="cy-roots-chips">
+                        {projectContext!.skills.map((ps) => {
+                          const itemKey = `project:${selectedProjectId}:${ps.id || ps.path || ps.name}`;
+                          const isSelected = selectedItem?.key === itemKey;
+                          return (
+                            <button
+                              key={itemKey}
+                              type="button"
+                              className={cn(
+                                "cy-v1-project-skill-chip",
+                                isSelected && "is-selected"
+                              )}
+                              onClick={() => {
+                                setSourceFilter("all");
+                                setSelectedKey(itemKey);
+                              }}
+                              title={ps.description || ps.path || ps.name}
+                            >
+                              <IconBook size={12} />
+                              <span>{ps.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : null}
+
+              {/* Skipped Warnings */}
+              {projectSkipped.length > 0 ? (
+                <div className="cy-alert cy-alert-warn" role="status">
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <span className="cy-alert-inline">
+                      <IconAlert size={14} />
+                      <span>{t("skills.errorsTitle", { count: projectSkipped.length })}</span>
                     </span>
-                  ))}
+                    <div className="cy-errors-list">
+                      {projectSkipped.map((item, idx) => (
+                        <div key={`${item.path || item.reason}-${idx}`} className="cy-errors-row">
+                          {item.path ? (
+                            <span className="cy-mono" style={{ opacity: 0.9 }}>
+                              {item.path}
+                            </span>
+                          ) : null}
+                          <span>{item.reason}</span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               ) : null}
             </div>
@@ -647,45 +792,10 @@ export function SkillsPage({
             <button
               type="button"
               className="cy-btn cy-btn-sm"
-              onClick={() => void loadSkills(true)}
+              onClick={() => void loadCatalogAndProjects(true)}
             >
               {t("app.retry")}
             </button>
-          </div>
-        </div>
-      ) : null}
-
-      {/* Skill Load Warnings Alert */}
-      {loadErrors.length > 0 ? (
-        <div className="cy-errors-banner">
-          <div className="cy-alert cy-alert-warn" role="status">
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                <span className="cy-alert-inline">
-                  <IconAlert size={15} />
-                  <span>{t("skills.errorsTitle", { count: loadErrors.length })}</span>
-                </span>
-                <button
-                  type="button"
-                  className="cy-btn cy-btn-sm cy-btn-ghost"
-                  onClick={() => setErrorsExpanded((v) => !v)}
-                >
-                  {errorsExpanded ? t("app.collapse") : t("app.expand")}
-                </button>
-              </div>
-              {errorsExpanded ? (
-                <div className="cy-errors-list">
-                  {loadErrors.map((err, idx) => (
-                    <div key={`${err.path}-${idx}`} className="cy-errors-row">
-                      <span className="cy-mono" style={{ opacity: 0.9 }}>
-                        {err.path}
-                      </span>
-                      <span>{err.message}</span>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
           </div>
         </div>
       ) : null}
@@ -694,9 +804,8 @@ export function SkillsPage({
       <div className="cy-page-split">
         {/* Left Master List */}
         <div className="cy-page-list-col" role="list" aria-label={t("skills.title")}>
-          {loading && skills.length === 0 ? (
+          {loading && unifiedSkills.length === 0 ? (
             <div className="cy-skeleton-stack">
-              <div className="cy-skeleton cy-skeleton-row" />
               <div className="cy-skeleton cy-skeleton-row" />
               <div className="cy-skeleton cy-skeleton-row" />
               <div className="cy-skeleton cy-skeleton-row" />
@@ -707,91 +816,62 @@ export function SkillsPage({
                 <IconBook size={20} />
               </div>
               <p className="cy-empty-desc">{t("skills.noSkills")}</p>
+              <button
+                type="button"
+                className="cy-btn cy-btn-mint cy-btn-sm"
+                onClick={() => void handleInstallSkill()}
+                disabled={installing}
+              >
+                <IconFolderPlus size={13} />
+                <span>{t("v1.extInstallSkill")}</span>
+              </button>
             </div>
           ) : (
-            filteredSkills.map((skill) => {
-              const display = skillDisplayName(skill);
-              const desc = skillShortDesc(skill);
-              const pathKey = normalizePath(skill.path) || skill.path;
-              const isSelected =
-                selectedSkill !== null &&
-                normalizePath(selectedSkill.path) === pathKey;
-              const isToggling = Boolean(togglingMap[pathKey]);
-              const brandColor =
-                skill.interface?.brandColor && HEX_COLOR_RE.test(skill.interface.brandColor)
-                  ? skill.interface.brandColor
-                  : null;
+            filteredSkills.map((item) => {
+              const { skill, source, key, projectTitle } = item;
+              const isSelected = selectedItem?.key === key;
+              const loc = skillLocation(skill);
 
               return (
                 <div
-                  key={skill.path}
+                  key={key}
                   role="listitem"
                   tabIndex={0}
-                  className={cn(
-                    "cy-card-item",
-                    isSelected && "is-selected",
-                    !skill.enabled && "is-disabled"
-                  )}
-                  onClick={() => setSelectedPath(skill.path)}
+                  className={cn("cy-card-item", isSelected && "is-selected")}
+                  onClick={() => setSelectedKey(key)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
-                      setSelectedPath(skill.path);
+                      setSelectedKey(key);
                     }
                   }}
                 >
                   <div className="cy-card-item-top">
                     <div className="cy-card-item-title-wrap">
                       <div className="cy-card-item-title">
-                        {brandColor ? (
-                          <span
-                            className="cy-skill-brand-dot"
-                            style={{ backgroundColor: brandColor }}
-                            aria-hidden="true"
-                          />
-                        ) : null}
-                        <span className="cy-truncate">{display}</span>
+                        <span className="cy-truncate">{skill.name}</span>
                       </div>
-                      {display !== skill.name ? (
-                        <span className="cy-card-item-slug">{skill.name}</span>
-                      ) : null}
+                      {loc ? <span className="cy-card-item-slug">{loc}</span> : null}
                     </div>
-
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={skill.enabled}
-                      aria-label={
-                        skill.enabled ? t("skills.enabled") : t("skills.disabled")
-                      }
-                      title={skill.enabled ? t("skills.enabled") : t("skills.disabled")}
-                      className="cy-toggle"
-                      disabled={isToggling}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleToggleSkill(skill);
-                      }}
-                    />
                   </div>
 
-                  {desc ? <p className="cy-card-item-desc">{desc}</p> : null}
+                  {skill.description ? (
+                    <p className="cy-card-item-desc">{skill.description}</p>
+                  ) : null}
 
                   <div className="cy-card-item-meta">
-                    <span className="cy-tag" data-tone={scopeTone(skill.scope)}>
-                      {scopeLabel(skill.scope)}
-                    </span>
                     <span
                       className="cy-tag"
-                      data-tone={skill.enabled ? "done" : "idle"}
+                      data-tone={source === "installed" ? "mint" : "accent"}
                     >
-                      {skill.enabled ? t("skills.enabled") : t("skills.disabled")}
+                      {source === "installed"
+                        ? t("skills.scopeUser")
+                        : projectTitle || t("skills.scopeRepo")}
                     </span>
-                    {skill.pluginId ? (
-                      <span className="cy-tag" data-tone="accent" title={skill.pluginId}>
-                        <IconPuzzle size={11} />
-                        <span className="cy-truncate" style={{ maxWidth: 140 }}>
-                          {t("skills.pluginSource", { id: skill.pluginId })}
-                        </span>
+                    {skill.resources && skill.resources.length > 0 ? (
+                      <span className="cy-tag cy-tabular">
+                        <IconFile size={10} />
+                        <span>{skill.resources.length}</span>
                       </span>
                     ) : null}
                   </div>
@@ -803,7 +883,7 @@ export function SkillsPage({
 
         {/* Right Detail Column */}
         <div className="cy-page-detail-col">
-          {!selectedSkill ? (
+          {!selectedItem ? (
             <div className="cy-empty-card">
               <div className="cy-empty-icon">
                 <IconBook size={22} />
@@ -817,92 +897,86 @@ export function SkillsPage({
                 <div className="cy-card-head">
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <div className="cy-card-title-row">
-                      {selectedSkill.interface?.brandColor &&
-                      HEX_COLOR_RE.test(selectedSkill.interface.brandColor) ? (
-                        <span
-                          className="cy-skill-brand-dot"
-                          style={{ backgroundColor: selectedSkill.interface.brandColor }}
-                          aria-hidden="true"
-                        />
-                      ) : null}
-                      <h2 className="cy-card-title">{skillDisplayName(selectedSkill)}</h2>
-                      {skillDisplayName(selectedSkill) !== selectedSkill.name ? (
-                        <span className="cy-tag cy-mono">{selectedSkill.name}</span>
-                      ) : null}
-                      <span className="cy-tag" data-tone={scopeTone(selectedSkill.scope)}>
-                        {scopeLabel(selectedSkill.scope)}
+                      <h2 className="cy-card-title">{selectedItem.skill.name}</h2>
+                      <span
+                        className="cy-tag"
+                        data-tone={selectedItem.source === "installed" ? "mint" : "accent"}
+                      >
+                        {selectedItem.source === "installed"
+                          ? t("skills.scopeUser")
+                          : selectedItem.projectTitle || t("skills.scopeRepo")}
                       </span>
-                      {selectedSkill.pluginId ? (
-                        <span className="cy-tag" data-tone="accent">
-                          <IconPuzzle size={11} />
-                          <span>
-                            {t("skills.pluginSource", { id: selectedSkill.pluginId })}
-                          </span>
-                        </span>
+                      {selectedItem.skill.id ? (
+                        <span className="cy-tag cy-mono">{selectedItem.skill.id}</span>
                       ) : null}
                     </div>
-                    {selectedSkill.description ? (
-                      <p className="cy-card-subtitle">{selectedSkill.description}</p>
+                    {selectedItem.skill.description ? (
+                      <p className="cy-card-subtitle">{selectedItem.skill.description}</p>
                     ) : null}
                   </div>
 
-                  <div style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                    <span
-                      className="cy-tag"
-                      data-tone={selectedSkill.enabled ? "done" : "idle"}
-                    >
-                      {selectedSkill.enabled
-                        ? t("skills.enabled")
-                        : t("skills.disabled")}
-                    </span>
+                  {selectedItem.source === "installed" ? (
                     <button
                       type="button"
-                      role="switch"
-                      aria-checked={selectedSkill.enabled}
-                      aria-label={
-                        selectedSkill.enabled
-                          ? t("skills.enabled")
-                          : t("skills.disabled")
-                      }
-                      className="cy-toggle"
-                      disabled={Boolean(
-                        togglingMap[normalizePath(selectedSkill.path) || selectedSkill.path]
+                      className={cn(
+                        "cy-btn cy-btn-sm",
+                        confirmDeleteId === selectedItem.skill.id ? "cy-btn-danger" : ""
                       )}
-                      onClick={() => void handleToggleSkill(selectedSkill)}
-                    />
-                  </div>
+                      disabled={deletingId === selectedItem.skill.id}
+                      onClick={() => void handleDeleteSkill(selectedItem.skill)}
+                    >
+                      <IconTrash size={13} />
+                      <span>
+                        {confirmDeleteId === selectedItem.skill.id
+                          ? t("models.confirmDelete")
+                          : t("app.delete")}
+                      </span>
+                    </button>
+                  ) : null}
                 </div>
 
                 {/* File path & quick open/reveal */}
-                <div className="cy-skill-path-row">
-                  <IconFile size={14} />
-                  <span className="cy-skill-path-text">{selectedSkill.path}</span>
-                  <div className="cy-skill-path-actions">
-                    <button
-                      type="button"
-                      className="cy-btn cy-btn-sm"
-                      onClick={() => void handleOpenPath(selectedSkill.path, false)}
-                    >
-                      <IconExternalLink size={12} />
-                      <span>{t("skills.openFile")}</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="cy-btn cy-btn-sm"
-                      onClick={() => void handleOpenPath(selectedSkill.path, true)}
-                    >
-                      <IconFolderOpen size={12} />
-                      <span>{t("skills.revealFile")}</span>
-                    </button>
+                {skillLocation(selectedItem.skill) ? (
+                  <div className="cy-skill-path-row">
+                    <IconFile size={14} />
+                    <span className="cy-skill-path-text">
+                      {skillLocation(selectedItem.skill)}
+                    </span>
+                    <div className="cy-skill-path-actions">
+                      <button
+                        type="button"
+                        className="cy-btn cy-btn-sm"
+                        onClick={() =>
+                          void handleOpenPath(skillLocation(selectedItem.skill), false)
+                        }
+                      >
+                        <IconExternalLink size={12} />
+                        <span>{t("skills.openFile")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="cy-btn cy-btn-sm"
+                        onClick={() =>
+                          void handleOpenPath(skillLocation(selectedItem.skill), true)
+                        }
+                      >
+                        <IconFolderOpen size={12} />
+                        <span>{t("skills.revealFile")}</span>
+                      </button>
+                    </div>
                   </div>
-                </div>
+                ) : null}
 
                 {/* Primary Use-In CTAs */}
                 <div className="cy-skill-cta-row">
                   <button
                     type="button"
                     className="cy-btn cy-btn-mint"
-                    onClick={() => onUseSkillInCodey(selectedSkill)}
+                    onClick={() =>
+                      onUseSkillInCodey(
+                        toNativeSkillMetadata(selectedItem.skill, selectedItem.source)
+                      )
+                    }
                   >
                     <CodeYMarkSmall size={15} />
                     <span>{t("skills.useInCodey")}</span>
@@ -910,7 +984,11 @@ export function SkillsPage({
                   <button
                     type="button"
                     className="cy-btn cy-btn-primary"
-                    onClick={() => onUseSkillInCodex(selectedSkill)}
+                    onClick={() =>
+                      onUseSkillInCodex(
+                        toNativeSkillMetadata(selectedItem.skill, selectedItem.source)
+                      )
+                    }
                   >
                     <IconTerminal size={14} />
                     <span>{t("skills.useInCodex")}</span>
@@ -918,40 +996,24 @@ export function SkillsPage({
                 </div>
               </div>
 
-              {/* Dependencies Section */}
-              {selectedSkill.dependencies?.tools &&
-              selectedSkill.dependencies.tools.length > 0 ? (
+              {/* Bundled Resources Card */}
+              {selectedItem.skill.resources && selectedItem.skill.resources.length > 0 ? (
                 <div className="cy-card">
                   <div className="cy-card-head">
                     <h3 className="cy-card-section-label">
-                      <IconWrench size={14} />
-                      <span>{t("skills.dependenciesTitle")}</span>
+                      <IconFolder size={14} />
+                      <span>{t("mcp.resourcesTab")}</span>
                       <span className="cy-tag cy-tabular">
-                        {selectedSkill.dependencies.tools.length}
+                        {selectedItem.skill.resources.length}
                       </span>
                     </h3>
                   </div>
-
-                  <div className="cy-dep-grid">
-                    {selectedSkill.dependencies.tools.map((dep, idx) => (
-                      <div key={`${dep.type}-${dep.value}-${idx}`} className="cy-dep-card">
-                        <div className="cy-dep-head">
-                          <span className="cy-dep-value">{dep.value}</span>
-                          <span className="cy-tag" data-tone="active">
-                            {dep.type}
-                          </span>
-                        </div>
-                        {dep.description ? (
-                          <p className="cy-dep-desc">{dep.description}</p>
-                        ) : null}
-                        {dep.transport ? (
-                          <span className="cy-dep-meta">{dep.transport}</span>
-                        ) : null}
-                        {dep.command ? (
-                          <span className="cy-dep-meta">{dep.command}</span>
-                        ) : null}
-                        {dep.url ? <span className="cy-dep-meta">{dep.url}</span> : null}
-                      </div>
+                  <div className="cy-roots-chips">
+                    {selectedItem.skill.resources.map((resPath) => (
+                      <span key={resPath} className="cy-tag cy-mono" title={resPath}>
+                        <IconFile size={11} />
+                        <span>{resPath}</span>
+                      </span>
                     ))}
                   </div>
                 </div>
@@ -974,9 +1036,8 @@ export function SkillsPage({
                     <div className="cy-skeleton" style={{ height: 18, width: "42%" }} />
                     <div className="cy-skeleton" style={{ height: 14, width: "92%" }} />
                     <div className="cy-skeleton" style={{ height: 14, width: "78%" }} />
-                    <div className="cy-skeleton" style={{ height: 14, width: "86%" }} />
                   </div>
-                ) : docError || !parsedDoc ? (
+                ) : !parsedDoc ? (
                   <p className="cy-card-subtitle" style={{ margin: 0 }}>
                     {t("skills.docEmpty")}
                   </p>
@@ -999,11 +1060,11 @@ export function SkillsPage({
                       <div className="cy-skill-doc-body">
                         <MarkdownContent content={parsedDoc.body} />
                       </div>
-                    ) : parsedDoc.frontmatter.length === 0 ? (
+                    ) : (
                       <p className="cy-card-subtitle" style={{ margin: 0 }}>
                         {t("skills.docEmpty")}
                       </p>
-                    ) : null}
+                    )}
                   </>
                 )}
               </div>

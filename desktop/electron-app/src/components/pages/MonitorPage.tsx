@@ -1,24 +1,21 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  AgentTask,
-  DiskAgentSnapshot,
   ModelConnections,
-  NativeModel,
   SessionSummary,
   StatusTone,
-  SupervisorState,
+  V1ChatListRow,
+  V1Model,
+  V1Run,
+  V1RunState,
+  V1Snapshot,
+  V1Task,
+  V1TaskDetail,
+  V1TaskState,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
-import { apiRequest } from "../../lib/ipc";
-import {
-  ACTIVE_AGENT_STATUSES,
-  cn,
-  formatBytes,
-  formatTimeShort,
-  modelEfforts,
-  resolveModelDisplayName,
-  statusTone,
-} from "../../lib/format";
+import { hasDesktopBridge, makeRequestId } from "../../lib/ipc";
+import { v1Api } from "../../lib/v1Client";
+import { cn } from "../../lib/format";
 import {
   IconActivity,
   IconAlert,
@@ -29,13 +26,15 @@ import {
   IconCopy,
   IconCpu,
   IconExternalLink,
-  IconFolder,
+  IconFile,
   IconLayers,
   IconRefresh,
   IconSearch,
+  IconSend,
+  IconShield,
   IconStop,
+  IconTerminal,
   IconX,
-  IconZap,
 } from "../Icons";
 import "../../styles/inspector.css";
 import "../../styles/settings.css";
@@ -46,944 +45,711 @@ export interface MonitorPageProps {
   onSelectSession?: (sessionId: string) => void;
   onOpenCodexThread?: (threadId: string) => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
+  v1Runs?: V1Run[];
+  v1Tasks?: V1Task[];
+  v1Chats?: V1ChatListRow[];
+  v1Models?: V1Model[];
+  onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
+  onV1Refresh?: () => Promise<void> | void;
 }
 
-type MonitorRuntimeSource = "coordinator" | "runtime";
 type MonitorSectionTab = "agents" | "tasks";
 
-interface AgentDraft {
-  model?: string;
-  effort?: string;
+interface RunModelDraft {
+  modelId: string;
+  effort: string;
 }
 
-interface MergedMonitorAgent {
-  threadId: string;
-  name?: string;
-  agentPath?: string | null;
-  agentRole?: string;
-  cwd?: string;
-  model?: string;
-  effort?: string | null;
-  reasoningEffort?: string | null;
-  status?: string;
-  turnId?: string;
-  turnStatus?: string;
-  tool?: string;
-  error?: string | null;
-  updatedAt?: number;
-  silentSeconds?: number;
-  stalled?: boolean;
-  isLive: boolean;
-  hasDiskSnapshot: boolean;
-  diskFresh: boolean;
-}
-
-const POLL_INTERVAL_MS = 1800;
-
-const LIVE_TURN_STATUSES = new Set([
-  "model",
-  "tool",
-  "tool_running",
-  "waiting_user",
-  "waiting_agents",
-  "inProgress",
+const ACTIVE_RUN_STATES = new Set<V1RunState>([
+  "queued",
   "running",
+  "waiting_approval",
+  "waiting_workers",
+  "needs_recovery",
 ]);
 
-function modelIdentifier(model: NativeModel): string {
-  return model.id || model.model || "";
+function isActiveRunState(state: V1RunState | null | undefined): boolean {
+  return Boolean(state && ACTIVE_RUN_STATES.has(state));
 }
 
-function isUnconfiguredModelId(value: string | undefined | null): boolean {
-  return !value || value === "codey-unconfigured";
+function runStateTone(state: V1RunState | null | undefined): StatusTone {
+  switch (state) {
+    case "running":
+    case "queued":
+      return "active";
+    case "waiting_approval":
+    case "waiting_workers":
+    case "needs_recovery":
+      return "warn";
+    case "succeeded":
+      return "done";
+    case "failed":
+      return "error";
+    case "cancelled":
+    default:
+      return "idle";
+  }
 }
 
-function translateStatus(
-  value: string | undefined | null,
-  fallbackKey: string,
-  t: (key: string) => string
-): string {
-  if (!value) return t(fallbackKey);
-  const key = `status.${value}`;
-  const label = t(key);
-  return label === key ? value : label;
+function taskStateTone(state: V1TaskState | string): StatusTone {
+  switch (state) {
+    case "open":
+      return "active";
+    case "review":
+      return "warn";
+    case "completed":
+      return "done";
+    case "failed":
+      return "error";
+    case "cancelled":
+    default:
+      return "idle";
+  }
 }
 
-function isAgentActive(agent: MergedMonitorAgent): boolean {
-  return Boolean(
-    (agent.status && ACTIVE_AGENT_STATUSES.has(agent.status)) ||
-      agent.turnStatus === "inProgress"
-  );
+function formatV1Time(ts: number | null | undefined, locale: string): string {
+  if (!ts || !Number.isFinite(ts)) return "";
+  const ms = ts > 1e12 ? ts : ts * 1000;
+  try {
+    return new Date(ms).toLocaleTimeString(locale, {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch {
+    return "";
+  }
+}
+
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err || "");
 }
 
 export function MonitorPage({
   sessions,
-  connections,
   onSelectSession,
-  onOpenCodexThread,
   onNotify,
+  v1Runs,
+  v1Tasks,
+  v1Chats,
+  v1Models,
+  onOpenChat,
+  onV1Refresh,
 }: MonitorPageProps) {
   const { t, locale } = useI18n();
 
-  // Default to CodeY Coordinator runtime so all Coordinator sessions, subagents & tasks show immediately
-  const [source, setSource] = useState<MonitorRuntimeSource>("coordinator");
-  const [state, setState] = useState<SupervisorState | null>(null);
-  const [pollError, setPollError] = useState<string | null>(null);
-  const [lastUpdatedSec, setLastUpdatedSec] = useState<number | null>(null);
+  const [snapshot, setSnapshot] = useState<V1Snapshot | null>(null);
+  const [fetchError, setFetchError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [lastUpdatedMs, setLastUpdatedMs] = useState<number | null>(null);
+
   const [tab, setTab] = useState<MonitorSectionTab>("agents");
   const [query, setQuery] = useState("");
-  const [drafts, setDrafts] = useState<Record<string, AgentDraft>>({});
-  const [applyingIds, setApplyingIds] = useState<Record<string, boolean>>({});
-  const [interruptingIds, setInterruptingIds] = useState<Record<string, boolean>>({});
+
+  // Live run model & effort switcher drafts
+  const [runDrafts, setRunDrafts] = useState<Record<string, RunModelDraft>>({});
+  const [applyingRunIds, setApplyingRunIds] = useState<Record<string, boolean>>({});
+  const [cancellingRunIds, setCancellingRunIds] = useState<Record<string, boolean>>({});
+
+  // Task detail expansion, evidence cache, follow-up & review state
   const [expandedTasks, setExpandedTasks] = useState<Record<string, boolean>>({});
+  const [taskDetails, setTaskDetails] = useState<Record<string, V1TaskDetail>>({});
+  const [taskDetailLoading, setTaskDetailLoading] = useState<Record<string, boolean>>({});
+  const [taskDetailError, setTaskDetailError] = useState<Record<string, string>>({});
+
+  const [followUpTextMap, setFollowUpTextMap] = useState<Record<string, string>>({});
+  const [followUpSending, setFollowUpSending] = useState<Record<string, boolean>>({});
+
+  const [reviewNoteMap, setReviewNoteMap] = useState<Record<string, string>>({});
+  const [reviewSending, setReviewSending] = useState<Record<string, boolean>>({});
+
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
-  const [rebuilding, setRebuilding] = useState(false);
 
-  const sourceGenRef = useRef(0);
-  const pendingRestartRef = useRef<number | null>(null);
-  const inFlightRef = useRef(false);
-  const pendingRefetchRef = useRef(false);
-  const mountedRef = useRef(true);
-  const activeAbortRef = useRef<AbortController | null>(null);
   const copyTimerRef = useRef<number | null>(null);
-  const notifyRef = useRef(onNotify);
-  notifyRef.current = onNotify;
-
-  const fetchState = useCallback(
-    async (opts?: { forceQueue?: boolean; manual?: boolean }) => {
-      if (inFlightRef.current) {
-        if (opts?.forceQueue) {
-          pendingRefetchRef.current = true;
-        }
-        return;
-      }
-      inFlightRef.current = true;
-      if (opts?.manual) setRefreshing(true);
-
-      const reqGen = sourceGenRef.current;
-      const controller = new AbortController();
-      activeAbortRef.current = controller;
-
-      try {
-        const next = await apiRequest<SupervisorState>("/api/state", undefined, {
-          target: source,
-          signal: controller.signal,
-        });
-        if (
-          controller.signal.aborted ||
-          !mountedRef.current ||
-          reqGen !== sourceGenRef.current
-        ) {
-          return;
-        }
-
-        setState(next);
-        setPollError(null);
-        setLastUpdatedSec(Math.floor(Date.now() / 1000));
-
-        if (pendingRestartRef.current !== null) {
-          if (
-            next.status === "running" &&
-            next.restarts > pendingRestartRef.current
-          ) {
-            pendingRestartRef.current = null;
-            setRebuilding(false);
-            notifyRef.current?.(t("monitor.rebuildSuccess"), "success");
-          } else if (next.status === "recovery_failed") {
-            pendingRestartRef.current = null;
-            setRebuilding(false);
-            notifyRef.current?.(
-              next.error || t("monitor.rebuildFailed"),
-              "error"
-            );
-          }
-        }
-      } catch (error) {
-        if (
-          controller.signal.aborted ||
-          !mountedRef.current ||
-          reqGen !== sourceGenRef.current
-        ) {
-          return;
-        }
-        if (error instanceof DOMException && error.name === "AbortError") return;
-        const msg = error instanceof Error ? error.message : String(error);
-        setPollError(msg);
-      } finally {
-        if (activeAbortRef.current === controller) {
-          activeAbortRef.current = null;
-        }
-        inFlightRef.current = false;
-        if (mountedRef.current && opts?.manual) {
-          setRefreshing(false);
-        }
-        if (
-          pendingRefetchRef.current &&
-          mountedRef.current &&
-          reqGen === sourceGenRef.current &&
-          !controller.signal.aborted &&
-          !document.hidden
-        ) {
-          pendingRefetchRef.current = false;
-          void fetchState();
-        }
-      }
-    },
-    [source, t]
-  );
-
-  const handleChangeSource = useCallback((nextSource: MonitorRuntimeSource) => {
-    setSource((prev) => {
-      if (prev === nextSource) return prev;
-      sourceGenRef.current += 1;
-      activeAbortRef.current?.abort();
-      activeAbortRef.current = null;
-      inFlightRef.current = false;
-      pendingRefetchRef.current = false;
-      pendingRestartRef.current = null;
-      setRebuilding(false);
-      setRefreshing(false);
-      setState(null);
-      setPollError(null);
-      setLastUpdatedSec(null);
-      setDrafts({});
-      setApplyingIds({});
-      setInterruptingIds({});
-      setExpandedTasks({});
-      return nextSource;
-    });
-  }, []);
+  const abortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
-    mountedRef.current = true;
-    let timerId: number | null = null;
-
-    const clearTimer = () => {
-      if (timerId !== null) {
-        window.clearInterval(timerId);
-        timerId = null;
-      }
-    };
-
-    const startPolling = () => {
-      clearTimer();
-      if (document.hidden) return;
-      void fetchState();
-      timerId = window.setInterval(() => {
-        if (!document.hidden) {
-          void fetchState();
-        }
-      }, POLL_INTERVAL_MS);
-    };
-
-    const handleVisibility = () => {
-      if (document.hidden) {
-        clearTimer();
-      } else {
-        startPolling();
-      }
-    };
-
-    startPolling();
-    document.addEventListener("visibilitychange", handleVisibility);
-
     return () => {
-      mountedRef.current = false;
-      clearTimer();
-      document.removeEventListener("visibilitychange", handleVisibility);
-      activeAbortRef.current?.abort();
-      activeAbortRef.current = null;
-      inFlightRef.current = false;
-      pendingRefetchRef.current = false;
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
+      abortRef.current?.abort();
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
-  }, [fetchState]);
+  }, []);
 
-  // Filter models for the live switcher: exclude hidden, codey-unconfigured, and unconnected OpenAI models
-  const visibleModels = useMemo(() => {
-    const raw = state?.models || [];
-    const customIds = new Set<string>();
-    if (connections) {
-      for (const cm of connections.models || []) {
-        if (cm.id) customIds.add(cm.id);
-      }
-      for (const pm of connections.preferenceModels || []) {
-        if (pm.source === "api" && pm.id) customIds.add(pm.id);
-      }
+  const fetchSnapshot = useCallback(async (manual = false) => {
+    if (!hasDesktopBridge()) return;
+    if (manual) setRefreshing(true);
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    try {
+      const next = await v1Api.state(controller.signal);
+      if (controller.signal.aborted) return;
+      setSnapshot(next);
+      setFetchError(null);
+      setLastUpdatedMs(Date.now());
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      setFetchError(formatError(err));
+    } finally {
+      if (manual) setRefreshing(false);
     }
-    const allowOpenAi =
-      !connections || Boolean(connections.openai || connections.chatgpt);
+  }, []);
 
-    return raw.filter((m) => {
-      if (m.hidden) return false;
-      const id = modelIdentifier(m);
-      if (isUnconfiguredModelId(id) || isUnconfiguredModelId(m.model || id)) {
-        return false;
-      }
-      if (allowOpenAi) return true;
-      return id.startsWith("codey-custom-") || customIds.has(id);
+  // Load snapshot initially so page works both standalone and alongside App SSE props
+  useEffect(() => {
+    void fetchSnapshot(false);
+  }, [fetchSnapshot]);
+
+  // Prefer live App-provided v1 props when supplied, falling back to self-fetched snapshot
+  const runs = useMemo<V1Run[]>(() => {
+    const raw = v1Runs !== undefined ? v1Runs : snapshot?.runs ?? [];
+    return [...raw].sort((a, b) => {
+      const aAct = isActiveRunState(a.state) ? 1 : 0;
+      const bAct = isActiveRunState(b.state) ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
+      return (b.updated_at || b.created_at) - (a.updated_at || a.created_at);
     });
-  }, [state?.models, connections]);
+  }, [v1Runs, snapshot?.runs]);
 
-  // Map Coordinator thread_id -> SessionSummary for accurate navigation
-  const sessionByThreadId = useMemo(() => {
-    const map = new Map<string, SessionSummary>();
-    for (const s of sessions || []) {
-      if (s.thread_id && !map.has(s.thread_id)) {
-        map.set(s.thread_id, s);
-      }
-    }
+  const tasks = useMemo<V1Task[]>(() => {
+    const raw = v1Tasks !== undefined ? v1Tasks : snapshot?.tasks ?? [];
+    return [...raw].sort(
+      (a, b) => (b.updated_at || b.created_at) - (a.updated_at || a.created_at)
+    );
+  }, [v1Tasks, snapshot?.tasks]);
+
+  const chats = useMemo<V1ChatListRow[]>(
+    () => (v1Chats !== undefined ? v1Chats : snapshot?.chats ?? []),
+    [v1Chats, snapshot?.chats]
+  );
+
+  const models = useMemo<V1Model[]>(
+    () => (v1Models !== undefined ? v1Models : snapshot?.models ?? []),
+    [v1Models, snapshot?.models]
+  );
+
+  const chatById = useMemo(() => {
+    const map = new Map<string, V1ChatListRow>();
+    for (const c of chats) map.set(c.id, c);
+    return map;
+  }, [chats]);
+
+  const sessionTitleById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const s of sessions || []) map.set(s.id, s.title);
     return map;
   }, [sessions]);
 
-  // Unify live runtime threads + disk-recorded agent snapshots (matching original agents.html / AgentsMonitorModal)
-  const mergedAgents = useMemo<MergedMonitorAgent[]>(() => {
-    if (!state) return [];
-    const rows = new Map<string, MergedMonitorAgent>();
+  const modelById = useMemo(() => {
+    const map = new Map<string, V1Model>();
+    for (const m of models) map.set(m.id, m);
+    return map;
+  }, [models]);
 
-    for (const thread of state.threads || []) {
-      rows.set(thread.id, {
-        threadId: thread.id,
-        name: thread.name,
-        agentPath: thread.agentPath ?? null,
-        agentRole: thread.agentRole,
-        cwd: thread.cwd,
-        model: thread.model,
-        effort: thread.effort ?? thread.reasoningEffort ?? null,
-        reasoningEffort: thread.reasoningEffort ?? thread.effort ?? null,
-        status: thread.status,
-        turnId: thread.turn?.id,
-        turnStatus: thread.turn?.status,
-        tool: thread.tool,
-        error: thread.error ?? null,
-        updatedAt: thread.updated_at,
-        silentSeconds: thread.silent_seconds,
-        stalled: thread.stalled,
-        isLive: true,
-        hasDiskSnapshot: false,
-        diskFresh: true,
-      });
-    }
+  const resolveModelLabel = useCallback(
+    (modelId: string | null | undefined): string => {
+      if (!modelId) return "";
+      const found = modelById.get(modelId);
+      return found ? found.spec.name || found.spec.model : modelId;
+    },
+    [modelById]
+  );
 
-    for (const agent of state.agents || []) {
-      const current = rows.get(agent.thread_id);
-      const fresh = Boolean(state.run_id && agent.run_id === state.run_id);
-      const diskName = (agent as DiskAgentSnapshot & { name?: string }).name;
-      rows.set(agent.thread_id, {
-        ...current,
-        threadId: agent.thread_id,
-        name: current?.name || diskName,
-        agentPath: agent.agent_path ?? current?.agentPath ?? null,
-        agentRole: current?.agentRole,
-        cwd: current?.cwd || agent.cwd,
-        model: current?.model || agent.model,
-        effort:
-          current?.effort || current?.reasoningEffort || agent.effort || null,
-        reasoningEffort:
-          current?.reasoningEffort || current?.effort || agent.effort || null,
-        status: current?.status || (fresh ? agent.status : "interrupted"),
-        turnId: current?.turnId || agent.turn_id,
-        turnStatus: current?.turnStatus,
-        tool: current?.tool || agent.tool,
-        error: current?.error ?? null,
-        updatedAt: current?.updatedAt || agent.updated_at,
-        silentSeconds: current?.silentSeconds,
-        stalled: current?.stalled,
-        isLive: Boolean(current?.isLive),
-        hasDiskSnapshot: true,
-        diskFresh: fresh,
-      });
-    }
-
-    return [...rows.values()].sort((a, b) => {
-      const aActive = isAgentActive(a) ? 1 : 0;
-      const bActive = isAgentActive(b) ? 1 : 0;
-      if (aActive !== bActive) return bActive - aActive;
-      const aStalled = a.stalled ? 1 : 0;
-      const bStalled = b.stalled ? 1 : 0;
-      if (aStalled !== bStalled) return bStalled - aStalled;
-      const aLive = a.isLive ? 1 : 0;
-      const bLive = b.isLive ? 1 : 0;
-      if (aLive !== bLive) return bLive - aLive;
-      const aUp = a.updatedAt || 0;
-      const bUp = b.updatedAt || 0;
-      if (aUp !== bUp) return bUp - aUp;
-      return (a.agentPath || a.name || a.threadId).localeCompare(
-        b.agentPath || b.name || b.threadId
+  const resolveChatTitle = useCallback(
+    (chatId: string): string => {
+      return (
+        chatById.get(chatId)?.title ||
+        sessionTitleById.get(chatId) ||
+        chatId.slice(0, 12)
       );
-    });
-  }, [state]);
-
-  const tasks = state?.tasks ?? [];
-
-  const activeAgentsCount = useMemo(
-    () => mergedAgents.filter(isAgentActive).length,
-    [mergedAgents]
+    },
+    [chatById, sessionTitleById]
   );
 
-  const stalledAgents = useMemo(
-    () => mergedAgents.filter((a) => Boolean(a.stalled)),
-    [mergedAgents]
+  const openChatTarget = useCallback(
+    (chatId: string, scrollToSeq?: number) => {
+      if (onOpenChat) {
+        onOpenChat(chatId, scrollToSeq);
+      } else if (onSelectSession) {
+        onSelectSession(chatId);
+      }
+    },
+    [onOpenChat, onSelectSession]
   );
 
-  const maxStalledSeconds = useMemo(
-    () =>
-      stalledAgents.reduce(
-        (max, item) => Math.max(max, item.silentSeconds || 60),
-        0
-      ),
-    [stalledAgents]
+  const canNavigateChat = Boolean(onOpenChat || onSelectSession);
+
+  const handleRefreshAll = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      await Promise.allSettled([
+        onV1Refresh ? Promise.resolve(onV1Refresh()) : Promise.resolve(),
+        fetchSnapshot(false),
+      ]);
+      setLastUpdatedMs(Date.now());
+    } finally {
+      setRefreshing(false);
+    }
+  }, [fetchSnapshot, onV1Refresh]);
+
+  const runStateLabel = useCallback(
+    (state: V1RunState): string => {
+      switch (state) {
+        case "queued":
+          return t("status.queued");
+        case "running":
+          return t("status.running");
+        case "waiting_approval":
+          return t("status.waiting_user");
+        case "waiting_workers":
+          return t("status.waiting_agents");
+        case "needs_recovery":
+          return t("v1.recoveryTitle");
+        case "succeeded":
+          return t("status.completed");
+        case "failed":
+          return t("status.failed");
+        case "cancelled":
+          return t("status.cancelled");
+        default:
+          return state;
+      }
+    },
+    [t]
   );
 
-  const endedAgentsCount = mergedAgents.length - activeAgentsCount;
+  const taskStateLabel = useCallback(
+    (state: V1TaskState | string): string => {
+      switch (state) {
+        case "open":
+          return t("v1.taskStateOpen");
+        case "review":
+          return t("v1.taskStateReview");
+        case "completed":
+          return t("status.completed");
+        case "failed":
+          return t("status.failed");
+        case "cancelled":
+          return t("status.cancelled");
+        default:
+          return state;
+      }
+    },
+    [t]
+  );
 
-  const activeTasksCount = useMemo(
-    () =>
-      tasks.filter(
-        (task) =>
-          task.state === "running" ||
-          task.state === "ready" ||
-          task.state === "pending"
-      ).length,
+  const activeRunsCount = useMemo(
+    () => runs.filter((r) => isActiveRunState(r.state)).length,
+    [runs]
+  );
+  const finishedRunsCount = runs.length - activeRunsCount;
+
+  const openTasksCount = useMemo(
+    () => tasks.filter((tItem) => tItem.state === "open" || tItem.state === "review").length,
     [tasks]
   );
-
   const completedTasksCount = useMemo(
-    () => tasks.filter((task) => task.state === "completed").length,
+    () => tasks.filter((tItem) => tItem.state === "completed").length,
     [tasks]
   );
-
-  const agentNameById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const agent of mergedAgents) {
-      const sessionTitle =
-        source === "coordinator"
-          ? sessionByThreadId.get(agent.threadId)?.title
-          : undefined;
-      const label = agent.name || sessionTitle || agent.agentPath;
-      if (label) map.set(agent.threadId, label);
-    }
-    return map;
-  }, [mergedAgents, sessionByThreadId, source]);
-
-  const taskTitleById = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const item of tasks) {
-      if (item.title) map.set(item.id, item.title);
-    }
-    return map;
-  }, [tasks]);
 
   const normalizedQuery = query.trim().toLowerCase();
 
-  const filteredAgents = useMemo(() => {
-    if (!normalizedQuery) return mergedAgents;
-    return mergedAgents.filter((agent) => {
-      const resolvedModel = resolveModelDisplayName(visibleModels, agent.model);
-      const translated = translateStatus(agent.status, "status.idle", t);
-      const sessionTitle =
-        source === "coordinator"
-          ? sessionByThreadId.get(agent.threadId)?.title
-          : undefined;
-      const haystack = [
-        agent.name,
-        sessionTitle,
-        agent.agentPath,
-        agent.agentRole,
-        agent.threadId,
-        agent.cwd,
-        agent.model,
-        resolvedModel,
-        agent.effort,
-        agent.reasoningEffort,
-        agent.status,
-        translated,
-        agent.tool,
-        agent.error,
+  const filteredRuns = useMemo(() => {
+    if (!normalizedQuery) return runs;
+    return runs.filter((run) => {
+      const hay = [
+        run.id,
+        run.chat_id,
+        resolveChatTitle(run.chat_id),
+        run.task_id || "",
+        run.model_id,
+        resolveModelLabel(run.model_id),
+        run.effort || "",
+        run.state,
+        runStateLabel(run.state),
+        run.error || "",
       ]
-        .filter(Boolean)
         .join(" ")
         .toLowerCase();
-      return haystack.includes(normalizedQuery);
+      return hay.includes(normalizedQuery);
     });
-  }, [mergedAgents, normalizedQuery, visibleModels, sessionByThreadId, source, t]);
+  }, [runs, normalizedQuery, resolveChatTitle, resolveModelLabel, runStateLabel]);
 
   const filteredTasks = useMemo(() => {
     if (!normalizedQuery) return tasks;
     return tasks.filter((task) => {
-      const ownerName = task.owner ? agentNameById.get(task.owner) : "";
-      const translated = translateStatus(task.state, "status.unknown", t);
-      const depTitles = (task.depends_on || [])
-        .map((id) => taskTitleById.get(id) || id)
-        .join(" ");
-      const outputPaths = (task.outputs || []).map((o) => o.path).join(" ");
-      const haystack = [
-        task.title,
+      const hay = [
         task.id,
+        task.spec.title,
+        task.spec.brief,
         task.state,
-        translated,
-        task.owner,
-        ownerName,
-        task.cwd,
-        task.instructions,
-        task.result,
-        depTitles,
-        outputPaths,
+        taskStateLabel(task.state),
+        task.run_state || "",
+        task.run_model_id || "",
+        resolveModelLabel(task.run_model_id),
+        task.run_effort || "",
+        task.spec.role_id || "",
+        ...(task.spec.required_capabilities || []),
+        task.result_excerpt || "",
       ]
-        .filter(Boolean)
         .join(" ")
         .toLowerCase();
-      return haystack.includes(normalizedQuery);
+      return hay.includes(normalizedQuery);
     });
-  }, [tasks, normalizedQuery, agentNameById, taskTitleById, t]);
+  }, [tasks, normalizedQuery, taskStateLabel, resolveModelLabel]);
 
-  const handleRebuildBackend = async () => {
-    if (rebuilding) return;
-    pendingRestartRef.current = state?.restarts ?? 0;
-    setRebuilding(true);
-    try {
-      await apiRequest("/api/restart", {}, { target: source });
-      notifyRef.current?.(t("monitor.rebuildStarted"), "info");
-      void fetchState({ forceQueue: true });
-    } catch (error) {
-      pendingRestartRef.current = null;
-      setRebuilding(false);
-      notifyRef.current?.(
-        error instanceof Error ? error.message : t("monitor.rebuildFailed"),
-        "error"
-      );
-    }
-  };
+  /* ---------------------------------------------------------------------- */
+  /* Run Controls: Live Model Switch & Cancel Run                           */
+  /* ---------------------------------------------------------------------- */
 
-  const resolveAgentSelection = (agent: MergedMonitorAgent) => {
-    const draft = drafts[agent.threadId];
-    const cleanAgentModel = isUnconfiguredModelId(agent.model)
-      ? ""
-      : agent.model || "";
-    const defaultModelId =
-      cleanAgentModel ||
-      (visibleModels[0] ? modelIdentifier(visibleModels[0]) : "");
-    const selectedModelId =
-      draft?.model !== undefined ? draft.model : defaultModelId;
-    const selectedModelObj = visibleModels.find(
-      (m) => modelIdentifier(m) === selectedModelId
-    );
-    const efforts = modelEfforts(selectedModelObj);
+  const resolveRunDraft = useCallback(
+    (run: V1Run) => {
+      const draft = runDrafts[run.id];
+      const selectedModelId = draft ? draft.modelId : run.model_id;
+      const modelObj = modelById.get(selectedModelId);
+      const efforts = modelObj?.spec?.efforts || [];
+      const serverEffort = run.effort || "";
+      const selectedEffort = draft ? draft.effort : serverEffort;
+      const isDirty =
+        Boolean(draft) &&
+        (selectedModelId !== run.model_id || selectedEffort !== serverEffort);
+      return { selectedModelId, selectedEffort, efforts, isDirty };
+    },
+    [runDrafts, modelById]
+  );
 
-    const serverEffort =
-      agent.effort ||
-      agent.reasoningEffort ||
-      selectedModelObj?.defaultReasoningEffort ||
-      "";
-    const normalizedServerEffort = efforts.includes(serverEffort)
-      ? serverEffort
-      : "";
-    const selectedEffort =
-      draft?.effort !== undefined
-        ? efforts.includes(draft.effort) || draft.effort === ""
-          ? draft.effort
-          : ""
-        : normalizedServerEffort;
+  const handleRunModelChange = useCallback(
+    (run: V1Run, nextModelId: string) => {
+      const nextModel = modelById.get(nextModelId);
+      const nextEfforts = nextModel?.spec?.efforts || [];
+      const current = resolveRunDraft(run);
+      const nextEffort =
+        current.selectedEffort && nextEfforts.includes(current.selectedEffort)
+          ? current.selectedEffort
+          : "";
+      setRunDrafts((prev) => ({
+        ...prev,
+        [run.id]: { modelId: nextModelId, effort: nextEffort },
+      }));
+    },
+    [modelById, resolveRunDraft]
+  );
 
-    const isDirty =
-      draft !== undefined &&
-      (selectedModelId !== defaultModelId ||
-        selectedEffort !== normalizedServerEffort);
+  const handleRunEffortChange = useCallback(
+    (run: V1Run, nextEffort: string) => {
+      const current = resolveRunDraft(run);
+      setRunDrafts((prev) => ({
+        ...prev,
+        [run.id]: { modelId: current.selectedModelId, effort: nextEffort },
+      }));
+    },
+    [resolveRunDraft]
+  );
 
-    return { selectedModelId, selectedEffort, efforts, isDirty };
-  };
+  const handleApplyRunModel = useCallback(
+    async (run: V1Run) => {
+      if (applyingRunIds[run.id]) return;
+      const { selectedModelId, selectedEffort } = resolveRunDraft(run);
+      if (!selectedModelId) return;
 
-  const handleModelChange = (
-    agent: MergedMonitorAgent,
-    nextModelId: string
-  ) => {
-    const nextModelObj = visibleModels.find(
-      (m) => modelIdentifier(m) === nextModelId
-    );
-    const nextEfforts = modelEfforts(nextModelObj);
-    const current = resolveAgentSelection(agent);
-    const explicitDraftEffort = drafts[agent.threadId]?.effort;
-    let nextEffort = current.selectedEffort;
-    if (nextEffort && !nextEfforts.includes(nextEffort)) {
-      const fallback = nextModelObj?.defaultReasoningEffort || "";
-      nextEffort = nextEfforts.includes(fallback) ? fallback : "";
-    } else if (!nextEffort && explicitDraftEffort === undefined) {
-      const fallback = nextModelObj?.defaultReasoningEffort || "";
-      nextEffort = nextEfforts.includes(fallback) ? fallback : "";
-    }
-    setDrafts((prev) => ({
-      ...prev,
-      [agent.threadId]: { model: nextModelId, effort: nextEffort },
-    }));
-  };
-
-  const handleEffortChange = (
-    agent: MergedMonitorAgent,
-    nextEffort: string
-  ) => {
-    const current = resolveAgentSelection(agent);
-    setDrafts((prev) => ({
-      ...prev,
-      [agent.threadId]: { model: current.selectedModelId, effort: nextEffort },
-    }));
-  };
-
-  const handleApplyAgent = async (agent: MergedMonitorAgent) => {
-    if (applyingIds[agent.threadId]) return;
-    const { selectedModelId, selectedEffort } = resolveAgentSelection(agent);
-    if (!selectedModelId) return;
-
-    const targetSource = source;
-    setApplyingIds((prev) => ({ ...prev, [agent.threadId]: true }));
-    try {
-      const settings: { threadId: string; model: string; effort?: string } = {
-        threadId: agent.threadId,
-        model: selectedModelId,
-      };
-      if (selectedEffort) {
-        settings.effort = selectedEffort;
+      setApplyingRunIds((prev) => ({ ...prev, [run.id]: true }));
+      try {
+        await v1Api.setRunModel(run.id, selectedModelId, selectedEffort || null);
+        setRunDrafts((prev) => {
+          const next = { ...prev };
+          delete next[run.id];
+          return next;
+        });
+        onNotify?.(t("monitor.appliedLiveStep"), "success");
+        await handleRefreshAll();
+      } catch (err) {
+        onNotify?.(formatError(err), "error");
+      } finally {
+        setApplyingRunIds((prev) => {
+          const next = { ...prev };
+          delete next[run.id];
+          return next;
+        });
       }
+    },
+    [applyingRunIds, handleRefreshAll, onNotify, resolveRunDraft, t]
+  );
 
-      await apiRequest(
-        "/api/rpc",
-        {
-          method: "thread/settings/update",
-          params: settings,
-        },
-        { target: targetSource }
-      );
-
-      let feedback = t("monitor.appliedNextTurn");
-      if (agent.turnId && LIVE_TURN_STATUSES.has(agent.status || "")) {
-        const result = await apiRequest<{ status?: string; reason?: string }>(
-          "/api/rpc",
-          {
-            method: "turn/settings/update",
-            params: { ...settings, turnId: agent.turnId },
-          },
-          { target: targetSource }
-        );
-        if (result?.status === "rejected") {
-          throw new Error(result.reason || t("status.failed"));
-        }
-        if (result?.status === "applied") {
-          feedback = t("monitor.appliedLiveStep");
-        }
+  const handleCancelRun = useCallback(
+    async (run: V1Run) => {
+      if (cancellingRunIds[run.id] || run.cancel_requested) return;
+      setCancellingRunIds((prev) => ({ ...prev, [run.id]: true }));
+      try {
+        await v1Api.cancelRun(run.id);
+        onNotify?.(t("monitor.interruptRequested"), "info");
+        await handleRefreshAll();
+      } catch (err) {
+        onNotify?.(formatError(err), "error");
+      } finally {
+        setCancellingRunIds((prev) => {
+          const next = { ...prev };
+          delete next[run.id];
+          return next;
+        });
       }
+    },
+    [cancellingRunIds, handleRefreshAll, onNotify, t]
+  );
 
-      setDrafts((prev) => {
-        const next = { ...prev };
-        delete next[agent.threadId];
-        return next;
-      });
-      notifyRef.current?.(feedback, "success");
-      void fetchState({ forceQueue: true });
-    } catch (error) {
-      notifyRef.current?.(
-        error instanceof Error ? error.message : String(error),
-        "error"
-      );
-    } finally {
-      setApplyingIds((prev) => {
-        const next = { ...prev };
-        delete next[agent.threadId];
-        return next;
-      });
-    }
-  };
+  /* ---------------------------------------------------------------------- */
+  /* Task Controls: Load Detail/Evidence, Follow-Up & Review Complete       */
+  /* ---------------------------------------------------------------------- */
 
-  const handleInterruptAgent = async (agent: MergedMonitorAgent) => {
-    if (!agent.turnId || interruptingIds[agent.threadId]) return;
-    const targetSource = source;
-    setInterruptingIds((prev) => ({ ...prev, [agent.threadId]: true }));
+  const loadTaskDetail = useCallback(async (taskId: string) => {
+    setTaskDetailLoading((prev) => ({ ...prev, [taskId]: true }));
+    setTaskDetailError((prev) => {
+      const next = { ...prev };
+      delete next[taskId];
+      return next;
+    });
     try {
-      await apiRequest(
-        "/api/rpc",
-        {
-          method: "turn/interrupt",
-          params: { threadId: agent.threadId, turnId: agent.turnId },
-        },
-        { target: targetSource }
-      );
-      notifyRef.current?.(t("monitor.interruptRequested"), "info");
-      void fetchState({ forceQueue: true });
-    } catch (error) {
-      notifyRef.current?.(
-        error instanceof Error ? error.message : String(error),
-        "error"
-      );
+      const detail = await v1Api.getTaskDetail(taskId);
+      setTaskDetails((prev) => ({ ...prev, [taskId]: detail }));
+    } catch (err) {
+      setTaskDetailError((prev) => ({ ...prev, [taskId]: formatError(err) }));
     } finally {
-      setInterruptingIds((prev) => {
+      setTaskDetailLoading((prev) => {
         const next = { ...prev };
-        delete next[agent.threadId];
+        delete next[taskId];
         return next;
       });
     }
-  };
+  }, []);
 
-  const handleCopyText = async (value: string, key: string) => {
+  const handleToggleTaskExpand = useCallback(
+    (taskId: string) => {
+      setExpandedTasks((prev) => {
+        const nextOpen = !prev[taskId];
+        if (nextOpen) {
+          void loadTaskDetail(taskId);
+        }
+        return { ...prev, [taskId]: nextOpen };
+      });
+    },
+    [loadTaskDetail]
+  );
+
+  const handleFollowUpTask = useCallback(
+    async (task: V1Task) => {
+      const text = (followUpTextMap[task.id] || "").trim();
+      if (!text || followUpSending[task.id]) return;
+      setFollowUpSending((prev) => ({ ...prev, [task.id]: true }));
+      try {
+        await v1Api.followUpTask(task.id, {
+          request_id: makeRequestId(),
+          input: { text, files: [] },
+        });
+        setFollowUpTextMap((prev) => ({ ...prev, [task.id]: "" }));
+        onNotify?.(t("v1.taskFollowUp"), "success");
+        await Promise.allSettled([handleRefreshAll(), loadTaskDetail(task.id)]);
+      } catch (err) {
+        onNotify?.(formatError(err), "error");
+      } finally {
+        setFollowUpSending((prev) => {
+          const next = { ...prev };
+          delete next[task.id];
+          return next;
+        });
+      }
+    },
+    [followUpSending, followUpTextMap, handleRefreshAll, loadTaskDetail, onNotify, t]
+  );
+
+  const handleReviewTaskComplete = useCallback(
+    async (task: V1Task) => {
+      if (!task.active_run_id || reviewSending[task.id]) return;
+      const note = (reviewNoteMap[task.id] || "").trim();
+      setReviewSending((prev) => ({ ...prev, [task.id]: true }));
+      try {
+        await v1Api.reviewTask(task.id, task.active_run_id, note);
+        setReviewNoteMap((prev) => ({ ...prev, [task.id]: "" }));
+        onNotify?.(t("v1.taskReviewComplete"), "success");
+        await Promise.allSettled([handleRefreshAll(), loadTaskDetail(task.id)]);
+      } catch (err) {
+        onNotify?.(formatError(err), "error");
+      } finally {
+        setReviewSending((prev) => {
+          const next = { ...prev };
+          delete next[task.id];
+          return next;
+        });
+      }
+    },
+    [handleRefreshAll, loadTaskDetail, onNotify, reviewNoteMap, reviewSending, t]
+  );
+
+  const handleCopyText = useCallback(async (value: string, key: string) => {
     try {
       await navigator.clipboard.writeText(value);
       setCopiedKey(key);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
         setCopiedKey((curr) => (curr === key ? null : curr));
       }, 1500);
     } catch {
       // ignore clipboard errors
     }
-  };
+  }, []);
 
-  const healthTone: StatusTone = pollError
-    ? "error"
-    : !state
-      ? "warn"
-      : state.status === "running"
-        ? "done"
-        : state.status === "starting" || state.status === "recovering"
-          ? "warn"
-          : "error";
-
-  const healthText = pollError
-    ? t("app.backendOffline")
-    : !state
-      ? t("app.loading")
-      : state.error
-        ? state.error
-        : translateStatus(state.status, "status.unknown", t);
-
-  const listSeparator = locale === "zh-CN" ? "、" : ", ";
+  const healthTone: StatusTone = fetchError ? "error" : "done";
+  const healthText = fetchError ? t("app.backendOffline") : t("v1.backendReady");
   const tabIndex = tab === "agents" ? 0 : 1;
 
-  const renderAgentRow = (agent: MergedMonitorAgent) => {
-    const tone = statusTone(agent.status);
-    const statusText = translateStatus(agent.status, "status.idle", t);
-    const matchedSession =
-      source === "coordinator"
-        ? sessionByThreadId.get(agent.threadId) || null
-        : null;
-    const title =
-      agent.name ||
-      matchedSession?.title ||
-      agent.agentPath ||
-      agent.threadId.slice(0, 12);
-    const { selectedModelId, selectedEffort, efforts, isDirty } =
-      resolveAgentSelection(agent);
-    const hasSelectedInList = visibleModels.some(
-      (m) => modelIdentifier(m) === selectedModelId
-    );
-    const canInterrupt =
-      Boolean(agent.turnId) &&
-      (LIVE_TURN_STATUSES.has(agent.status || "") ||
-        agent.turnStatus === "inProgress");
-    const isApplying = Boolean(applyingIds[agent.threadId]);
-    const isStopping = Boolean(interruptingIds[agent.threadId]);
-    const showSilent =
-      !agent.stalled &&
-      isAgentActive(agent) &&
-      typeof agent.silentSeconds === "number" &&
-      agent.silentSeconds >= 10;
-
-    const canOpenCoordinatorSession = Boolean(
-      source === "coordinator" && matchedSession && onSelectSession
-    );
-    const canOpenCodexThread = Boolean(
-      source === "runtime" && onOpenCodexThread
-    );
+  const renderRunRow = (run: V1Run) => {
+    const tone = runStateTone(run.state);
+    const active = isActiveRunState(run.state);
+    const chatTitle = resolveChatTitle(run.chat_id);
+    const { selectedModelId, selectedEffort, efforts, isDirty } = resolveRunDraft(run);
+    const hasSelectedInList = models.some((m) => m.id === selectedModelId);
+    const isApplying = Boolean(applyingRunIds[run.id]);
+    const isCancelling = Boolean(cancellingRunIds[run.id] || run.cancel_requested);
 
     return (
-      <div
-        key={agent.threadId}
-        className="cy-mp-thread-row"
-        data-tone={tone}
-      >
+      <div key={run.id} className="cy-mp-thread-row" data-tone={tone}>
         <div className="cy-mp-thread-identity">
           <div className="cy-mp-thread-name-row">
             <span className="cy-status-dot" data-tone={tone} />
-            <span className="cy-mp-thread-name" title={agent.threadId}>
-              {title}
+            <span className="cy-mp-thread-name" title={`${chatTitle} (${run.id})`}>
+              {chatTitle}
             </span>
-            {agent.agentRole && (
-              <span className="cy-mp-role-badge">{agent.agentRole}</span>
-            )}
-            {canOpenCoordinatorSession && matchedSession && (
-              <button
-                type="button"
-                className="cy-icon-btn"
-                title={t("command.groupSessions")}
-                aria-label={t("command.groupSessions")}
-                onClick={() => onSelectSession?.(matchedSession.id)}
-              >
-                <IconExternalLink size={13} />
-              </button>
-            )}
-            {canOpenCodexThread && (
-              <button
-                type="button"
-                className="cy-icon-btn"
-                title={t("monitor.openInCodex")}
-                aria-label={t("monitor.openInCodex")}
-                onClick={() => onOpenCodexThread?.(agent.threadId)}
-              >
-                <IconExternalLink size={13} />
-              </button>
-            )}
+            <span className="cy-tag cy-mono">{run.id.slice(0, 8)}</span>
+            {run.task_id ? (
+              <span className="cy-tag cy-mono" data-tone="accent" title={run.task_id}>
+                task:{run.task_id.slice(0, 8)}
+              </span>
+            ) : null}
           </div>
 
-          {(agent.cwd || agent.agentPath) && (
-            <div
-              className="cy-mp-cwd-row cy-mono"
-              title={agent.cwd || agent.agentPath || undefined}
-            >
-              <IconFolder size={12} />
-              <span className="cy-mp-cwd-text">
-                {agent.cwd || agent.agentPath}
+          <div className="cy-mp-cwd-row">
+            <span className="cy-tag cy-tabular">
+              {run.steps} / {run.max_steps}
+            </span>
+            <span className="cy-tag" data-tone="mint">
+              <IconCpu size={10} />
+              <span>{resolveModelLabel(run.model_id)}</span>
+            </span>
+            {run.effort ? (
+              <span className="cy-tag" data-tone="accent">
+                {run.effort}
               </span>
-            </div>
-          )}
+            ) : null}
+          </div>
         </div>
 
         <div className="cy-mp-thread-telemetry">
           <div className="cy-mp-telemetry-pills">
             <span className="cy-pill" data-tone={tone}>
-              {statusText}
+              {runStateLabel(run.state)}
             </span>
-
-            {agent.stalled && (
-              <span
-                className="cy-mp-silent-badge is-stalled cy-tabular"
-                title={t("activity.stalled", {
-                  seconds: agent.silentSeconds || 60,
-                })}
-              >
-                <IconAlert size={11} />
-                <span>
-                  {t("activity.stalled", {
-                    seconds: agent.silentSeconds || 60,
-                  })}
-                </span>
-              </span>
-            )}
-
-            {showSilent && (
-              <span className="cy-mp-silent-badge cy-tabular">
-                <IconClock size={11} />
-                <span>
-                  {t("activity.thinkingElapsed", {
-                    seconds: agent.silentSeconds,
-                  })}
-                </span>
-              </span>
-            )}
-
-            {agent.updatedAt && !showSilent && !agent.stalled && (
-              <span className="cy-mp-silent-badge cy-tabular">
-                <IconClock size={11} />
-                <span>{formatTimeShort(agent.updatedAt, locale)}</span>
-              </span>
-            )}
+            <span className="cy-mp-silent-badge cy-tabular">
+              <IconClock size={11} />
+              <span>{formatV1Time(run.updated_at || run.created_at, locale)}</span>
+            </span>
           </div>
-
-          {agent.tool && (
-            <div className="cy-monitor-tool-line">
-              <IconActivity size={12} />
-              <span>{t("monitor.recentTool", { tool: agent.tool })}</span>
-            </div>
-          )}
         </div>
 
         <div className="cy-mp-thread-controls">
-          <select
-            className="cy-select cy-monitor-select cy-monitor-model-select"
-            aria-label={t("inspector.modelLabel")}
-            value={selectedModelId}
-            disabled={visibleModels.length === 0 && !selectedModelId}
-            onChange={(e) => handleModelChange(agent, e.target.value)}
-          >
-            {selectedModelId && !hasSelectedInList && (
-              <option value={selectedModelId}>{selectedModelId}</option>
-            )}
-            {visibleModels.map((item) => {
-              const id = modelIdentifier(item);
-              return (
-                <option key={id} value={id}>
-                  {item.displayName || id}
-                </option>
-              );
-            })}
-          </select>
+          {active ? (
+            <>
+              <select
+                className="cy-select cy-monitor-select cy-monitor-model-select"
+                aria-label={t("inspector.modelLabel")}
+                value={selectedModelId}
+                disabled={models.length === 0 && !selectedModelId}
+                onChange={(e) => handleRunModelChange(run, e.target.value)}
+              >
+                {selectedModelId && !hasSelectedInList ? (
+                  <option value={selectedModelId}>{selectedModelId}</option>
+                ) : null}
+                {models.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    {item.spec.name || item.spec.model}
+                  </option>
+                ))}
+              </select>
 
-          <select
-            className="cy-select cy-monitor-select cy-monitor-effort-select"
-            aria-label={t("inspector.effortLabel")}
-            value={selectedEffort}
-            onChange={(e) => handleEffortChange(agent, e.target.value)}
-          >
-            <option value="">{t("monitor.inheritEffort")}</option>
-            {efforts.map((effortValue) => (
-              <option key={effortValue} value={effortValue}>
-                {effortValue}
-              </option>
-            ))}
-          </select>
+              <select
+                className="cy-select cy-monitor-select cy-monitor-effort-select"
+                aria-label={t("inspector.effortLabel")}
+                value={selectedEffort}
+                onChange={(e) => handleRunEffortChange(run, e.target.value)}
+              >
+                <option value="">{t("monitor.inheritEffort")}</option>
+                {efforts.map((eff) => (
+                  <option key={eff} value={eff}>
+                    {eff}
+                  </option>
+                ))}
+              </select>
 
-          <button
-            type="button"
-            className={cn(
-              "cy-btn cy-btn-sm",
-              isDirty ? "cy-btn-primary" : ""
-            )}
-            disabled={isApplying || !selectedModelId}
-            onClick={() => void handleApplyAgent(agent)}
-          >
-            <IconCheck size={12} />
-            <span>{t("monitor.applySettings")}</span>
-          </button>
+              <button
+                type="button"
+                className={cn("cy-btn cy-btn-sm", isDirty ? "cy-btn-primary" : "")}
+                disabled={isApplying || !selectedModelId}
+                onClick={() => void handleApplyRunModel(run)}
+              >
+                <IconCheck size={12} />
+                <span>{t("monitor.applySettings")}</span>
+              </button>
 
-          {canInterrupt && (
+              <button
+                type="button"
+                className="cy-btn cy-btn-danger cy-btn-sm"
+                disabled={isCancelling}
+                onClick={() => void handleCancelRun(run)}
+              >
+                <IconStop size={12} />
+                <span>
+                  {isCancelling ? t("v1.cancellingRun") : t("v1.cancelRun")}
+                </span>
+              </button>
+            </>
+          ) : null}
+
+          {canNavigateChat ? (
             <button
               type="button"
-              className="cy-btn cy-btn-danger cy-btn-sm"
-              disabled={isStopping}
-              onClick={() => void handleInterruptAgent(agent)}
+              className="cy-btn cy-btn-sm"
+              onClick={() => openChatTarget(run.chat_id)}
             >
-              <IconStop size={12} />
-              <span>{t("inspector.interruptAgent")}</span>
+              <IconExternalLink size={12} />
+              <span>{t("v1.taskOpenChat")}</span>
             </button>
-          )}
+          ) : null}
         </div>
 
-        {agent.error && (
+        {run.error ? (
           <div
             className="cy-alert cy-monitor-card-error cy-mp-thread-error-span"
             role="alert"
           >
             <span className="cy-agent-error-inner">
               <IconAlert size={13} />
-              <span>{agent.error}</span>
+              <span>{run.error}</span>
             </span>
           </div>
-        )}
+        ) : null}
       </div>
     );
   };
 
-  const renderTaskCard = (task: AgentTask) => {
-    const tone = statusTone(task.state);
-    const stateLabel = translateStatus(task.state, "status.unknown", t);
+  const renderTaskCard = (task: V1Task) => {
+    const tone = taskStateTone(task.state);
     const isOpen = Boolean(expandedTasks[task.id]);
-    const ownerDisplay = task.owner
-      ? agentNameById.get(task.owner) || task.owner
-      : null;
-    const depNames = (task.depends_on || []).map(
-      (id) => taskTitleById.get(id) || id.slice(0, 8)
-    );
-    const detailId = `cy-mp-task-${task.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const detail = taskDetails[task.id];
+    const isLoadingDetail = Boolean(taskDetailLoading[task.id]);
+    const detailErr = taskDetailError[task.id];
+    const detailId = `cy-mp-v1-task-${task.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    const canReview = task.state === "review" && Boolean(task.active_run_id);
+    const canFollowUp = task.state !== "completed" && task.state !== "cancelled";
 
     return (
       <article
@@ -996,50 +762,73 @@ export function MonitorPage({
           <div className="cy-monitor-card-identity">
             <span className="cy-status-dot" data-tone={tone} />
             <h4 className="cy-monitor-card-title">
-              {task.title || t("inspector.unnamedTask")}
+              {task.spec.title || t("inspector.unnamedTask")}
             </h4>
           </div>
-          <span className="cy-pill" data-tone={tone}>
-            {stateLabel}
-          </span>
+          <div className="cy-v1-task-head-right">
+            <span className="cy-pill" data-tone={tone}>
+              {taskStateLabel(task.state)}
+            </span>
+            {canNavigateChat ? (
+              <button
+                type="button"
+                className="cy-btn cy-btn-sm"
+                onClick={() =>
+                  openChatTarget(
+                    task.target_chat_id,
+                    task.result_message_seq ?? undefined
+                  )
+                }
+              >
+                <IconExternalLink size={12} />
+                <span>{t("v1.taskOpenChat")}</span>
+              </button>
+            ) : null}
+          </div>
         </div>
 
-        {(ownerDisplay || depNames.length > 0 || task.cwd) && (
-          <div className="cy-monitor-task-meta">
-            {ownerDisplay && (
-              <span
-                className="cy-monitor-task-chip"
-                title={task.owner || undefined}
-              >
-                {t("monitor.ownerLabel", { owner: ownerDisplay })}
+        {/* Metadata Chips */}
+        <div className="cy-monitor-task-meta">
+          {task.blocked_dependencies > 0 ? (
+            <span className="cy-tag" data-tone="warn">
+              <IconAlert size={10} />
+              <span>
+                {t("v1.taskBlockedDeps", { count: task.blocked_dependencies })}
               </span>
-            )}
-            {depNames.length > 0 && (
-              <span className="cy-monitor-task-chip">
-                {t("inspector.dependsOn", {
-                  names: depNames.join(listSeparator),
-                })}
+            </span>
+          ) : null}
+          {task.run_state ? (
+            <span className="cy-tag" data-tone={runStateTone(task.run_state)}>
+              {runStateLabel(task.run_state)}
+            </span>
+          ) : null}
+          {task.run_model_id ? (
+            <span className="cy-tag" data-tone="mint">
+              <IconCpu size={10} />
+              <span>
+                {resolveModelLabel(task.run_model_id)}
+                {task.run_effort ? ` · ${task.run_effort}` : ""}
               </span>
-            )}
-            {task.cwd && (
-              <span
-                className="cy-monitor-task-chip cy-mono"
-                title={task.cwd}
-              >
-                {task.cwd}
-              </span>
-            )}
-          </div>
-        )}
+            </span>
+          ) : null}
+          {task.spec.role_id ? (
+            <span className="cy-tag cy-mono" data-tone="accent">
+              role:{task.spec.role_id}
+            </span>
+          ) : null}
+          {(task.spec.required_capabilities || []).map((cap) => (
+            <span key={cap} className="cy-tag cy-mono">
+              {cap}
+            </span>
+          ))}
+        </div>
 
         <button
           type="button"
           className="cy-monitor-details-trigger"
           aria-expanded={isOpen}
           aria-controls={detailId}
-          onClick={() =>
-            setExpandedTasks((prev) => ({ ...prev, [task.id]: !prev[task.id] }))
-          }
+          onClick={() => handleToggleTaskExpand(task.id)}
         >
           <IconChevronDown size={13} className="cy-monitor-details-chevron" />
           <span>{t("monitor.inspectDetails")}</span>
@@ -1053,91 +842,275 @@ export function MonitorPage({
         >
           <div className="cy-accordion-inner">
             <div className="cy-monitor-task-details">
+              {/* Task Brief */}
               <div className="cy-task-field">
-                <div className="cy-field-label">
-                  {t("inspector.taskInstructions")}
-                </div>
+                <div className="cy-field-label">{t("inspector.taskInstructions")}</div>
                 <pre className="cy-monitor-pre">
-                  {task.instructions?.trim() || t("inspector.notRecorded")}
+                  {task.spec.brief?.trim() || t("inspector.notRecorded")}
                 </pre>
               </div>
 
-              {task.checks && task.checks.length > 0 && (
+              {task.result_excerpt ? (
                 <div className="cy-task-field">
-                  <div className="cy-field-label">
-                    {t("inspector.taskChecks")}
-                  </div>
-                  <pre className="cy-monitor-pre cy-mono">
-                    {task.checks.join("\n")}
-                  </pre>
+                  <div className="cy-field-label">{t("inspector.taskResult")}</div>
+                  <pre className="cy-monitor-pre">{task.result_excerpt}</pre>
                 </div>
-              )}
+              ) : null}
 
-              {task.result && task.result.trim() && (
-                <div className="cy-task-field">
-                  <div className="cy-field-label">
-                    {t("inspector.taskResult")}
-                  </div>
-                  <pre className="cy-monitor-pre">{task.result}</pre>
+              {/* Task Evidence loaded from GET /tasks/{id} */}
+              {isLoadingDetail && !detail ? (
+                <div className="cy-skeleton-stack">
+                  <div className="cy-skeleton" style={{ height: 26, borderRadius: 6 }} />
+                  <div className="cy-skeleton" style={{ height: 26, borderRadius: 6 }} />
                 </div>
-              )}
+              ) : null}
 
-              {task.outputs && task.outputs.length > 0 && (
-                <div className="cy-task-field">
-                  <div className="cy-field-label">
-                    {t("inspector.taskDeliverables")}
-                  </div>
-                  <div className="cy-monitor-output-list">
-                    {task.outputs.map((output) => {
-                      const shaKey = `sha:${output.sha1}`;
-                      const isCopied = copiedKey === shaKey;
-                      const sizeStr = formatBytes(output.bytes);
-                      return (
-                        <div
-                          key={`${output.path}:${output.sha1}`}
-                          className="cy-monitor-output-item"
-                        >
-                          <div className="cy-monitor-output-head">
-                            <span className="cy-monitor-output-path cy-mono">
-                              {output.path}
-                            </span>
-                            {sizeStr && (
-                              <span className="cy-monitor-output-size cy-tabular">
-                                {sizeStr}
-                              </span>
-                            )}
-                          </div>
-                          <div className="cy-monitor-output-hash-row">
-                            <code className="cy-monitor-output-sha cy-mono">
-                              SHA-1 {output.sha1}
-                            </code>
-                            <button
-                              type="button"
-                              className="cy-icon-btn cy-monitor-copy-btn"
-                              tabIndex={isOpen ? 0 : -1}
-                              title={
-                                isCopied ? t("app.copied") : t("app.copy")
-                              }
-                              aria-label={
-                                isCopied ? t("app.copied") : t("app.copy")
-                              }
-                              onClick={() =>
-                                void handleCopyText(output.sha1, shaKey)
-                              }
+              {detailErr ? (
+                <div className="cy-alert" role="alert">
+                  <span className="cy-alert-inline">
+                    <IconAlert size={13} />
+                    <span>{detailErr}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-sm"
+                    onClick={() => void loadTaskDetail(task.id)}
+                  >
+                    {t("app.retry")}
+                  </button>
+                </div>
+              ) : null}
+
+              {detail?.evidence ? (
+                <div className="cy-v1-evidence-stack">
+                  {/* Missing Checks & Missing Artifacts */}
+                  {detail.evidence.missing_checks.length > 0 ? (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">{t("v1.taskMissingChecks")}</div>
+                      <div className="cy-v1-env-list">
+                        {detail.evidence.missing_checks.map((chk, idx) => (
+                          <span key={`${chk}-${idx}`} className="cy-tag cy-mono" data-tone="warn">
+                            <IconAlert size={10} />
+                            <span>{chk}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {detail.evidence.missing_artifacts.length > 0 ? (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">{t("v1.taskMissingArtifacts")}</div>
+                      <div className="cy-v1-env-list">
+                        {detail.evidence.missing_artifacts.map((art, idx) => (
+                          <span key={`${art}-${idx}`} className="cy-tag cy-mono" data-tone="warn">
+                            <IconFile size={10} />
+                            <span>{art}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* Command Evidence */}
+                  {detail.evidence.command_results.length > 0 ? (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">{t("v1.taskEvidenceCommands")}</div>
+                      <div className="cy-v1-evidence-list">
+                        {detail.evidence.command_results.map((cmd, idx) => {
+                          const ok = cmd.exit_code === 0 && !cmd.outcome_unknown && !cmd.error;
+                          const cmdTone: StatusTone = ok
+                            ? "done"
+                            : cmd.outcome_unknown
+                              ? "warn"
+                              : "error";
+                          return (
+                            <div
+                              key={`${cmd.call_id}-${idx}`}
+                              className="cy-v1-evidence-cmd-item"
                             >
-                              {isCopied ? (
-                                <IconCheck size={12} />
-                              ) : (
-                                <IconCopy size={12} />
-                              )}
-                            </button>
+                              <div className="cy-v1-evidence-cmd-head">
+                                <span className="cy-mono cy-v1-evidence-cmd-text">
+                                  <IconTerminal size={11} />
+                                  <span>{cmd.command}</span>
+                                </span>
+                                <span className="cy-tag cy-tabular" data-tone={cmdTone}>
+                                  {cmd.exit_code !== null && cmd.exit_code !== undefined
+                                    ? t("codex.exitCode", { code: cmd.exit_code })
+                                    : t("status.unknown")}
+                                </span>
+                              </div>
+                              {cmd.error ? (
+                                <p className="cy-v1-evidence-err">{cmd.error}</p>
+                              ) : null}
+                              {cmd.stdout ? (
+                                <pre className="cy-v1-evidence-out">{cmd.stdout}</pre>
+                              ) : null}
+                              {cmd.stderr ? (
+                                <pre className="cy-v1-evidence-out is-stderr">
+                                  {cmd.stderr}
+                                </pre>
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* Published Artifacts */}
+                  {detail.evidence.artifacts.length > 0 ? (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">{t("v1.taskEvidenceArtifacts")}</div>
+                      <div className="cy-monitor-output-list">
+                        {detail.evidence.artifacts.map((art) => {
+                          const shaKey = `sha256:${art.id}`;
+                          const isCopied = copiedKey === shaKey;
+                          return (
+                            <div key={art.id} className="cy-monitor-output-item">
+                              <div className="cy-monitor-output-head">
+                                <span className="cy-monitor-output-path cy-mono">
+                                  {art.path}
+                                </span>
+                              </div>
+                              <div className="cy-monitor-output-hash-row">
+                                <code className="cy-monitor-output-sha cy-mono">
+                                  SHA-256 {art.sha256}
+                                </code>
+                                <button
+                                  type="button"
+                                  className="cy-icon-btn cy-monitor-copy-btn"
+                                  title={isCopied ? t("app.copied") : t("app.copy")}
+                                  aria-label={isCopied ? t("app.copied") : t("app.copy")}
+                                  onClick={() => void handleCopyText(art.sha256, shaKey)}
+                                >
+                                  {isCopied ? (
+                                    <IconCheck size={12} />
+                                  ) : (
+                                    <IconCopy size={12} />
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {/* Prerequisites */}
+                  {detail.evidence.prerequisites.length > 0 ? (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">{t("v1.taskEvidencePrereqs")}</div>
+                      <div className="cy-v1-evidence-list">
+                        {detail.evidence.prerequisites.map((pre) => (
+                          <div key={pre.id} className="cy-v1-prereq-row">
+                            <span className="cy-truncate">{pre.title || pre.id}</span>
+                            <div className="cy-v1-env-list">
+                              <span
+                                className="cy-tag"
+                                data-tone={taskStateTone(pre.state)}
+                              >
+                                {taskStateLabel(pre.state)}
+                              </span>
+                              {pre.run_state ? (
+                                <span
+                                  className="cy-tag"
+                                  data-tone={runStateTone(pre.run_state)}
+                                >
+                                  {runStateLabel(pre.run_state)}
+                                </span>
+                              ) : null}
+                            </div>
                           </div>
-                        </div>
-                      );
-                    })}
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+
+              {/* Quick Follow-Up Bar */}
+              {canFollowUp ? (
+                <div className="cy-v1-task-action-box">
+                  <div className="cy-field-label">{t("v1.taskFollowUp")}</div>
+                  <div className="cy-v1-task-action-row">
+                    <input
+                      type="text"
+                      className="cy-input"
+                      value={followUpTextMap[task.id] || ""}
+                      onChange={(e) =>
+                        setFollowUpTextMap((prev) => ({
+                          ...prev,
+                          [task.id]: e.target.value,
+                        }))
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          void handleFollowUpTask(task);
+                        }
+                      }}
+                      placeholder={t("v1.taskFollowUpPlaceholder")}
+                      aria-label={t("v1.taskFollowUp")}
+                    />
+                    <button
+                      type="button"
+                      className="cy-btn cy-btn-primary cy-btn-sm"
+                      disabled={
+                        Boolean(followUpSending[task.id]) ||
+                        !(followUpTextMap[task.id] || "").trim()
+                      }
+                      onClick={() => void handleFollowUpTask(task)}
+                    >
+                      {followUpSending[task.id] ? (
+                        <IconRefresh size={12} className="cy-spin" />
+                      ) : (
+                        <IconSend size={12} />
+                      )}
+                      <span>{t("v1.taskFollowUpSend")}</span>
+                    </button>
                   </div>
                 </div>
-              )}
+              ) : null}
+
+              {/* Review & Complete Action (state === "review" && active_run_id) */}
+              {canReview ? (
+                <div className="cy-v1-task-action-box is-review">
+                  <div className="cy-field-label">
+                    <IconShield size={12} />
+                    <span>{t("v1.taskReviewTitle")}</span>
+                  </div>
+                  <div className="cy-v1-task-action-row">
+                    <input
+                      type="text"
+                      className="cy-input"
+                      value={reviewNoteMap[task.id] || ""}
+                      onChange={(e) =>
+                        setReviewNoteMap((prev) => ({
+                          ...prev,
+                          [task.id]: e.target.value,
+                        }))
+                      }
+                      placeholder={t("v1.taskReviewNotePlaceholder")}
+                      aria-label={t("v1.taskReviewTitle")}
+                    />
+                    <button
+                      type="button"
+                      className="cy-btn cy-btn-mint cy-btn-sm"
+                      disabled={Boolean(reviewSending[task.id])}
+                      onClick={() => void handleReviewTaskComplete(task)}
+                    >
+                      {reviewSending[task.id] ? (
+                        <IconRefresh size={12} className="cy-spin" />
+                      ) : (
+                        <IconCheck size={12} />
+                      )}
+                      <span>{t("v1.taskReviewComplete")}</span>
+                    </button>
+                  </div>
+                </div>
+              ) : null}
             </div>
           </div>
         </div>
@@ -1161,69 +1134,18 @@ export function MonitorPage({
           </div>
 
           <div className="cy-mp-header-right">
-            {/* 2-Pill Runtime Source Switcher */}
-            <div
-              className="cy-mp-source-switch"
-              role="group"
-              aria-label={t("monitor.title")}
-            >
-              <button
-                type="button"
-                className={cn(
-                  "cy-mp-source-pill",
-                  source === "coordinator" && "is-active"
-                )}
-                aria-pressed={source === "coordinator"}
-                onClick={() => handleChangeSource("coordinator")}
-              >
-                <span className="cy-mp-source-dot" aria-hidden="true" />
-                <span>{t("monitor.sourceCoordinator")}</span>
-              </button>
-              <button
-                type="button"
-                className={cn(
-                  "cy-mp-source-pill",
-                  source === "runtime" && "is-active"
-                )}
-                aria-pressed={source === "runtime"}
-                onClick={() => handleChangeSource("runtime")}
-              >
-                <span className="cy-mp-source-dot" aria-hidden="true" />
-                <span>{t("monitor.sourceNative")}</span>
-              </button>
-            </div>
-
             <div className="cy-monitor-header-actions">
               <button
                 type="button"
                 className="cy-btn cy-btn-sm"
                 disabled={refreshing}
-                onClick={() =>
-                  void fetchState({ forceQueue: true, manual: true })
-                }
+                onClick={() => void handleRefreshAll()}
               >
                 <IconRefresh
                   size={13}
                   className={refreshing ? "cy-spin" : undefined}
                 />
                 <span>{t("agentsPage.refresh")}</span>
-              </button>
-
-              <button
-                type="button"
-                className="cy-btn cy-btn-sm"
-                disabled={rebuilding}
-                onClick={() => void handleRebuildBackend()}
-              >
-                <IconRefresh
-                  size={13}
-                  className={rebuilding ? "cy-spin" : undefined}
-                />
-                <span>
-                  {rebuilding
-                    ? t("monitor.rebuilding")
-                    : t("monitor.rebuildBackend")}
-                </span>
               </button>
             </div>
           </div>
@@ -1235,87 +1157,40 @@ export function MonitorPage({
             <span>{healthText}</span>
           </span>
 
-          {state?.pid != null && (
-            <span className="cy-mp-meta-chip cy-mono cy-tabular">
-              {t("monitor.pid", { pid: state.pid })}
-            </span>
-          )}
-
-          {state?.run_id && (
-            <button
-              type="button"
-              className="cy-mp-meta-chip is-clickable cy-mono"
-              title={`${state.run_id} · ${t("app.copy")}`}
-              aria-label={t("app.copy")}
-              onClick={() => void handleCopyText(state.run_id!, "run_id")}
-            >
-              <IconZap size={11} />
-              <span>
-                {copiedKey === "run_id"
-                  ? t("app.copied")
-                  : state.run_id.slice(0, 10)}
-              </span>
-            </button>
-          )}
-
-          <span className="cy-mp-meta-chip cy-tabular">
-            {t("monitor.restarts", { count: state?.restarts ?? 0 })}
-          </span>
-
-          {lastUpdatedSec !== null && (
+          {lastUpdatedMs !== null ? (
             <span className="cy-mp-meta-chip cy-tabular">
               <IconClock size={11} />
-              <span>{formatTimeShort(lastUpdatedSec, locale)}</span>
+              <span>{formatV1Time(lastUpdatedMs, locale)}</span>
             </span>
-          )}
+          ) : null}
         </div>
       </header>
 
       {/* Main Scrollable Monitor Dashboard */}
       <div className="cy-mp-body">
         <div className="cy-mp-inner">
-          {pollError && (
+          {fetchError ? (
             <div className="cy-alert" role="alert">
               <span className="cy-agent-error-inner">
                 <IconAlert size={14} />
-                <span>{pollError}</span>
+                <span>{fetchError}</span>
               </span>
             </div>
-          )}
+          ) : null}
 
           {/* KPI Summary Cards */}
-          <section
-            className="cy-mp-kpi-grid"
-            aria-label={t("monitor.title")}
-          >
+          <section className="cy-mp-kpi-grid" aria-label={t("monitor.title")}>
             <button
               type="button"
-              className={cn(
-                "cy-mp-kpi-card",
-                activeAgentsCount > 0 && "is-live"
-              )}
+              className={cn("cy-mp-kpi-card", activeRunsCount > 0 && "is-live")}
               onClick={() => setTab("agents")}
             >
               <div className="cy-mp-kpi-head">
-                <span>{t("inspector.agentsRunning")}</span>
+                <span>{t("v1.agentsActiveGroup")}</span>
                 <IconActivity size={14} />
               </div>
               <div className="cy-mp-kpi-num-row">
-                <span className="cy-mp-kpi-num cy-tabular">
-                  {activeAgentsCount}
-                </span>
-                {stalledAgents.length > 0 && (
-                  <span
-                    className="cy-pill"
-                    data-tone="warn"
-                    title={t("activity.stalled", {
-                      seconds: maxStalledSeconds || 60,
-                    })}
-                  >
-                    <IconAlert size={10.5} />
-                    <span>{stalledAgents.length}</span>
-                  </span>
-                )}
+                <span className="cy-mp-kpi-num cy-tabular">{activeRunsCount}</span>
               </div>
             </button>
 
@@ -1329,14 +1204,12 @@ export function MonitorPage({
                 <IconBot size={14} />
               </div>
               <div className="cy-mp-kpi-num-row">
-                <span className="cy-mp-kpi-num cy-tabular">
-                  {mergedAgents.length}
-                </span>
-                {endedAgentsCount > 0 && (
+                <span className="cy-mp-kpi-num cy-tabular">{runs.length}</span>
+                {finishedRunsCount > 0 ? (
                   <span className="cy-mp-kpi-sub cy-tabular">
-                    {`${endedAgentsCount} ${t("inspector.agentsEnded")}`}
+                    {`${finishedRunsCount} ${t("inspector.agentsEnded")}`}
                   </span>
-                )}
+                ) : null}
               </div>
             </button>
 
@@ -1350,9 +1223,7 @@ export function MonitorPage({
                 <IconLayers size={14} />
               </div>
               <div className="cy-mp-kpi-num-row">
-                <span className="cy-mp-kpi-num cy-tabular">
-                  {activeTasksCount}
-                </span>
+                <span className="cy-mp-kpi-num cy-tabular">{openTasksCount}</span>
                 <span className="cy-mp-kpi-sub cy-tabular">
                   {`/ ${tasks.length} (${completedTasksCount} ${t("status.completed")})`}
                 </span>
@@ -1369,16 +1240,12 @@ export function MonitorPage({
                 <IconCpu size={14} />
               </div>
               <div className="cy-mp-kpi-num-row">
-                <span className="cy-mp-kpi-num cy-tabular">
-                  {visibleModels.length}
-                </span>
-                {visibleModels.length > 0 && (
+                <span className="cy-mp-kpi-num cy-tabular">{models.length}</span>
+                {models.length > 0 ? (
                   <span className="cy-mp-kpi-sub cy-tabular">
-                    {t("titlebar.modelsStatusConnected", {
-                      count: visibleModels.length,
-                    })}
+                    {t("titlebar.modelsStatusConnected", { count: models.length })}
                   </span>
-                )}
+                ) : null}
               </div>
             </button>
           </section>
@@ -1396,34 +1263,24 @@ export function MonitorPage({
                 type="button"
                 role="tab"
                 aria-selected={tab === "agents"}
-                className={cn(
-                  "cy-monitor-tab",
-                  tab === "agents" && "is-active"
-                )}
+                className={cn("cy-monitor-tab", tab === "agents" && "is-active")}
                 onClick={() => setTab("agents")}
               >
                 <IconBot size={13} />
                 <span>{t("monitor.tabAgents")}</span>
-                <span className="cy-monitor-tab-count cy-tabular">
-                  {mergedAgents.length}
-                </span>
+                <span className="cy-monitor-tab-count cy-tabular">{runs.length}</span>
               </button>
 
               <button
                 type="button"
                 role="tab"
                 aria-selected={tab === "tasks"}
-                className={cn(
-                  "cy-monitor-tab",
-                  tab === "tasks" && "is-active"
-                )}
+                className={cn("cy-monitor-tab", tab === "tasks" && "is-active")}
                 onClick={() => setTab("tasks")}
               >
                 <IconLayers size={13} />
                 <span>{t("monitor.tabTasks")}</span>
-                <span className="cy-monitor-tab-count cy-tabular">
-                  {tasks.length}
-                </span>
+                <span className="cy-monitor-tab-count cy-tabular">{tasks.length}</span>
               </button>
             </div>
 
@@ -1437,7 +1294,7 @@ export function MonitorPage({
                 aria-label={t("monitor.filterPlaceholder")}
                 onChange={(e) => setQuery(e.target.value)}
               />
-              {query && (
+              {query ? (
                 <button
                   type="button"
                   className="cy-monitor-search-clear"
@@ -1446,46 +1303,41 @@ export function MonitorPage({
                 >
                   <IconX size={12} />
                 </button>
-              )}
+              ) : null}
             </div>
           </div>
 
-          {/* Active Tab View */}
-          {tab === "agents" &&
-            (filteredAgents.length > 0 ? (
-              <div className="cy-mp-table-wrap">
-                {filteredAgents.map(renderAgentRow)}
-              </div>
+          {/* Active Tab View: Agents / Runs */}
+          {tab === "agents" ? (
+            filteredRuns.length > 0 ? (
+              <div className="cy-mp-table-wrap">{filteredRuns.map(renderRunRow)}</div>
             ) : (
               <div className="cy-monitor-empty">
                 <div className="cy-inspector-empty-icon">
                   <IconBot size={20} />
                 </div>
                 <p className="cy-inspector-empty-text">
-                  {normalizedQuery
-                    ? t("monitor.emptySearch")
-                    : t("monitor.emptyAgents")}
+                  {normalizedQuery ? t("monitor.emptySearch") : t("monitor.emptyAgents")}
                 </p>
               </div>
-            ))}
+            )
+          ) : null}
 
-          {tab === "tasks" &&
-            (filteredTasks.length > 0 ? (
-              <div className="cy-monitor-grid">
-                {filteredTasks.map(renderTaskCard)}
-              </div>
+          {/* Active Tab View: Tasks */}
+          {tab === "tasks" ? (
+            filteredTasks.length > 0 ? (
+              <div className="cy-monitor-grid">{filteredTasks.map(renderTaskCard)}</div>
             ) : (
               <div className="cy-monitor-empty">
                 <div className="cy-inspector-empty-icon">
                   <IconLayers size={20} />
                 </div>
                 <p className="cy-inspector-empty-text">
-                  {normalizedQuery
-                    ? t("monitor.emptySearch")
-                    : t("monitor.emptyTasks")}
+                  {normalizedQuery ? t("monitor.emptySearch") : t("monitor.emptyTasks")}
                 </p>
               </div>
-            ))}
+            )
+          ) : null}
         </div>
       </div>
     </div>

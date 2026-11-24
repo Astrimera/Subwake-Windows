@@ -67,6 +67,10 @@ export interface AttachmentMeta {
   index: number;
   name: string;
   kind: "svg" | "image" | "file";
+  file_id?: string;
+  media_type?: string;
+  bytes?: number;
+  workspace_path?: string | null;
 }
 
 export interface CoordinatorMessage {
@@ -82,12 +86,22 @@ export interface CoordinatorMessage {
   notification_sequence: number;
   prompt_input?: number;
   attachments?: AttachmentMeta[];
+  seq?: number;
+  run_id?: string | null;
+  request_id?: string | null;
+  input_state?: "pending" | "applied" | "closed";
+  tool_name?: string;
+  tool_call_id?: string;
+  tool_output?: unknown;
+  streaming?: boolean;
 }
 
 export interface TaskOutputArtifact {
   path: string;
   bytes: number;
   sha1: string;
+  file_id?: string;
+  sha256?: string;
 }
 
 export interface AgentTask {
@@ -96,7 +110,7 @@ export interface AgentTask {
   title: string;
   instructions: string;
   depends_on: string[];
-  state: "pending" | "ready" | "running" | "completed" | "failed" | "cancelled";
+  state: "pending" | "ready" | "running" | "completed" | "failed" | "cancelled" | "open" | "review";
   owner: string | null;
   lease: string | null;
   run_id: string | null;
@@ -107,6 +121,19 @@ export interface AgentTask {
   updated_at: number;
   cwd: string;
   root_thread_id?: string;
+  source_chat_id?: string;
+  target_chat_id?: string;
+  parent_task_id?: string | null;
+  active_run_id?: string | null;
+  run_state?: V1RunState | null;
+  run_model_id?: string | null;
+  run_effort?: string | null;
+  result_message_seq?: number | null;
+  result_excerpt?: string | null;
+  blocked_dependencies?: number;
+  role_id?: string | null;
+  required_capabilities?: string[];
+  expected_artifacts?: string[];
 }
 
 export interface CoordinatorAgent {
@@ -132,6 +159,11 @@ export interface CoordinatorAgent {
   task_summary?: string;
   reasoning_summary?: string;
   latest_reply?: string;
+  chat_id?: string;
+  run_id?: string;
+  task_id?: string | null;
+  steps?: number;
+  max_steps?: number;
 }
 
 export interface RequestQuestionOption {
@@ -156,6 +188,13 @@ export interface PendingRequest {
     questions?: RequestQuestion[];
     [key: string]: unknown;
   };
+  /** Rust v1 fields */
+  approval_id?: string;
+  run_id?: string;
+  call_id?: string;
+  chat_id?: string;
+  task_id?: string | null;
+  detail?: V1ApprovalDetail;
 }
 
 export interface PendingInboxItem {
@@ -278,7 +317,8 @@ export interface MediaPreview {
 
 export type SvgDocumentRef =
   | { session_id: string; message_id: string; index: number }
-  | { session_id: string; path: string };
+  | { session_id: string; path: string }
+  | { file_id: string; session_id?: string; name?: string; workspace_path?: string | null };
 
 export interface SvgDocumentData {
   path: string;
@@ -1138,6 +1178,549 @@ export interface AddApiAccountInput {
   vision?: boolean;
 }
 
+/* ============================================================================
+ * CodeY Rust Backend v1 Protocol Types (HTTP v1, Schema v3, SSE)
+ * ========================================================================== */
+
+export type V1HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+export interface V1Health {
+  status: "ready" | string;
+  backend: "codey" | string;
+  api_version: number;
+  version: string;
+}
+
+export interface V1Capabilities {
+  api_version: number;
+  backend_version?: string;
+  schema_version?: number;
+  features: string[];
+  mcp_versions: string[];
+}
+
+export interface V1ErrorPayload {
+  error: {
+    code: string;
+    message: string;
+  };
+}
+
+export type V1Decision = "ask" | "allow" | "deny";
+
+export interface V1Permissions {
+  write: V1Decision;
+  shell: V1Decision;
+  mcp: V1Decision;
+}
+
+export interface V1ChatSettings {
+  role_id?: string | null;
+  model_id: string | null;
+  effort: string | null;
+  permissions: V1Permissions;
+  skills: string[];
+  mcp_servers: string[];
+  plugins: string[];
+}
+
+export interface V1Project {
+  id: string;
+  title: string;
+  root: string;
+}
+
+export type V1ChatKind = "top" | "project" | "standalone" | "agent";
+
+export interface V1Chat {
+  id: string;
+  kind: V1ChatKind | string;
+  title: string;
+  project_id: string | null;
+  parent_id: string | null;
+  depth: number;
+  settings: V1ChatSettings;
+  archived: boolean;
+  pinned: boolean;
+  read_seq: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface V1ChatListRow extends V1Chat {
+  unread: number;
+  run_state: V1RunState | null;
+}
+
+export interface V1Input {
+  text: string;
+  files: string[];
+}
+
+export interface V1Call {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+export type V1MessageItem =
+  | { type: "user"; text: string; files: string[] }
+  | { type: "assistant"; text: string; calls: V1Call[]; provider_items?: unknown[] }
+  | { type: "tool"; call_id: string; name: string; output: unknown }
+  | { type: "notice"; text: string };
+
+export interface V1Message {
+  seq: number;
+  chat_id: string;
+  run_id: string | null;
+  item: V1MessageItem;
+  created_at: number;
+}
+
+export interface V1InputReceipt {
+  seq: number;
+  run_id: string;
+  request_id: string;
+  item: V1MessageItem;
+  user_authored: boolean;
+  state: "pending" | "applied" | "closed";
+  message_seq: number | null;
+  created_at: number;
+}
+
+export type V1RunState =
+  | "queued"
+  | "running"
+  | "waiting_approval"
+  | "waiting_workers"
+  | "needs_recovery"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export interface V1Run {
+  seq: number;
+  id: string;
+  chat_id: string;
+  task_id: string | null;
+  state: V1RunState;
+  model_id: string;
+  effort: string | null;
+  steps: number;
+  max_steps: number;
+  answer_ready: boolean;
+  error: string | null;
+  cancel_requested: boolean;
+  started_at: number | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface V1TaskSpec {
+  request_id: string;
+  title: string;
+  brief: string;
+  target_chat_id?: string | null;
+  project_id?: string | null;
+  model_id?: string | null;
+  effort?: string | null;
+  role_id?: string | null;
+  required_capabilities?: string[];
+  checks: string[];
+  artifacts: string[];
+  depends_on: string[];
+}
+
+export type V1TaskState = "open" | "review" | "completed" | "failed" | "cancelled";
+
+export interface V1Task {
+  id: string;
+  source_chat_id: string;
+  target_chat_id: string;
+  parent_task_id: string | null;
+  spec: V1TaskSpec;
+  state: V1TaskState;
+  active_run_id: string | null;
+  run_state: V1RunState | null;
+  run_model_id: string | null;
+  run_effort: string | null;
+  result_message_seq: number | null;
+  result_excerpt: string | null;
+  blocked_dependencies: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface V1TaskCommandEvidence {
+  call_id: string;
+  provider_call_id?: string | null;
+  command: string;
+  exit_code: number | null;
+  error?: string | null;
+  stdout?: string | null;
+  stderr?: string | null;
+  outcome_unknown?: boolean | number | null;
+}
+
+export interface V1TaskPrerequisiteEvidence {
+  id: string;
+  title: string;
+  state: string;
+  run_state: V1RunState | null;
+  active_run_id: string | null;
+  blocked_dependencies: number;
+}
+
+export interface V1TaskArtifactEvidence {
+  id: string;
+  path: string;
+  sha256: string;
+}
+
+export interface V1TaskEvidence {
+  run_id: string;
+  passed_commands: string[];
+  command_results: V1TaskCommandEvidence[];
+  prerequisites: V1TaskPrerequisiteEvidence[];
+  artifacts: V1TaskArtifactEvidence[];
+  missing_checks: string[];
+  missing_artifacts: string[];
+}
+
+export interface V1TaskDetail {
+  task: V1Task;
+  runs: V1Run[];
+  evidence: V1TaskEvidence;
+}
+
+export interface V1ApprovalDetail {
+  kind: "permission" | "question" | string;
+  tool?: string;
+  action?: string;
+  command?: string;
+  path?: string;
+  summary?: string;
+  question?: string;
+  prompt?: string;
+  options?: string[];
+  arguments?: unknown;
+  mcp?: {
+    server_id: string;
+    server_name: string;
+    tool_name: string;
+  };
+  [key: string]: unknown;
+}
+
+export interface V1Approval {
+  id: string;
+  run_id: string;
+  call_id: string;
+  chat_id: string;
+  task_id: string | null;
+  detail: V1ApprovalDetail;
+  state: "pending" | "approved" | "denied" | string;
+  created_at: number;
+  resolved_at: number | null;
+  answer: string | null;
+}
+
+export interface V1UncertainCall {
+  id: string;
+  call: V1Call;
+}
+
+export type V1Wire = "responses" | "chat_completions";
+
+export interface V1ModelSpec {
+  name: string;
+  model: string;
+  url: string;
+  wire: V1Wire;
+  context_tokens: number;
+  efforts: string[];
+  image_input: boolean;
+  input_price?: number | null;
+  output_price?: number | null;
+  api_key_env?: string | null;
+  stream: boolean;
+}
+
+export interface V1Model {
+  id: string;
+  spec: V1ModelSpec;
+  encrypted_key: boolean;
+  service_id?: string | null;
+}
+
+export interface V1ModelInput {
+  spec: V1ModelSpec;
+  api_key?: string | null;
+  clear_secret?: boolean;
+  rebind_credential?: boolean;
+  service_id?: string | null;
+}
+
+export interface V1ModelService {
+  id: string;
+  name: string;
+  url: string;
+  api_key_env: string | null;
+  encrypted_key: boolean;
+  created_at: number;
+}
+
+export interface V1ServiceInput {
+  name: string;
+  url: string;
+  api_key_env?: string | null;
+  api_key?: string | null;
+  clear_secret?: boolean;
+}
+
+export interface V1DiscoveredModel {
+  id: string;
+  registered_model_ids: string[];
+}
+
+export interface V1ServiceDiscoverResponse {
+  service_id: string;
+  models: V1DiscoveredModel[];
+  truncated: boolean;
+}
+
+export interface V1CapabilityObservation {
+  status: "verified" | "failed" | string;
+  detail: string;
+  checked_at: number;
+}
+
+export interface V1ModelCapabilities {
+  checks: Record<string, V1CapabilityObservation>;
+  overrides: Record<string, boolean>;
+}
+
+export interface V1SummarySettings {
+  model_id: string | null;
+  automatic: boolean;
+}
+
+export interface V1Summary {
+  chat_id: string;
+  kind: string;
+  through_seq: number;
+  through_offset: number;
+  attempted_seq: number;
+  text: string;
+  model_id: string;
+  error: string | null;
+  updated_at: number;
+}
+
+export interface V1PromptSummaryView {
+  summary: V1Summary | null;
+  target_seq: number;
+  partial: boolean;
+}
+
+export interface V1Skill {
+  id: string;
+  name: string;
+  description: string;
+  directory?: string;
+  path?: string;
+  body?: string;
+  resources?: string[];
+}
+
+export type V1McpTransport =
+  | {
+      type: "stdio";
+      command: string;
+      args: string[];
+      env?: Record<string, string>;
+      cwd?: string | null;
+    }
+  | {
+      type: "http";
+      url: string;
+      bearer_env?: string | null;
+      headers_env?: Record<string, string>;
+      oauth?: {
+        client_id?: string | null;
+        scopes?: string[];
+      } | null;
+    };
+
+export interface V1McpEntry {
+  id: string;
+  spec: {
+    name: string;
+    transport: V1McpTransport;
+  };
+}
+
+export interface V1McpProbeResult {
+  id: string;
+  connection: {
+    version: string;
+    dialect: "per_request" | "initialize" | string;
+    capabilities?: Record<string, unknown>;
+  };
+  tools: Array<{
+    name: string;
+    description?: string | null;
+    inputSchema?: unknown;
+  }>;
+}
+
+export interface V1McpOAuthStatus {
+  status: "disconnected" | "connected" | "expired" | "unavailable" | "not_applicable" | string;
+  expires_at?: number | null;
+  scope?: string | null;
+}
+
+export interface V1PluginReportEntry {
+  kind: string;
+  name: string;
+  status:
+    | "available"
+    | "authorization_required"
+    | "requires_configuration"
+    | "requires_adapter"
+    | string;
+  detail: string;
+}
+
+export interface V1Plugin {
+  id: string;
+  name: string;
+  description: string;
+  skills: string[];
+  mcp_servers: string[];
+  format?: string | null;
+  report?: V1PluginReportEntry[] | Record<string, unknown> | null;
+}
+
+export interface V1PluginPreviewResponse {
+  plugin: V1Plugin;
+  preview: true;
+  skills: V1Skill[];
+  mcp_servers: V1McpEntry[];
+}
+
+export interface V1McpImportResponse {
+  preview: boolean;
+  mcp_servers: V1McpEntry[];
+  report: Array<{ name?: string; status?: string; detail?: string } | string>;
+}
+
+export interface V1ExtensionsCatalog {
+  skills: V1Skill[];
+  mcp_servers: V1McpEntry[];
+  plugins: V1Plugin[];
+}
+
+export interface V1ProjectContext {
+  instructions: Array<{ path: string; text: string }>;
+  skills: V1Skill[];
+  skipped: Array<{ path?: string; reason?: string } | string>;
+}
+
+export interface V1Role {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  model_hint: string | null;
+  model_id: string | null;
+  effort: string | null;
+  tools: string[] | null;
+  disallowed_tools: string[];
+  permissions: V1Permissions;
+  skills: string[];
+  mcp_servers: string[] | null;
+  completion_checks: string[];
+  report: string[];
+}
+
+export interface V1LegacyImportEntry {
+  name: string;
+  status: string;
+  id: string | null;
+  detail: string;
+}
+
+export interface V1LegacyImportResponse {
+  preview: boolean;
+  entries: V1LegacyImportEntry[];
+}
+
+export interface V1File {
+  id: string;
+  chat_id: string;
+  run_id: string | null;
+  name: string;
+  media_type: string;
+  bytes: number;
+  sha256: string;
+  workspace_path: string | null;
+  created_at: number;
+}
+
+export interface V1FileContentResult {
+  file: V1File;
+  base64: string;
+  dataUrl?: string;
+  text?: string;
+  truncated?: boolean;
+}
+
+export interface V1SvgDocument {
+  path: string;
+  name: string;
+  revision: string;
+  text: string;
+}
+
+export type V1SvgReadResponse =
+  | ({ unchanged: true } & Partial<V1SvgDocument>)
+  | ({ unchanged?: false } & V1SvgDocument);
+
+export type V1SvgSaveResponse =
+  | ({ conflict: true; document: V1SvgDocument })
+  | ({ conflict?: false } & V1SvgDocument);
+
+export interface V1Event {
+  seq: number;
+  kind: string;
+  chat_id: string | null;
+  run_id: string | null;
+  task_id: string | null;
+  data: Record<string, unknown>;
+  created_at: number;
+}
+
+export interface V1StreamStatusPayload {
+  state: "connected" | "reconnecting" | "disconnected" | "resync";
+  cursor?: number;
+  error?: string;
+}
+
+export interface V1Snapshot {
+  cursor: number;
+  top_chat_id: string;
+  projects: V1Project[];
+  chats: V1ChatListRow[];
+  chats_next_cursor: string | null;
+  tasks: V1Task[];
+  tasks_next_cursor: string | null;
+  runs: V1Run[];
+  approvals: V1Approval[];
+  models: V1Model[];
+  summary_settings: V1SummarySettings;
+}
+
 export interface CodeyDesktopBridge {
   request<T = unknown>(
     path: string,
@@ -1224,6 +1807,23 @@ export interface CodeyDesktopBridge {
   setAccountsAutoManage?(opts: { autoManage?: boolean; failoverThresholdPct?: number }): Promise<AccountsState>;
   syncAccounts?(opts?: { checkFailover?: boolean }): Promise<AccountsState>;
   onAccountsUpdated?(listener: (state: AccountsState) => void): () => void;
+  // CodeY Rust Backend v1 IPC (Bearer token held exclusively in Electron main process)
+  v1Request?<T = unknown>(
+    method: V1HttpMethod,
+    path: string,
+    body?: unknown,
+    options?: { requestId?: string; timeout?: number }
+  ): Promise<T>;
+  v1Capabilities?(): Promise<V1Capabilities>;
+  v1FileContent?(fileId: string): Promise<V1FileContentResult>;
+  v1OpenFile?(opts: { fileId: string; reveal?: boolean; workspaceRoot?: string | null }): Promise<{ ok: boolean; revealed?: boolean; opened?: boolean; path?: string }>;
+  v1UploadLocalFile?(chatId: string, filePath: string): Promise<V1File>;
+  v1StreamStart?(afterSeq?: number): Promise<{ ok: boolean; cursor: number }>;
+  v1StreamStop?(): Promise<{ ok: boolean }>;
+  onV1Event?(listener: (event: V1Event) => void): () => void;
+  onV1StreamStatus?(listener: (status: V1StreamStatusPayload) => void): () => void;
+  v1StartMcpOAuth?(serverId: string): Promise<{ ok: boolean; expires_at?: number }>;
+  pickSingleFile?(options?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }): Promise<{ canceled: boolean; path?: string; name?: string }>;
 }
 
 declare global {

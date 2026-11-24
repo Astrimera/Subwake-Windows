@@ -1,6 +1,8 @@
-import React, { useEffect, useId, useState } from "react";
-import type { SessionSummary } from "../types/protocol";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
+import type { SessionSummary, V1PromptSummaryView } from "../types/protocol";
 import { useI18n } from "../i18n";
+import { hasDesktopBridge } from "../lib/ipc";
+import { v1Api } from "../lib/v1Client";
 import {
   IconAlert,
   IconCheck,
@@ -13,14 +15,23 @@ import {
 
 export interface SummaryModalProps {
   session: SessionSummary | null;
+  chatId?: string | null;
+  summaryRefreshNonce?: number;
   requesting: boolean;
   error: string;
   onRetry: (sessionId: string) => void;
   onClose: () => void;
 }
 
+function errorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  return String(error || "Unknown error");
+}
+
 export function SummaryModal({
   session,
+  chatId = null,
+  summaryRefreshNonce = 0,
   requesting,
   error,
   onRetry,
@@ -30,12 +41,63 @@ export function SummaryModal({
   const titleId = useId();
   const [copied, setCopied] = useState(false);
 
+  // Rust v1 prompt summary state
+  const [v1View, setV1View] = useState<V1PromptSummaryView | null>(null);
+  const [v1Loading, setV1Loading] = useState(false);
+  const [v1Refreshing, setV1Refreshing] = useState(false);
+  const [v1Error, setV1Error] = useState("");
+  const fetchSeqRef = useRef(0);
+
+  const activeChatId = chatId || session?.id || null;
+  const isOpen = Boolean(activeChatId);
+  const hasV1Bridge =
+    hasDesktopBridge() && typeof window.codey?.v1Request === "function";
+
+  const loadV1Summary = useCallback(
+    async (targetId: string, silent = false) => {
+      if (!hasV1Bridge) return;
+      const reqSeq = ++fetchSeqRef.current;
+      if (!silent) setV1Loading(true);
+      try {
+        const view = await v1Api.getChatSummary(targetId);
+        if (reqSeq !== fetchSeqRef.current) return;
+        setV1View(view);
+        setV1Error("");
+      } catch (err) {
+        if (reqSeq !== fetchSeqRef.current) return;
+        // Preserve fallback to legacy session.prompt_summary if present
+        if (!session?.prompt_summary) {
+          setV1Error(errorMessage(err));
+        }
+      } finally {
+        if (reqSeq === fetchSeqRef.current) {
+          setV1Loading(false);
+        }
+      }
+    },
+    [hasV1Bridge, session?.prompt_summary]
+  );
+
+  // Reset & fetch when modal opens or chat changes
   useEffect(() => {
     setCopied(false);
-  }, [session?.id]);
+    setV1View(null);
+    setV1Error("");
+    setV1Refreshing(false);
+    fetchSeqRef.current += 1;
+    if (activeChatId && hasV1Bridge) {
+      void loadV1Summary(activeChatId, false);
+    }
+  }, [activeChatId, hasV1Bridge, loadV1Summary]);
+
+  // Re-fetch automatically when summaryRefreshNonce increments (from summary.updated SSE event)
+  useEffect(() => {
+    if (!activeChatId || !hasV1Bridge || summaryRefreshNonce <= 0) return;
+    void loadV1Summary(activeChatId, true);
+  }, [activeChatId, hasV1Bridge, summaryRefreshNonce, loadV1Summary]);
 
   useEffect(() => {
-    if (!session) return;
+    if (!isOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -44,7 +106,7 @@ export function SummaryModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [session, onClose]);
+  }, [isOpen, onClose]);
 
   useEffect(() => {
     if (!copied) return;
@@ -52,14 +114,58 @@ export function SummaryModal({
     return () => window.clearTimeout(timer);
   }, [copied]);
 
-  if (!session) return null;
+  const handleRefresh = useCallback(async () => {
+    if (!activeChatId) return;
+    if (!hasV1Bridge) {
+      onRetry(activeChatId);
+      return;
+    }
+    setV1Refreshing(true);
+    setV1Error("");
+    try {
+      const view = await v1Api.refreshChatSummary(activeChatId);
+      setV1View(view);
+    } catch (err) {
+      setV1Error(errorMessage(err));
+    } finally {
+      setV1Refreshing(false);
+    }
+  }, [activeChatId, hasV1Bridge, onRetry]);
 
-  const summary = session.prompt_summary;
+  if (!isOpen || !activeChatId) return null;
+
+  const legacySummary = session?.prompt_summary ?? null;
+  const v1Summary = v1View?.summary ?? null;
+
   const isUpdating =
-    requesting || summary?.status === "pending" || summary?.status === "running";
-  const summaryText = summary?.text?.trim() || "";
+    v1Loading ||
+    v1Refreshing ||
+    requesting ||
+    (!v1View &&
+      (legacySummary?.status === "pending" ||
+        legacySummary?.status === "running"));
+
+  const summaryText =
+    v1Summary?.text?.trim() || legacySummary?.text?.trim() || "";
+  const summaryModel = v1Summary?.model_id || legacySummary?.model || "";
   const displayError =
-    error || (summary?.status === "error" ? summary.error || t("status.error") : "");
+    v1Error ||
+    v1Summary?.error ||
+    error ||
+    (legacySummary?.status === "error"
+      ? legacySummary.error || t("status.error")
+      : "");
+
+  const hasProgress = Boolean(v1View);
+  const throughSeq = v1Summary?.through_seq || 0;
+  const targetSeq = v1View?.target_seq || 0;
+  const isPartial = Boolean(v1View?.partial);
+  const progressPct =
+    targetSeq > 0
+      ? Math.max(0, Math.min(100, Math.round((throughSeq / targetSeq) * 100)))
+      : throughSeq > 0
+        ? 100
+        : 0;
 
   const handleCopy = async () => {
     if (!summaryText) return;
@@ -94,7 +200,7 @@ export function SummaryModal({
                 {t("sidebar.summaryTitle")}
               </h2>
               <p className="cy-modal-subtitle cy-summary-session-name">
-                {session.title || t("chat.defaultTitle")}
+                {session?.title || t("chat.defaultTitle")}
               </p>
             </div>
           </div>
@@ -110,12 +216,12 @@ export function SummaryModal({
         </div>
 
         <div className="cy-modal-body cy-summary-body">
-          {(summary?.model || isUpdating) && (
+          {(summaryModel || isUpdating) && (
             <div className="cy-summary-meta-row">
-              {summary?.model && (
+              {summaryModel && (
                 <span className="cy-pill cy-summary-model-pill" data-tone="done">
                   <IconSparkles size={11} />
-                  <span>{t("sidebar.summaryModel", { model: summary.model })}</span>
+                  <span>{t("sidebar.summaryModel", { model: summaryModel })}</span>
                 </span>
               )}
               {isUpdating && (
@@ -131,6 +237,31 @@ export function SummaryModal({
             </div>
           )}
 
+          {hasProgress && (
+            <div className="cy-summary-progress-strip">
+              <div className="cy-summary-progress-head">
+                <span className="cy-summary-progress-label cy-tabular">
+                  {t("v1.summaryProgress", {
+                    through: throughSeq,
+                    target: targetSeq,
+                  })}
+                </span>
+                {targetSeq > 0 && (
+                  <span className="cy-summary-progress-pct cy-mono cy-tabular">
+                    {`${progressPct}%`}
+                  </span>
+                )}
+              </div>
+              <div className="cy-summary-progress-track" aria-hidden="true">
+                <div
+                  className="cy-summary-progress-fill"
+                  data-partial={isPartial ? "true" : "false"}
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+            </div>
+          )}
+
           {displayError && !isUpdating && (
             <div className="cy-alert" role="alert">
               <div className="cy-summary-alert-text">
@@ -140,7 +271,7 @@ export function SummaryModal({
               <button
                 type="button"
                 className="cy-btn cy-btn-sm cy-btn-danger"
-                onClick={() => onRetry(session.id)}
+                onClick={() => void handleRefresh()}
               >
                 <IconRefresh size={12} />
                 <span>{t("app.retry")}</span>
@@ -180,7 +311,7 @@ export function SummaryModal({
               <button
                 type="button"
                 className="cy-btn cy-btn-ghost cy-btn-sm"
-                onClick={handleCopy}
+                onClick={() => void handleCopy()}
               >
                 {copied ? <IconCheck size={13} /> : <IconCopy size={13} />}
                 <span>{copied ? t("app.copied") : t("app.copy")}</span>
@@ -188,16 +319,21 @@ export function SummaryModal({
             )}
           </div>
           <div className="cy-summary-footer-right">
-            {displayError && !isUpdating && (
-              <button
-                type="button"
-                className="cy-btn"
-                onClick={() => onRetry(session.id)}
-              >
-                <IconRefresh size={13} />
-                <span>{t("app.retry")}</span>
-              </button>
-            )}
+            <button
+              type="button"
+              className="cy-btn"
+              disabled={isUpdating}
+              onClick={() => void handleRefresh()}
+            >
+              <IconRefresh size={13} className={isUpdating ? "cy-spin" : undefined} />
+              <span>
+                {isPartial
+                  ? t("v1.summaryContinue")
+                  : displayError
+                    ? t("app.retry")
+                    : t("agentsPage.refresh")}
+              </span>
+            </button>
             <button type="button" className="cy-btn cy-btn-primary" onClick={onClose}>
               {t("app.close")}
             </button>

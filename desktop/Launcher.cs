@@ -76,6 +76,62 @@ internal static class Launcher
             string desktopExe = useNewElectron
                 ? (File.Exists(packagedElectron) ? packagedElectron : localElectron)
                 : legacyDesktop;
+
+            Directory.CreateDirectory(profile);
+            Directory.CreateDirectory(logs);
+
+            if (useNewElectron)
+            {
+                if (!File.Exists(desktopExe))
+                {
+                    throw new FileNotFoundException("Required CodeY component is missing.", desktopExe);
+                }
+                string v1DataDir = CoordinatorService.ResolveV1DataDir();
+                string v1BackendExe = CoordinatorService.ResolveV1BackendExe(root);
+                string v1BaseUrl = CoordinatorService.EnsureV1Backend(root, v1DataDir);
+
+                ProcessStartInfo start = new ProcessStartInfo(desktopExe);
+                start.UseShellExecute = false;
+                start.CreateNoWindow = true;
+                start.WorkingDirectory = electronAppDir;
+                if (!File.Exists(packagedElectron))
+                {
+                    start.Arguments = "\"" + electronAppDir + "\" --user-data-dir=\"" + profile + "\"";
+                }
+                else
+                {
+                    // The Electron main process loads the CodeY home route directly.
+                    start.Arguments = "--user-data-dir=\"" + profile + "\"";
+                }
+                start.EnvironmentVariables["CODEY_DATA_DIR"] = v1DataDir;
+                if (!string.IsNullOrEmpty(v1BackendExe))
+                {
+                    start.EnvironmentVariables["CODEY_BACKEND_EXE"] = v1BackendExe;
+                }
+                start.EnvironmentVariables["CODEY_AGENT_DIR"] = Path.Combine(root, "desktop", "agents");
+                start.EnvironmentVariables["CODEX_ELECTRON_USER_DATA_PATH"] = profile;
+                if (File.Exists(cli))
+                {
+                    start.EnvironmentVariables["PATH"] = Path.GetDirectoryName(cli) + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
+                }
+
+                using (Process process = Process.Start(start))
+                {
+                    File.WriteAllLines(Path.Combine(logs, "launcher.log"), new[]
+                    {
+                        DateTime.UtcNow.ToString("O"),
+                        "Mode=electron-app",
+                        "Desktop=" + desktopExe,
+                        "BackendV1=" + (v1BackendExe ?? ""),
+                        "DataDir=" + v1DataDir,
+                        "BackendUrl=" + v1BaseUrl,
+                        "Profile=" + profile,
+                        "PID=" + process.Id
+                    });
+                }
+                return;
+            }
+
             foreach (string component in new[] { desktopExe, cli, supervisor, codeModeHost, backend })
             {
                 if (!File.Exists(component))
@@ -83,42 +139,29 @@ internal static class Launcher
                     throw new FileNotFoundException("Required CodeY component is missing.", component);
                 }
             }
-            Directory.CreateDirectory(profile);
-            Directory.CreateDirectory(logs);
             string coordinatorAddress = CoordinatorService.Ensure(root, coordinator, null);
 
-            ProcessStartInfo start = new ProcessStartInfo(desktopExe);
-            start.UseShellExecute = false;
-            start.CreateNoWindow = true;
-            start.WorkingDirectory = useNewElectron ? electronAppDir : root;
-            if (useNewElectron && !File.Exists(packagedElectron))
-            {
-                start.Arguments = "\"" + electronAppDir + "\" --user-data-dir=\"" + profile + "\"";
-            }
-            else
-            {
-                // The Electron main process loads the CodeY home route directly.
-                start.Arguments = "--user-data-dir=\"" + profile + "\"";
-            }
-            start.EnvironmentVariables["CODEX_CLI_PATH"] = backend;
-            start.EnvironmentVariables["CODEY_RUNTIME_DIR"] = runtime;
-            start.EnvironmentVariables["CODEY_COORDINATOR_DIR"] = coordinator;
-            start.EnvironmentVariables["CODEY_AGENT_DIR"] = Path.Combine(root, "desktop", "agents");
-            start.EnvironmentVariables["PATH"] = Path.GetDirectoryName(cli) + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
-            start.EnvironmentVariables["CODEX_ELECTRON_USER_DATA_PATH"] = profile;
-            if (!useNewElectron)
-            {
-                start.EnvironmentVariables["CODEY_MENU_MODULE"] = Path.Combine(root, "desktop", "desktop-menu.js");
-                start.EnvironmentVariables["CODEY_LOGIN_MODULE"] = Path.Combine(root, "desktop", "startup-login.js");
-                start.EnvironmentVariables["CODEY_ENTRY_MODEL"] = CoordinatorService.StartupModel(coordinatorAddress);
-            }
+            ProcessStartInfo legacyStart = new ProcessStartInfo(desktopExe);
+            legacyStart.UseShellExecute = false;
+            legacyStart.CreateNoWindow = true;
+            legacyStart.WorkingDirectory = root;
+            legacyStart.Arguments = "--user-data-dir=\"" + profile + "\"";
+            legacyStart.EnvironmentVariables["CODEX_CLI_PATH"] = backend;
+            legacyStart.EnvironmentVariables["CODEY_RUNTIME_DIR"] = runtime;
+            legacyStart.EnvironmentVariables["CODEY_COORDINATOR_DIR"] = coordinator;
+            legacyStart.EnvironmentVariables["CODEY_AGENT_DIR"] = Path.Combine(root, "desktop", "agents");
+            legacyStart.EnvironmentVariables["PATH"] = Path.GetDirectoryName(cli) + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
+            legacyStart.EnvironmentVariables["CODEX_ELECTRON_USER_DATA_PATH"] = profile;
+            legacyStart.EnvironmentVariables["CODEY_MENU_MODULE"] = Path.Combine(root, "desktop", "desktop-menu.js");
+            legacyStart.EnvironmentVariables["CODEY_LOGIN_MODULE"] = Path.Combine(root, "desktop", "startup-login.js");
+            legacyStart.EnvironmentVariables["CODEY_ENTRY_MODEL"] = CoordinatorService.StartupModel(coordinatorAddress);
 
-            using (Process process = Process.Start(start))
+            using (Process process = Process.Start(legacyStart))
             {
                 File.WriteAllLines(Path.Combine(logs, "launcher.log"), new[]
                 {
                     DateTime.UtcNow.ToString("O"),
-                    "Mode=" + (useNewElectron ? "electron-app" : "legacy-desktop"),
+                    "Mode=legacy-desktop",
                     "Desktop=" + desktopExe,
                     "CLI=" + cli,
                     "Backend=" + backend,

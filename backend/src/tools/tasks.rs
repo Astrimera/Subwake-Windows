@@ -1,0 +1,61 @@
+use crate::error::{Fault, Result};
+use crate::store::{Store, Submission, Task};
+use crate::types::{Chat, Input, Run};
+use serde_json::{Value, json};
+
+pub async fn allowed_task(store: &Store, chat: &Chat, id: &str) -> Result<Task> {
+    let task = store.task(id).await?;
+    if chat.kind != "top" && chat.id != task.source_chat_id && chat.id != task.target_chat_id {
+        return Err(Fault::missing("task in this chat"));
+    }
+    Ok(task)
+}
+
+pub async fn delegate(
+    store: &Store,
+    run: &Run,
+    call_id: &str,
+    spawn: bool,
+    mut args: Value,
+) -> Result<Value> {
+    let object = args
+        .as_object_mut()
+        .ok_or_else(|| Fault::invalid("expected task arguments"))?;
+    object.insert("request_id".into(), json!(format!("tool:{call_id}")));
+    if spawn {
+        object.remove("target_chat_id");
+    }
+    let spec = serde_json::from_value(args)
+        .map_err(|e| Fault::invalid(format!("invalid task arguments: {e}")))?;
+    let task = store.delegate(&run.chat_id, Some(run), spec).await?;
+    Ok(json!({"ok":true,"task":task}))
+}
+
+pub async fn list(store: &Store, chat: &Chat, args: &Value) -> Result<Value> {
+    let scope = if chat.kind == "top" {
+        args["chat_id"].as_str()
+    } else {
+        Some(chat.id.as_str())
+    };
+    let page = store
+        .tasks(scope, args["state"].as_str(), args["cursor"].as_str(), 32)
+        .await?;
+    Ok(json!({"ok":true,"tasks":page.rows,"next_cursor":page.next_cursor}))
+}
+
+pub async fn follow_up(store: &Store, actor: &Run, call_id: &str, args: &Value) -> Result<Value> {
+    let request = Submission {
+        request_id: format!("agent-followup:{call_id}"),
+        input: Input {
+            text: super::required(args, "text")?.into(),
+            files: vec![],
+        },
+        model_id: args["model_id"].as_str().map(str::to_owned),
+        effort: args["effort"].as_str().map(str::to_owned),
+        max_steps: None,
+    };
+    let run = store
+        .follow_up_task(Some(actor), super::required(args, "task_id")?, request)
+        .await?;
+    Ok(json!({"ok":true,"run":run}))
+}

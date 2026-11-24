@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
 const { spawn } = require("node:child_process");
@@ -8,14 +9,123 @@ const { spawn } = require("node:child_process");
 const desktopRoot = path.resolve(__dirname, "..", "..");
 const repoRoot = path.resolve(desktopRoot, "..");
 
+// Legacy coordinator body limits (preserved for tests/electron.test.mjs & legacy compat)
 const SVG_SAVE_LIMIT = 36 * 1024 * 1024 + 65536;
 const MESSAGE_SEND_LIMIT = 64 * 1024 * 1024;
 const DEFAULT_BODY_LIMIT = 65536;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const RUNTIME_HEALTH_CACHE_MS = 2500;
-const ENSURE_TIMEOUT_MS = 35000;
-const ENSURE_POLL_INTERVAL_MS = 250;
+
+// CodeY Rust v1 backend limits & timing
+const V1_LARGE_BODY_LIMIT = 24 * 1024 * 1024;
+const V1_DEFAULT_BODY_LIMIT = 2 * 1024 * 1024;
+const V1_BINARY_LIMIT = 20 * 1024 * 1024;
+const V1_ENSURE_TIMEOUT_MS = 25000;
+const V1_ENSURE_POLL_INTERVAL_MS = 200;
+const V1_RESTART_BACKOFF_INITIAL_MS = 1000;
+const V1_RESTART_BACKOFF_MAX_MS = 15000;
+const V1_SSE_BACKOFF_INITIAL_MS = 500;
+const V1_SSE_BACKOFF_MAX_MS = 8000;
+
+const ALLOWED_V1_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+
+/**
+ * Exact allowlist of documented /api/v1 routes and their HTTP methods.
+ * @type {Array<{ pattern: RegExp; methods: Set<string> }>}
+ */
+const V1_ROUTE_RULES = [
+  { pattern: /^\/health$/, methods: new Set(["GET"]) },
+  { pattern: /^\/capabilities$/, methods: new Set(["GET"]) },
+  { pattern: /^\/state$/, methods: new Set(["GET"]) },
+  { pattern: /^\/events$/, methods: new Set(["GET"]) },
+  { pattern: /^\/admin\/shutdown$/, methods: new Set(["POST"]) },
+
+  { pattern: /^\/projects$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/projects\/[^/]+\/context$/, methods: new Set(["GET"]) },
+
+  { pattern: /^\/chats$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/chats\/[^/]+$/, methods: new Set(["GET", "PATCH"]) },
+  { pattern: /^\/chats\/[^/]+\/messages$/, methods: new Set(["GET"]) },
+  { pattern: /^\/chats\/[^/]+\/inputs$/, methods: new Set(["GET"]) },
+  { pattern: /^\/chats\/[^/]+\/runs$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/chats\/[^/]+\/summary$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/chats\/[^/]+\/tasks$/, methods: new Set(["POST"]) },
+  { pattern: /^\/chats\/[^/]+\/files$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/chats\/[^/]+\/workspace-file$/, methods: new Set(["POST"]) },
+
+  { pattern: /^\/runs\/[^/]+$/, methods: new Set(["GET"]) },
+  { pattern: /^\/runs\/[^/]+\/steer$/, methods: new Set(["POST"]) },
+  { pattern: /^\/runs\/[^/]+\/model$/, methods: new Set(["PATCH"]) },
+  { pattern: /^\/runs\/[^/]+\/cancel$/, methods: new Set(["POST"]) },
+  { pattern: /^\/runs\/[^/]+\/recovery$/, methods: new Set(["GET", "POST"]) },
+
+  { pattern: /^\/tasks$/, methods: new Set(["GET"]) },
+  { pattern: /^\/tasks\/[^/]+$/, methods: new Set(["GET"]) },
+  { pattern: /^\/tasks\/[^/]+\/continue$/, methods: new Set(["POST"]) },
+  { pattern: /^\/tasks\/[^/]+\/follow-up$/, methods: new Set(["POST"]) },
+  { pattern: /^\/tasks\/[^/]+\/review$/, methods: new Set(["POST"]) },
+
+  { pattern: /^\/approvals$/, methods: new Set(["GET"]) },
+  { pattern: /^\/approvals\/[^/]+\/resolve$/, methods: new Set(["POST"]) },
+
+  { pattern: /^\/models$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/models\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
+  { pattern: /^\/models\/[^/]+\/probe$/, methods: new Set(["POST"]) },
+  {
+    pattern: /^\/models\/[^/]+\/capabilities$/,
+    methods: new Set(["GET", "PUT"]),
+  },
+  {
+    pattern: /^\/models\/[^/]+\/capabilities\/probe$/,
+    methods: new Set(["POST"]),
+  },
+
+  { pattern: /^\/model-services$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/model-services\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
+  {
+    pattern: /^\/model-services\/[^/]+\/discover$/,
+    methods: new Set(["GET"]),
+  },
+  {
+    pattern: /^\/model-services\/[^/]+\/models$/,
+    methods: new Set(["POST"]),
+  },
+
+  { pattern: /^\/summary-settings$/, methods: new Set(["GET", "PUT"]) },
+
+  { pattern: /^\/extensions$/, methods: new Set(["GET"]) },
+  { pattern: /^\/extensions\/skills$/, methods: new Set(["POST"]) },
+  { pattern: /^\/extensions\/plugins$/, methods: new Set(["POST"]) },
+  { pattern: /^\/extensions\/mcp_servers$/, methods: new Set(["POST"]) },
+  { pattern: /^\/extensions\/mcp_servers\/import$/, methods: new Set(["POST"]) },
+  {
+    pattern: /^\/extensions\/mcp_servers\/[^/]+\/probe$/,
+    methods: new Set(["POST"]),
+  },
+  {
+    pattern: /^\/extensions\/mcp_servers\/[^/]+\/oauth$/,
+    methods: new Set(["GET", "DELETE"]),
+  },
+  {
+    pattern: /^\/extensions\/mcp_servers\/[^/]+\/oauth\/start$/,
+    methods: new Set(["POST"]),
+  },
+  {
+    pattern: /^\/extensions\/(?:skills|mcp_servers|plugins)\/[^/]+$/,
+    methods: new Set(["DELETE"]),
+  },
+
+  { pattern: /^\/roles$/, methods: new Set(["GET"]) },
+  { pattern: /^\/roles\/import$/, methods: new Set(["POST"]) },
+  { pattern: /^\/roles\/[^/]+$/, methods: new Set(["DELETE"]) },
+
+  { pattern: /^\/imports\/legacy$/, methods: new Set(["POST"]) },
+
+  { pattern: /^\/files\/[^/]+$/, methods: new Set(["GET"]) },
+  { pattern: /^\/files\/[^/]+\/content$/, methods: new Set(["GET"]) },
+  { pattern: /^\/files\/[^/]+\/svg$/, methods: new Set(["GET", "PUT"]) },
+];
 
 /** @type {Map<string, import("node:http").ClientRequest>} */
 const activeRequests = new Map();
@@ -23,8 +133,44 @@ const activeRequests = new Map();
 const pendingAborts = new Set();
 
 let runtimeHealthCache = { href: "", checkedAt: 0 };
-/** @type {Promise<{ ok: boolean; status?: string; error?: string }> | null} */
+/** @type {Promise<{ ok: boolean; status?: string; dataDir?: string; pid?: number; error?: string }> | null} */
 let inFlightEnsure = null;
+
+// Rust v1 backend supervisor & connection state
+/** @type {{ apiVersion: number; baseUrl: string; origin: string; port: number; basePath: string; token: string; pid: number } | null} */
+let cachedV1Endpoint = null;
+/** @type {{ api_version: number; backend_version?: string; schema_version?: number; features: string[]; mcp_versions: string[] } | null} */
+let cachedV1Capabilities = null;
+/** @type {import("node:child_process").ChildProcess | null} */
+let v1Child = null;
+/** @type {Promise<void> | null} */
+let v1ChildExitPromise = null;
+let v1ShuttingDown = false;
+let v1StartedReady = false;
+let v1RestartAttempts = 0;
+/** @type {NodeJS.Timeout | null} */
+let v1RestartTimer = null;
+
+/**
+ * Active SSE stream session state.
+ * @type {{
+ *   active: boolean;
+ *   cursor: number;
+ *   req: import("node:http").ClientRequest | null;
+ *   reconnectTimer: NodeJS.Timeout | null;
+ *   backoffMs: number;
+ *   lastPid: number | null;
+ *   lastPort: number | null;
+ *   onEvent?: (event: unknown) => void;
+ *   onStatus?: (status: { state: string; cursor?: number; error?: string }) => void;
+ *   dataDir?: string;
+ * } | null}
+ */
+let activeSseSession = null;
+
+/* ============================================================================
+ * Legacy Coordinator Helpers (preserved for tests/electron.test.mjs & compat)
+ * ========================================================================== */
 
 function getCoordinatorDir() {
   return (
@@ -245,11 +391,6 @@ async function checkEndpointHealth(endpoint, timeout = 900) {
   return health;
 }
 
-async function checkDirectoryHealth(directory, timeout = 1200) {
-  const endpoint = await readConnection(directory);
-  return checkEndpointHealth(endpoint, timeout);
-}
-
 async function resolveEndpoint(target) {
   if (target === "runtime") {
     const runtimeDir = getRuntimeDir();
@@ -272,7 +413,6 @@ async function resolveEndpoint(target) {
       return { endpoint: runtimeEndpoint, usedRuntime: true };
     } catch {
       runtimeHealthCache = { href: "", checkedAt: 0 };
-      // Fall back to coordinator-runtime when runtime/connection.json is absent or unhealthy
     }
   }
 
@@ -354,15 +494,57 @@ function abortAllRequests() {
   pendingAborts.clear();
 }
 
-function locateBinary(envVarName, binaryName) {
-  const candidates = [];
-  if (process.env[envVarName]) {
-    candidates.push(path.resolve(process.env[envVarName]));
+/* ============================================================================
+ * CodeY Rust v1 Backend Transport, Process Lifecycle & SSE Client
+ * ========================================================================== */
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getV1DataDir() {
+  if (
+    typeof process.env.CODEY_DATA_DIR === "string" &&
+    process.env.CODEY_DATA_DIR.trim().length > 0
+  ) {
+    return path.resolve(process.env.CODEY_DATA_DIR.trim());
   }
-  candidates.push(
-    path.join(repoRoot, "codex-rs", "target", "release", binaryName),
-    path.join(repoRoot, "codex-rs", "target", "debug", binaryName)
-  );
+  if (process.platform === "win32") {
+    const localAppData =
+      process.env.LOCALAPPDATA ||
+      path.join(os.homedir(), "AppData", "Local");
+    return path.join(localAppData, "CodeY", "backend-v1");
+  }
+  const xdgDataHome =
+    typeof process.env.XDG_DATA_HOME === "string" &&
+    process.env.XDG_DATA_HOME.trim().length > 0
+      ? process.env.XDG_DATA_HOME.trim()
+      : path.join(os.homedir(), ".local", "share");
+  return path.join(xdgDataHome, "CodeY", "backend-v1");
+}
+
+function resolveBackendBinary() {
+  const isWin = process.platform === "win32";
+  const binNames = isWin
+    ? ["codey-backend.exe"]
+    : ["codey-backend", "codey-backend.exe"];
+  const candidates = [];
+
+  if (
+    typeof process.env.CODEY_BACKEND_EXE === "string" &&
+    process.env.CODEY_BACKEND_EXE.trim().length > 0
+  ) {
+    candidates.push(path.resolve(process.env.CODEY_BACKEND_EXE.trim()));
+  }
+
+  for (const binName of binNames) {
+    candidates.push(
+      path.join(repoRoot, "backend", "target", "release", binName),
+      path.join(desktopRoot, binName),
+      path.join(repoRoot, "backend", "target", "debug", binName)
+    );
+  }
+
   for (const candidate of candidates) {
     try {
       if (fs.statSync(candidate).isFile()) {
@@ -375,160 +557,1149 @@ function locateBinary(envVarName, binaryName) {
   return null;
 }
 
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function readV1Connection(dataDir) {
+  const dir = dataDir || getV1DataDir();
+  const connectionPath = path.join(dir, "connection-v1.json");
+  const raw = await fs.promises.readFile(connectionPath, "utf8");
+  const connection = JSON.parse(raw);
+
+  if (!connection || typeof connection !== "object" || Array.isArray(connection)) {
+    throw new Error("Invalid CodeY v1 connection file");
+  }
+  if (connection.api_version !== 1) {
+    throw new Error("Unsupported CodeY backend API version");
+  }
+  if (typeof connection.base_url !== "string" || connection.base_url.length === 0) {
+    throw new Error("Missing CodeY v1 base_url");
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(connection.base_url);
+  } catch {
+    throw new Error("Invalid CodeY v1 base_url");
+  }
+
+  const port = Number(parsed.port);
+  const basePath = parsed.pathname.replace(/\/+$/, "");
+  if (
+    parsed.protocol !== "http:" ||
+    parsed.hostname !== "127.0.0.1" ||
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65535 ||
+    parsed.username !== "" ||
+    parsed.password !== "" ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    basePath !== "/api/v1"
+  ) {
+    throw new Error("Invalid CodeY v1 backend address");
+  }
+
+  if (typeof connection.token !== "string" || connection.token.trim().length === 0) {
+    throw new Error("Missing CodeY v1 bearer token");
+  }
+  if (!Number.isInteger(connection.pid) || connection.pid <= 0) {
+    throw new Error("Invalid CodeY v1 backend pid");
+  }
+
+  return {
+    apiVersion: 1,
+    baseUrl: parsed.origin + basePath,
+    origin: parsed.origin,
+    port,
+    basePath: "/api/v1",
+    token: connection.token,
+    pid: connection.pid,
+  };
+}
+
+function validateV1Route(method, routePath) {
+  const normalizedMethod =
+    typeof method === "string" ? method.trim().toUpperCase() : "";
+  if (!ALLOWED_V1_METHODS.has(normalizedMethod)) {
+    throw new Error(`Unsupported CodeY v1 HTTP method: ${method}`);
+  }
+  if (
+    typeof routePath !== "string" ||
+    routePath.length === 0 ||
+    routePath.includes("\0") ||
+    /[\r\n]/.test(routePath)
+  ) {
+    throw new Error("Invalid CodeY v1 route path");
+  }
+
+  const qIdx = routePath.indexOf("?");
+  const rawPathname = qIdx === -1 ? routePath : routePath.slice(0, qIdx);
+  if (
+    !rawPathname.startsWith("/") ||
+    rawPathname.startsWith("//") ||
+    rawPathname.includes("\\") ||
+    rawPathname.includes("#")
+  ) {
+    throw new Error("Invalid CodeY v1 route path");
+  }
+
+  const rawSegments = rawPathname.split("/").slice(1);
+  for (const segment of rawSegments) {
+    if (segment === "." || segment === "..") {
+      throw new Error("Path traversal is not allowed in CodeY v1 routes");
+    }
+    let decoded;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      throw new Error("Malformed percent-encoding in CodeY v1 route");
+    }
+    if (
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      decoded.includes("\0")
+    ) {
+      throw new Error("Path traversal is not allowed in CodeY v1 routes");
+    }
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(routePath, "http://127.0.0.1");
+  } catch {
+    throw new Error("Invalid CodeY v1 route URL");
+  }
+  if (parsed.origin !== "http://127.0.0.1" || parsed.hash !== "") {
+    throw new Error("Invalid CodeY v1 route target");
+  }
+
+  const pathname = parsed.pathname;
+  const matchedRule = V1_ROUTE_RULES.find((rule) => rule.pattern.test(pathname));
+  if (!matchedRule) {
+    throw new Error(`Unsupported CodeY v1 route: ${pathname}`);
+  }
+  if (!matchedRule.methods.has(normalizedMethod)) {
+    throw new Error(
+      `Method ${normalizedMethod} is not allowed on CodeY v1 route ${pathname}`
+    );
+  }
+
+  return {
+    method: normalizedMethod,
+    parsed,
+    pathname,
+    search: parsed.search,
+  };
+}
+
+function getV1BodyLimit(pathname) {
+  if (
+    /^\/chats\/[^/]+\/files$/.test(pathname) ||
+    /^\/files\/[^/]+\/svg$/.test(pathname)
+  ) {
+    return V1_LARGE_BODY_LIMIT;
+  }
+  return V1_DEFAULT_BODY_LIMIT;
+}
+
+function extractV1Error(statusCode, rawText) {
+  let parsed = null;
+  if (typeof rawText === "string" && rawText.trim().length > 0) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      parsed = null;
+    }
+  }
+  const errorObj =
+    parsed && typeof parsed === "object" && parsed.error && typeof parsed.error === "object"
+      ? parsed.error
+      : null;
+  const message =
+    (errorObj && typeof errorObj.message === "string" && errorObj.message) ||
+    (parsed && typeof parsed === "object" && typeof parsed.error === "string" && parsed.error) ||
+    http.STATUS_CODES[statusCode] ||
+    `CodeY v1 request failed (${statusCode})`;
+  const code =
+    (errorObj && typeof errorObj.code === "string" && errorObj.code) ||
+    (parsed && typeof parsed === "object" && typeof parsed.code === "string" && parsed.code) ||
+    `http_${statusCode}`;
+
+  const err = new Error(message);
+  err.statusCode = statusCode;
+  err.code = code;
+  return err;
+}
+
+async function resolveV1Endpoint(options = {}) {
+  if (options && options.endpoint) {
+    return options.endpoint;
+  }
+  if (options && options.dataDir) {
+    return readV1Connection(options.dataDir);
+  }
+  if (cachedV1Endpoint) {
+    return cachedV1Endpoint;
+  }
+  const endpoint = await readV1Connection(getV1DataDir());
+  cachedV1Endpoint = endpoint;
+  return endpoint;
+}
+
+function sendV1HttpJson(endpoint, method, fullPath, body, options = {}) {
+  const { requestId, timeout = DEFAULT_TIMEOUT_MS } = options;
+  const effectiveTimeout =
+    typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
+      ? timeout
+      : DEFAULT_TIMEOUT_MS;
+
+  if (requestId && pendingAborts.has(requestId)) {
+    pendingAborts.delete(requestId);
+    return Promise.reject(createAbortError());
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (requestId && activeRequests.get(requestId) === req) {
+        activeRequests.delete(requestId);
+      }
+      fn(value);
+    };
+
+    // CRITICAL: NEVER include an Origin header! codey-backend rejects requests with Origin.
+    const headers = {
+      Authorization: "Bearer " + endpoint.token,
+      Accept: "application/json",
+    };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      headers["Content-Length"] = Buffer.byteLength(body, "utf8");
+    }
+
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: endpoint.port,
+        path: fullPath,
+        method,
+        headers,
+        timeout: effectiveTimeout,
+      },
+      (response) => {
+        const chunks = [];
+        let totalSize = 0;
+
+        response.on("data", (chunk) => {
+          totalSize += chunk.length;
+          if (totalSize > MAX_RESPONSE_BYTES) {
+            req.destroy(new Error("CodeY v1 response is too large"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        response.on("error", (err) => {
+          finish(reject, err);
+        });
+
+        response.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          const statusCode = response.statusCode || 500;
+          if (statusCode >= 400) {
+            finish(reject, extractV1Error(statusCode, text));
+            return;
+          }
+          if (text.length === 0) {
+            finish(resolve, {});
+            return;
+          }
+          try {
+            finish(resolve, JSON.parse(text));
+          } catch (err) {
+            finish(reject, err);
+          }
+        });
+      }
+    );
+
+    if (requestId) {
+      const existing = activeRequests.get(requestId);
+      if (existing) {
+        existing.destroy(createAbortError());
+      }
+      activeRequests.set(requestId, req);
+    }
+
+    req.on("timeout", () => {
+      req.destroy(new Error("CodeY v1 backend request timed out"));
+    });
+
+    req.on("error", (err) => {
+      finish(reject, err);
+    });
+
+    if (requestId && pendingAborts.has(requestId)) {
+      pendingAborts.delete(requestId);
+      req.destroy(createAbortError());
+      return;
+    }
+
+    req.end(body);
+  });
+}
+
+async function v1Request(method, routePath, payload, options = {}) {
+  const { method: normalizedMethod, parsed, pathname } = validateV1Route(
+    method,
+    routePath
+  );
+  const body = payload === undefined ? undefined : JSON.stringify(payload);
+  const limit = getV1BodyLimit(pathname);
+  if (body !== undefined && Buffer.byteLength(body, "utf8") > limit) {
+    throw new Error("CodeY v1 request body exceeds maximum allowed size");
+  }
+
+  const endpoint = await resolveV1Endpoint(options);
+  const fullPath = endpoint.basePath + parsed.pathname + parsed.search;
+
+  try {
+    return await sendV1HttpJson(endpoint, normalizedMethod, fullPath, body, options);
+  } catch (err) {
+    const canRefresh =
+      !options?.endpoint &&
+      err &&
+      err.name !== "AbortError" &&
+      (err.code === "ECONNREFUSED" ||
+        (err.code === "ECONNRESET" &&
+          (normalizedMethod === "GET" ||
+            normalizedMethod === "PUT" ||
+            normalizedMethod === "DELETE")));
+
+    if (canRefresh) {
+      const dir = options?.dataDir || getV1DataDir();
+      if (!options?.dataDir) {
+        cachedV1Endpoint = null;
+        cachedV1Capabilities = null;
+      }
+      let refreshed;
+      try {
+        refreshed = await readV1Connection(dir);
+      } catch {
+        throw err;
+      }
+      if (!options?.dataDir) {
+        cachedV1Endpoint = refreshed;
+      }
+      const isIdempotent =
+        normalizedMethod === "GET" ||
+        normalizedMethod === "PUT" ||
+        normalizedMethod === "DELETE";
+      const rotated =
+        refreshed.port !== endpoint.port || refreshed.token !== endpoint.token;
+      if (isIdempotent || (err.code === "ECONNREFUSED" && rotated)) {
+        const retryPath = refreshed.basePath + parsed.pathname + parsed.search;
+        return sendV1HttpJson(
+          refreshed,
+          normalizedMethod,
+          retryPath,
+          body,
+          options
+        );
+      }
+    }
+    throw err;
+  }
+}
+
+function sendV1HttpBinary(endpoint, fullPath, options = {}) {
+  const { requestId, timeout = DEFAULT_TIMEOUT_MS } = options;
+  const effectiveTimeout =
+    typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
+      ? timeout
+      : DEFAULT_TIMEOUT_MS;
+
+  if (requestId && pendingAborts.has(requestId)) {
+    pendingAborts.delete(requestId);
+    return Promise.reject(createAbortError());
+  }
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (requestId && activeRequests.get(requestId) === req) {
+        activeRequests.delete(requestId);
+      }
+      fn(value);
+    };
+
+    // CRITICAL: NEVER include an Origin header!
+    const headers = {
+      Authorization: "Bearer " + endpoint.token,
+    };
+
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port: endpoint.port,
+        path: fullPath,
+        method: "GET",
+        headers,
+        timeout: effectiveTimeout,
+      },
+      (response) => {
+        const chunks = [];
+        let totalSize = 0;
+
+        response.on("data", (chunk) => {
+          totalSize += chunk.length;
+          if (totalSize > V1_BINARY_LIMIT) {
+            req.destroy(new Error("CodeY v1 binary file exceeds 20 MiB limit"));
+            return;
+          }
+          chunks.push(chunk);
+        });
+
+        response.on("error", (err) => {
+          finish(reject, err);
+        });
+
+        response.on("end", () => {
+          const buffer = Buffer.concat(chunks);
+          const statusCode = response.statusCode || 500;
+          if (statusCode >= 400) {
+            finish(reject, extractV1Error(statusCode, buffer.toString("utf8")));
+            return;
+          }
+          const contentType =
+            typeof response.headers["content-type"] === "string"
+              ? response.headers["content-type"]
+              : "application/octet-stream";
+          finish(resolve, { buffer, contentType, statusCode });
+        });
+      }
+    );
+
+    if (requestId) {
+      const existing = activeRequests.get(requestId);
+      if (existing) {
+        existing.destroy(createAbortError());
+      }
+      activeRequests.set(requestId, req);
+    }
+
+    req.on("timeout", () => {
+      req.destroy(new Error("CodeY v1 binary request timed out"));
+    });
+
+    req.on("error", (err) => {
+      finish(reject, err);
+    });
+
+    if (requestId && pendingAborts.has(requestId)) {
+      pendingAborts.delete(requestId);
+      req.destroy(createAbortError());
+      return;
+    }
+
+    req.end();
+  });
+}
+
+async function v1RequestBinary(routePath, options = {}) {
+  const { parsed } = validateV1Route("GET", routePath);
+  const endpoint = await resolveV1Endpoint(options);
+  const fullPath = endpoint.basePath + parsed.pathname + parsed.search;
+
+  try {
+    return await sendV1HttpBinary(endpoint, fullPath, options);
+  } catch (err) {
+    if (
+      !options?.endpoint &&
+      err &&
+      err.name !== "AbortError" &&
+      (err.code === "ECONNREFUSED" || err.code === "ECONNRESET")
+    ) {
+      const dir = options?.dataDir || getV1DataDir();
+      if (!options?.dataDir) {
+        cachedV1Endpoint = null;
+      }
+      let refreshed;
+      try {
+        refreshed = await readV1Connection(dir);
+      } catch {
+        throw err;
+      }
+      if (!options?.dataDir) {
+        cachedV1Endpoint = refreshed;
+      }
+      const retryPath = refreshed.basePath + parsed.pathname + parsed.search;
+      return sendV1HttpBinary(refreshed, retryPath, options);
+    }
+    throw err;
+  }
+}
+
+async function checkV1Health(endpoint, timeout = 1500) {
+  const health = await sendV1HttpJson(
+    endpoint,
+    "GET",
+    endpoint.basePath + "/health",
+    undefined,
+    { timeout }
+  );
+  if (
+    !health ||
+    typeof health !== "object" ||
+    health.status !== "ready" ||
+    health.api_version !== 1
+  ) {
+    throw new Error("CodeY v1 backend is not ready");
+  }
+  return health;
+}
+
+async function getBackendCapabilities(forceRefresh = false, options = {}) {
+  if (!forceRefresh && !options?.endpoint && !options?.dataDir && cachedV1Capabilities) {
+    return cachedV1Capabilities;
+  }
+  try {
+    const res = await v1Request("GET", "/capabilities", undefined, {
+      timeout: 5000,
+      ...options,
+    });
+    const normalized = {
+      api_version:
+        typeof res?.api_version === "number" ? res.api_version : 1,
+      backend_version:
+        typeof res?.backend_version === "string"
+          ? res.backend_version
+          : undefined,
+      schema_version:
+        typeof res?.schema_version === "number"
+          ? res.schema_version
+          : undefined,
+      features: Array.isArray(res?.features)
+        ? res.features.filter((f) => typeof f === "string")
+        : [],
+      mcp_versions: Array.isArray(res?.mcp_versions)
+        ? res.mcp_versions.filter((v) => typeof v === "string")
+        : [],
+    };
+    if (!options?.endpoint && !options?.dataDir) {
+      cachedV1Capabilities = normalized;
+    }
+    return normalized;
+  } catch (err) {
+    // Per HANDOFF.md Compat #1: treat 404 from older v1 backend as no extended features
+    if (err && err.statusCode === 404) {
+      const fallback = {
+        api_version: 1,
+        features: [],
+        mcp_versions: [],
+      };
+      if (!options?.endpoint && !options?.dataDir) {
+        cachedV1Capabilities = fallback;
+      }
+      return fallback;
+    }
+    throw err;
+  }
+}
+
+/* ============================================================================
+ * SSE Client (Pure Parser + Auto-Reconnecting Stream)
+ * ========================================================================== */
+
+function createSseParserState() {
+  return {
+    buffer: "",
+    event: "",
+    id: "",
+    dataLines: [],
+  };
+}
+
+/**
+ * Pure incremental SSE chunk parser handling \r\n, \r, \n, comment lines (:keepalive),
+ * id:, event:, and multi-line data:.
+ * @param {{ buffer?: string; event?: string; id?: string; dataLines?: string[] }} state
+ * @param {string | Buffer} chunkText
+ * @returns {Array<{ id: string; event: string; data: string }>}
+ */
+function parseSseChunk(state, chunkText) {
+  if (!state || typeof state !== "object") {
+    throw new Error("SSE parser state object is required");
+  }
+  if (typeof state.buffer !== "string") state.buffer = "";
+  if (typeof state.event !== "string") state.event = "";
+  if (typeof state.id !== "string") state.id = "";
+  if (!Array.isArray(state.dataLines)) state.dataLines = [];
+
+  const text = Buffer.isBuffer(chunkText)
+    ? chunkText.toString("utf8")
+    : String(chunkText || "");
+
+  if (text.length === 0) {
+    return [];
+  }
+
+  let buf = state.buffer + text;
+  // Strip UTF-8 BOM only if it appears at the very start of the stream
+  if (buf.startsWith("\uFEFF")) {
+    buf = buf.slice(1);
+  }
+
+  const emitted = [];
+  let lineStart = 0;
+  let i = 0;
+
+  while (i < buf.length) {
+    const ch = buf.charCodeAt(i);
+    if (ch === 10 /* \n */ || ch === 13 /* \r */) {
+      // If buffer ends on \r, wait for the next chunk to see if \n follows
+      if (ch === 13 && i + 1 === buf.length) {
+        break;
+      }
+      const line = buf.slice(lineStart, i);
+      if (ch === 13 && buf.charCodeAt(i + 1) === 10) {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      lineStart = i;
+
+      if (line.length === 0) {
+        if (state.dataLines.length > 0) {
+          emitted.push({
+            id: state.id,
+            event: state.event || "message",
+            data: state.dataLines.join("\n"),
+          });
+        }
+        state.event = "";
+        state.id = "";
+        state.dataLines = [];
+      } else if (line.charCodeAt(0) === 58 /* ':' */) {
+        // Comment / keepalive line (e.g. ":keepalive") — ignore
+      } else {
+        const colonIdx = line.indexOf(":");
+        const field = colonIdx === -1 ? line : line.slice(0, colonIdx);
+        let value = colonIdx === -1 ? "" : line.slice(colonIdx + 1);
+        if (value.startsWith(" ")) {
+          value = value.slice(1);
+        }
+        if (field === "event") {
+          state.event = value;
+        } else if (field === "id") {
+          if (!value.includes("\0")) {
+            state.id = value;
+          }
+        } else if (field === "data") {
+          state.dataLines.push(value);
+        }
+      }
+    } else {
+      i += 1;
+    }
+  }
+
+  state.buffer = buf.slice(lineStart);
+  return emitted;
+}
+
+function emitSseStatus(session, payload) {
+  if (!session || !session.active || typeof session.onStatus !== "function") {
+    return;
+  }
+  try {
+    session.onStatus(payload);
+  } catch {
+    // isolate listener errors
+  }
+}
+
+function scheduleSseReconnect(session, errorMessage) {
+  if (!session || !session.active || v1ShuttingDown) {
+    return;
+  }
+  if (session.reconnectTimer) {
+    return;
+  }
+  emitSseStatus(session, {
+    state: "reconnecting",
+    cursor: session.cursor,
+    ...(errorMessage ? { error: errorMessage } : {}),
+  });
+
+  const waitMs = session.backoffMs;
+  session.backoffMs = Math.min(V1_SSE_BACKOFF_MAX_MS, session.backoffMs * 2);
+
+  session.reconnectTimer = setTimeout(() => {
+    session.reconnectTimer = null;
+    if (session.active && activeSseSession === session && !v1ShuttingDown) {
+      void connectSseSession(session);
+    }
+  }, waitMs);
+  if (typeof session.reconnectTimer.unref === "function") {
+    session.reconnectTimer.unref();
+  }
+}
+
+async function connectSseSession(session) {
+  if (!session || !session.active || activeSseSession !== session || v1ShuttingDown) {
+    return;
+  }
+
+  let endpoint;
+  try {
+    endpoint = await readV1Connection(session.dataDir || getV1DataDir());
+  } catch (err) {
+    scheduleSseReconnect(
+      session,
+      err instanceof Error ? err.message : "Unable to read connection-v1.json"
+    );
+    return;
+  }
+
+  if (!session.active || activeSseSession !== session || v1ShuttingDown) {
+    return;
+  }
+
+  if (!session.dataDir) {
+    cachedV1Endpoint = endpoint;
+  }
+
+  const backendChanged =
+    (session.lastPid !== null && endpoint.pid !== session.lastPid) ||
+    (session.lastPort !== null && endpoint.port !== session.lastPort);
+  session.lastPid = endpoint.pid;
+  session.lastPort = endpoint.port;
+
+  if (backendChanged) {
+    if (!session.dataDir) {
+      cachedV1Capabilities = null;
+    }
+    emitSseStatus(session, { state: "resync", cursor: session.cursor });
+  }
+
+  // CRITICAL: NEVER include an Origin header!
+  const headers = {
+    Authorization: "Bearer " + endpoint.token,
+    Accept: "text/event-stream",
+    "Cache-Control": "no-cache",
+  };
+  if (session.cursor > 0) {
+    headers["Last-Event-ID"] = String(session.cursor);
+  }
+
+  const req = http.request(
+    {
+      hostname: "127.0.0.1",
+      port: endpoint.port,
+      path: `${endpoint.basePath}/events?after=${session.cursor}`,
+      method: "GET",
+      headers,
+    },
+    (response) => {
+      if (!session.active || activeSseSession !== session) {
+        response.resume();
+        req.destroy();
+        return;
+      }
+
+      const statusCode = response.statusCode || 500;
+      if (statusCode !== 200) {
+        response.resume();
+        if (session.req === req) {
+          session.req = null;
+        }
+        scheduleSseReconnect(session, `SSE connection failed (${statusCode})`);
+        return;
+      }
+
+      session.backoffMs = V1_SSE_BACKOFF_INITIAL_MS;
+      emitSseStatus(session, { state: "connected", cursor: session.cursor });
+
+      const parserState = createSseParserState();
+      response.setEncoding("utf8");
+
+      response.on("data", (chunk) => {
+        if (!session.active || activeSseSession !== session) {
+          return;
+        }
+        const items = parseSseChunk(parserState, chunk);
+        for (const item of items) {
+          if (item.event === "codey") {
+            let parsed;
+            try {
+              parsed = JSON.parse(item.data);
+            } catch {
+              continue;
+            }
+            if (parsed && typeof parsed === "object") {
+              if (
+                typeof parsed.seq === "number" &&
+                Number.isFinite(parsed.seq) &&
+                parsed.seq > session.cursor
+              ) {
+                session.cursor = parsed.seq;
+              } else if (item.id) {
+                const parsedId = Number(item.id);
+                if (Number.isInteger(parsedId) && parsedId > session.cursor) {
+                  session.cursor = parsedId;
+                }
+              }
+              if (typeof session.onEvent === "function") {
+                try {
+                  session.onEvent(parsed);
+                } catch {
+                  // isolate listener errors
+                }
+              }
+            }
+          } else if (item.event === "codey_error") {
+            let errMsg = "CodeY event stream error";
+            try {
+              const errObj = JSON.parse(item.data);
+              if (errObj && typeof errObj.error === "string") {
+                errMsg = errObj.error;
+              }
+            } catch {
+              if (item.data) errMsg = item.data;
+            }
+            if (session.req === req) {
+              session.req = null;
+            }
+            try {
+              req.destroy();
+            } catch {
+              // ignore destroy errors
+            }
+            scheduleSseReconnect(session, errMsg);
+            return;
+          }
+        }
+      });
+
+      const handleDisconnect = (err) => {
+        if (session.req === req) {
+          session.req = null;
+        }
+        if (session.active && activeSseSession === session && !v1ShuttingDown) {
+          scheduleSseReconnect(
+            session,
+            err instanceof Error ? err.message : undefined
+          );
+        }
+      };
+
+      response.on("end", () => handleDisconnect());
+      response.on("close", () => handleDisconnect());
+      response.on("error", (err) => handleDisconnect(err));
+    }
+  );
+
+  session.req = req;
+
+  req.on("error", (err) => {
+    if (session.req === req) {
+      session.req = null;
+    }
+    if (session.active && activeSseSession === session && !v1ShuttingDown) {
+      scheduleSseReconnect(
+        session,
+        err instanceof Error ? err.message : "SSE socket error"
+      );
+    }
+  });
+
+  req.end();
+}
+
+function startEventStream(options = {}) {
+  stopEventStream();
+  const initialCursor =
+    typeof options.afterSeq === "number" &&
+    Number.isFinite(options.afterSeq) &&
+    options.afterSeq > 0
+      ? Math.floor(options.afterSeq)
+      : 0;
+
+  const session = {
+    active: true,
+    cursor: initialCursor,
+    req: null,
+    reconnectTimer: null,
+    backoffMs: V1_SSE_BACKOFF_INITIAL_MS,
+    lastPid: cachedV1Endpoint ? cachedV1Endpoint.pid : null,
+    lastPort: cachedV1Endpoint ? cachedV1Endpoint.port : null,
+    onEvent: options.onEvent,
+    onStatus: options.onStatus,
+    dataDir: options.dataDir,
+  };
+  activeSseSession = session;
+  void connectSseSession(session);
+  return { ok: true, cursor: session.cursor };
+}
+
+function stopEventStream() {
+  const session = activeSseSession;
+  if (!session) {
+    return;
+  }
+  activeSseSession = null;
+  session.active = false;
+  if (session.reconnectTimer) {
+    clearTimeout(session.reconnectTimer);
+    session.reconnectTimer = null;
+  }
+  if (session.req) {
+    try {
+      session.req.destroy();
+    } catch {
+      // ignore destroy errors
+    }
+    session.req = null;
+  }
+  if (typeof session.onStatus === "function" && !v1ShuttingDown) {
+    try {
+      session.onStatus({ state: "disconnected", cursor: session.cursor });
+    } catch {
+      // ignore listener errors
+    }
+  }
+}
+
+/* ============================================================================
+ * Rust v1 Backend Process Supervisor (ensureBackend & shutdownBackend)
+ * ========================================================================== */
+
+function clearV1RestartTimer() {
+  if (v1RestartTimer) {
+    clearTimeout(v1RestartTimer);
+    v1RestartTimer = null;
+  }
+}
+
+function scheduleV1AutoRestart() {
+  if (v1ShuttingDown || v1RestartTimer) {
+    return;
+  }
+  const waitMs = Math.min(
+    V1_RESTART_BACKOFF_MAX_MS,
+    V1_RESTART_BACKOFF_INITIAL_MS * Math.pow(2, v1RestartAttempts)
+  );
+  v1RestartAttempts += 1;
+
+  v1RestartTimer = setTimeout(async () => {
+    v1RestartTimer = null;
+    if (v1ShuttingDown) return;
+    const res = await ensureBackend().catch(() => ({ ok: false }));
+    if (res && res.ok) {
+      v1RestartAttempts = 0;
+      if (activeSseSession && activeSseSession.active) {
+        emitSseStatus(activeSseSession, {
+          state: "resync",
+          cursor: activeSseSession.cursor,
+        });
+        if (activeSseSession.reconnectTimer) {
+          clearTimeout(activeSseSession.reconnectTimer);
+          activeSseSession.reconnectTimer = null;
+        }
+        if (activeSseSession.req) {
+          try {
+            activeSseSession.req.destroy();
+          } catch {
+            // ignore
+          }
+          activeSseSession.req = null;
+        }
+        activeSseSession.backoffMs = V1_SSE_BACKOFF_INITIAL_MS;
+        void connectSseSession(activeSseSession);
+      }
+    } else if (!v1ShuttingDown) {
+      scheduleV1AutoRestart();
+    }
+  }, waitMs);
+
+  if (typeof v1RestartTimer.unref === "function") {
+    v1RestartTimer.unref();
+  }
 }
 
 async function ensureBackendInternal() {
-  const coordinatorDir = getCoordinatorDir();
+  v1ShuttingDown = false;
+  clearV1RestartTimer();
+  const dataDir = getV1DataDir();
 
-  // 1. Check if coordinator is already running or starting
-  let existingStatus = null;
+  // 1. Check if a healthy Rust v1 backend is already running for this data directory
   try {
-    const health = await checkDirectoryHealth(coordinatorDir, 1500);
-    if (health.runtime === "running") {
-      return { ok: true, status: "running" };
-    }
-    if (health.runtime === "starting" || health.runtime === "recovering") {
-      existingStatus = health.runtime;
-    }
+    const existing = await readV1Connection(dataDir);
+    await checkV1Health(existing, 1500);
+    cachedV1Endpoint = existing;
+    v1StartedReady = true;
+    v1RestartAttempts = 0;
+    return {
+      ok: true,
+      status: "ready",
+      dataDir,
+      pid: existing.pid,
+    };
   } catch {
-    // Coordinator unreachable; proceed to launch standalone daemon
+    cachedV1Endpoint = null;
+    cachedV1Capabilities = null;
   }
 
-  let childState = {
+  // 2. Locate codey-backend binary
+  const backendBin = resolveBackendBinary();
+  if (!backendBin) {
+    return {
+      ok: false,
+      status: "missing_binary",
+      error:
+        "Cannot locate codey-backend executable (checked CODEY_BACKEND_EXE, backend/target/release, desktop/, backend/target/debug).",
+    };
+  }
+
+  await fs.promises.mkdir(dataDir, { recursive: true });
+  const logPath = path.join(dataDir, "backend.log");
+
+  const childState = {
     spawnError: null,
     exited: false,
     exitCode: null,
     exitSignal: null,
   };
 
-  // 2. Spawn standalone codey-runtime if not already starting/recovering
-  if (!existingStatus) {
-    const ext = process.platform === "win32" ? ".exe" : "";
-    const runtimeBin = locateBinary("CODEY_RUNTIME_BIN", "codey-runtime" + ext);
-    const nativeCli = locateBinary("CODEY_NATIVE_CLI", "codex" + ext);
-
-    if (!runtimeBin) {
-      return {
-        ok: false,
-        status: "missing_binary",
-        error:
-          "Cannot locate codey-runtime executable (checked CODEY_RUNTIME_BIN, codex-rs/target/release, codex-rs/target/debug).",
-      };
-    }
-    if (!nativeCli) {
-      return {
-        ok: false,
-        status: "missing_binary",
-        error:
-          "Cannot locate codex executable (checked CODEY_NATIVE_CLI, codex-rs/target/release, codex-rs/target/debug).",
-      };
-    }
-
-    await fs.promises.mkdir(coordinatorDir, { recursive: true });
-
-    const args = [
-      "--standalone",
-      "--native",
-      nativeCli,
-      "--runtime",
-      coordinatorDir,
-      "--",
-      "app-server",
-      "-c",
-      "features.multi_agent_v2={enabled=true,non_code_mode_only=false}",
-      "-c",
-      "features.code_mode=true",
-      "-c",
-      "features.step_model_switching=true",
-      "-c",
-      "agents.max_depth=2",
-    ];
-
-    const cliDir = path.dirname(nativeCli);
-    const existingPath = process.env.PATH || process.env.Path || "";
-    const env = {
-      ...process.env,
-      CODEY_RUNTIME_DIR: coordinatorDir,
-      CODEY_AGENT_DIR:
-        process.env.CODEY_AGENT_DIR || path.join(desktopRoot, "agents"),
-      PATH: cliDir + path.delimiter + existingPath,
-    };
-
-    const child = spawn(runtimeBin, args, {
+  let logFd = null;
+  let child = null;
+  try {
+    logFd = fs.openSync(logPath, "a");
+    child = spawn(backendBin, ["--data-dir", dataDir], {
       cwd: repoRoot,
-      env,
-      detached: true,
-      stdio: "ignore",
+      env: {
+        ...process.env,
+        CODEY_DATA_DIR: dataDir,
+      },
+      stdio: ["ignore", logFd, logFd],
       windowsHide: true,
     });
+  } catch (err) {
+    return {
+      ok: false,
+      status: "spawn_error",
+      error: `Failed to spawn codey-backend: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  } finally {
+    if (logFd !== null) {
+      try {
+        fs.closeSync(logFd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
 
-    child.on("error", (err) => {
-      childState.spawnError = err;
-    });
-
-    child.on("exit", (code, signal) => {
+  v1Child = child;
+  v1ChildExitPromise = new Promise((resolve) => {
+    child.once("exit", (code, signal) => {
       childState.exited = true;
       childState.exitCode = code;
       childState.exitSignal = signal;
+      if (v1Child === child) {
+        v1Child = null;
+      }
+      cachedV1Endpoint = null;
+      cachedV1Capabilities = null;
+      resolve();
+
+      if (!v1ShuttingDown && v1StartedReady) {
+        if (activeSseSession && activeSseSession.active) {
+          emitSseStatus(activeSseSession, {
+            state: "reconnecting",
+            cursor: activeSseSession.cursor,
+            error: "CodeY backend exited unexpectedly; restarting",
+          });
+        }
+        scheduleV1AutoRestart();
+      }
     });
+  });
 
-    child.unref();
-  }
+  child.on("error", (err) => {
+    childState.spawnError = err;
+  });
 
-  // 3. Poll /api/health until running or timeout (35s)
-  const deadline = Date.now() + ENSURE_TIMEOUT_MS;
-  let lastStatus = existingStatus || "starting";
-
+  // 3. Poll connection-v1.json + /health up to 25 seconds
+  const deadline = Date.now() + V1_ENSURE_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (childState.spawnError) {
       return {
         ok: false,
         status: "spawn_error",
-        error: `Failed to spawn codey-runtime: ${childState.spawnError.message}`,
+        error: `Failed to spawn codey-backend: ${childState.spawnError.message}`,
       };
     }
+
+    try {
+      const endpoint = await readV1Connection(dataDir);
+      await checkV1Health(endpoint, 1000);
+      cachedV1Endpoint = endpoint;
+      v1StartedReady = true;
+      v1RestartAttempts = 0;
+      return {
+        ok: true,
+        status: "ready",
+        dataDir,
+        pid: endpoint.pid,
+      };
+    } catch {
+      // Backend HTTP listener not ready yet
+    }
+
     if (
       childState.exited &&
       ((childState.exitCode !== null && childState.exitCode !== 0) ||
         childState.exitSignal)
     ) {
-      const detail =
-        childState.exitCode !== null
-          ? `exit code ${childState.exitCode}`
-          : `signal ${childState.exitSignal}`;
-      return {
-        ok: false,
-        status: "exited",
-        error: `CodeY runtime terminated early (${detail}). Check ${path.join(coordinatorDir, "service.log")}`,
-      };
-    }
-
-    try {
-      const health = await checkDirectoryHealth(coordinatorDir, 1000);
-      lastStatus = health.runtime || lastStatus;
-      if (health.runtime === "running") {
-        return { ok: true, status: "running" };
-      }
-      if (health.runtime === "recovery_failed") {
+      // Re-check once in case another backend instance already owns the lock
+      try {
+        const endpoint = await readV1Connection(dataDir);
+        await checkV1Health(endpoint, 1000);
+        cachedV1Endpoint = endpoint;
+        v1StartedReady = true;
+        v1RestartAttempts = 0;
+        return {
+          ok: true,
+          status: "ready",
+          dataDir,
+          pid: endpoint.pid,
+        };
+      } catch {
+        const detail =
+          childState.exitCode !== null
+            ? `exit code ${childState.exitCode}`
+            : `signal ${childState.exitSignal}`;
         return {
           ok: false,
-          status: "recovery_failed",
-          error: `CodeY coordinator entered recovery_failed state. Check ${path.join(coordinatorDir, "service.log")}`,
+          status: "exited",
+          error: `CodeY v1 backend terminated early (${detail}). Check ${logPath}`,
         };
       }
-    } catch {
-      // Runtime HTTP listener not ready yet
     }
 
-    await delay(ENSURE_POLL_INTERVAL_MS);
+    await delay(V1_ENSURE_POLL_INTERVAL_MS);
   }
 
   return {
     ok: false,
-    status: lastStatus,
-    error: `CodeY coordinator did not become healthy within 35s. Check ${path.join(coordinatorDir, "service.log")}`,
+    status: "timeout",
+    error: `CodeY v1 backend did not become healthy within 25s. Check ${logPath}`,
   };
 }
 
@@ -541,6 +1712,58 @@ function ensureBackend() {
   return inFlightEnsure;
 }
 
+async function shutdownBackend() {
+  v1ShuttingDown = true;
+  clearV1RestartTimer();
+  stopEventStream();
+
+  // Best-effort POST /admin/shutdown (2s timeout)
+  try {
+    const endpoint =
+      cachedV1Endpoint || (await readV1Connection(getV1DataDir()).catch(() => null));
+    if (endpoint) {
+      await sendV1HttpJson(
+        endpoint,
+        "POST",
+        endpoint.basePath + "/admin/shutdown",
+        undefined,
+        { timeout: 2000 }
+      ).catch(() => {});
+    }
+  } catch {
+    // ignore shutdown request errors
+  }
+
+  // Wait up to 4s for spawned child exit
+  if (v1Child && v1ChildExitPromise) {
+    const childRef = v1Child;
+    let timeoutHandle = null;
+    await Promise.race([
+      v1ChildExitPromise,
+      new Promise((resolve) => {
+        timeoutHandle = setTimeout(resolve, 4000);
+        if (typeof timeoutHandle.unref === "function") {
+          timeoutHandle.unref();
+        }
+      }),
+    ]);
+    if (timeoutHandle) {
+      clearTimeout(timeoutHandle);
+    }
+    if (v1Child === childRef) {
+      try {
+        childRef.kill();
+      } catch {
+        // ignore kill errors
+      }
+      v1Child = null;
+    }
+  }
+
+  cachedV1Endpoint = null;
+  cachedV1Capabilities = null;
+}
+
 module.exports = {
   desktopRoot,
   repoRoot,
@@ -548,6 +1771,9 @@ module.exports = {
   MESSAGE_SEND_LIMIT,
   DEFAULT_BODY_LIMIT,
   MAX_RESPONSE_BYTES,
+  V1_LARGE_BODY_LIMIT,
+  V1_DEFAULT_BODY_LIMIT,
+  V1_BINARY_LIMIT,
   getCoordinatorDir,
   getRuntimeDir,
   getBodyLimit,
@@ -556,4 +1782,18 @@ module.exports = {
   abortRequest,
   abortAllRequests,
   ensureBackend,
+  shutdownBackend,
+  getV1DataDir,
+  resolveBackendBinary,
+  readV1Connection,
+  validateV1Route,
+  getV1BodyLimit,
+  v1Request,
+  v1RequestBinary,
+  checkV1Health,
+  getBackendCapabilities,
+  createSseParserState,
+  parseSseChunk,
+  startEventStream,
+  stopEventStream,
 };

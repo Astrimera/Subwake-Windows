@@ -1,23 +1,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ComposerAttachment,
-  HistoryReadResponse,
-  HistorySearchResponse,
-  HistoryThread,
-  HistoryTurn,
   ModelConnections,
   NativeModel,
+  PendingRequest,
   PermissionSelection,
+  V1ChatListRow,
+  V1Message,
+  V1Project,
 } from "../types/protocol";
 import { useI18n } from "../i18n";
-import { apiRequest } from "../lib/ipc";
-import { cn, mergeHistoryResults, modelEfforts } from "../lib/format";
+import { hasDesktopBridge, makeRequestId } from "../lib/ipc";
+import { cn, modelEfforts } from "../lib/format";
+import { isV1RunActive, mapV1ApprovalToPendingRequest } from "../lib/v1Adapters";
+import { v1Api } from "../lib/v1Client";
 import {
   CodeYMarkSmall,
   IconAlert,
   IconArrowLeft,
   IconCheck,
   IconClock,
+  IconExternalLink,
   IconFolder,
   IconHistory,
   IconRefresh,
@@ -34,18 +37,16 @@ export interface HistoryModalProps {
   models: NativeModel[];
   connections: ModelConnections | null;
   onToast: (msg: string, tone?: "info" | "done" | "error") => void;
-}
-
-interface HistorySendReceipt {
-  id?: string;
-  thread_id?: string;
-  status?: string;
+  onOpenChat?: (chatId: string) => void;
 }
 
 const DEFAULT_HISTORY_PERMISSIONS: PermissionSelection = {
   approvalPolicy: "on-request",
   sandboxMode: "workspaceWrite",
 };
+
+const PAGE_LIMIT = 30;
+const MESSAGES_PAGE_LIMIT = 100;
 
 function isAbortError(error: unknown): boolean {
   return (
@@ -57,24 +58,6 @@ function isAbortError(error: unknown): boolean {
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
   return String(error || "Unknown error");
-}
-
-function generateUuid(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  const bytes = new Uint8Array(16);
-  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
-    crypto.getRandomValues(bytes);
-  } else {
-    for (let i = 0; i < 16; i += 1) {
-      bytes[i] = Math.floor(Math.random() * 256);
-    }
-  }
-  bytes[6] = (bytes[6] & 0x0f) | 0x40;
-  bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 function formatHistoryTimestamp(value: number | undefined, locale: string): string {
@@ -95,12 +78,53 @@ function formatHistoryTimestamp(value: number | undefined, locale: string): stri
   }
 }
 
+function mergeChatRows(existing: V1ChatListRow[], incoming: V1ChatListRow[]): V1ChatListRow[] {
+  const map = new Map<string, V1ChatListRow>();
+  for (const row of existing) map.set(row.id, row);
+  for (const row of incoming) map.set(row.id, row);
+  return [...map.values()].sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+}
+
+function mergeMessagesBySeq(older: V1Message[], newer: V1Message[]): V1Message[] {
+  const map = new Map<number, V1Message>();
+  for (const m of older) map.set(m.seq, m);
+  for (const m of newer) map.set(m.seq, m);
+  return [...map.values()].sort((a, b) => a.seq - b.seq);
+}
+
+function formatMessageText(msg: V1Message, attachmentBadge: string): string {
+  const item = msg.item;
+  if (item.type === "user") {
+    const base = item.text || "";
+    if (Array.isArray(item.files) && item.files.length > 0) {
+      const suffix = item.files.map(() => attachmentBadge).join(" ");
+      return base ? `${base}\n${suffix}` : suffix;
+    }
+    return base;
+  }
+  if (item.type === "assistant") {
+    if (item.text?.trim()) return item.text;
+    if (Array.isArray(item.calls) && item.calls.length > 0) {
+      return item.calls.map((c) => `\`${c.name}()\``).join(" · ");
+    }
+    return "";
+  }
+  if (item.type === "tool") {
+    return `\`${item.name}\``;
+  }
+  if (item.type === "notice") {
+    return item.text || "";
+  }
+  return "";
+}
+
 export function HistoryModal({
   open,
   onClose,
   models,
   connections,
   onToast,
+  onOpenChat,
 }: HistoryModalProps) {
   const { t, locale } = useI18n();
 
@@ -108,21 +132,23 @@ export function HistoryModal({
   const [project, setProject] = useState("");
   const [query, setQuery] = useState("");
   const [archived, setArchived] = useState(false);
-  const [results, setResults] = useState<HistorySearchResponse | null>(null);
+  const [projects, setProjects] = useState<V1Project[]>([]);
+  const [chats, setChats] = useState<V1ChatListRow[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [searching, setSearching] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [searchError, setSearchError] = useState("");
 
-  // Thread detail view state
-  const [target, setTarget] = useState<HistoryThread | null>(null);
-  const [detail, setDetail] = useState<HistoryReadResponse | null>(null);
+  // Chat detail view state
+  const [target, setTarget] = useState<V1ChatListRow | null>(null);
+  const [messages, setMessages] = useState<V1Message[]>([]);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
-  const [olderTurns, setOlderTurns] = useState<HistoryTurn[]>([]);
-  const [olderCursor, setOlderCursor] = useState<string | null | undefined>(undefined);
   const [loadingOlder, setLoadingOlder] = useState(false);
+  const [pendingRequests, setPendingRequests] = useState<PendingRequest[]>([]);
   const [replyBusyId, setReplyBusyId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
-  const [receipt, setReceipt] = useState<HistorySendReceipt | null>(null);
+  const [sentOk, setSentOk] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [selectedModel, setSelectedModel] = useState("");
   const [selectedEffort, setSelectedEffort] = useState("");
@@ -131,15 +157,17 @@ export function HistoryModal({
   const queryInputRef = useRef<HTMLInputElement | null>(null);
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
   const searchVersionRef = useRef(0);
-  const searchAbortRef = useRef<AbortController | null>(null);
-  const searchFollowupTimerRef = useRef<number | undefined>(undefined);
   const targetIdRef = useRef<string | null>(null);
+  const detailAbortRef = useRef<AbortController | null>(null);
   const olderAbortRef = useRef<AbortController | null>(null);
-  const manualRefreshRef = useRef<(() => void) | null>(null);
-  const pendingSendRef = useRef<{ identity: string; id: string } | null>(null);
   const lastAutoScrollCountRef = useRef(0);
 
   targetIdRef.current = target?.id ?? null;
+
+  const projectsById = useMemo(
+    () => new Map<string, V1Project>(projects.map((p) => [p.id, p])),
+    [projects]
+  );
 
   // Escape key closes modal
   useEffect(() => {
@@ -163,241 +191,206 @@ export function HistoryModal({
     return () => window.cancelAnimationFrame(id);
   }, [open, target]);
 
+  // Load projects list once when opening modal
+  useEffect(() => {
+    if (!open || !hasDesktopBridge() || !window.codey?.v1Request) return;
+    let active = true;
+    void v1Api
+      .listProjects()
+      .then((res) => {
+        if (active && Array.isArray(res.projects)) {
+          setProjects(res.projects);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open]);
+
   // Abort everything cleanly when modal closes
   useEffect(() => {
     if (open) return;
     searchVersionRef.current += 1;
-    window.clearTimeout(searchFollowupTimerRef.current);
-    searchAbortRef.current?.abort();
-    searchAbortRef.current = null;
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
     olderAbortRef.current?.abort();
     olderAbortRef.current = null;
-    pendingSendRef.current = null;
     setTarget(null);
-    setDetail(null);
-    setOlderTurns([]);
-    setOlderCursor(undefined);
+    setMessages([]);
+    setHasMoreOlder(false);
+    setPendingRequests([]);
     setSearchError("");
     setDetailError("");
-    setReceipt(null);
+    setSentOk(false);
     setReplyBusyId(null);
     setSending(false);
     setLoadingMore(false);
     setLoadingOlder(false);
   }, [open]);
 
-  // Debounced search (250ms) + monotonic version + AbortController + pending content follow-up
+  // Resolve project filter query -> matching project_id if user typed a project name/path
+  const resolvedProjectParam = useMemo(() => {
+    const trimmed = project.trim();
+    if (!trimmed) return undefined;
+    const lower = trimmed.toLowerCase();
+    const matched = projects.find(
+      (p) =>
+        p.id === trimmed ||
+        p.title.toLowerCase().includes(lower) ||
+        p.root.toLowerCase().includes(lower)
+    );
+    return matched ? matched.id : trimmed;
+  }, [project, projects]);
+
+  // Debounced v1 listChats search (250ms)
   useEffect(() => {
     if (!open) return;
     const version = ++searchVersionRef.current;
-    window.clearTimeout(searchFollowupTimerRef.current);
-    searchAbortRef.current?.abort();
-    searchAbortRef.current = null;
     setLoadingMore(false);
     setSearching(true);
     setSearchError("");
 
     let active = true;
 
-    async function runSearch(cursor?: string) {
-      if (!active || searchVersionRef.current !== version) return;
-      searchAbortRef.current?.abort();
-      const controller = new AbortController();
-      searchAbortRef.current = controller;
-
-      try {
-        const value = await apiRequest<HistorySearchResponse>(
-          "/api/history/search",
-          { query, project, archived, cursor },
-          { signal: controller.signal }
-        );
-        if (!active || searchVersionRef.current !== version || controller.signal.aborted) {
-          return;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await v1Api.listChats({
+            project: resolvedProjectParam,
+            search: query.trim() || undefined,
+            archived,
+            limit: PAGE_LIMIT,
+          });
+          if (!active || searchVersionRef.current !== version) return;
+          setChats(Array.isArray(res.chats) ? res.chats : []);
+          setNextCursor(res.next_cursor ?? null);
+          setSearchError("");
+        } catch (err) {
+          if (!active || searchVersionRef.current !== version || isAbortError(err)) return;
+          setSearchError(errorMessage(err));
+        } finally {
+          if (active && searchVersionRef.current === version) {
+            setSearching(false);
+          }
         }
-        const incoming = Array.isArray(value.data) ? value.data : [];
-        setResults((previous) => ({
-          ...value,
-          data: cursor ? mergeHistoryResults(previous?.data || [], incoming) : incoming,
-        }));
-        setSearchError("");
-        setSearching(false);
-
-        if (value.pending && value.nextCursor) {
-          const nextCursor = value.nextCursor;
-          searchFollowupTimerRef.current = window.setTimeout(() => {
-            void runSearch(nextCursor);
-          }, value.retryAfterMs || 1000);
-        }
-      } catch (err) {
-        if (!active || searchVersionRef.current !== version || isAbortError(err)) {
-          return;
-        }
-        setSearchError(errorMessage(err));
-        setSearching(false);
-      }
-    }
-
-    const debounceTimer = window.setTimeout(() => {
-      void runSearch();
+      })();
     }, 250);
 
     return () => {
       active = false;
-      window.clearTimeout(debounceTimer);
-      window.clearTimeout(searchFollowupTimerRef.current);
+      window.clearTimeout(timer);
       searchVersionRef.current += 1;
-      searchAbortRef.current?.abort();
-      searchAbortRef.current = null;
     };
-  }, [open, query, project, archived]);
+  }, [open, query, resolvedProjectParam, archived]);
 
   const handleLoadMore = useCallback(async () => {
-    if (!results?.nextCursor || results.pending || loadingMore) return;
+    if (!nextCursor || loadingMore) return;
     const version = searchVersionRef.current;
-    const cursor = results.nextCursor;
+    const cursor = nextCursor;
     setLoadingMore(true);
     setSearchError("");
-    window.clearTimeout(searchFollowupTimerRef.current);
-    searchAbortRef.current?.abort();
-
-    const controller = new AbortController();
-    searchAbortRef.current = controller;
-
-    async function fetchPage(pageCursor: string) {
-      try {
-        const next = await apiRequest<HistorySearchResponse>(
-          "/api/history/search",
-          { query, project, archived, cursor: pageCursor },
-          { signal: controller.signal }
-        );
-        if (searchVersionRef.current !== version || controller.signal.aborted) return;
-        const incoming = Array.isArray(next.data) ? next.data : [];
-        setResults((current) => ({
-          ...next,
-          data: mergeHistoryResults(current?.data || [], incoming),
-        }));
-        setLoadingMore(false);
-
-        if (next.pending && next.nextCursor) {
-          const followCursor = next.nextCursor;
-          searchFollowupTimerRef.current = window.setTimeout(() => {
-            if (searchVersionRef.current === version) {
-              void fetchPage(followCursor);
-            }
-          }, next.retryAfterMs || 1000);
-        }
-      } catch (err) {
-        if (searchVersionRef.current !== version || isAbortError(err)) return;
-        setSearchError(errorMessage(err));
+    try {
+      const res = await v1Api.listChats({
+        project: resolvedProjectParam,
+        search: query.trim() || undefined,
+        archived,
+        cursor,
+        limit: PAGE_LIMIT,
+      });
+      if (searchVersionRef.current !== version) return;
+      setChats((prev) => mergeChatRows(prev, Array.isArray(res.chats) ? res.chats : []));
+      setNextCursor(res.next_cursor ?? null);
+    } catch (err) {
+      if (searchVersionRef.current !== version || isAbortError(err)) return;
+      setSearchError(errorMessage(err));
+    } finally {
+      if (searchVersionRef.current === version) {
         setLoadingMore(false);
       }
     }
+  }, [archived, loadingMore, nextCursor, query, resolvedProjectParam]);
 
-    await fetchPage(cursor);
-  }, [results, loadingMore, query, project, archived]);
+  const refreshDetailMessages = useCallback(async (chatId: string, resetScroll = false) => {
+    detailAbortRef.current?.abort();
+    const controller = new AbortController();
+    detailAbortRef.current = controller;
 
-  // Thread detail polling (2000ms, pauses when tab hidden, AbortController on switch/close)
-  useEffect(() => {
-    if (!open || !target) {
-      manualRefreshRef.current = null;
-      return;
+    try {
+      const [msgRes, approvalRes] = await Promise.all([
+        v1Api.getChatMessages(chatId, { limit: MESSAGES_PAGE_LIMIT }, controller.signal),
+        v1Api.listApprovals(true).catch(() => ({ approvals: [] })),
+      ]);
+      if (controller.signal.aborted || targetIdRef.current !== chatId) return;
+      const incoming = Array.isArray(msgRes.messages) ? msgRes.messages : [];
+      setMessages((prev) => (resetScroll ? incoming : mergeMessagesBySeq(prev, incoming)));
+      setHasMoreOlder((prev) =>
+        resetScroll ? incoming.length >= MESSAGES_PAGE_LIMIT : prev
+      );
+      const chatApprovals = (approvalRes.approvals || [])
+        .filter((a) => a.chat_id === chatId && a.state === "pending")
+        .map(mapV1ApprovalToPendingRequest);
+      setPendingRequests(chatApprovals);
+      setDetailError("");
+    } catch (err) {
+      if (controller.signal.aborted || isAbortError(err) || targetIdRef.current !== chatId) {
+        return;
+      }
+      setDetailError(errorMessage(err));
+    } finally {
+      if (targetIdRef.current === chatId) {
+        setDetailLoading(false);
+      }
     }
+  }, []);
 
-    const threadId = target.id;
+  // Load & poll selected chat messages
+  useEffect(() => {
+    if (!open || !target) return;
+    const chatId = target.id;
     let active = true;
     let timer: number | undefined;
-    let controller: AbortController | null = null;
 
     olderAbortRef.current?.abort();
     olderAbortRef.current = null;
-    pendingSendRef.current = null;
     lastAutoScrollCountRef.current = 0;
 
-    setDetail(null);
+    setMessages([]);
+    setHasMoreOlder(false);
+    setPendingRequests([]);
     setDetailLoading(true);
-    setOlderTurns([]);
-    setOlderCursor(undefined);
     setLoadingOlder(false);
-    setReceipt(null);
+    setSentOk(false);
     setDetailError("");
     setReplyBusyId(null);
 
-    const scheduleNext = () => {
+    const tick = async (initial: boolean) => {
       if (!active || document.hidden) return;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        void pollRead();
-      }, 2000);
-    };
-
-    const pollRead = async () => {
-      if (!active || document.hidden) return;
-      controller?.abort();
-      const nextController = new AbortController();
-      controller = nextController;
-
-      try {
-        const value = await apiRequest<HistoryReadResponse>(
-          "/api/history/read",
-          { thread_id: threadId },
-          { signal: nextController.signal }
-        );
-        if (!active || nextController.signal.aborted || targetIdRef.current !== threadId) {
-          return;
-        }
-        setDetail(value);
-        setDetailLoading(false);
-        setDetailError("");
-      } catch (err) {
-        if (!active || nextController.signal.aborted || isAbortError(err)) {
-          return;
-        }
-        if (targetIdRef.current === threadId) {
-          setDetailLoading(false);
-          setDetailError(errorMessage(err));
-        }
-      } finally {
-        scheduleNext();
+      await refreshDetailMessages(chatId, initial);
+      if (active && targetIdRef.current === chatId) {
+        timer = window.setTimeout(() => {
+          void tick(false);
+        }, 2500);
       }
     };
 
-    manualRefreshRef.current = () => {
-      window.clearTimeout(timer);
-      void pollRead();
-    };
-
-    const onVisibilityChange = () => {
-      if (!active) return;
-      if (document.hidden) {
-        window.clearTimeout(timer);
-        controller?.abort();
-      } else {
-        window.clearTimeout(timer);
-        void pollRead();
-      }
-    };
-
-    document.addEventListener("visibilitychange", onVisibilityChange);
-    void pollRead();
+    void tick(true);
 
     return () => {
       active = false;
-      manualRefreshRef.current = null;
       window.clearTimeout(timer);
-      controller?.abort();
+      detailAbortRef.current?.abort();
+      detailAbortRef.current = null;
       olderAbortRef.current?.abort();
       olderAbortRef.current = null;
-      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [open, target?.id]);
-
-  const effectiveOlderCursor =
-    olderCursor === undefined ? (detail?.nextCursor ?? null) : olderCursor;
+  }, [open, target?.id, refreshDetailMessages]);
 
   const handleLoadOlder = useCallback(async () => {
-    if (!target || !effectiveOlderCursor || loadingOlder) return;
-    const threadId = target.id;
-    const cursor = effectiveOlderCursor;
+    if (!target || !hasMoreOlder || loadingOlder || messages.length === 0) return;
+    const chatId = target.id;
+    const oldestSeq = messages[0]?.seq;
+    if (typeof oldestSeq !== "number") return;
 
     olderAbortRef.current?.abort();
     const controller = new AbortController();
@@ -406,63 +399,50 @@ export function HistoryModal({
     setDetailError("");
 
     try {
-      const page = await apiRequest<HistoryReadResponse>(
-        "/api/history/read",
-        { thread_id: threadId, cursor },
-        { signal: controller.signal }
+      const res = await v1Api.getChatMessages(
+        chatId,
+        { before: oldestSeq, limit: MESSAGES_PAGE_LIMIT },
+        controller.signal
       );
-      if (controller.signal.aborted || targetIdRef.current !== threadId) return;
-      setOlderTurns((previous) => [...(page.turns || []), ...previous]);
-      setOlderCursor(page.nextCursor ?? null);
+      if (controller.signal.aborted || targetIdRef.current !== chatId) return;
+      const older = Array.isArray(res.messages) ? res.messages : [];
+      setMessages((prev) => mergeMessagesBySeq(older, prev));
+      setHasMoreOlder(older.length >= MESSAGES_PAGE_LIMIT);
     } catch (err) {
-      if (isAbortError(err) || targetIdRef.current !== threadId) return;
+      if (isAbortError(err) || targetIdRef.current !== chatId) return;
       const msg = errorMessage(err);
       setDetailError(msg);
       onToast(msg, "error");
     } finally {
-      if (targetIdRef.current === threadId) {
+      if (targetIdRef.current === chatId) {
         setLoadingOlder(false);
       }
     }
-  }, [target, effectiveOlderCursor, loadingOlder, onToast]);
-
-  const mergedTurns = useMemo(() => {
-    const map = new Map<string, HistoryTurn>();
-    for (const turn of olderTurns) map.set(turn.id, turn);
-    for (const turn of detail?.turns || []) map.set(turn.id, turn);
-    return [...map.values()];
-  }, [olderTurns, detail?.turns]);
+  }, [hasMoreOlder, loadingOlder, messages, onToast, target]);
 
   const transcriptMessages = useMemo(() => {
-    const items: Array<{ id: string; user: boolean; text: string }> = [];
-    let fallbackIndex = 0;
-    for (const turn of mergedTurns) {
-      for (const item of turn.items || []) {
-        if (item.type !== "userMessage" && item.type !== "agentMessage") continue;
-        const text =
-          item.text ||
-          (item.content || [])
-            .map((part) =>
-              typeof part.text === "string" && part.text.length > 0
-                ? part.text
-                : t("history.attachmentBadge")
-            )
-            .join("\n");
-        items.push({
-          id: item.id || `${turn.id}-${fallbackIndex++}`,
-          user: item.type === "userMessage",
-          text,
-        });
-      }
+    const items: Array<{ id: string; role: "user" | "assistant" | "meta"; text: string }> = [];
+    for (const msg of messages) {
+      const text = formatMessageText(msg, t("history.attachmentBadge"));
+      if (!text.trim()) continue;
+      const role =
+        msg.item.type === "user"
+          ? "user"
+          : msg.item.type === "assistant"
+            ? "assistant"
+            : "meta";
+      items.push({
+        id: `v1-msg-${msg.seq}`,
+        role,
+        text,
+      });
     }
     return items;
-  }, [mergedTurns, t]);
+  }, [messages, t]);
 
-  const isReplying =
-    mergedTurns.length > 0 &&
-    mergedTurns[mergedTurns.length - 1]?.status === "inProgress";
+  const isReplying = Boolean(target && isV1RunActive(target.run_state));
 
-  // Smoothly scroll to bottom when initial detail loads or new messages arrive
+  // Scroll to bottom when initial transcript loads
   useEffect(() => {
     if (!target || loadingOlder) return;
     if (
@@ -477,23 +457,27 @@ export function HistoryModal({
   const handleReplyRequest = useCallback(
     async (requestId: string, body: Record<string, unknown>) => {
       if (!target) return;
-      const threadId = target.id;
+      const chatId = target.id;
+      const approvalId = String(body.approval_id || requestId);
+      const decision = String(body.decision || "");
       setReplyBusyId(requestId);
       setDetailError("");
       try {
-        await apiRequest("/api/history/reply", { ...body, thread_id: threadId });
-        if (targetIdRef.current !== threadId) return;
-        setDetail((current) =>
-          current
-            ? {
-                ...current,
-                requests: (current.requests || []).filter((r) => r.id !== requestId),
-              }
-            : current
-        );
-        manualRefreshRef.current?.();
+        if (decision === "answer") {
+          await v1Api.resolveApproval(approvalId, {
+            decision: "answer",
+            answer: String(body.answer || ""),
+          });
+        } else if (decision === "deny" || decision === "decline") {
+          await v1Api.resolveApproval(approvalId, { decision: "deny" });
+        } else {
+          await v1Api.resolveApproval(approvalId, { decision: "approve" });
+        }
+        if (targetIdRef.current !== chatId) return;
+        setPendingRequests((prev) => prev.filter((r) => r.id !== requestId));
+        void refreshDetailMessages(chatId, false);
       } catch (err) {
-        if (targetIdRef.current === threadId) {
+        if (targetIdRef.current === chatId) {
           const msg = errorMessage(err);
           setDetailError(msg);
           onToast(msg, "error");
@@ -503,7 +487,7 @@ export function HistoryModal({
         setReplyBusyId((current) => (current === requestId ? null : current));
       }
     },
-    [target, onToast]
+    [target, onToast, refreshDetailMessages]
   );
 
   const handleChangeModel = useCallback(
@@ -514,6 +498,9 @@ export function HistoryModal({
         return;
       }
       if (selectedEffort) {
+        const customMatch = connections?.models?.find(
+          (m) => m.id === nextModel || m.model === nextModel
+        );
         const prefMatch = connections?.preferenceModels?.find(
           (m) => m.id === nextModel || m.model === nextModel
         );
@@ -521,15 +508,17 @@ export function HistoryModal({
           (m) => m.id === nextModel || m.model === nextModel
         );
         const supported =
-          prefMatch?.efforts && prefMatch.efforts.length > 0
-            ? prefMatch.efforts
-            : modelEfforts(nativeMatch);
+          customMatch && customMatch.efforts.length > 0
+            ? customMatch.efforts
+            : prefMatch?.efforts && prefMatch.efforts.length > 0
+              ? prefMatch.efforts
+              : modelEfforts(nativeMatch);
         if (supported.length > 0 && !supported.includes(selectedEffort)) {
           setSelectedEffort("");
         }
       }
     },
-    [connections?.preferenceModels, models, selectedEffort]
+    [connections?.models, connections?.preferenceModels, models, selectedEffort]
   );
 
   const handleSendMessage = useCallback(
@@ -539,102 +528,82 @@ export function HistoryModal({
       input: Array<Record<string, unknown>>;
     }) => {
       if (!target) return;
-      const threadId = target.id;
+      const chatId = target.id;
       const text = payload.text.trim() || t("history.attachmentBadge");
-      const input =
-        payload.input && payload.input.length > 0
-          ? payload.input
-          : [{ type: "text", text, text_elements: [] }];
-      const fileAttachments = (payload.attachments || [])
-        .filter((a) => Boolean(a.path))
-        .map((a) => ({ path: a.path, label: a.name }));
-
-      const body = {
-        thread_id: threadId,
-        text,
-        model: selectedModel || null,
-        effort: selectedEffort || null,
-        options: {},
-        context: {
-          input,
-          attachments: fileAttachments,
-        },
-      };
-
-      const identity = JSON.stringify(body);
-      if (!pendingSendRef.current || pendingSendRef.current.identity !== identity) {
-        pendingSendRef.current = { identity, id: generateUuid() };
-      }
 
       setSending(true);
       setDetailError("");
-      setReceipt(null);
+      setSentOk(false);
 
       try {
-        const result = await apiRequest<HistorySendReceipt>("/api/history/send", {
-          ...body,
-          id: pendingSendRef.current.id,
-        });
-        if (targetIdRef.current !== threadId) return;
-        setReceipt(result);
-        if (result?.status !== "delivered") {
-          const uncertainMsg = t("history.uncertainSend");
-          setDetailError(uncertainMsg);
-          onToast(uncertainMsg, "error");
-          throw new Error(uncertainMsg);
+        const uploadedIds: string[] = [];
+        for (const att of payload.attachments || []) {
+          if (att.path) {
+            const uploaded = await v1Api.uploadLocalFile(chatId, att.path);
+            uploadedIds.push(uploaded.id);
+          } else if (att.dataUrl) {
+            const commaIdx = att.dataUrl.indexOf(",");
+            const base64 = commaIdx >= 0 ? att.dataUrl.slice(commaIdx + 1) : att.dataUrl;
+            const uploaded = await v1Api.uploadChatFile(chatId, att.name, base64);
+            uploadedIds.push(uploaded.id);
+          }
         }
-        pendingSendRef.current = null;
+
+        await v1Api.submitRun(chatId, {
+          request_id: makeRequestId(),
+          input: { text, files: uploadedIds },
+          model_id: selectedModel || null,
+          effort: selectedEffort || null,
+        });
+
+        if (targetIdRef.current !== chatId) return;
+        setSentOk(true);
         setDetailError("");
         onToast(t("history.sentSuccess"), "done");
-        manualRefreshRef.current?.();
+        void refreshDetailMessages(chatId, false);
         window.requestAnimationFrame(() => {
           transcriptEndRef.current?.scrollIntoView({ behavior: "smooth" });
         });
       } catch (err) {
         const msg = errorMessage(err);
-        if (targetIdRef.current === threadId) {
+        if (targetIdRef.current === chatId) {
           setDetailError(msg);
-          if (msg !== t("history.uncertainSend")) {
-            onToast(msg, "error");
-          }
+          onToast(msg, "error");
         }
         throw err;
       } finally {
         setSending(false);
       }
     },
-    [target, selectedModel, selectedEffort, t, onToast]
+    [target, selectedModel, selectedEffort, t, onToast, refreshDetailMessages]
   );
 
-  const handleOpenThread = useCallback((thread: HistoryThread) => {
-    setTarget(thread);
+  const handleOpenThread = useCallback((chat: V1ChatListRow) => {
+    setTarget(chat);
   }, []);
 
   const handleBackToSearch = useCallback(() => {
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
     olderAbortRef.current?.abort();
     olderAbortRef.current = null;
-    pendingSendRef.current = null;
     setTarget(null);
-    setDetail(null);
-    setOlderTurns([]);
-    setOlderCursor(undefined);
+    setMessages([]);
+    setHasMoreOlder(false);
+    setPendingRequests([]);
     setDetailError("");
-    setReceipt(null);
+    setSentOk(false);
   }, []);
 
   if (!open) return null;
 
-  const activeThread = detail?.thread || target;
-  const threadTitle =
-    activeThread?.name || activeThread?.preview || activeThread?.id || "";
-  const threadSubtitle = activeThread
-    ? activeThread.cwd
-      ? `${activeThread.cwd} · ${activeThread.id}`
-      : activeThread.id
+  const activeProject = target?.project_id ? projectsById.get(target.project_id) : undefined;
+  const threadTitle = target?.title || target?.id || "";
+  const threadSubtitle = target
+    ? activeProject?.root
+      ? `${activeProject.root} · ${target.id}`
+      : target.id
     : "";
-  const canAcceptDirectInput =
-    (detail?.thread?.canAcceptDirectInput ?? target?.canAcceptDirectInput) !== false;
-  const searchEntries = results?.data || [];
 
   return (
     <div
@@ -673,6 +642,19 @@ export function HistoryModal({
                   {threadSubtitle}
                 </p>
               </div>
+              {onOpenChat && (
+                <button
+                  type="button"
+                  className="cy-btn cy-btn-primary cy-btn-sm"
+                  onClick={() => {
+                    onOpenChat(target.id);
+                    onClose();
+                  }}
+                >
+                  <IconExternalLink size={13} />
+                  <span>{t("v1.taskOpenChat")}</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="cy-modal-head-brand">
@@ -762,12 +744,7 @@ export function HistoryModal({
                   <span>{t("history.archivedToggle")}</span>
                 </label>
 
-                {results?.pending ? (
-                  <span className="cy-history-status-note" role="status">
-                    <span className="cy-status-dot" data-tone="active" />
-                    <span>{t("history.searchingContent")}</span>
-                  </span>
-                ) : searching ? (
+                {searching ? (
                   <span className="cy-history-status-note" role="status">
                     <IconRefresh size={12} className="cy-spin" />
                     <span>{t("history.searching")}</span>
@@ -789,7 +766,7 @@ export function HistoryModal({
 
             {/* Search Results */}
             <div className="cy-modal-body cy-history-results-scroll">
-              {searching && searchEntries.length === 0 ? (
+              {searching && chats.length === 0 ? (
                 <div className="cy-history-skeleton-list" aria-busy="true">
                   {[0, 1, 2, 3].map((idx) => (
                     <div key={idx} className="cy-history-skeleton-card">
@@ -799,7 +776,7 @@ export function HistoryModal({
                     </div>
                   ))}
                 </div>
-              ) : searchEntries.length === 0 && !results?.pending ? (
+              ) : chats.length === 0 ? (
                 <div className="cy-history-empty">
                   <span className="cy-history-empty-icon">
                     <IconHistory size={22} />
@@ -808,24 +785,30 @@ export function HistoryModal({
                 </div>
               ) : (
                 <div className="cy-history-list">
-                  {searchEntries.map((entry) => {
-                    const thread = entry.thread;
-                    const title = thread.name || thread.preview || thread.id;
-                    const ts = formatHistoryTimestamp(thread.updatedAt, locale);
+                  {chats.map((chat) => {
+                    const proj = chat.project_id ? projectsById.get(chat.project_id) : undefined;
+                    const title = chat.title || chat.id;
+                    const ts = formatHistoryTimestamp(chat.updated_at, locale);
+                    const running = isV1RunActive(chat.run_state);
                     return (
                       <button
-                        key={thread.id}
+                        key={chat.id}
                         type="button"
                         className="cy-history-card"
-                        onClick={() => handleOpenThread(thread)}
+                        onClick={() => handleOpenThread(chat)}
                       >
                         <div className="cy-history-card-top">
                           <span className="cy-history-card-title">{title}</span>
                           <div className="cy-history-card-badges">
-                            {thread.running && (
+                            {running && (
                               <span className="cy-pill" data-tone="active">
                                 <span className="cy-status-dot" data-tone="active" />
                                 {t("status.running")}
+                              </span>
+                            )}
+                            {chat.unread > 0 && (
+                              <span className="cy-pill cy-tabular" data-tone="warn">
+                                {chat.unread}
                               </span>
                             )}
                             {ts && (
@@ -837,23 +820,19 @@ export function HistoryModal({
                           </div>
                         </div>
 
-                        {thread.cwd && (
+                        {proj?.root && (
                           <div
                             className="cy-history-card-path cy-mono"
-                            title={thread.cwd}
+                            title={proj.root}
                           >
-                            {thread.cwd}
+                            {proj.title ? `${proj.title} · ${proj.root}` : proj.root}
                           </div>
-                        )}
-
-                        {entry.snippet && (
-                          <p className="cy-history-card-snippet">{entry.snippet}</p>
                         )}
                       </button>
                     );
                   })}
 
-                  {results?.nextCursor && !results.pending && (
+                  {nextCursor && (
                     <div className="cy-history-load-more">
                       <button
                         type="button"
@@ -874,7 +853,7 @@ export function HistoryModal({
           <div key={`history-detail-${target.id}`} className="cy-history-view cy-history-detail-view">
             {/* Message Transcript */}
             <div className="cy-modal-body cy-history-transcript">
-              {effectiveOlderCursor && (
+              {hasMoreOlder && (
                 <div className="cy-history-older-bar">
                   <button
                     type="button"
@@ -906,11 +885,13 @@ export function HistoryModal({
                       key={msg.id}
                       className={cn(
                         "cy-history-msg",
-                        msg.user ? "is-user" : "is-agent"
+                        msg.role === "user" ? "is-user" : "is-agent"
                       )}
                     >
-                      {msg.user ? (
+                      {msg.role === "user" ? (
                         <div className="cy-history-user-bubble">{msg.text}</div>
+                      ) : msg.role === "meta" ? (
+                        <div className="cy-history-meta-line cy-mono">{msg.text}</div>
                       ) : (
                         <div className="cy-msg-assistant">
                           <div className="cy-msg-avatar" aria-hidden="true">
@@ -935,9 +916,9 @@ export function HistoryModal({
                     </div>
                   )}
 
-                  {detail?.requests && detail.requests.length > 0 && (
+                  {pendingRequests.length > 0 && (
                     <div className="cy-history-requests">
-                      {detail.requests.map((request) => (
+                      {pendingRequests.map((request) => (
                         <ApprovalCard
                           key={request.id}
                           request={request}
@@ -953,9 +934,9 @@ export function HistoryModal({
               )}
             </div>
 
-            {/* Detail Footer: Receipt, Error & Composer / Read-only Notice */}
+            {/* Detail Footer: Receipt, Error & Quick Reply Composer */}
             <div className="cy-history-composer-dock">
-              {receipt?.status === "delivered" && !detailError && (
+              {sentOk && !detailError && (
                 <div className="cy-history-receipt" role="status">
                   <IconCheck size={13} />
                   <span>{t("history.sentSuccess")}</span>
@@ -971,29 +952,22 @@ export function HistoryModal({
                 </div>
               )}
 
-              {!canAcceptDirectInput ? (
-                <div className="cy-history-readonly" role="status">
-                  <IconAlert size={14} />
-                  <span>{t("history.readOnlyAgent")}</span>
-                </div>
-              ) : (
-                <Composer
-                  key={target.id}
-                  mode="history"
-                  draftKey={`codey-history:${target.id}`}
-                  disabled={sending}
-                  sending={sending}
-                  connections={connections}
-                  models={models}
-                  selectedModel={selectedModel}
-                  selectedEffort={selectedEffort}
-                  taskIntensity="standard"
-                  permissions={DEFAULT_HISTORY_PERMISSIONS}
-                  onChangeModel={handleChangeModel}
-                  onChangeEffort={setSelectedEffort}
-                  onSubmit={handleSendMessage}
-                />
-              )}
+              <Composer
+                key={target.id}
+                mode="history"
+                draftKey={`codey-history:${target.id}`}
+                disabled={sending}
+                sending={sending}
+                connections={connections}
+                models={models}
+                selectedModel={selectedModel}
+                selectedEffort={selectedEffort}
+                taskIntensity="standard"
+                permissions={DEFAULT_HISTORY_PERMISSIONS}
+                onChangeModel={handleChangeModel}
+                onChangeEffort={setSelectedEffort}
+                onSubmit={handleSendMessage}
+              />
             </div>
           </div>
         )}

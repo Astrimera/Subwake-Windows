@@ -1,0 +1,46 @@
+use anyhow::Result;
+use clap::Parser;
+use codey_backend::{Config, default_data_dir, serve};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(name = "codey-backend", version)]
+struct Args {
+    #[arg(long, env = "CODEY_DATA_DIR")]
+    data_dir: Option<PathBuf>,
+    #[arg(long, default_value = "127.0.0.1:0")]
+    bind: SocketAddr,
+    #[arg(long, default_value_t = 6)]
+    workers: usize,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args = Args::parse();
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+    let shutdown = CancellationToken::new();
+    let signal = shutdown.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            signal.cancel();
+        }
+    });
+    let data_dir = match args.data_dir {
+        Some(path) => path,
+        None => default_data_dir()?,
+    };
+    serve(
+        Config {
+            data_dir,
+            bind: args.bind,
+            workers: args.workers,
+        },
+        shutdown,
+    )
+    .await
+}

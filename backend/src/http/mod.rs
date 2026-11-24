@@ -1,0 +1,185 @@
+mod catalog;
+mod chats;
+mod compat_models;
+mod compat_projects;
+mod files;
+mod oauth;
+mod work;
+
+use crate::engine::Service;
+use crate::error::{Fault, Result};
+use axum::{
+    Json, Router,
+    extract::{FromRequest, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{Next, from_fn_with_state},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{get, post},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use subtle::ConstantTimeEq;
+
+pub struct Body<T>(T);
+
+impl<S, T> FromRequest<S> for Body<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = Fault;
+    async fn from_request(request: Request, state: &S) -> Result<Self> {
+        let Json(value) = Json::<T>::from_request(request, state)
+            .await
+            .map_err(|e| Fault::new(e.status(), "invalid_json", e.body_text()))?;
+        Ok(Self(value))
+    }
+}
+
+pub fn router(service: Arc<Service>, token: String) -> Router {
+    let api = Router::new()
+        .route("/health", get(health))
+        .route("/capabilities", get(capabilities))
+        .route("/state", get(snapshot))
+        .route("/events", get(events))
+        .route("/admin/shutdown", post(shutdown))
+        .merge(chats::routes())
+        .merge(work::routes())
+        .merge(files::routes())
+        .merge(catalog::routes())
+        .merge(oauth::routes())
+        .merge(compat_models::routes())
+        .merge(compat_projects::routes())
+        .fallback(|| async { Fault::missing("API route") })
+        .layer(from_fn_with_state(Arc::new(token), authenticate));
+    Router::new()
+        .nest("/api/v1", api)
+        .route("/oauth/mcp/callback", get(oauth::callback))
+        .with_state(service)
+}
+
+async fn authenticate(State(token): State<Arc<String>>, request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.as_bytes().strip_prefix(b"Bearer "));
+    let expected = token.as_bytes();
+    if headers.contains_key(header::ORIGIN)
+        || !supplied.is_some_and(|v| bool::from(v.ct_eq(expected)))
+    {
+        return Fault::new(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "use the local CodeY backend credential",
+        )
+        .into_response();
+    }
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn health(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
+    sqlx::query("SELECT 1").execute(&service.store.pool).await?;
+    Ok(Json(
+        json!({"status":"ready","backend":"codey","api_version":1,"version":env!("CARGO_PKG_VERSION")}),
+    ))
+}
+
+async fn capabilities() -> Json<Value> {
+    let mut features = vec![
+        "model_services",
+        "model_capabilities",
+        "plugin_import",
+        "project_instructions",
+        "project_skills",
+        "agent_roles",
+        "legacy_import",
+        "mcp_config_import",
+        "mcp_streamable_http",
+        "events_replay",
+    ];
+    if cfg!(windows) {
+        features.push("mcp_oauth");
+    }
+    Json(json!({
+        "api_version":1,"backend_version":env!("CARGO_PKG_VERSION"),"schema_version":crate::store::SCHEMA_VERSION,
+        "features":features,
+        "mcp_versions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
+    }))
+}
+
+async fn shutdown(State(service): State<Arc<Service>>) -> Json<Value> {
+    service.shutdown.cancel();
+    Json(json!({"ok":true}))
+}
+
+async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
+    let store = &service.store;
+    // Read the watermark first. Changes during this snapshot are replayed by SSE.
+    let cursor: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM events")
+        .fetch_one(&store.pool)
+        .await?;
+    let chats = store.find_chats(None, "", false, 200, None, None).await?;
+    let tasks = store.tasks(None, None, None, 200).await?;
+    Ok(Json(
+        json!({"cursor":cursor,"top_chat_id":"top","projects":store.projects().await?,
+        "chats":chats.rows,"chats_next_cursor":chats.next_cursor,"tasks":tasks.rows,"tasks_next_cursor":tasks.next_cursor,
+        "runs":store.runs(None,None,200).await?,"approvals":store.approvals(true).await?,
+        "models":store.models().await?,"summary_settings":store.summary_settings().await?}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    after: Option<i64>,
+}
+
+async fn events(
+    State(service): State<Arc<Service>>,
+    Query(query): Query<EventQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let last = headers
+        .get("last-event-id")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut cursor = query.after.unwrap_or(0).max(last).max(0);
+    let stream = async_stream::stream! {
+        loop {
+            if service.shutdown.is_cancelled() { break; }
+            match service.store.events(cursor,128).await {
+                Ok(events) if !events.is_empty() => {
+                    for event in events {
+                        cursor = event.seq;
+                        let encoded = Event::default().event("codey").id(cursor.to_string()).json_data(&event);
+                        yield encoded;
+                    }
+                }
+                Ok(_) => tokio::select! {
+                    _ = service.shutdown.cancelled() => break,
+                    _ = service.store.changed.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_millis(350)) => {},
+                },
+                Err(_) => {
+                    yield Event::default().event("codey_error").json_data(json!({"error":"event stream unavailable"}));
+                    break;
+                }
+            }
+        }
+    };
+    Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(15))
+            .text("keepalive"),
+    )
+}

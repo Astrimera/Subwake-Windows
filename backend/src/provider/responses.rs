@@ -1,0 +1,115 @@
+use super::Reply;
+use crate::error::{Fault, Result};
+use crate::types::Call;
+use serde_json::{Value, json};
+
+#[derive(Default)]
+pub struct ResponseEvents {
+    text: String,
+    items: Vec<Value>,
+    completed: Option<Value>,
+}
+
+impl ResponseEvents {
+    pub fn push(&mut self, value: Value) -> Result<Option<String>> {
+        match value["type"].as_str() {
+            Some("response.output_text.delta") => {
+                let text = value["delta"].as_str().unwrap_or_default();
+                self.text.push_str(text);
+                return Ok(Some(text.to_owned()));
+            }
+            Some("response.output_item.done") => self.items.push(value["item"].clone()),
+            Some("response.completed") => self.completed = Some(value["response"].clone()),
+            Some("error" | "response.failed" | "response.incomplete") => {
+                return Err(Fault::upstream("Responses request did not complete"));
+            }
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    pub fn done(&self) -> bool {
+        self.completed.is_some()
+    }
+
+    pub fn result(self, model_id: &str) -> Result<Reply> {
+        let complete = self
+            .completed
+            .ok_or_else(|| Fault::upstream("Responses stream ended before response.completed"))?;
+        let items = complete["output"]
+            .as_array()
+            .filter(|items| !items.is_empty())
+            .unwrap_or(&self.items);
+        let mut reply = parse(&complete, items, model_id)?;
+        if reply.text.is_empty() {
+            reply.text = self.text;
+        }
+        Ok(reply)
+    }
+}
+
+pub fn json_result(response: &Value, model: &str) -> Result<Reply> {
+    if response.get("error").is_some_and(|error| !error.is_null())
+        || matches!(
+            response["status"].as_str(),
+            Some("failed" | "incomplete" | "cancelled")
+        )
+    {
+        return Err(Fault::upstream("Responses request did not complete"));
+    }
+    parse(
+        response,
+        response["output"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        model,
+    )
+}
+
+fn parse(response: &Value, items: &[Value], binding: &str) -> Result<Reply> {
+    let mut reply = Reply {
+        usage: response["usage"].clone(),
+        ..Reply::default()
+    };
+    let mut provider_output = Vec::new();
+    for item in items {
+        match item["type"].as_str() {
+            Some("function_call") => {
+                reply.calls.push(Call {
+                    id: required(item, "call_id")?,
+                    name: required(item, "name")?,
+                    arguments: required(item, "arguments")?,
+                });
+                provider_output.push(item.clone());
+            }
+            Some("message") if item["role"] == "assistant" => {
+                if let Some(content) = item["content"].as_array() {
+                    for part in content {
+                        if let Some(text) = part["text"].as_str().or(part["refusal"].as_str()) {
+                            reply.text.push_str(text);
+                        }
+                    }
+                }
+                provider_output.push(item.clone());
+            }
+            Some("reasoning") if item["encrypted_content"].is_string() => {
+                provider_output.push(item.clone());
+            }
+            _ => {}
+        }
+    }
+    if !provider_output.is_empty() {
+        reply
+            .provider_items
+            .push(json!({"wire":"responses","binding":binding,"items":provider_output}));
+    }
+    Ok(reply)
+}
+
+fn required(value: &Value, field: &str) -> Result<String> {
+    value[field]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Fault::upstream(format!("Responses tool call omitted {field}")))
+}

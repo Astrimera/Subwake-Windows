@@ -1,14 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  CustomModelDetails,
-  CustomModelPublic,
   ModelConnections,
   ReasoningEffort,
+  V1Capabilities,
+  V1Model,
+  V1ModelCapabilities,
+  V1ModelInput,
+  V1ModelService,
+  V1ServiceDiscoverResponse,
+  V1ServiceInput,
+  V1SummarySettings,
+  V1Wire,
 } from "../types/protocol";
 import { useI18n } from "../i18n";
-import { apiRequest } from "../lib/ipc";
+import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
+import { hasV1Feature, v1Api } from "../lib/v1Client";
 import { cn } from "../lib/format";
 import {
+  IconActivity,
   IconAlert,
   IconCheck,
   IconChevronDown,
@@ -17,12 +26,17 @@ import {
   IconEye,
   IconEyeOff,
   IconImage,
+  IconKey,
   IconLayers,
+  IconPlug,
   IconPlus,
   IconRefresh,
+  IconSearch,
+  IconShield,
   IconSparkles,
   IconTrash,
   IconX,
+  IconZap,
 } from "./Icons";
 
 export interface ModelsModalProps {
@@ -33,51 +47,81 @@ export interface ModelsModalProps {
   onRefreshConnections: () => Promise<void>;
   onClose: () => void;
   onToast: (msg: string, tone?: "info" | "done" | "error") => void;
+  v1Models?: V1Model[];
+  v1Capabilities?: V1Capabilities | null;
+  summarySettings?: V1SummarySettings | null;
+  onV1Updated?: () => Promise<void> | void;
 }
 
-interface CustomModelDraft {
+interface ModelDraft {
   name: string;
   model: string;
   url: string;
-  protocol: "" | "responses" | "chat_completions";
+  wire: V1Wire;
   api_key: string;
-  context_window: string;
+  api_key_env: string;
+  clear_secret: boolean;
+  rebind_credential: boolean;
+  service_id: string;
+  context_tokens: string;
   input_price: string;
   output_price: string;
   efforts: string[];
-  vision: boolean;
+  image_input: boolean;
 }
 
-const BLANK_DRAFT: CustomModelDraft = {
+interface ServiceDraft {
+  name: string;
+  url: string;
+  api_key: string;
+  api_key_env: string;
+  clear_secret: boolean;
+}
+
+const BLANK_MODEL_DRAFT: ModelDraft = {
   name: "",
   model: "",
   url: "",
-  protocol: "",
+  wire: "responses",
   api_key: "",
-  context_window: "32768",
+  api_key_env: "",
+  clear_secret: false,
+  rebind_credential: false,
+  service_id: "",
+  context_tokens: "128000",
   input_price: "",
   output_price: "",
   efforts: [],
-  vision: false,
+  image_input: false,
 };
 
-const PROVIDER_PRESETS: ReadonlyArray<
-  readonly [name: string, url: string, protocol: "responses" | "chat_completions"]
-> = [
-  ["OpenAI", "https://api.openai.com/v1", "responses"],
-  ["Anthropic", "https://api.anthropic.com/v1", "chat_completions"],
-  ["Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "chat_completions"],
-  ["DeepSeek", "https://api.deepseek.com/v1", "chat_completions"],
-  ["xAI", "https://api.x.ai/v1", "chat_completions"],
-  ["Mistral", "https://api.mistral.ai/v1", "chat_completions"],
-  ["Kimi", "https://api.moonshot.ai/v1", "chat_completions"],
-  ["Kimi Code", "https://api.kimi.ai/coding/v1", "responses"],
-  ["MiniMax", "https://api.minimax.io/v1", "chat_completions"],
-  ["Z.ai", "https://api.z.ai/api/paas/v4", "chat_completions"],
-  ["Alibaba Cloud / Qwen", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "chat_completions"],
-  ["Groq", "https://api.groq.com/openai/v1", "chat_completions"],
-  ["OpenRouter", "https://openrouter.ai/api/v1", "chat_completions"],
-  ["Together AI", "https://api.together.xyz/v1", "chat_completions"],
+const BLANK_SERVICE_DRAFT: ServiceDraft = {
+  name: "",
+  url: "",
+  api_key: "",
+  api_key_env: "",
+  clear_secret: false,
+};
+
+interface ProviderPreset {
+  name: string;
+  url: string;
+  wire: V1Wire;
+  envHint: string;
+}
+
+const PROVIDER_PRESETS: ReadonlyArray<ProviderPreset> = [
+  { name: "OpenAI", url: "https://api.openai.com/v1", wire: "responses", envHint: "OPENAI_API_KEY" },
+  { name: "Anthropic", url: "https://api.anthropic.com/v1", wire: "chat_completions", envHint: "ANTHROPIC_API_KEY" },
+  { name: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", wire: "chat_completions", envHint: "GEMINI_API_KEY" },
+  { name: "DeepSeek", url: "https://api.deepseek.com/v1", wire: "chat_completions", envHint: "DEEPSEEK_API_KEY" },
+  { name: "xAI", url: "https://api.x.ai/v1", wire: "chat_completions", envHint: "XAI_API_KEY" },
+  { name: "Mistral", url: "https://api.mistral.ai/v1", wire: "chat_completions", envHint: "MISTRAL_API_KEY" },
+  { name: "Kimi", url: "https://api.moonshot.ai/v1", wire: "chat_completions", envHint: "MOONSHOT_API_KEY" },
+  { name: "Kimi Code", url: "https://api.kimi.ai/coding/v1", wire: "responses", envHint: "KIMI_API_KEY" },
+  { name: "Qwen", url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", wire: "chat_completions", envHint: "DASHSCOPE_API_KEY" },
+  { name: "OpenRouter", url: "https://openrouter.ai/api/v1", wire: "chat_completions", envHint: "OPENROUTER_API_KEY" },
+  { name: "Local Ollama", url: "http://127.0.0.1:11434/v1", wire: "chat_completions", envHint: "" },
 ];
 
 const REASONING_EFFORTS: readonly ReasoningEffort[] = [
@@ -94,6 +138,16 @@ const REASONING_EFFORTS: readonly ReasoningEffort[] = [
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
   return String(error || "Unknown error");
+}
+
+function isConflictError(error: unknown): boolean {
+  const msg = errorMessage(error).toLowerCase();
+  return msg.includes("409") || msg.includes("conflict") || msg.includes("in use") || msg.includes("linked");
+}
+
+function isNotFoundError(error: unknown): boolean {
+  const msg = errorMessage(error).toLowerCase();
+  return msg.includes("404") || msg.includes("not found");
 }
 
 function formatCompactTokens(tokens: number): string {
@@ -120,6 +174,31 @@ function formatPriceTag(value: number): string {
   return value.toFixed(4).replace(/\.?0+$/, "");
 }
 
+function modelFeatureKeys(model: V1Model): string[] {
+  const base = ["text", "streaming", "tools", "vision"];
+  const efforts = (model.spec.efforts || []).map((lvl) => `effort:${lvl}`);
+  return [...base, ...efforts];
+}
+
+function modelToDraft(model: V1Model): ModelDraft {
+  return {
+    name: model.spec.name || "",
+    model: model.spec.model || "",
+    url: model.spec.url || "",
+    wire: model.spec.wire === "chat_completions" ? "chat_completions" : "responses",
+    api_key: "",
+    api_key_env: model.spec.api_key_env || "",
+    clear_secret: false,
+    rebind_credential: false,
+    service_id: model.service_id || "",
+    context_tokens: String(model.spec.context_tokens || 128000),
+    input_price: model.spec.input_price == null ? "" : String(model.spec.input_price),
+    output_price: model.spec.output_price == null ? "" : String(model.spec.output_price),
+    efforts: Array.isArray(model.spec.efforts) ? [...model.spec.efforts] : [],
+    image_input: model.spec.image_input === true,
+  };
+}
+
 export function ModelsModal({
   open,
   initialAdding = false,
@@ -128,195 +207,265 @@ export function ModelsModal({
   onRefreshConnections,
   onClose,
   onToast,
+  v1Models,
+  v1Capabilities = null,
+  summarySettings = null,
+  onV1Updated,
 }: ModelsModalProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const bi = useCallback(
+    (zh: string, en: string) => (locale === "zh-CN" ? zh : en),
+    [locale]
+  );
 
+  // Core v1 catalog state
+  const [models, setModels] = useState<V1Model[]>(v1Models || []);
+  const [services, setServices] = useState<V1ModelService[]>([]);
+  const [servicesSupported, setServicesSupported] = useState(
+    !v1Capabilities || hasV1Feature(v1Capabilities, "model_services")
+  );
+  const [capsSupported, setCapsSupported] = useState(
+    !v1Capabilities || hasV1Feature(v1Capabilities, "model_capabilities")
+  );
+  const [summary, setSummary] = useState<V1SummarySettings>(
+    summarySettings || { model_id: null, automatic: true }
+  );
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+
+  // Model Add/Edit form state
   const [provider, setProvider] = useState("");
-  const [draft, setDraft] = useState<CustomModelDraft>(BLANK_DRAFT);
+  const [draft, setDraft] = useState<ModelDraft>(BLANK_MODEL_DRAFT);
   const [adding, setAdding] = useState(Boolean(initialAdding) && !initialEditModelId);
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingOriginalUrl, setEditingOriginalUrl] = useState("");
+  const [editingOriginalEnv, setEditingOriginalEnv] = useState("");
+  const [editingHasEncryptedKey, setEditingHasEncryptedKey] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [savedModelId, setSavedModelId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
+  const [probingModelId, setProbingModelId] = useState<string | null>(null);
+  const [probePassedId, setProbePassedId] = useState<string | null>(null);
+
+  // Shared Model Services state
+  const [addingService, setAddingService] = useState(false);
+  const [editingServiceId, setEditingServiceId] = useState<string | null>(null);
+  const [editingServiceHasKey, setEditingServiceHasKey] = useState(false);
+  const [serviceDraft, setServiceDraft] = useState<ServiceDraft>(BLANK_SERVICE_DRAFT);
+  const [showServiceKey, setShowServiceKey] = useState(false);
+  const [removingServiceId, setRemovingServiceId] = useState<string | null>(null);
+  const [discoveringServiceId, setDiscoveringServiceId] = useState<string | null>(null);
+  const [discoveredByService, setDiscoveredByService] = useState<
+    Record<string, V1ServiceDiscoverResponse>
+  >({});
+  const [expandedDiscoverId, setExpandedDiscoverId] = useState<string | null>(null);
+  const [discoverFilter, setDiscoverFilter] = useState("");
+  const [discoverWire, setDiscoverWire] = useState<V1Wire>("chat_completions");
+  const [registeringUpstreamKey, setRegisteringUpstreamKey] = useState<string | null>(null);
+
+  // Per-Model Capability Probing & Manual Overrides state
+  const [openCapsModelId, setOpenCapsModelId] = useState<string | null>(null);
+  const [capsByModelId, setCapsByModelId] = useState<
+    Record<string, V1ModelCapabilities>
+  >({});
+  const [loadingCapsId, setLoadingCapsId] = useState<string | null>(null);
+  const [probingCapsId, setProbingCapsId] = useState<string | null>(null);
+  const [savingOverrideKey, setSavingOverrideKey] = useState<string | null>(null);
+
+  // Shared transient UI state
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [localLoginPending, setLocalLoginPending] = useState(false);
   const [summarySaved, setSummarySaved] = useState(false);
-  const [preferenceDraft, setPreferenceDraft] = useState<(string | null)[] | null>(null);
-  const [preferenceSaved, setPreferenceSaved] = useState(false);
 
   const addFormRef = useRef<HTMLFormElement | null>(null);
   const editItemRef = useRef<HTMLDivElement | null>(null);
-  const editReqSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
   const refreshConnectionsRef = useRef(onRefreshConnections);
   refreshConnectionsRef.current = onRefreshConnections;
+  const onV1UpdatedRef = useRef(onV1Updated);
+  onV1UpdatedRef.current = onV1Updated;
 
   const trimmedEditId = initialEditModelId?.trim() || "";
   const isFocusedAdd = Boolean(initialAdding) && !trimmedEditId;
   const isFocusedEdit = Boolean(trimmedEditId);
   const isFocusedMode = isFocusedAdd || isFocusedEdit;
 
-  const customModels = connections?.models || [];
-  const isLoginPending = Boolean(
-    !connections?.chatgpt && (connections?.loginPending || localLoginPending)
+  // Keep synced with external prop updates
+  useEffect(() => {
+    if (v1Models) setModels(v1Models);
+  }, [v1Models]);
+
+  useEffect(() => {
+    if (summarySettings) setSummary(summarySettings);
+  }, [summarySettings]);
+
+  useEffect(() => {
+    if (v1Capabilities) {
+      setServicesSupported(hasV1Feature(v1Capabilities, "model_services"));
+      setCapsSupported(hasV1Feature(v1Capabilities, "model_capabilities"));
+    }
+  }, [v1Capabilities]);
+
+  const servicesById = useMemo(
+    () => new Map(services.map((s) => [s.id, s])),
+    [services]
   );
 
-  const savedPreferences = useMemo<(string | null)[]>(
-    () => Array.from({ length: 5 }, (_, index) => connections?.modelPreferences?.[index] ?? null),
-    [connections?.modelPreferences]
-  );
-
-  const preferenceSlots = preferenceDraft ?? savedPreferences;
-
-  const preferenceModels = useMemo(() => {
-    const available = connections?.preferenceModels || [];
-    return available.filter(
-      (entry) =>
-        entry.source !== "api" || customModels.some((model) => model.id === entry.id)
-    );
-  }, [connections?.preferenceModels, customModels]);
-
-  const preferencesChanged = useMemo(
-    () => preferenceSlots.some((id, index) => id !== savedPreferences[index]),
-    [preferenceSlots, savedPreferences]
-  );
-
-  const summaryModel = connections?.promptSummaryModel || "";
-
-  const openEditorById = useCallback(
-    async (modelId: string) => {
-      const reqSeq = ++editReqSeqRef.current;
-      setBusy(true);
-      setError("");
-      setSavedModelId(null);
-      try {
-        const details = await apiRequest<CustomModelDetails>(
-          "/api/custom-models/details",
-          { id: modelId }
-        );
-        if (reqSeq !== editReqSeqRef.current) return;
-        const suffix =
-          details.protocol === "chat_completions"
-            ? "/chat/completions"
-            : "/responses";
-        const url = details.url.endsWith(suffix)
-          ? details.url.slice(0, -suffix.length)
-          : details.url;
-        setDraft({
-          ...BLANK_DRAFT,
-          name: details.name || "",
-          model: details.model || "",
-          api_key: details.api_key || "",
-          protocol: details.protocol || "responses",
-          url,
-          context_window: String(
-            details.context_window || BLANK_DRAFT.context_window
-          ),
-          input_price:
-            details.input_price == null ? "" : String(details.input_price),
-          output_price:
-            details.output_price == null ? "" : String(details.output_price),
-          efforts: Array.isArray(details.efforts) ? details.efforts : [],
-          vision: details.vision === true,
-        });
-        setShowApiKey(false);
-        setAdvancedOpen(true);
-        setAdding(false);
-        setProvider("");
-        setRemovingId(null);
-        setEditingId(details.id);
-      } catch (err) {
-        if (reqSeq !== editReqSeqRef.current) return;
-        const msg = errorMessage(err);
-        setError(msg);
-        onToast(msg, "error");
-      } finally {
-        if (reqSeq === editReqSeqRef.current) {
-          setBusy(false);
-        }
+  const linkedCountByService = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const m of models) {
+      if (m.service_id) {
+        counts.set(m.service_id, (counts.get(m.service_id) || 0) + 1);
       }
-    },
-    [onToast]
-  );
+    }
+    return counts;
+  }, [models]);
 
-  const openEditorByIdRef = useRef(openEditorById);
-  openEditorByIdRef.current = openEditorById;
+  const notifyParentRefresh = useCallback(async () => {
+    try {
+      await onV1UpdatedRef.current?.();
+    } catch {
+      // ignore
+    }
+    try {
+      await refreshConnectionsRef.current();
+    } catch {
+      // ignore
+    }
+  }, []);
 
-  // Reset modal transient UI state whenever opened (and jump directly into edit flow when initialEditModelId is provided)
+  const fetchCatalog = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    setLoadingCatalog(true);
+    try {
+      const shouldFetchServices =
+        !v1Capabilities || hasV1Feature(v1Capabilities, "model_services");
+      const [modelsRes, servicesRes, summaryRes] = await Promise.allSettled([
+        v1Api.listModels(),
+        shouldFetchServices ? v1Api.listModelServices() : Promise.resolve(null),
+        v1Api.getSummarySettings(),
+      ]);
+
+      if (seq !== loadSeqRef.current) return null;
+
+      let loadedModels: V1Model[] = [];
+      if (modelsRes.status === "fulfilled" && Array.isArray(modelsRes.value?.models)) {
+        loadedModels = modelsRes.value.models;
+        setModels(loadedModels);
+      }
+
+      if (servicesRes.status === "fulfilled" && servicesRes.value) {
+        setServices(Array.isArray(servicesRes.value.services) ? servicesRes.value.services : []);
+        setServicesSupported(true);
+      } else if (servicesRes.status === "rejected" && isNotFoundError(servicesRes.reason)) {
+        setServicesSupported(false);
+      }
+
+      if (summaryRes.status === "fulfilled" && summaryRes.value) {
+        setSummary(summaryRes.value);
+      }
+
+      return loadedModels;
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setLoadingCatalog(false);
+      }
+    }
+  }, [v1Capabilities]);
+
+  const beginEditModel = useCallback((model: V1Model) => {
+    setDraft(modelToDraft(model));
+    setEditingId(model.id);
+    setEditingOriginalUrl(model.spec.url || "");
+    setEditingOriginalEnv(model.spec.api_key_env || "");
+    setEditingHasEncryptedKey(Boolean(model.encrypted_key));
+    setShowApiKey(false);
+    setAdvancedOpen(true);
+    setAdding(false);
+    setProvider("");
+    setRemovingId(null);
+    setProbePassedId(null);
+    setError("");
+  }, []);
+
+  // Reset transient UI state & load catalog whenever modal opens
   useEffect(() => {
     if (!open) {
-      editReqSeqRef.current += 1;
+      loadSeqRef.current += 1;
       setBusy(false);
-      setLocalLoginPending(false);
       return;
     }
+
     const targetEditId = initialEditModelId?.trim() || null;
-    editReqSeqRef.current += 1;
     setAdding(Boolean(initialAdding) && !targetEditId);
     setEditingId(null);
+    setEditingOriginalUrl("");
+    setEditingOriginalEnv("");
+    setEditingHasEncryptedKey(false);
     setProvider("");
-    setDraft(BLANK_DRAFT);
+    setDraft(BLANK_MODEL_DRAFT);
     setShowApiKey(false);
     setAdvancedOpen(false);
     setRemovingId(null);
     setSavedModelId(null);
-    setError("");
-    setPreferenceDraft(null);
-    setPreferenceSaved(false);
+    setProbePassedId(null);
+    setAddingService(false);
+    setEditingServiceId(null);
+    setServiceDraft(BLANK_SERVICE_DRAFT);
+    setShowServiceKey(false);
+    setRemovingServiceId(null);
+    setExpandedDiscoverId(null);
+    setDiscoverFilter("");
+    setOpenCapsModelId(null);
     setSummarySaved(false);
-    setLocalLoginPending(Boolean(connections?.loginPending));
-    void refreshConnectionsRef.current().catch(() => {});
-    if (targetEditId) {
-      void openEditorByIdRef.current(targetEditId);
-    }
-  }, [open, initialAdding, initialEditModelId]);
+    setError("");
 
-  // Smoothly scroll the inline edit form into view when opened in full modal mode
+    void fetchCatalog().then((loaded) => {
+      if (!targetEditId) return;
+      const list = loaded || v1Models || [];
+      const found = list.find((m) => m.id === targetEditId);
+      if (found) {
+        beginEditModel(found);
+      } else {
+        setError(t("models.unavailableModel", { id: targetEditId }));
+      }
+    });
+  }, [open, initialAdding, initialEditModelId, fetchCatalog, beginEditModel, v1Models, t]);
+
+  // Live SSE updates while modal is open
+  useEffect(() => {
+    if (!open || !hasDesktopBridge()) return;
+    const unsub = desktopBridge.onV1Event((evt) => {
+      if (
+        evt.kind === "model.saved" ||
+        evt.kind === "model.removed" ||
+        evt.kind === "model.service_changed" ||
+        evt.kind === "summary.settings"
+      ) {
+        void fetchCatalog();
+      } else if (evt.kind === "model.capabilities_changed") {
+        const modelId = typeof evt.data?.id === "string" ? evt.data.id : null;
+        if (modelId && openCapsModelId === modelId) {
+          void v1Api
+            .getModelCapabilities(modelId)
+            .then((caps) => {
+              setCapsByModelId((prev) => ({ ...prev, [modelId]: caps }));
+            })
+            .catch(() => {});
+        }
+      }
+    });
+    return () => unsub();
+  }, [open, fetchCatalog, openCapsModelId]);
+
+  // Smoothly scroll inline edit form into view in full mode
   useEffect(() => {
     if (!open || !editingId || isFocusedMode) return;
     const raf = window.requestAnimationFrame(() => {
       editItemRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [open, editingId, isFocusedMode, customModels.length]);
-
-  // Clear local optimistic pending flag once ChatGPT becomes connected
-  useEffect(() => {
-    if (connections?.chatgpt) {
-      setLocalLoginPending(false);
-    }
-  }, [connections?.chatgpt]);
-
-  // Poll onRefreshConnections() every 1500ms while loginPending is active
-  useEffect(() => {
-    if (!open || !isLoginPending || isFocusedMode) return;
-    let active = true;
-    let timer: number | undefined;
-
-    const poll = async () => {
-      if (!active) return;
-      try {
-        await refreshConnectionsRef.current();
-      } catch {
-        // Keep polling gracefully while OAuth completes
-      }
-      if (active) {
-        timer = window.setTimeout(() => {
-          void poll();
-        }, 1500);
-      }
-    };
-
-    timer = window.setTimeout(() => {
-      void poll();
-    }, 1500);
-
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [open, isLoginPending, isFocusedMode]);
+  }, [open, editingId, isFocusedMode, models.length]);
 
   // Escape key closes modal
   useEffect(() => {
@@ -332,47 +481,67 @@ export function ModelsModal({
   }, [open, onClose]);
 
   const updateDraft = useCallback(
-    <K extends keyof CustomModelDraft>(key: K, value: CustomModelDraft[K]) => {
-      setDraft((previous) => ({ ...previous, [key]: value }));
+    <K extends keyof ModelDraft>(key: K, value: ModelDraft[K]) => {
+      setDraft((prev) => ({ ...prev, [key]: value }));
     },
     []
   );
 
   const selectProvider = useCallback((value: string) => {
     setProvider(value);
-    const preset = PROVIDER_PRESETS.find(([name]) => name === value);
-    setDraft({
-      ...BLANK_DRAFT,
-      url: preset ? preset[1] : "",
-      protocol: preset ? preset[2] : "",
-    });
+    const preset = PROVIDER_PRESETS.find((item) => item.name === value);
+    setDraft((prev) => ({
+      ...BLANK_MODEL_DRAFT,
+      url: preset ? preset.url : "",
+      wire: preset ? preset.wire : "responses",
+      api_key_env: preset?.envHint || "",
+      context_tokens: prev.context_tokens || "128000",
+    }));
     setShowApiKey(false);
     setError("");
   }, []);
 
+  const handleSelectLinkedService = useCallback(
+    (serviceId: string) => {
+      const svc = servicesById.get(serviceId);
+      setDraft((prev) => ({
+        ...prev,
+        service_id: serviceId,
+        url: svc ? svc.url : prev.url,
+        api_key: svc ? "" : prev.api_key,
+        api_key_env: svc ? "" : prev.api_key_env,
+        clear_secret: false,
+      }));
+    },
+    [servicesById]
+  );
+
   const closeForm = useCallback(() => {
-    editReqSeqRef.current += 1;
     setAdding(false);
     setEditingId(null);
+    setEditingOriginalUrl("");
+    setEditingOriginalEnv("");
+    setEditingHasEncryptedKey(false);
     setProvider("");
-    setDraft(BLANK_DRAFT);
+    setDraft(BLANK_MODEL_DRAFT);
     setShowApiKey(false);
     setAdvancedOpen(false);
+    setProbePassedId(null);
     setError("");
     if (isFocusedMode) {
       onClose();
     }
   }, [isFocusedMode, onClose]);
 
-  const startAdding = useCallback(() => {
-    editReqSeqRef.current += 1;
+  const startAddingModel = useCallback(() => {
     setSavedModelId(null);
     setEditingId(null);
     setRemovingId(null);
     setProvider("");
-    setDraft(BLANK_DRAFT);
+    setDraft(BLANK_MODEL_DRAFT);
     setShowApiKey(false);
     setAdvancedOpen(false);
+    setProbePassedId(null);
     setError("");
     setAdding(true);
     window.requestAnimationFrame(() => {
@@ -380,159 +549,90 @@ export function ModelsModal({
     });
   }, []);
 
-  const handleChatGptAction = useCallback(
-    async (action: "start" | "cancel") => {
-      setBusy(true);
-      setError("");
-      try {
-        await apiRequest("/api/model-connections/chatgpt", { action });
-        setLocalLoginPending(action === "start");
-        await onRefreshConnections();
-      } catch (err) {
-        const msg = errorMessage(err);
-        setError(msg);
-        onToast(msg, "error");
-        if (action === "start") {
-          setLocalLoginPending(false);
-        }
-      } finally {
-        setBusy(false);
-      }
-    },
-    [onRefreshConnections, onToast]
-  );
+  const toggleEffort = useCallback((level: ReasoningEffort, checked: boolean) => {
+    setDraft((prev) => ({
+      ...prev,
+      efforts: checked
+        ? prev.efforts.includes(level)
+          ? prev.efforts
+          : [...prev.efforts, level]
+        : prev.efforts.filter((item) => item !== level),
+    }));
+  }, []);
 
-  const handleSummaryModelChange = useCallback(
-    async (value: string) => {
-      setBusy(true);
-      setError("");
-      setSummarySaved(false);
-      try {
-        await apiRequest("/api/prompt-summary-settings", {
-          model_id: value || null,
-        });
-        await onRefreshConnections();
-        setSummarySaved(true);
-        onToast(t("models.savedBadge"), "done");
-      } catch (err) {
-        const msg = errorMessage(err);
-        setError(msg);
-        onToast(msg, "error");
-      } finally {
-        setBusy(false);
-      }
-    },
-    [onRefreshConnections, onToast, t]
-  );
+  /* ------------------------------------------------------------------------ */
+  /* Model CRUD & Probe                                                       */
+  /* ------------------------------------------------------------------------ */
 
-  const updatePreferenceSlot = useCallback(
-    (slotIndex: number, value: string | null) => {
-      setPreferenceSaved(false);
-      setPreferenceDraft((previous) =>
-        (previous ?? savedPreferences).map((id, index) =>
-          index === slotIndex ? value : id
-        )
-      );
-    },
-    [savedPreferences]
-  );
-
-  const handleSavePreferences = useCallback(async () => {
-    setBusy(true);
-    setError("");
-    try {
-      await apiRequest("/api/model-preferences", {
-        preferences: preferenceSlots,
-      });
-      await onRefreshConnections();
-      setPreferenceDraft(null);
-      setPreferenceSaved(true);
-      onToast(t("models.savedBadge"), "done");
-    } catch (err) {
-      const msg = errorMessage(err);
-      setError(msg);
-      onToast(msg, "error");
-    } finally {
-      setBusy(false);
-    }
-  }, [preferenceSlots, onRefreshConnections, onToast, t]);
-
-  const handleOpenEditor = useCallback(
-    async (model: CustomModelPublic) => {
-      await openEditorById(model.id);
-    },
-    [openEditorById]
-  );
-
-  const handleRemoveModel = useCallback(
+  const handleProbeModel = useCallback(
     async (modelId: string) => {
-      setBusy(true);
+      setProbingModelId(modelId);
       setError("");
       try {
-        await apiRequest("/api/custom-models/remove", { id: modelId });
-        await apiRequest("/api/model-connections", { apply: true }).catch(() => {});
-        setRemovingId(null);
-        if (editingId === modelId) {
-          closeForm();
-        }
-        await onRefreshConnections();
-        onToast(t("models.savedBadge"), "done");
+        await v1Api.probeModel(modelId);
+        setProbePassedId(modelId);
+        onToast(t("v1.probeModelOk"), "done");
       } catch (err) {
         const msg = errorMessage(err);
         setError(msg);
         onToast(msg, "error");
       } finally {
-        setBusy(false);
+        setProbingModelId(null);
       }
     },
-    [editingId, closeForm, onRefreshConnections, onToast, t]
+    [onToast, t]
   );
 
-  const handleSubmitForm = useCallback(
+  const handleSubmitModelForm = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      const linkedSvc = draft.service_id ? servicesById.get(draft.service_id) : undefined;
+      const modelCode = draft.model.trim();
+      const effectiveUrl = linkedSvc ? linkedSvc.url : draft.url.trim();
+      if (!modelCode || !effectiveUrl) return;
+
+      const parsePrice = (raw: string): number | null => {
+        if (raw.trim() === "") return null;
+        const parsed = Number(raw);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+      };
+
+      const parsedCtx = Number(draft.context_tokens);
+      const input: V1ModelInput = {
+        spec: {
+          name: draft.name.trim() || modelCode,
+          model: modelCode,
+          url: effectiveUrl,
+          wire: draft.wire,
+          context_tokens: Number.isFinite(parsedCtx) && parsedCtx >= 1024 ? Math.round(parsedCtx) : 64000,
+          efforts: draft.efforts,
+          image_input: draft.image_input,
+          input_price: parsePrice(draft.input_price),
+          output_price: parsePrice(draft.output_price),
+          api_key_env: linkedSvc ? null : draft.api_key_env.trim() || null,
+          stream: true,
+        },
+        api_key: linkedSvc ? null : draft.api_key.trim() || null,
+        clear_secret: linkedSvc ? false : draft.clear_secret,
+        rebind_credential: draft.rebind_credential,
+        service_id: draft.service_id || null,
+      };
+
       setBusy(true);
       setError("");
-
-      const hasModelId = Boolean(draft.model.trim());
-      const parsePrice = (raw: string): number | null => {
-        if (!hasModelId || raw.trim() === "") return null;
-        const parsed = Number(raw);
-        return Number.isFinite(parsed) ? parsed : null;
-      };
-
-      const settings = {
-        ...draft,
-        context_window: Number(draft.context_window),
-        input_price: parsePrice(draft.input_price),
-        output_price: parsePrice(draft.output_price),
-      };
-
       try {
         if (editingId) {
-          const updated = await apiRequest<CustomModelPublic>(
-            "/api/custom-models/update",
-            { id: editingId, ...settings }
-          );
-          await apiRequest("/api/model-connections", { apply: true }).catch(() => {});
-          await onRefreshConnections();
+          const updated = await v1Api.updateModel(editingId, input);
+          await fetchCatalog();
+          await notifyParentRefresh();
           setSavedModelId(updated.id);
           onToast(t("models.savedChanges"), "done");
           closeForm();
         } else {
-          const result = await apiRequest<
-            CustomModelPublic | CustomModelPublic[]
-          >("/api/custom-models/connect", settings);
-          const addedList = Array.isArray(result)
-            ? result
-            : result
-              ? [result]
-              : [];
-          await apiRequest("/api/model-connections", { apply: true }).catch(() => {});
-          await onRefreshConnections();
-          if (addedList.length === 1 && addedList[0]?.id) {
-            setSavedModelId(addedList[0].id);
-          }
+          const created = await v1Api.createModel(input);
+          await fetchCatalog();
+          await notifyParentRefresh();
+          setSavedModelId(created.id);
           onToast(t("models.savedChanges"), "done");
           closeForm();
         }
@@ -544,24 +644,333 @@ export function ModelsModal({
         setBusy(false);
       }
     },
-    [draft, editingId, onRefreshConnections, onToast, closeForm, t]
+    [draft, editingId, servicesById, fetchCatalog, notifyParentRefresh, onToast, closeForm, t]
   );
 
-  const toggleEffort = useCallback((level: ReasoningEffort, checked: boolean) => {
-    setDraft((previous) => ({
-      ...previous,
-      efforts: checked
-        ? previous.efforts.includes(level)
-          ? previous.efforts
-          : [...previous.efforts, level]
-        : previous.efforts.filter((item) => item !== level),
-    }));
+  const handleDeleteModel = useCallback(
+    async (modelId: string) => {
+      setBusy(true);
+      setError("");
+      try {
+        await v1Api.deleteModel(modelId);
+        setRemovingId(null);
+        if (editingId === modelId) closeForm();
+        if (openCapsModelId === modelId) setOpenCapsModelId(null);
+        await fetchCatalog();
+        await notifyParentRefresh();
+        onToast(t("models.savedBadge"), "done");
+      } catch (err) {
+        const msg = errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [editingId, openCapsModelId, closeForm, fetchCatalog, notifyParentRefresh, onToast, t]
+  );
+
+  /* ------------------------------------------------------------------------ */
+  /* Shared Model Services CRUD, Discovery & 1-Click Registration             */
+  /* ------------------------------------------------------------------------ */
+
+  const startAddService = useCallback(() => {
+    setEditingServiceId(null);
+    setEditingServiceHasKey(false);
+    setServiceDraft(BLANK_SERVICE_DRAFT);
+    setShowServiceKey(false);
+    setAddingService(true);
+    setError("");
   }, []);
+
+  const startEditService = useCallback((svc: V1ModelService) => {
+    setAddingService(false);
+    setEditingServiceId(svc.id);
+    setEditingServiceHasKey(Boolean(svc.encrypted_key));
+    setServiceDraft({
+      name: svc.name || "",
+      url: svc.url || "",
+      api_key: "",
+      api_key_env: svc.api_key_env || "",
+      clear_secret: false,
+    });
+    setShowServiceKey(false);
+    setRemovingServiceId(null);
+    setError("");
+  }, []);
+
+  const closeServiceForm = useCallback(() => {
+    setAddingService(false);
+    setEditingServiceId(null);
+    setEditingServiceHasKey(false);
+    setServiceDraft(BLANK_SERVICE_DRAFT);
+    setShowServiceKey(false);
+  }, []);
+
+  const handleSubmitServiceForm = useCallback(
+    async (event: React.FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      const name = serviceDraft.name.trim();
+      const url = serviceDraft.url.trim();
+      if (!name || !url) return;
+
+      const payload: V1ServiceInput = {
+        name,
+        url,
+        api_key_env: serviceDraft.api_key_env.trim() || null,
+        api_key: serviceDraft.api_key.trim() || null,
+        clear_secret: serviceDraft.clear_secret,
+      };
+
+      setBusy(true);
+      setError("");
+      try {
+        if (editingServiceId) {
+          await v1Api.updateModelService(editingServiceId, payload);
+        } else {
+          await v1Api.createModelService(payload);
+        }
+        await fetchCatalog();
+        await notifyParentRefresh();
+        onToast(t("models.savedChanges"), "done");
+        closeServiceForm();
+      } catch (err) {
+        const msg = errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [serviceDraft, editingServiceId, fetchCatalog, notifyParentRefresh, onToast, closeServiceForm, t]
+  );
+
+  const handleDeleteService = useCallback(
+    async (serviceId: string) => {
+      setBusy(true);
+      setError("");
+      try {
+        await v1Api.deleteModelService(serviceId);
+        setRemovingServiceId(null);
+        if (editingServiceId === serviceId) closeServiceForm();
+        if (expandedDiscoverId === serviceId) setExpandedDiscoverId(null);
+        await fetchCatalog();
+        await notifyParentRefresh();
+        onToast(t("models.savedBadge"), "done");
+      } catch (err) {
+        const msg = isConflictError(err) ? t("v1.servicesDeleteBlocked") : errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [editingServiceId, expandedDiscoverId, closeServiceForm, fetchCatalog, notifyParentRefresh, onToast, t]
+  );
+
+  const handleDiscoverService = useCallback(
+    async (service: V1ModelService) => {
+      setDiscoveringServiceId(service.id);
+      setError("");
+      try {
+        const res = await v1Api.discoverServiceModels(service.id);
+        setDiscoveredByService((prev) => ({ ...prev, [service.id]: res }));
+        setExpandedDiscoverId(service.id);
+        setDiscoverFilter("");
+      } catch (err) {
+        const msg = errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setDiscoveringServiceId(null);
+      }
+    },
+    [onToast]
+  );
+
+  const handleRegisterDiscoveredModel = useCallback(
+    async (service: V1ModelService, upstreamId: string) => {
+      const key = `${service.id}::${upstreamId}`;
+      setRegisteringUpstreamKey(key);
+      setError("");
+      try {
+        const registered = await v1Api.registerServiceModel(service.id, {
+          spec: {
+            name: upstreamId,
+            model: upstreamId,
+            url: service.url,
+            wire: discoverWire,
+            context_tokens: 64000,
+            efforts: [],
+            image_input: false,
+            stream: true,
+          },
+        });
+        setDiscoveredByService((prev) => {
+          const cur = prev[service.id];
+          if (!cur) return prev;
+          return {
+            ...prev,
+            [service.id]: {
+              ...cur,
+              models: cur.models.map((item) =>
+                item.id === upstreamId
+                  ? {
+                      ...item,
+                      registered_model_ids: item.registered_model_ids.includes(registered.id)
+                        ? item.registered_model_ids
+                        : [...item.registered_model_ids, registered.id],
+                    }
+                  : item
+              ),
+            },
+          };
+        });
+        setSavedModelId(registered.id);
+        await fetchCatalog();
+        await notifyParentRefresh();
+        onToast(t("models.savedChanges"), "done");
+      } catch (err) {
+        const msg = errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setRegisteringUpstreamKey(null);
+      }
+    },
+    [discoverWire, fetchCatalog, notifyParentRefresh, onToast, t]
+  );
+
+  /* ------------------------------------------------------------------------ */
+  /* Conversation Summary Settings                                            */
+  /* ------------------------------------------------------------------------ */
+
+  const handleUpdateSummarySettings = useCallback(
+    async (next: V1SummarySettings) => {
+      setBusy(true);
+      setError("");
+      setSummarySaved(false);
+      const prev = summary;
+      setSummary(next);
+      try {
+        const saved = await v1Api.setSummarySettings(next);
+        setSummary(saved);
+        setSummarySaved(true);
+        await notifyParentRefresh();
+        onToast(t("models.savedBadge"), "done");
+      } catch (err) {
+        setSummary(prev);
+        const msg = errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setBusy(false);
+      }
+    },
+    [summary, notifyParentRefresh, onToast, t]
+  );
+
+  /* ------------------------------------------------------------------------ */
+  /* Per-Model Capabilities & Manual Overrides                                */
+  /* ------------------------------------------------------------------------ */
+
+  const handleToggleCapsDrawer = useCallback(
+    async (modelId: string) => {
+      if (openCapsModelId === modelId) {
+        setOpenCapsModelId(null);
+        return;
+      }
+      setOpenCapsModelId(modelId);
+      setLoadingCapsId(modelId);
+      try {
+        const caps = await v1Api.getModelCapabilities(modelId);
+        setCapsByModelId((prev) => ({ ...prev, [modelId]: caps }));
+      } catch (err) {
+        if (isNotFoundError(err)) {
+          setCapsSupported(false);
+          setOpenCapsModelId(null);
+        } else {
+          const msg = errorMessage(err);
+          setError(msg);
+          onToast(msg, "error");
+        }
+      } finally {
+        setLoadingCapsId((cur) => (cur === modelId ? null : cur));
+      }
+    },
+    [openCapsModelId, onToast]
+  );
+
+  const handleProbeCapabilities = useCallback(
+    async (modelId: string) => {
+      setProbingCapsId(modelId);
+      setError("");
+      try {
+        const updated = await v1Api.probeModelCapabilities(modelId);
+        setCapsByModelId((prev) => ({ ...prev, [modelId]: updated }));
+        onToast(t("v1.probeModelOk"), "done");
+      } catch (err) {
+        const msg = errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setProbingCapsId((cur) => (cur === modelId ? null : cur));
+      }
+    },
+    [onToast, t]
+  );
+
+  const handleSetCapabilityOverride = useCallback(
+    async (modelId: string, feature: string, value: boolean | null) => {
+      const current = capsByModelId[modelId] || { checks: {}, overrides: {} };
+      const nextOverrides: Record<string, boolean> = { ...current.overrides };
+      if (value === null) {
+        delete nextOverrides[feature];
+      } else {
+        nextOverrides[feature] = value;
+      }
+      const key = `${modelId}::${feature}`;
+      setSavingOverrideKey(key);
+      setError("");
+      try {
+        const updated = await v1Api.setModelCapabilityOverrides(modelId, nextOverrides);
+        setCapsByModelId((prev) => ({ ...prev, [modelId]: updated }));
+        await notifyParentRefresh();
+      } catch (err) {
+        const msg = errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setSavingOverrideKey((cur) => (cur === key ? null : cur));
+      }
+    },
+    [capsByModelId, notifyParentRefresh, onToast]
+  );
+
+  const featureLabel = useCallback(
+    (feature: string): string => {
+      if (feature === "text") return t("v1.capText");
+      if (feature === "streaming") return t("v1.capStreaming");
+      if (feature === "tools") return t("v1.capTools");
+      if (feature === "vision") return t("v1.capVision");
+      if (feature.startsWith("effort:")) {
+        return t("v1.capEffort", { level: feature.slice("effort:".length) });
+      }
+      return feature;
+    },
+    [t]
+  );
 
   if (!open) return null;
 
   const isEditing = Boolean(editingId);
-  const showModelSpecificFields = Boolean(draft.model.trim());
+  const linkedService = draft.service_id ? servicesById.get(draft.service_id) : undefined;
+  const endpointChangedWithEnv =
+    isEditing &&
+    !linkedService &&
+    Boolean(draft.api_key_env.trim()) &&
+    draft.api_key_env.trim() === editingOriginalEnv &&
+    draft.url.trim() !== editingOriginalUrl;
 
   const modelForm = (
     <form
@@ -571,10 +980,11 @@ export function ModelsModal({
         isEditing && !isFocusedMode && "is-inline-edit",
         isFocusedMode && "is-focused-form"
       )}
-      onSubmit={(event) => void handleSubmitForm(event)}
+      onSubmit={(event) => void handleSubmitModelForm(event)}
     >
-      <div className={cn("cy-models-form-grid", isEditing && "is-single")}>
-        {!isEditing && (
+      {/* Service link (if shared services exist) OR provider preset */}
+      <div className={cn("cy-models-form-grid", isEditing && !services.length && "is-single")}>
+        {!isEditing && !linkedService && (
           <label className="cy-field">
             <span className="cy-field-label">{t("models.formProvider")}</span>
             <select
@@ -584,9 +994,32 @@ export function ModelsModal({
               onChange={(event) => selectProvider(event.target.value)}
             >
               <option value="">{t("models.formProviderCustom")}</option>
-              {PROVIDER_PRESETS.map(([name]) => (
-                <option key={name} value={name}>
-                  {name}
+              {PROVIDER_PRESETS.map((preset) => (
+                <option key={preset.name} value={preset.name}>
+                  {preset.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
+        {services.length > 0 && (
+          <label className="cy-field">
+            <span className="cy-field-label">
+              {bi("关联共享模型服务（选填）", "Linked Model Service (optional)")}
+            </span>
+            <select
+              className="cy-select"
+              value={draft.service_id}
+              disabled={busy}
+              onChange={(event) => handleSelectLinkedService(event.target.value)}
+            >
+              <option value="">
+                {bi("独立端点配置（不绑定服务）", "Standalone endpoint (no shared service)")}
+              </option>
+              {services.map((svc) => (
+                <option key={svc.id} value={svc.id}>
+                  {`${svc.name} (${svc.url})`}
                 </option>
               ))}
             </select>
@@ -597,69 +1030,181 @@ export function ModelsModal({
           <span className="cy-field-label">{t("models.formProtocol")}</span>
           <select
             className="cy-select"
-            value={draft.protocol}
+            value={draft.wire}
             disabled={busy}
-            onChange={(event) =>
-              updateDraft(
-                "protocol",
-                event.target.value as CustomModelDraft["protocol"]
-              )
-            }
+            onChange={(event) => updateDraft("wire", event.target.value as V1Wire)}
           >
-            <option value="">{t("models.formProtocolAuto")}</option>
             <option value="responses">Responses</option>
             <option value="chat_completions">Chat Completions</option>
           </select>
         </label>
       </div>
 
-      <label className="cy-field">
-        <span className="cy-field-label">{t("models.formUrl")}</span>
-        <input
-          type="url"
-          className="cy-input cy-mono"
-          required
-          maxLength={2048}
-          placeholder="https://api.example.com/v1"
-          value={draft.url}
-          disabled={busy}
-          onChange={(event) => updateDraft("url", event.target.value)}
-        />
-      </label>
-
-      <label className="cy-field">
-        <span className="cy-field-label">
-          {isEditing || provider
-            ? t("models.formApiKey")
-            : t("models.formApiKeyOptional")}
-        </span>
-        <div className="cy-input-secret-wrap">
+      {/* Model ID + Display Name */}
+      <div className="cy-models-form-grid">
+        <label className="cy-field">
+          <span className="cy-field-label">{t("models.formModelId")}</span>
           <input
-            type={showApiKey ? "text" : "password"}
-            className="cy-input cy-mono cy-input-secret"
-            required={!isEditing && Boolean(provider)}
-            autoComplete="off"
-            spellCheck={false}
-            maxLength={4096}
-            value={draft.api_key}
+            type="text"
+            className="cy-input cy-mono"
+            required
+            maxLength={240}
+            placeholder="gpt-5 / claude-sonnet-4 / deepseek-chat"
+            value={draft.model}
             disabled={busy}
-            onChange={(event) => updateDraft("api_key", event.target.value)}
+            onChange={(event) => updateDraft("model", event.target.value)}
           />
-          <button
-            type="button"
-            className="cy-icon-btn cy-input-secret-toggle"
-            onClick={() => setShowApiKey((visible) => !visible)}
-            aria-label={
-              showApiKey ? t("models.formHideKey") : t("models.formShowKey")
-            }
-            title={
-              showApiKey ? t("models.formHideKey") : t("models.formShowKey")
-            }
-          >
-            {showApiKey ? <IconEyeOff size={15} /> : <IconEye size={15} />}
-          </button>
+        </label>
+
+        <label className="cy-field">
+          <span className="cy-field-label">{t("models.formDisplayName")}</span>
+          <input
+            type="text"
+            className="cy-input"
+            maxLength={120}
+            placeholder={draft.model || bi("例如：主力代码模型", "e.g. Primary Coding Model")}
+            value={draft.name}
+            disabled={busy}
+            onChange={(event) => updateDraft("name", event.target.value)}
+          />
+        </label>
+      </div>
+
+      {/* Endpoint URL & Credentials (hidden/inherited when bound to shared service) */}
+      {linkedService ? (
+        <div className="cy-v1-service-bound-note">
+          <IconPlug size={14} />
+          <div className="cy-v1-service-bound-text">
+            <span>{linkedService.name}</span>
+            <span className="cy-mono">{linkedService.url}</span>
+          </div>
+          {linkedService.encrypted_key && (
+            <span className="cy-pill" data-tone="done">
+              <IconKey size={11} />
+              <span>DPAPI</span>
+            </span>
+          )}
+          {linkedService.api_key_env && (
+            <span className="cy-pill cy-mono" data-tone="active">
+              {linkedService.api_key_env}
+            </span>
+          )}
         </div>
-      </label>
+      ) : (
+        <>
+          <label className="cy-field">
+            <span className="cy-field-label">{t("models.formUrl")}</span>
+            <input
+              type="url"
+              className="cy-input cy-mono"
+              required
+              maxLength={2048}
+              placeholder="https://api.example.com/v1"
+              value={draft.url}
+              disabled={busy}
+              onChange={(event) => updateDraft("url", event.target.value)}
+            />
+          </label>
+
+          <div className="cy-models-form-grid">
+            <label className="cy-field">
+              <span className="cy-field-label-row">
+                <span className="cy-field-label">{t("v1.servicesApiKey")}</span>
+                {isEditing && editingHasEncryptedKey && !draft.clear_secret && (
+                  <span className="cy-pill cy-credential-pill" data-tone="done">
+                    <IconKey size={10} />
+                    <span>DPAPI</span>
+                  </span>
+                )}
+              </span>
+              <div className="cy-input-secret-wrap">
+                <input
+                  type={showApiKey ? "text" : "password"}
+                  className="cy-input cy-mono cy-input-secret"
+                  autoComplete="off"
+                  spellCheck={false}
+                  maxLength={4096}
+                  placeholder={
+                    isEditing && editingHasEncryptedKey
+                      ? bi("留空以保留已加密密钥", "Leave blank to keep stored key")
+                      : "sk-..."
+                  }
+                  value={draft.api_key}
+                  disabled={busy || draft.clear_secret}
+                  onChange={(event) => updateDraft("api_key", event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="cy-icon-btn cy-input-secret-toggle"
+                  onClick={() => setShowApiKey((visible) => !visible)}
+                  aria-label={
+                    showApiKey ? t("models.formHideKey") : t("models.formShowKey")
+                  }
+                  title={
+                    showApiKey ? t("models.formHideKey") : t("models.formShowKey")
+                  }
+                >
+                  {showApiKey ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+                </button>
+              </div>
+            </label>
+
+            <label className="cy-field">
+              <span className="cy-field-label">{t("v1.servicesApiKeyEnv")}</span>
+              <input
+                type="text"
+                className="cy-input cy-mono"
+                maxLength={128}
+                placeholder="OPENAI_API_KEY"
+                value={draft.api_key_env}
+                disabled={busy}
+                onChange={(event) => updateDraft("api_key_env", event.target.value)}
+              />
+            </label>
+          </div>
+
+          {isEditing && editingHasEncryptedKey && (
+            <label className="cy-checkbox-row">
+              <input
+                type="checkbox"
+                checked={draft.clear_secret}
+                disabled={busy}
+                onChange={(event) => {
+                  const checked = event.target.checked;
+                  setDraft((prev) => ({
+                    ...prev,
+                    clear_secret: checked,
+                    api_key: checked ? "" : prev.api_key,
+                  }));
+                }}
+              />
+              <span>
+                {bi("清除已存储的加密 API Key", "Clear stored encrypted API key")}
+              </span>
+            </label>
+          )}
+
+          {endpointChangedWithEnv && (
+            <label className="cy-checkbox-row cy-rebind-checkbox">
+              <input
+                type="checkbox"
+                checked={draft.rebind_credential}
+                disabled={busy}
+                onChange={(event) =>
+                  updateDraft("rebind_credential", event.target.checked)
+                }
+              />
+              <IconShield size={14} />
+              <span>
+                {bi(
+                  "确认将现有环境变量凭据重新绑定到新的端点地址（rebind_credential）",
+                  "Confirm rebinding the same env credential to the new endpoint URL (rebind_credential)"
+                )}
+              </span>
+            </label>
+          )}
+        </>
+      )}
 
       {/* Collapsible Advanced Settings */}
       <div className="cy-models-advanced">
@@ -671,10 +1216,7 @@ export function ModelsModal({
         >
           <IconChevronDown
             size={14}
-            className={cn(
-              "cy-models-advanced-chevron",
-              advancedOpen && "is-open"
-            )}
+            className={cn("cy-models-advanced-chevron", advancedOpen && "is-open")}
           />
           <span>{t("models.formAdvanced")}</span>
         </button>
@@ -683,110 +1225,62 @@ export function ModelsModal({
           <div className="cy-accordion-inner">
             <div className="cy-models-advanced-fields">
               <label className="cy-field">
-                <span className="cy-field-label">
-                  {isEditing
-                    ? t("models.formModelId")
-                    : t("models.formModelIdOptional")}
-                </span>
-                <input
-                  type="text"
-                  className="cy-input cy-mono"
-                  required={isEditing}
-                  maxLength={240}
-                  value={draft.model}
-                  disabled={busy}
-                  onChange={(event) => updateDraft("model", event.target.value)}
-                />
-              </label>
-
-              {showModelSpecificFields && (
-                <label className="cy-field">
-                  <span className="cy-field-label">
-                    {t("models.formDisplayName")}
-                  </span>
-                  <input
-                    type="text"
-                    className="cy-input"
-                    maxLength={120}
-                    value={draft.name}
-                    disabled={busy}
-                    onChange={(event) =>
-                      updateDraft("name", event.target.value)
-                    }
-                  />
-                </label>
-              )}
-
-              <label className="cy-field">
-                <span className="cy-field-label">
-                  {t("models.formContextWindow")}
-                </span>
+                <span className="cy-field-label">{t("models.formContextWindow")}</span>
                 <input
                   type="number"
                   className="cy-input cy-tabular"
                   required
                   min={1024}
                   max={10_000_000}
-                  value={draft.context_window}
+                  value={draft.context_tokens}
                   disabled={busy}
                   onChange={(event) =>
-                    updateDraft("context_window", event.target.value)
+                    updateDraft("context_tokens", event.target.value)
                   }
                 />
               </label>
 
-              {showModelSpecificFields && (
-                <div className="cy-models-form-grid">
-                  <label className="cy-field">
-                    <span className="cy-field-label">
-                      {t("models.formInputPrice")}
-                    </span>
-                    <input
-                      type="number"
-                      className="cy-input cy-tabular"
-                      min={0}
-                      step="any"
-                      value={draft.input_price}
-                      disabled={busy}
-                      onChange={(event) =>
-                        updateDraft("input_price", event.target.value)
-                      }
-                    />
-                  </label>
+              <div className="cy-models-form-grid">
+                <label className="cy-field">
+                  <span className="cy-field-label">{t("models.formInputPrice")}</span>
+                  <input
+                    type="number"
+                    className="cy-input cy-tabular"
+                    min={0}
+                    step="any"
+                    value={draft.input_price}
+                    disabled={busy}
+                    onChange={(event) =>
+                      updateDraft("input_price", event.target.value)
+                    }
+                  />
+                </label>
 
-                  <label className="cy-field">
-                    <span className="cy-field-label">
-                      {t("models.formOutputPrice")}
-                    </span>
-                    <input
-                      type="number"
-                      className="cy-input cy-tabular"
-                      min={0}
-                      step="any"
-                      value={draft.output_price}
-                      disabled={busy}
-                      onChange={(event) =>
-                        updateDraft("output_price", event.target.value)
-                      }
-                    />
-                  </label>
-                </div>
-              )}
+                <label className="cy-field">
+                  <span className="cy-field-label">{t("models.formOutputPrice")}</span>
+                  <input
+                    type="number"
+                    className="cy-input cy-tabular"
+                    min={0}
+                    step="any"
+                    value={draft.output_price}
+                    disabled={busy}
+                    onChange={(event) =>
+                      updateDraft("output_price", event.target.value)
+                    }
+                  />
+                </label>
+              </div>
 
               <fieldset className="cy-effort-fieldset">
-                <legend className="cy-field-label">
-                  {t("models.formEfforts")}
-                </legend>
+                <legend className="cy-field-label">{t("models.formEfforts")}</legend>
                 <div className="cy-effort-chips">
                   {REASONING_EFFORTS.map((level) => {
                     const checked = draft.efforts.includes(level);
                     return (
                       <label
                         key={level}
-                        className={cn(
-                          "cy-effort-chip",
-                          checked && "is-checked"
-                        )}
+                        className={cn("cy-effort-chip", checked && "is-checked")}
                       >
                         <input
                           type="checkbox"
@@ -806,10 +1300,10 @@ export function ModelsModal({
               <label className="cy-checkbox-row">
                 <input
                   type="checkbox"
-                  checked={draft.vision}
+                  checked={draft.image_input}
                   disabled={busy}
                   onChange={(event) =>
-                    updateDraft("vision", event.target.checked)
+                    updateDraft("image_input", event.target.checked)
                   }
                 />
                 <IconImage size={14} />
@@ -821,26 +1315,193 @@ export function ModelsModal({
       </div>
 
       <div className="cy-models-form-actions">
-        <button
-          type="button"
-          className="cy-btn cy-btn-ghost"
-          disabled={busy}
-          onClick={closeForm}
-        >
-          {t("app.cancel")}
-        </button>
-        <button type="submit" className="cy-btn cy-btn-primary" disabled={busy}>
-          {busy && <IconRefresh size={13} className="cy-spin" />}
-          <span>
-            {isEditing
-              ? busy
-                ? t("app.saving")
-                : t("models.formSubmitEdit")
-              : busy
-                ? t("models.formSubmitAdding")
-                : t("models.formSubmitAdd")}
+        {isEditing && editingId && (
+          <button
+            type="button"
+            className="cy-btn cy-btn-sm cy-probe-inline-btn"
+            disabled={busy || probingModelId === editingId}
+            onClick={() => void handleProbeModel(editingId)}
+          >
+            {probingModelId === editingId ? (
+              <IconRefresh size={12} className="cy-spin" />
+            ) : probePassedId === editingId ? (
+              <IconCheck size={12} />
+            ) : (
+              <IconZap size={12} />
+            )}
+            <span>{t("v1.probeModelBtn")}</span>
+          </button>
+        )}
+
+        <div className="cy-models-form-actions-right">
+          <button
+            type="button"
+            className="cy-btn cy-btn-ghost"
+            disabled={busy}
+            onClick={closeForm}
+          >
+            {t("app.cancel")}
+          </button>
+          <button type="submit" className="cy-btn cy-btn-primary" disabled={busy}>
+            {busy && <IconRefresh size={13} className="cy-spin" />}
+            <span>
+              {isEditing
+                ? busy
+                  ? t("app.saving")
+                  : t("models.formSubmitEdit")
+                : busy
+                  ? t("models.formSubmitAdding")
+                  : t("models.formSubmitAdd")}
+            </span>
+          </button>
+        </div>
+      </div>
+    </form>
+  );
+
+  const serviceForm = (
+    <form
+      className="cy-models-form cy-service-form"
+      onSubmit={(event) => void handleSubmitServiceForm(event)}
+    >
+      <div className="cy-models-form-grid">
+        <label className="cy-field">
+          <span className="cy-field-label">{t("v1.servicesName")}</span>
+          <input
+            type="text"
+            className="cy-input"
+            required
+            maxLength={120}
+            placeholder="OpenAI / OpenRouter / Local vLLM"
+            value={serviceDraft.name}
+            disabled={busy}
+            onChange={(event) =>
+              setServiceDraft((prev) => ({ ...prev, name: event.target.value }))
+            }
+          />
+        </label>
+
+        <label className="cy-field">
+          <span className="cy-field-label">{t("v1.servicesUrl")}</span>
+          <input
+            type="url"
+            className="cy-input cy-mono"
+            required
+            maxLength={2048}
+            placeholder="https://api.openai.com/v1"
+            value={serviceDraft.url}
+            disabled={busy}
+            onChange={(event) =>
+              setServiceDraft((prev) => ({ ...prev, url: event.target.value }))
+            }
+          />
+        </label>
+      </div>
+
+      <div className="cy-models-form-grid">
+        <label className="cy-field">
+          <span className="cy-field-label-row">
+            <span className="cy-field-label">{t("v1.servicesApiKey")}</span>
+            {editingServiceId && editingServiceHasKey && !serviceDraft.clear_secret && (
+              <span className="cy-pill cy-credential-pill" data-tone="done">
+                <IconKey size={10} />
+                <span>DPAPI</span>
+              </span>
+            )}
           </span>
-        </button>
+          <div className="cy-input-secret-wrap">
+            <input
+              type={showServiceKey ? "text" : "password"}
+              className="cy-input cy-mono cy-input-secret"
+              autoComplete="off"
+              spellCheck={false}
+              maxLength={4096}
+              placeholder={
+                editingServiceId && editingServiceHasKey
+                  ? bi("留空以保留已加密密钥", "Leave blank to keep stored key")
+                  : "sk-..."
+              }
+              value={serviceDraft.api_key}
+              disabled={busy || serviceDraft.clear_secret}
+              onChange={(event) =>
+                setServiceDraft((prev) => ({ ...prev, api_key: event.target.value }))
+              }
+            />
+            <button
+              type="button"
+              className="cy-icon-btn cy-input-secret-toggle"
+              onClick={() => setShowServiceKey((visible) => !visible)}
+              aria-label={
+                showServiceKey ? t("models.formHideKey") : t("models.formShowKey")
+              }
+              title={
+                showServiceKey ? t("models.formHideKey") : t("models.formShowKey")
+              }
+            >
+              {showServiceKey ? <IconEyeOff size={15} /> : <IconEye size={15} />}
+            </button>
+          </div>
+        </label>
+
+        <label className="cy-field">
+          <span className="cy-field-label">{t("v1.servicesApiKeyEnv")}</span>
+          <input
+            type="text"
+            className="cy-input cy-mono"
+            maxLength={128}
+            placeholder="OPENAI_API_KEY"
+            value={serviceDraft.api_key_env}
+            disabled={busy}
+            onChange={(event) =>
+              setServiceDraft((prev) => ({
+                ...prev,
+                api_key_env: event.target.value,
+              }))
+            }
+          />
+        </label>
+      </div>
+
+      {editingServiceId && editingServiceHasKey && (
+        <label className="cy-checkbox-row">
+          <input
+            type="checkbox"
+            checked={serviceDraft.clear_secret}
+            disabled={busy}
+            onChange={(event) => {
+              const checked = event.target.checked;
+              setServiceDraft((prev) => ({
+                ...prev,
+                clear_secret: checked,
+                api_key: checked ? "" : prev.api_key,
+              }));
+            }}
+          />
+          <span>
+            {bi("清除已存储的加密 API Key", "Clear stored encrypted API key")}
+          </span>
+        </label>
+      )}
+
+      <div className="cy-models-form-actions">
+        <div className="cy-models-form-actions-right">
+          <button
+            type="button"
+            className="cy-btn cy-btn-ghost cy-btn-sm"
+            disabled={busy}
+            onClick={closeServiceForm}
+          >
+            {t("app.cancel")}
+          </button>
+          <button
+            type="submit"
+            className="cy-btn cy-btn-primary cy-btn-sm"
+            disabled={busy}
+          >
+            {busy && <IconRefresh size={12} className="cy-spin" />}
+            <span>{busy ? t("app.saving") : t("app.save")}</span>
+          </button>
+        </div>
       </div>
     </form>
   );
@@ -855,6 +1516,13 @@ export function ModelsModal({
     : isFocusedAdd
       ? t("models.addModalSubtitle")
       : t("models.subtitle");
+
+  const summaryModelValue = summary.model_id || "";
+  const summaryMissingModel =
+    Boolean(summaryModelValue) && !models.some((m) => m.id === summaryModelValue);
+
+  // Keep reference to connections for strict unused-var hygiene while remaining backwards-compatible
+  void connections;
 
   return (
     <div
@@ -924,7 +1592,7 @@ export function ModelsModal({
 
           {isFocusedMode ? (
             isFocusedEdit && !editingId ? (
-              busy ? (
+              loadingCatalog ? (
                 <div
                   className="cy-models-loading-card"
                   role="status"
@@ -953,7 +1621,12 @@ export function ModelsModal({
                   <button
                     type="button"
                     className="cy-btn cy-btn-primary"
-                    onClick={() => void openEditorById(trimmedEditId)}
+                    onClick={() =>
+                      void fetchCatalog().then((loaded) => {
+                        const hit = (loaded || []).find((m) => m.id === trimmedEditId);
+                        if (hit) beginEditModel(hit);
+                      })
+                    }
                   >
                     <IconRefresh size={13} />
                     <span>{t("app.retry")}</span>
@@ -965,407 +1638,733 @@ export function ModelsModal({
             )
           ) : (
             <>
-          {/* 1. ChatGPT Subscription Card */}
-          <section
-            className={cn(
-              "cy-models-card cy-chatgpt-card",
-              connections?.chatgpt && "is-connected",
-              isLoginPending && "is-pending"
-            )}
-            aria-label={t("models.chatgptTitle")}
-          >
-            <div className="cy-chatgpt-info">
-              <div className="cy-chatgpt-title-row">
-                <span className="cy-chatgpt-icon">
-                  <IconSparkles size={15} />
-                </span>
-                <h3 className="cy-models-section-title">
-                  {t("models.chatgptTitle")}
-                </h3>
-                <span
-                  className="cy-status-dot"
-                  data-tone={
-                    connections?.chatgpt
-                      ? "done"
-                      : isLoginPending
-                        ? "active"
-                        : "idle"
-                  }
-                />
-              </div>
-              <p className="cy-models-section-desc" role="status">
-                {connections?.chatgpt
-                  ? t("models.chatgptConnected")
-                  : isLoginPending
-                    ? t("models.chatgptPending")
-                    : t("models.chatgptIdle")}
-              </p>
-            </div>
-
-            <div className="cy-chatgpt-actions">
-              {isLoginPending ? (
-                <button
-                  type="button"
-                  className="cy-btn"
-                  disabled={busy}
-                  onClick={() => void handleChatGptAction("cancel")}
+              {/* 1. Shared Model Services Card */}
+              {servicesSupported && (
+                <section
+                  className="cy-models-card"
+                  aria-label={t("v1.servicesTitle")}
                 >
-                  <IconRefresh size={13} className="cy-spin" />
-                  <span>{t("models.chatgptCancel")}</span>
-                </button>
-              ) : !connections?.chatgpt ? (
-                <button
-                  type="button"
-                  className="cy-btn cy-btn-primary"
-                  disabled={busy || !connections}
-                  onClick={() => void handleChatGptAction("start")}
-                >
-                  <span>{t("models.chatgptLogin")}</span>
-                </button>
-              ) : (
-                <span className="cy-pill" data-tone="done">
-                  <IconCheck size={11} />
-                  <span>{t("models.sourceChatgpt")}</span>
-                </span>
-              )}
-            </div>
-          </section>
+                  <div className="cy-models-section-head">
+                    <div>
+                      <div className="cy-models-title-group">
+                        <h3 className="cy-models-section-title">
+                          {t("v1.servicesTitle")}
+                        </h3>
+                        <span className="cy-pill cy-tabular">{services.length}</span>
+                      </div>
+                      <p className="cy-models-section-desc">{t("v1.servicesDesc")}</p>
+                    </div>
 
-          {/* 2. Conversation Summary Model Card */}
-          <section
-            className="cy-models-card"
-            aria-label={t("models.summarySectionTitle")}
-          >
-            <div className="cy-models-section-head">
-              <div>
-                <h3 className="cy-models-section-title">
-                  {t("models.summarySectionTitle")}
-                </h3>
-                <p
-                  id="cy-summary-model-description"
-                  className="cy-models-section-desc"
-                >
-                  {t("models.summarySectionDesc")}
-                </p>
-              </div>
-              {summarySaved && (
-                <span className="cy-pill" data-tone="done" role="status">
-                  <IconCheck size={11} />
-                  {t("models.savedBadge")}
-                </span>
-              )}
-            </div>
-
-            <select
-              className="cy-select"
-              value={summaryModel}
-              disabled={busy || !connections}
-              aria-label={t("models.summarySectionTitle")}
-              aria-describedby="cy-summary-model-description"
-              onChange={(event) =>
-                void handleSummaryModelChange(event.target.value)
-              }
-            >
-              <option value="">{t("models.summaryAuto")}</option>
-              {summaryModel &&
-                !preferenceModels.some((entry) => entry.id === summaryModel) && (
-                  <option value={summaryModel} disabled>
-                    {t("models.unavailableModel", { id: summaryModel })}
-                  </option>
-                )}
-              {preferenceModels.map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {entry.name}
-                </option>
-              ))}
-            </select>
-          </section>
-
-          {/* 3. Model Preference Ranking Card */}
-          <section
-            className="cy-models-card"
-            aria-label={t("models.preferencesTitle")}
-          >
-            <div className="cy-models-section-head">
-              <div>
-                <h3 className="cy-models-section-title">
-                  {t("models.preferencesTitle")}
-                </h3>
-                <p
-                  id="cy-model-preferences-description"
-                  className="cy-models-section-desc"
-                >
-                  {t("models.preferencesDesc")}
-                </p>
-              </div>
-            </div>
-
-            {!preferenceModels.length && connections && (
-              <p className="cy-models-muted-hint">
-                {t("models.preferencesEmpty")}
-              </p>
-            )}
-
-            <div className="cy-pref-slots">
-              {preferenceSlots.map((id, index) => (
-                <label key={index} className="cy-pref-row">
-                  <span
-                    className={cn(
-                      "cy-pref-rank",
-                      index === 0 && "is-primary",
-                      "cy-tabular"
+                    {!addingService && !editingServiceId && (
+                      <button
+                        type="button"
+                        className="cy-btn cy-btn-sm"
+                        disabled={busy}
+                        onClick={startAddService}
+                      >
+                        <IconPlus size={13} />
+                        <span>{t("v1.servicesAdd")}</span>
+                      </button>
                     )}
-                  >
-                    {t("models.prioritySlot", { index: index + 1 })}
+                  </div>
+
+                  {addingService && serviceForm}
+
+                  {services.length === 0 && !addingService ? (
+                    <div className="cy-models-empty">
+                      <p>{t("v1.servicesEmpty")}</p>
+                    </div>
+                  ) : (
+                    <div className="cy-service-list">
+                      {services.map((svc) => {
+                        const linkedCount = linkedCountByService.get(svc.id) || 0;
+                        const isSvcEditing = editingServiceId === svc.id;
+                        const isSvcRemoving = removingServiceId === svc.id;
+                        const isDiscovering = discoveringServiceId === svc.id;
+                        const discovered = discoveredByService[svc.id];
+                        const isDiscoverOpen = expandedDiscoverId === svc.id && Boolean(discovered);
+                        const filteredDiscovered = discovered
+                          ? discovered.models.filter((item) =>
+                              !discoverFilter.trim()
+                                ? true
+                                : item.id
+                                    .toLowerCase()
+                                    .includes(discoverFilter.trim().toLowerCase())
+                            )
+                          : [];
+
+                        return (
+                          <div
+                            key={svc.id}
+                            className={cn(
+                              "cy-service-item",
+                              isSvcEditing && "is-editing"
+                            )}
+                          >
+                            <div className="cy-service-top">
+                              <div className="cy-service-info">
+                                <div className="cy-custom-model-name-row">
+                                  <span className="cy-custom-model-name">
+                                    {svc.name}
+                                  </span>
+                                  {svc.encrypted_key && (
+                                    <span className="cy-pill" data-tone="done">
+                                      <IconKey size={10} />
+                                      <span>DPAPI</span>
+                                    </span>
+                                  )}
+                                  {svc.api_key_env && (
+                                    <span className="cy-pill cy-mono" data-tone="active">
+                                      {svc.api_key_env}
+                                    </span>
+                                  )}
+                                  <span className="cy-pill cy-tabular">
+                                    {t("v1.servicesLinkedModels", { count: linkedCount })}
+                                  </span>
+                                </div>
+                                <div className="cy-custom-model-endpoint cy-mono" title={svc.url}>
+                                  {svc.url}
+                                </div>
+                              </div>
+
+                              <div className="cy-custom-model-actions">
+                                {isSvcRemoving ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="cy-btn cy-btn-ghost cy-btn-sm"
+                                      disabled={busy}
+                                      onClick={() => setRemovingServiceId(null)}
+                                    >
+                                      {t("app.cancel")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="cy-btn cy-btn-danger cy-btn-sm"
+                                      disabled={busy}
+                                      onClick={() => void handleDeleteService(svc.id)}
+                                    >
+                                      <IconTrash size={12} />
+                                      <span>{t("models.confirmDelete")}</span>
+                                    </button>
+                                  </>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      className="cy-btn cy-btn-sm"
+                                      disabled={busy || isDiscovering}
+                                      onClick={() => void handleDiscoverService(svc)}
+                                    >
+                                      <IconRefresh
+                                        size={12}
+                                        className={isDiscovering ? "cy-spin" : undefined}
+                                      />
+                                      <span>
+                                        {isDiscovering
+                                          ? t("v1.servicesDiscovering")
+                                          : t("v1.servicesDiscover")}
+                                      </span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="cy-icon-btn"
+                                      disabled={busy || isSvcEditing}
+                                      aria-label={`${t("models.editModel")} ${svc.name}`}
+                                      title={t("models.editModel")}
+                                      onClick={() => startEditService(svc)}
+                                    >
+                                      <IconEdit size={13} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="cy-icon-btn cy-model-del-btn"
+                                      disabled={busy || isSvcEditing}
+                                      aria-label={`${t("app.delete")} ${svc.name}`}
+                                      title={t("app.delete")}
+                                      onClick={() => setRemovingServiceId(svc.id)}
+                                    >
+                                      <IconTrash size={13} />
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            {isSvcEditing && serviceForm}
+
+                            {isDiscoverOpen && discovered && (
+                              <div className="cy-discover-panel">
+                                <div className="cy-discover-toolbar">
+                                  <div className="cy-input-icon-wrap cy-discover-search">
+                                    <IconSearch size={13} className="cy-input-leading-icon" />
+                                    <input
+                                      type="text"
+                                      className="cy-input cy-input-with-icon"
+                                      placeholder={t("monitor.filterPlaceholder")}
+                                      value={discoverFilter}
+                                      onChange={(e) => setDiscoverFilter(e.target.value)}
+                                    />
+                                    {discoverFilter && (
+                                      <button
+                                        type="button"
+                                        className="cy-input-clear-btn"
+                                        aria-label={t("app.close")}
+                                        onClick={() => setDiscoverFilter("")}
+                                      >
+                                        <IconX size={11} />
+                                      </button>
+                                    )}
+                                  </div>
+
+                                  <select
+                                    className="cy-select cy-discover-wire-select"
+                                    aria-label={t("models.formProtocol")}
+                                    value={discoverWire}
+                                    onChange={(e) => setDiscoverWire(e.target.value as V1Wire)}
+                                  >
+                                    <option value="chat_completions">Chat Completions</option>
+                                    <option value="responses">Responses</option>
+                                  </select>
+
+                                  <button
+                                    type="button"
+                                    className="cy-icon-btn"
+                                    aria-label={t("app.collapse")}
+                                    title={t("app.collapse")}
+                                    onClick={() => setExpandedDiscoverId(null)}
+                                  >
+                                    <IconX size={13} />
+                                  </button>
+                                </div>
+
+                                {filteredDiscovered.length === 0 ? (
+                                  <div className="cy-discover-empty">
+                                    {t("monitor.emptySearch")}
+                                  </div>
+                                ) : (
+                                  <div className="cy-discover-list">
+                                    {filteredDiscovered.map((dm) => {
+                                      const regKey = `${svc.id}::${dm.id}`;
+                                      const isRegistering = registeringUpstreamKey === regKey;
+                                      const isRegistered = dm.registered_model_ids.length > 0;
+                                      return (
+                                        <div key={dm.id} className="cy-discover-row">
+                                          <div className="cy-discover-row-id">
+                                            <span className="cy-mono" title={dm.id}>
+                                              {dm.id}
+                                            </span>
+                                            {isRegistered && (
+                                              <span className="cy-pill" data-tone="done">
+                                                <IconCheck size={10} />
+                                                <span>{t("v1.servicesRegistered")}</span>
+                                              </span>
+                                            )}
+                                          </div>
+                                          <button
+                                            type="button"
+                                            className="cy-btn cy-btn-sm"
+                                            disabled={isRegistering}
+                                            onClick={() =>
+                                              void handleRegisterDiscoveredModel(svc, dm.id)
+                                            }
+                                          >
+                                            {isRegistering ? (
+                                              <IconRefresh size={11} className="cy-spin" />
+                                            ) : (
+                                              <IconPlus size={11} />
+                                            )}
+                                            <span>{t("v1.servicesRegisterModel")}</span>
+                                          </button>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* 2. Conversation Summary Settings Card */}
+              <section
+                className="cy-models-card"
+                aria-label={t("models.summarySectionTitle")}
+              >
+                <div className="cy-models-section-head">
+                  <div>
+                    <h3 className="cy-models-section-title">
+                      {t("models.summarySectionTitle")}
+                    </h3>
+                    <p
+                      id="cy-summary-model-description"
+                      className="cy-models-section-desc"
+                    >
+                      {t("models.summarySectionDesc")}
+                    </p>
+                  </div>
+                  {summarySaved && (
+                    <span className="cy-pill" data-tone="done" role="status">
+                      <IconCheck size={11} />
+                      {t("models.savedBadge")}
+                    </span>
+                  )}
+                </div>
+
+                <select
+                  className="cy-select"
+                  value={summaryModelValue}
+                  disabled={busy}
+                  aria-label={t("models.summarySectionTitle")}
+                  aria-describedby="cy-summary-model-description"
+                  onChange={(event) =>
+                    void handleUpdateSummarySettings({
+                      model_id: event.target.value || null,
+                      automatic: summary.automatic,
+                    })
+                  }
+                >
+                  <option value="">{t("models.summaryAuto")}</option>
+                  {summaryMissingModel && (
+                    <option value={summaryModelValue} disabled>
+                      {t("models.unavailableModel", { id: summaryModelValue })}
+                    </option>
+                  )}
+                  {models.map((entry) => (
+                    <option key={entry.id} value={entry.id}>
+                      {`${entry.spec.name} (${entry.spec.model})`}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="cy-summary-auto-row">
+                  <span className="cy-summary-auto-label">
+                    <IconSparkles size={13} />
+                    <span>{t("v1.summaryAutoToggle")}</span>
                   </span>
-                  <select
-                    className="cy-select"
-                    value={id ?? ""}
-                    disabled={
-                      busy || !connections || (!preferenceModels.length && !id)
-                    }
-                    aria-describedby="cy-model-preferences-description"
-                    onChange={(event) =>
-                      updatePreferenceSlot(index, event.target.value || null)
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={summary.automatic}
+                    aria-label={t("v1.summaryAutoToggle")}
+                    className="cy-switch cy-switch-sm"
+                    disabled={busy}
+                    onClick={() =>
+                      void handleUpdateSummarySettings({
+                        model_id: summary.model_id,
+                        automatic: !summary.automatic,
+                      })
                     }
                   >
-                    <option value="">{t("models.unset")}</option>
-                    {id &&
-                      !preferenceModels.some((entry) => entry.id === id) && (
-                        <option value={id}>
-                          {t("models.unavailableModel", { id })}
-                        </option>
-                      )}
-                    {preferenceModels.map((entry) => {
-                      const sourceLabel =
-                        entry.source === "openai"
-                          ? connections?.chatgpt
-                            ? t("models.sourceChatgpt")
-                            : t("models.sourceOpenai")
-                          : t("models.sourceApi");
+                    <span className="cy-switch-thumb" />
+                  </button>
+                </div>
+              </section>
+
+              {/* 3. Registered Models Catalog + Capability Probes & Overrides */}
+              <section
+                className="cy-models-card cy-custom-models-section"
+                aria-label={t("models.customModelsTitle")}
+              >
+                <div className="cy-models-section-head">
+                  <div className="cy-models-title-group">
+                    <h3 className="cy-models-section-title">
+                      {t("models.customModelsTitle")}
+                    </h3>
+                    <span className="cy-pill cy-tabular">{models.length}</span>
+                  </div>
+
+                  {!adding && !editingId && (
+                    <button
+                      type="button"
+                      className="cy-btn cy-btn-primary cy-btn-sm"
+                      disabled={busy}
+                      onClick={startAddingModel}
+                    >
+                      <IconPlus size={13} />
+                      <span>{t("models.addApiButton")}</span>
+                    </button>
+                  )}
+                </div>
+
+                {models.length === 0 && !adding ? (
+                  <div className="cy-models-empty">
+                    <p>{t("models.customModelsEmpty")}</p>
+                  </div>
+                ) : (
+                  <div className="cy-custom-model-list">
+                    {models.map((model) => {
+                      const protocolLabel =
+                        model.spec.wire === "chat_completions"
+                          ? "Chat Completions"
+                          : "Responses";
+                      const contextLabel = formatCompactTokens(
+                        model.spec.context_tokens
+                      );
+                      const linkedSvc = model.service_id
+                        ? servicesById.get(model.service_id)
+                        : undefined;
+                      const isRemoving = removingId === model.id;
+                      const isCardEditing = editingId === model.id;
+                      const isProbing = probingModelId === model.id;
+                      const isCapsOpen = openCapsModelId === model.id;
+                      const caps = capsByModelId[model.id];
+                      const isLoadingCaps = loadingCapsId === model.id;
+                      const isProbingCaps = probingCapsId === model.id;
+                      const features = modelFeatureKeys(model);
+
                       return (
-                        <option
-                          key={entry.id}
-                          value={entry.id}
-                          disabled={
-                            entry.id !== id && preferenceSlots.includes(entry.id)
-                          }
+                        <div
+                          key={model.id}
+                          ref={isCardEditing ? editItemRef : undefined}
+                          className={cn(
+                            "cy-custom-model-item",
+                            isCardEditing && "is-editing"
+                          )}
                         >
-                          {`${entry.name} · ${sourceLabel}`}
-                        </option>
+                          <div className="cy-custom-model-top">
+                            <div className="cy-custom-model-info">
+                              <div className="cy-custom-model-name-row">
+                                <span className="cy-custom-model-name">
+                                  {model.spec.name}
+                                </span>
+                                <span className="cy-pill cy-protocol-pill">
+                                  {protocolLabel}
+                                </span>
+                                {linkedSvc && (
+                                  <span className="cy-pill" data-tone="active">
+                                    <IconPlug size={10} />
+                                    <span>{linkedSvc.name}</span>
+                                  </span>
+                                )}
+                                {!linkedSvc && model.encrypted_key && (
+                                  <span className="cy-pill" data-tone="done">
+                                    <IconKey size={10} />
+                                    <span>DPAPI</span>
+                                  </span>
+                                )}
+                                {!linkedSvc && model.spec.api_key_env && (
+                                  <span className="cy-pill cy-mono">
+                                    {model.spec.api_key_env}
+                                  </span>
+                                )}
+                                {probePassedId === model.id && (
+                                  <span className="cy-pill" data-tone="done" role="status">
+                                    <IconCheck size={10} />
+                                    <span>{t("v1.probeModelOk")}</span>
+                                  </span>
+                                )}
+                                {savedModelId === model.id && (
+                                  <span className="cy-pill" data-tone="done" role="status">
+                                    <IconCheck size={11} />
+                                    {t("models.savedChanges")}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="cy-custom-model-endpoint cy-mono">
+                                <span className="cy-custom-model-id">
+                                  {model.spec.model}
+                                </span>
+                                <span className="cy-meta-sep" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span
+                                  className="cy-custom-model-url"
+                                  title={model.spec.url}
+                                >
+                                  {model.spec.url}
+                                </span>
+                              </div>
+
+                              <div className="cy-custom-model-tags">
+                                {contextLabel && (
+                                  <span
+                                    className="cy-model-tag cy-tabular"
+                                    title={`${t("models.formContextWindow")}: ${model.spec.context_tokens.toLocaleString()}`}
+                                  >
+                                    <IconLayers size={11} />
+                                    <span>{contextLabel}</span>
+                                  </span>
+                                )}
+
+                                {model.spec.image_input && (
+                                  <span
+                                    className="cy-model-tag is-vision"
+                                    title={t("models.formVision")}
+                                  >
+                                    <IconImage size={11} />
+                                    <span>{t("models.formVision")}</span>
+                                  </span>
+                                )}
+
+                                {model.spec.input_price != null && (
+                                  <span
+                                    className="cy-model-tag cy-tabular"
+                                    title={t("models.formInputPrice")}
+                                  >
+                                    {`↓ $${formatPriceTag(model.spec.input_price)}/1M`}
+                                  </span>
+                                )}
+
+                                {model.spec.output_price != null && (
+                                  <span
+                                    className="cy-model-tag cy-tabular"
+                                    title={t("models.formOutputPrice")}
+                                  >
+                                    {`↑ $${formatPriceTag(model.spec.output_price)}/1M`}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="cy-custom-model-actions">
+                              {isRemoving ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="cy-btn cy-btn-ghost cy-btn-sm"
+                                    disabled={busy}
+                                    onClick={() => setRemovingId(null)}
+                                  >
+                                    {t("app.cancel")}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="cy-btn cy-btn-danger cy-btn-sm"
+                                    disabled={busy}
+                                    onClick={() => void handleDeleteModel(model.id)}
+                                  >
+                                    <IconTrash size={12} />
+                                    <span>{t("models.confirmDelete")}</span>
+                                  </button>
+                                </>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="cy-btn cy-btn-sm"
+                                    disabled={busy || isProbing}
+                                    title={t("v1.probeModelBtn")}
+                                    onClick={() => void handleProbeModel(model.id)}
+                                  >
+                                    {isProbing ? (
+                                      <IconRefresh size={12} className="cy-spin" />
+                                    ) : (
+                                      <IconZap size={12} />
+                                    )}
+                                    <span>{t("v1.probeModelBtn")}</span>
+                                  </button>
+                                  {capsSupported && (
+                                    <button
+                                      type="button"
+                                      className={cn(
+                                        "cy-btn cy-btn-sm",
+                                        isCapsOpen && "is-active-cap-btn"
+                                      )}
+                                      aria-expanded={isCapsOpen}
+                                      disabled={busy}
+                                      onClick={() =>
+                                        void handleToggleCapsDrawer(model.id)
+                                      }
+                                    >
+                                      <IconActivity size={12} />
+                                      <span>{bi("能力", "Caps")}</span>
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    className="cy-icon-btn"
+                                    disabled={busy || isCardEditing}
+                                    aria-label={`${t("models.editModel")} ${model.spec.name}`}
+                                    title={t("models.editModel")}
+                                    onClick={() => beginEditModel(model)}
+                                  >
+                                    <IconEdit size={13} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="cy-icon-btn cy-model-del-btn"
+                                    disabled={busy || isCardEditing}
+                                    aria-label={`${t("app.delete")} ${model.spec.name}`}
+                                    title={t("app.delete")}
+                                    onClick={() => setRemovingId(model.id)}
+                                  >
+                                    <IconTrash size={13} />
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Expandable Capabilities Probe & Override Drawer */}
+                          {capsSupported && (
+                            <div
+                              className="cy-accordion-body"
+                              data-open={isCapsOpen ? "true" : "false"}
+                            >
+                              <div className="cy-accordion-inner">
+                                {isCapsOpen && (
+                                  <div className="cy-cap-drawer">
+                                    <div className="cy-cap-drawer-head">
+                                      <span className="cy-cap-drawer-title">
+                                        <IconShield size={13} />
+                                        <span>{t("v1.capTitle")}</span>
+                                      </span>
+                                      <button
+                                        type="button"
+                                        className="cy-btn cy-btn-primary cy-btn-sm"
+                                        disabled={isProbingCaps || isLoadingCaps}
+                                        onClick={() =>
+                                          void handleProbeCapabilities(model.id)
+                                        }
+                                      >
+                                        <IconRefresh
+                                          size={12}
+                                          className={
+                                            isProbingCaps ? "cy-spin" : undefined
+                                          }
+                                        />
+                                        <span>
+                                          {isProbingCaps
+                                            ? t("v1.capProbing")
+                                            : t("v1.capProbeAll")}
+                                        </span>
+                                      </button>
+                                    </div>
+
+                                    {isLoadingCaps && !caps ? (
+                                      <div className="cy-cap-loading">
+                                        <IconRefresh size={13} className="cy-spin" />
+                                        <span>{t("app.loading")}</span>
+                                      </div>
+                                    ) : (
+                                      <div className="cy-cap-grid">
+                                        {features.map((feat) => {
+                                          const overrideVal = caps?.overrides?.[feat];
+                                          const check = caps?.checks?.[feat];
+                                          let stateKey:
+                                            | "override-allow"
+                                            | "override-deny"
+                                            | "verified"
+                                            | "failed"
+                                            | "pending" = "pending";
+                                          let statusLabel = t("v1.capStatusPending");
+                                          if (overrideVal === true) {
+                                            stateKey = "override-allow";
+                                            statusLabel = t("v1.capStatusOverrideAllow");
+                                          } else if (overrideVal === false) {
+                                            stateKey = "override-deny";
+                                            statusLabel = t("v1.capStatusOverrideDeny");
+                                          } else if (check?.status === "verified") {
+                                            stateKey = "verified";
+                                            statusLabel = t("v1.capStatusVerified");
+                                          } else if (check?.status === "failed") {
+                                            stateKey = "failed";
+                                            statusLabel = t("v1.capStatusFailed");
+                                          }
+
+                                          const isSavingThis =
+                                            savingOverrideKey === `${model.id}::${feat}`;
+                                          const tooltip = check?.detail
+                                            ? `${statusLabel} — ${check.detail}`
+                                            : statusLabel;
+
+                                          return (
+                                            <div key={feat} className="cy-cap-row">
+                                              <div className="cy-cap-row-left">
+                                                <span className="cy-cap-feature-name">
+                                                  {featureLabel(feat)}
+                                                </span>
+                                                <span
+                                                  className="cy-cap-badge"
+                                                  data-cap-state={stateKey}
+                                                  title={tooltip}
+                                                >
+                                                  {statusLabel}
+                                                </span>
+                                              </div>
+
+                                              <div className="cy-cap-controls">
+                                                <button
+                                                  type="button"
+                                                  className={cn(
+                                                    "cy-cap-ctrl-btn",
+                                                    overrideVal === true && "is-allow"
+                                                  )}
+                                                  disabled={isSavingThis || isProbingCaps}
+                                                  title={t("v1.capStatusOverrideAllow")}
+                                                  onClick={() =>
+                                                    void handleSetCapabilityOverride(
+                                                      model.id,
+                                                      feat,
+                                                      overrideVal === true ? null : true
+                                                    )
+                                                  }
+                                                >
+                                                  <IconCheck size={11} />
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  className={cn(
+                                                    "cy-cap-ctrl-btn",
+                                                    overrideVal === false && "is-deny"
+                                                  )}
+                                                  disabled={isSavingThis || isProbingCaps}
+                                                  title={t("v1.capStatusOverrideDeny")}
+                                                  onClick={() =>
+                                                    void handleSetCapabilityOverride(
+                                                      model.id,
+                                                      feat,
+                                                      overrideVal === false ? null : false
+                                                    )
+                                                  }
+                                                >
+                                                  <IconX size={11} />
+                                                </button>
+                                                {overrideVal !== undefined && (
+                                                  <button
+                                                    type="button"
+                                                    className="cy-cap-clear-btn"
+                                                    disabled={isSavingThis || isProbingCaps}
+                                                    title={t("v1.capClearOverride")}
+                                                    onClick={() =>
+                                                      void handleSetCapabilityOverride(
+                                                        model.id,
+                                                        feat,
+                                                        null
+                                                      )
+                                                    }
+                                                  >
+                                                    {t("v1.capClearOverride")}
+                                                  </button>
+                                                )}
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+
+                          {isCardEditing && modelForm}
+                        </div>
                       );
                     })}
-                  </select>
-                </label>
-              ))}
-            </div>
+                  </div>
+                )}
 
-            <div className="cy-models-card-footer">
-              {preferenceSaved && (
-                <span className="cy-pill" data-tone="done" role="status">
-                  <IconCheck size={11} />
-                  {t("models.savedBadge")}
-                </span>
-              )}
-              <button
-                type="button"
-                className="cy-btn cy-btn-primary cy-btn-sm"
-                disabled={busy || !connections || !preferencesChanged}
-                onClick={() => void handleSavePreferences()}
-              >
-                {t("models.savePreferences")}
-              </button>
-            </div>
-          </section>
-
-          {/* 4. Custom API Models Section */}
-          <section
-            className="cy-models-card cy-custom-models-section"
-            aria-label={t("models.customModelsTitle")}
-          >
-            <div className="cy-models-section-head">
-              <div className="cy-models-title-group">
-                <h3 className="cy-models-section-title">
-                  {t("models.customModelsTitle")}
-                </h3>
-                <span className="cy-pill cy-tabular">
-                  {customModels.length}
-                </span>
-              </div>
-
-              {!adding && !editingId && (
-                <button
-                  type="button"
-                  className="cy-btn cy-btn-primary cy-btn-sm"
-                  disabled={busy}
-                  onClick={startAdding}
-                >
-                  <IconPlus size={13} />
-                  <span>{t("models.addApiButton")}</span>
-                </button>
-              )}
-            </div>
-
-            {customModels.length === 0 && !adding ? (
-              <div className="cy-models-empty">
-                <p>{t("models.customModelsEmpty")}</p>
-              </div>
-            ) : (
-              <div className="cy-custom-model-list">
-                {customModels.map((model) => {
-                  const protocolLabel =
-                    model.protocol === "chat_completions"
-                      ? "Chat Completions"
-                      : "Responses";
-                  const contextLabel = formatCompactTokens(model.context_window);
-                  const isRemoving = removingId === model.id;
-                  const isCardEditing = editingId === model.id;
-
-                  return (
-                    <div
-                      key={model.id}
-                      ref={isCardEditing ? editItemRef : undefined}
-                      className={cn(
-                        "cy-custom-model-item",
-                        isCardEditing && "is-editing"
-                      )}
-                    >
-                      <div className="cy-custom-model-top">
-                        <div className="cy-custom-model-info">
-                          <div className="cy-custom-model-name-row">
-                            <span className="cy-custom-model-name">
-                              {model.name}
-                            </span>
-                            <span className="cy-pill cy-protocol-pill">
-                              {protocolLabel}
-                            </span>
-                            {savedModelId === model.id && (
-                              <span
-                                className="cy-pill"
-                                data-tone="done"
-                                role="status"
-                              >
-                                <IconCheck size={11} />
-                                {t("models.savedChanges")}
-                              </span>
-                            )}
-                          </div>
-
-                          <div className="cy-custom-model-endpoint cy-mono">
-                            <span className="cy-custom-model-id">
-                              {model.model}
-                            </span>
-                            <span className="cy-meta-sep" aria-hidden="true">
-                              ·
-                            </span>
-                            <span
-                              className="cy-custom-model-url"
-                              title={model.url}
-                            >
-                              {model.url}
-                            </span>
-                          </div>
-
-                          <div className="cy-custom-model-tags">
-                            {contextLabel && (
-                              <span
-                                className="cy-model-tag cy-tabular"
-                                title={`${t("models.formContextWindow")}: ${model.context_window.toLocaleString()}`}
-                              >
-                                <IconLayers size={11} />
-                                <span>{contextLabel}</span>
-                              </span>
-                            )}
-
-                            {model.vision && (
-                              <span
-                                className="cy-model-tag is-vision"
-                                title={t("models.formVision")}
-                              >
-                                <IconImage size={11} />
-                                <span>{t("models.formVision")}</span>
-                              </span>
-                            )}
-
-                            {model.input_price != null && (
-                              <span
-                                className="cy-model-tag cy-tabular"
-                                title={t("models.formInputPrice")}
-                              >
-                                {`↓ $${formatPriceTag(model.input_price)}/1M`}
-                              </span>
-                            )}
-
-                            {model.output_price != null && (
-                              <span
-                                className="cy-model-tag cy-tabular"
-                                title={t("models.formOutputPrice")}
-                              >
-                                {`↑ $${formatPriceTag(model.output_price)}/1M`}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="cy-custom-model-actions">
-                          {isRemoving ? (
-                            <>
-                              <button
-                                type="button"
-                                className="cy-btn cy-btn-ghost cy-btn-sm"
-                                disabled={busy}
-                                onClick={() => setRemovingId(null)}
-                              >
-                                {t("app.cancel")}
-                              </button>
-                              <button
-                                type="button"
-                                className="cy-btn cy-btn-danger cy-btn-sm"
-                                disabled={busy}
-                                onClick={() =>
-                                  void handleRemoveModel(model.id)
-                                }
-                              >
-                                <IconTrash size={12} />
-                                <span>{t("models.confirmDelete")}</span>
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              <button
-                                type="button"
-                                className="cy-btn cy-btn-sm"
-                                disabled={busy || isCardEditing}
-                                aria-label={`${t("models.editModel")} ${model.name}`}
-                                onClick={() => void handleOpenEditor(model)}
-                              >
-                                <IconEdit size={12} />
-                                <span>{t("models.editModel")}</span>
-                              </button>
-                              <button
-                                type="button"
-                                className="cy-btn cy-btn-ghost cy-btn-sm cy-model-del-btn"
-                                disabled={busy || isCardEditing}
-                                aria-label={`${t("app.delete")} ${model.name}`}
-                                onClick={() => setRemovingId(model.id)}
-                              >
-                                <IconTrash size={12} />
-                                <span>{t("app.delete")}</span>
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </div>
-
-                      {isCardEditing && modelForm}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {adding && modelForm}
-          </section>
+                {adding && modelForm}
+              </section>
             </>
           )}
         </div>

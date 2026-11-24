@@ -1,0 +1,156 @@
+use super::Body;
+use crate::engine::Service;
+use crate::error::Result;
+use crate::store::{ChatChange, NewChat, Submission};
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    routing::get,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub fn routes() -> Router<Arc<Service>> {
+    Router::new()
+        .route("/projects", get(projects).post(create_project))
+        .route("/chats", get(chats).post(create_chat))
+        .route("/chats/{id}", get(chat).patch(change_chat))
+        .route("/chats/{id}/messages", get(messages))
+        .route("/chats/{id}/inputs", get(inputs))
+        .route("/chats/{id}/runs", get(runs).post(submit))
+        .route("/chats/{id}/summary", get(summary).post(refresh_summary))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewProject {
+    title: String,
+    root: String,
+}
+
+#[derive(Deserialize)]
+struct Filter {
+    project: Option<String>,
+    search: Option<String>,
+    archived: Option<bool>,
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    before: Option<i64>,
+    limit: Option<i64>,
+}
+
+async fn projects(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
+    Ok(Json(json!({"projects":s.store.projects().await?})))
+}
+
+async fn create_project(
+    State(s): State<Arc<Service>>,
+    Body(body): Body<NewProject>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(
+        s.store.create_project(body.title, body.root).await?
+    )))
+}
+
+async fn chats(State(s): State<Arc<Service>>, Query(filter): Query<Filter>) -> Result<Json<Value>> {
+    let page = s
+        .store
+        .find_chats(
+            filter.project.as_deref(),
+            filter.search.as_deref().unwrap_or(""),
+            filter.archived.unwrap_or(false),
+            filter.limit.unwrap_or(100),
+            filter.cursor.as_deref(),
+            None,
+        )
+        .await?;
+    Ok(Json(
+        json!({"chats":page.rows,"next_cursor":page.next_cursor}),
+    ))
+}
+
+async fn create_chat(
+    State(s): State<Arc<Service>>,
+    Body(body): Body<NewChat>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(s.store.create_chat(body).await?)))
+}
+
+async fn chat(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(json!(s.store.chat(&id).await?)))
+}
+
+async fn change_chat(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(body): Body<ChatChange>,
+) -> Result<Json<Value>> {
+    let settings_changed = body.settings.is_some();
+    let chat = s.store.change_chat(&id, body).await?;
+    if settings_changed {
+        s.reconcile_tool_sessions().await?;
+    }
+    Ok(Json(json!(chat)))
+}
+
+async fn messages(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(page): Query<Page>,
+) -> Result<Json<Value>> {
+    let mut messages = s
+        .store
+        .messages(&id, page.before, page.limit.unwrap_or(100))
+        .await?;
+    for message in &mut messages {
+        if let crate::types::Item::Assistant { provider_items, .. } = &mut message.item {
+            provider_items.clear();
+        }
+    }
+    Ok(Json(json!({"messages":messages})))
+}
+
+async fn inputs(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(page): Query<Page>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        json!({"inputs":s.store.inputs(&id,page.before,page.limit.unwrap_or(100)).await?}),
+    ))
+}
+
+async fn runs(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(page): Query<Page>,
+) -> Result<Json<Value>> {
+    s.store.chat(&id).await?;
+    Ok(Json(
+        json!({"runs":s.store.runs(Some(&id),page.before,page.limit.unwrap_or(50)).await?}),
+    ))
+}
+
+async fn submit(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(body): Body<Submission>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(s.store.submit(&id, body).await?)))
+}
+
+async fn summary(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(json!(s.prompt_summary(&id).await?)))
+}
+
+async fn refresh_summary(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(s.refresh_prompt_summary(&id).await?)))
+}

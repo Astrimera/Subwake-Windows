@@ -1,0 +1,103 @@
+mod support;
+
+use anyhow::{Result, ensure};
+use axum::{Json, Router, routing::post};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use support::{Answer, Backend, Server, array, call, chat_sse, id, last_chat_tool};
+
+#[cfg(windows)]
+const COMMAND: &str =
+    "Add-Content -LiteralPath 'counter.txt' -Value 'once'; Start-Sleep -Seconds 40";
+#[cfg(unix)]
+const COMMAND: &str = "echo once >>counter.txt; sleep 40";
+
+#[tokio::test]
+async fn interrupted_command_keeps_same_run_and_requires_resolution() -> Result<()> {
+    let model = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            match last_chat_tool(&body) {
+                None => chat_sse(call(
+                    "effect",
+                    "run_command",
+                    json!({"command":COMMAND,"timeout_seconds":60}),
+                )),
+                Some(("effect", out)) => {
+                    assert_eq!(out["outcome_unknown"], true);
+                    chat_sse(Answer::Text("Interrupted effect was reported"))
+                }
+                _ => unreachable!(),
+            }
+        }),
+    ))
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    let data = tmp.path().join("codey");
+    tokio::fs::create_dir(&root).await?;
+    let old = tmp.path().join("unused");
+    let backend = Backend::start(&data, &old).await?;
+    let model_id = backend
+        .add_model(&model.url, "worker", "chat_completions")
+        .await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let project = backend
+        .project_chat(
+            &root,
+            json!({"model_id":model_id,"permissions":{"shell":"allow"}}),
+        )
+        .await?;
+    let submission = backend
+        .post(
+            &format!("/chats/{project}/runs"),
+            json!({
+                "request_id":"interruption","input":{"text":"Run the isolated test."}
+            }),
+        )
+        .await?;
+    let run = id(&submission).to_owned();
+    let counter = root.join("counter.txt");
+    let started = Instant::now();
+    while !tokio::fs::read_to_string(&counter)
+        .await
+        .is_ok_and(|s| s.trim() == "once")
+    {
+        ensure!(
+            started.elapsed() < Duration::from_secs(12),
+            "test command did not begin"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let before = backend.get(&format!("/runs/{run}")).await?;
+    assert_eq!(before["state"], "running");
+    backend.kill().await?;
+    let backend = Backend::start(&data, &old).await?;
+    let recovered = backend.get(&format!("/runs/{run}")).await?;
+    assert_eq!(recovered["state"], "needs_recovery");
+    let listed = backend.get(&format!("/runs/{run}/recovery")).await?;
+    let calls = array(&listed["calls"]);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["call"]["name"], "run_command");
+    backend
+        .post(
+            &format!("/runs/{run}/recovery"),
+            json!({"call_id":id(&calls[0]),"action":"skip"}),
+        )
+        .await?;
+    let finished = backend
+        .poll(&format!("/runs/{run}"), |v| v["state"] == "succeeded")
+        .await?;
+    assert_eq!(id(&finished), run);
+    assert_eq!(
+        tokio::fs::read_to_string(counter)
+            .await?
+            .lines()
+            .collect::<Vec<_>>(),
+        vec!["once"]
+    );
+    backend.stop().await?;
+    Ok(())
+}

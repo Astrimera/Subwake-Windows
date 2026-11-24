@@ -8,6 +8,149 @@ using System.Web.Script.Serialization;
 
 internal static class CoordinatorService
 {
+    internal static string ResolveV1DataDir()
+    {
+        string configured = Environment.GetEnvironmentVariable("CODEY_DATA_DIR");
+        if (!string.IsNullOrEmpty(configured) && configured.Trim().Length > 0)
+        {
+            return configured.Trim();
+        }
+        return Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CodeY",
+            "backend-v1");
+    }
+
+    internal static string ResolveV1BackendExe(string root)
+    {
+        string envExe = Environment.GetEnvironmentVariable("CODEY_BACKEND_EXE");
+        var candidates = new List<string>();
+        if (!string.IsNullOrEmpty(envExe) && envExe.Trim().Length > 0)
+        {
+            candidates.Add(envExe.Trim());
+        }
+        if (!string.IsNullOrEmpty(root))
+        {
+            candidates.Add(Path.Combine(root, "backend", "target", "release", "codey-backend.exe"));
+            candidates.Add(Path.Combine(root, "desktop", "codey-backend.exe"));
+            candidates.Add(Path.Combine(root, "backend", "target", "debug", "codey-backend.exe"));
+        }
+        foreach (string candidate in candidates)
+        {
+            if (File.Exists(candidate))
+            {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static string ReadV1Health(string dataDir)
+    {
+        try
+        {
+            string connPath = Path.Combine(dataDir, "connection-v1.json");
+            if (!File.Exists(connPath)) return null;
+            string text = File.ReadAllText(connPath);
+            var settings = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
+            if (settings == null) return null;
+            if (!settings.ContainsKey("api_version") || Convert.ToInt32(settings["api_version"]) != 1)
+                return null;
+            string baseUrl = settings.ContainsKey("base_url") ? settings["base_url"] as string : null;
+            string token = settings.ContainsKey("token") ? settings["token"] as string : null;
+            if (string.IsNullOrEmpty(baseUrl) || string.IsNullOrEmpty(token))
+                return null;
+            Uri parsed;
+            if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out parsed))
+                return null;
+            if (parsed.Scheme != Uri.UriSchemeHttp
+                || parsed.Host != "127.0.0.1"
+                || parsed.Port <= 0
+                || parsed.Port > 65535
+                || !string.IsNullOrEmpty(parsed.UserInfo)
+                || !string.IsNullOrEmpty(parsed.Query)
+                || !string.IsNullOrEmpty(parsed.Fragment)
+                || parsed.AbsolutePath.TrimEnd('/') != "/api/v1")
+            {
+                return null;
+            }
+
+            string normalizedBase = baseUrl.TrimEnd('/');
+            var request = (HttpWebRequest)WebRequest.Create(normalizedBase + "/health");
+            request.Method = "GET";
+            request.Proxy = null;
+            request.Timeout = 1000;
+            request.Accept = "application/json";
+            // IMPORTANT: Do NOT set an Origin header; codey-backend rejects API requests with Origin.
+            request.Headers["Authorization"] = "Bearer " + token;
+            using (var response = (HttpWebResponse)request.GetResponse())
+            using (var reader = new StreamReader(response.GetResponseStream()))
+            {
+                var status = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+                if (status != null
+                    && status.ContainsKey("status")
+                    && Object.Equals("ready", status["status"]))
+                {
+                    return normalizedBase;
+                }
+            }
+            return null;
+        }
+        catch (IOException) { return null; }
+        catch (WebException) { return null; }
+        catch (ArgumentException) { return null; }
+        catch (InvalidOperationException) { return null; }
+        catch (FormatException) { return null; }
+        catch (KeyNotFoundException) { return null; }
+        catch (InvalidCastException) { return null; }
+        catch (OverflowException) { return null; }
+    }
+
+    internal static string EnsureV1Backend(string root, string dataDir)
+    {
+        if (string.IsNullOrEmpty(dataDir) || dataDir.Trim().Length == 0)
+        {
+            dataDir = ResolveV1DataDir();
+        }
+        string healthy = ReadV1Health(dataDir);
+        if (healthy != null) return healthy;
+
+        string backendExe = ResolveV1BackendExe(root);
+        if (string.IsNullOrEmpty(backendExe))
+        {
+            throw new FileNotFoundException(
+                "Required CodeY v1 backend executable (codey-backend.exe) is missing.",
+                Path.Combine(root, "backend", "target", "release", "codey-backend.exe"));
+        }
+
+        Directory.CreateDirectory(dataDir);
+        var start = new ProcessStartInfo(backendExe);
+        start.UseShellExecute = false;
+        start.CreateNoWindow = true;
+        start.WorkingDirectory = root;
+        start.Arguments = "--data-dir \"" + dataDir + "\"";
+        start.EnvironmentVariables["CODEY_DATA_DIR"] = dataDir;
+
+        using (Process process = Process.Start(start))
+        {
+            DateTime deadline = DateTime.UtcNow.AddSeconds(30);
+            while (DateTime.UtcNow < deadline)
+            {
+                healthy = ReadV1Health(dataDir);
+                if (healthy != null) return healthy;
+                if (process.HasExited && process.ExitCode != 0)
+                {
+                    // Re-check once in case another instance won the data-dir lock and became ready
+                    healthy = ReadV1Health(dataDir);
+                    if (healthy != null) return healthy;
+                    break;
+                }
+                Thread.Sleep(200);
+            }
+        }
+        throw new IOException("CodeY v1 backend could not start within 30s. Data directory: " + dataDir);
+    }
+
     private static string ReadAddress(string runtime)
     {
         try

@@ -1,0 +1,271 @@
+use super::{Store, inputs::enqueue, require_chat};
+use crate::error::{Fault, Result};
+use crate::provider::capabilities::selection;
+use crate::types::{Chat, ChatSettings, Input, Item, Run, digest, id, nonempty, now};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::SqliteConnection;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submission {
+    pub request_id: String,
+    pub input: Input,
+    pub model_id: Option<String>,
+    pub effort: Option<String>,
+    pub max_steps: Option<i64>,
+}
+
+pub(crate) async fn validate_chat_settings(
+    db: &mut SqliteConnection,
+    settings: &ChatSettings,
+) -> Result<()> {
+    let role = crate::extensions::roles::optional(db, settings.role_id.as_deref()).await?;
+    if settings.model_id.is_some() || settings.effort.is_some() {
+        let base_model = settings
+            .model_id
+            .as_deref()
+            .or(role.as_ref().and_then(|role| role.model_id.as_deref()));
+        selection::choose(db, &[], base_model, None, settings.effort.as_deref()).await?;
+    }
+    for (query, selected) in [
+        (
+            "SELECT EXISTS(SELECT 1 FROM skills WHERE id=?)",
+            &settings.skills,
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM mcp_servers WHERE id=?)",
+            &settings.mcp_servers,
+        ),
+        (
+            "SELECT EXISTS(SELECT 1 FROM plugins WHERE id=?)",
+            &settings.plugins,
+        ),
+    ] {
+        if selected.len() > 16 {
+            return Err(Fault::invalid(
+                "enable at most 16 entries per extension kind",
+            ));
+        }
+        for id in selected {
+            let exists: i64 = sqlx::query_scalar(query)
+                .bind(id)
+                .fetch_one(&mut *db)
+                .await?;
+            if exists == 0 {
+                return Err(Fault::missing("extension"));
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn validate_input(db: &mut SqliteConnection, chat: &str, input: &Input) -> Result<()> {
+    input.validate()?;
+    let mut total = 0i64;
+    for file in &input.files {
+        let bytes: Option<i64> =
+            sqlx::query_scalar("SELECT bytes FROM files WHERE chat_id=? AND id=?")
+                .bind(chat)
+                .bind(file)
+                .fetch_optional(&mut *db)
+                .await?;
+        total += bytes.ok_or_else(|| Fault::missing("attachment in this chat"))?;
+    }
+    if total > 16 * 1024 * 1024 {
+        return Err(Fault::invalid("total attached bytes exceed 16 MiB"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn insert_submission(
+    db: &mut SqliteConnection,
+    chat: &Chat,
+    task_id: Option<&str>,
+    user_authored: bool,
+    request: Submission,
+) -> Result<Run> {
+    nonempty(&request.request_id, 160, "request_id")?;
+    let hash = digest(&serde_json::to_vec(&(task_id, &request))?);
+    let cached: Option<(String, String)> =
+        sqlx::query_as("SELECT id,request_hash FROM runs WHERE chat_id=? AND request_key=?")
+            .bind(&chat.id)
+            .bind(&request.request_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    if let Some((run_id, old_hash)) = cached {
+        if old_hash != hash {
+            return Err(Fault::conflict(
+                "request_id already represents different input",
+            ));
+        }
+        return super::runs::require_run(db, &run_id).await;
+    }
+    if chat.archived {
+        return Err(Fault::conflict("unarchive the chat before sending"));
+    }
+    validate_input(db, &chat.id, &request.input).await?;
+    let role = crate::extensions::roles::optional(db, chat.settings.role_id.as_deref()).await?;
+    let chosen_default = chat
+        .settings
+        .model_id
+        .as_deref()
+        .or(role.as_ref().and_then(|role| role.model_id.as_deref()));
+    let model = request.model_id.as_deref().or(chosen_default);
+    if model.is_none() && role.as_ref().is_some_and(|role| role.model_hint.is_some()) {
+        return Err(Fault::invalid(
+            "map this role's model hint or select a CodeY model explicitly",
+        ));
+    }
+    let effort = request.effort.as_deref().or_else(|| {
+        if request.model_id.is_none() || request.model_id.as_deref() == chosen_default {
+            chat.settings
+                .effort
+                .as_deref()
+                .or(role.as_ref().and_then(|role| role.effort.as_deref()))
+        } else {
+            None
+        }
+    });
+    let required = selection::task_requirements(db, task_id).await?;
+    let chosen = selection::choose(
+        db,
+        &required,
+        request.model_id.as_deref(),
+        chosen_default,
+        effort,
+    )
+    .await?;
+    let max_steps = request.max_steps.unwrap_or(32);
+    if !(1..=96).contains(&max_steps) {
+        return Err(Fault::invalid("max_steps must be in 1..=96"));
+    }
+    let identifier = id();
+    let run: Run = sqlx::query_as(
+        "INSERT INTO runs(id,chat_id,task_id,request_key,request_hash,state,
+                                    model_id,effort,max_steps,created_at,updated_at)
+                                    VALUES(?,?,?,?,?,'queued',?,?,?,?,?) RETURNING *",
+    )
+    .bind(&identifier)
+    .bind(&chat.id)
+    .bind(task_id)
+    .bind(&request.request_id)
+    .bind(hash)
+    .bind(&chosen.id)
+    .bind(effort)
+    .bind(max_steps)
+    .bind(now())
+    .bind(now())
+    .fetch_one(&mut *db)
+    .await?;
+    enqueue(
+        db,
+        &run,
+        &request.request_id,
+        &serde_json::to_string(&Item::from(request.input))?,
+        user_authored,
+    )
+    .await?;
+    super::events::run_event(
+        db,
+        &run,
+        "run.queued",
+        json!({"model_id":run.model_id,"effort":run.effort}),
+    )
+    .await?;
+    Ok(run)
+}
+
+impl Store {
+    pub async fn submit(&self, chat_id: &str, request: Submission) -> Result<Run> {
+        let mut tx = self.write().await?;
+        let chat = require_chat(&mut tx, chat_id).await?;
+        let run = insert_submission(&mut tx, &chat, None, true, request).await?;
+        self.commit(tx).await?;
+        Ok(run)
+    }
+
+    pub async fn steer(&self, run_id: &str, request_id: &str, input: Input) -> Result<Run> {
+        let mut tx = self.write().await?;
+        let run = super::runs::require_run(&mut tx, run_id).await?;
+        steer(&mut tx, &run, request_id, input, true).await?;
+        self.commit(tx).await?;
+        self.run(run_id).await
+    }
+
+    pub async fn set_model(
+        &self,
+        run_id: &str,
+        model_id: &str,
+        effort: Option<&str>,
+    ) -> Result<Run> {
+        let mut tx = self.write().await?;
+        let run = super::runs::require_run(&mut tx, run_id).await?;
+        set_model(&mut tx, &run, model_id, effort).await?;
+        self.commit(tx).await?;
+        self.run(run_id).await
+    }
+}
+
+pub(super) async fn steer(
+    db: &mut SqliteConnection,
+    run: &Run,
+    request_id: &str,
+    input: Input,
+    user_authored: bool,
+) -> Result<()> {
+    nonempty(request_id, 160, "request_id")?;
+    let text = serde_json::to_string(&Item::from(input.clone()))?;
+    let existing: Option<String> =
+        sqlx::query_scalar("SELECT item FROM inputs WHERE run_id=? AND request_key=?")
+            .bind(&run.id)
+            .bind(request_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    if let Some(existing) = existing {
+        if text != existing {
+            return Err(Fault::conflict(
+                "request_id already represents different input",
+            ));
+        }
+        return Ok(());
+    }
+    if run.terminal() || run.cancel_requested {
+        return Err(Fault::conflict("submit a new turn for a finished run"));
+    }
+    validate_input(db, &run.chat_id, &input).await?;
+    enqueue(db, run, request_id, &text, user_authored).await?;
+    if run.state == "waiting_workers" {
+        super::effects::release_wait(db, run).await?;
+    }
+    super::events::run_event(db, run, "run.steered", json!({"request_id":request_id})).await?;
+    Ok(())
+}
+
+pub(super) async fn set_model(
+    db: &mut SqliteConnection,
+    run: &Run,
+    model_id: &str,
+    effort: Option<&str>,
+) -> Result<()> {
+    if run.terminal() || run.cancel_requested {
+        return Err(Fault::conflict("run is finished"));
+    }
+    let requirements = selection::task_requirements(db, run.task_id.as_deref()).await?;
+    selection::choose(db, &requirements, Some(model_id), None, effort).await?;
+    sqlx::query("UPDATE runs SET model_id=?,effort=?,updated_at=? WHERE id=?")
+        .bind(model_id)
+        .bind(effort)
+        .bind(now())
+        .bind(&run.id)
+        .execute(&mut *db)
+        .await?;
+    super::events::run_event(
+        db,
+        run,
+        "run.model_selected",
+        json!({"model_id":model_id,"effort":effort}),
+    )
+    .await?;
+    Ok(())
+}

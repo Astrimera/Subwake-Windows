@@ -1,0 +1,123 @@
+use super::Store;
+use crate::error::{Fault, Result};
+use crate::types::{Event, Item, Message, Run, now};
+use serde_json::{Value, json};
+use sqlx::SqliteConnection;
+
+pub(crate) async fn event(
+    db: &mut SqliteConnection,
+    kind: &str,
+    chat_id: Option<&str>,
+    run_id: Option<&str>,
+    task_id: Option<&str>,
+    data: Value,
+) -> Result<i64> {
+    let result = sqlx::query(
+        "INSERT INTO events(kind,chat_id,run_id,task_id,data,created_at)
+                            VALUES(?,?,?,?,?,?)",
+    )
+    .bind(kind)
+    .bind(chat_id)
+    .bind(run_id)
+    .bind(task_id)
+    .bind(data.to_string())
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+pub(crate) async fn run_event(
+    db: &mut SqliteConnection,
+    run: &Run,
+    kind: &str,
+    data: Value,
+) -> Result<i64> {
+    event(
+        db,
+        kind,
+        Some(&run.chat_id),
+        Some(&run.id),
+        run.task_id.as_deref(),
+        data,
+    )
+    .await
+}
+
+pub(crate) async fn append(
+    db: &mut SqliteConnection,
+    chat: &str,
+    run: Option<&Run>,
+    item: &Item,
+) -> Result<i64> {
+    let run_id = run.map(|r| r.id.as_str());
+    let result =
+        sqlx::query("INSERT INTO messages(chat_id,run_id,item,created_at) VALUES(?,?,?,?)")
+            .bind(chat)
+            .bind(run_id)
+            .bind(serde_json::to_string(item)?)
+            .bind(now())
+            .execute(&mut *db)
+            .await?;
+    let seq = result.last_insert_rowid();
+    sqlx::query("UPDATE chats SET updated_at=? WHERE id=?")
+        .bind(now())
+        .bind(chat)
+        .execute(&mut *db)
+        .await?;
+    event(
+        db,
+        "message.appended",
+        Some(chat),
+        run_id,
+        run.and_then(|r| r.task_id.as_deref()),
+        json!({"message_seq":seq}),
+    )
+    .await?;
+    Ok(seq)
+}
+
+impl Store {
+    pub async fn message(&self, chat: &str, sequence: i64) -> Result<Message> {
+        sqlx::query_as("SELECT * FROM messages WHERE chat_id=? AND seq=?")
+            .bind(chat)
+            .bind(sequence)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| Fault::missing("message in this chat"))
+    }
+
+    pub async fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?")
+                .bind(after)
+                .bind(limit.clamp(1, 500))
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn emit_run(&self, run: &Run, kind: &str, data: Value) -> Result<()> {
+        let mut tx = self.write().await?;
+        run_event(&mut tx, run, kind, data).await?;
+        self.commit(tx).await
+    }
+
+    pub async fn messages(
+        &self,
+        chat: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<Message>> {
+        self.chat(chat).await?;
+        Ok(sqlx::query_as(
+            "SELECT * FROM (SELECT * FROM messages WHERE chat_id=? AND seq<?
+            ORDER BY seq DESC LIMIT ?) ORDER BY seq",
+        )
+        .bind(chat)
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(limit.clamp(1, 300))
+        .fetch_all(&self.pool)
+        .await?)
+    }
+}

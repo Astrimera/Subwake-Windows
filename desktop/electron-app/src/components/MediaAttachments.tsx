@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { cn, formatBytes } from "../lib/format";
 import { apiRequest, desktopBridge } from "../lib/ipc";
+import { v1Api } from "../lib/v1Client";
 import type { AttachmentMeta, MediaPreview, SvgDocumentRef } from "../types/protocol";
 import {
   IconExternalLink,
@@ -17,6 +18,7 @@ export interface MediaAttachmentsProps {
   sessionId: string;
   messageId: string;
   attachments: AttachmentMeta[];
+  workspacePath?: string;
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onOpenImageLightbox: (img: { src: string; name: string; path?: string }) => void;
   onError?: (msg: string) => void;
@@ -42,6 +44,7 @@ interface LazyImageAttachmentProps {
   sessionId: string;
   messageId: string;
   attachment: AttachmentMeta;
+  workspacePath?: string;
   onOpenImageLightbox: (img: { src: string; name: string; path?: string }) => void;
   onError?: (msg: string) => void;
 }
@@ -50,11 +53,13 @@ function LazyImageAttachment({
   sessionId,
   messageId,
   attachment,
+  workspacePath,
   onOpenImageLightbox,
   onError,
 }: LazyImageAttachmentProps) {
   const { t } = useI18n();
-  const cacheKey = `${sessionId}:${messageId}:${attachment.index}`;
+  const fileId = attachment.file_id;
+  const cacheKey = fileId ? `v1:${fileId}` : `${sessionId}:${messageId}:${attachment.index}`;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [visible, setVisible] = useState<boolean>(() => previewCache.has(cacheKey));
   const [preview, setPreview] = useState<MediaPreview | null>(
@@ -100,27 +105,42 @@ function LazyImageAttachment({
 
   useEffect(() => {
     if (!visible || preview) return;
+    let cancelled = false;
     const controller = new AbortController();
     setLoading(true);
     setLoadError("");
 
-    void apiRequest<MediaPreview>(
-      "/api/coordinator/media",
-      {
-        session_id: sessionId,
-        message_id: messageId,
-        index: attachment.index,
-      },
-      { signal: controller.signal }
-    )
+    const loadPromise: Promise<MediaPreview> = fileId
+      ? v1Api.readFileContent(fileId).then((res) => ({
+          name: res.file?.name || attachment.name,
+          path: res.file?.workspace_path || undefined,
+          mime: res.file?.media_type || attachment.media_type,
+          size: res.file?.bytes ?? attachment.bytes,
+          image_url:
+            res.dataUrl ||
+            (res.base64 && (res.file?.media_type || attachment.media_type)?.startsWith("image/")
+              ? `data:${res.file?.media_type || attachment.media_type};base64,${res.base64}`
+              : undefined),
+        }))
+      : apiRequest<MediaPreview>(
+          "/api/coordinator/media",
+          {
+            session_id: sessionId,
+            message_id: messageId,
+            index: attachment.index,
+          },
+          { signal: controller.signal }
+        );
+
+    void loadPromise
       .then((result) => {
-        if (controller.signal.aborted) return;
+        if (cancelled || controller.signal.aborted) return;
         cachePreview(cacheKey, result);
         setPreview(result);
         setLoading(false);
       })
       .catch((error: unknown) => {
-        if (controller.signal.aborted) return;
+        if (cancelled || controller.signal.aborted) return;
         const message =
           error instanceof Error ? error.message : String(error || "Failed to load image");
         setLoadError(message);
@@ -128,13 +148,26 @@ function LazyImageAttachment({
       });
 
     return () => {
+      cancelled = true;
       controller.abort();
     };
-  }, [attachment.index, cacheKey, messageId, preview, retryToken, sessionId, visible]);
+  }, [
+    attachment.bytes,
+    attachment.index,
+    attachment.media_type,
+    attachment.name,
+    cacheKey,
+    fileId,
+    messageId,
+    preview,
+    retryToken,
+    sessionId,
+    visible,
+  ]);
 
   const displayName = preview?.name || attachment.name;
-  const sizeLabel = formatBytes(preview?.size);
-  const effectivePath = preview?.path || resolvedPath;
+  const sizeLabel = formatBytes(preview?.size ?? attachment.bytes);
+  const effectivePath = preview?.path || resolvedPath || attachment.workspace_path || "";
   const safeImageUrl =
     preview?.image_url &&
     /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif|x-icon|vnd\.microsoft\.icon);base64,/i.test(
@@ -147,7 +180,9 @@ function LazyImageAttachment({
     if (opening) return;
     setOpening(true);
     try {
-      if (effectivePath) {
+      if (fileId) {
+        await v1Api.openFile(fileId, false, workspacePath);
+      } else if (effectivePath) {
         await desktopBridge.openPathSafe(effectivePath, false);
       } else {
         const res = await apiRequest<MediaPreview>("/api/coordinator/open", {
@@ -167,13 +202,15 @@ function LazyImageAttachment({
     } finally {
       setOpening(false);
     }
-  }, [attachment.index, effectivePath, messageId, onError, opening, sessionId]);
+  }, [attachment.index, effectivePath, fileId, messageId, onError, opening, sessionId, workspacePath]);
 
   const handleReveal = useCallback(async () => {
     if (opening) return;
     setOpening(true);
     try {
-      if (effectivePath) {
+      if (fileId) {
+        await v1Api.openFile(fileId, true, workspacePath);
+      } else if (effectivePath) {
         await desktopBridge.openPathSafe(effectivePath, true);
       } else {
         const res = await apiRequest<MediaPreview>("/api/coordinator/open", {
@@ -194,7 +231,7 @@ function LazyImageAttachment({
     } finally {
       setOpening(false);
     }
-  }, [attachment.index, effectivePath, messageId, onError, opening, sessionId]);
+  }, [attachment.index, effectivePath, fileId, messageId, onError, opening, sessionId, workspacePath]);
 
   const handleRetry = useCallback(() => {
     setLoadError("");
@@ -291,7 +328,7 @@ function LazyImageAttachment({
               <span className="cy-media-filename">{displayName}</span>
               {sizeLabel ? <span className="cy-media-size cy-tabular">{sizeLabel}</span> : null}
             </button>
-            {effectivePath ? (
+            {fileId || effectivePath ? (
               <button
                 type="button"
                 className="cy-icon-btn cy-media-reveal-btn"
@@ -347,6 +384,7 @@ interface FileAttachmentCardProps {
   sessionId: string;
   messageId: string;
   attachment: AttachmentMeta;
+  workspacePath?: string;
   onError?: (msg: string) => void;
 }
 
@@ -354,6 +392,7 @@ function FileAttachmentCard({
   sessionId,
   messageId,
   attachment,
+  workspacePath,
   onError,
 }: FileAttachmentCardProps) {
   const { t } = useI18n();
@@ -363,34 +402,42 @@ function FileAttachmentCard({
     if (opening) return;
     setOpening(true);
     try {
-      await apiRequest("/api/coordinator/open", {
-        session_id: sessionId,
-        message_id: messageId,
-        index: attachment.index,
-      });
+      if (attachment.file_id) {
+        await v1Api.openFile(attachment.file_id, false, workspacePath);
+      } else {
+        await apiRequest("/api/coordinator/open", {
+          session_id: sessionId,
+          message_id: messageId,
+          index: attachment.index,
+        });
+      }
     } catch (error) {
       onError?.(error instanceof Error ? error.message : String(error));
     } finally {
       setOpening(false);
     }
-  }, [attachment.index, messageId, onError, opening, sessionId]);
+  }, [attachment.file_id, attachment.index, messageId, onError, opening, sessionId, workspacePath]);
 
   const handleReveal = useCallback(async () => {
     if (opening) return;
     setOpening(true);
     try {
-      await apiRequest("/api/coordinator/open", {
-        session_id: sessionId,
-        message_id: messageId,
-        index: attachment.index,
-        reveal: true,
-      });
+      if (attachment.file_id) {
+        await v1Api.openFile(attachment.file_id, true, workspacePath);
+      } else {
+        await apiRequest("/api/coordinator/open", {
+          session_id: sessionId,
+          message_id: messageId,
+          index: attachment.index,
+          reveal: true,
+        });
+      }
     } catch (error) {
       onError?.(error instanceof Error ? error.message : String(error));
     } finally {
       setOpening(false);
     }
-  }, [attachment.index, messageId, onError, opening, sessionId]);
+  }, [attachment.file_id, attachment.index, messageId, onError, opening, sessionId, workspacePath]);
 
   return (
     <div className={cn("cy-media-file-card", opening && "is-busy")}>
@@ -432,6 +479,7 @@ interface SvgAttachmentCardProps {
   sessionId: string;
   messageId: string;
   attachment: AttachmentMeta;
+  workspacePath?: string;
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onError?: (msg: string) => void;
 }
@@ -440,6 +488,7 @@ function SvgAttachmentCard({
   sessionId,
   messageId,
   attachment,
+  workspacePath,
   onOpenSvg,
   onError,
 }: SvgAttachmentCardProps) {
@@ -450,31 +499,46 @@ function SvgAttachmentCard({
     if (revealing) return;
     setRevealing(true);
     try {
-      await apiRequest("/api/coordinator/open", {
-        session_id: sessionId,
-        message_id: messageId,
-        index: attachment.index,
-        reveal: true,
-      });
+      if (attachment.file_id) {
+        await v1Api.openFile(attachment.file_id, true, workspacePath);
+      } else {
+        await apiRequest("/api/coordinator/open", {
+          session_id: sessionId,
+          message_id: messageId,
+          index: attachment.index,
+          reveal: true,
+        });
+      }
     } catch (error) {
       onError?.(error instanceof Error ? error.message : String(error));
     } finally {
       setRevealing(false);
     }
-  }, [attachment.index, messageId, onError, revealing, sessionId]);
+  }, [attachment.file_id, attachment.index, messageId, onError, revealing, sessionId, workspacePath]);
+
+  const handleOpenSvg = useCallback(() => {
+    if (attachment.file_id) {
+      onOpenSvg({
+        file_id: attachment.file_id,
+        session_id: sessionId,
+        name: attachment.name,
+        workspace_path: attachment.workspace_path,
+      });
+    } else {
+      onOpenSvg({
+        session_id: sessionId,
+        message_id: messageId,
+        index: attachment.index,
+      });
+    }
+  }, [attachment, messageId, onOpenSvg, sessionId]);
 
   return (
     <div className={cn("cy-media-svg-card", revealing && "is-busy")}>
       <button
         type="button"
         className="cy-media-svg-main"
-        onClick={() =>
-          onOpenSvg({
-            session_id: sessionId,
-            message_id: messageId,
-            index: attachment.index,
-          })
-        }
+        onClick={handleOpenSvg}
         title={t("chat.attachmentOpenSvg")}
         aria-label={`${t("chat.attachmentOpenSvg")}: ${attachment.name}`}
       >
@@ -508,6 +572,7 @@ export function MediaAttachments({
   sessionId,
   messageId,
   attachments,
+  workspacePath,
   onOpenSvg,
   onOpenImageLightbox,
   onError,
@@ -525,10 +590,11 @@ export function MediaAttachments({
         <div className="cy-attachments-images">
           {images.map((item) => (
             <LazyImageAttachment
-              key={`${messageId}-img-${item.index}`}
+              key={item.file_id ? `v1-img-${item.file_id}` : `${messageId}-img-${item.index}`}
               sessionId={sessionId}
               messageId={messageId}
               attachment={item}
+              workspacePath={workspacePath}
               onOpenImageLightbox={onOpenImageLightbox}
               onError={onError}
             />
@@ -541,19 +607,21 @@ export function MediaAttachments({
           {others.map((item) =>
             item.kind === "svg" ? (
               <SvgAttachmentCard
-                key={`${messageId}-svg-${item.index}`}
+                key={item.file_id ? `v1-svg-${item.file_id}` : `${messageId}-svg-${item.index}`}
                 sessionId={sessionId}
                 messageId={messageId}
                 attachment={item}
+                workspacePath={workspacePath}
                 onOpenSvg={onOpenSvg}
                 onError={onError}
               />
             ) : (
               <FileAttachmentCard
-                key={`${messageId}-file-${item.index}`}
+                key={item.file_id ? `v1-file-${item.file_id}` : `${messageId}-file-${item.index}`}
                 sessionId={sessionId}
                 messageId={messageId}
                 attachment={item}
+                workspacePath={workspacePath}
                 onError={onError}
               />
             )

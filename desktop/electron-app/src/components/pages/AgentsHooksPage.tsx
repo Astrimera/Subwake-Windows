@@ -2,27 +2,26 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type {
   CodeyAgentRoleEntry,
   LocalProject,
-  NativeExternalMigrationItem,
-  NativeHookMetadata,
+  StatusTone,
+  V1Decision,
+  V1Model,
+  V1Role,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
 import { basename, cn, normalizePath } from "../../lib/format";
-import { desktopBridge, nativeRpc } from "../../lib/ipc";
+import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
+import { v1Api } from "../../lib/v1Client";
 import {
   IconAlert,
+  IconBook,
   IconBot,
   IconCheck,
-  IconClock,
+  IconCpu,
   IconDownload,
   IconExternalLink,
-  IconFile,
   IconFileCode,
-  IconFolder,
-  IconFolderOpen,
-  IconHistory,
   IconPlug,
   IconPlus,
-  IconPuzzle,
   IconRefresh,
   IconSave,
   IconSearch,
@@ -30,72 +29,52 @@ import {
   IconTerminal,
   IconTrash,
   IconUsers,
+  IconWrench,
   IconX,
-  IconZap,
 } from "../Icons";
 
 export interface AgentsHooksPageProps {
   projects: LocalProject[];
   activeWorkspace: string;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
+  v1Models?: V1Model[];
+  v1RefreshNonce?: number;
 }
 
-type AgentsTabId = "roles" | "hooks" | "migration";
-type MigrationSourceValue = "" | "cursor" | "claude-code-local-skills";
+type AgentsTabId = "v1Roles" | "localToml";
 
-interface HooksListEntryResponse {
-  cwd: string;
-  hooks: NativeHookMetadata[];
-  warnings: string[];
-  errors: Array<{ path: string; message: string }>;
+interface PendingRoleImport {
+  file: string;
+  role: V1Role;
+  modelAliases: Record<string, string>;
+  repreviewing: boolean;
 }
 
-interface DetectedConnector {
-  name: string;
-  sessionCount: number;
-  source: string;
+function formatError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err || "");
 }
 
-interface MigrationImportFailure {
-  itemType?: string;
-  failureStage?: string;
-  message?: string;
-  source?: string | null;
+function isConflictError(err: unknown): boolean {
+  const msg = formatError(err).toLowerCase();
+  return (
+    msg.includes("409") ||
+    msg.includes("conflict") ||
+    msg.includes("referenced") ||
+    msg.includes("in use")
+  );
 }
 
-interface MigrationImportTypeResult {
-  itemType: string;
-  successes: Array<{
-    itemType?: string;
-    source?: string | null;
-    target?: string | null;
-    title?: string | null;
-  }>;
-  failures: MigrationImportFailure[];
+function decisionTone(d: V1Decision): StatusTone {
+  switch (d) {
+    case "allow":
+      return "done";
+    case "deny":
+      return "error";
+    case "ask":
+    default:
+      return "warn";
+  }
 }
-
-interface MigrationImportState {
-  importId: string;
-  status: "running" | "completed";
-  results: MigrationImportTypeResult[];
-}
-
-const HOOK_EVENT_ORDER: string[] = [
-  "sessionStart",
-  "userPromptSubmit",
-  "preModelRequest",
-  "postModelRequest",
-  "preToolUse",
-  "permissionRequest",
-  "postToolUse",
-  "subagentStart",
-  "subagentStop",
-  "preCompact",
-  "postCompact",
-  "stop",
-  "interrupt",
-  "sessionEnd",
-];
 
 function buildRoleTemplate(roleName: string): string {
   const safeName = roleName.replace(/[^a-zA-Z0-9_-]/g, "_") || "custom_specialist";
@@ -128,10 +107,6 @@ function stemFromFileName(raw: string): string {
   return cleaned.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
-function formatError(err: unknown): string {
-  return err instanceof Error ? err.message : String(err || "");
-}
-
 function roleScopeTone(scope: CodeyAgentRoleEntry["scope"]): "active" | "mint" | "accent" {
   switch (scope) {
     case "builtin":
@@ -143,264 +118,400 @@ function roleScopeTone(scope: CodeyAgentRoleEntry["scope"]): "active" | "mint" |
   }
 }
 
-function hookTrustTone(
-  trust: NativeHookMetadata["trustStatus"]
-): "active" | "done" | "error" | "warn" {
-  switch (trust) {
-    case "managed":
-      return "active";
-    case "trusted":
-      return "done";
-    case "untrusted":
-      return "error";
-    case "modified":
-      return "warn";
-  }
-}
-
-function parseImportTypeResults(raw: unknown): MigrationImportTypeResult[] {
-  if (!Array.isArray(raw)) return [];
-  return raw
-    .filter((entry): entry is Record<string, unknown> => Boolean(entry && typeof entry === "object"))
-    .map((entry) => ({
-      itemType: typeof entry.itemType === "string" ? entry.itemType : "",
-      successes: Array.isArray(entry.successes)
-        ? (entry.successes as MigrationImportTypeResult["successes"])
-        : [],
-      failures: Array.isArray(entry.failures)
-        ? (entry.failures as MigrationImportFailure[])
-        : [],
-    }));
-}
-
-function summarizeImportResults(results: MigrationImportTypeResult[]): {
-  ok: number;
-  fail: number;
-  failures: MigrationImportFailure[];
-} {
-  let ok = 0;
-  let fail = 0;
-  const failures: MigrationImportFailure[] = [];
-  for (const r of results) {
-    ok += r.successes.length;
-    fail += r.failures.length;
-    for (const f of r.failures) {
-      failures.push(f);
-    }
-  }
-  return { ok, fail, failures };
-}
-
-function migrationItemKey(item: NativeExternalMigrationItem, idx: number): string {
-  return `${item.itemType}::${item.cwd || "~"}::${item.description}::${idx}`;
-}
-
 export function AgentsHooksPage({
   projects,
   activeWorkspace,
   onNotify,
+  v1Models,
+  v1RefreshNonce,
 }: AgentsHooksPageProps) {
   const { t } = useI18n();
 
-  const [activeTab, setActiveTab] = useState<AgentsTabId>("roles");
+  const [activeTab, setActiveTab] = useState<AgentsTabId>("v1Roles");
+  const [searchQuery, setSearchQuery] = useState("");
+
+  /* ---------------------------------------------------------------------- */
+  /* Tab 1: Rust v1 Roles (Primary)                                         */
+  /* ---------------------------------------------------------------------- */
+
+  const [roles, setRoles] = useState<V1Role[]>([]);
+  const [rolesLoading, setRolesLoading] = useState(true);
+  const [rolesError, setRolesError] = useState<string | null>(null);
+  const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
+
+  const [fallbackModels, setFallbackModels] = useState<V1Model[]>([]);
+  const availableModels = useMemo(
+    () => (v1Models && v1Models.length > 0 ? v1Models : fallbackModels),
+    [v1Models, fallbackModels]
+  );
+
+  // Import Preview -> Model Alias Mapping -> Commit state
+  const [importingPreview, setImportingPreview] = useState(false);
+  const [committingImport, setCommittingImport] = useState(false);
+  const [pendingImport, setPendingImport] = useState<PendingRoleImport | null>(null);
+
+  // 2-step delete with 409 conflict display
+  const [confirmDeleteRoleId, setConfirmDeleteRoleId] = useState<string | null>(null);
+  const [deletingRoleId, setDeletingRoleId] = useState<string | null>(null);
+  const [deleteBlockedError, setDeleteBlockedError] = useState<string | null>(null);
+
+  const v1RolesReqIdRef = useRef(0);
+  const v1DeleteTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (v1DeleteTimerRef.current !== null) {
+        window.clearTimeout(v1DeleteTimerRef.current);
+      }
+    };
+  }, []);
+
+  const loadV1Roles = useCallback(async (preferId?: string | null) => {
+    if (!hasDesktopBridge()) {
+      setRolesLoading(false);
+      return;
+    }
+    const reqId = ++v1RolesReqIdRef.current;
+    setRolesLoading(true);
+    setRolesError(null);
+    try {
+      const res = await v1Api.listRoles();
+      if (reqId !== v1RolesReqIdRef.current) return;
+      const list = Array.isArray(res?.roles)
+        ? [...res.roles].sort((a, b) => a.name.localeCompare(b.name))
+        : [];
+      setRoles(list);
+      setSelectedRoleId((prev) => {
+        const target = preferId ?? prev;
+        if (target && list.some((r) => r.id === target)) return target;
+        return list[0]?.id ?? null;
+      });
+    } catch (err) {
+      if (reqId !== v1RolesReqIdRef.current) return;
+      setRolesError(formatError(err));
+    } finally {
+      if (reqId === v1RolesReqIdRef.current) {
+        setRolesLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadV1Roles();
+  }, [loadV1Roles, v1RefreshNonce]);
+
+  useEffect(() => {
+    if (v1Models && v1Models.length > 0) return;
+    if (!hasDesktopBridge()) return;
+    void v1Api
+      .listModels()
+      .then((res) => {
+        if (Array.isArray(res?.models)) setFallbackModels(res.models);
+      })
+      .catch(() => {});
+  }, [v1Models, v1RefreshNonce]);
+
+  const modelNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of availableModels) {
+      map.set(m.id, m.spec?.name || m.spec?.model || m.id);
+    }
+    return map;
+  }, [availableModels]);
+
+  const filteredRoles = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return roles;
+    return roles.filter((r) => {
+      const modelLabel = r.model_id ? modelNameById.get(r.model_id) || r.model_id : "";
+      const hay = [
+        r.id,
+        r.name,
+        r.description,
+        r.model_hint || "",
+        modelLabel,
+        r.effort || "",
+        ...(r.skills || []),
+        ...(r.tools || []),
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [roles, searchQuery, modelNameById]);
+
+  const selectedV1Role = useMemo(() => {
+    if (filteredRoles.length === 0) return null;
+    if (selectedRoleId) {
+      const exact = filteredRoles.find((r) => r.id === selectedRoleId);
+      if (exact) return exact;
+    }
+    return filteredRoles[0] ?? null;
+  }, [filteredRoles, selectedRoleId]);
+
+  useEffect(() => {
+    setConfirmDeleteRoleId(null);
+    setDeleteBlockedError(null);
+  }, [selectedV1Role?.id]);
+
+  const decisionLabel = useCallback(
+    (d: V1Decision): string => {
+      switch (d) {
+        case "allow":
+          return t("v1.permAllow");
+        case "deny":
+          return t("v1.permDeny");
+        case "ask":
+        default:
+          return t("v1.permAsk");
+      }
+    },
+    [t]
+  );
+
+  const handleStartRoleImport = useCallback(async () => {
+    if (importingPreview || committingImport) return;
+    try {
+      const picked = await desktopBridge.pickSingleFile({
+        title: t("v1.rolesImportBtn"),
+        filters: [{ name: "Role Files", extensions: ["toml", "md"] }],
+      });
+      if (picked.canceled || !picked.path) return;
+      const file = picked.path.trim();
+      setImportingPreview(true);
+      const previewRole = await v1Api.importRole({ file, preview: true });
+      const initialAliases: Record<string, string> = {};
+      if (previewRole.model_hint && previewRole.model_id) {
+        initialAliases[previewRole.model_hint] = previewRole.model_id;
+      }
+      setPendingImport({
+        file,
+        role: previewRole,
+        modelAliases: initialAliases,
+        repreviewing: false,
+      });
+      setActiveTab("v1Roles");
+    } catch (err) {
+      onNotify?.(formatError(err), "error");
+    } finally {
+      setImportingPreview(false);
+    }
+  }, [committingImport, importingPreview, onNotify, t]);
+
+  const handlePreviewModelAliasChange = useCallback(
+    async (hint: string, nextModelId: string) => {
+      if (!pendingImport) return;
+      const nextAliases: Record<string, string> = { ...pendingImport.modelAliases };
+      if (nextModelId) {
+        nextAliases[hint] = nextModelId;
+      } else {
+        delete nextAliases[hint];
+      }
+      setPendingImport((prev) =>
+        prev ? { ...prev, modelAliases: nextAliases, repreviewing: true } : null
+      );
+      try {
+        const updated = await v1Api.importRole({
+          file: pendingImport.file,
+          ...(Object.keys(nextAliases).length > 0
+            ? { model_aliases: nextAliases }
+            : {}),
+          preview: true,
+        });
+        setPendingImport((prev) =>
+          prev && prev.file === pendingImport.file
+            ? { ...prev, role: updated, modelAliases: nextAliases, repreviewing: false }
+            : prev
+        );
+      } catch (err) {
+        onNotify?.(formatError(err), "error");
+        setPendingImport((prev) => (prev ? { ...prev, repreviewing: false } : null));
+      }
+    },
+    [onNotify, pendingImport]
+  );
+
+  const handleConfirmRoleImport = useCallback(async () => {
+    if (!pendingImport || committingImport) return;
+    setCommittingImport(true);
+    try {
+      const hasAliases = Object.keys(pendingImport.modelAliases).length > 0;
+      const created = await v1Api.importRole({
+        file: pendingImport.file,
+        ...(hasAliases ? { model_aliases: pendingImport.modelAliases } : {}),
+        preview: false,
+      });
+      setPendingImport(null);
+      await loadV1Roles(created?.id ?? null);
+      onNotify?.(`${t("agentsPage.savedRole")}: ${created.name}`, "success");
+    } catch (err) {
+      onNotify?.(formatError(err), "error");
+    } finally {
+      setCommittingImport(false);
+    }
+  }, [committingImport, loadV1Roles, onNotify, pendingImport, t]);
+
+  const handleDeleteV1Role = useCallback(
+    async (role: V1Role) => {
+      if (deletingRoleId) return;
+      setDeleteBlockedError(null);
+      if (confirmDeleteRoleId !== role.id) {
+        setConfirmDeleteRoleId(role.id);
+        if (v1DeleteTimerRef.current !== null) {
+          window.clearTimeout(v1DeleteTimerRef.current);
+        }
+        v1DeleteTimerRef.current = window.setTimeout(() => {
+          setConfirmDeleteRoleId(null);
+          v1DeleteTimerRef.current = null;
+        }, 4000);
+        return;
+      }
+
+      setDeletingRoleId(role.id);
+      try {
+        await v1Api.deleteRole(role.id);
+        setConfirmDeleteRoleId(null);
+        await loadV1Roles(null);
+        onNotify?.(`${t("agentsPage.deleteRole")}: ${role.name}`, "success");
+      } catch (err) {
+        const msg = isConflictError(err) ? t("v1.rolesDeleteBlocked") : formatError(err);
+        setDeleteBlockedError(msg);
+        onNotify?.(msg, "error");
+      } finally {
+        setDeletingRoleId(null);
+      }
+    },
+    [confirmDeleteRoleId, deletingRoleId, loadV1Roles, onNotify, t]
+  );
+
+  /* ---------------------------------------------------------------------- */
+  /* Tab 2: Local TOML Files Editor (Optional Secondary Viewer/Editor)      */
+  /* ---------------------------------------------------------------------- */
 
   const projectCwd = useMemo(
     () => (activeWorkspace || projects[0]?.cwd || "").trim() || null,
     [activeWorkspace, projects]
   );
 
-  const cwds = useMemo(() => {
-    const seen = new Set<string>();
-    const list: string[] = [];
-    const pushPath = (raw: string | undefined | null) => {
-      const trimmed = String(raw || "").trim();
-      const key = normalizePath(trimmed);
-      if (!key || seen.has(key)) return;
-      seen.add(key);
-      list.push(trimmed);
-    };
-    pushPath(activeWorkspace);
-    for (const p of projects) {
-      pushPath(p.cwd);
-    }
-    return list;
-  }, [activeWorkspace, projects]);
-
-  const cwdsKey = useMemo(() => cwds.map(normalizePath).join("\n"), [cwds]);
-
-  /* ---------------------------------------------------------------------- */
-  /* Tab 1: Agent Roles                                                     */
-  /* ---------------------------------------------------------------------- */
-
-  const [roles, setRoles] = useState<CodeyAgentRoleEntry[]>([]);
-  const [rolesLoading, setRolesLoading] = useState(true);
-  const [rolesError, setRolesError] = useState<string | null>(null);
-  const [selectedRoleKey, setSelectedRoleKey] = useState<string | null>(null);
+  const [localRoles, setLocalRoles] = useState<CodeyAgentRoleEntry[]>([]);
+  const [localLoading, setLocalLoading] = useState(false);
+  const [localLoadedOnce, setLocalLoadedOnce] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [selectedLocalKey, setSelectedLocalKey] = useState<string | null>(null);
   const [draftContent, setDraftContent] = useState("");
-  const [savingRole, setSavingRole] = useState(false);
-  const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
-  const [deletingRole, setDeletingRole] = useState(false);
-
-  // Create new role inline panel state
-  const [creatingRole, setCreatingRole] = useState(false);
+  const [savingLocal, setSavingLocal] = useState(false);
+  const [creatingLocal, setCreatingLocal] = useState(false);
   const [newFileName, setNewFileName] = useState("");
   const [newScope, setNewScope] = useState<"user" | "project">("user");
   const [newContent, setNewContent] = useState(() => buildRoleTemplate("custom_specialist"));
   const [newContentTouched, setNewContentTouched] = useState(false);
+  const [confirmDeleteLocalPath, setConfirmDeleteLocalPath] = useState<string | null>(null);
 
-  const deleteTimerRef = useRef<number | null>(null);
-  const rolesReqIdRef = useRef(0);
-
-  const loadRoles = useCallback(
+  const loadLocalRoles = useCallback(
     async (preferKey?: string | null) => {
-      const reqId = ++rolesReqIdRef.current;
-      setRolesLoading(true);
-      setRolesError(null);
+      if (!hasDesktopBridge()) return;
+      setLocalLoading(true);
+      setLocalError(null);
       try {
         const list = await desktopBridge.listAgentRoles(projectCwd);
-        if (reqId !== rolesReqIdRef.current) return;
-        const safeList = Array.isArray(list) ? list : [];
-        setRoles(safeList);
-        setSelectedRoleKey((prev) => {
+        const safe = Array.isArray(list) ? list : [];
+        setLocalRoles(safe);
+        setLocalLoadedOnce(true);
+        setSelectedLocalKey((prev) => {
           const target = preferKey ?? prev;
           if (
             target &&
-            safeList.some(
-              (r) =>
-                r.id === target ||
-                normalizePath(r.path) === normalizePath(target)
+            safe.some(
+              (r) => r.id === target || normalizePath(r.path) === normalizePath(target)
             )
           ) {
-            const match = safeList.find(
-              (r) =>
-                r.id === target ||
-                normalizePath(r.path) === normalizePath(target)
+            const match = safe.find(
+              (r) => r.id === target || normalizePath(r.path) === normalizePath(target)
             );
             return match ? match.id || match.path : null;
           }
-          return safeList[0] ? safeList[0].id || safeList[0].path : null;
+          return safe[0] ? safe[0].id || safe[0].path : null;
         });
       } catch (err) {
-        if (reqId !== rolesReqIdRef.current) return;
-        setRolesError(formatError(err));
+        setLocalError(formatError(err));
       } finally {
-        if (reqId === rolesReqIdRef.current) {
-          setRolesLoading(false);
-        }
+        setLocalLoading(false);
       }
     },
     [projectCwd]
   );
 
   useEffect(() => {
-    void loadRoles();
-  }, [loadRoles]);
+    if (activeTab === "localToml" && !localLoadedOnce) {
+      void loadLocalRoles();
+    }
+  }, [activeTab, localLoadedOnce, loadLocalRoles]);
 
-  useEffect(() => {
-    return () => {
-      if (deleteTimerRef.current !== null) {
-        window.clearTimeout(deleteTimerRef.current);
-      }
-    };
-  }, []);
-
-  const selectedRole = useMemo(() => {
-    if (!selectedRoleKey) return roles[0] ?? null;
+  const selectedLocalRole = useMemo(() => {
+    if (!selectedLocalKey) return localRoles[0] ?? null;
     return (
-      roles.find(
+      localRoles.find(
         (r) =>
-          r.id === selectedRoleKey ||
-          normalizePath(r.path) === normalizePath(selectedRoleKey)
+          r.id === selectedLocalKey ||
+          normalizePath(r.path) === normalizePath(selectedLocalKey)
       ) ??
-      roles[0] ??
+      localRoles[0] ??
       null
     );
-  }, [roles, selectedRoleKey]);
+  }, [localRoles, selectedLocalKey]);
 
   useEffect(() => {
-    setDraftContent(selectedRole?.content ?? "");
-    setConfirmDeletePath(null);
-  }, [selectedRole?.id, selectedRole?.path, selectedRole?.content]);
+    setDraftContent(selectedLocalRole?.content ?? "");
+    setConfirmDeleteLocalPath(null);
+  }, [selectedLocalRole?.id, selectedLocalRole?.path, selectedLocalRole?.content]);
 
-  const roleIsDirty = Boolean(
-    selectedRole && !selectedRole.readOnly && draftContent !== selectedRole.content
+  const localIsDirty = Boolean(
+    selectedLocalRole && !selectedLocalRole.readOnly && draftContent !== selectedLocalRole.content
   );
 
-  const handleSaveExistingRole = useCallback(async () => {
-    if (!selectedRole || selectedRole.readOnly || savingRole) return;
-    setSavingRole(true);
+  const handleSaveLocalRole = useCallback(async () => {
+    if (!selectedLocalRole || selectedLocalRole.readOnly || savingLocal) return;
+    setSavingLocal(true);
     try {
       const saved = await desktopBridge.saveAgentRole({
-        scope: selectedRole.scope === "project" ? "project" : "user",
-        fileName: basename(selectedRole.path),
+        scope: selectedLocalRole.scope === "project" ? "project" : "user",
+        fileName: basename(selectedLocalRole.path),
         content: draftContent,
-        projectCwd: selectedRole.scope === "project" ? projectCwd : null,
+        projectCwd: selectedLocalRole.scope === "project" ? projectCwd : null,
       });
-      await loadRoles(saved.id || saved.path);
+      await loadLocalRoles(saved.id || saved.path);
       onNotify?.(t("agentsPage.savedRole"), "success");
     } catch (err) {
       onNotify?.(formatError(err), "error");
     } finally {
-      setSavingRole(false);
+      setSavingLocal(false);
     }
-  }, [draftContent, loadRoles, onNotify, projectCwd, savingRole, selectedRole, t]);
+  }, [draftContent, loadLocalRoles, onNotify, projectCwd, savingLocal, selectedLocalRole, t]);
 
-  const handleDeleteRole = useCallback(async () => {
-    if (!selectedRole || selectedRole.readOnly || selectedRole.scope === "builtin" || deletingRole) {
+  const handleDeleteLocalRole = useCallback(async () => {
+    if (!selectedLocalRole || selectedLocalRole.readOnly || selectedLocalRole.scope === "builtin") {
       return;
     }
-    if (confirmDeletePath !== selectedRole.path) {
-      setConfirmDeletePath(selectedRole.path);
-      if (deleteTimerRef.current !== null) {
-        window.clearTimeout(deleteTimerRef.current);
-      }
-      deleteTimerRef.current = window.setTimeout(() => {
-        setConfirmDeletePath(null);
-        deleteTimerRef.current = null;
-      }, 4000);
+    if (confirmDeleteLocalPath !== selectedLocalRole.path) {
+      setConfirmDeleteLocalPath(selectedLocalRole.path);
       return;
     }
-
-    setDeletingRole(true);
     try {
-      await desktopBridge.deleteAgentRole(selectedRole.path);
-      setConfirmDeletePath(null);
-      await loadRoles(null);
+      await desktopBridge.deleteAgentRole(selectedLocalRole.path);
+      setConfirmDeleteLocalPath(null);
+      await loadLocalRoles(null);
     } catch (err) {
       onNotify?.(formatError(err), "error");
-    } finally {
-      setDeletingRole(false);
     }
-  }, [confirmDeletePath, deletingRole, loadRoles, onNotify, selectedRole]);
+  }, [confirmDeleteLocalPath, loadLocalRoles, onNotify, selectedLocalRole]);
 
-  const openCreatePanel = useCallback(() => {
-    setCreatingRole(true);
-    setNewFileName("");
-    setNewScope("user");
-    setNewContent(buildRoleTemplate("custom_specialist"));
-    setNewContentTouched(false);
-  }, []);
-
-  const handleNewFileNameChange = useCallback(
-    (value: string) => {
-      setNewFileName(value);
-      if (!newContentTouched) {
-        const stem = stemFromFileName(value);
-        if (stem) {
-          setNewContent(buildRoleTemplate(stem));
-        }
-      }
-    },
-    [newContentTouched]
-  );
-
-  const handleCreateRoleSubmit = useCallback(
+  const handleCreateLocalSubmit = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
-      if (savingRole) return;
+      if (savingLocal) return;
       const fileName = normalizeTomlFileName(newFileName);
       if (!fileName || fileName === ".toml") return;
-      setSavingRole(true);
+      setSavingLocal(true);
       try {
         const saved = await desktopBridge.saveAgentRole({
           scope: newScope,
@@ -408,285 +519,16 @@ export function AgentsHooksPage({
           content: newContent,
           projectCwd: newScope === "project" ? projectCwd : null,
         });
-        setCreatingRole(false);
-        await loadRoles(saved.id || saved.path);
+        setCreatingLocal(false);
+        await loadLocalRoles(saved.id || saved.path);
         onNotify?.(t("agentsPage.savedRole"), "success");
       } catch (err) {
         onNotify?.(formatError(err), "error");
       } finally {
-        setSavingRole(false);
+        setSavingLocal(false);
       }
     },
-    [loadRoles, newContent, newFileName, newScope, onNotify, projectCwd, savingRole, t]
-  );
-
-  /* ---------------------------------------------------------------------- */
-  /* Tab 2: Lifecycle Hooks                                                 */
-  /* ---------------------------------------------------------------------- */
-
-  const [hooks, setHooks] = useState<NativeHookMetadata[]>([]);
-  const [hookWarnings, setHookWarnings] = useState<string[]>([]);
-  const [hookErrors, setHookErrors] = useState<Array<{ path: string; message: string }>>([]);
-  const [hooksLoading, setHooksLoading] = useState(false);
-  const [hooksLoadedOnce, setHooksLoadedOnce] = useState(false);
-  const [hooksFetchError, setHooksFetchError] = useState<string | null>(null);
-  const hooksReqIdRef = useRef(0);
-
-  const loadHooks = useCallback(async () => {
-    const reqId = ++hooksReqIdRef.current;
-    setHooksLoading(true);
-    setHooksFetchError(null);
-    try {
-      const res = await nativeRpc<{ data: HooksListEntryResponse[] }>("hooks/list", {
-        cwds,
-      });
-      if (reqId !== hooksReqIdRef.current) return;
-
-      const hookMap = new Map<string, NativeHookMetadata>();
-      const warnSet = new Set<string>();
-      const errMap = new Map<string, { path: string; message: string }>();
-
-      for (const entry of res?.data || []) {
-        for (const h of entry.hooks || []) {
-          const dedupeKey = `${h.key}::${normalizePath(h.sourcePath)}`;
-          if (!hookMap.has(dedupeKey)) {
-            hookMap.set(dedupeKey, h);
-          }
-        }
-        for (const w of entry.warnings || []) {
-          if (w) warnSet.add(w);
-        }
-        for (const e of entry.errors || []) {
-          errMap.set(`${e.path}::${e.message}`, e);
-        }
-      }
-
-      setHooks([...hookMap.values()]);
-      setHookWarnings([...warnSet]);
-      setHookErrors([...errMap.values()]);
-      setHooksLoadedOnce(true);
-    } catch (err) {
-      if (reqId !== hooksReqIdRef.current) return;
-      setHooksFetchError(formatError(err));
-    } finally {
-      if (reqId === hooksReqIdRef.current) {
-        setHooksLoading(false);
-      }
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cwdsKey]);
-
-  const hooksLastCwdsRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (activeTab === "hooks" && hooksLastCwdsRef.current !== cwdsKey) {
-      hooksLastCwdsRef.current = cwdsKey;
-      void loadHooks();
-    }
-  }, [activeTab, cwdsKey, loadHooks]);
-
-  const groupedHooks = useMemo(() => {
-    const map = new Map<string, NativeHookMetadata[]>();
-    for (const h of hooks) {
-      const ev = h.eventName || "unknown";
-      const list = map.get(ev) || [];
-      list.push(h);
-      map.set(ev, list);
-    }
-    return [...map.entries()].sort(([a], [b]) => {
-      const ia = HOOK_EVENT_ORDER.indexOf(a);
-      const ib = HOOK_EVENT_ORDER.indexOf(b);
-      if (ia !== -1 && ib !== -1) return ia - ib;
-      if (ia !== -1) return -1;
-      if (ib !== -1) return 1;
-      return a.localeCompare(b);
-    });
-  }, [hooks]);
-
-  /* ---------------------------------------------------------------------- */
-  /* Tab 3: Claude / Cursor Migration                                       */
-  /* ---------------------------------------------------------------------- */
-
-  const [migrationSource, setMigrationSource] = useState<MigrationSourceValue>("");
-  const [migrationItems, setMigrationItems] = useState<NativeExternalMigrationItem[]>([]);
-  const [connectors, setConnectors] = useState<DetectedConnector[]>([]);
-  const [selectedItemKeys, setSelectedItemKeys] = useState<Record<string, boolean>>({});
-  const [detecting, setDetecting] = useState(false);
-  const [detectError, setDetectError] = useState<string | null>(null);
-  const [hasScanned, setHasScanned] = useState(false);
-
-  const [importing, setImporting] = useState(false);
-  const [importState, setImportState] = useState<MigrationImportState | null>(null);
-
-  const activeImportIdRef = useRef<string | null>(null);
-  const bufferedImportEventsRef = useRef<
-    Map<string, { status: "running" | "completed"; results: MigrationImportTypeResult[] }>
-  >(new Map());
-  const detectReqIdRef = useRef(0);
-
-  const handleImportNotification = useCallback(
-    (importId: string, status: "running" | "completed", results: MigrationImportTypeResult[]) => {
-      if (activeImportIdRef.current !== importId) {
-        // Buffer briefly in case notification races ahead of the RPC response resolving
-        const buf = bufferedImportEventsRef.current;
-        buf.set(importId, { status, results });
-        if (buf.size > 20) {
-          const oldest = buf.keys().next().value;
-          if (oldest) buf.delete(oldest);
-        }
-        return;
-      }
-
-      setImportState({ importId, status, results });
-      if (status === "completed") {
-        setImporting(false);
-        const { ok, fail } = summarizeImportResults(results);
-        onNotify?.(
-          t("agentsPage.migrationDoneSummary", { ok, fail }),
-          fail > 0 && ok === 0 ? "error" : "success"
-        );
-      }
-    },
-    [onNotify, t]
-  );
-
-  useEffect(() => {
-    try {
-      return desktopBridge.onNativeEvent((event) => {
-        if (event.kind !== "notification" || !event.params) return;
-        if (
-          event.method !== "externalAgentConfig/import/progress" &&
-          event.method !== "externalAgentConfig/import/completed"
-        ) {
-          return;
-        }
-        const importId =
-          typeof event.params.importId === "string" ? event.params.importId : "";
-        if (!importId) return;
-        const results = parseImportTypeResults(event.params.itemTypeResults);
-        const status =
-          event.method === "externalAgentConfig/import/completed" ? "completed" : "running";
-        handleImportNotification(importId, status, results);
-      });
-    } catch {
-      return undefined;
-    }
-  }, [handleImportNotification]);
-
-  const runDetect = useCallback(
-    async (sourceOverride?: MigrationSourceValue) => {
-      const reqId = ++detectReqIdRef.current;
-      const src = sourceOverride !== undefined ? sourceOverride : migrationSource;
-      setDetecting(true);
-      setDetectError(null);
-      try {
-        const res = await nativeRpc<{
-          items: NativeExternalMigrationItem[];
-          connectors?: DetectedConnector[];
-        }>("externalAgentConfig/detect", {
-          includeHome: true,
-          cwds,
-          migrationSource: src || null,
-        });
-        if (reqId !== detectReqIdRef.current) return;
-
-        const items = Array.isArray(res?.items) ? res.items : [];
-        const detectedConnectors = Array.isArray(res?.connectors) ? res.connectors : [];
-        setMigrationItems(items);
-        setConnectors(detectedConnectors);
-
-        const nextSelected: Record<string, boolean> = {};
-        items.forEach((item, idx) => {
-          nextSelected[migrationItemKey(item, idx)] = true;
-        });
-        setSelectedItemKeys(nextSelected);
-        setHasScanned(true);
-      } catch (err) {
-        if (reqId !== detectReqIdRef.current) return;
-        setDetectError(formatError(err));
-      } finally {
-        if (reqId === detectReqIdRef.current) {
-          setDetecting(false);
-        }
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cwdsKey, migrationSource]
-  );
-
-  const autoScannedRef = useRef(false);
-
-  useEffect(() => {
-    if (activeTab === "migration" && !autoScannedRef.current) {
-      autoScannedRef.current = true;
-      void runDetect();
-    }
-  }, [activeTab, runDetect]);
-
-  const selectedMigrationItems = useMemo(
-    () =>
-      migrationItems.filter((item, idx) =>
-        Boolean(selectedItemKeys[migrationItemKey(item, idx)])
-      ),
-    [migrationItems, selectedItemKeys]
-  );
-
-  const handleImportSelected = useCallback(async () => {
-    if (importing || selectedMigrationItems.length === 0) return;
-    setImporting(true);
-    setDetectError(null);
-    setImportState(null);
-    activeImportIdRef.current = null;
-
-    try {
-      const res = await nativeRpc<{ importId: string }>("externalAgentConfig/import", {
-        migrationItems: selectedMigrationItems,
-        migrationSource: migrationSource || null,
-      });
-      const importId = res?.importId || "";
-      if (!importId) {
-        setImporting(false);
-        return;
-      }
-
-      activeImportIdRef.current = importId;
-      onNotify?.(t("agentsPage.migrationSuccess"), "info");
-
-      const buffered = bufferedImportEventsRef.current.get(importId);
-      if (buffered) {
-        bufferedImportEventsRef.current.delete(importId);
-        setImportState({ importId, status: buffered.status, results: buffered.results });
-        if (buffered.status === "completed") {
-          setImporting(false);
-          const { ok, fail } = summarizeImportResults(buffered.results);
-          onNotify?.(
-            t("agentsPage.migrationDoneSummary", { ok, fail }),
-            fail > 0 && ok === 0 ? "error" : "success"
-          );
-        }
-      } else {
-        setImportState({ importId, status: "running", results: [] });
-      }
-    } catch (err) {
-      setImporting(false);
-      setDetectError(formatError(err));
-      onNotify?.(formatError(err), "error");
-    }
-  }, [importing, migrationSource, onNotify, selectedMigrationItems, t]);
-
-  /* ---------------------------------------------------------------------- */
-  /* Helpers for localized labels & file opening                            */
-  /* ---------------------------------------------------------------------- */
-
-  const handleOpenPath = useCallback(
-    async (targetPath: string, revealOnly = false) => {
-      try {
-        await desktopBridge.openPathSafe(targetPath, revealOnly);
-      } catch (err) {
-        onNotify?.(formatError(err), "error");
-      }
-    },
-    [onNotify]
+    [loadLocalRoles, newContent, newFileName, newScope, onNotify, projectCwd, savingLocal, t]
   );
 
   const roleScopeLabel = useCallback(
@@ -703,75 +545,137 @@ export function AgentsHooksPage({
     [t]
   );
 
-  const hookTrustLabel = useCallback(
-    (trust: NativeHookMetadata["trustStatus"]): string => {
-      switch (trust) {
-        case "managed":
-          return t("agentsPage.trustManaged");
-        case "trusted":
-          return t("agentsPage.trustTrusted");
-        case "untrusted":
-          return t("agentsPage.trustUntrusted");
-        case "modified":
-          return t("agentsPage.trustModified");
-      }
-    },
-    [t]
-  );
+  const renderRoleMetaGrid = (role: V1Role) => {
+    const resolvedModelName = role.model_id
+      ? modelNameById.get(role.model_id) || role.model_id
+      : null;
 
-  const migrationItemTypeLabel = useCallback(
-    (itemType: string): string => {
-      switch (itemType) {
-        case "SKILLS":
-          return t("nav.skills");
-        case "PLUGINS":
-          return t("nav.plugins");
-        case "MCP_SERVER_CONFIG":
-          return t("nav.mcp");
-        case "HOOKS":
-          return t("agentsPage.tabHooks");
-        case "SUBAGENTS":
-          return t("agentsPage.tabRoles");
-        case "COMMANDS":
-          return t("codex.commandTitle");
-        case "SESSIONS":
-          return t("sidebar.history");
-        case "MEMORY":
-          return t("agentsPage.fieldMemory");
-        case "AGENTS_MD":
-          return "AGENTS.md";
-        case "CONFIG":
-          return "config.toml";
-        default:
-          return itemType;
-      }
-    },
-    [t]
-  );
+    return (
+      <div className="cy-role-meta-grid">
+        {/* Model Binding */}
+        <div className="cy-role-meta-item">
+          <span className="cy-role-meta-label">{t("agentsPage.fieldModel")}</span>
+          <div className="cy-role-meta-values">
+            {resolvedModelName ? (
+              <span className="cy-tag" data-tone="mint" title={role.model_id || undefined}>
+                <IconCpu size={11} />
+                <span>{resolvedModelName}</span>
+              </span>
+            ) : (
+              <span className="cy-tag" data-tone={role.model_hint ? "warn" : "idle"}>
+                {t("models.unset")}
+              </span>
+            )}
+            {role.model_hint ? (
+              <span className="cy-tag cy-mono" title={role.model_hint}>
+                hint: {role.model_hint}
+              </span>
+            ) : null}
+          </div>
+        </div>
 
-  const handleHeaderRefresh = useCallback(() => {
-    if (activeTab === "roles") {
-      void loadRoles();
-    } else if (activeTab === "hooks") {
-      void loadHooks();
-    } else {
-      void runDetect();
-    }
-  }, [activeTab, loadHooks, loadRoles, runDetect]);
+        {/* Effort */}
+        <div className="cy-role-meta-item">
+          <span className="cy-role-meta-label">{t("agentsPage.fieldEffort")}</span>
+          <div className="cy-role-meta-values">
+            <span className="cy-tag" data-tone={role.effort ? "accent" : "idle"}>
+              {role.effort || t("chat.effortDefault")}
+            </span>
+          </div>
+        </div>
 
-  const isRefreshingActive =
-    (activeTab === "roles" && rolesLoading) ||
-    (activeTab === "hooks" && hooksLoading) ||
-    (activeTab === "migration" && detecting);
+        {/* Permissions */}
+        <div className="cy-role-meta-item is-wide">
+          <span className="cy-role-meta-label">{t("chat.permissionsLabel")}</span>
+          <div className="cy-role-meta-values">
+            <span className="cy-tag" data-tone={decisionTone(role.permissions.write)}>
+              {t("v1.permWrite")}: {decisionLabel(role.permissions.write)}
+            </span>
+            <span className="cy-tag" data-tone={decisionTone(role.permissions.shell)}>
+              {t("v1.permShell")}: {decisionLabel(role.permissions.shell)}
+            </span>
+            <span className="cy-tag" data-tone={decisionTone(role.permissions.mcp)}>
+              {t("v1.permMcp")}: {decisionLabel(role.permissions.mcp)}
+            </span>
+          </div>
+        </div>
 
-  const importSummary = useMemo(
-    () => (importState ? summarizeImportResults(importState.results) : null),
-    [importState]
-  );
+        {/* Allowed Tools */}
+        {role.tools && role.tools.length > 0 ? (
+          <div className="cy-role-meta-item is-wide">
+            <span className="cy-role-meta-label">{t("agentsPage.fieldTools")}</span>
+            <div className="cy-role-meta-values">
+              {role.tools.map((tool) => (
+                <span key={tool} className="cy-tag cy-mono" data-tone="mint">
+                  <IconWrench size={10} />
+                  <span>{tool}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
 
-  /* ---------------------------------------------------------------------- */
-  /* Render                                                                 */
-  /* ---------------------------------------------------------------------- */
+        {/* Disallowed Tools */}
+        {role.disallowed_tools && role.disallowed_tools.length > 0 ? (
+          <div className="cy-role-meta-item is-wide">
+            <span className="cy-role-meta-label">{t("agentsPage.fieldDisallowed")}</span>
+            <div className="cy-role-meta-values">
+              {role.disallowed_tools.map((tool) => (
+                <span key={tool} className="cy-tag cy-mono" data-tone="error">
+                  {tool}
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Skills */}
+        {role.skills && role.skills.length > 0 ? (
+          <div className="cy-role-meta-item">
+            <span className="cy-role-meta-label">{t("agentsPage.fieldSkills")}</span>
+            <div className="cy-role-meta-values">
+              {role.skills.map((sk) => (
+                <span key={sk} className="cy-tag" data-tone="accent">
+                  <IconBook size={10} />
+                  <span>{sk}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {/* MCP Servers */}
+        {role.mcp_servers && role.mcp_servers.length > 0 ? (
+          <div className="cy-role-meta-item">
+            <span className="cy-role-meta-label">{t("nav.mcp")}</span>
+            <div className="cy-role-meta-values">
+              {role.mcp_servers.map((srv) => (
+                <span key={srv} className="cy-tag" data-tone="active">
+                  <IconPlug size={10} />
+                  <span>{srv}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
+
+        {/* Completion Checks */}
+        {role.completion_checks && role.completion_checks.length > 0 ? (
+          <div className="cy-role-meta-item is-wide">
+            <span className="cy-role-meta-label">{t("agentsPage.fieldChecks")}</span>
+            <div className="cy-role-meta-values">
+              {role.completion_checks.map((cmd, idx) => (
+                <span key={`${cmd}-${idx}`} className="cy-tag cy-mono">
+                  <IconTerminal size={10} />
+                  <span>{cmd}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
 
   return (
     <section className="cy-page" aria-label={t("agentsPage.title")}>
@@ -786,37 +690,67 @@ export function AgentsHooksPage({
             <p className="cy-page-subtitle">{t("agentsPage.subtitle")}</p>
           </div>
         </div>
+
         <div className="cy-page-actions">
-          {activeTab === "roles" ? (
+          <button
+            type="button"
+            className="cy-btn cy-btn-mint"
+            disabled={importingPreview || committingImport}
+            onClick={() => void handleStartRoleImport()}
+          >
+            {importingPreview ? (
+              <IconRefresh size={14} className="cy-spin" />
+            ) : (
+              <IconDownload size={14} />
+            )}
+            <span>{t("v1.rolesImportBtn")}</span>
+          </button>
+
+          {activeTab === "localToml" ? (
             <button
               type="button"
-              className="cy-btn cy-btn-mint"
-              onClick={openCreatePanel}
+              className="cy-btn"
+              onClick={() => {
+                setCreatingLocal(true);
+                setNewFileName("");
+                setNewScope("user");
+                setNewContent(buildRoleTemplate("custom_specialist"));
+                setNewContentTouched(false);
+              }}
             >
               <IconPlus size={14} />
               <span>{t("agentsPage.newRole")}</span>
             </button>
           ) : null}
+
           <button
             type="button"
             className="cy-btn"
-            onClick={handleHeaderRefresh}
-            disabled={isRefreshingActive}
+            disabled={activeTab === "v1Roles" ? rolesLoading : localLoading}
+            onClick={() => {
+              if (activeTab === "v1Roles") void loadV1Roles();
+              else void loadLocalRoles();
+            }}
           >
-            <IconRefresh size={14} className={cn(isRefreshingActive && "cy-spin")} />
+            <IconRefresh
+              size={14}
+              className={cn(
+                (activeTab === "v1Roles" ? rolesLoading : localLoading) && "cy-spin"
+              )}
+            />
             <span>{t("agentsPage.refresh")}</span>
           </button>
         </div>
       </header>
 
-      {/* Top 3 Tabs */}
-      <nav className="cy-page-tabs" role="tablist" aria-label={t("agentsPage.title")}>
+      {/* Top Tabs */}
+      <div className="cy-page-tabs" role="tablist" aria-label={t("agentsPage.title")}>
         <button
           type="button"
           role="tab"
-          aria-selected={activeTab === "roles"}
-          className={cn("cy-page-tab", activeTab === "roles" && "is-active")}
-          onClick={() => setActiveTab("roles")}
+          aria-selected={activeTab === "v1Roles"}
+          className={cn("cy-page-tab", activeTab === "v1Roles" && "is-active")}
+          onClick={() => setActiveTab("v1Roles")}
         >
           <IconBot size={14} />
           <span>{t("agentsPage.tabRoles")}</span>
@@ -826,173 +760,521 @@ export function AgentsHooksPage({
         <button
           type="button"
           role="tab"
-          aria-selected={activeTab === "hooks"}
-          className={cn("cy-page-tab", activeTab === "hooks" && "is-active")}
-          onClick={() => setActiveTab("hooks")}
+          aria-selected={activeTab === "localToml"}
+          className={cn("cy-page-tab", activeTab === "localToml" && "is-active")}
+          onClick={() => setActiveTab("localToml")}
         >
-          <IconZap size={14} />
-          <span>{t("agentsPage.tabHooks")}</span>
-          {hooksLoadedOnce ? (
-            <span className="cy-page-tab-count">{hooks.length}</span>
+          <IconFileCode size={14} />
+          <span>TOML</span>
+          {localLoadedOnce ? (
+            <span className="cy-page-tab-count">{localRoles.length}</span>
           ) : null}
         </button>
+      </div>
 
-        <button
-          type="button"
-          role="tab"
-          aria-selected={activeTab === "migration"}
-          className={cn("cy-page-tab", activeTab === "migration" && "is-active")}
-          onClick={() => setActiveTab("migration")}
-        >
-          <IconDownload size={14} />
-          <span>{t("agentsPage.tabMigration")}</span>
-          {hasScanned && migrationItems.length > 0 ? (
-            <span className="cy-page-tab-count">{migrationItems.length}</span>
-          ) : null}
-        </button>
-      </nav>
+      {/* Role Import Preview Card (Step 1 -> Model Alias Mapping -> Step 2 Commit) */}
+      {pendingImport ? (
+        <div className="cy-v1-inline-drawer">
+          <section
+            className="cy-card cy-v1-preview-card"
+            aria-label={t("v1.rolesPreviewTitle")}
+          >
+            <div className="cy-card-head">
+              <div className="cy-v1-preview-head-copy">
+                <div className="cy-card-title-row">
+                  <span className="cy-tag" data-tone="mint">
+                    <IconShield size={11} />
+                    <span>{t("v1.rolesPreviewTitle")}</span>
+                  </span>
+                  <h2 className="cy-card-title">{pendingImport.role.name}</h2>
+                  {pendingImport.repreviewing ? (
+                    <IconRefresh size={13} className="cy-spin" />
+                  ) : null}
+                </div>
+                {pendingImport.role.description ? (
+                  <p className="cy-card-subtitle">{pendingImport.role.description}</p>
+                ) : null}
+                <div className="cy-v1-preview-path cy-mono" title={pendingImport.file}>
+                  {pendingImport.file}
+                </div>
+              </div>
 
-      {/* ==================================================================== */}
-      {/* TAB 1: AGENT ROLES                                                   */}
-      {/* ==================================================================== */}
-      {activeTab === "roles" ? (
-        <div className="cy-page-split" role="tabpanel" aria-label={t("agentsPage.tabRoles")}>
-          {/* Left Role List */}
-          <div className="cy-page-list-col">
-            <div className="cy-list-col-bar">
-              <button
-                type="button"
-                className="cy-btn cy-btn-sm"
-                style={{ flex: 1 }}
-                onClick={openCreatePanel}
-              >
-                <IconPlus size={13} />
-                <span>{t("agentsPage.newRole")}</span>
-              </button>
+              <div className="cy-v1-preview-actions">
+                <button
+                  type="button"
+                  className="cy-btn cy-btn-sm"
+                  disabled={committingImport}
+                  onClick={() => setPendingImport(null)}
+                >
+                  {t("v1.extPreviewCancel")}
+                </button>
+                <button
+                  type="button"
+                  className="cy-btn cy-btn-mint cy-btn-sm"
+                  disabled={committingImport || pendingImport.repreviewing}
+                  onClick={() => void handleConfirmRoleImport()}
+                >
+                  {committingImport ? (
+                    <IconRefresh size={12} className="cy-spin" />
+                  ) : (
+                    <IconCheck size={12} />
+                  )}
+                  <span>{t("v1.extPreviewConfirm")}</span>
+                </button>
+              </div>
             </div>
 
-            {rolesError ? (
+            {/* Interactive Model Alias Mapping Dropdown when model_hint is present */}
+            {pendingImport.role.model_hint ? (
+              <div className="cy-v1-alias-picker-box">
+                <div className="cy-v1-alias-picker-head">
+                  <label
+                    className="cy-field-label"
+                    htmlFor="cy-v1-role-alias-select"
+                  >
+                    {t("v1.rolesModelAliasLabel", {
+                      hint: pendingImport.role.model_hint,
+                    })}
+                  </label>
+                  {pendingImport.role.model_id ? (
+                    <span className="cy-tag" data-tone="done">
+                      <IconCheck size={10} />
+                      <span>
+                        {modelNameById.get(pendingImport.role.model_id) ||
+                          pendingImport.role.model_id}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="cy-tag" data-tone="warn">
+                      {t("models.unset")}
+                    </span>
+                  )}
+                </div>
+
+                <select
+                  id="cy-v1-role-alias-select"
+                  className="cy-select"
+                  value={
+                    pendingImport.modelAliases[pendingImport.role.model_hint] ??
+                    pendingImport.role.model_id ??
+                    ""
+                  }
+                  disabled={pendingImport.repreviewing}
+                  onChange={(e) =>
+                    void handlePreviewModelAliasChange(
+                      pendingImport.role.model_hint!,
+                      e.target.value
+                    )
+                  }
+                >
+                  <option value="">{t("v1.rolesSelectModel")}</option>
+                  {availableModels.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.spec.name} ({m.spec.model})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : null}
+
+            {/* Parsed Role Metadata */}
+            {renderRoleMetaGrid(pendingImport.role)}
+
+            {/* Parsed Instructions */}
+            {pendingImport.role.instructions ? (
+              <div className="cy-v1-preview-section">
+                <h3 className="cy-card-section-label">
+                  <IconFileCode size={13} />
+                  <span>{t("inspector.taskInstructions")}</span>
+                </h3>
+                <pre className="cy-v1-instruction-pre">
+                  {pendingImport.role.instructions}
+                </pre>
+              </div>
+            ) : null}
+
+            {/* Preview Report Warnings */}
+            {pendingImport.role.report && pendingImport.role.report.length > 0 ? (
+              <div className="cy-alert cy-alert-warn" role="status">
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <span className="cy-alert-inline">
+                    <IconAlert size={14} />
+                    <span>
+                      {t("skills.errorsTitle", {
+                        count: pendingImport.role.report.length,
+                      })}
+                    </span>
+                  </span>
+                  <div className="cy-errors-list">
+                    {pendingImport.role.report.map((line, idx) => (
+                      <div key={idx} className="cy-errors-row">
+                        <span>{line}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : null}
+          </section>
+        </div>
+      ) : null}
+
+      {/* ================================================================ */}
+      {/* TAB 1: Rust v1 Roles Master-Detail                               */}
+      {/* ================================================================ */}
+      {activeTab === "v1Roles" ? (
+        <>
+          {/* Search Toolbar */}
+          <div className="cy-page-toolbar">
+            <div className="cy-input-icon-wrap cy-page-search">
+              <IconSearch size={14} className="cy-input-leading-icon" />
+              <input
+                type="text"
+                className="cy-input cy-input-with-icon"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder={t("monitor.filterPlaceholder")}
+                aria-label={t("monitor.filterPlaceholder")}
+              />
+              {searchQuery ? (
+                <button
+                  type="button"
+                  className="cy-input-clear-btn"
+                  onClick={() => setSearchQuery("")}
+                  aria-label={t("app.close")}
+                >
+                  <IconX size={13} />
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          {rolesError ? (
+            <div className="cy-errors-banner">
+              <div className="cy-alert" role="alert">
+                <span className="cy-alert-inline">
+                  <IconAlert size={15} />
+                  <span>{rolesError}</span>
+                </span>
+                <button
+                  type="button"
+                  className="cy-btn cy-btn-sm"
+                  onClick={() => void loadV1Roles()}
+                >
+                  {t("app.retry")}
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="cy-page-split">
+            {/* Left List */}
+            <div className="cy-page-list-col" role="list" aria-label={t("agentsPage.tabRoles")}>
+              {rolesLoading && roles.length === 0 ? (
+                <div className="cy-skeleton-stack">
+                  <div className="cy-skeleton cy-skeleton-row" />
+                  <div className="cy-skeleton cy-skeleton-row" />
+                  <div className="cy-skeleton cy-skeleton-row" />
+                </div>
+              ) : filteredRoles.length === 0 ? (
+                <div className="cy-empty-card">
+                  <div className="cy-empty-icon">
+                    <IconBot size={20} />
+                  </div>
+                  <p className="cy-empty-desc">{t("agentsPage.noRoles")}</p>
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-mint cy-btn-sm"
+                    disabled={importingPreview}
+                    onClick={() => void handleStartRoleImport()}
+                  >
+                    <IconDownload size={13} />
+                    <span>{t("v1.rolesImportBtn")}</span>
+                  </button>
+                </div>
+              ) : (
+                filteredRoles.map((role) => {
+                  const isSelected = selectedV1Role?.id === role.id;
+                  const resolvedModel = role.model_id
+                    ? modelNameById.get(role.model_id) || role.model_id
+                    : null;
+
+                  return (
+                    <div
+                      key={role.id}
+                      role="listitem"
+                      tabIndex={0}
+                      className={cn("cy-card-item", isSelected && "is-selected")}
+                      onClick={() => setSelectedRoleId(role.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedRoleId(role.id);
+                        }
+                      }}
+                    >
+                      <div className="cy-card-item-top">
+                        <div className="cy-card-item-title-wrap">
+                          <div className="cy-card-item-title">
+                            <span className="cy-truncate">{role.name}</span>
+                          </div>
+                          <span className="cy-card-item-slug">{role.id}</span>
+                        </div>
+                      </div>
+
+                      {role.description ? (
+                        <p className="cy-card-item-desc">{role.description}</p>
+                      ) : null}
+
+                      <div className="cy-card-item-meta">
+                        {resolvedModel ? (
+                          <span className="cy-tag" data-tone="mint">
+                            <IconCpu size={10} />
+                            <span className="cy-truncate" style={{ maxWidth: 130 }}>
+                              {resolvedModel}
+                            </span>
+                          </span>
+                        ) : role.model_hint ? (
+                          <span className="cy-tag cy-mono" data-tone="warn">
+                            {role.model_hint}
+                          </span>
+                        ) : null}
+                        {role.effort ? (
+                          <span className="cy-tag" data-tone="accent">
+                            {role.effort}
+                          </span>
+                        ) : null}
+                        {role.skills.length > 0 ? (
+                          <span className="cy-tag cy-tabular">
+                            <IconBook size={10} />
+                            <span>{role.skills.length}</span>
+                          </span>
+                        ) : null}
+                        {role.completion_checks.length > 0 ? (
+                          <span className="cy-tag cy-tabular">
+                            <IconTerminal size={10} />
+                            <span>{role.completion_checks.length}</span>
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Right Detail */}
+            <div className="cy-page-detail-col">
+              {!selectedV1Role ? (
+                <div className="cy-empty-card">
+                  <div className="cy-empty-icon">
+                    <IconBot size={22} />
+                  </div>
+                  <p className="cy-empty-desc">{t("agentsPage.selectRoleHint")}</p>
+                </div>
+              ) : (
+                <>
+                  {/* Hero Card */}
+                  <div className="cy-card">
+                    <div className="cy-card-head">
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="cy-card-title-row">
+                          <h2 className="cy-card-title">{selectedV1Role.name}</h2>
+                          <span className="cy-tag cy-mono">{selectedV1Role.id}</span>
+                        </div>
+                        {selectedV1Role.description ? (
+                          <p className="cy-card-subtitle">
+                            {selectedV1Role.description}
+                          </p>
+                        ) : null}
+                      </div>
+
+                      <button
+                        type="button"
+                        className={cn(
+                          "cy-btn cy-btn-sm",
+                          confirmDeleteRoleId === selectedV1Role.id ? "cy-btn-danger" : ""
+                        )}
+                        disabled={deletingRoleId === selectedV1Role.id}
+                        onClick={() => void handleDeleteV1Role(selectedV1Role)}
+                      >
+                        <IconTrash size={13} />
+                        <span>
+                          {confirmDeleteRoleId === selectedV1Role.id
+                            ? t("agentsPage.confirmDeleteRole")
+                            : t("agentsPage.deleteRole")}
+                        </span>
+                      </button>
+                    </div>
+
+                    {deleteBlockedError ? (
+                      <div className="cy-alert" role="alert">
+                        <span className="cy-alert-inline">
+                          <IconAlert size={14} />
+                          <span>{deleteBlockedError}</span>
+                        </span>
+                      </div>
+                    ) : null}
+
+                    {renderRoleMetaGrid(selectedV1Role)}
+                  </div>
+
+                  {/* Role Instructions */}
+                  <div className="cy-card">
+                    <div className="cy-card-head">
+                      <h3 className="cy-card-section-label">
+                        <IconFileCode size={14} />
+                        <span>{t("inspector.taskInstructions")}</span>
+                      </h3>
+                    </div>
+                    <pre className="cy-v1-instruction-pre cy-v1-instruction-tall">
+                      {selectedV1Role.instructions?.trim() || t("inspector.notRecorded")}
+                    </pre>
+                  </div>
+
+                  {/* Role Compatibility / Import Notes */}
+                  {selectedV1Role.report && selectedV1Role.report.length > 0 ? (
+                    <div className="cy-alert cy-alert-warn" role="status">
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <span className="cy-alert-inline">
+                          <IconAlert size={14} />
+                          <span>
+                            {t("skills.errorsTitle", {
+                              count: selectedV1Role.report.length,
+                            })}
+                          </span>
+                        </span>
+                        <div className="cy-errors-list">
+                          {selectedV1Role.report.map((line, idx) => (
+                            <div key={idx} className="cy-errors-row">
+                              <span>{line}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+                </>
+              )}
+            </div>
+          </div>
+        </>
+      ) : (
+        /* ================================================================ */
+        /* TAB 2: Local TOML Viewer / Editor                                */
+        /* ================================================================ */
+        <div className="cy-page-split">
+          <div className="cy-page-list-col" role="list" aria-label="TOML">
+            {localError ? (
               <div className="cy-alert" role="alert">
                 <span className="cy-alert-inline">
                   <IconAlert size={14} />
-                  <span>{rolesError}</span>
+                  <span>{localError}</span>
                 </span>
               </div>
             ) : null}
 
-            {rolesLoading && roles.length === 0 ? (
+            {localLoading && localRoles.length === 0 ? (
               <div className="cy-skeleton-stack">
                 <div className="cy-skeleton cy-skeleton-row" />
                 <div className="cy-skeleton cy-skeleton-row" />
-                <div className="cy-skeleton cy-skeleton-row" />
               </div>
-            ) : roles.length === 0 ? (
+            ) : localRoles.length === 0 ? (
               <div className="cy-empty-card">
                 <div className="cy-empty-icon">
-                  <IconBot size={20} />
+                  <IconFileCode size={20} />
                 </div>
                 <p className="cy-empty-desc">{t("agentsPage.noRoles")}</p>
               </div>
             ) : (
-              roles.map((role) => {
+              localRoles.map((role) => {
                 const key = role.id || role.path;
                 const isSelected =
-                  !creatingRole &&
-                  selectedRole !== null &&
-                  (selectedRole.id === role.id ||
-                    normalizePath(selectedRole.path) === normalizePath(role.path));
-
+                  selectedLocalRole &&
+                  (selectedLocalRole.id === role.id ||
+                    normalizePath(selectedLocalRole.path) === normalizePath(role.path));
                 return (
-                  <button
+                  <div
                     key={key}
-                    type="button"
+                    role="listitem"
+                    tabIndex={0}
                     className={cn("cy-card-item", isSelected && "is-selected")}
                     onClick={() => {
-                      setCreatingRole(false);
-                      setSelectedRoleKey(key);
+                      setCreatingLocal(false);
+                      setSelectedLocalKey(key);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setCreatingLocal(false);
+                        setSelectedLocalKey(key);
+                      }
                     }}
                   >
-                    <div className="cy-card-item-top">
-                      <div className="cy-card-item-title-wrap">
-                        <div className="cy-card-item-title">
-                          <span className="cy-truncate">
-                            {role.name || basename(role.path)}
-                          </span>
-                        </div>
-                        <span className="cy-card-item-slug">{basename(role.path)}</span>
-                      </div>
-                      <span className="cy-tag" data-tone={roleScopeTone(role.scope)}>
-                        {roleScopeLabel(role.scope)}
-                      </span>
+                    <div className="cy-card-item-title">
+                      <span className="cy-truncate">{role.name}</span>
                     </div>
-
                     {role.description ? (
                       <p className="cy-card-item-desc">{role.description}</p>
                     ) : null}
-
                     <div className="cy-card-item-meta">
+                      <span className="cy-tag" data-tone={roleScopeTone(role.scope)}>
+                        {roleScopeLabel(role.scope)}
+                      </span>
                       {role.readOnly ? (
-                        <span className="cy-tag" data-tone="idle">
-                          {t("agentsPage.readOnlyBadge")}
-                        </span>
-                      ) : null}
-                      {role.model ? (
-                        <span className="cy-tag cy-mono">{role.model}</span>
-                      ) : null}
-                      {role.isolation ? (
-                        <span className="cy-tag">{role.isolation}</span>
+                        <span className="cy-tag">{t("agentsPage.readOnlyBadge")}</span>
                       ) : null}
                     </div>
-                  </button>
+                  </div>
                 );
               })
             )}
           </div>
 
-          {/* Right Role Detail / Create Panel */}
           <div className="cy-page-detail-col">
-            {creatingRole ? (
-              <form className="cy-card" onSubmit={(e) => void handleCreateRoleSubmit(e)}>
+            {creatingLocal ? (
+              <form className="cy-card" onSubmit={(e) => void handleCreateLocalSubmit(e)}>
                 <div className="cy-card-head">
-                  <div className="cy-card-title-row">
-                    <IconPlus size={16} />
-                    <h2 className="cy-card-title">{t("agentsPage.createRoleTitle")}</h2>
-                  </div>
+                  <h2 className="cy-card-title">{t("agentsPage.createRoleTitle")}</h2>
                   <button
                     type="button"
                     className="cy-icon-btn"
-                    onClick={() => setCreatingRole(false)}
+                    onClick={() => setCreatingLocal(false)}
                     aria-label={t("app.close")}
                   >
-                    <IconX size={15} />
+                    <IconX size={14} />
                   </button>
                 </div>
 
                 <div className="cy-role-create-grid">
-                  <label className="cy-field">
-                    <span className="cy-field-label">{t("agentsPage.roleNameLabel")}</span>
+                  <div className="cy-field">
+                    <label className="cy-field-label" htmlFor="cy-local-role-fname">
+                      {t("agentsPage.roleNameLabel")}
+                    </label>
                     <input
+                      id="cy-local-role-fname"
                       type="text"
                       className="cy-input cy-mono"
                       value={newFileName}
-                      onChange={(e) => handleNewFileNameChange(e.target.value)}
+                      onChange={(e) => {
+                        const v = e.target.value;
+                        setNewFileName(v);
+                        if (!newContentTouched) {
+                          const stem = stemFromFileName(v);
+                          if (stem) setNewContent(buildRoleTemplate(stem));
+                        }
+                      }}
                       placeholder={t("agentsPage.roleFileNamePlaceholder")}
                       required
-                      autoFocus
                     />
-                  </label>
-
+                  </div>
                   <div className="cy-field">
                     <span className="cy-field-label">{t("agentsPage.roleScopeLabel")}</span>
-                    <div className="cy-scope-segment" role="group">
+                    <div className="cy-scope-segment">
                       <button
                         type="button"
-                        className={cn(
-                          "cy-scope-seg-btn",
-                          newScope === "user" && "is-active"
-                        )}
+                        className={cn("cy-scope-seg-btn", newScope === "user" && "is-active")}
                         onClick={() => setNewScope("user")}
-                        aria-pressed={newScope === "user"}
                       >
                         {t("agentsPage.scopeUser")}
                       </button>
@@ -1002,10 +1284,8 @@ export function AgentsHooksPage({
                           "cy-scope-seg-btn",
                           newScope === "project" && "is-active"
                         )}
-                        onClick={() => setNewScope("project")}
                         disabled={!projectCwd}
-                        aria-pressed={newScope === "project"}
-                        title={projectCwd || undefined}
+                        onClick={() => setNewScope("project")}
                       >
                         {t("agentsPage.scopeProject")}
                       </button>
@@ -1014,856 +1294,131 @@ export function AgentsHooksPage({
                 </div>
 
                 <div className="cy-field">
-                  <span className="cy-field-label">{t("agentsPage.roleContentLabel")}</span>
-                  <div className="cy-code-editor-shell">
-                    <div className="cy-code-editor-bar">
-                      <span className="cy-code-editor-file">
-                        <IconFileCode size={13} />
-                        <span>
-                          {normalizeTomlFileName(newFileName) || "custom_specialist.toml"}
-                        </span>
-                      </span>
-                      <span className="cy-tag" data-tone={roleScopeTone(newScope)}>
-                        {roleScopeLabel(newScope)}
-                      </span>
-                    </div>
-                    <textarea
-                      className="cy-code-editor"
-                      value={newContent}
-                      onChange={(e) => {
-                        setNewContentTouched(true);
-                        setNewContent(e.target.value);
-                      }}
-                      spellCheck={false}
-                      rows={14}
-                      aria-label={t("agentsPage.roleContentLabel")}
-                    />
-                  </div>
+                  <label className="cy-field-label" htmlFor="cy-local-role-content">
+                    {t("agentsPage.roleContentLabel")}
+                  </label>
+                  <textarea
+                    id="cy-local-role-content"
+                    className="cy-code-editor is-standalone"
+                    value={newContent}
+                    onChange={(e) => {
+                      setNewContent(e.target.value);
+                      setNewContentTouched(true);
+                    }}
+                  />
                 </div>
 
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <div className="cy-v1-form-footer">
                   <button
                     type="button"
-                    className="cy-btn"
-                    onClick={() => setCreatingRole(false)}
-                    disabled={savingRole}
+                    className="cy-btn cy-btn-sm"
+                    onClick={() => setCreatingLocal(false)}
                   >
                     {t("app.cancel")}
                   </button>
                   <button
                     type="submit"
-                    className="cy-btn cy-btn-mint"
-                    disabled={savingRole || !normalizeTomlFileName(newFileName)}
+                    className="cy-btn cy-btn-mint cy-btn-sm"
+                    disabled={savingLocal || !normalizeTomlFileName(newFileName)}
                   >
-                    <IconSave size={14} />
+                    <IconSave size={13} />
                     <span>
-                      {savingRole ? t("agentsPage.savingRole") : t("agentsPage.saveRole")}
+                      {savingLocal ? t("agentsPage.savingRole") : t("agentsPage.saveRole")}
                     </span>
                   </button>
                 </div>
               </form>
-            ) : !selectedRole ? (
+            ) : !selectedLocalRole ? (
               <div className="cy-empty-card">
                 <div className="cy-empty-icon">
-                  <IconBot size={22} />
+                  <IconFileCode size={22} />
                 </div>
                 <p className="cy-empty-desc">{t("agentsPage.selectRoleHint")}</p>
               </div>
             ) : (
-              <>
-                {/* Role Header Card */}
-                <div className="cy-card">
-                  <div className="cy-card-head">
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="cy-card-title-row">
-                        <h2 className="cy-card-title">
-                          {selectedRole.name || basename(selectedRole.path)}
-                        </h2>
-                        <span
-                          className="cy-tag"
-                          data-tone={roleScopeTone(selectedRole.scope)}
-                        >
-                          {roleScopeLabel(selectedRole.scope)}
+              <div className="cy-card">
+                <div className="cy-card-head">
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="cy-card-title-row">
+                      <h2 className="cy-card-title">{selectedLocalRole.name}</h2>
+                      <span
+                        className="cy-tag"
+                        data-tone={roleScopeTone(selectedLocalRole.scope)}
+                      >
+                        {roleScopeLabel(selectedLocalRole.scope)}
+                      </span>
+                    </div>
+                    {selectedLocalRole.description ? (
+                      <p className="cy-card-subtitle">{selectedLocalRole.description}</p>
+                    ) : null}
+                  </div>
+                  <div className="cy-v1-preview-actions">
+                    <button
+                      type="button"
+                      className="cy-btn cy-btn-sm"
+                      onClick={() =>
+                        void desktopBridge.openPathSafe(selectedLocalRole.path, false)
+                      }
+                    >
+                      <IconExternalLink size={12} />
+                      <span>{t("agentsPage.openFile")}</span>
+                    </button>
+                    {!selectedLocalRole.readOnly && selectedLocalRole.scope !== "builtin" ? (
+                      <button
+                        type="button"
+                        className={cn(
+                          "cy-btn cy-btn-sm",
+                          confirmDeleteLocalPath === selectedLocalRole.path
+                            ? "cy-btn-danger"
+                            : ""
+                        )}
+                        onClick={() => void handleDeleteLocalRole()}
+                      >
+                        <IconTrash size={12} />
+                        <span>
+                          {confirmDeleteLocalPath === selectedLocalRole.path
+                            ? t("agentsPage.confirmDeleteRole")
+                            : t("agentsPage.deleteRole")}
                         </span>
-                        {selectedRole.readOnly ? (
-                          <span className="cy-tag" data-tone="idle">
-                            {t("agentsPage.readOnlyBadge")}
-                          </span>
-                        ) : null}
-                      </div>
-                      {selectedRole.description ? (
-                        <p className="cy-card-subtitle">{selectedRole.description}</p>
-                      ) : null}
-                    </div>
-
-                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                      <button
-                        type="button"
-                        className="cy-btn cy-btn-sm"
-                        onClick={() => void handleOpenPath(selectedRole.path, false)}
-                      >
-                        <IconExternalLink size={12} />
-                        <span>{t("agentsPage.openFile")}</span>
                       </button>
-                      <button
-                        type="button"
-                        className="cy-icon-btn"
-                        onClick={() => void handleOpenPath(selectedRole.path, true)}
-                        title={t("skills.revealFile")}
-                        aria-label={t("skills.revealFile")}
-                      >
-                        <IconFolderOpen size={14} />
-                      </button>
-                      {selectedRole.scope !== "builtin" && !selectedRole.readOnly ? (
-                        <button
-                          type="button"
-                          className={cn(
-                            "cy-btn cy-btn-sm",
-                            confirmDeletePath === selectedRole.path
-                              ? "cy-btn-danger"
-                              : "cy-btn-ghost"
-                          )}
-                          onClick={() => void handleDeleteRole()}
-                          disabled={deletingRole}
-                        >
-                          <IconTrash size={13} />
-                          <span>
-                            {confirmDeletePath === selectedRole.path
-                              ? t("agentsPage.confirmDeleteRole")
-                              : t("agentsPage.deleteRole")}
-                          </span>
-                        </button>
-                      ) : null}
-                    </div>
+                    ) : null}
                   </div>
-
-                  {/* File Path */}
-                  <div className="cy-skill-path-row">
-                    <IconFile size={13} />
-                    <span className="cy-skill-path-text">{selectedRole.path}</span>
-                  </div>
-
-                  {/* Structured Visual Capability Summary Chips */}
-                  {selectedRole.model ||
-                  selectedRole.effort ||
-                  selectedRole.context ||
-                  selectedRole.isolation ||
-                  selectedRole.memory ||
-                  selectedRole.tools?.length ||
-                  selectedRole.disallowedTools?.length ||
-                  selectedRole.skills?.length ||
-                  selectedRole.checks?.length ? (
-                    <div className="cy-role-meta-grid">
-                      {selectedRole.model ? (
-                        <div className="cy-role-meta-item">
-                          <span className="cy-role-meta-label">
-                            {t("agentsPage.fieldModel")}
-                          </span>
-                          <div className="cy-role-meta-values">
-                            <span className="cy-tag cy-mono" data-tone="accent">
-                              {selectedRole.model}
-                            </span>
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {selectedRole.effort ? (
-                        <div className="cy-role-meta-item">
-                          <span className="cy-role-meta-label">
-                            {t("agentsPage.fieldEffort")}
-                          </span>
-                          <div className="cy-role-meta-values">
-                            <span className="cy-tag" data-tone="active">
-                              {selectedRole.effort}
-                            </span>
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {selectedRole.context ? (
-                        <div className="cy-role-meta-item">
-                          <span className="cy-role-meta-label">
-                            {t("agentsPage.fieldContext")}
-                          </span>
-                          <div className="cy-role-meta-values">
-                            <span className="cy-tag">{selectedRole.context}</span>
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {selectedRole.isolation ? (
-                        <div className="cy-role-meta-item">
-                          <span className="cy-role-meta-label">
-                            {t("agentsPage.fieldIsolation")}
-                          </span>
-                          <div className="cy-role-meta-values">
-                            <span className="cy-tag" data-tone="mint">
-                              {selectedRole.isolation}
-                            </span>
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {selectedRole.memory ? (
-                        <div className="cy-role-meta-item">
-                          <span className="cy-role-meta-label">
-                            {t("agentsPage.fieldMemory")}
-                          </span>
-                          <div className="cy-role-meta-values">
-                            <span className="cy-tag">{selectedRole.memory}</span>
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {selectedRole.tools && selectedRole.tools.length > 0 ? (
-                        <div className="cy-role-meta-item is-wide">
-                          <span className="cy-role-meta-label">
-                            {t("agentsPage.fieldTools")}
-                          </span>
-                          <div className="cy-role-meta-values">
-                            {selectedRole.tools.map((tool) => (
-                              <span key={tool} className="cy-tag cy-mono" data-tone="done">
-                                {tool}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {selectedRole.disallowedTools &&
-                      selectedRole.disallowedTools.length > 0 ? (
-                        <div className="cy-role-meta-item is-wide">
-                          <span className="cy-role-meta-label">
-                            {t("agentsPage.fieldDisallowed")}
-                          </span>
-                          <div className="cy-role-meta-values">
-                            {selectedRole.disallowedTools.map((tool) => (
-                              <span key={tool} className="cy-tag cy-mono" data-tone="error">
-                                {tool}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {selectedRole.skills && selectedRole.skills.length > 0 ? (
-                        <div className="cy-role-meta-item is-wide">
-                          <span className="cy-role-meta-label">
-                            {t("agentsPage.fieldSkills")}
-                          </span>
-                          <div className="cy-role-meta-values">
-                            {selectedRole.skills.map((skill) => (
-                              <span key={skill} className="cy-tag" data-tone="mint">
-                                {skill}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      ) : null}
-
-                      {selectedRole.checks && selectedRole.checks.length > 0 ? (
-                        <div className="cy-role-meta-item is-wide">
-                          <span className="cy-role-meta-label">
-                            {t("agentsPage.fieldChecks")}
-                          </span>
-                          <div className="cy-role-meta-values">
-                            {selectedRole.checks.map((cmd, idx) => (
-                              <span key={`${cmd}-${idx}`} className="cy-tag cy-mono">
-                                {cmd}
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  ) : null}
                 </div>
 
-                {/* Monospace TOML Editor Card */}
-                <div className="cy-card">
-                  <div className="cy-card-head">
-                    <h3 className="cy-card-section-label">
-                      <IconFileCode size={14} />
-                      <span>{t("agentsPage.roleContentLabel")}</span>
-                    </h3>
-                    {!selectedRole.readOnly ? (
+                <div className="cy-code-editor-shell">
+                  <div className="cy-code-editor-bar">
+                    <span className="cy-code-editor-file">
+                      {localIsDirty ? <span className="cy-dirty-dot" /> : null}
+                      <span className="cy-truncate">{selectedLocalRole.path}</span>
+                    </span>
+                    {!selectedLocalRole.readOnly ? (
                       <button
                         type="button"
-                        className="cy-btn cy-btn-sm cy-btn-mint"
-                        onClick={() => void handleSaveExistingRole()}
-                        disabled={savingRole || !roleIsDirty}
+                        className="cy-btn cy-btn-mint cy-btn-sm"
+                        disabled={!localIsDirty || savingLocal}
+                        onClick={() => void handleSaveLocalRole()}
                       >
-                        <IconSave size={13} />
+                        <IconSave size={12} />
                         <span>
-                          {savingRole
+                          {savingLocal
                             ? t("agentsPage.savingRole")
                             : t("agentsPage.saveRole")}
                         </span>
                       </button>
                     ) : null}
                   </div>
-
-                  <div className="cy-code-editor-shell">
-                    <div className="cy-code-editor-bar">
-                      <span className="cy-code-editor-file">
-                        <IconFileCode size={13} />
-                        <span className="cy-truncate">{basename(selectedRole.path)}</span>
-                        {roleIsDirty ? (
-                          <span className="cy-dirty-dot" aria-hidden="true" />
-                        ) : null}
-                      </span>
-                      {selectedRole.readOnly ? (
-                        <span className="cy-tag" data-tone="idle">
-                          {t("agentsPage.readOnlyBadge")}
-                        </span>
-                      ) : null}
-                    </div>
-                    <textarea
-                      className="cy-code-editor"
-                      value={draftContent}
-                      readOnly={selectedRole.readOnly}
-                      onChange={(e) => setDraftContent(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (
-                          !selectedRole.readOnly &&
-                          (e.ctrlKey || e.metaKey) &&
-                          e.key.toLowerCase() === "s"
-                        ) {
-                          e.preventDefault();
-                          if (roleIsDirty && !savingRole) {
-                            void handleSaveExistingRole();
-                          }
-                        }
-                      }}
-                      spellCheck={false}
-                      rows={16}
-                      aria-label={t("agentsPage.roleContentLabel")}
-                    />
-                  </div>
+                  <textarea
+                    className="cy-code-editor"
+                    value={draftContent}
+                    readOnly={selectedLocalRole.readOnly}
+                    onChange={(e) => setDraftContent(e.target.value)}
+                  />
                 </div>
-              </>
+              </div>
             )}
           </div>
         </div>
-      ) : null}
-
-      {/* ==================================================================== */}
-      {/* TAB 2: LIFECYCLE HOOKS                                               */}
-      {/* ==================================================================== */}
-      {activeTab === "hooks" ? (
-        <div className="cy-page-body" role="tabpanel" aria-label={t("agentsPage.tabHooks")}>
-          {hooksFetchError ? (
-            <div className="cy-alert" role="alert">
-              <span className="cy-alert-inline">
-                <IconAlert size={15} />
-                <span>{hooksFetchError}</span>
-              </span>
-              <button
-                type="button"
-                className="cy-btn cy-btn-sm"
-                onClick={() => void loadHooks()}
-              >
-                {t("app.retry")}
-              </button>
-            </div>
-          ) : null}
-
-          {hookWarnings.length > 0 ? (
-            <div className="cy-alert cy-alert-warn" role="status">
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                {hookWarnings.map((warn, idx) => (
-                  <span key={idx} className="cy-alert-inline">
-                    <IconAlert size={14} />
-                    <span>{warn}</span>
-                  </span>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {hookErrors.length > 0 ? (
-            <div className="cy-alert" role="alert">
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span className="cy-alert-inline">
-                  <IconAlert size={14} />
-                  <span>{t("skills.errorsTitle", { count: hookErrors.length })}</span>
-                </span>
-                {hookErrors.map((err, idx) => (
-                  <div key={`${err.path}-${idx}`} className="cy-errors-row">
-                    <span className="cy-mono">{err.path}</span>
-                    <span>{err.message}</span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {hooksLoading && !hooksLoadedOnce ? (
-            <div className="cy-skeleton-stack">
-              <div className="cy-skeleton cy-skeleton-row" />
-              <div className="cy-skeleton cy-skeleton-row" />
-              <div className="cy-skeleton cy-skeleton-row" />
-            </div>
-          ) : groupedHooks.length === 0 ? (
-            <div className="cy-empty-card">
-              <div className="cy-empty-icon">
-                <IconZap size={22} />
-              </div>
-              <p className="cy-empty-desc">{t("agentsPage.hooksEmpty")}</p>
-            </div>
-          ) : (
-            <div className="cy-hooks-groups">
-              {groupedHooks.map(([eventName, eventHooks]) => (
-                <div key={eventName} className="cy-card">
-                  <div className="cy-card-head">
-                    <div className="cy-card-title-row">
-                      <IconZap size={15} />
-                      <h2 className="cy-card-title cy-mono">{eventName}</h2>
-                      <span className="cy-tag cy-tabular" data-tone="mint">
-                        {eventHooks.length}
-                      </span>
-                    </div>
-                    <span className="cy-tag">{t("agentsPage.hooksEvent")}</span>
-                  </div>
-
-                  <div className="cy-hooks-list">
-                    {eventHooks.map((hook) => (
-                      <div key={`${hook.key}-${hook.sourcePath}`} className="cy-hook-row">
-                        <div className="cy-hook-row-top">
-                          <div className="cy-hook-row-left">
-                            <span
-                              className="cy-status-dot"
-                              data-tone={hook.enabled ? "done" : "idle"}
-                              title={
-                                hook.enabled ? t("skills.enabled") : t("skills.disabled")
-                              }
-                            />
-                            <span className="cy-tag">
-                              <span>{t("agentsPage.hooksMatcher")}:</span>
-                              <span className="cy-mono">{hook.matcher || "*"}</span>
-                            </span>
-                            <span className="cy-tag" data-tone="accent">
-                              <span>{t("agentsPage.hooksSource")}:</span>
-                              <span className="cy-mono">{hook.source}</span>
-                            </span>
-                            {hook.pluginId ? (
-                              <span className="cy-tag" data-tone="active">
-                                <IconPuzzle size={11} />
-                                <span>{hook.pluginId}</span>
-                              </span>
-                            ) : null}
-                          </div>
-
-                          <div className="cy-hook-row-right">
-                            <span className="cy-tag cy-tabular">
-                              <IconClock size={11} />
-                              <span>
-                                {t("agentsPage.hooksTimeout", { sec: hook.timeoutSec })}
-                              </span>
-                            </span>
-                            <span
-                              className="cy-tag"
-                              data-tone={hookTrustTone(hook.trustStatus)}
-                              title={t("agentsPage.hooksTrust")}
-                            >
-                              <IconShield size={11} />
-                              <span>{hookTrustLabel(hook.trustStatus)}</span>
-                            </span>
-                          </div>
-                        </div>
-
-                        {/* Handler Payload */}
-                        <div
-                          className="cy-hook-handler-box"
-                          aria-label={t("agentsPage.hooksHandler")}
-                        >
-                          {hook.handlerType === "command" ? (
-                            <>
-                              <IconTerminal size={13} />
-                              <span>{hook.command || ""}</span>
-                              {hook.async ? (
-                                <span className="cy-tag" data-tone="active">
-                                  async
-                                </span>
-                              ) : null}
-                            </>
-                          ) : hook.handlerType === "mcpTool" ? (
-                            <>
-                              <IconPlug size={13} />
-                              <span>
-                                {hook.server || ""}:{hook.tool || ""}
-                              </span>
-                            </>
-                          ) : (
-                            <>
-                              <IconBot size={13} />
-                              <span>{hook.handlerType}</span>
-                            </>
-                          )}
-                        </div>
-
-                        {hook.statusMessage ? (
-                          <p className="cy-hook-status-msg">{hook.statusMessage}</p>
-                        ) : null}
-
-                        {/* Source path click to open / reveal */}
-                        <div className="cy-hook-footer">
-                          <button
-                            type="button"
-                            className="cy-hook-source-btn"
-                            onClick={() => void handleOpenPath(hook.sourcePath, false)}
-                            title={t("agentsPage.openFile")}
-                          >
-                            <IconFile size={12} />
-                            <span className="cy-truncate">{hook.sourcePath}</span>
-                          </button>
-
-                          <button
-                            type="button"
-                            className="cy-icon-btn"
-                            style={{ width: 24, height: 24 }}
-                            onClick={() => void handleOpenPath(hook.sourcePath, true)}
-                            title={t("skills.revealFile")}
-                            aria-label={t("skills.revealFile")}
-                          >
-                            <IconFolderOpen size={13} />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      ) : null}
-
-      {/* ==================================================================== */}
-      {/* TAB 3: CLAUDE / CURSOR MIGRATION                                     */}
-      {/* ==================================================================== */}
-      {activeTab === "migration" ? (
-        <div
-          className="cy-page-body"
-          role="tabpanel"
-          aria-label={t("agentsPage.tabMigration")}
-        >
-          {/* Source Selector & Actions Card */}
-          <div className="cy-card">
-            <div className="cy-migration-bar">
-              <label className="cy-field cy-migration-source-field">
-                <span className="cy-field-label">
-                  {t("agentsPage.migrationSourceLabel")}
-                </span>
-                <select
-                  className="cy-select"
-                  value={migrationSource}
-                  disabled={detecting || importing}
-                  onChange={(e) => {
-                    const nextVal = e.target.value as MigrationSourceValue;
-                    setMigrationSource(nextVal);
-                    setImportState(null);
-                    void runDetect(nextVal);
-                  }}
-                >
-                  <option value="">{t("agentsPage.sourceClaude")}</option>
-                  <option value="cursor">{t("agentsPage.sourceCursor")}</option>
-                  <option value="claude-code-local-skills">
-                    {t("agentsPage.sourceClaudeSkills")}
-                  </option>
-                </select>
-              </label>
-
-              <div className="cy-migration-actions">
-                <button
-                  type="button"
-                  className="cy-btn"
-                  onClick={() => void runDetect()}
-                  disabled={detecting || importing}
-                >
-                  <IconSearch size={14} className={cn(detecting && "cy-spin")} />
-                  <span>
-                    {detecting ? t("agentsPage.detecting") : t("agentsPage.detectBtn")}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  className="cy-btn cy-btn-mint"
-                  onClick={() => void handleImportSelected()}
-                  disabled={importing || detecting || selectedMigrationItems.length === 0}
-                >
-                  <IconDownload size={14} />
-                  <span>
-                    {importing
-                      ? t("agentsPage.importing")
-                      : t("agentsPage.importSelectedBtn", {
-                          count: selectedMigrationItems.length,
-                        })}
-                  </span>
-                </button>
-              </div>
-            </div>
-            <p className="cy-card-subtitle" style={{ margin: 0 }}>
-              {t("agentsPage.migrationSelectHint")}
-            </p>
-          </div>
-
-          {detectError ? (
-            <div className="cy-alert" role="alert">
-              <span className="cy-alert-inline">
-                <IconAlert size={15} />
-                <span>{detectError}</span>
-              </span>
-            </div>
-          ) : null}
-
-          {/* Live Import Progress & Final Summary */}
-          {importState && importSummary ? (
-            <div className="cy-card cy-migration-progress-card" role="status">
-              <div className="cy-card-head">
-                <div className="cy-card-title-row">
-                  {importState.status === "running" ? (
-                    <IconRefresh size={15} className="cy-spin" />
-                  ) : (
-                    <IconCheck size={15} />
-                  )}
-                  <h3 className="cy-card-title">
-                    {importState.status === "running"
-                      ? t("agentsPage.importing")
-                      : t("agentsPage.migrationDoneSummary", {
-                          ok: importSummary.ok,
-                          fail: importSummary.fail,
-                        })}
-                  </h3>
-                </div>
-                <span
-                  className="cy-tag"
-                  data-tone={
-                    importState.status === "running"
-                      ? "active"
-                      : importSummary.fail > 0
-                        ? "warn"
-                        : "done"
-                  }
-                >
-                  {importState.status === "running"
-                    ? t("codex.running")
-                    : t("codex.completed")}
-                </span>
-              </div>
-
-              {importState.results.length > 0 ? (
-                <div className="cy-migration-progress-rows">
-                  {importState.results.map((res, idx) => (
-                    <div
-                      key={`${res.itemType}-${idx}`}
-                      className="cy-migration-progress-row"
-                    >
-                      <span className="cy-tag" data-tone="accent">
-                        {migrationItemTypeLabel(res.itemType)}
-                      </span>
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <span className="cy-tag cy-tabular" data-tone="done">
-                          {t("codex.completed")} {res.successes.length}
-                        </span>
-                        {res.failures.length > 0 ? (
-                          <span className="cy-tag cy-tabular" data-tone="error">
-                            {t("codex.failed")} {res.failures.length}
-                          </span>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-
-              {importSummary.failures.length > 0 ? (
-                <div className="cy-alert" role="alert">
-                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                    {importSummary.failures.map((f, idx) => (
-                      <div key={idx} className="cy-errors-row">
-                        <span className="cy-mono">
-                          {f.source || f.itemType || f.failureStage || ""}
-                        </span>
-                        <span>{f.message || ""}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {/* Detected Migration Items Checkable List */}
-          {detecting && !hasScanned ? (
-            <div className="cy-skeleton-stack">
-              <div className="cy-skeleton cy-skeleton-row" />
-              <div className="cy-skeleton cy-skeleton-row" />
-              <div className="cy-skeleton cy-skeleton-row" />
-            </div>
-          ) : migrationItems.length === 0 ? (
-            <div className="cy-empty-card">
-              <div className="cy-empty-icon">
-                <IconDownload size={22} />
-              </div>
-              <p className="cy-empty-desc">{t("agentsPage.migrationEmpty")}</p>
-            </div>
-          ) : (
-            <div className="cy-migration-list">
-              {migrationItems.map((item, idx) => {
-                const key = migrationItemKey(item, idx);
-                const checked = Boolean(selectedItemKeys[key]);
-                const details = item.details;
-                const pluginCount = details?.plugins
-                  ? details.plugins.reduce(
-                      (sum, grp) => sum + (grp.pluginNames?.length || 0),
-                      0
-                    )
-                  : 0;
-                const breakdown: Array<{ id: string; label: string; count: number }> = [];
-                if (details?.skills?.length) {
-                  breakdown.push({
-                    id: "skills",
-                    label: t("nav.skills"),
-                    count: details.skills.length,
-                  });
-                }
-                if (pluginCount > 0) {
-                  breakdown.push({
-                    id: "plugins",
-                    label: t("nav.plugins"),
-                    count: pluginCount,
-                  });
-                }
-                if (details?.mcpServers?.length) {
-                  breakdown.push({
-                    id: "mcp",
-                    label: t("nav.mcp"),
-                    count: details.mcpServers.length,
-                  });
-                }
-                if (details?.hooks?.length) {
-                  breakdown.push({
-                    id: "hooks",
-                    label: t("agentsPage.tabHooks"),
-                    count: details.hooks.length,
-                  });
-                }
-                if (details?.subagents?.length) {
-                  breakdown.push({
-                    id: "subagents",
-                    label: t("agentsPage.tabRoles"),
-                    count: details.subagents.length,
-                  });
-                }
-                if (details?.commands?.length) {
-                  breakdown.push({
-                    id: "commands",
-                    label: t("codex.commandTitle"),
-                    count: details.commands.length,
-                  });
-                }
-                if (details?.sessions?.length) {
-                  breakdown.push({
-                    id: "sessions",
-                    label: t("sidebar.history"),
-                    count: details.sessions.length,
-                  });
-                }
-                if (details?.memory?.length) {
-                  breakdown.push({
-                    id: "memory",
-                    label: t("agentsPage.fieldMemory"),
-                    count: details.memory.length,
-                  });
-                }
-
-                return (
-                  <label
-                    key={key}
-                    className={cn("cy-migration-item", checked && "is-checked")}
-                  >
-                    <input
-                      type="checkbox"
-                      className="cy-migration-checkbox"
-                      checked={checked}
-                      disabled={importing}
-                      onChange={() =>
-                        setSelectedItemKeys((prev) => ({
-                          ...prev,
-                          [key]: !prev[key],
-                        }))
-                      }
-                    />
-                    <div className="cy-migration-item-body">
-                      <div className="cy-migration-item-top">
-                        <span
-                          className="cy-tag"
-                          data-tone="accent"
-                          title={item.itemType}
-                        >
-                          {migrationItemTypeLabel(item.itemType)}
-                        </span>
-                        <span className="cy-tag cy-mono" title={item.cwd || undefined}>
-                          <IconFolder size={11} />
-                          <span className="cy-truncate" style={{ maxWidth: 360 }}>
-                            {item.cwd || t("agentsPage.scopeHome")}
-                          </span>
-                        </span>
-                      </div>
-
-                      <p className="cy-migration-desc">{item.description}</p>
-
-                      {breakdown.length > 0 ? (
-                        <div className="cy-migration-breakdown">
-                          {breakdown.map((b) => (
-                            <span key={b.id} className="cy-tag cy-tabular" data-tone="mint">
-                              <span>{b.label}</span>
-                              <span>· {b.count}</span>
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-          )}
-
-          {/* Detected Remote Connectors */}
-          {connectors.length > 0 ? (
-            <div className="cy-card">
-              <div className="cy-card-head">
-                <h3 className="cy-card-section-label">
-                  <IconPlug size={14} />
-                  <span>{t("agentsPage.migrationConnectors")}</span>
-                  <span className="cy-tag cy-tabular">{connectors.length}</span>
-                </h3>
-              </div>
-
-              <div className="cy-connectors-grid">
-                {connectors.map((conn, idx) => (
-                  <div
-                    key={`${conn.name}-${conn.source}-${idx}`}
-                    className="cy-connector-card"
-                  >
-                    <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0 }}>
-                      <span className="cy-card-item-title cy-truncate">{conn.name}</span>
-                      <span className="cy-card-item-slug">{conn.source}</span>
-                    </div>
-                    <span className="cy-tag cy-tabular" data-tone="active">
-                      <IconHistory size={11} />
-                      <span>{conn.sessionCount}</span>
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+      )}
     </section>
   );
 }

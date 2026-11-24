@@ -1,0 +1,295 @@
+use super::{
+    NewChat, Store,
+    chats::insert_chat,
+    events::event,
+    paging::{Cursor, Page},
+    requests::{Submission, insert_submission},
+    require_chat,
+};
+use crate::error::{Fault, Result};
+use crate::types::{Input, Run, digest, id, nonempty, now};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::SqliteConnection;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSpec {
+    pub request_id: String,
+    pub title: String,
+    pub brief: String,
+    pub target_chat_id: Option<String>,
+    pub project_id: Option<String>,
+    pub model_id: Option<String>,
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_capabilities: Vec<String>,
+    #[serde(default)]
+    pub checks: Vec<String>,
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct Task {
+    pub id: String,
+    pub source_chat_id: String,
+    pub target_chat_id: String,
+    pub parent_task_id: Option<String>,
+    #[sqlx(json)]
+    pub spec: TaskSpec,
+    pub state: String,
+    pub active_run_id: Option<String>,
+    pub run_state: Option<String>,
+    pub run_model_id: Option<String>,
+    pub run_effort: Option<String>,
+    pub result_message_seq: Option<i64>,
+    pub result_excerpt: Option<String>,
+    pub blocked_dependencies: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub(super) async fn require_task(db: &mut SqliteConnection, id: &str) -> Result<Task> {
+    sqlx::query_as("SELECT * FROM task_records WHERE id=?")
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| Fault::missing("task"))
+}
+
+impl Store {
+    pub async fn task(&self, id: &str) -> Result<Task> {
+        require_task(&mut *self.pool.acquire().await?, id).await
+    }
+
+    pub async fn tasks(
+        &self,
+        chat: Option<&str>,
+        state: Option<&str>,
+        cursor: Option<&str>,
+        limit: i64,
+    ) -> Result<Page<Task>> {
+        let key = Cursor::decode(cursor)?;
+        let limit = limit.clamp(1, 300);
+        let rows = sqlx::query_as(
+            "SELECT * FROM task_records WHERE (? IS NULL OR source_chat_id=? OR target_chat_id=?)
+             AND (? IS NULL OR state=? OR (?='blocked' AND blocked_dependencies>0 AND state='open'))
+             AND (? IS NULL OR (-updated_at,id) > (?,?))
+             ORDER BY updated_at DESC,id LIMIT ?",
+        )
+        .bind(chat)
+        .bind(chat)
+        .bind(chat)
+        .bind(state)
+        .bind(state)
+        .bind(state)
+        .bind(cursor)
+        .bind(key.as_ref().map(|key| key.1))
+        .bind(key.as_ref().map(|key| key.2.as_str()))
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        Page::from_rows(rows, limit, |row: &Task| {
+            Cursor(0, -row.updated_at, row.id.clone())
+        })
+    }
+
+    pub async fn task_runs(&self, task: &str, before: Option<i64>, limit: i64) -> Result<Vec<Run>> {
+        self.task(task).await?;
+        Ok(
+            sqlx::query_as(
+                "SELECT * FROM runs WHERE task_id=? AND seq<? ORDER BY seq DESC LIMIT ?",
+            )
+            .bind(task)
+            .bind(before.unwrap_or(i64::MAX))
+            .bind(limit.clamp(1, 100))
+            .fetch_all(&self.pool)
+            .await?,
+        )
+    }
+
+    pub async fn delegate(
+        &self,
+        source: &str,
+        actor: Option<&Run>,
+        mut spec: TaskSpec,
+    ) -> Result<Task> {
+        validate(&spec)?;
+        spec.artifacts = spec
+            .artifacts
+            .iter()
+            .map(|path| crate::files::paths::relative(path))
+            .collect::<Result<Vec<_>>>()?;
+        let hash = digest(&serde_json::to_vec(&spec)?);
+        let mut tx = self.write().await?;
+        let parent = require_chat(&mut tx, source).await?;
+        let old: Option<(String, String)> = sqlx::query_as(
+            "SELECT id,request_hash FROM tasks WHERE source_chat_id=? AND request_key=?",
+        )
+        .bind(source)
+        .bind(&spec.request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((id, old_hash)) = old {
+            if hash != old_hash {
+                return Err(Fault::conflict(
+                    "request_id already represents a different task",
+                ));
+            }
+            return require_task(&mut tx, &id).await;
+        }
+        let project = spec.project_id.clone().or(parent.project_id.clone());
+        let target = if let Some(id) = &spec.target_chat_id {
+            let target = require_chat(&mut tx, id).await?;
+            if target.id == parent.id || target.kind == "top" {
+                return Err(Fault::invalid("choose another project or agent chat"));
+            }
+            if spec.project_id.is_some() && target.project_id != spec.project_id {
+                return Err(Fault::invalid("target chat is in a different project"));
+            }
+            if actor.is_some()
+                && parent.kind != "top"
+                && target.parent_id.as_deref() != Some(source)
+            {
+                return Err(Fault::invalid(
+                    "a project agent can delegate to its own child chats",
+                ));
+            }
+            if let Some(role) = &spec.role_id
+                && target.settings.role_id.as_ref() != Some(role)
+            {
+                return Err(Fault::invalid(
+                    "assign the role to the target chat before delegation",
+                ));
+            }
+            target
+        } else {
+            if parent.depth >= 5 {
+                return Err(Fault::invalid("delegation depth limit reached"));
+            }
+            if actor.is_some() && parent.kind != "top" && project != parent.project_id {
+                return Err(Fault::invalid("child agent must use the parent project"));
+            }
+            let mut settings = parent.settings.clone();
+            if let Some(role) = &spec.role_id {
+                crate::extensions::roles::get(&mut tx, role).await?;
+                settings.role_id = Some(role.clone());
+                settings.model_id = None;
+                settings.effort = None;
+            }
+            insert_chat(
+                &mut tx,
+                NewChat {
+                    title: Some(spec.title.clone()),
+                    project_id: project,
+                    settings,
+                },
+                Some(&parent),
+            )
+            .await?
+        };
+        for dependency in &spec.depends_on {
+            let prior = require_task(&mut tx, dependency).await?;
+            if prior.source_chat_id != source {
+                return Err(Fault::invalid(
+                    "prerequisites must belong to the source chat",
+                ));
+            }
+        }
+        if let Some(role) =
+            crate::extensions::roles::optional(&mut tx, target.settings.role_id.as_deref()).await?
+        {
+            for check in role.completion_checks {
+                if !spec.checks.contains(&check) {
+                    spec.checks.push(check);
+                }
+            }
+            validate(&spec)?;
+        }
+        if target.project_id.is_none() && (!spec.artifacts.is_empty() || !spec.checks.is_empty()) {
+            return Err(Fault::invalid(
+                "checks and artifacts require a project workspace",
+            ));
+        }
+        let identifier = id();
+        sqlx::query("INSERT INTO tasks(id,source_chat_id,target_chat_id,parent_task_id,request_key,request_hash,spec,state,
+            created_at,updated_at) VALUES(?,?,?,?,?,?,?,'open',?,?)").bind(&identifier)
+            .bind(source).bind(&target.id).bind(actor.and_then(|a| a.task_id.as_deref()))
+            .bind(&spec.request_id).bind(hash).bind(serde_json::to_string(&spec)?)
+            .bind(now()).bind(now()).execute(&mut *tx).await?;
+        for dependency in &spec.depends_on {
+            sqlx::query(
+                "INSERT OR IGNORE INTO task_dependencies(task_id,prerequisite) VALUES(?,?)",
+            )
+            .bind(&identifier)
+            .bind(dependency)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let description = format!(
+            "任务 {identifier}\n{}\n\n{}\n\n验收命令\n{}\n\n交付物\n{}",
+            spec.title,
+            spec.brief,
+            spec.checks.join("\n"),
+            spec.artifacts.join("\n")
+        );
+        let run = insert_submission(
+            &mut tx,
+            &target,
+            Some(&identifier),
+            actor.is_none(),
+            Submission {
+                request_id: format!("task:{identifier}"),
+                input: Input {
+                    text: description,
+                    files: vec![],
+                },
+                model_id: spec.model_id.or_else(|| {
+                    actor.map(|r| r.model_id.clone()).filter(|_| {
+                        target.settings.model_id.is_none()
+                            && target.settings.role_id.is_none()
+                            && spec.required_capabilities.is_empty()
+                    })
+                }),
+                effort: spec.effort,
+                max_steps: None,
+            },
+        )
+        .await?;
+        sqlx::query("UPDATE tasks SET active_run_id=? WHERE id=?")
+            .bind(&run.id)
+            .bind(&identifier)
+            .execute(&mut *tx)
+            .await?;
+        event(
+            &mut tx,
+            "task.dispatched",
+            Some(source),
+            Some(&run.id),
+            Some(&identifier),
+            json!({"target_chat_id":target.id}),
+        )
+        .await?;
+        self.commit(tx).await?;
+        self.task(&identifier).await
+    }
+}
+
+fn validate(spec: &TaskSpec) -> Result<()> {
+    nonempty(&spec.request_id, 160, "request_id")?;
+    crate::provider::capabilities::selection::validate_requirements(&spec.required_capabilities)?;
+    nonempty(&spec.title, 256, "task title")?;
+    nonempty(&spec.brief, 96 * 1024, "task brief")?;
+    if spec.checks.len() > 16 || spec.artifacts.len() > 16 || spec.depends_on.len() > 24 {
+        return Err(Fault::invalid("too many checks, artifacts or dependencies"));
+    }
+    for check in &spec.checks {
+        nonempty(check, 1024, "check command")?;
+    }
+    Ok(())
+}

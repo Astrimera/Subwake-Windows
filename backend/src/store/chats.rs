@@ -1,0 +1,223 @@
+use super::{
+    Store,
+    paging::{Cursor, Page},
+    require_chat,
+};
+use crate::error::{Fault, Result};
+use crate::types::{Chat, ChatSettings, Project, id, nonempty, now};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::SqliteConnection;
+use std::path::Path;
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NewChat {
+    pub title: Option<String>,
+    pub project_id: Option<String>,
+    pub settings: ChatSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatChange {
+    pub title: Option<String>,
+    pub settings: Option<ChatSettings>,
+    pub pinned: Option<bool>,
+    pub archived: Option<bool>,
+    pub read_through: Option<i64>,
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+pub struct ChatListRow {
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    pub chat: Chat,
+    pub unread: i64,
+    pub run_state: Option<String>,
+    #[serde(skip)]
+    priority: i64,
+}
+
+pub(crate) async fn insert_chat(
+    db: &mut SqliteConnection,
+    new: NewChat,
+    parent: Option<&Chat>,
+) -> Result<Chat> {
+    let title = new.title.as_deref().unwrap_or(if parent.is_some() {
+        "执行代理"
+    } else {
+        "新对话"
+    });
+    nonempty(title, 256, "chat title")?;
+    let kind = if parent.is_some() {
+        "agent"
+    } else if new.project_id.is_some() {
+        "project"
+    } else {
+        "standalone"
+    };
+    if let Some(project) = &new.project_id {
+        let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)")
+            .bind(project)
+            .fetch_one(&mut *db)
+            .await?;
+        if exists == 0 {
+            return Err(Fault::missing("project"));
+        }
+    }
+    let identifier = id();
+    sqlx::query(
+        "INSERT INTO chats(id,kind,title,project_id,parent_id,depth,settings,created_at,updated_at)
+                 VALUES(?,?,?,?,?,?,?,?,?)",
+    )
+    .bind(&identifier)
+    .bind(kind)
+    .bind(title)
+    .bind(&new.project_id)
+    .bind(parent.map(|p| &p.id))
+    .bind(parent.map_or(0, |p| p.depth + 1))
+    .bind(serde_json::to_string(&new.settings)?)
+    .bind(now())
+    .bind(now())
+    .execute(&mut *db)
+    .await?;
+    super::events::event(db, "chat.created", Some(&identifier), None, None, json!({})).await?;
+    require_chat(db, &identifier).await
+}
+
+impl Store {
+    pub async fn create_project(&self, title: String, root: String) -> Result<Project> {
+        nonempty(&title, 256, "project title")?;
+        let root = Path::new(&root);
+        if !root.is_absolute() {
+            return Err(Fault::invalid("project root must be an absolute directory"));
+        }
+        let root = dunce::canonicalize(root)
+            .map_err(|_| Fault::invalid("project root cannot be opened"))?;
+        if !root.is_dir() || root.starts_with(&self.root) || self.root.starts_with(&root) {
+            return Err(Fault::invalid(
+                "project and CodeY storage must be separate directories",
+            ));
+        }
+        let root = root
+            .to_str()
+            .ok_or_else(|| Fault::invalid("project path must be Unicode"))?;
+        let mut tx = self.write().await?;
+        let project: Project = sqlx::query_as(
+            "INSERT INTO projects(id,title,root) VALUES(?,?,?)
+                  ON CONFLICT(root) DO UPDATE SET title=excluded.title RETURNING *",
+        )
+        .bind(id())
+        .bind(title)
+        .bind(root)
+        .fetch_one(&mut *tx)
+        .await?;
+        super::events::event(
+            &mut tx,
+            "project.saved",
+            None,
+            None,
+            None,
+            json!({"project_id":project.id}),
+        )
+        .await?;
+        self.commit(tx).await?;
+        Ok(project)
+    }
+
+    pub async fn projects(&self) -> Result<Vec<Project>> {
+        Ok(sqlx::query_as("SELECT * FROM projects ORDER BY title,id")
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn chat(&self, id: &str) -> Result<Chat> {
+        require_chat(&mut *self.pool.acquire().await?, id).await
+    }
+
+    pub async fn create_chat(&self, new: NewChat) -> Result<Chat> {
+        let mut tx = self.write().await?;
+        super::requests::validate_chat_settings(&mut tx, &new.settings).await?;
+        let chat = insert_chat(&mut tx, new, None).await?;
+        self.commit(tx).await?;
+        Ok(chat)
+    }
+
+    pub async fn change_chat(&self, id: &str, change: ChatChange) -> Result<Chat> {
+        let mut tx = self.write().await?;
+        let mut chat = require_chat(&mut tx, id).await?;
+        if let Some(title) = change.title {
+            nonempty(&title, 256, "chat title")?;
+            chat.title = title;
+        }
+        if let Some(settings) = change.settings {
+            super::requests::validate_chat_settings(&mut tx, &settings).await?;
+            chat.settings = settings;
+        }
+        if change.archived == Some(true) && chat.kind == "top" {
+            return Err(Fault::invalid("the top CodeY chat is always available"));
+        }
+        if let Some(through) = change.read_through {
+            let last: i64 =
+                sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM messages WHERE chat_id=?")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            chat.read_seq = chat.read_seq.max(through.min(last));
+        }
+        chat.pinned = change.pinned.unwrap_or(chat.pinned);
+        chat.archived = change.archived.unwrap_or(chat.archived);
+        chat.updated_at = now();
+        sqlx::query("UPDATE chats SET title=?,settings=?,pinned=?,archived=?,read_seq=?,updated_at=? WHERE id=?")
+            .bind(&chat.title).bind(serde_json::to_string(&chat.settings)?).bind(chat.pinned)
+            .bind(chat.archived).bind(chat.read_seq).bind(chat.updated_at).bind(id).execute(&mut *tx).await?;
+        super::events::event(&mut tx, "chat.updated", Some(id), None, None, json!({})).await?;
+        self.commit(tx).await?;
+        Ok(chat)
+    }
+
+    pub async fn find_chats(
+        &self,
+        project: Option<&str>,
+        search: &str,
+        archived: bool,
+        limit: i64,
+        cursor: Option<&str>,
+        scope: Option<&str>,
+    ) -> Result<Page<ChatListRow>> {
+        if search.len() > 512 {
+            return Err(Fault::invalid("search is too long"));
+        }
+        let key = Cursor::decode(cursor)?;
+        let limit = limit.clamp(1, 200);
+        let rows: Vec<ChatListRow> = sqlx::query_as(
+            "SELECT c.*, (2*(c.kind='top')+c.pinned) AS priority,
+             (SELECT COUNT(*) FROM messages m WHERE m.chat_id=c.id AND m.seq>c.read_seq
+               AND json_extract(m.item,'$.type') IN ('assistant','notice')
+               AND COALESCE(json_extract(m.item,'$.text'),'') <> '') AS unread,
+             (SELECT r.state FROM runs r WHERE r.chat_id=c.id ORDER BY
+                 (r.state IN ('succeeded','failed','cancelled')) ASC,
+                 CASE WHEN r.state NOT IN ('succeeded','failed','cancelled') THEN (r.started_at IS NULL) ELSE 0 END,
+                 r.seq DESC LIMIT 1) AS run_state
+             FROM chats c LEFT JOIN projects p ON p.id=c.project_id
+             WHERE (? OR c.archived=0) AND (? IS NULL OR c.id=? OR c.parent_id=?)
+             AND (? IS NULL OR c.project_id=? OR p.root=? OR lower(p.title)=lower(?))
+             AND (?='' OR instr(lower(c.title),lower(?))>0 OR EXISTS(
+                 SELECT 1 FROM messages m WHERE m.chat_id=c.id
+                 AND json_extract(m.item,'$.type') IN ('user','assistant','notice')
+                 AND instr(lower(json_extract(m.item,'$.text')),lower(?))>0)
+                 OR EXISTS(SELECT 1 FROM inputs i JOIN runs r ON i.run_id=r.id
+                 WHERE r.chat_id=c.id AND instr(lower(json_extract(i.item,'$.text')),lower(?))>0))
+             AND (? IS NULL OR (-(2*(c.kind='top')+c.pinned),-c.updated_at,c.id) > (?,?,?))
+             ORDER BY priority DESC,c.updated_at DESC,c.id LIMIT ?")
+            .bind(archived).bind(scope).bind(scope).bind(scope)
+            .bind(project).bind(project).bind(project).bind(project)
+            .bind(search).bind(search).bind(search).bind(search)
+            .bind(cursor).bind(key.as_ref().map(|key|key.0)).bind(key.as_ref().map(|key|key.1))
+            .bind(key.as_ref().map(|key|key.2.as_str())).bind(limit+1).fetch_all(&self.pool).await?;
+        Page::from_rows(rows, limit, |row| {
+            Cursor(-row.priority, -row.chat.updated_at, row.chat.id.clone())
+        })
+    }
+}

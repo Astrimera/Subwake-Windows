@@ -9,6 +9,7 @@ import type {
 import { useI18n } from "../i18n";
 import { ACTIVE_AGENT_STATUSES, cn } from "../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
+import { isV1RunActive } from "../lib/v1Adapters";
 import {
   IconActivity,
   IconBot,
@@ -42,6 +43,10 @@ export interface RightInspectorProps {
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onOpenArtifact: (sessionId: string, path: string) => Promise<void>;
   onReviewGitChanges?: (prompt: string) => void;
+  onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
+  onOpenV1File?: (fileId: string, name?: string) => void;
+  onFollowUpTask?: (taskId: string, text: string) => Promise<void>;
+  onReviewTask?: (taskId: string, expectedRunId: string, note: string) => Promise<void>;
 }
 
 const TAB_ORDER: InspectorTab[] = ["tasks", "agents", "changes", "events"];
@@ -58,6 +63,10 @@ export function RightInspector({
   onOpenSvg,
   onOpenArtifact,
   onReviewGitChanges,
+  onOpenChat,
+  onOpenV1File,
+  onFollowUpTask,
+  onReviewTask,
 }: RightInspectorProps) {
   const { t } = useI18n();
   const [manualTab, setManualTab] = useState<InspectorTab | null>(null);
@@ -117,8 +126,10 @@ export function RightInspector({
 
   const activeSubagentCount = useMemo(
     () =>
-      nonRootAgents.filter((agent) =>
-        ACTIVE_AGENT_STATUSES.has(agent.status || "")
+      nonRootAgents.filter(
+        (agent) =>
+          isV1RunActive(agent.status) ||
+          ACTIVE_AGENT_STATUSES.has(agent.status || "")
       ).length,
     [nonRootAgents]
   );
@@ -572,6 +583,10 @@ export function RightInspector({
               wide={isExpanded}
               onOpenSvg={onOpenSvg}
               onOpenArtifact={onOpenArtifact}
+              onOpenChat={onOpenChat}
+              onOpenV1File={onOpenV1File}
+              onFollowUpTask={onFollowUpTask}
+              onReviewTask={onReviewTask}
             />
           )}
 
@@ -581,6 +596,7 @@ export function RightInspector({
               models={models}
               rootThreadId={rootThreadId}
               onInterrupt={onInterruptAgent}
+              onOpenChat={onOpenChat}
             />
           )}
 

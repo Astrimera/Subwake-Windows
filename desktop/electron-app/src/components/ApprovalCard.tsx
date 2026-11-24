@@ -1,8 +1,16 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
-import type { PendingRequest, RequestQuestion } from "../types/protocol";
-import { IconAlert, IconCheck, IconEye, IconEyeOff, IconShield, IconX } from "./Icons";
+import type { PendingRequest, RequestQuestion, V1ApprovalDetail } from "../types/protocol";
+import {
+  IconAlert,
+  IconCheck,
+  IconEye,
+  IconEyeOff,
+  IconPlug,
+  IconShield,
+  IconX,
+} from "./Icons";
 
 type RequestQuestionWithSecret = RequestQuestion & {
   isSecret?: boolean;
@@ -15,7 +23,7 @@ export interface ApprovalCardProps {
   onReply: (body: Record<string, unknown>) => Promise<void>;
 }
 
-function buildApprovalDetail(params: PendingRequest["params"]): {
+function buildLegacyApprovalDetail(params: PendingRequest["params"]): {
   reason: string;
   command: string;
 } {
@@ -34,23 +42,69 @@ function buildApprovalDetail(params: PendingRequest["params"]): {
   return { reason: "", command: fallback };
 }
 
+function formatV1Arguments(args: unknown): string {
+  if (args === undefined || args === null) return "";
+  if (typeof args === "string") {
+    const trimmed = args.trim();
+    if (!trimmed) return "";
+    try {
+      return JSON.stringify(JSON.parse(trimmed), null, 2);
+    } catch {
+      return trimmed;
+    }
+  }
+  try {
+    return JSON.stringify(args, null, 2);
+  } catch {
+    return String(args);
+  }
+}
+
+function buildV1PermissionView(detail: V1ApprovalDetail): {
+  tool: string;
+  action: string;
+  summary: string;
+  command: string;
+  path: string;
+  argsText: string;
+  mcpLabel: string | null;
+} {
+  const tool = typeof detail.tool === "string" ? detail.tool.trim() : "";
+  const action = typeof detail.action === "string" ? detail.action.trim() : "";
+  const summary = typeof detail.summary === "string" ? detail.summary.trim() : "";
+  const command = typeof detail.command === "string" ? detail.command.trim() : "";
+  const path = typeof detail.path === "string" ? detail.path.trim() : "";
+  const argsText = formatV1Arguments(detail.arguments);
+  const mcpLabel = detail.mcp
+    ? `${detail.mcp.server_name} · ${detail.mcp.tool_name}`
+    : null;
+  return { tool, action, summary, command, path, argsText, mcpLabel };
+}
+
 export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardProps) {
   const { t } = useI18n();
-  const questions: RequestQuestionWithSecret[] = useMemo(
+  const v1Detail = request.detail;
+  const isV1 = Boolean(v1Detail);
+  const isV1Question = Boolean(v1Detail && v1Detail.kind === "question");
+
+  const legacyQuestions: RequestQuestionWithSecret[] = useMemo(
     () =>
-      Array.isArray(request.params?.questions)
+      !isV1 && Array.isArray(request.params?.questions)
         ? (request.params.questions as RequestQuestionWithSecret[])
         : [],
-    [request.params?.questions]
+    [isV1, request.params?.questions]
   );
-  const isQuestionMode = questions.length > 0;
+  const isLegacyQuestionMode = !isV1 && legacyQuestions.length > 0;
+  const isQuestionMode = isV1Question || isLegacyQuestionMode;
 
+  const [v1Answer, setV1Answer] = useState("");
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [revealedSecrets, setRevealedSecrets] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    setV1Answer("");
     setAnswers({});
     setRevealedSecrets({});
     setError("");
@@ -58,13 +112,49 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
   }, [request.id]);
 
   const isDisabled = busy || submitting;
+  const approvalId = request.approval_id || request.id;
 
-  const allAnswered = useMemo(() => {
-    if (!isQuestionMode) return false;
-    return questions.every((q) => (answers[q.id] || "").trim().length > 0);
-  }, [answers, isQuestionMode, questions]);
+  const allLegacyAnswered = useMemo(() => {
+    if (!isLegacyQuestionMode) return false;
+    return legacyQuestions.every((q) => (answers[q.id] || "").trim().length > 0);
+  }, [answers, isLegacyQuestionMode, legacyQuestions]);
 
-  const handleDecision = async (decision: "accept" | "decline") => {
+  const handleV1Decision = async (decision: "approve" | "deny") => {
+    if (isDisabled) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      await onReply({
+        approval_id: approvalId,
+        decision,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleV1SubmitAnswer = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    const trimmed = v1Answer.trim();
+    if (isDisabled || !trimmed) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      await onReply({
+        approval_id: approvalId,
+        decision: "answer",
+        answer: trimmed,
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLegacyDecision = async (decision: "accept" | "decline") => {
     if (isDisabled) return;
     setSubmitting(true);
     setError("");
@@ -80,14 +170,14 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
     }
   };
 
-  const handleSubmitAnswers = async (event?: React.FormEvent) => {
+  const handleLegacySubmitAnswers = async (event?: React.FormEvent) => {
     event?.preventDefault();
-    if (isDisabled || !allAnswered) return;
+    if (isDisabled || !allLegacyAnswered) return;
     setSubmitting(true);
     setError("");
     try {
       const cleaned: Record<string, string> = {};
-      for (const q of questions) {
+      for (const q of legacyQuestions) {
         cleaned[q.id] = (answers[q.id] || "").trim();
       }
       await onReply({
@@ -101,10 +191,41 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
     }
   };
 
-  const detail = useMemo(
-    () => (!isQuestionMode ? buildApprovalDetail(request.params || {}) : { reason: "", command: "" }),
-    [isQuestionMode, request.params]
+  const v1Perm = useMemo(
+    () => (isV1 && !isV1Question && v1Detail ? buildV1PermissionView(v1Detail) : null),
+    [isV1, isV1Question, v1Detail]
   );
+
+  const legacyDetail = useMemo(
+    () =>
+      !isV1 && !isLegacyQuestionMode
+        ? buildLegacyApprovalDetail(request.params || {})
+        : { reason: "", command: "" },
+    [isLegacyQuestionMode, isV1, request.params]
+  );
+
+  const v1QuestionPrompt = useMemo(() => {
+    if (!isV1Question || !v1Detail) return "";
+    if (typeof v1Detail.question === "string" && v1Detail.question.trim()) {
+      return v1Detail.question.trim();
+    }
+    if (typeof v1Detail.prompt === "string" && v1Detail.prompt.trim()) {
+      return v1Detail.prompt.trim();
+    }
+    if (typeof v1Detail.summary === "string" && v1Detail.summary.trim()) {
+      return v1Detail.summary.trim();
+    }
+    return "";
+  }, [isV1Question, v1Detail]);
+
+  const v1QuestionOptions = useMemo(() => {
+    if (!isV1Question || !v1Detail || !Array.isArray(v1Detail.options)) return [];
+    return v1Detail.options.map((opt) => String(opt)).filter((opt) => opt.trim().length > 0);
+  }, [isV1Question, v1Detail]);
+
+  const headerMethodBadge = isV1
+    ? v1Detail?.tool || v1Detail?.action || ""
+    : request.method || "";
 
   return (
     <section
@@ -118,16 +239,32 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
         <span className="cy-approval-title">
           {isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm")}
         </span>
-        {request.method ? (
-          <span className="cy-approval-method cy-mono">{request.method}</span>
+        {v1Perm?.mcpLabel ? (
+          <span className="cy-approval-mcp-badge cy-mono" title={v1Perm.mcpLabel}>
+            <IconPlug size={11} />
+            <span>{v1Perm.mcpLabel}</span>
+          </span>
+        ) : headerMethodBadge ? (
+          <span className="cy-approval-method cy-mono">{headerMethodBadge}</span>
         ) : null}
       </div>
 
-      {!isQuestionMode ? (
+      {isV1 && v1Perm ? (
         <div className="cy-approval-body">
-          {detail.reason ? <p className="cy-approval-reason">{detail.reason}</p> : null}
-          {detail.command ? (
-            <pre className="cy-approval-code cy-mono">{detail.command}</pre>
+          {v1Perm.summary || v1Perm.action ? (
+            <p className="cy-approval-reason">
+              {v1Perm.summary || v1Perm.action}
+            </p>
+          ) : null}
+          {v1Perm.path ? (
+            <div className="cy-approval-path cy-mono" title={v1Perm.path}>
+              {v1Perm.path}
+            </div>
+          ) : null}
+          {v1Perm.command ? (
+            <pre className="cy-approval-code cy-mono">{v1Perm.command}</pre>
+          ) : v1Perm.argsText ? (
+            <pre className="cy-approval-code cy-mono">{v1Perm.argsText}</pre>
           ) : null}
           {error ? (
             <div className="cy-alert" role="alert">
@@ -139,7 +276,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               type="button"
               className="cy-btn cy-btn-primary"
               disabled={isDisabled}
-              onClick={() => void handleDecision("accept")}
+              onClick={() => void handleV1Decision("approve")}
             >
               <IconCheck size={14} />
               <span>{t("approval.accept")}</span>
@@ -148,7 +285,108 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               type="button"
               className="cy-btn"
               disabled={isDisabled}
-              onClick={() => void handleDecision("decline")}
+              onClick={() => void handleV1Decision("deny")}
+            >
+              <IconX size={14} />
+              <span>{t("approval.decline")}</span>
+            </button>
+          </div>
+        </div>
+      ) : isV1Question ? (
+        <form
+          className="cy-approval-body"
+          onSubmit={(e) => {
+            void handleV1SubmitAnswer(e);
+          }}
+        >
+          <div className="cy-approval-questions">
+            <div className="cy-approval-question">
+              {v1QuestionPrompt ? (
+                <label
+                  className="cy-approval-q-label"
+                  htmlFor={`cy-v1-q-${approvalId}`}
+                >
+                  {v1QuestionPrompt}
+                </label>
+              ) : null}
+              <input
+                id={`cy-v1-q-${approvalId}`}
+                type="text"
+                className="cy-input"
+                value={v1Answer}
+                disabled={isDisabled}
+                placeholder={t("approval.answerPlaceholder")}
+                onChange={(e) => setV1Answer(e.target.value)}
+              />
+              {v1QuestionOptions.length > 0 ? (
+                <div
+                  className="cy-approval-options"
+                  role="group"
+                  aria-label={v1QuestionPrompt || t("approval.titleQuestion")}
+                >
+                  {v1QuestionOptions.map((opt) => {
+                    const selected = v1Answer.trim() === opt.trim();
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        className={cn("cy-approval-chip", selected && "is-selected")}
+                        disabled={isDisabled}
+                        title={opt}
+                        onClick={() => setV1Answer(opt)}
+                      >
+                        <span className="cy-approval-chip-label">{opt}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          </div>
+          {error ? (
+            <div className="cy-alert" role="alert">
+              <span>{error}</span>
+            </div>
+          ) : null}
+          <div className="cy-approval-actions">
+            <button
+              type="submit"
+              className="cy-btn cy-btn-primary"
+              disabled={isDisabled || !v1Answer.trim()}
+            >
+              <IconCheck size={14} />
+              <span>{t("approval.submitAnswers")}</span>
+            </button>
+          </div>
+        </form>
+      ) : !isLegacyQuestionMode ? (
+        <div className="cy-approval-body">
+          {legacyDetail.reason ? (
+            <p className="cy-approval-reason">{legacyDetail.reason}</p>
+          ) : null}
+          {legacyDetail.command ? (
+            <pre className="cy-approval-code cy-mono">{legacyDetail.command}</pre>
+          ) : null}
+          {error ? (
+            <div className="cy-alert" role="alert">
+              <span>{error}</span>
+            </div>
+          ) : null}
+          <div className="cy-approval-actions">
+            <button
+              type="button"
+              className="cy-btn cy-btn-primary"
+              disabled={isDisabled}
+              onClick={() => void handleLegacyDecision("accept")}
+            >
+              <IconCheck size={14} />
+              <span>{t("approval.accept")}</span>
+            </button>
+            <button
+              type="button"
+              className="cy-btn"
+              disabled={isDisabled}
+              onClick={() => void handleLegacyDecision("decline")}
             >
               <IconX size={14} />
               <span>{t("approval.decline")}</span>
@@ -159,11 +397,11 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
         <form
           className="cy-approval-body"
           onSubmit={(e) => {
-            void handleSubmitAnswers(e);
+            void handleLegacySubmitAnswers(e);
           }}
         >
           <div className="cy-approval-questions">
-            {questions.map((q) => {
+            {legacyQuestions.map((q) => {
               const currentValue = answers[q.id] ?? "";
               const isSecret = Boolean(q.isSecret || q.is_secret);
               const isRevealed = Boolean(revealedSecrets[q.id]);
@@ -270,7 +508,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
             <button
               type="submit"
               className="cy-btn cy-btn-primary"
-              disabled={isDisabled || !allAnswered}
+              disabled={isDisabled || !allLegacyAnswered}
             >
               <IconCheck size={14} />
               <span>{t("approval.submitAnswers")}</span>

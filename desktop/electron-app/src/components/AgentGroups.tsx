@@ -1,17 +1,19 @@
 import React, { useMemo, useState } from "react";
-import type { CoordinatorAgent, NativeModel } from "../types/protocol";
+import type { CoordinatorAgent, NativeModel, StatusTone } from "../types/protocol";
 import { useI18n } from "../i18n";
 import {
   ACTIVE_AGENT_STATUSES,
   resolveModelDisplayName,
   statusTone,
 } from "../lib/format";
+import { isV1RunActive } from "../lib/v1Adapters";
 import {
   IconActivity,
   IconAlert,
   IconBot,
   IconChevronDown,
   IconCpu,
+  IconExternalLink,
   IconSparkles,
   IconStop,
 } from "./Icons";
@@ -21,6 +23,31 @@ export interface AgentGroupsProps {
   models: NativeModel[];
   rootThreadId: string | null | undefined;
   onInterrupt: (threadId: string, turnId: string) => Promise<void>;
+  onOpenChat?: (chatId: string) => void;
+}
+
+function isAgentActive(status: string | undefined | null): boolean {
+  if (!status) return false;
+  return isV1RunActive(status) || ACTIVE_AGENT_STATUSES.has(status);
+}
+
+function resolveAgentTone(status: string | undefined | null): StatusTone {
+  switch (status) {
+    case "succeeded":
+      return "done";
+    case "waiting_approval":
+    case "needs_recovery":
+      return "warn";
+    case "waiting_workers":
+    case "queued":
+      return "active";
+    case "failed":
+      return "error";
+    case "cancelled":
+      return "idle";
+    default:
+      return statusTone(status);
+  }
 }
 
 function translateStatus(
@@ -28,6 +55,10 @@ function translateStatus(
   t: (key: string) => string
 ): string {
   if (!value) return t("status.unknown");
+  if (value === "succeeded") return t("status.completed");
+  if (value === "waiting_approval") return t("status.waiting_user");
+  if (value === "waiting_workers") return t("status.waiting_agents");
+  if (value === "needs_recovery") return t("v1.recoveryTitle");
   const key = `status.${value}`;
   const label = t(key);
   return label === key ? value : label;
@@ -38,6 +69,7 @@ export function AgentGroups({
   models,
   rootThreadId,
   onInterrupt,
+  onOpenChat,
 }: AgentGroupsProps) {
   const { t } = useI18n();
   const [openCards, setOpenCards] = useState<Record<string, boolean>>({});
@@ -51,7 +83,7 @@ export function AgentGroups({
     const activeList: CoordinatorAgent[] = [];
     const endedList: CoordinatorAgent[] = [];
     for (const agent of subagents) {
-      if (ACTIVE_AGENT_STATUSES.has(agent.status || "")) {
+      if (isAgentActive(agent.status)) {
         activeList.push(agent);
       } else {
         endedList.push(agent);
@@ -65,10 +97,11 @@ export function AgentGroups({
   };
 
   const handleInterrupt = async (agent: CoordinatorAgent) => {
-    if (!agent.turn_id || interrupting[agent.thread_id]) return;
+    const turnOrRunId = agent.turn_id || agent.run_id;
+    if (!turnOrRunId || interrupting[agent.thread_id]) return;
     setInterrupting((prev) => ({ ...prev, [agent.thread_id]: true }));
     try {
-      await onInterrupt(agent.thread_id, agent.turn_id);
+      await onInterrupt(agent.thread_id, turnOrRunId);
     } catch {
       // Upstream callback surfaces errors
     } finally {
@@ -80,14 +113,20 @@ export function AgentGroups({
     }
   };
 
-  const renderAgentCard = (agent: CoordinatorAgent, groupVisible: boolean) => {
+  const renderAgentCard = (
+    agent: CoordinatorAgent,
+    groupVisible: boolean,
+    isActiveGroup: boolean
+  ) => {
     const isOpen = Boolean(openCards[agent.thread_id]);
-    const tone = statusTone(agent.status);
+    const tone = resolveAgentTone(agent.status);
     const statusText = translateStatus(agent.status, t);
     const displayName =
       agent.name || agent.agentPath || t("inspector.defaultAgentName");
     const showSecondaryPath =
-      Boolean(agent.agentPath) && agent.agentPath !== displayName;
+      !isActiveGroup &&
+      Boolean(agent.agentPath) &&
+      agent.agentPath !== displayName;
 
     const matchedModel = agent.model
       ? models.find((m) => m.id === agent.model || m.model === agent.model)
@@ -108,7 +147,8 @@ export function AgentGroups({
       .filter(Boolean)
       .at(-1);
     const canInterrupt =
-      Boolean(agent.turn_id) && ACTIVE_AGENT_STATUSES.has(agent.status || "");
+      Boolean(agent.turn_id || agent.run_id) && isAgentActive(agent.status);
+    const targetChatId = agent.chat_id || agent.thread_id;
     const isBusy = Boolean(interrupting[agent.thread_id]);
     const detailId = `cy-agent-detail-${agent.thread_id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 
@@ -137,9 +177,12 @@ export function AgentGroups({
               </span>
             )}
           </span>
-          <span className="cy-pill" data-tone={tone}>
-            {statusText}
-          </span>
+          {/* Per HANDOFF #4: active agents show ONLY their name + breathing dot by default */}
+          {(!isActiveGroup || isOpen) && (
+            <span className="cy-pill" data-tone={tone}>
+              {statusText}
+            </span>
+          )}
           <IconChevronDown size={14} className="cy-agent-chevron" />
         </button>
 
@@ -188,6 +231,14 @@ export function AgentGroups({
                     </span>
                   </span>
                 )}
+
+                {typeof agent.steps === "number" &&
+                  typeof agent.max_steps === "number" &&
+                  agent.max_steps > 0 && (
+                    <span className="cy-pill cy-tabular">
+                      {agent.steps} / {agent.max_steps}
+                    </span>
+                  )}
               </div>
 
               <div className="cy-agent-field">
@@ -226,7 +277,7 @@ export function AgentGroups({
               {agent.activity && agent.activity.trim() && (
                 <div className="cy-agent-activity-line">
                   <IconActivity size={12} />
-                  <span>{agent.activity}</span>
+                  <span>{translateStatus(agent.activity, t)}</span>
                 </div>
               )}
 
@@ -239,18 +290,31 @@ export function AgentGroups({
                 </div>
               )}
 
-              {canInterrupt && (
+              {(canInterrupt || (onOpenChat && targetChatId)) && (
                 <div className="cy-agent-actions">
-                  <button
-                    type="button"
-                    className="cy-btn cy-btn-danger cy-btn-sm"
-                    disabled={isBusy}
-                    tabIndex={groupVisible && isOpen ? 0 : -1}
-                    onClick={() => void handleInterrupt(agent)}
-                  >
-                    <IconStop size={12} />
-                    <span>{t("inspector.interruptAgent")}</span>
-                  </button>
+                  {onOpenChat && targetChatId && (
+                    <button
+                      type="button"
+                      className="cy-btn cy-btn-sm"
+                      tabIndex={groupVisible && isOpen ? 0 : -1}
+                      onClick={() => onOpenChat(targetChatId)}
+                    >
+                      <IconExternalLink size={12} />
+                      <span>{t("v1.taskOpenChat")}</span>
+                    </button>
+                  )}
+                  {canInterrupt && (
+                    <button
+                      type="button"
+                      className="cy-btn cy-btn-danger cy-btn-sm"
+                      disabled={isBusy}
+                      tabIndex={groupVisible && isOpen ? 0 : -1}
+                      onClick={() => void handleInterrupt(agent)}
+                    >
+                      <IconStop size={12} />
+                      <span>{t("inspector.interruptAgent")}</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -278,14 +342,14 @@ export function AgentGroups({
           <div className="cy-agent-group-header">
             <span className="cy-status-dot" data-tone="active" />
             <h3 className="cy-agent-group-title">
-              {t("inspector.agentsRunning")}
+              {t("v1.agentsActiveGroup")}
             </h3>
             <span className="cy-agent-group-count cy-tabular">
               {running.length}
             </span>
           </div>
           <div className="cy-agent-card-list">
-            {running.map((agent) => renderAgentCard(agent, true))}
+            {running.map((agent) => renderAgentCard(agent, true, true))}
           </div>
         </section>
       )}
@@ -308,7 +372,7 @@ export function AgentGroups({
               className="cy-agent-group-chevron"
             />
             <span className="cy-agent-group-title">
-              {t("inspector.agentsEnded")}
+              {t("v1.agentsFinishedGroup")}
             </span>
             <span className="cy-agent-group-count cy-tabular">
               {ended.length}
@@ -323,7 +387,9 @@ export function AgentGroups({
           >
             <div className="cy-accordion-inner">
               <div className="cy-agent-card-list cy-agent-card-list-ended">
-                {ended.map((agent) => renderAgentCard(agent, endedExpanded))}
+                {ended.map((agent) =>
+                  renderAgentCard(agent, endedExpanded, false)
+                )}
               </div>
             </div>
           </div>

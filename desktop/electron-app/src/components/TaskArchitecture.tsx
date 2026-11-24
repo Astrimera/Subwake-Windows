@@ -1,9 +1,11 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   AgentTask,
   CoordinatorAgent,
   NativeModel,
+  StatusTone,
   SvgDocumentRef,
+  V1TaskDetail,
 } from "../types/protocol";
 import { useI18n } from "../i18n";
 import {
@@ -17,12 +19,21 @@ import {
   statusTone,
 } from "../lib/format";
 import type { TaskPlanNode } from "../lib/format";
+import { hasDesktopBridge, makeRequestId } from "../lib/ipc";
+import { isV1RunActive } from "../lib/v1Adapters";
+import { v1Api } from "../lib/v1Client";
 import {
+  IconAlert,
   IconBot,
+  IconCheck,
   IconChevronDown,
+  IconExternalLink,
   IconFile,
   IconLayers,
+  IconRefresh,
+  IconSend,
   IconSvgFile,
+  IconTerminal,
 } from "./Icons";
 
 export interface TaskArchitectureProps {
@@ -34,6 +45,29 @@ export interface TaskArchitectureProps {
   wide: boolean;
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onOpenArtifact: (sessionId: string, path: string) => Promise<void>;
+  onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
+  onOpenV1File?: (fileId: string, name?: string) => void;
+  onFollowUpTask?: (taskId: string, text: string) => Promise<void>;
+  onReviewTask?: (taskId: string, expectedRunId: string, note: string) => Promise<void>;
+}
+
+function resolveTaskTone(state: string | undefined | null): StatusTone {
+  switch (state) {
+    case "review":
+      return "warn";
+    case "open":
+      return "active";
+    case "succeeded":
+    case "completed":
+    case "ready":
+      return "done";
+    case "failed":
+      return "error";
+    case "cancelled":
+      return "idle";
+    default:
+      return statusTone(state);
+  }
 }
 
 function translateStatus(
@@ -41,9 +75,24 @@ function translateStatus(
   t: (key: string) => string
 ): string {
   if (!value) return t("status.unknown");
+  if (value === "open") return t("v1.taskStateOpen");
+  if (value === "review") return t("v1.taskStateReview");
+  if (value === "succeeded") return t("status.completed");
+  if (value === "waiting_approval") return t("status.waiting_user");
+  if (value === "waiting_workers") return t("status.waiting_agents");
+  if (value === "needs_recovery") return t("v1.recoveryTitle");
   const key = `status.${value}`;
   const label = t(key);
   return label === key ? value : label;
+}
+
+function isV1TaskLike(task: AgentTask): boolean {
+  return Boolean(
+    task.target_chat_id ||
+      task.source_chat_id ||
+      task.active_run_id !== undefined ||
+      task.run_state !== undefined
+  );
 }
 
 export function TaskArchitecture({
@@ -55,10 +104,22 @@ export function TaskArchitecture({
   wide,
   onOpenSvg,
   onOpenArtifact,
+  onOpenChat,
+  onOpenV1File,
+  onFollowUpTask,
+  onReviewTask,
 }: TaskArchitectureProps) {
   const { t, locale } = useI18n();
   const [focusedId, setFocusedId] = useState<string | null>(null);
   const [openingPaths, setOpeningPaths] = useState<Record<string, boolean>>({});
+  const [detailsByTaskId, setDetailsByTaskId] = useState<Record<string, V1TaskDetail>>({});
+  const [detailLoadingIds, setDetailLoadingIds] = useState<Record<string, boolean>>({});
+  const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
+  const [followUpDrafts, setFollowUpDrafts] = useState<Record<string, string>>({});
+  const [followUpBusyIds, setFollowUpBusyIds] = useState<Record<string, boolean>>({});
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
+  const [reviewBusyIds, setReviewBusyIds] = useState<Record<string, boolean>>({});
+  const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
 
   useEffect(() => {
     setFocusedId(null);
@@ -72,7 +133,66 @@ export function TaskArchitecture({
 
   const listSeparator = locale === "zh-CN" ? "、" : ", ";
 
-  const handleOpenDeliverable = async (path: string) => {
+  const fetchTaskDetail = useCallback(async (taskId: string) => {
+    if (!hasDesktopBridge() || !window.codey?.v1Request) return;
+    setDetailLoadingIds((prev) => ({ ...prev, [taskId]: true }));
+    setDetailErrors((prev) => {
+      if (!prev[taskId]) return prev;
+      const next = { ...prev };
+      delete next[taskId];
+      return next;
+    });
+    try {
+      const detail = await v1Api.getTaskDetail(taskId);
+      setDetailsByTaskId((prev) => ({ ...prev, [taskId]: detail }));
+    } catch (err) {
+      setDetailErrors((prev) => ({
+        ...prev,
+        [taskId]: err instanceof Error ? err.message : String(err),
+      }));
+    } finally {
+      setDetailLoadingIds((prev) => {
+        const next = { ...prev };
+        delete next[taskId];
+        return next;
+      });
+    }
+  }, []);
+
+  const handleToggleTask = useCallback(
+    (identity: string, task: AgentTask) => {
+      const willOpen = focusedId !== identity;
+      setFocusedId(willOpen ? identity : null);
+      if (willOpen && isV1TaskLike(task)) {
+        void fetchTaskDetail(task.id);
+      }
+    },
+    [fetchTaskDetail, focusedId]
+  );
+
+  const handleOpenDeliverable = async (path: string, fileId?: string) => {
+    if (fileId) {
+      if (isSvgPath(path)) {
+        onOpenSvg({
+          file_id: fileId,
+          session_id: sessionId || undefined,
+          name: basename(path),
+          workspace_path: path,
+        });
+        return;
+      }
+      if (onOpenV1File) {
+        onOpenV1File(fileId, basename(path));
+        return;
+      }
+      try {
+        await v1Api.openFile(fileId, false);
+      } catch {
+        // ignore open errors
+      }
+      return;
+    }
+
     if (!sessionId) return;
     if (isSvgPath(path)) {
       onOpenSvg({ session_id: sessionId, path });
@@ -93,34 +213,123 @@ export function TaskArchitecture({
     }
   };
 
+  const handleSendFollowUp = useCallback(
+    async (task: AgentTask) => {
+      const text = (followUpDrafts[task.id] || "").trim();
+      if (!text || followUpBusyIds[task.id]) return;
+      setFollowUpBusyIds((prev) => ({ ...prev, [task.id]: true }));
+      setActionErrors((prev) => {
+        const next = { ...prev };
+        delete next[task.id];
+        return next;
+      });
+      try {
+        if (onFollowUpTask) {
+          await onFollowUpTask(task.id, text);
+        } else {
+          await v1Api.followUpTask(task.id, {
+            request_id: makeRequestId(),
+            input: { text, files: [] },
+          });
+        }
+        setFollowUpDrafts((prev) => ({ ...prev, [task.id]: "" }));
+        void fetchTaskDetail(task.id);
+      } catch (err) {
+        setActionErrors((prev) => ({
+          ...prev,
+          [task.id]: err instanceof Error ? err.message : String(err),
+        }));
+      } finally {
+        setFollowUpBusyIds((prev) => {
+          const next = { ...prev };
+          delete next[task.id];
+          return next;
+        });
+      }
+    },
+    [fetchTaskDetail, followUpBusyIds, followUpDrafts, onFollowUpTask]
+  );
+
+  const handleCompleteReview = useCallback(
+    async (task: AgentTask, expectedRunId: string) => {
+      if (!expectedRunId || reviewBusyIds[task.id]) return;
+      const note = (reviewNotes[task.id] || "").trim();
+      setReviewBusyIds((prev) => ({ ...prev, [task.id]: true }));
+      setActionErrors((prev) => {
+        const next = { ...prev };
+        delete next[task.id];
+        return next;
+      });
+      try {
+        if (onReviewTask) {
+          await onReviewTask(task.id, expectedRunId, note);
+        } else {
+          await v1Api.reviewTask(task.id, expectedRunId, note);
+        }
+        setReviewNotes((prev) => ({ ...prev, [task.id]: "" }));
+        void fetchTaskDetail(task.id);
+      } catch (err) {
+        setActionErrors((prev) => ({
+          ...prev,
+          [task.id]: err instanceof Error ? err.message : String(err),
+        }));
+      } finally {
+        setReviewBusyIds((prev) => {
+          const next = { ...prev };
+          delete next[task.id];
+          return next;
+        });
+      }
+    },
+    [fetchTaskDetail, onReviewTask, reviewBusyIds, reviewNotes]
+  );
+
   const renderTaskCard = (node: TaskPlanNode, planId: string) => {
     const { task, subagent, dependencyTitles } = node;
     const identity = `${planId}:${task.id}`;
     const isOpen = focusedId === identity;
-    const tone = statusTone(task.state);
-    const stateLabel = translateStatus(task.state, t);
+    const detail = detailsByTaskId[task.id];
+    const effectiveState = detail?.task.state ?? task.state;
+    const effectiveRunState = detail?.task.run_state ?? task.run_state ?? null;
+    const effectiveRunId = detail?.task.active_run_id ?? task.active_run_id ?? null;
+    const effectiveTargetChat = detail?.task.target_chat_id ?? task.target_chat_id ?? null;
+    const effectiveResultSeq = detail?.task.result_message_seq ?? task.result_message_seq ?? null;
+    const blockedDeps = detail?.task.blocked_dependencies ?? task.blocked_dependencies ?? 0;
+
+    const tone = resolveTaskTone(effectiveState);
+    const stateLabel = translateStatus(effectiveState, t);
     const detailId = `cy-task-detail-${identity.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 
     const summaryText = (task.result || task.instructions || "")
       .replace(/\s+/g, " ")
       .trim();
 
-    const matchedModel = subagent?.model
-      ? models.find((m) => m.id === subagent.model || m.model === subagent.model)
+    const effectiveModelId =
+      detail?.task.run_model_id || task.run_model_id || subagent?.model || "";
+    const matchedModel = effectiveModelId
+      ? models.find((m) => m.id === effectiveModelId || m.model === effectiveModelId)
       : undefined;
-    const modelLabel = subagent
-      ? resolveModelDisplayName(models, subagent.model) || t("inspector.notRecorded")
+    const modelLabel = effectiveModelId
+      ? resolveModelDisplayName(models, effectiveModelId) || effectiveModelId
       : "";
-    const effortValue = subagent
-      ? subagent.reasoningEffort ||
-        subagent.effort ||
-        matchedModel?.defaultReasoningEffort ||
-        ""
-      : "";
+    const effortValue =
+      detail?.task.run_effort ||
+      task.run_effort ||
+      subagent?.reasoningEffort ||
+      subagent?.effort ||
+      matchedModel?.defaultReasoningEffort ||
+      "";
     const subagentModelSummary = [modelLabel, effortValue]
       .filter(Boolean)
       .join(" · ");
-    const subagentTone = subagent ? statusTone(subagent.status) : "idle";
+    const subagentTone = subagent ? resolveTaskTone(subagent.status) : "idle";
+    const requiredCaps = task.required_capabilities || [];
+    const evidence = detail?.evidence;
+    const detailLoading = Boolean(detailLoadingIds[task.id]);
+    const detailError = detailErrors[task.id];
+    const actionError = actionErrors[task.id];
+    const isV1 = isV1TaskLike(task);
+    const canReview = effectiveState === "review" && Boolean(effectiveRunId);
 
     return (
       <article
@@ -135,7 +344,7 @@ export function TaskArchitecture({
           className="cy-task-trigger"
           aria-expanded={isOpen}
           aria-controls={detailId}
-          onClick={() => setFocusedId(isOpen ? null : identity)}
+          onClick={() => handleToggleTask(identity, task)}
         >
           <span className="cy-task-head">
             <span className="cy-status-dot" data-tone={tone} />
@@ -155,15 +364,31 @@ export function TaskArchitecture({
           <span className="cy-task-meta-row">
             <span
               className="cy-task-agent-badge"
-              data-subagent={subagent ? "true" : "false"}
+              data-subagent={subagent || subagentModelSummary ? "true" : "false"}
             >
               <IconBot size={11} />
               <span>
-                {subagent
+                {subagentModelSummary
                   ? t("inspector.subagentBadge", { model: subagentModelSummary })
                   : t("inspector.subagentNoModel")}
               </span>
             </span>
+
+            {effectiveRunState && (
+              <span
+                className="cy-pill"
+                data-tone={resolveTaskTone(effectiveRunState)}
+              >
+                {translateStatus(effectiveRunState, t)}
+              </span>
+            )}
+
+            {blockedDeps > 0 && (
+              <span className="cy-pill cy-task-blocked-pill" data-tone="warn">
+                <IconAlert size={10} />
+                <span>{t("v1.taskBlockedDeps", { count: blockedDeps })}</span>
+              </span>
+            )}
 
             {dependencyTitles.length > 0 && (
               <span className="cy-task-depends-pill">
@@ -173,6 +398,16 @@ export function TaskArchitecture({
               </span>
             )}
           </span>
+
+          {requiredCaps.length > 0 && (
+            <span className="cy-task-caps-row">
+              {requiredCaps.map((cap) => (
+                <span key={cap} className="cy-task-cap-tag cy-mono">
+                  {cap}
+                </span>
+              ))}
+            </span>
+          )}
         </button>
 
         <div
@@ -231,12 +466,13 @@ export function TaskArchitecture({
                   </span>
                   {subagent.activity && (
                     <span className="cy-task-subagent-activity">
-                      — {subagent.activity}
+                      — {translateStatus(subagent.activity, t)}
                     </span>
                   )}
                 </div>
               )}
 
+              {/* Legacy task.outputs deliverables */}
               {task.outputs && task.outputs.length > 0 && (
                 <div className="cy-task-field">
                   <div className="cy-field-label">
@@ -259,10 +495,12 @@ export function TaskArchitecture({
                             svg && "is-svg",
                             busy && "is-busy"
                           )}
-                          disabled={!sessionId || busy}
+                          disabled={(!sessionId && !output.file_id) || busy}
                           tabIndex={isOpen ? 0 : -1}
                           title={`${actionHint} · ${output.path}`}
-                          onClick={() => void handleOpenDeliverable(output.path)}
+                          onClick={() =>
+                            void handleOpenDeliverable(output.path, output.file_id)
+                          }
                         >
                           {svg ? (
                             <IconSvgFile size={13} />
@@ -281,6 +519,291 @@ export function TaskArchitecture({
                       );
                     })}
                   </div>
+                </div>
+              )}
+
+              {/* Rust v1 Task Evidence Panel */}
+              {isV1 && detailLoading && !detail && (
+                <div className="cy-task-evidence-loading">
+                  <IconRefresh size={12} className="cy-spin" />
+                  <span>{t("v1.taskReviewTitle")}</span>
+                </div>
+              )}
+
+              {detailError && (
+                <div className="cy-alert" role="alert">
+                  <span className="cy-alert-inline">
+                    <IconAlert size={13} />
+                    <span>{detailError}</span>
+                  </span>
+                </div>
+              )}
+
+              {evidence && (
+                <div className="cy-task-evidence">
+                  {evidence.command_results.length > 0 && (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">
+                        {t("v1.taskEvidenceCommands")}
+                      </div>
+                      <div className="cy-evidence-cmd-list">
+                        {evidence.command_results.map((cmd) => {
+                          const passed = cmd.exit_code === 0 && !cmd.error;
+                          const hasOutput = Boolean(
+                            cmd.stdout?.trim() || cmd.stderr?.trim() || cmd.error?.trim()
+                          );
+                          return (
+                            <div
+                              key={cmd.call_id}
+                              className={cn(
+                                "cy-evidence-cmd",
+                                passed ? "is-ok" : "is-fail"
+                              )}
+                            >
+                              <div className="cy-evidence-cmd-head">
+                                <IconTerminal size={12} />
+                                <span
+                                  className="cy-evidence-cmd-text cy-mono"
+                                  title={cmd.command}
+                                >
+                                  {cmd.command}
+                                </span>
+                                <span
+                                  className="cy-pill cy-tabular"
+                                  data-tone={
+                                    passed
+                                      ? "done"
+                                      : cmd.outcome_unknown
+                                        ? "warn"
+                                        : "error"
+                                  }
+                                >
+                                  {cmd.exit_code !== null && cmd.exit_code !== undefined
+                                    ? t("codex.exitCode", { code: cmd.exit_code })
+                                    : t("status.unknown")}
+                                </span>
+                              </div>
+                              {hasOutput && (
+                                <details className="cy-evidence-cmd-details">
+                                  <summary>{t("app.expand")}</summary>
+                                  <pre className="cy-evidence-cmd-output cy-mono">
+                                    {[
+                                      cmd.error ? `[error] ${cmd.error}` : "",
+                                      cmd.stdout || "",
+                                      cmd.stderr ? `[stderr]\n${cmd.stderr}` : "",
+                                    ]
+                                      .filter(Boolean)
+                                      .join("\n")}
+                                  </pre>
+                                </details>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {evidence.artifacts.length > 0 && (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">
+                        {t("v1.taskEvidenceArtifacts")}
+                      </div>
+                      <div className="cy-deliverable-list">
+                        {evidence.artifacts.map((art) => {
+                          const svg = isSvgPath(art.path);
+                          return (
+                            <button
+                              key={art.id}
+                              type="button"
+                              className={cn("cy-deliverable-chip", svg && "is-svg")}
+                              tabIndex={isOpen ? 0 : -1}
+                              title={`${art.path} (${art.sha256.slice(0, 10)})`}
+                              onClick={() =>
+                                void handleOpenDeliverable(art.path, art.id)
+                              }
+                            >
+                              {svg ? (
+                                <IconSvgFile size={13} />
+                              ) : (
+                                <IconFile size={13} />
+                              )}
+                              <span className="cy-deliverable-name">
+                                {basename(art.path)}
+                              </span>
+                              <span className="cy-deliverable-size cy-mono">
+                                {art.sha256.slice(0, 7)}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {evidence.prerequisites.length > 0 && (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">
+                        {t("v1.taskEvidencePrereqs")}
+                      </div>
+                      <div className="cy-evidence-prereqs">
+                        {evidence.prerequisites.map((pre) => (
+                          <span key={pre.id} className="cy-evidence-prereq-pill">
+                            <span
+                              className="cy-status-dot"
+                              data-tone={resolveTaskTone(pre.state)}
+                            />
+                            <span>{pre.title}</span>
+                            <span className="cy-evidence-prereq-state">
+                              {translateStatus(pre.state, t)}
+                            </span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {evidence.missing_checks.length > 0 && (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label cy-field-label-warn">
+                        {t("v1.taskMissingChecks")}
+                      </div>
+                      <pre className="cy-task-pre cy-task-pre-warn cy-mono">
+                        {evidence.missing_checks.join("\n")}
+                      </pre>
+                    </div>
+                  )}
+
+                  {evidence.missing_artifacts.length > 0 && (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label cy-field-label-warn">
+                        {t("v1.taskMissingArtifacts")}
+                      </div>
+                      <pre className="cy-task-pre cy-task-pre-warn cy-mono">
+                        {evidence.missing_artifacts.join("\n")}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* V1 Task Action Bar: Open Chat, Follow-Up, Review */}
+              {isV1 && (
+                <div className="cy-task-v1-actions">
+                  {actionError && (
+                    <div className="cy-alert" role="alert">
+                      <span className="cy-alert-inline">
+                        <IconAlert size={13} />
+                        <span>{actionError}</span>
+                      </span>
+                    </div>
+                  )}
+
+                  {onOpenChat && effectiveTargetChat && (
+                    <div className="cy-task-action-row">
+                      <button
+                        type="button"
+                        className="cy-btn cy-btn-sm"
+                        tabIndex={isOpen ? 0 : -1}
+                        onClick={() =>
+                          onOpenChat(
+                            effectiveTargetChat,
+                            effectiveResultSeq ?? undefined
+                          )
+                        }
+                      >
+                        <IconExternalLink size={12} />
+                        <span>{t("v1.taskOpenChat")}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="cy-icon-btn"
+                        tabIndex={isOpen ? 0 : -1}
+                        disabled={detailLoading}
+                        title={t("app.retry")}
+                        aria-label={t("app.retry")}
+                        onClick={() => void fetchTaskDetail(task.id)}
+                      >
+                        <IconRefresh
+                          size={12}
+                          className={cn(detailLoading && "cy-spin")}
+                        />
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Inline Follow-Up */}
+                  <form
+                    className="cy-task-inline-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void handleSendFollowUp(task);
+                    }}
+                  >
+                    <input
+                      type="text"
+                      className="cy-input cy-task-inline-input"
+                      tabIndex={isOpen ? 0 : -1}
+                      value={followUpDrafts[task.id] || ""}
+                      disabled={Boolean(followUpBusyIds[task.id])}
+                      placeholder={t("v1.taskFollowUpPlaceholder")}
+                      aria-label={t("v1.taskFollowUp")}
+                      onChange={(e) =>
+                        setFollowUpDrafts((prev) => ({
+                          ...prev,
+                          [task.id]: e.target.value,
+                        }))
+                      }
+                    />
+                    <button
+                      type="submit"
+                      className="cy-btn cy-btn-sm"
+                      tabIndex={isOpen ? 0 : -1}
+                      disabled={
+                        Boolean(followUpBusyIds[task.id]) ||
+                        !(followUpDrafts[task.id] || "").trim()
+                      }
+                    >
+                      <IconSend size={12} />
+                      <span>{t("v1.taskFollowUpSend")}</span>
+                    </button>
+                  </form>
+
+                  {/* Review Acceptance Bar (only when task is in review state) */}
+                  {canReview && effectiveRunId && (
+                    <form
+                      className="cy-task-inline-form cy-task-review-form"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void handleCompleteReview(task, effectiveRunId);
+                      }}
+                    >
+                      <input
+                        type="text"
+                        className="cy-input cy-task-inline-input"
+                        tabIndex={isOpen ? 0 : -1}
+                        value={reviewNotes[task.id] || ""}
+                        disabled={Boolean(reviewBusyIds[task.id])}
+                        placeholder={t("v1.taskReviewNotePlaceholder")}
+                        aria-label={t("v1.taskReviewTitle")}
+                        onChange={(e) =>
+                          setReviewNotes((prev) => ({
+                            ...prev,
+                            [task.id]: e.target.value,
+                          }))
+                        }
+                      />
+                      <button
+                        type="submit"
+                        className="cy-btn cy-btn-primary cy-btn-sm"
+                        tabIndex={isOpen ? 0 : -1}
+                        disabled={Boolean(reviewBusyIds[task.id])}
+                      >
+                        <IconCheck size={12} />
+                        <span>{t("v1.taskReviewComplete")}</span>
+                      </button>
+                    </form>
+                  )}
                 </div>
               )}
             </div>
@@ -361,8 +884,11 @@ export function TaskArchitecture({
                 const anyError = stepGroup.nodes.some(
                   (n) => n.task.state === "failed"
                 );
-                const anyActive = stepGroup.nodes.some((n) =>
-                  ACTIVE_AGENT_STATUSES.has(n.task.state)
+                const anyActive = stepGroup.nodes.some(
+                  (n) =>
+                    ACTIVE_AGENT_STATUSES.has(n.task.state) ||
+                    n.task.state === "open" ||
+                    isV1RunActive(n.task.run_state)
                 );
                 const stepTone = anyError
                   ? "error"

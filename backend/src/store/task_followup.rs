@@ -1,0 +1,153 @@
+use super::{
+    Store,
+    events::event,
+    requests::{Submission, insert_submission, set_model, steer},
+    require_chat,
+    runs::require_run,
+    tasks::{Task, require_task},
+};
+use crate::error::{Fault, Result};
+use crate::types::{Run, digest, nonempty, now};
+use serde_json::json;
+use sqlx::SqliteConnection;
+
+impl Store {
+    pub async fn continue_task(&self, id: &str, request: Submission) -> Result<Task> {
+        let mut tx = self.write().await?;
+        let task = require_task(&mut tx, id).await?;
+        continue_task(&mut tx, &task, request, true).await?;
+        self.commit(tx).await?;
+        self.task(id).await
+    }
+
+    pub async fn follow_up_task(
+        &self,
+        actor: Option<&Run>,
+        task_id: &str,
+        mut request: Submission,
+    ) -> Result<Run> {
+        nonempty(&request.request_id, 160, "request_id")?;
+        let key = if actor.is_some() {
+            format!("agent:{}", request.request_id)
+        } else {
+            format!("user:{}", request.request_id)
+        };
+        let hash = digest(&serde_json::to_vec(&request)?);
+        let mut tx = self.write().await?;
+        let task = require_task(&mut tx, task_id).await?;
+        if let Some(actor) = actor {
+            if task.source_chat_id != actor.chat_id {
+                return Err(Fault::invalid("only the delegating chat can follow up"));
+            }
+            if actor.task_id.is_some() && actor.task_id != task.parent_task_id {
+                return Err(Fault::invalid(
+                    "a delegated run can follow up on its own child tasks",
+                ));
+            }
+        }
+        let cached: Option<(String, String)> = sqlx::query_as(
+            "SELECT run_id,request_hash FROM task_followups WHERE task_id=? AND request_key=?",
+        )
+        .bind(task_id)
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((id, saved)) = cached {
+            if hash != saved {
+                return Err(Fault::conflict(
+                    "request_id already represents different follow-up input",
+                ));
+            }
+            return require_run(&mut tx, &id).await;
+        }
+        let current = task
+            .active_run_id
+            .as_deref()
+            .ok_or_else(|| Fault::conflict("task has no active run"))?;
+        let run = require_run(&mut tx, current).await?;
+        let user_authored = actor.is_none();
+        let selected = if run.terminal() {
+            request.max_steps = request.max_steps.or(Some(run.max_steps));
+            continue_task(&mut tx, &task, request, user_authored).await?
+        } else {
+            if request.max_steps.is_some() {
+                return Err(Fault::invalid("max_steps applies when starting a new run"));
+            }
+            if request.model_id.is_some() || request.effort.is_some() {
+                let model = request.model_id.as_deref().unwrap_or(&run.model_id);
+                set_model(&mut tx, &run, model, request.effort.as_deref()).await?;
+            }
+            steer(
+                &mut tx,
+                &run,
+                &request.request_id,
+                request.input,
+                user_authored,
+            )
+            .await?;
+            require_run(&mut tx, &run.id).await?
+        };
+        sqlx::query(
+            "INSERT INTO task_followups(task_id,request_key,request_hash,run_id) VALUES(?,?,?,?)",
+        )
+        .bind(task_id)
+        .bind(key)
+        .bind(hash)
+        .bind(&selected.id)
+        .execute(&mut *tx)
+        .await?;
+        self.commit(tx).await?;
+        Ok(selected)
+    }
+}
+
+async fn continue_task(
+    db: &mut SqliteConnection,
+    task: &Task,
+    request: Submission,
+    user_authored: bool,
+) -> Result<Run> {
+    let mut chat = require_chat(db, &task.target_chat_id).await?;
+    let current = task
+        .active_run_id
+        .as_deref()
+        .ok_or_else(|| Fault::conflict("task has no run"))?;
+    let old: Option<String> =
+        sqlx::query_scalar("SELECT id FROM runs WHERE chat_id=? AND request_key=?")
+            .bind(&chat.id)
+            .bind(&request.request_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    if old.is_none() && !require_run(db, current).await?.terminal() {
+        return Err(Fault::conflict("steer the active run instead"));
+    }
+    if old.is_none() && task.state == "completed" {
+        return Err(Fault::conflict(
+            "create a follow-up task for a completed task",
+        ));
+    }
+    if old.is_none() {
+        let prior = require_run(db, current).await?;
+        chat.settings.model_id = Some(prior.model_id);
+        chat.settings.effort = prior.effort;
+    }
+    let run = insert_submission(db, &chat, Some(&task.id), user_authored, request).await?;
+    if old.is_none() {
+        sqlx::query("UPDATE tasks SET state='open',active_run_id=?,result_message_seq=NULL,updated_at=? WHERE id=?")
+            .bind(&run.id)
+            .bind(now())
+            .bind(&task.id)
+            .execute(&mut *db)
+            .await?;
+        event(
+            db,
+            "task.continued",
+            Some(&task.source_chat_id),
+            Some(&run.id),
+            Some(&task.id),
+            json!({}),
+        )
+        .await?;
+    }
+    Ok(run)
+}

@@ -935,9 +935,450 @@
 .cy-models-form-actions {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
+  justify-content: space-between;
+  gap: 10px;
   padding-top: 4px;
+  flex-wrap: wrap;
+}
+
+.cy-models-form-actions-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.cy-probe-inline-btn {
+  border-color: var(--brand-mint-border);
+  color: var(--brand-mint);
+}
+.cy-probe-inline-btn:hover:not(:disabled) {
+  background: var(--brand-mint-dim);
+  border-color: var(--brand-mint);
+}
+
+.cy-field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cy-credential-pill {
+  height: 18px;
+  padding: 0 6px;
+  font-size: 10.5px;
+}
+
+.cy-v1-service-bound-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--fg-primary);
+  font-size: 12.5px;
+  flex-wrap: wrap;
+}
+.cy-v1-service-bound-note svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+.cy-v1-service-bound-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  flex: 1;
+}
+.cy-v1-service-bound-text .cy-mono {
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+  word-break: break-all;
+}
+
+.cy-rebind-checkbox {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 176, 65, 0.34);
+  background: var(--tone-warn-soft);
+  color: var(--tone-warn);
+}
+.cy-rebind-checkbox:hover {
+  color: var(--tone-warn);
+}
+
+/* Summary Settings Automatic Toggle */
+.cy-summary-auto-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+}
+
+.cy-summary-auto-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--fg-secondary);
+}
+.cy-summary-auto-label svg {
+  color: var(--brand-mint);
+  flex-shrink: 0;
+}
+
+/* Summary Modal Progress Strip */
+.cy-summary-progress-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.cy-summary-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 12px;
+}
+
+.cy-summary-progress-label {
+  color: var(--fg-secondary);
+}
+
+.cy-summary-progress-pct {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--brand-mint);
+}
+
+.cy-summary-progress-track {
+  position: relative;
+  height: 5px;
+  width: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--bg-main);
+  overflow: hidden;
+}
+
+.cy-summary-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--brand-mint);
+  transition: width var(--dur-base) var(--ease-out-expo);
+}
+.cy-summary-progress-fill[data-partial="true"] {
+  background: var(--tone-active);
+}
+
+/* Shared Model Services & Upstream Discovery */
+.cy-service-form {
+  background: var(--bg-main);
+}
+
+.cy-service-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cy-service-item {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+  transition: border-color var(--dur-fast) var(--ease-smooth),
+    background var(--dur-fast) var(--ease-smooth);
+}
+.cy-service-item:hover {
+  border-color: var(--border-subtle);
+}
+.cy-service-item.is-editing {
+  border-color: var(--accent-border);
+  background: var(--bg-elevated);
+}
+
+.cy-service-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cy-service-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cy-discover-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  animation: cy-fade-up var(--dur-base) var(--ease-out-expo);
+}
+
+.cy-discover-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cy-discover-search {
+  flex: 1;
+}
+
+.cy-discover-wire-select {
+  width: 164px;
+  flex-shrink: 0;
+}
+
+.cy-discover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.cy-discover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+  transition: border-color var(--dur-fast) var(--ease-smooth),
+    background var(--dur-fast) var(--ease-smooth);
+}
+.cy-discover-row:hover {
+  border-color: var(--border-subtle);
+  background: var(--bg-surface-hover);
+}
+
+.cy-discover-row-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+  color: var(--fg-primary);
+}
+.cy-discover-row-id > .cy-mono {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-discover-empty {
+  padding: 16px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+/* Per-Model Capability Probes & Manual Overrides Drawer */
+.is-active-cap-btn {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cy-cap-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  margin-top: 2px;
+}
+
+.cy-cap-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cy-cap-drawer-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+.cy-cap-drawer-title svg {
+  color: var(--brand-mint);
+}
+
+.cy-cap-loading {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 4px;
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.cy-cap-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.cy-cap-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+  min-width: 0;
+}
+
+.cy-cap-row-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+
+.cy-cap-feature-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--fg-primary);
+  white-space: nowrap;
+}
+
+.cy-cap-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 580;
+  white-space: nowrap;
+  border: 1px solid transparent;
+}
+
+/* 1. Manual Override On — Mint/Accent */
+.cy-cap-badge[data-cap-state="override-allow"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+/* 2. Manual Override Off — Muted Strikethrough */
+.cy-cap-badge[data-cap-state="override-deny"] {
+  color: var(--fg-muted);
+  background: var(--tone-idle-soft);
+  border-color: var(--border-subtle);
+  text-decoration: line-through;
+}
+
+/* 3. Verified — Emerald */
+.cy-cap-badge[data-cap-state="verified"] {
+  color: var(--tone-done);
+  background: var(--tone-done-soft);
+  border-color: var(--brand-mint-border);
+}
+
+/* 4. Probe Failed — Error */
+.cy-cap-badge[data-cap-state="failed"] {
+  color: var(--tone-error);
+  background: var(--tone-error-soft);
+  border-color: rgba(248, 113, 113, 0.34);
+}
+
+/* 5. Unverified — Neutral */
+.cy-cap-badge[data-cap-state="pending"] {
+  color: var(--tone-idle);
+  background: var(--tone-idle-soft);
+  border-color: var(--border-hairline);
+}
+
+.cy-cap-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cy-cap-ctrl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--fg-muted);
+  transition: background var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+.cy-cap-ctrl-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--fg-primary);
+}
+.cy-cap-ctrl-btn.is-allow {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.cy-cap-ctrl-btn.is-deny {
+  border-color: rgba(248, 113, 113, 0.36);
+  background: var(--tone-error-soft);
+  color: var(--tone-error);
+}
+
+.cy-cap-clear-btn {
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  border: 1px solid transparent;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+.cy-cap-clear-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1078,8 +1519,19 @@
 @media (max-width: 680px) {
   .cy-history-filter-row,
   .cy-models-form-grid,
-  .cy-models-loading-row {
+  .cy-models-loading-row,
+  .cy-cap-grid {
     grid-template-columns: 1fr;
+  }
+
+  .cy-service-top,
+  .cy-discover-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cy-discover-wire-select {
+    width: 100%;
   }
 
   .cy-chatgpt-card {

@@ -18,6 +18,12 @@ import type {
   ManagedAccount,
   NativeBackendStatus,
   NativeEventPayload,
+  V1Capabilities,
+  V1Event,
+  V1File,
+  V1FileContentResult,
+  V1HttpMethod,
+  V1StreamStatusPayload,
 } from "../types/protocol";
 
 function getBridge(): CodeyDesktopBridge {
@@ -330,4 +336,62 @@ export const desktopBridge = {
     getBridge().onAccountsUpdated
       ? getBridge().onAccountsUpdated!(listener)
       : () => {},
+  // CodeY Rust Backend v1 IPC
+  v1Request: <T = unknown>(
+    method: V1HttpMethod,
+    path: string,
+    body?: unknown,
+    options?: { requestId?: string; timeout?: number }
+  ): Promise<T> => {
+    const fn = getBridge().v1Request;
+    if (!fn) {
+      return Promise.reject(new Error("CodeY v1 backend bridge unavailable"));
+    }
+    return fn<T>(method, path, body, options);
+  },
+  v1Capabilities: (): Promise<V1Capabilities> =>
+    getBridge().v1Capabilities
+      ? getBridge().v1Capabilities!()
+      : Promise.resolve({ api_version: 1, features: [], mcp_versions: [] }),
+  v1FileContent: (fileId: string): Promise<V1FileContentResult> => {
+    const fn = getBridge().v1FileContent;
+    if (!fn) return Promise.reject(new Error("CodeY v1 file bridge unavailable"));
+    return fn(fileId);
+  },
+  v1OpenFile: (opts: {
+    fileId: string;
+    reveal?: boolean;
+    workspaceRoot?: string | null;
+  }): Promise<{ ok: boolean; revealed?: boolean; opened?: boolean; path?: string }> => {
+    const fn = getBridge().v1OpenFile;
+    if (!fn) return Promise.reject(new Error("CodeY v1 file open bridge unavailable"));
+    return fn(opts);
+  },
+  v1UploadLocalFile: (chatId: string, filePath: string): Promise<V1File> => {
+    const fn = getBridge().v1UploadLocalFile;
+    if (!fn) return Promise.reject(new Error("CodeY v1 upload bridge unavailable"));
+    return fn(chatId, filePath);
+  },
+  v1StreamStart: (afterSeq?: number): Promise<{ ok: boolean; cursor: number }> =>
+    getBridge().v1StreamStart
+      ? getBridge().v1StreamStart!(afterSeq)
+      : Promise.resolve({ ok: false, cursor: afterSeq || 0 }),
+  v1StreamStop: (): Promise<{ ok: boolean }> =>
+    getBridge().v1StreamStop ? getBridge().v1StreamStop!() : Promise.resolve({ ok: true }),
+  onV1Event: (listener: (event: V1Event) => void) =>
+    getBridge().onV1Event ? getBridge().onV1Event!(listener) : () => {},
+  onV1StreamStatus: (listener: (status: V1StreamStatusPayload) => void) =>
+    getBridge().onV1StreamStatus ? getBridge().onV1StreamStatus!(listener) : () => {},
+  v1StartMcpOAuth: (serverId: string): Promise<{ ok: boolean; expires_at?: number }> => {
+    const fn = getBridge().v1StartMcpOAuth;
+    if (!fn) return Promise.reject(new Error("MCP OAuth bridge unavailable"));
+    return fn(serverId);
+  },
+  pickSingleFile: (options?: {
+    title?: string;
+    filters?: Array<{ name: string; extensions: string[] }>;
+  }): Promise<{ canceled: boolean; path?: string; name?: string }> =>
+    getBridge().pickSingleFile
+      ? getBridge().pickSingleFile!(options)
+      : Promise.resolve({ canceled: true }),
 };

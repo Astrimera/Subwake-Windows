@@ -1,0 +1,240 @@
+mod attachments;
+mod chat;
+mod definitions;
+mod mcp_result;
+mod tasks;
+mod workspace;
+
+use crate::error::{Fault, Result};
+use crate::extensions::{McpSet, Skill, project, roles::RoleScope};
+use crate::provider::Definition;
+use crate::store::{PendingCall, Store, ToolAccess};
+use crate::types::{Chat, Decision, Run};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+pub struct Tools {
+    pub definitions: Vec<Definition>,
+    pub instructions: String,
+    pub unavailable: Vec<String>,
+    skills: Vec<Skill>,
+    mcp: McpSet,
+    root: Option<PathBuf>,
+}
+
+impl Tools {
+    pub async fn load(
+        store: &Store,
+        client: &reqwest::Client,
+        chat: &Chat,
+        mcp_access: Decision,
+        roles: &RoleScope,
+    ) -> Result<Self> {
+        let root = if chat.project_id.is_some() {
+            Some(store.workspace(chat).await?)
+        } else {
+            None
+        };
+        let mut catalog = store.catalog(&chat.settings).await?;
+        catalog
+            .servers
+            .retain(|entry| mcp_access != Decision::Deny && roles.allows_server(&entry.id));
+        if let Some(project_root) = root.clone() {
+            let (skills, _) = tokio::task::spawn_blocking(move || project::skills(&project_root))
+                .await
+                .map_err(Fault::internal)??;
+            catalog.skills.extend(skills);
+        }
+        let mut instructions = String::new();
+        for skill in &catalog.skills {
+            instructions.push_str(&format!(
+                "\n- {} [{}] {}",
+                skill.name, skill.id, skill.description
+            ));
+        }
+        for server in &catalog.servers {
+            instructions.push_str(&format!("\n- MCP {} [{}]", server.spec.name, server.id));
+        }
+        let mut mcp = McpSet::load(store, catalog.servers, client, root.as_deref()).await;
+        let mut definitions = definitions::builtins(
+            root.is_some(),
+            !catalog.skills.is_empty(),
+            !mcp.definitions.is_empty() || instructions.contains("\n- MCP "),
+        );
+        definitions.append(&mut mcp.definitions);
+        definitions.retain(|definition| {
+            let detail = mcp.approval_details(&definition.name, &Value::Null);
+            let alias = tool_alias(&detail);
+            roles.allows(
+                &definition.name,
+                alias.as_deref(),
+                detail["server_id"].as_str(),
+            )
+        });
+        let unavailable = std::mem::take(&mut mcp.unavailable);
+        Ok(Self {
+            definitions,
+            instructions,
+            unavailable,
+            skills: catalog.skills,
+            mcp,
+            root,
+        })
+    }
+
+    pub fn allowed(&self, call: &PendingCall) -> bool {
+        self.definitions
+            .iter()
+            .any(|tool| tool.name == call.call.name)
+    }
+
+    pub fn has_sessions(&self) -> bool {
+        self.mcp.has_sessions()
+    }
+
+    pub fn approval_details(&self, name: &str, args: &Value) -> Value {
+        self.mcp.approval_details(name, args)
+    }
+
+    pub fn access(&self, name: &str, args: &Value) -> ToolAccess {
+        match name {
+            "write_file" => ToolAccess::Write,
+            "run_command" => ToolAccess::Shell,
+            "read_skill" => ToolAccess::Skill,
+            name if name == "mcp_data" || self.mcp.contains(name) => {
+                let detail = self.approval_details(name, args);
+                ToolAccess::Mcp {
+                    alias: tool_alias(&detail),
+                    server_id: detail["server_id"].as_str().map(str::to_owned),
+                }
+            }
+            _ => ToolAccess::Ordinary,
+        }
+    }
+
+    pub async fn wait_target(
+        &self,
+        store: &Store,
+        chat: &Chat,
+        args: &Value,
+    ) -> Result<Option<String>> {
+        let task = tasks::allowed_task(store, chat, required(args, "task_id")?).await?;
+        if task.target_chat_id == chat.id {
+            return Err(Fault::invalid("cannot wait for this chat's own run"));
+        }
+        Ok((task.state == "open" && task.blocked_dependencies == 0).then_some(task.id))
+    }
+
+    pub async fn execute(
+        &mut self,
+        store: &Store,
+        chat: &Chat,
+        run: &Run,
+        call: &PendingCall,
+        args: Value,
+        writes: Arc<Mutex<()>>,
+    ) -> Result<Value> {
+        let name = call.call.name.as_str();
+        match name {
+            "list_models" => store.model_choices(&args).await,
+            "read_project_instructions" => {
+                let root = self
+                    .root
+                    .clone()
+                    .ok_or_else(|| Fault::invalid("select a project for instructions"))?;
+                let directory = args["directory"].as_str().map(str::to_owned);
+                let sections = tokio::task::spawn_blocking(move || {
+                    project::instructions(&root, directory.as_deref())
+                })
+                .await
+                .map_err(Fault::internal)??;
+                Ok(json!({"ok":true,"instructions":sections}))
+            }
+            "set_model" => {
+                let run = store
+                    .set_model(
+                        &run.id,
+                        required(&args, "model_id")?,
+                        args["effort"].as_str(),
+                    )
+                    .await?;
+                Ok(json!({"ok":true,"model_id":run.model_id,"effort":run.effort}))
+            }
+            "search_chats" => self.search(store, chat, &args).await,
+            "read_chat" => self.read_chat(store, chat, &args).await,
+            "delegate_task" | "spawn_agent" => {
+                tasks::delegate(store, run, &call.id, name == "spawn_agent", args).await
+            }
+            "list_tasks" => tasks::list(store, chat, &args).await,
+            "task_status" | "wait_for_task" => {
+                let task = tasks::allowed_task(store, chat, required(&args, "task_id")?).await?;
+                let progress = if task.blocked_dependencies > 0 {
+                    "blocked"
+                } else {
+                    &task.state
+                };
+                Ok(
+                    json!({"ok":true,"task":task,"progress":progress,"evidence":store.task_evidence(&task.id).await?}),
+                )
+            }
+            "review_task" => {
+                let task = store
+                    .review_task(
+                        required(&args, "task_id")?,
+                        required(&args, "expected_run_id")?,
+                        Some(&chat.id),
+                        required(&args, "note")?,
+                    )
+                    .await?;
+                Ok(json!({"ok":true,"task":task}))
+            }
+            "follow_up_task" => tasks::follow_up(store, run, &call.id, &args).await,
+            "read_attachment" | "read_task_artifact" => {
+                attachments::read(store, chat, name, &args).await
+            }
+            "read_skill" => {
+                let id = required(&args, "skill_id")?;
+                let skill = self
+                    .skills
+                    .iter()
+                    .find(|s| s.id == id)
+                    .ok_or_else(|| Fault::missing("enabled skill"))?
+                    .clone();
+                let path = args["path"].as_str().map(str::to_owned);
+                let text = tokio::task::spawn_blocking(move || skill.file(path.as_deref()))
+                    .await
+                    .map_err(Fault::internal)??;
+                Ok(json!({"ok":true,"text":text}))
+            }
+            "mcp_data" => {
+                let server = required(&args, "server_id")?;
+                let method = required(&args, "method")?;
+                let params = args.get("params").cloned().unwrap_or(json!({}));
+                let output = self.mcp.data(server, method, params).await?;
+                mcp_result::capture(store, run, output).await
+            }
+            tool if self.mcp.contains(tool) => {
+                let output = self.mcp.tool(tool, args).await?;
+                mcp_result::capture(store, run, output).await
+            }
+            _ => {
+                self.workspace_tool(store, chat, run, name, args, writes)
+                    .await
+            }
+        }
+    }
+}
+
+pub fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
+    args[key]
+        .as_str()
+        .ok_or_else(|| Fault::invalid(format!("{key} must be a string")))
+}
+
+fn tool_alias(detail: &Value) -> Option<String> {
+    let server = detail["server_name"].as_str()?;
+    let tool = detail["tool_name"].as_str()?;
+    Some(format!("mcp__{server}__{tool}"))
+}

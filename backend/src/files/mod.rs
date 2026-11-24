@@ -1,0 +1,67 @@
+mod blobs;
+mod context;
+mod guard;
+pub mod paths;
+mod svg;
+pub mod workspace;
+
+pub use blobs::{File, Upload};
+pub(crate) use svg::SAVE_REQUEST_LIMIT;
+
+use crate::error::{Fault, Result};
+use crate::store::Store;
+use serde_json::Value;
+use std::path::PathBuf;
+
+impl Store {
+    async fn svg_source(&self, file: &File) -> Result<(PathBuf, PathBuf)> {
+        if let Some(path) = file
+            .workspace_path
+            .as_ref()
+            .filter(|_| file.run_id.is_none())
+        {
+            let chat = self.chat(&file.chat_id).await?;
+            let root = self.workspace(&chat).await?;
+            let path = paths::existing(&root, path)?;
+            Ok((root, path))
+        } else {
+            Ok((self.root.clone(), self.blob_path(&file.id).join(&file.name)))
+        }
+    }
+
+    pub async fn read_svg(&self, id: &str, revision: Option<String>) -> Result<Value> {
+        let file = self.file(id).await?;
+        let (root, path) = self.svg_source(&file).await?;
+        let frozen =
+            (file.run_id.is_some() || file.workspace_path.is_none()).then_some(file.sha256);
+        tokio::task::spawn_blocking(move || {
+            svg::read(&root, &path, revision.as_deref(), frozen.as_deref())
+        })
+        .await
+        .map_err(Fault::internal)?
+        .map_err(|e| Fault::invalid(e.to_string()))
+    }
+
+    pub async fn save_svg(
+        &self,
+        id: &str,
+        revision: String,
+        text: String,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<Value> {
+        let file = self.file(id).await?;
+        if file.workspace_path.is_none() || file.run_id.is_some() {
+            return Err(Fault::conflict(
+                "register the workspace SVG to edit its live file",
+            ));
+        }
+        let (root, path) = self.svg_source(&file).await?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            svg::save(&root, &path, &revision, &text)
+        })
+        .await
+        .map_err(Fault::internal)?
+        .map_err(|e| Fault::invalid(e.to_string()))
+    }
+}

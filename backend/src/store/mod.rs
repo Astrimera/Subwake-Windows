@@ -1,0 +1,120 @@
+mod approvals;
+mod chats;
+mod effects;
+mod events;
+mod inputs;
+mod migrate;
+pub(crate) mod paging;
+mod permissions;
+mod recovery;
+#[cfg(test)]
+mod regressions;
+mod requests;
+mod runs;
+mod summaries;
+mod task_followup;
+mod task_review;
+mod tasks;
+
+use crate::error::{Fault, Result};
+use crate::types::now;
+use sqlx::{
+    Sqlite, SqliteConnection, SqlitePool, Transaction,
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify};
+
+pub use chats::{ChatChange, NewChat};
+pub use effects::{CallStart, PendingCall, ToolAccess};
+pub use migrate::VERSION as SCHEMA_VERSION;
+pub(crate) use permissions::scoped_settings;
+pub use requests::Submission;
+pub use summaries::{Summary, SummarySettings};
+pub use tasks::{Task, TaskSpec};
+
+pub(crate) async fn emit(
+    db: &mut SqliteConnection,
+    kind: &str,
+    data: serde_json::Value,
+) -> Result<()> {
+    events::event(db, kind, None, None, None, data).await?;
+    Ok(())
+}
+
+#[derive(Clone)]
+pub struct Store {
+    pub(crate) pool: SqlitePool,
+    pub root: PathBuf,
+    pub changed: Arc<Notify>,
+    oauth_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+}
+
+impl Store {
+    pub async fn open(root: PathBuf) -> Result<Self> {
+        let options = SqliteConnectOptions::new()
+            .filename(root.join("codey.sqlite3"))
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(6)
+            .connect_with(options)
+            .await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        migrate::upgrade(&mut tx).await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO chats(id,kind,title,settings,created_at,updated_at)
+                     VALUES('top','top','顶层 CodeY','{}',?,?)",
+        )
+        .bind(now())
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        std::fs::create_dir_all(root.join("files")).map_err(Fault::internal)?;
+        Ok(Self {
+            pool,
+            root,
+            changed: Arc::new(Notify::new()),
+            oauth_locks: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub async fn write(&self) -> Result<Transaction<'_, Sqlite>> {
+        Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+    }
+
+    pub(crate) async fn oauth_lock(&self, server: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.oauth_locks.lock().await;
+        if let Some(lock) = locks.get(server).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(server.into(), Arc::downgrade(&lock));
+        lock
+    }
+
+    pub async fn commit(&self, tx: Transaction<'_, Sqlite>) -> Result<()> {
+        tx.commit().await?;
+        self.changed.notify_waiters();
+        Ok(())
+    }
+}
+
+pub(crate) async fn require_chat(
+    db: &mut SqliteConnection,
+    id: &str,
+) -> Result<crate::types::Chat> {
+    sqlx::query_as("SELECT * FROM chats WHERE id=?")
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| Fault::missing("chat"))
+}
