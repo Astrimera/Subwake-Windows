@@ -1,0 +1,30 @@
+import React from "react";
+import ReactDOM from "react-dom/client";
+import "./styles/tokens.css";
+import "./styles/base.css";
+import "./styles/animations.css";
+import "./styles/shell.css";
+import "./styles/chat.css";
+import "./styles/inspector.css";
+import "./styles/svg-editor.css";
+import "./styles/modals.css";
+import "./styles/pages.css";
+import "./styles/codex-page.css";
+import "./styles/ecosystem.css";
+import "./styles/settings.css";
+import { I18nProvider } from "./i18n";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { App } from "./App";
+
+const rootEl = document.getElementById("root");
+if (rootEl) {
+  ReactDOM.createRoot(rootEl).render(
+    <React.StrictMode>
+      <I18nProvider>
+        <ErrorBoundary label="CodeY">
+          <App />
+        </ErrorBoundary>
+      </I18nProvider>
+    </React.StrictMode>
+  );
+}

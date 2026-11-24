@@ -100,6 +100,7 @@ async fn handle(runtime: &Arc<Supervisor>, request: Request) -> Response {
         let limit = match path.as_str() {
             "/custom-models/responses" => 128 * 1024 * 1024,
             "/api/coordinator/message" | "/api/history/send" => 64 * 1024 * 1024,
+            "/api/coordinator/svg/save" => crate::svg::SAVE_REQUEST_LIMIT,
             _ => 65536,
         };
         let body = match to_bytes(request.into_body(), limit)
@@ -337,6 +338,11 @@ async fn post(runtime: &Arc<Supervisor>, path: &str, body: &Value) -> Result<(St
         "/api/coordinator/media" | "/api/coordinator/open" => {
             coordinator(runtime)?
                 .media(body, path.ends_with("/open"))
+                .await?
+        }
+        "/api/coordinator/svg/read" | "/api/coordinator/svg/save" => {
+            coordinator(runtime)?
+                .svg(runtime, body, path.ends_with("/save"))
                 .await?
         }
         _ => return Ok((StatusCode::NOT_FOUND, json!({"error":"Unknown route"}))),

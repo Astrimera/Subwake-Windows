@@ -1,0 +1,368 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  LocalePreference,
+  ModelConnections,
+  ResolvedTheme,
+  StatusTone,
+  ThemePreference,
+  WindowStateInfo,
+} from "../types/protocol";
+import { useI18n } from "../i18n";
+import { cn } from "../lib/format";
+import {
+  CodeYMarkSmall,
+  IconActivity,
+  IconCheck,
+  IconCpu,
+  IconLanguages,
+  IconMoon,
+  IconSearch,
+  IconSidebarLeft,
+  IconSparkles,
+  IconSun,
+  IconWinMax,
+  IconWinMin,
+  IconWinRestore,
+  IconX,
+} from "./Icons";
+
+export interface TitleBarProps {
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  onOpenCommandPalette: () => void;
+  onOpenMonitor: () => void;
+  onOpenModels: () => void;
+  connections: ModelConnections | null;
+  themePref: ThemePreference;
+  resolvedTheme: ResolvedTheme;
+  onChangeTheme: (pref: ThemePreference) => void;
+  windowState: WindowStateInfo;
+  onWindowAction: (action: "minimize" | "maximize" | "close") => void;
+  backendStatus: string;
+}
+
+type PopoverKind = "lang" | "theme" | null;
+
+function resolveBackendDot(
+  status: string,
+  t: (key: string) => string
+): { tone: StatusTone; label: string } {
+  const normalized = (status || "").toLowerCase();
+  if (normalized === "running" || normalized === "connected") {
+    return { tone: "done", label: t("status.running") };
+  }
+  if (normalized === "ready") {
+    return { tone: "done", label: t("status.ready") };
+  }
+  if (normalized === "starting") {
+    return { tone: "active", label: t("app.backendStarting") };
+  }
+  if (normalized === "recovering") {
+    return { tone: "warn", label: t("status.recovering") };
+  }
+  if (normalized === "recovery_failed") {
+    return { tone: "error", label: t("status.recovery_failed") };
+  }
+  if (
+    normalized === "offline" ||
+    normalized === "disconnected" ||
+    normalized === "error" ||
+    normalized === "failed"
+  ) {
+    return { tone: "error", label: t("app.backendOffline") };
+  }
+  return { tone: "idle", label: t("status.unknown") };
+}
+
+export function TitleBar({
+  sidebarOpen,
+  onToggleSidebar,
+  onOpenCommandPalette,
+  onOpenMonitor,
+  onOpenModels,
+  connections,
+  themePref,
+  resolvedTheme,
+  onChangeTheme,
+  windowState,
+  onWindowAction,
+  backendStatus,
+}: TitleBarProps) {
+  const { preference: localePref, setPreference: setLocalePref, t } = useI18n();
+  const [openPopover, setOpenPopover] = useState<PopoverKind>(null);
+  const popoverHostRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!openPopover) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (popoverHostRef.current && !popoverHostRef.current.contains(e.target as Node)) {
+        setOpenPopover(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenPopover(null);
+      }
+    };
+    const onBlur = () => setOpenPopover(null);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [openPopover]);
+
+  const backendDot = useMemo(
+    () => resolveBackendDot(backendStatus, t),
+    [backendStatus, t]
+  );
+
+  const modelStatus = useMemo(() => {
+    if (!connections) {
+      return {
+        state: "loading" as const,
+        label: t("sidebar.modelsAndConnections"),
+      };
+    }
+    const prefCount = connections.preferenceModels?.length ?? 0;
+    const customCount = connections.models?.length ?? 0;
+    const subCount = (connections.chatgpt ? 1 : 0) + (connections.openai ? 1 : 0);
+    const count = prefCount > 0 ? prefCount : customCount + subCount;
+    const ready = (connections.ready ?? count > 0) && count > 0;
+    if (ready) {
+      return {
+        state: "connected" as const,
+        label: t("titlebar.modelsStatusConnected", { count }),
+      };
+    }
+    return {
+      state: "unconfigured" as const,
+      label: t("titlebar.modelsStatusUnconfigured"),
+    };
+  }, [connections, t]);
+
+  const commandPaletteFullLabel = t("titlebar.commandPalette");
+  const commandPaletteShortLabel = useMemo(
+    () => commandPaletteFullLabel.replace(/\s*\(Ctrl\+K\)\s*$/i, "").trim(),
+    [commandPaletteFullLabel]
+  );
+
+  const localeOptions: Array<{ value: LocalePreference; label: string }> = [
+    { value: "system", label: t("app.langSystem") },
+    { value: "zh-CN", label: t("app.langZh") },
+    { value: "en-US", label: t("app.langEn") },
+  ];
+
+  const themeOptions: Array<{
+    value: ThemePreference;
+    label: string;
+    icon: React.ReactNode;
+  }> = [
+    { value: "dark", label: t("app.themeDark"), icon: <IconMoon size={13} /> },
+    { value: "light", label: t("app.themeLight"), icon: <IconSun size={13} /> },
+    { value: "system", label: t("app.themeSystem"), icon: <IconSparkles size={13} /> },
+  ];
+
+  return (
+    <header className="cy-titlebar" role="banner">
+      {/* Left: Sidebar toggle + CodeY mark & live backend status */}
+      <div className="cy-tb-left">
+        <button
+          type="button"
+          className={cn("cy-tb-icon-btn", sidebarOpen && "is-active")}
+          onClick={onToggleSidebar}
+          title={t("titlebar.toggleSidebar")}
+          aria-label={t("titlebar.toggleSidebar")}
+          aria-pressed={sidebarOpen}
+        >
+          <IconSidebarLeft size={15} />
+        </button>
+
+        <div className="cy-tb-brand">
+          <CodeYMarkSmall size={17} className="cy-tb-brand-mark" />
+          <span className="cy-tb-wordmark">{t("app.name")}</span>
+          <span
+            className="cy-tb-backend-dot"
+            data-tone={backendDot.tone}
+            title={backendDot.label}
+            aria-label={backendDot.label}
+            role="status"
+          />
+        </div>
+      </div>
+
+      {/* Center: Command palette trigger pill */}
+      <div className="cy-tb-center">
+        <button
+          type="button"
+          className="cy-tb-cmd-pill"
+          onClick={onOpenCommandPalette}
+          title={commandPaletteFullLabel}
+          aria-label={commandPaletteFullLabel}
+        >
+          <IconSearch size={13} className="cy-tb-cmd-icon" />
+          <span className="cy-tb-cmd-label">{commandPaletteShortLabel}</span>
+          <kbd className="cy-kbd cy-tb-cmd-kbd">{t("app.shortcutHint")}</kbd>
+        </button>
+      </div>
+
+      {/* Right: Models status, Monitor, Language, Theme, Window controls */}
+      <div className="cy-tb-right">
+        <button
+          type="button"
+          className={cn(
+            "cy-tb-model-pill",
+            modelStatus.state === "connected" && "is-connected",
+            modelStatus.state === "unconfigured" && "is-unconfigured"
+          )}
+          onClick={onOpenModels}
+          title={t("sidebar.modelsAndConnections")}
+          aria-label={`${t("sidebar.modelsAndConnections")}: ${modelStatus.label}`}
+        >
+          {modelStatus.state === "loading" ? (
+            <IconCpu size={13} className="cy-tb-model-icon" />
+          ) : (
+            <span
+              className="cy-tb-model-dot"
+              data-tone={modelStatus.state === "connected" ? "done" : "warn"}
+              aria-hidden="true"
+            />
+          )}
+          <span className="cy-tb-model-text cy-tabular">{modelStatus.label}</span>
+        </button>
+
+        <button
+          type="button"
+          className="cy-tb-icon-btn"
+          onClick={onOpenMonitor}
+          title={t("titlebar.agentsMonitor")}
+          aria-label={t("titlebar.agentsMonitor")}
+        >
+          <IconActivity size={15} />
+        </button>
+
+        <div className="cy-tb-popover-host" ref={popoverHostRef}>
+          <div className="cy-tb-popover-wrap">
+            <button
+              type="button"
+              className={cn("cy-tb-icon-btn", openPopover === "lang" && "is-active")}
+              onClick={() => setOpenPopover((prev) => (prev === "lang" ? null : "lang"))}
+              title={t("titlebar.switchLanguage")}
+              aria-label={t("titlebar.switchLanguage")}
+              aria-haspopup="menu"
+              aria-expanded={openPopover === "lang"}
+            >
+              <IconLanguages size={15} />
+            </button>
+            {openPopover === "lang" && (
+              <div
+                className="cy-tb-popover"
+                role="menu"
+                aria-label={t("app.language")}
+              >
+                <div className="cy-tb-popover-heading">{t("app.language")}</div>
+                {localeOptions.map((opt) => {
+                  const selected = localePref === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      className={cn("cy-tb-popover-item", selected && "is-selected")}
+                      onClick={() => {
+                        setLocalePref(opt.value);
+                        setOpenPopover(null);
+                      }}
+                    >
+                      <span className="cy-tb-popover-label">{opt.label}</span>
+                      {selected && <IconCheck size={13} className="cy-tb-popover-check" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="cy-tb-popover-wrap">
+            <button
+              type="button"
+              className={cn("cy-tb-icon-btn", openPopover === "theme" && "is-active")}
+              onClick={() => setOpenPopover((prev) => (prev === "theme" ? null : "theme"))}
+              title={t("titlebar.switchTheme")}
+              aria-label={t("titlebar.switchTheme")}
+              aria-haspopup="menu"
+              aria-expanded={openPopover === "theme"}
+            >
+              {resolvedTheme === "dark" ? <IconMoon size={15} /> : <IconSun size={15} />}
+            </button>
+            {openPopover === "theme" && (
+              <div
+                className="cy-tb-popover"
+                role="menu"
+                aria-label={t("titlebar.switchTheme")}
+              >
+                <div className="cy-tb-popover-heading">{t("titlebar.switchTheme")}</div>
+                {themeOptions.map((opt) => {
+                  const selected = themePref === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      className={cn("cy-tb-popover-item", selected && "is-selected")}
+                      onClick={() => {
+                        onChangeTheme(opt.value);
+                        setOpenPopover(null);
+                      }}
+                    >
+                      <span className="cy-tb-popover-item-icon">{opt.icon}</span>
+                      <span className="cy-tb-popover-label">{opt.label}</span>
+                      {selected && <IconCheck size={13} className="cy-tb-popover-check" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+
+        <span className="cy-tb-divider" aria-hidden="true" />
+
+        <div className="cy-tb-win-controls">
+          <button
+            type="button"
+            className="cy-tb-win-btn"
+            onClick={() => onWindowAction("minimize")}
+            title={t("app.windowMinimize")}
+            aria-label={t("app.windowMinimize")}
+          >
+            <IconWinMin size={12} />
+          </button>
+          <button
+            type="button"
+            className="cy-tb-win-btn"
+            onClick={() => onWindowAction("maximize")}
+            title={windowState.maximized ? t("app.windowRestore") : t("app.windowMaximize")}
+            aria-label={windowState.maximized ? t("app.windowRestore") : t("app.windowMaximize")}
+          >
+            {windowState.maximized ? <IconWinRestore size={12} /> : <IconWinMax size={12} />}
+          </button>
+          <button
+            type="button"
+            className="cy-tb-win-btn cy-tb-win-close"
+            onClick={() => onWindowAction("close")}
+            title={t("app.windowClose")}
+            aria-label={t("app.windowClose")}
+          >
+            <IconX size={13} />
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+}

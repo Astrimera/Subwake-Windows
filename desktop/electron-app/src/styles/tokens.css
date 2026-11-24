@@ -1,0 +1,189 @@
+/* CodeY "Obsidian Mint / Alabaster Mint" Design System Tokens */
+
+:root {
+  /* Typography */
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, -apple-system, sans-serif;
+  --font-display: "Inter", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", Consolas, ui-monospace, monospace;
+
+  /* Geometry & Radii */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 9999px;
+
+  /* Layout dimensions */
+  --titlebar-h: 40px;
+  --sidebar-w: 268px;
+  --inspector-w: 356px;
+  --chat-max-w: 840px;
+  --ui-font-size: 13.5px;
+  --chat-font-size: 14px;
+  --chat-msg-gap: 18px;
+
+  /* Motion Choreography */
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --ease-smooth: cubic-bezier(0.4, 0, 0.2, 1);
+  --dur-fast: 140ms;
+  --dur-base: 220ms;
+  --dur-slow: 340ms;
+
+  /* Brand Accent Spectrum (derived from CodeY geometric mark #34E0A1) */
+  --brand-mint: #34e0a1;
+  --brand-mint-dim: rgba(52, 224, 161, 0.14);
+  --brand-mint-border: rgba(52, 224, 161, 0.32);
+  --prism-gradient: linear-gradient(135deg, #34e0a1 0%, #38bdf8 48%, #6375ff 100%);
+}
+
+/* Dark Theme: Obsidian Mint (Default) */
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  --bg-canvas: #0b0c10;
+  --bg-titlebar: #0e1015;
+  --bg-sidebar: #101218;
+  --bg-main: #13151c;
+  --bg-surface: #181b24;
+  --bg-surface-hover: #1f2330;
+  --bg-surface-active: #252a3a;
+  --bg-elevated: #1e222e;
+  --bg-glass: rgba(20, 23, 32, 0.78);
+  --bg-backdrop: rgba(6, 7, 11, 0.68);
+  --bg-code: #0e1016;
+  --bg-code-header: #151822;
+  --bg-user-bubble: #232838;
+  --fg-user-bubble: #f4f6fb;
+
+  --border-hairline: rgba(255, 255, 255, 0.068);
+  --border-subtle: rgba(255, 255, 255, 0.105);
+  --border-strong: rgba(255, 255, 255, 0.18);
+
+  --fg-primary: #f2f4f8;
+  --fg-secondary: #a1a7b8;
+  --fg-muted: #6c7386;
+  --fg-inverse: #0c0e13;
+
+  --accent: #6375ff;
+  --accent-hover: #7686ff;
+  --accent-soft: rgba(99, 117, 255, 0.15);
+  --accent-border: rgba(99, 117, 255, 0.36);
+
+  --tone-active: #5fa8ff;
+  --tone-active-soft: rgba(95, 168, 255, 0.14);
+  --tone-done: #34e0a1;
+  --tone-done-soft: rgba(52, 224, 161, 0.13);
+  --tone-warn: #f5b041;
+  --tone-warn-soft: rgba(245, 176, 65, 0.14);
+  --tone-error: #f87171;
+  --tone-error-soft: rgba(248, 113, 113, 0.14);
+  --tone-idle: #7b8296;
+  --tone-idle-soft: rgba(123, 130, 150, 0.14);
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-sm: 0 4px 14px -4px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.04);
+  --shadow-md: 0 12px 32px -8px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  --shadow-lg: 0 24px 64px -12px rgba(0, 0, 0, 0.78), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-glow-mint: 0 0 24px -4px rgba(52, 224, 161, 0.28);
+  --shadow-glow-accent: 0 0 0 3px rgba(99, 117, 255, 0.24);
+
+  /* Syntax Highlighting (Obsidian) */
+  --hl-kw: #c099ff;
+  --hl-str: #7ee787;
+  --hl-num: #f7b955;
+  --hl-cmt: #687085;
+  --hl-type: #79c0ff;
+  --hl-prop: #7dd3fc;
+  --hl-add: #4ade80;
+  --hl-del: #fb7185;
+  --hl-meta: #93c5fd;
+}
+
+/* Light Theme: Alabaster Mint */
+[data-theme="light"] {
+  color-scheme: light;
+
+  --brand-mint: #0ea66e;
+  --brand-mint-dim: rgba(14, 166, 110, 0.1);
+  --brand-mint-border: rgba(14, 166, 110, 0.28);
+
+  --bg-canvas: #f1f2f6;
+  --bg-titlebar: #ebedf2;
+  --bg-sidebar: #f4f5f8;
+  --bg-main: #fbfcfd;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #f2f4f9;
+  --bg-surface-active: #e9ecf5;
+  --bg-elevated: #ffffff;
+  --bg-glass: rgba(255, 255, 255, 0.84);
+  --bg-backdrop: rgba(16, 20, 32, 0.36);
+  --bg-code: #f5f7fb;
+  --bg-code-header: #ebeff6;
+  --bg-user-bubble: #181c28;
+  --fg-user-bubble: #f8f9fc;
+
+  --border-hairline: rgba(16, 22, 38, 0.075);
+  --border-subtle: rgba(16, 22, 38, 0.12);
+  --border-strong: rgba(16, 22, 38, 0.22);
+
+  --fg-primary: #141824;
+  --fg-secondary: #4e566b;
+  --fg-muted: #7f879c;
+  --fg-inverse: #ffffff;
+
+  --accent: #4555e6;
+  --accent-hover: #3746d4;
+  --accent-soft: rgba(69, 85, 230, 0.1);
+  --accent-border: rgba(69, 85, 230, 0.3);
+
+  --tone-active: #2563eb;
+  --tone-active-soft: rgba(37, 99, 235, 0.1);
+  --tone-done: #0ea66e;
+  --tone-done-soft: rgba(14, 166, 110, 0.11);
+  --tone-warn: #d97706;
+  --tone-warn-soft: rgba(217, 119, 6, 0.11);
+  --tone-error: #dc2626;
+  --tone-error-soft: rgba(220, 38, 38, 0.1);
+  --tone-idle: #64748b;
+  --tone-idle-soft: rgba(100, 116, 139, 0.11);
+
+  --shadow-xs: 0 1px 2px rgba(16, 22, 38, 0.06);
+  --shadow-sm: 0 4px 12px -4px rgba(16, 22, 38, 0.09), 0 0 0 1px rgba(16, 22, 38, 0.05);
+  --shadow-md: 0 12px 28px -8px rgba(16, 22, 38, 0.14), 0 0 0 1px rgba(16, 22, 38, 0.06);
+  --shadow-lg: 0 24px 56px -12px rgba(16, 22, 38, 0.22), 0 0 0 1px rgba(16, 22, 38, 0.08);
+  --shadow-glow-mint: 0 0 20px -4px rgba(14, 166, 110, 0.24);
+  --shadow-glow-accent: 0 0 0 3px rgba(69, 85, 230, 0.2);
+
+  /* Syntax Highlighting (Alabaster) */
+  --hl-kw: #7c3aed;
+  --hl-str: #0f766e;
+  --hl-num: #c2410c;
+  --hl-cmt: #7c8599;
+  --hl-type: #1d4ed8;
+  --hl-prop: #0369a1;
+  --hl-add: #15803d;
+  --hl-del: #be123c;
+  --hl-meta: #2563eb;
+}
+
+/* UI Font Scale & Message Density Presets */
+[data-scale="compact"] {
+  --ui-font-size: 12.5px;
+  --chat-font-size: 13px;
+}
+
+[data-scale="comfortable"] {
+  --ui-font-size: 14.5px;
+  --chat-font-size: 15px;
+}
+
+[data-density="compact"] {
+  --chat-msg-gap: 11px;
+}
+
+[data-density="relaxed"] {
+  --chat-msg-gap: 24px;
+}

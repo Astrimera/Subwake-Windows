@@ -1,0 +1,28 @@
+{
+  "name": "codey-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "CodeY Multi-Agent Desktop Workspace (Electron)",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "start": "electron .",
+    "test": "node --test tests"
+  },
+  "dependencies": {
+    "dompurify": "3.4.17",
+    "marked": "17.0.6",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.19",
+    "@types/react": "^18.3.31",
+    "@types/react-dom": "^18.3.7",
+    "electron": "45.2.1",
+    "typescript": "5.9.3",
+    "vite": "6.4.3"
+  }
+}

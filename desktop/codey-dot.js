@@ -530,6 +530,7 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
     const h = React.createElement;
     const Button = nativeRequire("ygO2").$;
     const Dialog = nativeRequire("JNtf").lG;
+    const SvgEditor = globalThis.CodeYSvgEditor?.create(React, api);
     // Load the same chunk group as the native CodexComposerAdapter. The
     // workspace may be the first page to need the composer on a cold start.
     const composerChunks = [
@@ -953,6 +954,7 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
       const workspace = target.kind === "project" && target.cwd ? target.cwd : looseWorkspace;
       const draftProjectId = target.kind === "project" ? target.projectId || null : null;
       const [artifact, setArtifact] = React.useState(null);
+      const [svgDocument, setSvgDocument] = React.useState(null);
       // null until the user picks a tab: then the panel follows what the session actually has.
       const [chosenTab, setPanelTab] = React.useState(null);
       const [pollError, setPollError] = React.useState("");
@@ -969,8 +971,8 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
       const workers = (view?.agents || []).filter((agent) => agent.thread_id !== rootId);
 
       React.useEffect(() => {
-        if (view && !dialog && artifact === null) return watchReadReceipt(session);
-      }, [view?.selected, session?.message_sequence, session?.last_read_sequence, dialog, artifact]);
+        if (view && !dialog && artifact === null && svgDocument === null) return watchReadReceipt(session);
+      }, [view?.selected, session?.message_sequence, session?.last_read_sequence, dialog, artifact, svgDocument]);
 
       React.useEffect(() => {
         let active = true;
@@ -1053,7 +1055,8 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
       function renderMessageContent(message, text = message.text) {
         return h(React.Fragment, { key: message.id },
           h(nativeRequire("B8Ce").J, { text: messageDisplayText(text), markdown: message.role !== "user" }),
-          h(MessageFiles, { sessionId: selected, message, operation: api, onPreview: setArtifact }));
+          h(MessageFiles, { sessionId: selected, message, operation: api, onPreview: setArtifact,
+            onSvg: SvgEditor ? setSvgDocument : undefined }));
       }
       function renderConversationMessage(message, text) {
         if (message.id === waitingId) return h(WaitingReply, { label: activity });
@@ -1088,6 +1091,10 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
         !connections || connections.openai || connections.models.some((entry) => entry.id === model.id));
       const plans = taskArchitecture(tasks, view?.agents || [], models, rootId);
       const openOutput = async (output) => {
+        if (SvgEditor && /\.svg$/i.test(output.path)) {
+          setSvgDocument({ session_id: selected, path: output.path });
+          return;
+        }
         try { const value = await operation("/api/coordinator/artifact?session=" + encodeURIComponent(selected) + "&path=" + encodeURIComponent(output.path)); if (!value.opened) setArtifact(value); }
         catch (_) { }
       };
@@ -1143,20 +1150,22 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
         h(Dialog, { open: dialog === "models", onOpenChange: (open) => { if (!open) setDialog(null); }, size: "large", showDialogClose: true },
           dialog === "models" && h("div", { className: "cy-dialog-scroll p-6", "data-codey-models-dialog": true },
             globalThis.CodeYCustomModels.render(nativeRequire))),
+        svgDocument && SvgEditor && h(SvgEditor, { key: JSON.stringify(svgDocument),
+          document: svgDocument, onClose: () => setSvgDocument(null) }),
         h(Dialog, { open: artifact !== null, onOpenChange: (open) => { if (!open) setArtifact(null); }, showDialogClose: true },
           h("div", { className: "p-6" }, h("h2", { className: "mb-4 font-semibold" }, artifact?.name || (artifact?.path && pathName(artifact.path))),
             artifact?.image_url ? h("img", { src: artifact.image_url, alt: artifact.name || "图片", style: { maxHeight: "75vh", maxWidth: "100%", objectFit: "contain" } }) :
               h("pre", { className: "cy-dialog-scroll whitespace-pre-wrap text-xs", style: { maxHeight: "min(65vh, calc(100vh - 200px))" } }, artifact?.text))));
     }
 
-    function MessageFiles({ sessionId, message, operation, onPreview }) {
+    function MessageFiles({ sessionId, message, operation, onPreview, onSvg }) {
       // An empty wrapper would still add its top margin and push the text off-centre in the bubble.
       if (!message?.attachments?.length) return null;
       return h("div", { className: "mt-2 flex flex-col gap-2" }, message.attachments.map((attachment) =>
-        h(Attachment, { key: attachment.index, attachment, sessionId, messageId: message.id, operation, onPreview })));
+        h(Attachment, { key: attachment.index, attachment, sessionId, messageId: message.id, operation, onPreview, onSvg })));
     }
 
-    function Attachment({ attachment, sessionId, messageId, operation, onPreview }) {
+    function Attachment({ attachment, sessionId, messageId, operation, onPreview, onSvg }) {
       const [media, setMedia] = React.useState(null);
       const [failure, setFailure] = React.useState("");
       const host = React.useRef(null);
@@ -1181,8 +1190,10 @@ globalThis.CodeYDot = globalThis.CodeYDot || (() => {
         media?.image_url && h("button", { type: "button", onClick: () => onPreview(media), "aria-label": "放大 " + attachment.name },
           h("img", { src: media.image_url, alt: attachment.name, style: { display: "block", maxWidth: "100%", maxHeight: 280, objectFit: "contain", borderRadius: 6 } })),
         attachment.kind === "image" && !media && !failure && h("div", { className: "p-3 text-xs text-secondary" }, "图片加载中…"),
-        button(attachment.name, () => operation("/api/coordinator/open", body).catch((error) => setFailure(error.message)),
-          { className: "max-w-full truncate", title: "打开文件" }),
+        button(attachment.name, () => {
+          if (attachment.kind === "svg" && onSvg) onSvg(body);
+          else operation("/api/coordinator/open", body).catch((error) => setFailure(error.message));
+        }, { className: "max-w-full truncate", title: attachment.kind === "svg" ? "浏览 SVG" : "打开文件" }),
         failure && h("p", { className: "text-xs text-secondary", role: "status" }, failure));
     }
 

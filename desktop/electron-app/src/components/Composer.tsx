@@ -1,0 +1,2460 @@
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useI18n } from "../i18n";
+import {
+  basename,
+  cn,
+  formatBytes,
+  modelEfforts,
+  normalizePath,
+  resolveModelDisplayName,
+} from "../lib/format";
+import { desktopBridge, hasDesktopBridge, makeRequestId, nativeRpc } from "../lib/ipc";
+import type {
+  ComposerAttachment,
+  LocalProject,
+  ModelConnections,
+  NativeFuzzyFileMatch,
+  NativeModel,
+  NewChatTarget,
+  PermissionSelection,
+  TaskIntensity,
+} from "../types/protocol";
+import {
+  IconBot,
+  IconChat,
+  IconCheck,
+  IconChevronDown,
+  IconCpu,
+  IconFile,
+  IconFileCode,
+  IconFolder,
+  IconFolderPlus,
+  IconGauge,
+  IconImage,
+  IconMic,
+  IconMicOff,
+  IconPaperclip,
+  IconPuzzle,
+  IconRefresh,
+  IconSearch,
+  IconSend,
+  IconShield,
+  IconSparkles,
+  IconStop,
+  IconX,
+  IconZap,
+} from "./Icons";
+
+export interface ComposerInstalledPlugin {
+  id: string;
+  name: string;
+  displayName?: string;
+}
+
+export interface ComposerPrefill {
+  text: string;
+  nonce: number;
+}
+
+export interface ComposerProps {
+  mode: "coordinator" | "history" | "codex";
+  draftKey: string;
+  disabled?: boolean;
+  sending?: boolean;
+  connections: ModelConnections | null;
+  models: NativeModel[];
+  selectedModel: string;
+  selectedEffort: string;
+  taskIntensity: TaskIntensity;
+  permissions: PermissionSelection;
+  newChatTarget?: NewChatTarget | null;
+  showNewChatBanner?: boolean;
+  projects?: LocalProject[];
+  onChangeNewChatTarget?: (target: NewChatTarget) => void;
+  onPickNewChatProject?: () => Promise<void> | void;
+  workspaceLabel?: string;
+  workspaceRoot?: string;
+  installedPlugins?: ComposerInstalledPlugin[];
+  placeholderOverride?: string;
+  isRunning?: boolean;
+  prefill?: ComposerPrefill | null;
+  onConsumePrefill?: () => void;
+  onInterrupt?: () => void;
+  onChangeModel: (model: string) => void;
+  onChangeEffort: (effort: string) => void;
+  onChangeIntensity?: (intensity: TaskIntensity) => void;
+  onChangePermissions?: (perm: PermissionSelection) => void;
+  onOpenModels?: () => void;
+  onSubmit: (payload: {
+    text: string;
+    attachments: ComposerAttachment[];
+    input: Array<Record<string, unknown>>;
+  }) => Promise<void>;
+}
+
+type PopoverKind = "model" | "effort" | "intensity" | "permissions" | "target" | null;
+
+interface MentionTrigger {
+  start: number;
+  end: number;
+  query: string;
+}
+
+interface MentionedFileEntry {
+  name: string;
+  path: string;
+  relativePath: string;
+}
+
+interface SpeechRecognitionAlternativeLike {
+  readonly transcript: string;
+  readonly confidence: number;
+}
+
+interface SpeechRecognitionResultLike {
+  readonly isFinal: boolean;
+  readonly length: number;
+  readonly [index: number]: SpeechRecognitionAlternativeLike;
+}
+
+interface SpeechRecognitionResultListLike {
+  readonly length: number;
+  readonly [index: number]: SpeechRecognitionResultLike;
+}
+
+interface SpeechRecognitionEventLike extends Event {
+  readonly resultIndex: number;
+  readonly results: SpeechRecognitionResultListLike;
+}
+
+interface SpeechRecognitionErrorEventLike extends Event {
+  readonly error: string;
+  readonly message?: string;
+}
+
+interface SpeechRecognitionLike extends EventTarget {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onstart: ((this: SpeechRecognitionLike, ev: Event) => void) | null;
+  onend: ((this: SpeechRecognitionLike, ev: Event) => void) | null;
+  onerror: ((this: SpeechRecognitionLike, ev: SpeechRecognitionErrorEventLike) => void) | null;
+  onresult: ((this: SpeechRecognitionLike, ev: SpeechRecognitionEventLike) => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
+
+const DRAFT_PREFIX = "codey-draft:";
+const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
+const CODE_EXT_RE =
+  /\.(tsx?|jsx?|mjs|cjs|rs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|css|scss|less|html?|vue|svelte|json|toml|ya?ml|sql|sh|ps1|bat|md|mdx)$/i;
+const CJK_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
+const MENTION_DEBOUNCE_MS = 140;
+const MENTION_LIMIT = 8;
+const MENTION_CANCEL_TOKEN = "composer-mention";
+
+const CANONICAL_EFFORTS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+];
+
+const INTENSITY_LEVELS: Array<{
+  value: TaskIntensity;
+  bars: number;
+  labelKey: string;
+  descKey: string;
+}> = [
+  { value: "light", bars: 1, labelKey: "intensity.light", descKey: "intensity.lightDesc" },
+  { value: "basic", bars: 2, labelKey: "intensity.basic", descKey: "intensity.basicDesc" },
+  { value: "standard", bars: 3, labelKey: "intensity.standard", descKey: "intensity.standardDesc" },
+  { value: "deep", bars: 4, labelKey: "intensity.deep", descKey: "intensity.deepDesc" },
+  { value: "very_high", bars: 5, labelKey: "intensity.very_high", descKey: "intensity.very_highDesc" },
+  { value: "extreme", bars: 6, labelKey: "intensity.extreme", descKey: "intensity.extremeDesc" },
+];
+
+const SANDBOX_MODES: Array<{
+  value: PermissionSelection["sandboxMode"];
+  labelKey: string;
+}> = [
+  { value: "readOnly", labelKey: "chat.permReadOnly" },
+  { value: "workspaceWrite", labelKey: "chat.permWorkspaceWrite" },
+  { value: "dangerFullAccess", labelKey: "chat.permFullAccess" },
+];
+
+const APPROVAL_POLICIES: Array<{
+  value: PermissionSelection["approvalPolicy"];
+  labelKey: string;
+}> = [
+  { value: "untrusted", labelKey: "chat.approvalUntrusted" },
+  { value: "on-request", labelKey: "chat.approvalOnRequest" },
+  { value: "never", labelKey: "chat.approvalNever" },
+];
+
+const APPROVAL_REVIEWERS: Array<{
+  value: NonNullable<PermissionSelection["approvalsReviewer"]>;
+  labelKey: string;
+}> = [
+  { value: "user", labelKey: "chat.reviewerUser" },
+  { value: "guardian_subagent", labelKey: "chat.reviewerGuardian" },
+  { value: "auto_review", labelKey: "chat.reviewerAuto" },
+];
+
+const SERVICE_TIERS: Array<{
+  value: "" | "fast" | "flex";
+  labelKey: string;
+}> = [
+  { value: "", labelKey: "chat.serviceTierDefault" },
+  { value: "fast", labelKey: "chat.serviceTierFast" },
+  { value: "flex", labelKey: "chat.serviceTierFlex" },
+];
+
+interface UnifiedModelOption {
+  id: string;
+  label: string;
+  sublabel: string;
+  source: "api" | "openai";
+  efforts: string[];
+  defaultEffort?: string | null;
+}
+
+function readDraft(key: string): string {
+  try {
+    return localStorage.getItem(DRAFT_PREFIX + key) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeDraft(key: string, value: string): void {
+  try {
+    if (value) {
+      localStorage.setItem(DRAFT_PREFIX + key, value);
+    } else {
+      localStorage.removeItem(DRAFT_PREFIX + key);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        resolve(reader.result);
+      } else {
+        reject(new Error("Could not read image data"));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error("Failed to read file"));
+    reader.readAsDataURL(file);
+  });
+}
+
+function isImageFile(file: File): boolean {
+  return file.type.startsWith("image/") || IMAGE_EXT_RE.test(file.name);
+}
+
+function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
+  if (typeof window === "undefined") return null;
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionConstructor;
+    webkitSpeechRecognition?: SpeechRecognitionConstructor;
+  };
+  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+}
+
+function appendTranscript(base: string, addition: string): string {
+  const clean = addition.trim();
+  if (!clean) return base;
+  if (!base) return clean;
+  if (/[\s\n]$/.test(base)) return `${base}${clean}`;
+  const lastChar = base.charAt(base.length - 1);
+  const firstChar = clean.charAt(0);
+  if (CJK_RE.test(lastChar) && CJK_RE.test(firstChar)) {
+    return `${base}${clean}`;
+  }
+  return `${base} ${clean}`;
+}
+
+function mergePrefillText(current: string, incoming: string): string {
+  if (!current.trim()) {
+    return incoming;
+  }
+  const cleanCurrent = current.replace(/\n+$/, "");
+  const cleanIncoming = incoming.replace(/^\n+/, "");
+  if (cleanIncoming.startsWith("> ") && !cleanCurrent.trimStart().startsWith("> ")) {
+    return `${cleanIncoming.replace(/\n+$/, "")}\n\n${cleanCurrent.replace(/^\n+/, "")}`;
+  }
+  return `${cleanCurrent}\n\n${cleanIncoming}`;
+}
+
+function detectMentionAtCursor(value: string, cursor: number): MentionTrigger | null {
+  if (cursor <= 0 || cursor > value.length) return null;
+  const before = value.slice(0, cursor);
+  const match = /(?:^|\s)@([^\s@]+)$/.exec(before);
+  if (!match) return null;
+  const query = match[1];
+  if (!query) return null;
+  const atIndex = cursor - query.length - 1;
+  if (atIndex < 0 || value.charAt(atIndex) !== "@") return null;
+  return {
+    start: atIndex,
+    end: cursor,
+    query,
+  };
+}
+
+function isAbsoluteFilePath(p: string): boolean {
+  return /^(?:[a-zA-Z]:[\\/]|\/|\\\\)/.test(p);
+}
+
+function normalizeMentionPaths(
+  match: NativeFuzzyFileMatch,
+  fallbackRoot?: string
+): { relativePath: string; resolvedPath: string; indicesUsable: boolean } {
+  const rawPath = (match.path || "").trim();
+  const root = (match.root || fallbackRoot || "").trim();
+  const normalizedRoot = root.replace(/[\\/]+$/, "").replace(/\\/g, "/");
+  let normalizedPath = rawPath.replace(/\\/g, "/");
+  let strippedPrefix = false;
+
+  if (normalizedRoot && normalizedPath.toLowerCase().startsWith(normalizedRoot.toLowerCase() + "/")) {
+    normalizedPath = normalizedPath.slice(normalizedRoot.length + 1);
+    strippedPrefix = true;
+  }
+
+  const relativePath = normalizedPath.replace(/^\.\//, "") || match.file_name || rawPath;
+  let resolvedPath = rawPath || relativePath;
+  if (root && !isAbsoluteFilePath(resolvedPath)) {
+    const sep = root.includes("\\") ? "\\" : "/";
+    const cleanRoot = root.replace(/[\\/]+$/, "");
+    const cleanRel = relativePath.replace(/^[\\/]+/, "").replace(/\//g, sep);
+    resolvedPath = `${cleanRoot}${sep}${cleanRel}`;
+  }
+
+  return {
+    relativePath,
+    resolvedPath,
+    indicesUsable: !strippedPrefix && normalizedPath === rawPath.replace(/\\/g, "/"),
+  };
+}
+
+function renderHighlightedPath(
+  displayPath: string,
+  indices: number[] | null | undefined,
+  usable: boolean
+): React.ReactNode {
+  if (!usable || !indices || indices.length === 0) {
+    return displayPath;
+  }
+  const chars = Array.from(displayPath);
+  const hitSet = new Set<number>();
+  for (const idx of indices) {
+    if (idx >= 0 && idx < chars.length) {
+      hitSet.add(idx);
+    }
+  }
+  if (hitSet.size === 0) return displayPath;
+
+  const nodes: React.ReactNode[] = [];
+  let buffer = "";
+  let inHit = false;
+  let segmentKey = 0;
+
+  for (let i = 0; i < chars.length; i += 1) {
+    const isHit = hitSet.has(i);
+    if (isHit !== inHit) {
+      if (buffer) {
+        nodes.push(
+          inHit ? (
+            <mark key={segmentKey++} className="cy-mention-highlight">
+              {buffer}
+            </mark>
+          ) : (
+            <React.Fragment key={segmentKey++}>{buffer}</React.Fragment>
+          )
+        );
+      }
+      buffer = chars[i];
+      inHit = isHit;
+    } else {
+      buffer += chars[i];
+    }
+  }
+  if (buffer) {
+    nodes.push(
+      inHit ? (
+        <mark key={segmentKey++} className="cy-mention-highlight">
+          {buffer}
+        </mark>
+      ) : (
+        <React.Fragment key={segmentKey++}>{buffer}</React.Fragment>
+      )
+    );
+  }
+  return nodes;
+}
+
+export function Composer({
+  mode,
+  draftKey,
+  disabled = false,
+  sending = false,
+  connections,
+  models,
+  selectedModel,
+  selectedEffort,
+  taskIntensity,
+  permissions,
+  newChatTarget,
+  showNewChatBanner = false,
+  projects,
+  onChangeNewChatTarget,
+  onPickNewChatProject,
+  workspaceLabel,
+  workspaceRoot,
+  installedPlugins,
+  placeholderOverride,
+  isRunning = false,
+  prefill,
+  onConsumePrefill,
+  onInterrupt,
+  onChangeModel,
+  onChangeEffort,
+  onChangeIntensity,
+  onChangePermissions,
+  onOpenModels,
+  onSubmit,
+}: ComposerProps) {
+  const { t, locale } = useI18n();
+  const [text, setText] = useState<string>(() => readDraft(draftKey));
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
+  const [targetSearch, setTargetSearch] = useState("");
+  const [focused, setFocused] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [localSending, setLocalSending] = useState(false);
+
+  // @file mention autocomplete state
+  const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
+  const [mentionDismissedKey, setMentionDismissedKey] = useState<string | null>(null);
+  const [mentionMatches, setMentionMatches] = useState<NativeFuzzyFileMatch[]>([]);
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const [mentionHasResult, setMentionHasResult] = useState(false);
+  const [mentionOffline, setMentionOffline] = useState(false);
+  const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
+
+  // Voice dictation state
+  const voiceSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
+  const [isListening, setIsListening] = useState(false);
+  const [interimTranscript, setInterimTranscript] = useState("");
+  const [voiceHint, setVoiceHint] = useState("");
+
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const mentionListRef = useRef<HTMLDivElement | null>(null);
+  const targetSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const composingRef = useRef(false);
+  const dragDepthRef = useRef(0);
+  const prevDraftKeyRef = useRef(draftKey);
+  const textRef = useRef<string>(text);
+  textRef.current = text;
+  const lastPrefillNonceRef = useRef<number | null>(null);
+  const prefillRafRef = useRef<number | null>(null);
+  const mentionReqSeqRef = useRef(0);
+  const mentionedFilesRef = useRef<Map<string, MentionedFileEntry>>(new Map());
+  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
+  const voiceHintTimerRef = useRef<number | null>(null);
+
+  const effectiveWorkspaceRoot = useMemo(() => {
+    const direct = workspaceRoot?.trim();
+    if (direct) return direct;
+    if (newChatTarget?.kind === "project" && newChatTarget.cwd?.trim()) {
+      return newChatTarget.cwd.trim();
+    }
+    return "";
+  }, [newChatTarget, workspaceRoot]);
+
+  const mentionKey = mentionTrigger ? `${mentionTrigger.start}:${mentionTrigger.query}` : null;
+  const mentionActive = Boolean(
+    effectiveWorkspaceRoot &&
+      mentionTrigger &&
+      mentionTrigger.query.length >= 1 &&
+      mentionKey !== mentionDismissedKey &&
+      !disabled
+  );
+  const showMentionPopover = Boolean(
+    mentionActive && !mentionOffline && (mentionLoading || mentionHasResult)
+  );
+
+  const stopVoiceRecognition = useCallback((abort = false) => {
+    const rec = recognitionRef.current;
+    recognitionRef.current = null;
+    if (rec) {
+      rec.onstart = null;
+      rec.onresult = null;
+      rec.onerror = null;
+      rec.onend = null;
+      try {
+        if (abort) {
+          rec.abort();
+        } else {
+          rec.stop();
+        }
+      } catch {
+        // ignore recognition stop errors
+      }
+    }
+    setIsListening(false);
+    setInterimTranscript("");
+  }, []);
+
+  const flashVoiceHint = useCallback((message: string) => {
+    setVoiceHint(message);
+    if (voiceHintTimerRef.current !== null) {
+      window.clearTimeout(voiceHintTimerRef.current);
+    }
+    voiceHintTimerRef.current = window.setTimeout(() => {
+      setVoiceHint("");
+      voiceHintTimerRef.current = null;
+    }, 4200);
+  }, []);
+
+  // Cleanup voice recognition & timers on unmount
+  useEffect(() => {
+    return () => {
+      stopVoiceRecognition(true);
+      if (voiceHintTimerRef.current !== null) {
+        window.clearTimeout(voiceHintTimerRef.current);
+      }
+      if (prefillRafRef.current !== null) {
+        window.cancelAnimationFrame(prefillRafRef.current);
+      }
+    };
+  }, [stopVoiceRecognition]);
+
+  // Reload draft when draftKey changes (switching chats / targets)
+  useEffect(() => {
+    if (prevDraftKeyRef.current !== draftKey) {
+      prevDraftKeyRef.current = draftKey;
+      const loaded = readDraft(draftKey);
+      textRef.current = loaded;
+      setText(loaded);
+      setAttachments([]);
+      setOpenMenu(null);
+      setMentionTrigger(null);
+      setMentionDismissedKey(null);
+      setMentionMatches([]);
+      setMentionHasResult(false);
+      setMentionLoading(false);
+      mentionedFilesRef.current.clear();
+      stopVoiceRecognition(true);
+    }
+  }, [draftKey, stopVoiceRecognition]);
+
+  // Persist draft text for current key
+  useEffect(() => {
+    writeDraft(draftKey, textRef.current);
+  }, [draftKey, text]);
+
+  // Apply explicit prefill payloads (Skill handoff, Quote Message, Review Git Changes)
+  useEffect(() => {
+    if (!prefill || !prefill.text) return;
+    if (prefill.nonce === lastPrefillNonceRef.current) return;
+
+    lastPrefillNonceRef.current = prefill.nonce;
+    const nextText = mergePrefillText(textRef.current, prefill.text);
+    textRef.current = nextText;
+    setText(nextText);
+    setOpenMenu(null);
+    setMentionTrigger(null);
+    writeDraft(draftKey, nextText);
+    onConsumePrefill?.();
+
+    if (prefillRafRef.current !== null) {
+      window.cancelAnimationFrame(prefillRafRef.current);
+    }
+    prefillRafRef.current = window.requestAnimationFrame(() => {
+      prefillRafRef.current = null;
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const end = nextText.length;
+      el.setSelectionRange(end, end);
+      el.scrollTop = el.scrollHeight;
+    });
+  }, [draftKey, onConsumePrefill, prefill]);
+
+  // Auto-grow textarea height smoothly
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    const nextHeight = Math.max(42, Math.min(el.scrollHeight, 220));
+    el.style.height = `${nextHeight}px`;
+  }, [text, draftKey]);
+
+  // Deduplicate & sort registered projects for target project switcher
+  const sortedProjects = useMemo(() => {
+    if (!projects || projects.length === 0) return [];
+    const seen = new Set<string>();
+    const unique: LocalProject[] = [];
+    for (const p of projects) {
+      const key = normalizePath(p.cwd);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      unique.push(p);
+    }
+    unique.sort((a, b) => {
+      const aName = (a.label || basename(a.cwd) || a.cwd).toLowerCase();
+      const bName = (b.label || basename(b.cwd) || b.cwd).toLowerCase();
+      return aName.localeCompare(bName);
+    });
+    return unique;
+  }, [projects]);
+
+  const showTargetSearch = sortedProjects.length > 5;
+
+  const filteredProjects = useMemo(() => {
+    const q = targetSearch.trim().toLowerCase();
+    if (!q) return sortedProjects;
+    return sortedProjects.filter((p) => {
+      const label = (p.label || basename(p.cwd)).toLowerCase();
+      return label.includes(q) || p.cwd.toLowerCase().includes(q);
+    });
+  }, [sortedProjects, targetSearch]);
+
+  // Reset target search whenever target popover closes, and auto-focus search input when opened
+  useEffect(() => {
+    if (openMenu !== "target") {
+      setTargetSearch("");
+      return;
+    }
+    if (!showTargetSearch) return;
+    const frame = window.requestAnimationFrame(() => {
+      targetSearchInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [openMenu, showTargetSearch]);
+
+  // Close popovers & mention menu on outside click or Escape
+  useEffect(() => {
+    if (!openMenu && !showMentionPopover) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (shellRef.current && target && !shellRef.current.contains(target)) {
+        setOpenMenu(null);
+        if (mentionKey) {
+          setMentionDismissedKey(mentionKey);
+        }
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        if (composingRef.current || event.isComposing) return;
+        event.stopPropagation();
+        if (showMentionPopover && mentionKey) {
+          setMentionDismissedKey(mentionKey);
+        } else if (openMenu) {
+          setOpenMenu(null);
+        }
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [mentionKey, openMenu, showMentionPopover]);
+
+  // Debounced fuzzyFileSearch RPC for @file mentions
+  useEffect(() => {
+    if (!mentionActive || !mentionTrigger || !effectiveWorkspaceRoot) {
+      setMentionLoading(false);
+      if (!mentionTrigger) {
+        setMentionMatches([]);
+        setMentionHasResult(false);
+        setMentionOffline(false);
+      }
+      return;
+    }
+
+    if (!hasDesktopBridge()) {
+      setMentionLoading(false);
+      setMentionOffline(true);
+      setMentionMatches([]);
+      return;
+    }
+
+    const query = mentionTrigger.query;
+    const seq = ++mentionReqSeqRef.current;
+    let cancelled = false;
+    setMentionOffline(false);
+    setMentionLoading(true);
+    setOpenMenu(null);
+
+    const timer = window.setTimeout(() => {
+      void nativeRpc<{ files?: NativeFuzzyFileMatch[] }>(
+        "fuzzyFileSearch",
+        {
+          query,
+          roots: [effectiveWorkspaceRoot],
+          cancellationToken: MENTION_CANCEL_TOKEN,
+        },
+        { timeout: 3000 }
+      )
+        .then((res) => {
+          if (cancelled || mentionReqSeqRef.current !== seq) return;
+          const files = Array.isArray(res?.files) ? res.files.slice(0, MENTION_LIMIT) : [];
+          setMentionMatches(files);
+          setMentionActiveIndex(0);
+          setMentionHasResult(true);
+          setMentionLoading(false);
+          setMentionOffline(false);
+        })
+        .catch(() => {
+          // Native engine offline or request cancelled — fail silently without breaking typing
+          if (cancelled || mentionReqSeqRef.current !== seq) return;
+          setMentionMatches([]);
+          setMentionHasResult(false);
+          setMentionLoading(false);
+          setMentionOffline(true);
+        });
+    }, MENTION_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [effectiveWorkspaceRoot, mentionActive, mentionTrigger]);
+
+  // Keep active mention item scrolled into view during keyboard navigation
+  useEffect(() => {
+    if (!showMentionPopover || !mentionListRef.current) return;
+    const activeEl = mentionListRef.current.querySelector<HTMLElement>(
+      `[data-mention-index="${mentionActiveIndex}"]`
+    );
+    activeEl?.scrollIntoView({ block: "nearest" });
+  }, [mentionActiveIndex, showMentionPopover]);
+
+  const syncMentionFromElement = useCallback(
+    (value: string, cursorPos: number | null | undefined) => {
+      if (!effectiveWorkspaceRoot || typeof cursorPos !== "number") {
+        setMentionTrigger(null);
+        return;
+      }
+      const detected = detectMentionAtCursor(value, cursorPos);
+      setMentionTrigger(detected);
+      if (!detected) {
+        setMentionDismissedKey(null);
+      }
+    },
+    [effectiveWorkspaceRoot]
+  );
+
+  const handleSelectMention = useCallback(
+    (match: NativeFuzzyFileMatch) => {
+      if (!mentionTrigger) return;
+      const { relativePath, resolvedPath } = normalizeMentionPaths(
+        match,
+        effectiveWorkspaceRoot
+      );
+      const before = text.slice(0, mentionTrigger.start);
+      const after = text.slice(mentionTrigger.end);
+      const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
+      const inserted = `@${relativePath}${needsTrailingSpace ? " " : ""}`;
+      const nextText = `${before}${inserted}${after}`;
+      const nextCursor =
+        before.length + inserted.length + (!needsTrailingSpace && after.startsWith(" ") ? 1 : 0);
+
+      mentionedFilesRef.current.set(relativePath, {
+        name: match.file_name || relativePath.split("/").pop() || relativePath,
+        path: resolvedPath,
+        relativePath,
+      });
+
+      setText(nextText);
+      setMentionTrigger(null);
+      setMentionDismissedKey(null);
+      setMentionMatches([]);
+      setMentionHasResult(false);
+      setMentionActiveIndex(0);
+
+      window.requestAnimationFrame(() => {
+        const el = textareaRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(nextCursor, nextCursor);
+        }
+      });
+    },
+    [effectiveWorkspaceRoot, mentionTrigger, text]
+  );
+
+  // Build unified model options from connections.preferenceModels + gated native OpenAI models
+  const modelOptions = useMemo<UnifiedModelOption[]>(() => {
+    const list: UnifiedModelOption[] = [];
+    const seenIds = new Set<string>();
+    const seenOpenaiSlugs = new Set<string>();
+    const allowNativeOpenAI = Boolean(connections?.openai || connections?.chatgpt);
+    const customModelIds = new Set((connections?.models || []).map((m) => m.id));
+
+    const isPlaceholderModel = (id: string | undefined | null, model?: string | null): boolean =>
+      !id || id === "codey-unconfigured" || model === "codey-unconfigured";
+
+    const nativeById = new Map<string, NativeModel>();
+    for (const m of models) {
+      if (isPlaceholderModel(m.id, m.model)) continue;
+      nativeById.set(m.id, m);
+      if (m.model) nativeById.set(m.model, m);
+    }
+
+    for (const pref of connections?.preferenceModels || []) {
+      if (isPlaceholderModel(pref.id, pref.model)) continue;
+      if (pref.source === "openai" && !allowNativeOpenAI) continue;
+      if (seenIds.has(pref.id)) continue;
+      const nativeMatch = nativeById.get(pref.id) || nativeById.get(pref.model);
+      const efforts =
+        pref.efforts && pref.efforts.length > 0
+          ? pref.efforts
+          : modelEfforts(nativeMatch);
+      list.push({
+        id: pref.id,
+        label: pref.name || pref.model || pref.id,
+        sublabel: pref.model && pref.model !== pref.name ? pref.model : "",
+        source: pref.source,
+        efforts,
+        defaultEffort: nativeMatch?.defaultReasoningEffort ?? null,
+      });
+      seenIds.add(pref.id);
+      if (pref.source === "openai") {
+        seenOpenaiSlugs.add(pref.id);
+        if (pref.model) seenOpenaiSlugs.add(pref.model);
+      }
+    }
+
+    for (const custom of connections?.models || []) {
+      if (isPlaceholderModel(custom.id, custom.model)) continue;
+      if (seenIds.has(custom.id)) continue;
+      const nativeMatch = nativeById.get(custom.id) || nativeById.get(custom.model);
+      const efforts =
+        custom.efforts && custom.efforts.length > 0
+          ? custom.efforts
+          : modelEfforts(nativeMatch);
+      list.push({
+        id: custom.id,
+        label: custom.name || custom.model || custom.id,
+        sublabel: custom.model && custom.model !== custom.name ? custom.model : "",
+        source: "api",
+        efforts,
+        defaultEffort: nativeMatch?.defaultReasoningEffort ?? null,
+      });
+      seenIds.add(custom.id);
+    }
+
+    if (allowNativeOpenAI) {
+      for (const native of models) {
+        if (
+          native.hidden ||
+          isPlaceholderModel(native.id, native.model) ||
+          native.id.startsWith("codey-custom-") ||
+          customModelIds.has(native.id)
+        ) {
+          continue;
+        }
+        if (
+          seenIds.has(native.id) ||
+          seenOpenaiSlugs.has(native.id) ||
+          (native.model && seenOpenaiSlugs.has(native.model))
+        ) {
+          continue;
+        }
+        list.push({
+          id: native.id,
+          label: native.displayName || native.model || native.id,
+          sublabel:
+            native.model && native.model !== native.displayName ? native.model : "",
+          source: "openai",
+          efforts: modelEfforts(native),
+          defaultEffort: native.defaultReasoningEffort ?? null,
+        });
+        seenIds.add(native.id);
+        seenOpenaiSlugs.add(native.id);
+        if (native.model) seenOpenaiSlugs.add(native.model);
+      }
+    }
+
+    return list;
+  }, [connections, models]);
+
+  const activeModelOption = useMemo(() => {
+    if (selectedModel && selectedModel !== "codey-unconfigured") {
+      return (
+        modelOptions.find((m) => m.id === selectedModel || m.sublabel === selectedModel) ||
+        null
+      );
+    }
+    const defaultNative = models.find(
+      (m) => m.isDefault && m.id !== "codey-unconfigured" && m.model !== "codey-unconfigured"
+    );
+    if (defaultNative) {
+      return modelOptions.find((m) => m.id === defaultNative.id) || null;
+    }
+    return modelOptions[0] || null;
+  }, [modelOptions, models, selectedModel]);
+
+  const activeModelLabel = useMemo(() => {
+    if (!selectedModel || selectedModel === "codey-unconfigured") {
+      return t("chat.modelDefault");
+    }
+    if (activeModelOption) return activeModelOption.label;
+    return resolveModelDisplayName(models, selectedModel) || selectedModel;
+  }, [activeModelOption, models, selectedModel, t]);
+
+  // Dynamically compute supported reasoning efforts for current model
+  const supportedEfforts = useMemo(() => {
+    const raw = new Set<string>(activeModelOption?.efforts || []);
+    if (selectedEffort) raw.add(selectedEffort);
+    const ordered: string[] = [];
+    for (const level of CANONICAL_EFFORTS) {
+      if (raw.has(level)) {
+        ordered.push(level);
+        raw.delete(level);
+      }
+    }
+    for (const extra of raw) {
+      ordered.push(extra);
+    }
+    return ordered;
+  }, [activeModelOption, selectedEffort]);
+
+  const activeIntensityMeta = useMemo(
+    () =>
+      INTENSITY_LEVELS.find((lvl) => lvl.value === taskIntensity) || INTENSITY_LEVELS[2],
+    [taskIntensity]
+  );
+
+  const activeSandboxLabel = useMemo(() => {
+    const match = SANDBOX_MODES.find((s) => s.value === permissions.sandboxMode);
+    return match ? t(match.labelKey) : t("chat.permWorkspaceWrite");
+  }, [permissions.sandboxMode, t]);
+
+  const activeReviewer: NonNullable<PermissionSelection["approvalsReviewer"]> =
+    permissions.approvalsReviewer || "user";
+  const activeServiceTier: "" | "fast" | "flex" =
+    permissions.serviceTier === "fast" || permissions.serviceTier === "flex"
+      ? permissions.serviceTier
+      : "";
+  const disabledPluginSet = useMemo(
+    () => new Set(permissions.disabledPluginIds || []),
+    [permissions.disabledPluginIds]
+  );
+  const activeDisabledPluginCount = useMemo(() => {
+    if (!installedPlugins || installedPlugins.length === 0) return 0;
+    return installedPlugins.reduce(
+      (count, plugin) => (disabledPluginSet.has(plugin.id) ? count + 1 : count),
+      0
+    );
+  }, [disabledPluginSet, installedPlugins]);
+
+  const isGuardianActive = activeReviewer === "guardian_subagent";
+  const isFastTierActive = activeServiceTier === "fast";
+  const hasPermBadges = isGuardianActive || isFastTierActive || activeDisabledPluginCount > 0;
+
+  const permTriggerTooltip = useMemo(() => {
+    const parts = [t("chat.permissionsLabel"), activeSandboxLabel];
+    const reviewerEntry = APPROVAL_REVIEWERS.find((r) => r.value === activeReviewer);
+    if (reviewerEntry && activeReviewer !== "user") {
+      parts.push(t(reviewerEntry.labelKey));
+    }
+    const tierEntry = SERVICE_TIERS.find((s) => s.value === activeServiceTier);
+    if (tierEntry && activeServiceTier) {
+      parts.push(t(tierEntry.labelKey));
+    }
+    if (activeDisabledPluginCount > 0) {
+      parts.push(t("chat.pluginsDisabledCount", { count: activeDisabledPluginCount }));
+    }
+    return parts.join(" · ");
+  }, [activeDisabledPluginCount, activeReviewer, activeSandboxLabel, activeServiceTier, t]);
+
+  const isBusy = sending || localSending;
+  const isUnconfigured = mode === "coordinator" && Boolean(connections && !connections.ready);
+  const canSend =
+    !disabled &&
+    !isBusy &&
+    !isUnconfigured &&
+    (text.trim().length > 0 || attachments.length > 0);
+
+  const appendAttachments = useCallback((incoming: ComposerAttachment[]) => {
+    if (incoming.length === 0) return;
+    setAttachments((prev) => {
+      const existingPaths = new Set(prev.map((item) => item.path).filter(Boolean));
+      const next = [...prev];
+      for (const item of incoming) {
+        if (item.path && existingPaths.has(item.path)) continue;
+        if (item.path) existingPaths.add(item.path);
+        next.push(item);
+      }
+      return next;
+    });
+  }, []);
+
+  const handlePickFiles = useCallback(async () => {
+    if (disabled || isBusy) return;
+    try {
+      const result = await desktopBridge.pickFiles();
+      if (result.canceled || !result.files.length) return;
+      const mapped: ComposerAttachment[] = result.files.map((file) => ({
+        id: makeRequestId(),
+        path: file.path,
+        name: file.name,
+        size: file.size,
+        kind: file.isImage ? "image" : "file",
+      }));
+      appendAttachments(mapped);
+      textareaRef.current?.focus();
+    } catch {
+      // ignore picker errors
+    }
+  }, [appendAttachments, disabled, isBusy]);
+
+  const handleToggleVoice = useCallback(() => {
+    if (disabled || isBusy) return;
+    if (isListening) {
+      stopVoiceRecognition(false);
+      textareaRef.current?.focus();
+      return;
+    }
+
+    const Ctor = getSpeechRecognitionCtor();
+    if (!Ctor) {
+      flashVoiceHint(t("chat.voiceUnsupported"));
+      return;
+    }
+
+    try {
+      const recognition = new Ctor();
+      recognition.lang = locale;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.maxAlternatives = 1;
+
+      recognition.onstart = () => {
+        setIsListening(true);
+        setVoiceHint("");
+        setInterimTranscript("");
+      };
+
+      recognition.onresult = (event) => {
+        let finalChunk = "";
+        let interimChunk = "";
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          const result = event.results[i];
+          const piece = result?.[0]?.transcript || "";
+          if (!piece) continue;
+          if (result.isFinal) {
+            finalChunk += piece;
+          } else {
+            interimChunk += piece;
+          }
+        }
+        if (finalChunk.trim()) {
+          setText((prev) => appendTranscript(prev, finalChunk));
+        }
+        setInterimTranscript(interimChunk.trim());
+      };
+
+      recognition.onerror = (event) => {
+        const code = event.error || "";
+        stopVoiceRecognition(true);
+        if (
+          code === "not-allowed" ||
+          code === "service-not-allowed" ||
+          code === "audio-capture" ||
+          code === "language-not-supported"
+        ) {
+          flashVoiceHint(t("chat.voiceUnsupported"));
+        }
+      };
+
+      recognition.onend = () => {
+        if (recognitionRef.current === recognition) {
+          recognitionRef.current = null;
+        }
+        setIsListening(false);
+        setInterimTranscript("");
+      };
+
+      recognitionRef.current = recognition;
+      recognition.start();
+    } catch {
+      stopVoiceRecognition(true);
+      flashVoiceHint(t("chat.voiceUnsupported"));
+    }
+  }, [disabled, flashVoiceHint, isBusy, isListening, locale, stopVoiceRecognition, t]);
+
+  const handlePaste = useCallback(
+    (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const items = event.clipboardData?.items;
+      if (!items || items.length === 0) return;
+
+      const imageFiles: File[] = [];
+      let hasPlainText = false;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        if (item.kind === "file" && item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) imageFiles.push(file);
+        } else if (item.kind === "string" && item.type === "text/plain") {
+          hasPlainText = true;
+        }
+      }
+
+      if (imageFiles.length === 0) return;
+      if (!hasPlainText) {
+        event.preventDefault();
+      }
+
+      void Promise.all(
+        imageFiles.map(async (file, idx) => {
+          const dataUrl = await readFileAsDataUrl(file);
+          const ext = (file.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
+          const att: ComposerAttachment = {
+            id: makeRequestId(),
+            name: file.name || `image-${Date.now()}-${idx + 1}.${ext}`,
+            kind: "image",
+            size: file.size,
+            dataUrl,
+          };
+          return att;
+        })
+      )
+        .then((created) => appendAttachments(created))
+        .catch(() => {});
+    },
+    [appendAttachments]
+  );
+
+  const handleDragEnter = useCallback(
+    (event: React.DragEvent<HTMLDivElement>) => {
+      if (disabled || isUnconfigured) return;
+      if (!event.dataTransfer?.types?.includes("Files")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dragDepthRef.current += 1;
+      setDragging(true);
+    },
+    [disabled, isUnconfigured]
+  );
+
+  const handleDragOver = useCallback(
+    (event: React.DragEvent<HTMLDivElement>) => {
+      if (disabled || isUnconfigured) return;
+      if (!event.dataTransfer?.types?.includes("Files")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.dataTransfer.dropEffect = "copy";
+    },
+    [disabled, isUnconfigured]
+  );
+
+  const handleDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragging(false);
+    }
+  }, []);
+
+  const handleDrop = useCallback(
+    (event: React.DragEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      dragDepthRef.current = 0;
+      setDragging(false);
+      if (disabled || isBusy || isUnconfigured) return;
+
+      const files = Array.from(event.dataTransfer?.files || []);
+      if (files.length === 0) return;
+
+      void Promise.all(
+        files.map(async (file): Promise<ComposerAttachment | null> => {
+          const fileWithPath = file as File & { path?: string };
+          const nativePath =
+            typeof fileWithPath.path === "string" && fileWithPath.path.trim()
+              ? fileWithPath.path.trim()
+              : undefined;
+          const image = isImageFile(file);
+          if (nativePath) {
+            return {
+              id: makeRequestId(),
+              path: nativePath,
+              name: file.name,
+              size: file.size,
+              kind: image ? "image" : "file",
+            };
+          }
+          if (image) {
+            const dataUrl = await readFileAsDataUrl(file);
+            return {
+              id: makeRequestId(),
+              name: file.name || "image.png",
+              size: file.size,
+              kind: "image",
+              dataUrl,
+            };
+          }
+          return null;
+        })
+      )
+        .then((list) => {
+          const valid = list.filter((item): item is ComposerAttachment => item !== null);
+          appendAttachments(valid);
+          textareaRef.current?.focus();
+        })
+        .catch(() => {});
+    },
+    [appendAttachments, disabled, isBusy, isUnconfigured]
+  );
+
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setAttachments((prev) => prev.filter((item) => item.id !== id));
+  }, []);
+
+  const handleTogglePluginForTurn = useCallback(
+    (pluginId: string) => {
+      const nextDisabled = new Set(permissions.disabledPluginIds || []);
+      if (nextDisabled.has(pluginId)) {
+        nextDisabled.delete(pluginId);
+      } else {
+        nextDisabled.add(pluginId);
+      }
+      onChangePermissions?.({
+        ...permissions,
+        disabledPluginIds: Array.from(nextDisabled),
+      });
+    },
+    [onChangePermissions, permissions]
+  );
+
+  const doSubmit = useCallback(async () => {
+    if (!canSend) return;
+    if (isListening) {
+      stopVoiceRecognition(false);
+    }
+
+    const trimmed = text.trim();
+    const effectiveText =
+      trimmed || attachments.map((att) => att.name).join(", ");
+    if (!effectiveText) return;
+
+    const input: Array<Record<string, unknown>> = [
+      { type: "text", text: effectiveText, text_elements: [] },
+    ];
+
+    if (mentionedFilesRef.current.size > 0) {
+      const seenMentionPaths = new Set<string>();
+      for (const [relPath, entry] of mentionedFilesRef.current.entries()) {
+        if (effectiveText.includes(`@${relPath}`) && !seenMentionPaths.has(entry.path)) {
+          seenMentionPaths.add(entry.path);
+          input.push({
+            type: "mention",
+            name: entry.name,
+            path: entry.path,
+          });
+        }
+      }
+    }
+
+    for (const att of attachments) {
+      if (att.kind === "image" && att.path) {
+        input.push({ type: "localImage", path: att.path });
+      } else if (att.kind === "image" && att.dataUrl) {
+        input.push({ type: "image", url: att.dataUrl });
+      }
+    }
+
+    const currentAttachments = [...attachments];
+    setOpenMenu(null);
+    setMentionTrigger(null);
+    setMentionDismissedKey(null);
+    setMentionMatches([]);
+    setMentionHasResult(false);
+    setLocalSending(true);
+    try {
+      await onSubmit({
+        text: effectiveText,
+        attachments: currentAttachments,
+        input,
+      });
+      textRef.current = "";
+      setText("");
+      setAttachments([]);
+      mentionedFilesRef.current.clear();
+      writeDraft(draftKey, "");
+      if (textareaRef.current) {
+        textareaRef.current.style.height = "auto";
+      }
+    } catch {
+      // Keep text & attachments intact on submission error
+    } finally {
+      setLocalSending(false);
+    }
+  }, [attachments, canSend, draftKey, isListening, onSubmit, stopVoiceRecognition, text]);
+
+  const handleKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      const isComposing =
+        composingRef.current ||
+        event.nativeEvent.isComposing ||
+        event.keyCode === 229;
+
+      if (showMentionPopover && !isComposing) {
+        if (event.key === "ArrowDown" && mentionMatches.length > 0) {
+          event.preventDefault();
+          setMentionActiveIndex((prev) => (prev + 1) % mentionMatches.length);
+          return;
+        }
+        if (event.key === "ArrowUp" && mentionMatches.length > 0) {
+          event.preventDefault();
+          setMentionActiveIndex(
+            (prev) => (prev - 1 + mentionMatches.length) % mentionMatches.length
+          );
+          return;
+        }
+        if (
+          (event.key === "Tab" ||
+            (event.key === "Enter" &&
+              !event.shiftKey &&
+              !event.ctrlKey &&
+              !event.altKey &&
+              !event.metaKey)) &&
+          mentionMatches.length > 0
+        ) {
+          event.preventDefault();
+          const chosen = mentionMatches[mentionActiveIndex] || mentionMatches[0];
+          if (chosen) {
+            handleSelectMention(chosen);
+          }
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (mentionKey) {
+            setMentionDismissedKey(mentionKey);
+          }
+          return;
+        }
+      }
+
+      if (
+        event.key === "Enter" &&
+        !event.shiftKey &&
+        !event.ctrlKey &&
+        !event.altKey &&
+        !event.metaKey
+      ) {
+        if (isComposing) {
+          return;
+        }
+        event.preventDefault();
+        void doSubmit();
+      }
+    },
+    [
+      doSubmit,
+      handleSelectMention,
+      mentionActiveIndex,
+      mentionKey,
+      mentionMatches,
+      showMentionPopover,
+    ]
+  );
+
+  const toggleMenu = useCallback(
+    (kind: Exclude<PopoverKind, null>) => {
+      if (mentionKey) {
+        setMentionDismissedKey(mentionKey);
+      }
+      setOpenMenu((prev) => (prev === kind ? null : kind));
+    },
+    [mentionKey]
+  );
+
+  const resolvedPlaceholder = useMemo(() => {
+    if (placeholderOverride) return placeholderOverride;
+    if (mode === "history") return t("chat.historyComposerPlaceholder");
+    if (mode === "codex") return t("codex.placeholder");
+    return t("chat.composerPlaceholder");
+  }, [mode, placeholderOverride, t]);
+
+  if (isUnconfigured) {
+    return (
+      <div className="cy-composer-gate" role="region" aria-label={t("chat.configureModels")}>
+        <div className="cy-composer-gate-copy">
+          <span className="cy-composer-gate-icon" aria-hidden="true">
+            <IconCpu size={18} />
+          </span>
+          <p className="cy-composer-gate-text">{t("chat.unconfiguredHint")}</p>
+        </div>
+        {onOpenModels ? (
+          <button
+            type="button"
+            className="cy-btn cy-btn-primary"
+            onClick={onOpenModels}
+          >
+            <IconSparkles size={14} />
+            <span>{t("chat.configureModels")}</span>
+          </button>
+        ) : null}
+      </div>
+    );
+  }
+
+  return (
+    <div
+      ref={shellRef}
+      className={cn(
+        "cy-composer-shell",
+        focused && "is-focused",
+        dragging && "is-dragging",
+        disabled && "is-disabled",
+        mode === "history" && "is-history",
+        isRunning && "is-running"
+      )}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {/* Floating @file fuzzy mention autocomplete popover */}
+      {showMentionPopover && mentionTrigger ? (
+        <div
+          className="cy-mention-popover"
+          role="listbox"
+          aria-label={t("chat.mentionTitle")}
+        >
+          <div className="cy-mention-header">
+            <div className="cy-mention-header-left">
+              <span className="cy-mention-at" aria-hidden="true">
+                @
+              </span>
+              <span className="cy-mention-title">{t("chat.mentionTitle")}</span>
+              <span className="cy-mention-query cy-mono">@{mentionTrigger.query}</span>
+            </div>
+            <div className="cy-mention-header-right">
+              {mentionLoading ? (
+                <span className="cy-mention-status">
+                  <IconRefresh size={11} className="cy-spin" />
+                  <span>{t("chat.mentionSearching")}</span>
+                </span>
+              ) : (
+                <span className="cy-mention-count cy-tabular">{mentionMatches.length}</span>
+              )}
+            </div>
+          </div>
+
+          <div ref={mentionListRef} className="cy-mention-list">
+            {mentionMatches.length > 0 ? (
+              mentionMatches.map((item, idx) => {
+                const isActive = idx === mentionActiveIndex;
+                const isDir = item.match_type === "directory";
+                const { relativePath, indicesUsable } = normalizeMentionPaths(
+                  item,
+                  effectiveWorkspaceRoot
+                );
+                const displayName =
+                  item.file_name || relativePath.split("/").pop() || relativePath;
+                const isCode = !isDir && CODE_EXT_RE.test(displayName);
+                return (
+                  <button
+                    key={`${item.root}:${item.path}:${item.match_type}`}
+                    type="button"
+                    role="option"
+                    aria-selected={isActive}
+                    data-mention-index={idx}
+                    className={cn("cy-mention-item", isActive && "is-active")}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onMouseEnter={() => setMentionActiveIndex(idx)}
+                    onClick={() => handleSelectMention(item)}
+                  >
+                    <span
+                      className={cn("cy-mention-icon", isDir && "is-dir")}
+                      aria-hidden="true"
+                    >
+                      {isDir ? (
+                        <IconFolder size={14} />
+                      ) : isCode ? (
+                        <IconFileCode size={14} />
+                      ) : (
+                        <IconFile size={14} />
+                      )}
+                    </span>
+                    <span className="cy-mention-copy">
+                      <span className="cy-mention-name">{displayName}</span>
+                      <span className="cy-mention-path cy-mono">
+                        {renderHighlightedPath(relativePath, item.indices, indicesUsable)}
+                      </span>
+                    </span>
+                    {isActive ? (
+                      <span className="cy-mention-enter-hint cy-mono" aria-hidden="true">
+                        ↵
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })
+            ) : !mentionLoading ? (
+              <div className="cy-mention-empty">{t("chat.mentionEmpty")}</div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
+      {dragging ? (
+        <div className="cy-composer-dropzone" aria-hidden="true">
+          <IconPaperclip size={18} />
+          <span>{t("chat.dropFilesHere")}</span>
+        </div>
+      ) : null}
+
+      {showNewChatBanner && newChatTarget ? (
+        onChangeNewChatTarget ? (
+          <div className="cy-composer-banner cy-composer-banner-wrap">
+            <button
+              type="button"
+              className={cn(
+                "cy-composer-banner-trigger",
+                openMenu === "target" && "is-open"
+              )}
+              disabled={disabled || isBusy}
+              onClick={() => toggleMenu("target")}
+              aria-haspopup="listbox"
+              aria-expanded={openMenu === "target"}
+              title={t("chat.changeTargetProject")}
+            >
+              <span className="cy-composer-banner-main">
+                {newChatTarget.kind === "project" ? (
+                  <>
+                    <IconFolder size={13} className="cy-composer-banner-icon" />
+                    <span className="cy-composer-banner-label">
+                      {t("chat.newChatProjectBanner", { label: newChatTarget.label })}
+                    </span>
+                    <span
+                      className="cy-composer-banner-path cy-mono"
+                      title={newChatTarget.cwd}
+                    >
+                      {newChatTarget.cwd}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <IconChat size={13} className="cy-composer-banner-icon" />
+                    <span className="cy-composer-banner-label">
+                      {t("chat.newChatLooseBanner")}
+                    </span>
+                  </>
+                )}
+              </span>
+              <span className="cy-composer-banner-right">
+                <span className="cy-composer-banner-hint">
+                  {t("chat.changeTargetProject")}
+                </span>
+                <IconChevronDown size={13} className="cy-composer-banner-chevron" />
+              </span>
+            </button>
+
+            {openMenu === "target" ? (
+              <div
+                className="cy-target-popover"
+                role="listbox"
+                aria-label={t("chat.changeTargetProject")}
+              >
+                <div className="cy-target-header">
+                  <span className="cy-target-header-title">
+                    {t("chat.changeTargetProject")}
+                  </span>
+                </div>
+
+                {showTargetSearch ? (
+                  <div className="cy-target-search">
+                    <IconSearch size={13} className="cy-target-search-icon" />
+                    <input
+                      ref={targetSearchInputRef}
+                      type="text"
+                      className="cy-target-search-input"
+                      value={targetSearch}
+                      onChange={(e) => setTargetSearch(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                        if (e.key === "Enter" && filteredProjects.length === 1) {
+                          e.preventDefault();
+                          const only = filteredProjects[0];
+                          onChangeNewChatTarget({
+                            kind: "project",
+                            projectId: only.id,
+                            cwd: only.cwd,
+                            label: only.label || basename(only.cwd) || only.cwd,
+                          });
+                          setOpenMenu(null);
+                        }
+                      }}
+                      placeholder={t("chat.targetSearchPlaceholder")}
+                      aria-label={t("chat.targetSearchPlaceholder")}
+                    />
+                    {targetSearch ? (
+                      <button
+                        type="button"
+                        className="cy-target-search-clear"
+                        onClick={() => {
+                          setTargetSearch("");
+                          targetSearchInputRef.current?.focus();
+                        }}
+                        title={t("app.close")}
+                        aria-label={t("app.close")}
+                      >
+                        <IconX size={12} />
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                <div className="cy-target-list">
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={newChatTarget.kind === "loose"}
+                    className={cn(
+                      "cy-target-option",
+                      newChatTarget.kind === "loose" && "is-selected"
+                    )}
+                    onClick={() => {
+                      onChangeNewChatTarget({ kind: "loose" });
+                      setOpenMenu(null);
+                    }}
+                  >
+                    <span className="cy-target-option-icon" aria-hidden="true">
+                      <IconChat size={14} />
+                    </span>
+                    <span className="cy-target-option-main">
+                      <span className="cy-target-option-title">
+                        {t("chat.targetLooseOption")}
+                      </span>
+                      <span className="cy-target-option-sub">
+                        {t("chat.targetLooseDesc")}
+                      </span>
+                    </span>
+                    {newChatTarget.kind === "loose" ? (
+                      <IconCheck size={14} className="cy-target-option-check" />
+                    ) : null}
+                  </button>
+
+                  <div className="cy-target-divider" role="separator" />
+
+                  <div className="cy-target-section">
+                    <span className="cy-target-section-title">
+                      {t("chat.targetProjectsHeader")}
+                    </span>
+                    <span className="cy-target-section-count cy-tabular">
+                      {filteredProjects.length}
+                    </span>
+                  </div>
+
+                  {filteredProjects.length > 0 ? (
+                    filteredProjects.map((project) => {
+                      const projectNorm = normalizePath(project.cwd);
+                      const isSelected =
+                        newChatTarget.kind === "project" &&
+                        (newChatTarget.projectId === project.id ||
+                          (Boolean(projectNorm) &&
+                            normalizePath(newChatTarget.cwd) === projectNorm));
+                      const projectLabel =
+                        project.label || basename(project.cwd) || project.cwd;
+                      return (
+                        <button
+                          key={project.id}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          className={cn(
+                            "cy-target-option",
+                            isSelected && "is-selected"
+                          )}
+                          title={project.cwd}
+                          onClick={() => {
+                            onChangeNewChatTarget({
+                              kind: "project",
+                              projectId: project.id,
+                              cwd: project.cwd,
+                              label: projectLabel,
+                            });
+                            setOpenMenu(null);
+                          }}
+                        >
+                          <span className="cy-target-option-icon" aria-hidden="true">
+                            <IconFolder size={14} />
+                          </span>
+                          <span className="cy-target-option-main">
+                            <span className="cy-target-option-title">
+                              {projectLabel}
+                            </span>
+                            <span className="cy-target-option-sub cy-mono">
+                              {project.cwd}
+                            </span>
+                          </span>
+                          {isSelected ? (
+                            <IconCheck size={14} className="cy-target-option-check" />
+                          ) : null}
+                        </button>
+                      );
+                    })
+                  ) : (
+                    <div className="cy-target-empty">{t("chat.targetNoProjects")}</div>
+                  )}
+                </div>
+
+                {onPickNewChatProject ? (
+                  <div className="cy-target-footer">
+                    <button
+                      type="button"
+                      className="cy-target-footer-btn"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        void onPickNewChatProject();
+                      }}
+                    >
+                      <IconFolderPlus size={14} />
+                      <span>{t("chat.targetPickFolder")}</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+        ) : (
+          <div className="cy-composer-banner">
+            {newChatTarget.kind === "project" ? (
+              <>
+                <IconFolder size={13} className="cy-composer-banner-icon" />
+                <span className="cy-composer-banner-label">
+                  {t("chat.newChatProjectBanner", { label: newChatTarget.label })}
+                </span>
+                <span className="cy-composer-banner-path cy-mono" title={newChatTarget.cwd}>
+                  {newChatTarget.cwd}
+                </span>
+              </>
+            ) : (
+              <>
+                <IconChat size={13} className="cy-composer-banner-icon" />
+                <span className="cy-composer-banner-label">
+                  {t("chat.newChatLooseBanner")}
+                </span>
+              </>
+            )}
+          </div>
+        )
+      ) : null}
+
+      {isRunning ? (
+        <div className="cy-composer-steer-bar" role="status">
+          <span className="cy-status-dot" data-tone="active" aria-hidden="true" />
+          <span className="cy-composer-steer-text">{t("codex.steerHint")}</span>
+        </div>
+      ) : null}
+
+      {attachments.length > 0 ? (
+        <div className="cy-composer-chips">
+          {attachments.map((att) => (
+            <div key={att.id} className="cy-composer-chip">
+              {att.kind === "image" && att.dataUrl ? (
+                <img
+                  src={att.dataUrl}
+                  alt={att.name}
+                  className="cy-composer-chip-thumb"
+                />
+              ) : (
+                <span className="cy-composer-chip-icon" aria-hidden="true">
+                  {att.kind === "image" ? <IconImage size={14} /> : <IconFile size={14} />}
+                </span>
+              )}
+              <div className="cy-composer-chip-info">
+                <span className="cy-composer-chip-name" title={att.path || att.name}>
+                  {att.name}
+                </span>
+                {att.size ? (
+                  <span className="cy-composer-chip-size cy-tabular">
+                    {formatBytes(att.size)}
+                  </span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                className="cy-composer-chip-remove"
+                onClick={() => handleRemoveAttachment(att.id)}
+                aria-label={t("app.delete")}
+                title={t("app.delete")}
+              >
+                <IconX size={12} />
+              </button>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="cy-composer-input-row">
+        <textarea
+          ref={textareaRef}
+          className="cy-composer-textarea"
+          rows={1}
+          value={text}
+          disabled={disabled || isBusy}
+          placeholder={resolvedPlaceholder}
+          onFocus={() => setFocused(true)}
+          onBlur={() => setFocused(false)}
+          onChange={(e) => {
+            const nextVal = e.target.value;
+            setText(nextVal);
+            syncMentionFromElement(nextVal, e.target.selectionStart);
+          }}
+          onClick={(e) => {
+            syncMentionFromElement(e.currentTarget.value, e.currentTarget.selectionStart);
+          }}
+          onKeyUp={(e) => {
+            if (
+              e.key === "ArrowLeft" ||
+              e.key === "ArrowRight" ||
+              e.key === "Home" ||
+              e.key === "End"
+            ) {
+              syncMentionFromElement(e.currentTarget.value, e.currentTarget.selectionStart);
+            }
+          }}
+          onKeyDown={handleKeyDown}
+          onPaste={handlePaste}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={(e) => {
+            composingRef.current = false;
+            syncMentionFromElement(e.currentTarget.value, e.currentTarget.selectionStart);
+          }}
+        />
+      </div>
+
+      {isListening || voiceHint ? (
+        <div
+          className={cn(
+            "cy-composer-voice-bar",
+            isListening ? "is-listening" : "is-hint"
+          )}
+          role="status"
+          aria-live="polite"
+        >
+          {isListening ? (
+            <>
+              <span className="cy-composer-voice-dot" aria-hidden="true" />
+              <span className="cy-composer-voice-text">
+                {interimTranscript || t("chat.voiceStop")}
+              </span>
+            </>
+          ) : (
+            <span className="cy-composer-voice-text">{voiceHint}</span>
+          )}
+        </div>
+      ) : null}
+
+      <div className="cy-composer-toolbar">
+        <div className="cy-composer-tools-left">
+          <button
+            type="button"
+            className="cy-icon-btn cy-composer-attach-btn"
+            disabled={disabled || isBusy}
+            onClick={() => void handlePickFiles()}
+            title={t("chat.attachFiles")}
+            aria-label={t("chat.attachFiles")}
+          >
+            <IconPaperclip size={15} />
+          </button>
+
+          <button
+            type="button"
+            className={cn(
+              "cy-icon-btn cy-composer-mic-btn",
+              isListening && "is-listening",
+              !voiceSupported && "is-unsupported"
+            )}
+            disabled={disabled || isBusy}
+            aria-pressed={isListening}
+            onClick={handleToggleVoice}
+            title={
+              !voiceSupported
+                ? t("chat.voiceUnsupported")
+                : isListening
+                  ? t("chat.voiceStop")
+                  : t("chat.voiceStart")
+            }
+            aria-label={
+              !voiceSupported
+                ? t("chat.voiceUnsupported")
+                : isListening
+                  ? t("chat.voiceStop")
+                  : t("chat.voiceStart")
+            }
+          >
+            {voiceSupported ? <IconMic size={15} /> : <IconMicOff size={15} />}
+          </button>
+
+          {/* Model selector */}
+          <div className="cy-popover-anchor">
+            <button
+              type="button"
+              className={cn("cy-composer-trigger", openMenu === "model" && "is-open")}
+              disabled={disabled}
+              aria-haspopup="listbox"
+              aria-expanded={openMenu === "model"}
+              onClick={() => toggleMenu("model")}
+              title={activeModelLabel}
+            >
+              <IconCpu size={13} />
+              <span className="cy-composer-trigger-label">{activeModelLabel}</span>
+              <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+            </button>
+
+            {openMenu === "model" ? (
+              <div
+                className="cy-popover-menu cy-popover-models"
+                role="listbox"
+                aria-label={t("chat.modelDefault")}
+              >
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={!selectedModel}
+                  className={cn("cy-popover-item", !selectedModel && "is-selected")}
+                  onClick={() => {
+                    onChangeModel("");
+                    setOpenMenu(null);
+                  }}
+                >
+                  <div className="cy-popover-item-main">
+                    <span className="cy-popover-item-title">{t("chat.modelDefault")}</span>
+                  </div>
+                  {!selectedModel ? <IconCheck size={13} className="cy-popover-check" /> : null}
+                </button>
+
+                {modelOptions.length > 0 ? (
+                  <div className="cy-popover-divider" />
+                ) : (
+                  <div className="cy-popover-empty">
+                    {mode === "coordinator" && !connections
+                      ? t("chat.loadingConnections")
+                      : t("chat.noOtherModels")}
+                  </div>
+                )}
+
+                {modelOptions.map((opt) => {
+                  const isSelected = selectedModel === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={cn("cy-popover-item", isSelected && "is-selected")}
+                      onClick={() => {
+                        onChangeModel(opt.id);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <div className="cy-popover-item-main">
+                        <div className="cy-popover-item-head">
+                          <span className="cy-popover-item-title">{opt.label}</span>
+                          <span
+                            className={cn(
+                              "cy-source-pill",
+                              opt.source === "api" ? "is-api" : "is-openai"
+                            )}
+                          >
+                            {opt.source === "api"
+                              ? t("models.sourceApi")
+                              : t("models.sourceOpenai")}
+                          </span>
+                        </div>
+                        {opt.sublabel ? (
+                          <span className="cy-popover-item-desc cy-mono">{opt.sublabel}</span>
+                        ) : null}
+                      </div>
+                      {isSelected ? <IconCheck size={13} className="cy-popover-check" /> : null}
+                    </button>
+                  );
+                })}
+
+                {mode === "coordinator" && onOpenModels ? (
+                  <>
+                    <div className="cy-popover-divider" />
+                    <button
+                      type="button"
+                      className="cy-popover-item cy-popover-footer-action"
+                      onClick={() => {
+                        setOpenMenu(null);
+                        onOpenModels();
+                      }}
+                    >
+                      <IconSparkles size={13} />
+                      <span>{t("chat.configureModels")}</span>
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Reasoning effort selector */}
+          <div className="cy-popover-anchor">
+            <button
+              type="button"
+              className={cn("cy-composer-trigger", openMenu === "effort" && "is-open")}
+              disabled={disabled}
+              aria-haspopup="listbox"
+              aria-expanded={openMenu === "effort"}
+              onClick={() => toggleMenu("effort")}
+              title={t("chat.effortLabel")}
+            >
+              <IconSparkles size={13} />
+              <span className="cy-composer-trigger-label">
+                {selectedEffort || t("chat.effortDefault")}
+              </span>
+              <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+            </button>
+
+            {openMenu === "effort" ? (
+              <div
+                className="cy-popover-menu cy-popover-compact"
+                role="listbox"
+                aria-label={t("chat.effortLabel")}
+              >
+                <div className="cy-popover-section-label">{t("chat.effortLabel")}</div>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={!selectedEffort}
+                  className={cn("cy-popover-item", !selectedEffort && "is-selected")}
+                  onClick={() => {
+                    onChangeEffort("");
+                    setOpenMenu(null);
+                  }}
+                >
+                  <div className="cy-popover-item-main">
+                    <span className="cy-popover-item-title">
+                      {t("chat.effortDefault")}
+                      {activeModelOption?.defaultEffort
+                        ? ` · ${activeModelOption.defaultEffort}`
+                        : ""}
+                    </span>
+                  </div>
+                  {!selectedEffort ? (
+                    <IconCheck size={13} className="cy-popover-check" />
+                  ) : null}
+                </button>
+                {supportedEfforts.map((effort) => {
+                  const isSelected = selectedEffort === effort;
+                  return (
+                    <button
+                      key={effort}
+                      type="button"
+                      role="option"
+                      aria-selected={isSelected}
+                      className={cn("cy-popover-item", isSelected && "is-selected")}
+                      onClick={() => {
+                        onChangeEffort(effort);
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <div className="cy-popover-item-main">
+                        <span className="cy-popover-item-title">{effort}</span>
+                      </div>
+                      {isSelected ? <IconCheck size={13} className="cy-popover-check" /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : null}
+          </div>
+
+          {/* Task intensity selector (coordinator mode) */}
+          {mode === "coordinator" ? (
+            <div className="cy-popover-anchor">
+              <button
+                type="button"
+                className={cn("cy-composer-trigger", openMenu === "intensity" && "is-open")}
+                disabled={disabled}
+                aria-haspopup="listbox"
+                aria-expanded={openMenu === "intensity"}
+                onClick={() => toggleMenu("intensity")}
+                title={t("intensity.label")}
+              >
+                <IconGauge size={13} />
+                <span className="cy-composer-trigger-label">
+                  {t(activeIntensityMeta.labelKey)}
+                </span>
+                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+              </button>
+
+              {openMenu === "intensity" ? (
+                <div
+                  className="cy-popover-menu cy-popover-intensity"
+                  role="listbox"
+                  aria-label={t("intensity.label")}
+                >
+                  <div className="cy-popover-section-label">{t("intensity.label")}</div>
+                  {INTENSITY_LEVELS.map((lvl) => {
+                    const isSelected = taskIntensity === lvl.value;
+                    return (
+                      <button
+                        key={lvl.value}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={cn("cy-popover-item", isSelected && "is-selected")}
+                        onClick={() => {
+                          onChangeIntensity?.(lvl.value);
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <div className="cy-popover-item-main">
+                          <div className="cy-popover-item-head">
+                            <span className="cy-popover-item-title">{t(lvl.labelKey)}</span>
+                            <span className="cy-intensity-bars" aria-hidden="true">
+                              {Array.from({ length: 6 }, (_, i) => (
+                                <span
+                                  key={i}
+                                  className={cn(
+                                    "cy-intensity-bar",
+                                    i < lvl.bars && "is-filled"
+                                  )}
+                                />
+                              ))}
+                            </span>
+                          </div>
+                          <span className="cy-popover-item-desc">{t(lvl.descKey)}</span>
+                        </div>
+                        {isSelected ? (
+                          <IconCheck size={13} className="cy-popover-check" />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Permissions & execution options popover (coordinator & codex modes) */}
+          {mode !== "history" ? (
+            <div className="cy-popover-anchor">
+              <button
+                type="button"
+                className={cn(
+                  "cy-composer-trigger",
+                  openMenu === "permissions" && "is-open",
+                  permissions.sandboxMode === "dangerFullAccess" && "is-warn",
+                  hasPermBadges && "has-perm-badges"
+                )}
+                disabled={disabled}
+                aria-haspopup="menu"
+                aria-expanded={openMenu === "permissions"}
+                onClick={() => toggleMenu("permissions")}
+                title={permTriggerTooltip}
+              >
+                <IconShield size={13} />
+                <span className="cy-composer-trigger-label">{activeSandboxLabel}</span>
+                {isGuardianActive ? (
+                  <span
+                    className="cy-perm-mini-badge is-guardian"
+                    title={t("chat.reviewerGuardian")}
+                    aria-label={t("chat.reviewerGuardian")}
+                  >
+                    <IconBot size={10} />
+                  </span>
+                ) : null}
+                {isFastTierActive ? (
+                  <span
+                    className="cy-perm-mini-badge is-fast"
+                    title={t("chat.serviceTierFast")}
+                    aria-label={t("chat.serviceTierFast")}
+                  >
+                    <IconZap size={10} />
+                  </span>
+                ) : null}
+                {activeDisabledPluginCount > 0 ? (
+                  <span
+                    className="cy-perm-mini-badge is-plugins cy-tabular"
+                    title={t("chat.pluginsDisabledCount", {
+                      count: activeDisabledPluginCount,
+                    })}
+                    aria-label={t("chat.pluginsDisabledCount", {
+                      count: activeDisabledPluginCount,
+                    })}
+                  >
+                    <IconPuzzle size={10} />
+                  </span>
+                ) : null}
+                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+              </button>
+
+              {openMenu === "permissions" ? (
+                <div
+                  className="cy-popover-menu cy-popover-permissions cy-perm-popover"
+                  role="menu"
+                  aria-label={t("chat.permissionsLabel")}
+                >
+                  <div className="cy-popover-section-label">
+                    {t("chat.permissionsLabel")}
+                  </div>
+                  {SANDBOX_MODES.map((item) => {
+                    const isSelected = permissions.sandboxMode === item.value;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isSelected}
+                        className={cn("cy-popover-item", isSelected && "is-selected")}
+                        onClick={() => {
+                          onChangePermissions?.({
+                            ...permissions,
+                            sandboxMode: item.value,
+                          });
+                        }}
+                      >
+                        <div className="cy-popover-item-main">
+                          <span className="cy-popover-item-title">{t(item.labelKey)}</span>
+                        </div>
+                        {isSelected ? (
+                          <IconCheck size={13} className="cy-popover-check" />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+
+                  <div className="cy-popover-divider" />
+
+                  {APPROVAL_POLICIES.map((item) => {
+                    const isSelected = permissions.approvalPolicy === item.value;
+                    return (
+                      <button
+                        key={item.value}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={isSelected}
+                        className={cn("cy-popover-item", isSelected && "is-selected")}
+                        onClick={() => {
+                          onChangePermissions?.({
+                            ...permissions,
+                            approvalPolicy: item.value,
+                          });
+                        }}
+                      >
+                        <div className="cy-popover-item-main">
+                          <span className="cy-popover-item-title">{t(item.labelKey)}</span>
+                        </div>
+                        {isSelected ? (
+                          <IconCheck size={13} className="cy-popover-check" />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+
+                  <div className="cy-popover-divider" />
+
+                  {/* Approval Reviewer segmented control */}
+                  <div className="cy-perm-seg-section">
+                    <div className="cy-popover-section-label">{t("chat.reviewerLabel")}</div>
+                    <div
+                      className="cy-perm-seg-group"
+                      role="radiogroup"
+                      aria-label={t("chat.reviewerLabel")}
+                    >
+                      {APPROVAL_REVIEWERS.map((opt) => {
+                        const isActive = activeReviewer === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={isActive}
+                            className={cn(
+                              "cy-perm-seg-btn",
+                              isActive && "is-active",
+                              opt.value === "guardian_subagent" && isActive && "is-mint"
+                            )}
+                            title={t(opt.labelKey)}
+                            onClick={() => {
+                              onChangePermissions?.({
+                                ...permissions,
+                                approvalsReviewer: opt.value,
+                              });
+                            }}
+                          >
+                            <span>{t(opt.labelKey)}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Service Tier segmented control */}
+                  <div className="cy-perm-seg-section">
+                    <div className="cy-popover-section-label">
+                      {t("chat.serviceTierLabel")}
+                    </div>
+                    <div
+                      className="cy-perm-seg-group"
+                      role="radiogroup"
+                      aria-label={t("chat.serviceTierLabel")}
+                    >
+                      {SERVICE_TIERS.map((opt) => {
+                        const isActive = activeServiceTier === opt.value;
+                        return (
+                          <button
+                            key={opt.value || "default"}
+                            type="button"
+                            role="radio"
+                            aria-checked={isActive}
+                            className={cn(
+                              "cy-perm-seg-btn",
+                              isActive && "is-active",
+                              opt.value === "fast" && isActive && "is-mint"
+                            )}
+                            title={t(opt.labelKey)}
+                            onClick={() => {
+                              onChangePermissions?.({
+                                ...permissions,
+                                serviceTier: opt.value || null,
+                              });
+                            }}
+                          >
+                            <span>{t(opt.labelKey)}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Optional per-turn plugin toggles */}
+                  {installedPlugins && installedPlugins.length > 0 ? (
+                    <>
+                      <div className="cy-popover-divider" />
+                      <div className="cy-perm-plugins-section">
+                        <div className="cy-perm-plugins-header">
+                          <span className="cy-popover-section-label">
+                            {t("chat.pluginsScopeLabel")}
+                          </span>
+                          <span className="cy-perm-plugins-meta cy-tabular">
+                            {activeDisabledPluginCount === 0
+                              ? t("chat.pluginsAllEnabled")
+                              : t("chat.pluginsDisabledCount", {
+                                  count: activeDisabledPluginCount,
+                                })}
+                          </span>
+                        </div>
+                        <div className="cy-perm-plugins-list">
+                          {installedPlugins.map((plugin) => {
+                            const isEnabled = !disabledPluginSet.has(plugin.id);
+                            const label = plugin.displayName || plugin.name;
+                            return (
+                              <button
+                                key={plugin.id}
+                                type="button"
+                                role="switch"
+                                aria-checked={isEnabled}
+                                className={cn(
+                                  "cy-perm-plugin-row",
+                                  !isEnabled && "is-off"
+                                )}
+                                onClick={() => handleTogglePluginForTurn(plugin.id)}
+                                title={label}
+                              >
+                                <span className="cy-perm-plugin-name">{label}</span>
+                                <span
+                                  className={cn("cy-perm-switch", isEnabled && "is-on")}
+                                  aria-hidden="true"
+                                >
+                                  <span className="cy-perm-switch-thumb" />
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <div className="cy-composer-tools-right">
+          {workspaceLabel && !showNewChatBanner ? (
+            <span className="cy-composer-workspace-pill" title={workspaceLabel}>
+              <IconFolder size={11} />
+              <span>{workspaceLabel}</span>
+            </span>
+          ) : null}
+
+          {isRunning && onInterrupt ? (
+            <button
+              type="button"
+              className="cy-composer-interrupt-btn"
+              disabled={disabled}
+              onClick={onInterrupt}
+              title={t("codex.stopTurn")}
+              aria-label={t("codex.stopTurn")}
+            >
+              <IconStop size={12} />
+              <span>{t("codex.stopTurn")}</span>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            className={cn("cy-composer-send", canSend && "is-ready")}
+            disabled={!canSend}
+            onClick={() => void doSubmit()}
+            title={isBusy ? t("chat.sending") : t("chat.sendButton")}
+            aria-label={isBusy ? t("chat.sending") : t("chat.sendButton")}
+          >
+            {isBusy ? (
+              <IconRefresh size={15} className="cy-spin" />
+            ) : (
+              <IconSend size={15} />
+            )}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

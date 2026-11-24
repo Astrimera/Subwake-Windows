@@ -1,0 +1,554 @@
+"use strict";
+
+const { contextBridge, ipcRenderer } = require("electron");
+
+const codeyBridge = Object.freeze({
+  request(routePath, body, options) {
+    const cleanOptions =
+      options && typeof options === "object"
+        ? {
+            requestId:
+              typeof options.requestId === "string"
+                ? options.requestId
+                : undefined,
+            timeout:
+              typeof options.timeout === "number" ? options.timeout : undefined,
+            target:
+              options.target === "runtime" || options.target === "coordinator"
+                ? options.target
+                : undefined,
+          }
+        : undefined;
+
+    return ipcRenderer.invoke("codey:request", {
+      path: routePath,
+      body,
+      options: cleanOptions,
+    });
+  },
+
+  abort(requestId) {
+    if (typeof requestId !== "string" || requestId.length === 0) {
+      return Promise.resolve();
+    }
+    return ipcRenderer.invoke("codey:abort", requestId);
+  },
+
+  pickFolder() {
+    return ipcRenderer.invoke("codey:pick-folder");
+  },
+
+  pickFiles() {
+    return ipcRenderer.invoke("codey:pick-files");
+  },
+
+  listProjects() {
+    return ipcRenderer.invoke("codey:list-projects");
+  },
+
+  saveProjects(projects) {
+    return ipcRenderer.invoke("codey:save-projects", projects);
+  },
+
+  openPathSafe(targetPath, revealOnly = false) {
+    return ipcRenderer.invoke(
+      "codey:open-path-safe",
+      targetPath,
+      Boolean(revealOnly)
+    );
+  },
+
+  openExternal(url) {
+    return ipcRenderer.invoke("codey:open-external", url);
+  },
+
+  windowAction(action) {
+    return ipcRenderer.invoke("codey:window-action", action);
+  },
+
+  onWindowState(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, state) => {
+      if (state && typeof state === "object") {
+        listener({
+          maximized: Boolean(state.maximized),
+          platform:
+            typeof state.platform === "string" ? state.platform : "win32",
+        });
+      }
+    };
+    ipcRenderer.on("codey:window-state", handler);
+    return () => {
+      ipcRenderer.removeListener("codey:window-state", handler);
+    };
+  },
+
+  onMenuCommand(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, command) => {
+      if (typeof command === "string") {
+        listener(command);
+      }
+    };
+    ipcRenderer.on("codey:menu-command", handler);
+    return () => {
+      ipcRenderer.removeListener("codey:menu-command", handler);
+    };
+  },
+
+  ensureBackend() {
+    return ipcRenderer.invoke("codey:ensure-backend");
+  },
+
+  nativeRpc(method, params, options) {
+    const cleanOptions =
+      options && typeof options === "object"
+        ? {
+            timeout:
+              typeof options.timeout === "number" ? options.timeout : undefined,
+          }
+        : undefined;
+    return ipcRenderer.invoke("codey:native-rpc", {
+      method,
+      params,
+      options: cleanOptions,
+    });
+  },
+
+  nativeRespond(requestId, result, error) {
+    const cleanError =
+      error && typeof error === "object"
+        ? {
+            code: typeof error.code === "number" ? error.code : -32000,
+            message:
+              typeof error.message === "string"
+                ? error.message
+                : String(error.message ?? "Error"),
+          }
+        : undefined;
+    return ipcRenderer.invoke("codey:native-respond", {
+      requestId,
+      result,
+      error: cleanError,
+    });
+  },
+
+  getNativeStatus() {
+    return ipcRenderer.invoke("codey:native-status");
+  },
+
+  restartNative() {
+    return ipcRenderer.invoke("codey:native-restart");
+  },
+
+  onNativeEvent(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, payload) => {
+      if (payload && typeof payload === "object") {
+        listener(payload);
+      }
+    };
+    ipcRenderer.on("codey:native-event", handler);
+    return () => {
+      ipcRenderer.removeListener("codey:native-event", handler);
+    };
+  },
+
+  listAgentRoles(projectCwd) {
+    return ipcRenderer.invoke(
+      "codey:list-agent-roles",
+      typeof projectCwd === "string" ? projectCwd : null
+    );
+  },
+
+  saveAgentRole(input) {
+    if (!input || typeof input !== "object") {
+      return Promise.reject(new Error("Invalid agent role payload"));
+    }
+    return ipcRenderer.invoke("codey:save-agent-role", {
+      scope: input.scope,
+      fileName: input.fileName,
+      content: input.content,
+      projectCwd:
+        typeof input.projectCwd === "string" ? input.projectCwd : null,
+    });
+  },
+
+  deleteAgentRole(targetPath) {
+    return ipcRenderer.invoke("codey:delete-agent-role", targetPath);
+  },
+
+  getTraySettings() {
+    return ipcRenderer.invoke("codey:get-tray-settings");
+  },
+
+  setTraySettings(opts) {
+    const closeToTray =
+      opts && typeof opts === "object" && opts.closeToTray !== undefined
+        ? Boolean(opts.closeToTray)
+        : undefined;
+    return ipcRenderer.invoke("codey:set-tray-settings", { closeToTray });
+  },
+
+  setTrayStatus(info) {
+    const cleanInfo =
+      info && typeof info === "object"
+        ? {
+            running:
+              typeof info.running === "number" && Number.isFinite(info.running)
+                ? info.running
+                : 0,
+            unread:
+              typeof info.unread === "number" && Number.isFinite(info.unread)
+                ? info.unread
+                : 0,
+            approvals:
+              typeof info.approvals === "number" &&
+              Number.isFinite(info.approvals)
+                ? info.approvals
+                : 0,
+          }
+        : { running: 0, unread: 0, approvals: 0 };
+    return ipcRenderer.invoke("codey:set-tray-status", cleanInfo);
+  },
+
+  getDesktopPreferences() {
+    return ipcRenderer.invoke("codey:get-desktop-preferences");
+  },
+
+  setDesktopPreferences(patch) {
+    const cleanPatch = {};
+    if (patch && typeof patch === "object") {
+      if (patch.closeToTray !== undefined) {
+        cleanPatch.closeToTray = Boolean(patch.closeToTray);
+      }
+      if (patch.notificationsEnabled !== undefined) {
+        cleanPatch.notificationsEnabled = Boolean(patch.notificationsEnabled);
+      }
+    }
+    return ipcRenderer.invoke("codey:set-desktop-preferences", cleanPatch);
+  },
+
+  sendNotification(payload) {
+    if (!payload || typeof payload !== "object") {
+      return Promise.resolve({ ok: false });
+    }
+    const cleanPayload = {
+      title: typeof payload.title === "string" ? payload.title : "",
+      body: typeof payload.body === "string" ? payload.body : "",
+      tag: typeof payload.tag === "string" ? payload.tag : undefined,
+      sessionId:
+        typeof payload.sessionId === "string" ? payload.sessionId : undefined,
+      threadId:
+        typeof payload.threadId === "string" ? payload.threadId : undefined,
+      page: typeof payload.page === "string" ? payload.page : undefined,
+      urgent: Boolean(payload.urgent),
+    };
+    return ipcRenderer.invoke("codey:notify", cleanPayload);
+  },
+
+  onNotificationClick(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, payload) => {
+      if (payload && typeof payload === "object") {
+        listener({
+          sessionId:
+            typeof payload.sessionId === "string"
+              ? payload.sessionId
+              : undefined,
+          threadId:
+            typeof payload.threadId === "string" ? payload.threadId : undefined,
+          page: typeof payload.page === "string" ? payload.page : undefined,
+        });
+      }
+    };
+    ipcRenderer.on("codey:notification-click", handler);
+    return () => {
+      ipcRenderer.removeListener("codey:notification-click", handler);
+    };
+  },
+
+  gitStatus(cwd) {
+    return ipcRenderer.invoke(
+      "codey:git-status",
+      typeof cwd === "string" ? cwd : ""
+    );
+  },
+
+  gitDiff(cwd, filePath = null, staged = false) {
+    return ipcRenderer.invoke("codey:git-diff", {
+      cwd: typeof cwd === "string" ? cwd : "",
+      filePath: typeof filePath === "string" ? filePath : null,
+      staged: Boolean(staged),
+    });
+  },
+
+  gitStage(cwd, paths = [], all = false) {
+    return ipcRenderer.invoke("codey:git-stage", {
+      cwd: typeof cwd === "string" ? cwd : "",
+      paths: Array.isArray(paths)
+        ? paths.filter((p) => typeof p === "string")
+        : [],
+      all: Boolean(all),
+    });
+  },
+
+  gitUnstage(cwd, paths = [], all = false) {
+    return ipcRenderer.invoke("codey:git-unstage", {
+      cwd: typeof cwd === "string" ? cwd : "",
+      paths: Array.isArray(paths)
+        ? paths.filter((p) => typeof p === "string")
+        : [],
+      all: Boolean(all),
+    });
+  },
+
+  gitDiscard(cwd, filePath, untracked = false) {
+    return ipcRenderer.invoke("codey:git-discard", {
+      cwd: typeof cwd === "string" ? cwd : "",
+      filePath: typeof filePath === "string" ? filePath : "",
+      untracked: Boolean(untracked),
+    });
+  },
+
+  gitBranches(cwd) {
+    return ipcRenderer.invoke(
+      "codey:git-branches",
+      typeof cwd === "string" ? cwd : ""
+    );
+  },
+
+  gitSwitchBranch(cwd, branch, create = false) {
+    return ipcRenderer.invoke("codey:git-switch-branch", {
+      cwd: typeof cwd === "string" ? cwd : "",
+      branch: typeof branch === "string" ? branch : "",
+      create: Boolean(create),
+    });
+  },
+
+  gitCommit(cwd, message) {
+    return ipcRenderer.invoke("codey:git-commit", {
+      cwd: typeof cwd === "string" ? cwd : "",
+      message: typeof message === "string" ? message : "",
+    });
+  },
+
+  readCodexConfig() {
+    return ipcRenderer.invoke("codey:read-codex-config");
+  },
+
+  saveCodexConfig(content) {
+    return ipcRenderer.invoke(
+      "codey:save-codex-config",
+      typeof content === "string" ? content : ""
+    );
+  },
+
+  readCodexSidebarState() {
+    return ipcRenderer.invoke("codey:read-codex-sidebar-state");
+  },
+
+  openInApp(cwd, target) {
+    return ipcRenderer.invoke("codey:open-in-app", {
+      cwd: typeof cwd === "string" ? cwd : "",
+      target: typeof target === "string" ? target : "",
+    });
+  },
+
+  saveMarkdownFile(defaultName, content) {
+    return ipcRenderer.invoke("codey:save-markdown", {
+      defaultName:
+        typeof defaultName === "string" && defaultName.trim().length > 0
+          ? defaultName
+          : "export.md",
+      content: typeof content === "string" ? content : "",
+    });
+  },
+
+  listAutomations() {
+    return ipcRenderer.invoke("codey:automations-list");
+  },
+
+  saveAutomation(item) {
+    if (!item || typeof item !== "object") {
+      return Promise.reject(new Error("Invalid automation payload"));
+    }
+    return ipcRenderer.invoke("codey:automations-save", item);
+  },
+
+  deleteAutomation(id) {
+    return ipcRenderer.invoke(
+      "codey:automations-delete",
+      typeof id === "string" ? id : ""
+    );
+  },
+
+  runAutomationNow(id) {
+    return ipcRenderer.invoke(
+      "codey:automations-run",
+      typeof id === "string" ? id : ""
+    );
+  },
+
+  onAutomationsUpdated(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, items) => {
+      if (Array.isArray(items)) {
+        listener(items);
+      }
+    };
+    ipcRenderer.on("codey:automations-updated", handler);
+    return () => {
+      ipcRenderer.removeListener("codey:automations-updated", handler);
+    };
+  },
+
+  listAccounts() {
+    return ipcRenderer.invoke("codey:accounts-list");
+  },
+
+  addChatgptAccount(label) {
+    return ipcRenderer.invoke(
+      "codey:accounts-add-chatgpt",
+      typeof label === "string" ? label : undefined
+    );
+  },
+
+  cancelChatgptAccountAdd() {
+    return ipcRenderer.invoke("codey:accounts-cancel-chatgpt");
+  },
+
+  addApiAccount(input) {
+    if (!input || typeof input !== "object") {
+      return Promise.reject(new Error("Invalid API account payload"));
+    }
+    const cleanInput = {
+      provider: typeof input.provider === "string" ? input.provider : "custom",
+      label: typeof input.label === "string" ? input.label : undefined,
+      url: typeof input.url === "string" ? input.url : "",
+      api_key: typeof input.api_key === "string" ? input.api_key : undefined,
+      protocol:
+        input.protocol === "responses" ||
+        input.protocol === "chat_completions" ||
+        input.protocol === ""
+          ? input.protocol
+          : undefined,
+      model: typeof input.model === "string" ? input.model : undefined,
+      name: typeof input.name === "string" ? input.name : undefined,
+      context_window:
+        typeof input.context_window === "number" &&
+        Number.isFinite(input.context_window)
+          ? input.context_window
+          : undefined,
+      input_price:
+        typeof input.input_price === "number" &&
+        Number.isFinite(input.input_price)
+          ? input.input_price
+          : input.input_price === null
+            ? null
+            : undefined,
+      output_price:
+        typeof input.output_price === "number" &&
+        Number.isFinite(input.output_price)
+          ? input.output_price
+          : input.output_price === null
+            ? null
+            : undefined,
+      efforts: Array.isArray(input.efforts)
+        ? input.efforts.filter((item) => typeof item === "string")
+        : undefined,
+      vision: typeof input.vision === "boolean" ? input.vision : undefined,
+    };
+    return ipcRenderer.invoke("codey:accounts-add-api", cleanInput);
+  },
+
+  updateAccount(id, patch) {
+    const cleanPatch = {};
+    if (patch && typeof patch === "object") {
+      if (typeof patch.label === "string") {
+        cleanPatch.label = patch.label;
+      }
+      if (typeof patch.enabled === "boolean") {
+        cleanPatch.enabled = patch.enabled;
+      }
+    }
+    return ipcRenderer.invoke("codey:accounts-update", {
+      id: typeof id === "string" ? id : "",
+      patch: cleanPatch,
+    });
+  },
+
+  removeAccount(id, deleteModels = false) {
+    return ipcRenderer.invoke("codey:accounts-remove", {
+      id: typeof id === "string" ? id : "",
+      deleteModels: Boolean(deleteModels),
+    });
+  },
+
+  reorderAccounts(orderedIds) {
+    return ipcRenderer.invoke(
+      "codey:accounts-reorder",
+      Array.isArray(orderedIds)
+        ? orderedIds.filter((item) => typeof item === "string")
+        : []
+    );
+  },
+
+  activateAccount(id) {
+    return ipcRenderer.invoke(
+      "codey:accounts-activate",
+      typeof id === "string" ? id : ""
+    );
+  },
+
+  setAccountsAutoManage(opts) {
+    const cleanOpts = {};
+    if (opts && typeof opts === "object") {
+      if (typeof opts.autoManage === "boolean") {
+        cleanOpts.autoManage = opts.autoManage;
+      }
+      if (
+        typeof opts.failoverThresholdPct === "number" &&
+        Number.isFinite(opts.failoverThresholdPct)
+      ) {
+        cleanOpts.failoverThresholdPct = opts.failoverThresholdPct;
+      }
+    }
+    return ipcRenderer.invoke("codey:accounts-set-auto", cleanOpts);
+  },
+
+  syncAccounts(opts) {
+    const cleanOpts =
+      opts && typeof opts === "object"
+        ? { checkFailover: Boolean(opts.checkFailover) }
+        : { checkFailover: false };
+    return ipcRenderer.invoke("codey:accounts-sync", cleanOpts);
+  },
+
+  onAccountsUpdated(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, state) => {
+      if (state && typeof state === "object") {
+        listener(state);
+      }
+    };
+    ipcRenderer.on("codey:accounts-updated", handler);
+    return () => {
+      ipcRenderer.removeListener("codey:accounts-updated", handler);
+    };
+  },
+});
+
+contextBridge.exposeInMainWorld("codey", codeyBridge);

@@ -12,6 +12,7 @@ dist/
 /CodeY.exe
 /desktop/app/
 /desktop/profile/
+/desktop/profile-electron/
 /desktop/logs/
 /desktop/copy.log
 /desktop/branding-backup/

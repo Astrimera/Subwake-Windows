@@ -22,7 +22,19 @@ pub struct Attachment {
 
 impl Attachment {
     pub fn kind(&self) -> &'static str {
-        if self.image { "image" } else { "file" }
+        if self.path.as_deref().is_some_and(crate::svg::is_svg) {
+            "svg"
+        } else if self.image {
+            "image"
+        } else {
+            "file"
+        }
+    }
+
+    pub fn svg_path(self) -> Result<PathBuf> {
+        self.path
+            .filter(|path| crate::svg::is_svg(path))
+            .context("此附件不是本地 SVG 文件")
     }
 
     pub fn preview(self, open: bool) -> Result<Value> {

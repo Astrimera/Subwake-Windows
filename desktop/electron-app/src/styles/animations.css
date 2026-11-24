@@ -1,0 +1,163 @@
+/* Motion Choreography & Accessibility Fallbacks */
+
+@keyframes cy-fade-up {
+  from {
+    opacity: 0;
+    transform: translateY(7px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cy-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes cy-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cy-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes cy-breathe {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.42;
+    transform: scale(0.88);
+  }
+}
+
+@keyframes cy-dot-wave {
+  0%, 80%, 100% {
+    transform: translateY(0) scale(0.82);
+    opacity: 0.36;
+  }
+  40% {
+    transform: translateY(-3px) scale(1.08);
+    opacity: 1;
+  }
+}
+
+@keyframes cy-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+@keyframes cy-prism-flow {
+  0% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+  100% {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes cy-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.cy-spin {
+  animation: cy-spin 0.9s linear infinite;
+}
+
+.cy-skeleton {
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface) 25%,
+    var(--bg-surface-hover) 50%,
+    var(--bg-surface) 75%
+  );
+  background-size: 200% 100%;
+  animation: cy-shimmer 1.6s ease-in-out infinite;
+  border-radius: var(--radius-sm);
+}
+
+/* Three-dot wave animation for waiting & streaming */
+.cy-waiting-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  vertical-align: middle;
+}
+.cy-waiting-dots span {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--brand-mint);
+  animation: cy-dot-wave 1.2s ease-in-out infinite;
+}
+.cy-waiting-dots span:nth-child(2) {
+  animation-delay: 150ms;
+  background: var(--tone-active);
+}
+.cy-waiting-dots span:nth-child(3) {
+  animation-delay: 300ms;
+  background: var(--accent);
+}
+
+/* Smooth CSS-Grid Accordion */
+.cy-accordion-body {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows var(--dur-base) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-smooth);
+}
+.cy-accordion-body[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.cy-accordion-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Reduced Motion Respect */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  .cy-waiting-dots span {
+    animation: cy-breathe 2.2s ease-in-out infinite !important;
+    transform: none !important;
+  }
+}

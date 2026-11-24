@@ -50,7 +50,13 @@ def dot_integration():
     for name, svg in (("SMALL", "codey-mark-small.svg"), ("LARGE", "codey-mark.svg")):
         markup = json.dumps((ASSETS / svg).read_text(encoding="utf8").strip()).encode()
         script = replace_once(script, f'"__CODEY_LOGO_{name}__"'.encode(), markup)
-    return script
+    editor_style = (DESKTOP / "svg-editor.css").read_text(encoding="utf8")
+    return b"\n".join([
+        (DESKTOP / "svg-canvas.js").read_bytes(),
+        ("globalThis.CodeYSvgEditorStyles = " + json.dumps(editor_style) + ";").encode("utf8"),
+        (DESKTOP / "svg-editor.js").read_bytes(),
+        script,
+    ])
 
 
 # Logo slots of the original desktop. Every inline copy of the blossom path gets the

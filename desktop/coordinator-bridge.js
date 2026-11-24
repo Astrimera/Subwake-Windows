@@ -23,6 +23,7 @@ exports.install = function installCoordinatorBridge(electron) {
       "/api/coordinator/retry",
       "/api/coordinator/read", "/api/coordinator/summary", "/api/prompt-summary-settings",
       "/api/coordinator/global", "/api/coordinator/media", "/api/coordinator/open",
+      "/api/coordinator/svg/read", "/api/coordinator/svg/save",
       "/api/custom-models", "/api/custom-models/connect", "/api/custom-models/remove",
       "/api/custom-models/details", "/api/custom-models/update", "/api/model-preferences",
       "/api/history/search", "/api/history/read", "/api/history/send", "/api/history/reply"]);
@@ -50,7 +51,8 @@ async function requestCoordinator(route, payload, timeout = 30000) {
   if (address.protocol !== "http:" || address.hostname !== "127.0.0.1" || !address.hash)
     throw new Error("Invalid CodeY coordinator address");
   const body = payload === undefined ? undefined : JSON.stringify(payload);
-  const limit = ["/api/coordinator/message", "/api/history/send"].includes(target.pathname) ? 64 * 1024 * 1024 : 65536;
+  const limit = target.pathname === "/api/coordinator/svg/save" ? 36 * 1024 * 1024 + 65536 :
+    ["/api/coordinator/message", "/api/history/send"].includes(target.pathname) ? 64 * 1024 * 1024 : 65536;
   if (body && Buffer.byteLength(body) > limit) throw new Error("CodeY request is too large");
   const result = await new Promise((resolve, reject) => {
     const rpc = http.request(new URL(target.pathname + target.search, address), {

@@ -94,6 +94,7 @@ pub struct Coordinator {
     clock: AtomicI64,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     request_lock: Mutex<()>,
+    svg_save_lock: Arc<Mutex<()>>,
     loaded: Mutex<HashMap<String, String>>,
 }
 
@@ -175,6 +176,7 @@ impl Coordinator {
             clock: AtomicI64::new(started_revision),
             locks: Mutex::default(),
             request_lock: Mutex::default(),
+            svg_save_lock: Arc::default(),
             loaded: Mutex::default(),
         })
     }
@@ -674,7 +676,7 @@ impl Coordinator {
         )
     }
 
-    pub async fn media(&self, body: &Value, open: bool) -> Result<Value> {
+    async fn attachment(&self, body: &Value) -> Result<media::Attachment> {
         let message = sqlx::query(
             "SELECT m.text,i.context FROM messages m LEFT JOIN inbox i ON i.id=m.id
             WHERE m.session_id=? AND m.id=?",
@@ -687,25 +689,73 @@ impl Coordinator {
         .context("附件不属于当前会话")?;
         let index = body["index"].as_u64().context("附件不存在")?;
         let entries = media::references(str_field(&message, "text"), &decoded(&message, "context"));
-        let entry = entries
+        entries
             .into_iter()
             .nth(usize::try_from(index)?)
-            .context("附件不存在")?;
+            .context("附件不存在")
+    }
+
+    pub async fn media(&self, body: &Value, open: bool) -> Result<Value> {
+        let entry = self.attachment(body).await?;
         tokio::task::spawn_blocking(move || entry.preview(open)).await?
     }
 
-    pub async fn artifact(&self, runtime: &Supervisor, session: &str, path: &str) -> Result<Value> {
+    async fn artifact_digest(
+        &self,
+        runtime: &Supervisor,
+        session: &str,
+        path: &str,
+    ) -> Result<String> {
         let root = key(&self.session(session).await?, "thread_id")?;
-        let state = runtime.snapshot().await;
-        let output = items(&state["tasks"])
+        ensure!(
+            Path::new(&root)
+                .file_name()
+                .and_then(|value| value.to_str())
+                == Some(root.as_str()),
+            "产物不属于当前会话"
+        );
+        let plan = tokio::fs::read(runtime.directory.join("tasks").join(format!("{root}.json")))
+            .await
+            .context("产物不属于当前会话")?;
+        let plan: Value = serde_json::from_slice(&plan)?;
+        let output = items(&plan["tasks"])
             .iter()
-            .filter(|task| task["root_thread_id"] == root)
             .flat_map(|task| items(&task["outputs"]))
             .find(|entry| entry["path"] == path)
             .context("产物不属于当前会话")?;
-        let digest = key(output, "sha1")?;
+        key(output, "sha1")
+    }
+
+    pub async fn artifact(&self, runtime: &Supervisor, session: &str, path: &str) -> Result<Value> {
+        let digest = self.artifact_digest(runtime, session, path).await?;
         let file = PathBuf::from(path);
         tokio::task::spawn_blocking(move || media::artifact(file, &digest)).await?
+    }
+
+    pub async fn svg(&self, runtime: &Supervisor, body: &Value, save: bool) -> Result<Value> {
+        let source = &body["document"];
+        let path = if source["message_id"].is_string() {
+            self.attachment(source).await?.svg_path()?
+        } else {
+            let session = key(source, "session_id")?;
+            let path = key(source, "path")?;
+            self.artifact_digest(runtime, &session, &path).await?;
+            PathBuf::from(path)
+        };
+        let revision = body["revision"].as_str().map(str::to_owned);
+        if save {
+            let revision = revision.context("缺少 SVG 文件版本")?;
+            let text = key(body, "text")?;
+            let guard = self.svg_save_lock.clone().lock_owned().await;
+            tokio::task::spawn_blocking(move || {
+                let _guard = guard;
+                crate::svg::save(&path, &revision, &text)
+            })
+            .await?
+        } else {
+            tokio::task::spawn_blocking(move || crate::svg::read(&path, revision.as_deref()))
+                .await?
+        }
     }
 
     pub async fn preferences(&self) -> Result<Vec<Option<String>>> {

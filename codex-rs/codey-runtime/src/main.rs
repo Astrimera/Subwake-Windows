@@ -7,6 +7,7 @@ mod models;
 mod prompts;
 mod reference;
 mod supervisor;
+mod svg;
 
 use anyhow::Result;
 use clap::Parser;
