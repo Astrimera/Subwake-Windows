@@ -40,6 +40,14 @@ pub struct Backend {
 
 impl Backend {
     pub async fn start(root: &Path, excluded_home: &Path) -> Result<Self> {
+        Self::start_with_env(root, excluded_home, &[]).await
+    }
+
+    pub async fn start_with_env(
+        root: &Path,
+        excluded_home: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> Result<Self> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_codey-backend"));
         cmd.env_clear()
             .kill_on_drop(true)
@@ -52,6 +60,9 @@ impl Backend {
             if let Some(value) = std::env::var_os(name) {
                 cmd.env(name, value);
             }
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
         let mut child = cmd.spawn()?;
         let started = Instant::now();
@@ -102,6 +113,9 @@ impl Backend {
     }
     pub async fn patch(&self, path: &str, body: Value) -> Result<Value> {
         self.send(reqwest::Method::PATCH, path, Some(body)).await
+    }
+    pub async fn delete(&self, path: &str) -> Result<Value> {
+        self.send(reqwest::Method::DELETE, path, None).await
     }
 
     async fn send(

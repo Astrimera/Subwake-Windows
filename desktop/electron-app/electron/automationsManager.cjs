@@ -254,6 +254,8 @@ function sanitizeRunRecord(raw) {
     startedAt,
     finishedAt,
     status,
+    ...(raw.backend === "v1" ? { backend: "v1" } : {}),
+    ...(typeof raw.pendingInput === "string" ? { pendingInput: raw.pendingInput.slice(0, 64000) } : {}),
     threadId,
     turnId,
     summary,
@@ -322,7 +324,7 @@ function sanitizeStoredAutomation(raw, nowMs) {
     : [];
 
   // Recover any stale "running" status left behind by a previous process shutdown
-  if (lastStatus === "running") {
+  if (lastStatus === "running" && !runs.some((r) => r.backend === "v1" && r.status === "running" && r.threadId && (r.turnId || r.pendingInput))) {
     lastStatus = "failed";
     lastError = "Interrupted by application restart";
     for (const run of runs) {
@@ -401,7 +403,9 @@ class AutomationsManager {
   /**
    * @param {{
    *   storagePath: string;
-   *   nativeClient: { request: (method: string, params?: unknown, options?: unknown) => Promise<any>; onEvent: (fn: (ev: any) => void) => () => void };
+   *   v1Request?: Function;
+   *   ensureBackend?: Function;
+   *   nativeClient?: { request: (method: string, params?: unknown, options?: unknown) => Promise<any>; onEvent: (fn: (ev: any) => void) => () => void };
    *   onUpdate?: (items: any[]) => void;
    *   onNotify?: (payload: { title: string; body: string; threadId?: string; page?: string; urgent?: boolean }) => void;
    *   tickIntervalMs?: number;
@@ -416,6 +420,8 @@ class AutomationsManager {
     }
     this._storagePath = options.storagePath;
     this._nativeClient = options.nativeClient;
+    this._v1Request = options.v1Request;
+    this._ensureBackend = options.ensureBackend;
     this._onUpdate = typeof options.onUpdate === "function" ? options.onUpdate : null;
     this._onNotify = typeof options.onNotify === "function" ? options.onNotify : null;
     this._tickIntervalMs =
@@ -523,7 +529,13 @@ class AutomationsManager {
 
   start() {
     if (this._timer) return;
-    void this._ensureLoaded();
+    void this._ensureLoaded().then(() => {
+      if (!this._timer || !this._v1Request) return;
+      for (const item of this._items) {
+        const run = item.runs.find((r) => r.backend === "v1" && r.status === "running" && r.threadId);
+        if (run) this._watchV1(item, run);
+      }
+    });
     this._timer = setInterval(() => {
       void this.tick();
     }, this._tickIntervalMs);
@@ -559,8 +571,6 @@ class AutomationsManager {
     );
 
     for (const item of dueItems) {
-      // Advance nextRunAt immediately before launching to avoid duplicate triggers
-      item.nextRunAt = computeNextRunAt(item.schedule, now);
       void this._executeItem(item, { scheduled: true }).catch(() => {});
     }
   }
@@ -666,7 +676,7 @@ class AutomationsManager {
     };
 
     if (existingIndex >= 0) {
-      this._items[existingIndex] = nextItem;
+      Object.assign(existing, nextItem);
     } else {
       this._items.unshift(nextItem);
     }
@@ -717,11 +727,115 @@ class AutomationsManager {
     return this._executeItem(item, { scheduled: false });
   }
 
-  async _executeItem(item, { scheduled }) {
-    if (!this._nativeClient || typeof this._nativeClient.request !== "function") {
-      return { ok: false, error: "Native Codex client unavailable" };
+  async _launchV1(item, record) {
+    try {
+      if (this._ensureBackend) {
+        const ready = await this._ensureBackend();
+        if (!ready.ok) throw new Error(ready.error || "CodeY backend unavailable");
+      }
+      const { policyPermissions } = await import("./permissions.mjs");
+      const root = await fs.promises.realpath(item.cwd);
+      const pathKey = (p) => process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+      const { projects } = await this._v1Request("GET", "/projects");
+      const project = projects.find((p) => pathKey(p.root) === pathKey(root)) ||
+        await this._v1Request("POST", "/projects", { title: path.basename(root) || root, root });
+      let modelId = null;
+      if (item.model) {
+        const { models } = await this._v1Request("GET", "/models");
+        const matches = models.filter((m) => m.spec.model === item.model);
+        const chosen = models.find((m) => m.id === item.model) || (matches.length === 1 && matches[0]);
+        if (!chosen) throw new Error("Choose a configured, unambiguous automation model");
+        modelId = chosen.id;
+      }
+      const chat = await this._v1Request("POST", "/chats", {
+        title: item.name, project_id: project.id,
+        settings: { model_id: modelId, effort: item.effort, permissions: policyPermissions(item.sandbox, item.approvalPolicy) },
+      });
+      record.threadId = chat.id;
+      // Persist the exact request before submission so a lost reply or restart can be reconciled.
+      record.pendingInput = item.prompt;
+      await this._persist();
+      await this._submitV1(record);
+      this._watchV1(item, record);
+      return { ok: true, run: { ...record } };
+    } catch (err) {
+      if (record.threadId && record.pendingInput && this._retryableV1(err)) {
+        this._watchV1(item, record);
+        return { ok: true, run: { ...record } };
+      }
+      const error = err instanceof Error ? err.message : String(err);
+      await this._finishV1(item, record, "failed", null, error);
+      return { ok: false, run: { ...record }, error };
     }
+  }
 
+  _retryableV1(error) {
+    const status = error?.statusCode;
+    return !status || status === 408 || status === 429 || status >= 500;
+  }
+
+  async _submitV1(record) {
+    const run = await this._v1Request("POST", `/chats/${encodeURIComponent(record.threadId)}/runs`, {
+      request_id: record.id, input: { text: record.pendingInput, files: [] },
+    });
+    record.turnId = run.id;
+    delete record.pendingInput;
+    await this._persist();
+    this._emitUpdate();
+  }
+
+  _watchV1(item, record) {
+    if (this._activeCleanups.has(item.id)) return;
+    let stopped = false;
+    let timer;
+    const stop = () => { stopped = true; clearTimeout(timer); };
+    this._activeCleanups.set(item.id, stop);
+    const poll = async () => {
+      try {
+        if (!record.turnId) await this._submitV1(record);
+        const run = await this._v1Request("GET", `/runs/${encodeURIComponent(record.turnId)}`);
+        if (stopped) return;
+        if (["succeeded", "failed", "cancelled"].includes(run.state)) {
+          let summary = null;
+          if (run.state === "succeeded") {
+            const history = await this._v1Request("GET", `/chats/${encodeURIComponent(record.threadId)}/messages?limit=50`);
+            summary = history.messages.slice().reverse().find((m) => m.run_id === run.id && m.item.type === "assistant" && m.item.text)?.item.text.slice(0, 500) || null;
+          }
+          if (!stopped) await this._finishV1(item, record, run.state === "succeeded" ? "completed" : "failed", summary, run.error || (run.state === "cancelled" ? "Run cancelled" : null));
+          return;
+        }
+      } catch (err) {
+        if (!stopped && !this._retryableV1(err)) {
+          await this._finishV1(item, record, "failed", null, err.message);
+          return;
+        }
+      }
+      if (!stopped) {
+        timer = setTimeout(poll, 1500);
+        timer.unref?.();
+      }
+    };
+    void poll();
+  }
+
+  async _finishV1(item, record, status, summary, error) {
+    this._activeCleanups.get(item.id)?.();
+    this._activeCleanups.delete(item.id);
+    delete record.pendingInput;
+    record.status = status;
+    record.summary = summary;
+    record.error = error;
+    record.finishedAt = this._nowFn();
+    item.lastStatus = status;
+    item.lastError = error;
+    item.updatedAt = record.finishedAt;
+    await this._persist();
+    this._emitUpdate();
+    this._emitNotify({ title: item.name, body: summary || error || status,
+      sessionId: record.threadId, page: "codey", urgent: status === "failed" });
+  }
+
+  async _executeItem(item, { scheduled }) {
     const startedAt = this._nowFn();
     const runRecord = {
       id: generateId("run"),
@@ -743,8 +857,10 @@ class AutomationsManager {
     }
     item.runs = [runRecord, ...item.runs].slice(0, MAX_RUNS_HISTORY);
 
+    if (this._v1Request) runRecord.backend = "v1";
     await this._persist();
     this._emitUpdate();
+    if (this._v1Request) return this._launchV1(item, runRecord);
 
     let settled = false;
     let unsubscribe = null;
@@ -810,6 +926,7 @@ class AutomationsManager {
     };
 
     try {
+      if (!this._nativeClient) throw new Error("Automation backend unavailable");
       const threadParams = {
         cwd: item.cwd,
         threadSource: "automation",

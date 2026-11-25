@@ -1,5 +1,7 @@
 mod manifests;
+pub(super) mod mcp_config;
 mod servers;
+pub(super) mod skills;
 
 use super::Skill;
 use super::catalog::{McpEntry, McpSpec, Plugin};
@@ -104,22 +106,6 @@ pub(super) fn inspect(directory: &Path) -> Result<(Plugin, Components)> {
         report: serde_json::to_value(&parts.report)?,
     };
     Ok((plugin, parts))
-}
-
-pub(super) fn inspect_servers(file: &Path) -> Result<Components> {
-    if !file.is_absolute() {
-        return Err(Fault::invalid("use an absolute MCP configuration path"));
-    }
-    let file = dunce::canonicalize(file).map_err(|_| Fault::missing("MCP configuration file"))?;
-    let (Some(root), Some(name)) = (
-        file.parent(),
-        file.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return Err(Fault::invalid("invalid MCP configuration path"));
-    };
-    let mut parts = Components::default();
-    servers::read(root, &read_json(root, name)?, &mut parts)?;
-    Ok(parts)
 }
 
 pub fn stable_id(root: &Path, category: &str, name: &str) -> String {

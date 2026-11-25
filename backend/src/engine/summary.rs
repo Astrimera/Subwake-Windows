@@ -137,11 +137,13 @@ impl Service {
         }];
         let reply = tokio::time::timeout(
             Duration::from_secs(25),
-            provider::generate(
+            provider::generate_with_store(
                 &self.client,
+                Some(&self.store),
                 selected,
                 Prompt {
                     effort: None,
+                    service_tier: None,
                     instructions: instruction,
                     history: &history,
                     files: &HashMap::new(),
@@ -174,8 +176,7 @@ impl Service {
                     .id
             }
         };
-        let (model, secret) = self.store.model_credentials(&id).await?;
-        Ok(RegistryReply { model, secret })
+        self.store.resolve_model(&self.client, &id).await
     }
 }
 

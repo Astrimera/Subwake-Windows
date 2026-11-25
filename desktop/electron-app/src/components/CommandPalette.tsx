@@ -10,6 +10,7 @@ import {
   IconCheck,
   IconCompose,
   IconCpu,
+  IconDownload,
   IconFolderPlus,
   IconGlobe,
   IconHistory,
@@ -24,8 +25,8 @@ import {
   IconSidebarRight,
   IconSparkles,
   IconSun,
-  IconTerminal,
   IconUsers,
+  IconZap,
 } from "./Icons";
 
 export interface CommandPaletteProps {
@@ -40,6 +41,7 @@ export interface CommandPaletteProps {
   onOpenHistory: () => void;
   onOpenModels: () => void;
   onOpenMonitor: () => void;
+  onOpenHarnessImport?: () => void;
   onToggleSidebar: () => void;
   onToggleInspector: () => void;
   onChangeTheme: (pref: ThemePreference) => void;
@@ -77,6 +79,7 @@ export function CommandPalette({
   onOpenHistory,
   onOpenModels,
   onOpenMonitor,
+  onOpenHarnessImport,
   onToggleSidebar,
   onToggleInspector,
   onChangeTheme,
@@ -147,15 +150,27 @@ export function CommandPalette({
         icon: <IconActivity size={15} />,
         run: onOpenMonitor,
       },
+      ...(onOpenHarnessImport
+        ? [
+            {
+              id: "act:harness-import",
+              group: "actions" as const,
+              label: t("command.openHarnessImport"),
+              keywords: "import harness codex claude opencode gemini skills mcp chats 导入 迁移 对话",
+              icon: <IconDownload size={15} />,
+              run: onOpenHarnessImport,
+            },
+          ]
+        : []),
       ...(onNavigatePage
         ? [
             {
-              id: "act:page-codex",
+              id: "act:page-quick",
               group: "actions" as const,
-              label: t("command.openCodex"),
-              keywords: "codex native thread chat single agent 原生 对话 线程",
-              icon: <IconTerminal size={15} />,
-              run: () => onNavigatePage("codex"),
+              label: t("command.openQuick"),
+              keywords: "quick chat fast standalone conversation 快速 对话",
+              icon: <IconZap size={15} />,
+              run: () => onNavigatePage("quick"),
             },
             {
               id: "act:page-skills",

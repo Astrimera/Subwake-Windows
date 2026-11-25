@@ -1,7 +1,7 @@
 use super::Body;
 use crate::engine::Service;
 use crate::error::Result;
-use crate::store::{ChatChange, NewChat, Submission};
+use crate::store::{ChatChange, ChatFilter, ChatMode, NewChat, Submission};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -31,6 +31,7 @@ struct NewProject {
 
 #[derive(Deserialize)]
 struct Filter {
+    mode: Option<ChatMode>,
     project: Option<String>,
     search: Option<String>,
     archived: Option<bool>,
@@ -60,14 +61,15 @@ async fn create_project(
 async fn chats(State(s): State<Arc<Service>>, Query(filter): Query<Filter>) -> Result<Json<Value>> {
     let page = s
         .store
-        .find_chats(
-            filter.project.as_deref(),
-            filter.search.as_deref().unwrap_or(""),
-            filter.archived.unwrap_or(false),
-            filter.limit.unwrap_or(100),
-            filter.cursor.as_deref(),
-            None,
-        )
+        .find_chats(ChatFilter {
+            project: filter.project.as_deref(),
+            search: filter.search.as_deref().unwrap_or(""),
+            archived: filter.archived.unwrap_or(false),
+            limit: filter.limit,
+            cursor: filter.cursor.as_deref(),
+            mode: filter.mode,
+            ..Default::default()
+        })
         .await?;
     Ok(Json(
         json!({"chats":page.rows,"next_cursor":page.next_cursor}),

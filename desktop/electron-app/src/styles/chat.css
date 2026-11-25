@@ -2514,6 +2514,18 @@
   color: var(--tone-warn);
 }
 
+.cy-composer-trigger.is-accent {
+  border-color: var(--brand-mint-border);
+  background: var(--brand-mint-dim);
+  color: var(--brand-mint);
+}
+
+.cy-composer-trigger.is-accent:hover:not(:disabled) {
+  border-color: var(--brand-mint);
+  background: var(--brand-mint-dim);
+  color: var(--brand-mint);
+}
+
 .cy-composer-trigger-label {
   white-space: nowrap;
   overflow: hidden;
@@ -2617,6 +2629,10 @@
   min-width: 185px;
 }
 
+.cy-popover-speed {
+  min-width: 245px;
+}
+
 .cy-popover-intensity {
   min-width: 280px;
 }
@@ -2627,7 +2643,8 @@
 
 @media (max-width: 760px) {
   .cy-popover-permissions,
-  .cy-popover-intensity {
+  .cy-popover-intensity,
+  .cy-popover-speed {
     left: auto;
     right: 0;
   }
@@ -3683,6 +3700,7 @@
 
 .cy-v1-role-select {
   width: 100%;
+  min-height: 30px;
   height: 30px;
   padding: 0 8px;
   font-size: 12px;

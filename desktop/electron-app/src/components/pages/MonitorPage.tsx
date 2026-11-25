@@ -16,6 +16,7 @@ import { useI18n } from "../../i18n";
 import { hasDesktopBridge, makeRequestId } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
+import { CustomSelect } from "../CustomSelect";
 import {
   IconActivity,
   IconAlert,
@@ -43,7 +44,6 @@ export interface MonitorPageProps {
   sessions?: SessionSummary[];
   connections?: ModelConnections | null;
   onSelectSession?: (sessionId: string) => void;
-  onOpenCodexThread?: (threadId: string) => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1Runs?: V1Run[];
   v1Tasks?: V1Task[];
@@ -659,36 +659,33 @@ export function MonitorPage({
         <div className="cy-mp-thread-controls">
           {active ? (
             <>
-              <select
-                className="cy-select cy-monitor-select cy-monitor-model-select"
-                aria-label={t("inspector.modelLabel")}
+              <CustomSelect
+                className="cy-monitor-select cy-monitor-model-select"
+                ariaLabel={t("inspector.modelLabel")}
                 value={selectedModelId}
                 disabled={models.length === 0 && !selectedModelId}
-                onChange={(e) => handleRunModelChange(run, e.target.value)}
-              >
-                {selectedModelId && !hasSelectedInList ? (
-                  <option value={selectedModelId}>{selectedModelId}</option>
-                ) : null}
-                {models.map((item) => (
-                  <option key={item.id} value={item.id}>
-                    {item.spec.name || item.spec.model}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  ...(selectedModelId && !hasSelectedInList
+                    ? [{ value: selectedModelId, label: selectedModelId }]
+                    : []),
+                  ...models.map((item) => ({
+                    value: item.id,
+                    label: item.spec.name || item.spec.model,
+                  })),
+                ]}
+                onChange={(val) => handleRunModelChange(run, val)}
+              />
 
-              <select
-                className="cy-select cy-monitor-select cy-monitor-effort-select"
-                aria-label={t("inspector.effortLabel")}
+              <CustomSelect
+                className="cy-monitor-select cy-monitor-effort-select"
+                ariaLabel={t("inspector.effortLabel")}
                 value={selectedEffort}
-                onChange={(e) => handleRunEffortChange(run, e.target.value)}
-              >
-                <option value="">{t("monitor.inheritEffort")}</option>
-                {efforts.map((eff) => (
-                  <option key={eff} value={eff}>
-                    {eff}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: "", label: t("monitor.inheritEffort") },
+                  ...efforts.map((eff) => ({ value: eff, label: eff })),
+                ]}
+                onChange={(val) => handleRunEffortChange(run, val)}
+              />
 
               <button
                 type="button"

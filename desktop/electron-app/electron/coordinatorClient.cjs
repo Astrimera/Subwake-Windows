@@ -92,10 +92,13 @@ const V1_ROUTE_RULES = [
     methods: new Set(["POST"]),
   },
 
+  { pattern: /^\/model-preferences$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/summary-settings$/, methods: new Set(["GET", "PUT"]) },
 
   { pattern: /^\/extensions$/, methods: new Set(["GET"]) },
   { pattern: /^\/extensions\/skills$/, methods: new Set(["POST"]) },
+  { pattern: /^\/extensions\/skills\/import$/, methods: new Set(["POST"]) },
+  { pattern: /^\/extensions\/skills\/[^/]+\/document$/, methods: new Set(["GET"]) },
   { pattern: /^\/extensions\/plugins$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/mcp_servers$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/mcp_servers\/import$/, methods: new Set(["POST"]) },
@@ -121,6 +124,14 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/roles\/[^/]+$/, methods: new Set(["DELETE"]) },
 
   { pattern: /^\/imports\/legacy$/, methods: new Set(["POST"]) },
+  { pattern: /^\/imports\/chats$/, methods: new Set(["POST"]) },
+
+  { pattern: /^\/auth\/chatgpt$/, methods: new Set(["GET", "DELETE"]) },
+  { pattern: /^\/auth\/chatgpt\/login\/start$/, methods: new Set(["POST"]) },
+  { pattern: /^\/auth\/chatgpt\/login\/cancel$/, methods: new Set(["POST"]) },
+  { pattern: /^\/auth\/chatgpt\/import-codex$/, methods: new Set(["POST"]) },
+  { pattern: /^\/auth\/chatgpt\/models\/sync$/, methods: new Set(["POST"]) },
+  { pattern: /^\/auth\/chatgpt\/quota$/, methods: new Set(["GET", "POST"]) },
 
   { pattern: /^\/files\/[^/]+$/, methods: new Set(["GET"]) },
   { pattern: /^\/files\/[^/]+\/content$/, methods: new Set(["GET"]) },
@@ -1072,6 +1083,10 @@ async function getBackendCapabilities(forceRefresh = false, options = {}) {
       timeout: 5000,
       ...options,
     });
+    const rawImportFormats =
+      res && typeof res === "object" && res.import_formats && typeof res.import_formats === "object"
+        ? res.import_formats
+        : null;
     const normalized = {
       api_version:
         typeof res?.api_version === "number" ? res.api_version : 1,
@@ -1089,6 +1104,18 @@ async function getBackendCapabilities(forceRefresh = false, options = {}) {
       mcp_versions: Array.isArray(res?.mcp_versions)
         ? res.mcp_versions.filter((v) => typeof v === "string")
         : [],
+      ...(rawImportFormats
+        ? {
+            import_formats: {
+              chats: Array.isArray(rawImportFormats.chats)
+                ? rawImportFormats.chats.filter((f) => typeof f === "string")
+                : [],
+              mcp: Array.isArray(rawImportFormats.mcp)
+                ? rawImportFormats.mcp.filter((f) => typeof f === "string")
+                : [],
+            },
+          }
+        : {}),
     };
     if (!options?.endpoint && !options?.dataDir) {
       cachedV1Capabilities = normalized;
@@ -1578,14 +1605,59 @@ async function ensureBackendInternal() {
 
   let logFd = null;
   let child = null;
+  const spawnEnv = {
+    ...process.env,
+    CODEY_DATA_DIR: dataDir,
+  };
+  if (
+    process.platform === "win32" &&
+    !spawnEnv.HTTPS_PROXY &&
+    !spawnEnv.HTTP_PROXY &&
+    !spawnEnv.https_proxy &&
+    !spawnEnv.http_proxy
+  ) {
+    try {
+      const { execFileSync } = require("node:child_process");
+      const out = execFileSync(
+        "reg.exe",
+        [
+          "query",
+          "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings",
+        ],
+        { encoding: "utf8", timeout: 1500, windowsHide: true }
+      );
+      const enableMatch = out.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i);
+      const serverMatch = out.match(/ProxyServer\s+REG_SZ\s+([^\r\n]+)/i);
+      if (enableMatch && parseInt(enableMatch[1], 16) !== 0 && serverMatch) {
+        let chosen = serverMatch[1].trim();
+        if (chosen.includes("=")) {
+          const parts = Object.fromEntries(
+            chosen
+              .split(";")
+              .map((s) => s.trim().split("="))
+              .filter((p) => p.length === 2)
+              .map(([k, v]) => [k.trim().toLowerCase(), v.trim()])
+          );
+          chosen = parts.https || parts.http || "";
+        }
+        if (chosen) {
+          const proxyUrl = chosen.includes("://") ? chosen : `http://${chosen}`;
+          spawnEnv.HTTP_PROXY = proxyUrl;
+          spawnEnv.HTTPS_PROXY = proxyUrl;
+          spawnEnv.NO_PROXY = spawnEnv.NO_PROXY || "127.0.0.1,localhost,::1";
+        }
+      }
+    } catch {
+      // Ignore proxy lookup failure
+    }
+  } else if (!spawnEnv.NO_PROXY && !spawnEnv.no_proxy) {
+    spawnEnv.NO_PROXY = "127.0.0.1,localhost,::1";
+  }
   try {
     logFd = fs.openSync(logPath, "a");
     child = spawn(backendBin, ["--data-dir", dataDir], {
       cwd: repoRoot,
-      env: {
-        ...process.env,
-        CODEY_DATA_DIR: dataDir,
-      },
+      env: spawnEnv,
       stdio: ["ignore", logFd, logFd],
       windowsHide: true,
     });

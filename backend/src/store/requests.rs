@@ -21,6 +21,24 @@ pub(crate) async fn validate_chat_settings(
     settings: &ChatSettings,
 ) -> Result<()> {
     let role = crate::extensions::roles::optional(db, settings.role_id.as_deref()).await?;
+    if let Some(tier) = settings.service_tier.as_deref() {
+        let norm = tier.trim().to_ascii_lowercase();
+        if !matches!(
+            norm.as_str(),
+            "" | "default" | "standard" | "fast" | "priority" | "ultrafast" | "flex"
+        ) {
+            return Err(Fault::invalid("unsupported service_tier value"));
+        }
+    }
+    if let Some(intensity) = settings.task_intensity.as_deref() {
+        let norm = intensity.trim().to_ascii_lowercase();
+        if !matches!(
+            norm.as_str(),
+            "" | "light" | "basic" | "standard" | "deep" | "very_high" | "extreme"
+        ) {
+            return Err(Fault::invalid("unsupported task_intensity value"));
+        }
+    }
     if settings.model_id.is_some() || settings.effort.is_some() {
         let base_model = settings
             .model_id

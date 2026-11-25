@@ -1,6 +1,6 @@
 # CodeY Rust 后端交接
 
-版本 0.2.0，HTTP 协议版本 1，SQLite schema 版本 3。客户端可通过 `GET /capabilities` 检测新增能力。接入顺序见“前端接入清单”和“兼容功能接入”。
+版本 0.3.0，HTTP 协议版本 1，SQLite schema 版本 5。快速对话、旧入口替换和显式导入的桌面接入见“快速对话与跨 Harness 导入”。
 
 ## 构建与启动
 
@@ -18,7 +18,7 @@ cargo test --locked
 - 启动器必须选一个 CodeY 专用的用户目录。`--data-dir` 优先于 `CODEY_DATA_DIR`，Windows 默认 `%LOCALAPPDATA%\CodeY\backend-v1`，Unix 默认 `$XDG_DATA_HOME/CodeY/backend-v1` 或 `~/.local/share/CodeY/backend-v1`。同一目录一次由一个后端进程持锁。
 - 后端打开 SQLite、恢复中断状态后，在数据目录写出 `connection-v1.json`。主进程读出 `api_version`、`base_url`、`token` 和 `pid`，发出带凭据的 `GET /health`，收到 `status: "ready"` 即可加载。上次崩溃可能留下旧连接文件，应以本次进程和健康检查为准。
 - `/api/v1` 下所有 API 请求使用 `Authorization: Bearer <token>`。由 Electron 主进程持有连接凭据，通过 preload 提供受限 IPC 并转发事件。后端拒绝带 `Origin` 的 API 请求，请从主进程发 HTTP 请求。对系统浏览器开放的回调为监听根地址上的 `GET /oauth/mcp/callback`，使用一次性 OAuth state 校验。连接文件随启动轮换，正常退出后移除。主进程应监控子进程退出，并使用带退避的重启。正常退出时先发 `POST /admin/shutdown`，再等待进程退出。
-- 数据由 `codey.sqlite3`（含运行时 WAL）和 `files/` 共同组成。启动前备份上一版 CodeY 专用数据目录。交给新进程打开同一目录后，SQLite 从已交付的 schema 2 通过事务升级至 3，保留会话 ID、历史、任务、审批、事件游标和文件引用。旧可执行文件回滚时使用停服备份。全新目录只有新建的顶层会话。旧桌面登记的项目、模型和角色通过用户选定文件单独导入。CodeY 会话、审批、模型、扩展配置和文件独立于 Codex。
+- 数据目录包含 `codey.sqlite3`（含运行时 WAL）、`files/` 和显式导入的 `skills/`。启动前备份上一版 CodeY 专用数据目录。新进程将已交付的 schema 2、3 或 4 通过事务升级至 5，保留会话 ID、历史、任务、审批、事件游标和文件引用。已有会话默认归入 `workspace`。schema 5 新增订阅账号存储。回滚旧程序时需停服并恢复升级前对应版本的备份。全新目录只有新建的顶层会话。CodeY 会话和扩展使用自己的存储，历史导入从用户选定的文件开始。
 - 单用户桌面后端。内置文件工具以登记的项目目录为边界。文件和父路径以实际打开的句柄核验。获准的 shell、已启用的本机 MCP 程序以当前用户身份执行，具备该用户的操作系统权限。内置命令进程保留常用 PATH、Rust 和 MSVC 开发变量，并配置 Windows PowerShell 输出为 UTF-8。以审批卡明确展示实际操作。MCP 的连接和工具发现也会启动已启用的服务器，导入插件时请把服务器命令、参数和环境变量映射展示给用户。
 
 ## 目录与依赖方向
@@ -32,6 +32,7 @@ cargo test --locked
 | `src/provider/` | 模型目录、共享服务凭据、能力探测与选型、Responses 和 Chat Completions 适配 |
 | `src/tools/`、`src/process.rs` | 工具定义、会话与任务工具、审批后的工作区操作、子进程生命周期 |
 | `src/extensions/` | 项目规则、Skills、插件清单、角色导入、MCP 协商和 OAuth |
+| `src/imports/chats/` | 外部会话格式识别、文本归一化、导入回执及去重 |
 | `src/legacy/` | 用户显式选择的旧桌面项目和模型配置导入 |
 | `src/files/` | 附件、不可变交付物、工作区路径、SVG 版本检查 |
 | `tests/` | 独立进程和模拟服务端的端到端回归 |
@@ -47,14 +48,14 @@ cargo test --locked
 | 方法与路径 | 请求及响应 |
 | --- | --- |
 | `GET /health` | `{status,backend,api_version,version}` |
-| `GET /capabilities` | `{api_version,backend_version,schema_version,features,mcp_versions}`。用 `features` 判断是否提供 `model_services`、`model_capabilities`、`plugin_import`、`mcp_config_import`、`agent_roles`、`legacy_import` 等能力。`mcp_oauth` 仅在支持 DPAPI 的 Windows 构建出现 |
+| `GET /capabilities` | `{api_version,backend_version,schema_version,features,mcp_versions,import_formats}`。快速对话与导入用 `quick_chat`、`harness_chat_import`、`skill_package_import` 和 `mcp_config_import` 判断。订阅认证和服务档位分别由 `chatgpt_auth`、`chatgpt_service_tier` 标记，技能正文读取由 `skill_document` 标记。`import_formats` 返回支持的 `chats`、`mcp` 格式，省略 `format` 时自动识别。`mcp_oauth` 仅在支持 DPAPI 的 Windows 构建出现 |
 | `GET /state` | `{cursor,top_chat_id,projects,chats,chats_next_cursor,tasks,tasks_next_cursor,runs,approvals,models,summary_settings}`，用于启动视图 |
 | `GET /events?after=seq` | SSE。支持 `Last-Event-ID` |
 | `POST /admin/shutdown` | 返回 `{ok:true}` 后停止接单 |
 | `GET /projects` | `{projects}` |
 | `POST /projects` | `{title,root}`，根目录为已存在、绝对、可解析的项目目录。同一路径更新标题 |
-| `GET /chats` | `{chats,next_cursor}`。查询 `project` 接受项目 ID、名称或登记路径，`search` 匹配标题和历史文本。`archived=true` 包含归档。续页用同样的筛选条件和 `cursor` |
-| `POST /chats` | `{title?,project_id?,settings?}`，返回 `Chat` |
+| `GET /chats` | `{chats,next_cursor}`。可用 `mode=quick` 或 `mode=workspace` 筛选。查询 `project` 接受项目 ID、名称或登记路径，`search` 匹配标题和历史文本。`archived=true` 包含归档。续页使用同样的筛选条件和 `cursor` |
+| `POST /chats` | `{title?,project_id?,settings?,mode?}`，返回 `Chat`。`mode` 接受 `quick` 或 `workspace`，默认 `workspace` |
 | `GET /chats/{id}` | 单个 `Chat` |
 | `PATCH /chats/{id}` | `{title?,pinned?,archived?,read_through?,settings?}`。settings 用完整对象替换，read_through 为已显示的最大消息 seq |
 | `GET /chats/{id}/messages` | `{messages}`，按 seq 升序，支持 `before`（不含）及 `limit` 分页 |
@@ -80,7 +81,7 @@ cargo test --locked
 }
 ```
 
-- 会话 `kind` 取 `top`、`project`、`standalone`、`agent`。项目侧栏按 `project_id` 归组。列表额外有 `unread` 和 `run_state`。在 `/inputs` 读取已接受的输入，包括未送到模型就终止的输入。每条回执包含 `seq`、`run_id`、`request_id`、`item`、`user_authored`、`state`、`message_seq` 和 `created_at`。回执状态是 `pending`、`applied` 或 `closed`。用 `run_id` 与 `request_id` 合并本地回显，通过 `message_seq` 和已显示的会话消息去重。输入 seq 与消息 seq 各自独立。
+- 会话 `kind` 取 `top`、`project`、`standalone`、`agent`。`mode` 选择快速对话或工作区视图，项目侧栏按 `project_id` 归组。列表额外有 `unread` 和 `run_state`。在 `/inputs` 读取已接受的输入，包括未送到模型就终止的输入。每条回执包含 `seq`、`run_id`、`request_id`、`item`、`user_authored`、`state`、`message_seq` 和 `created_at`。回执状态是 `pending`、`applied` 或 `closed`。用 `run_id` 与 `request_id` 合并本地回显，通过 `message_seq` 和已显示的会话消息去重。输入 seq 与消息 seq 各自独立。
 - `Chat.settings` 形如 `{model_id,effort,role_id?,permissions:{write,shell,mcp},skills:[],mcp_servers:[],plugins:[]}`。`permissions` 取 `ask`、`allow` 或 `deny`，默认为 `ask`。受派运行同时遵守派工链和会话父链的更严格权限及工具限制。修改会话设置时传完整对象并保留现有的 `role_id`。
 - `Run.state` 取 `queued`、`running`、`waiting_approval`、`waiting_workers`、`needs_recovery`、`succeeded`、`failed`、`cancelled`。同一个会话同时只运行一条请求，其他会话可以并行。`started_at` 表示首次领取执行时间。等待审批、子任务和恢复的 run 持续占用其会话的执行权。执行请求的模型和思考等级也可由代理通过 `set_model`、`list_models` 选择。
 - 重启会重新排队模型阶段和已完成工具后的阶段。已经发出、尚无结果的工具进入 `needs_recovery`。用户核对实际副作用后选择 `skip` 或 `retry`，重试会重新检查权限并生成独立的新审批 ID。待审批和待子任务保留原关联。取消或跟进可能与上一个模型回包并发，UI 以持久化运行状态为准。
@@ -135,6 +136,7 @@ cargo test --locked
 | `GET /models/{id}/capabilities` | `{checks,overrides}` |
 | `POST /models/{id}/capabilities/probe` | `{checks?:string[]}`，返回更新的 `{checks,overrides}` |
 | `PUT /models/{id}/capabilities` | `{overrides:{[feature]:boolean}}`，完整替换手动声明并返回 `{checks,overrides}` |
+| `GET /model-preferences`、`PUT /model-preferences` | `{preferences:[id1,null,id3,null,null]}`，固定五个可留空的位置，使用已登记的模型记录 ID。能力标记为 `model_preferences`。`/state.model_preferences` 返回相同的数组，更新事件为 `model.preferences_changed`。自动派工按优先位和所需能力选模，显式指定的目标模型优先。 |
 | `GET /summary-settings`、`PUT /summary-settings` | `{model_id:null\|string,automatic:boolean}` |
 | `GET /chats/{id}/summary` | `{summary:null\|Summary,target_seq,partial}` |
 | `POST /chats/{id}/summary` | 依据已接受的原始用户提示重建或续接摘要，返回 `{summary,target_seq,partial}` |
@@ -171,15 +173,17 @@ cargo test --locked
 | --- | --- |
 | `GET /extensions` | `{skills,mcp_servers,plugins}` |
 | `POST /extensions/skills` | `{directory:"<absolute-path>"}`，返回 Skill |
+| `POST /extensions/skills/import` | `{path:"<absolute-path>",preview?}`，复制所选 Skill 包，返回 `{preview,entries}` |
 | `POST /extensions/plugins` | `{directory:"<absolute-path>",preview?:boolean}`。预览返回 `{plugin,preview:true,skills,mcp_servers}`，提交返回 Plugin |
 | `POST /extensions/mcp_servers` | `{name,transport}`，返回 `{id,spec}` |
-| `POST /extensions/mcp_servers/import` | `{file:"<absolute-path>",preview?:boolean}`，返回 `{preview,mcp_servers,report}`。接受 `mcpServers` 对象或直接的服务器名称映射 |
+| `POST /extensions/mcp_servers/import` | `{file:"<absolute-path>",format?,preview?}`，返回 `{preview,format,mcp_servers,report}` |
 | `DELETE /extensions/{kind}/{id}` | kind 取 `skills`、`mcp_servers`、`plugins` |
 | `GET /projects/{id}/context` | `{instructions:[{path,text}],skills,skipped}`。可用 `directory` 指定项目内相对目录 |
 | `GET /roles` | `{roles}` |
 | `POST /roles/import` | `{file,format?,model_aliases?,preview?}`，返回 Role |
 | `DELETE /roles/{id}` | 返回 `{ok:true}`。有会话引用时返回 409 |
 | `POST /imports/legacy` | `{file,kind:"projects"\|"models",preview?,include_credentials?}`，返回 `{preview,entries:[{name,status,id,detail}]}` |
+| `POST /imports/chats` | `{files:[absolutePath],format?,project_id?,preview?}`，返回 `{preview,entries}` |
 
 插件目录接受 CodeY 的 `codey-plugin.json`、便携的 `plugin.json` 与 `skills/`、`mcp.json`，以及旧的 `.codex-plugin/plugin.json` 与其声明的 Skill/MCP 路径或 `.mcp.json`。CodeY 清单使用 `{manifest_version:1,name,description?,skills:["skills/my-skill"],mcp_servers:[{name,transport}]}`。预览用 `plugin.report` 展示每个组件的 `kind`、`name`、`status`、`detail`。状态包括 `available`、`authorization_required`、`requires_configuration`、`requires_adapter`。Codex 托管连接器、宿主 Hook 和引导工作流需要对应的 CodeY 接口。导入后由用户选择在 `settings.plugins` 中启用。Skill 目录以 `SKILL.md` 为入口，支持 YAML 的 `name`、`description` 及目录内的资源。 [OpenAI 插件目录结构](https://developers.openai.com/plugins/build/plugins#plugin-structure)
 
@@ -236,6 +240,7 @@ data: {"seq":123,"kind":"message.appended","chat_id":"top","run_id":"<run-id>","
 | --- | --- |
 | `model.service_changed` | 服务目录和受影响模型的能力状态 |
 | `model.capabilities_changed` | `data.id` 对应模型的探测与手动声明 |
+| `chat.imported` | 按 `chat_id` 刷新快速对话及其消息，`data` 包含 `format` 和 `message_count` |
 | `extensions.changed` | Skill、MCP 和插件目录 |
 | `extensions.authenticated`、`extensions.disconnected` | `data.id` 对应 MCP 服务器的 OAuth 状态 |
 | `roles.changed` | 角色列表和引用此角色的会话设置视图 |
@@ -258,6 +263,55 @@ data: {"seq":123,"kind":"message.appended","chat_id":"top","run_id":"<run-id>","
 4. **MCP 授权。** 按 `mcp_oauth` 能力显示连接按钮。主进程请求授权地址并打开系统浏览器，收到通知后读取状态。授权地址和回调中的参数保持在主进程与浏览器，渲染层只显示连接结果。允许重试探测、重新授权和清除本机授权。
 5. **旧 CodeY 设置。** 提供显式导入入口，项目与模型分别预览。累计导入结果按 `entries[].status`、`detail` 显示。复制旧加密密钥由用户单独勾选，默认仅导入模型配置。升级已有 Rust 数据目录与旧桌面配置导入是两个独立操作。
 
+## 快速对话与跨 Harness 导入
+
+### 替换旧的 Codex 对话入口
+
+1. 在 `desktop/electron-app/src/App.tsx` 把侧栏“Codex 对话”和 `activePage === "codex"` 的页面分支替换为“快速对话”。复用 CodeY 的会话列表、`ChatWorkspace` 和 `Composer`。从这一入口移除 `CodexWorkspace`、`nativeAutoStartedRef` 及进入页面时的 `restartNative` 调用。
+2. 快速对话列表请求 `GET /chats?mode=quick`，新建调用 `POST /chats` 并传 `{"mode":"quick"}`。默认 `kind:"standalone"`，可显式传现有 CodeY 的 `project_id`。Your CodeY 工作区列表使用 `mode=workspace`。`GET /state` 是全局快照，渲染层按 `chat.mode` 归组。通过全局搜索或任务链接打开对话时按目标会话的 `mode` 选择页面。兼容 0.2.x 时缺少 `mode` 的记录按 `workspace` 处理。
+3. 消息、附件、模型选择、思考等级、增量回复、取消、跟进、归档和置顶继续走现有 v1 API。快速对话直接回复用户，按会话设置使用项目、角色、Skill 与 MCP。发送使用 `POST /chats/{id}/runs` 和原输入回执。按原规则处理 SSE 与已读。
+4. 将默认启动链路收敛到 `codey-backend.exe` 与原有 CodeY 数据目录。清理桌面启动和页面打开时的 Codex `app-server` 拉起、`thread/list`、原生账户对话连接状态和历史合并。`nativeAppServerClient.cjs` 的 IPC 调用与事件订阅应随旧入口移除。`Launcher.cs` 的常规 Electron 路径可去掉为旧 Codex CLI 附加的 PATH 和旧桌面回退，安装包以 CodeY 前端产物及独立后端为启动条件。
+
+### 对话导入
+
+在快速对话列表增加“导入对话”，也可从统一的“从其他 Harness 导入”入口打开。由 Electron 本机文件选择器提供具体文件，编码使用 UTF-8，可带 BOM。先传 `preview:true`，确认所选文件后提交 `preview:false`。每次可选 1–16 个文件，每个文件对应一条对话。混合来源省略 `format`，选择 `project_id` 只影响新会话所属的已有 CodeY 项目。
+
+`entries` 内逐项返回 `{file,title,format,status,chat_id,message_count,skipped_records,detail}`。状态为 `ready`、`imported`、`already_imported` 或 `requires_configuration`。导入可在同批其他文件无效时继续处理有效文件。重复导入同一会话内容和目标项目会返回已建的 CodeY ID。变更过的外部对话可作为另一份快照导入。导入完成后切到快速对话并请求 `GET /chats/{id}/messages`。历史 `run_id` 为空，已读游标覆盖这批历史。后续发送会使用导入文本作为上下文。
+
+| 格式 | 用户应选文件 |
+| --- | --- |
+| `codex_jsonl` | 单个 Codex rollout JSONL，手动选择时可导入 |
+| `claude_jsonl` | 单个 Claude Code 主会话 transcript JSONL |
+| `opencode_json` | `opencode session export` 生成的会话 JSON，兼容当前 `type/text/content` 和旧版 `info/parts` 消息 |
+| `gemini_session` | Gemini CLI 单个会话 JSON 或带记录修订的 JSONL |
+| `portable_json` | 其他 Harness 转成下面的一会话一文件 JSON |
+
+```json
+{
+  "id": "optional-source-session-id",
+  "title": "迁移来的对话",
+  "messages": [
+    {"role":"user","text":"请比较这两个版本","timestamp":"2026-09-10T01:02:03Z"},
+    {"role":"assistant","text":"主要差异在请求层。"}
+  ]
+}
+```
+
+导入范围为可见用户与助手文本及可解析的时间。旧附件、工具调用和结果、审批、私有推理与系统提示不进入新对话。每个文件上限 64 MiB，单会话最多 10,000 条可见记录、16 MiB 文本，单条文本最多 512 KiB。CodeY 摘要使用导入后提交的用户输入。解析参考 [Claude Code 会话记录](https://code.claude.com/docs/en/hooks)、[OpenCode 会话导出](https://opencode.ai/docs/cli/commands/#session) 和 [Gemini CLI 会话记录结构](https://github.com/google-gemini/gemini-cli/blob/main/packages/core/src/services/chatRecordingTypes.ts)。
+
+### Skill 与 MCP 导入
+
+技能目录中的 `root` 表示已登记的目录。`GET /extensions/skills/{id}/document` 返回 `{body}`，项目技能再传所属项目的 `project` 查询参数。打开详情时只读取所选技能的 `SKILL.md`。独立技能需在会话 `settings.skills` 中启用，项目技能则使用所属项目的会话上下文。
+
+| 入口 | 接入方式 |
+| --- | --- |
+| 导入 Skills | 调用 `POST /extensions/skills/import`。`path` 可为 `SKILL.md`、单个 Skill 目录或包含若干 Skill 的目录。预览回执为 `{name,id,status,files,bytes,detail}`。提交后把清单和资源复制到 CodeY 的 `skills/`，在会话中按返回 ID 启用。每份包最多 256 个文件和子目录、16 MiB。 |
+| 导入 MCP 工具 | 调用 `POST /extensions/mcp_servers/import`，预览 `report` 和可注册服务器。支持通用 `.mcp.json` 的 `mcpServers`、Codex `config.toml` 的 `[mcp_servers]`、OpenCode `opencode.json(c)` 的 `mcp` 或 `mcp.servers`，以及 Gemini CLI `settings.json` 的 `mcpServers`。 |
+
+MCP 文件导入仅登记连接定义。可用组件提交后仍由用户按会话启用。需要授权的服务器复用已有 OAuth 界面。字面凭据、旧式 SSE 地址或不兼容的定义会提供 `requires_configuration` 诊断，可用现有 MCP 表单补齐。配置中的环境引用绑定到 CodeY 启动环境，外部 OAuth 登录状态需要在 CodeY 重新连接。 [Agent Skills 目录规范](https://agentskills.io/specification) · [OpenCode MCP 配置](https://opencode.ai/docs/mcp-servers) · [Gemini CLI MCP 配置](https://geminicli.com/docs/tools/mcp-server/)
+
+在 `electron/coordinatorClient.cjs` 的 v1 白名单中加入 `POST /imports/chats` 与 `POST /extensions/skills/import`，复用已有的 MCP 导入路径、文件选择 IPC 和会话事件桥。导入表单把状态与错误按单项展示。前端验收用有旧 Codex 历史的环境和单独的 CodeY 数据目录，检查首次打开仅有 CodeY 自有会话。再执行快速发送、导入预览与提交、续聊、重启后的搜索、Skill 资源读取和 MCP 探测。
+
 ## 交付范围
 
-本次交付独立 Rust 后端、Windows 发布构建、回归测试和本文。覆盖 v2 数据升级、旧设置与三类插件导入、角色与项目范围、共享模型凭据与目录发现、能力选型、换模型后的上下文压缩、新旧 MCP 协商和 OAuth 刷新。桌面端接入和真实服务的联调由后续客户端构建完成。Codex 托管连接器、ChatGPT 账号连接以及依赖专用宿主的 Hook 需要各自的适配实现。
+本次交付独立 Rust 后端、回归测试和本文。隔离测试覆盖旧数据升级、启动时的会话隔离、快速对话与导入后续聊、重复导入、Skill 资源复制，以及跨 Harness MCP 配置的预览、登记和主动探测。桌面入口按本文接入后进行实际 UI 联调。

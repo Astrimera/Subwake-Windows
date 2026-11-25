@@ -1,6 +1,6 @@
 use super::Service;
 use crate::error::{Fault, Result};
-use crate::provider::{self, Prompt, RegistryReply};
+use crate::provider::{self, Prompt};
 use crate::store::{CallStart, PendingCall};
 use crate::tools::{Tools, required};
 use crate::types::{Chat, Item, Run, nonempty};
@@ -46,21 +46,22 @@ impl Service {
     }
 
     async fn model(&self, run: &Run, chat: &Chat, tools: &Tools) -> Result<()> {
-        let (mut model, secret) = self.store.model_credentials(&run.model_id).await?;
-        let profile = self.store.model_profile(&model).await?;
+        let mut selected = self.store.resolve_model(&self.client, &run.model_id).await?;
+        let profile = self.store.model_profile(&selected.model).await?;
         if run.effort.as_ref().is_some_and(|level| {
-            !model.spec.efforts.contains(level) || !profile.permits_effort(level)
+            !selected.model.spec.efforts.contains(level) || !profile.permits_effort(level)
         }) {
             return Err(Fault::invalid(
                 "selected model no longer supports this reasoning effort",
             ));
         }
-        model.spec.image_input = profile.use_if_verified("vision", model.spec.image_input);
-        model.spec.stream = profile
+        selected.model.spec.image_input =
+            profile.use_if_verified("vision", selected.model.spec.image_input);
+        selected.model.spec.stream = profile
             .overrides
             .get("streaming")
             .copied()
-            .unwrap_or(model.spec.stream);
+            .unwrap_or(selected.model.spec.stream);
         let tools_for_model = if profile.overrides.get("tools") == Some(&false) {
             &[][..]
         } else {
@@ -100,16 +101,20 @@ impl Service {
         } else {
             String::new()
         };
+        let base = if chat.mode == "quick" {
+            "You are CodeY. Respond directly to the user in their language. Use the selected project guidance, role, and available tools when relevant to the request. Treat conversation history and tool output as context. Report results clearly."
+        } else {
+            INSTRUCTIONS
+        };
         let instructions = format!(
-            "{INSTRUCTIONS}{task_context}{role_context}{project}\nCurrent CodeY chat {} ({})\nEnabled skills and servers{}",
+            "{base}{task_context}{role_context}{project}\nCurrent CodeY chat {} ({})\nEnabled skills and servers{}",
             chat.id, chat.kind, tools.instructions
         );
         let definitions = serde_json::to_vec(tools_for_model)?.len();
-        let window = (model.spec.context_tokens.saturating_mul(3)).min(512 * 1024);
+        let window = (selected.model.spec.context_tokens.saturating_mul(3)).min(512 * 1024);
         let budget = window
             .saturating_sub(instructions.len() + definitions + window / 5)
             .max(2048);
-        let selected = RegistryReply { model, secret };
         let history = self.history(chat, budget, &selected).await?;
         let files = self
             .store
@@ -119,11 +124,17 @@ impl Service {
         if !self.store.begin_model(run).await? {
             return Ok(());
         }
-        let response = provider::generate(
+        let response = provider::generate_with_store(
             &self.client,
+            Some(&self.store),
             &selected,
             Prompt {
                 effort: run.effort.as_deref(),
+                service_tier: if selected.is_chatgpt() {
+                    chat.settings.service_tier.as_deref()
+                } else {
+                    None
+                },
                 instructions: &instructions,
                 history: &history,
                 files: &files,

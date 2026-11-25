@@ -18,7 +18,7 @@ pub(super) fn read(root: &Path, config: &Value, parts: &mut Components) -> Resul
         if name == "$schema" {
             continue;
         }
-        match parse(root, name, spec).and_then(|spec| parts.server(root, spec)) {
+        match parse(root, name, spec, false).and_then(|spec| parts.server(root, spec)) {
             Ok(()) => {}
             Err(error) => parts.record("mcp", name, "requires_configuration", &error.message),
         }
@@ -26,7 +26,7 @@ pub(super) fn read(root: &Path, config: &Value, parts: &mut Components) -> Resul
     Ok(())
 }
 
-fn parse(root: &Path, name: &str, spec: &Value) -> Result<McpSpec> {
+pub(super) fn parse(root: &Path, name: &str, spec: &Value, standalone: bool) -> Result<McpSpec> {
     let transport = if let Some(command) = spec["command"].as_str() {
         let args = spec["args"]
             .as_array()
@@ -44,12 +44,31 @@ fn parse(root: &Path, name: &str, spec: &Value) -> Result<McpSpec> {
             .unwrap_or_default();
         let cwd = spec["cwd"]
             .as_str()
-            .map(|value| resolve(root, value))
+            .map(|value| {
+                if value == "." {
+                    return Ok(root.to_path_buf());
+                }
+                let expanded = expand(root, value);
+                let candidate = Path::new(&expanded);
+                if standalone && candidate.is_absolute() {
+                    return dunce::canonicalize(candidate)
+                        .map_err(|_| Fault::invalid("MCP working directory is unavailable"));
+                }
+                resolve(root, value)
+            })
             .transpose()?;
+        let mut env = env_map(&spec["env"], false)?;
+        for variable in spec["env_vars"].as_array().into_iter().flatten() {
+            let name = variable
+                .as_str()
+                .ok_or_else(|| Fault::invalid("MCP env_vars must contain variable names"))?;
+            crate::provider::secret::validate_env(name)?;
+            env.entry(name.into()).or_insert_with(|| name.into());
+        }
         Transport::Stdio {
             command: expand(root, command),
             args,
-            env: env_map(&spec["env"], false)?,
+            env,
             cwd,
         }
     } else {
@@ -173,4 +192,15 @@ fn env_reference(value: &str) -> Option<&str> {
         .strip_prefix("${")
         .and_then(|value| value.strip_suffix('}'))
         .map(|value| value.strip_prefix("env:").unwrap_or(value))
+        .or_else(|| {
+            value
+                .strip_prefix("{env:")
+                .and_then(|text| text.strip_suffix('}'))
+        })
+        .or_else(|| {
+            value
+                .strip_prefix('%')
+                .and_then(|text| text.strip_suffix('%'))
+        })
+        .or_else(|| value.strip_prefix('$'))
 }

@@ -1,6 +1,6 @@
 use super::Tools;
 use crate::error::{Fault, Result};
-use crate::store::Store;
+use crate::store::{ChatFilter, Store};
 use crate::types::Chat;
 use serde_json::{Value, json};
 
@@ -13,14 +13,15 @@ impl Tools {
         };
         let scope = (chat.kind != "top").then_some(chat.id.as_str());
         let page = store
-            .find_chats(
+            .find_chats(ChatFilter {
                 project,
-                args["search"].as_str().unwrap_or_default(),
-                args["archived"].as_bool().unwrap_or(false),
-                32,
-                args["cursor"].as_str(),
+                search: args["search"].as_str().unwrap_or_default(),
+                archived: args["archived"].as_bool().unwrap_or(false),
+                limit: Some(32),
+                cursor: args["cursor"].as_str(),
                 scope,
-            )
+                ..Default::default()
+            })
             .await?;
         Ok(json!({"ok":true,"chats":page.rows,"next_cursor":page.next_cursor}))
     }

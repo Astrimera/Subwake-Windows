@@ -15,7 +15,8 @@ import {
   statusTone,
 } from "../lib/format";
 import { desktopBridge } from "../lib/ipc";
-import { isV1RunActive, V1_TERMINAL_RUN_STATES } from "../lib/v1Adapters";
+import { loadChatExport } from "../lib/v1Client";
+import { buildV1ConversationMessages, isV1RunActive, V1_TERMINAL_RUN_STATES } from "../lib/v1Adapters";
 import type {
   ComposerAttachment,
   CoordinatorState,
@@ -52,8 +53,6 @@ import {
   IconFolderOpen,
   IconGlobe,
   IconLayers,
-  IconPause,
-  IconPlay,
   IconRefresh,
   IconSearch,
   IconSidebarRight,
@@ -83,7 +82,6 @@ export interface ChatWorkspaceProps {
   onToast?: (msg: string, tone?: "info" | "done" | "error") => void;
   onClearError: () => void;
   onShowAside: () => void;
-  onTogglePause: (session: SessionSummary) => Promise<void>;
   onOpenSummary: (session: SessionSummary) => void;
   onOpenModels: () => void;
   onOpenSvg: (doc: SvgDocumentRef) => void;
@@ -104,6 +102,8 @@ export interface ChatWorkspaceProps {
     action: "skip" | "retry"
   ) => Promise<void>;
   onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void>;
+  chatMode?: "workspace" | "quick";
+  onOpenImportChats?: () => void;
   onSendMessage: (payload: {
     text: string;
     attachments: ComposerAttachment[];
@@ -226,7 +226,6 @@ export function ChatWorkspace({
   onToast,
   onClearError,
   onShowAside,
-  onTogglePause,
   onOpenSummary,
   onOpenModels,
   onOpenSvg,
@@ -243,6 +242,8 @@ export function ChatWorkspace({
   onCancelRun,
   onResolveRecovery,
   onChangeV1Settings,
+  chatMode = "workspace",
+  onOpenImportChats,
   onSendMessage,
 }: ChatWorkspaceProps) {
   const { locale, t } = useI18n();
@@ -255,7 +256,6 @@ export function ChatWorkspace({
     extractPermissions(session?.options)
   );
   const [sending, setSending] = useState(false);
-  const [pauseBusy, setPauseBusy] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({});
   const [resolvingRecoveryIds, setResolvingRecoveryIds] = useState<Record<string, boolean>>({});
@@ -717,46 +717,89 @@ export function ChatWorkspace({
         }
       }
 
-      if (session && !isDraftingNew) {
-        void onChangeSettings({ model: nextModel, effort: nextEffort }).catch((err) => {
-          setLocalError(err instanceof Error ? err.message : String(err));
-        });
+      // Reset service tier if newly selected model is not ChatGPT or does not support current tier
+      const resolvedTargetId =
+        nextModel ||
+        connections?.preferenceModels?.[0]?.id ||
+        state?.models?.[0]?.id ||
+        "";
+      const targetPref = connections?.preferenceModels?.find(
+        (m) => m.id === resolvedTargetId || m.model === resolvedTargetId
+      );
+      const targetNative = (state?.models || []).find(
+        (m) => m.id === resolvedTargetId || m.model === resolvedTargetId
+      );
+      const isTargetChatgpt = Boolean(
+        targetPref
+          ? targetPref.auth === "chatgpt" || targetPref.source === "openai"
+          : targetNative?.auth === "chatgpt"
+      );
+      const targetTiers = targetPref?.serviceTiers || targetNative?.serviceTiers || [];
+      let nextServiceTier =
+        v1ChatSettings?.service_tier ?? permissions.serviceTier ?? null;
+      if (!isTargetChatgpt) {
+        nextServiceTier = null;
+      } else if (
+        nextServiceTier &&
+        targetTiers.length > 0 &&
+        !targetTiers.some(
+          (tier) => tier.id.toLowerCase() === nextServiceTier!.toLowerCase()
+        )
+      ) {
+        nextServiceTier = null;
       }
+      if (nextServiceTier !== (permissions.serviceTier ?? null)) {
+        setPermissions((prev) => ({ ...prev, serviceTier: nextServiceTier }));
+      }
+
+      void onChangeSettings({
+        model: nextModel,
+        effort: nextEffort,
+        serviceTier: nextServiceTier,
+      }).catch((err) => {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      });
     },
     [
       connections?.models,
       connections?.preferenceModels,
-      isDraftingNew,
       onChangeSettings,
+      permissions.serviceTier,
       selectedEffort,
-      session,
       state?.models,
       v1CapabilitiesByModel,
+      v1ChatSettings?.service_tier,
     ]
   );
 
   const handleChangeEffort = useCallback(
     (nextEffort: string) => {
       setSelectedEffort(nextEffort);
-      if (session && !isDraftingNew) {
-        void onChangeSettings({ effort: nextEffort }).catch((err) => {
-          setLocalError(err instanceof Error ? err.message : String(err));
-        });
-      }
+      void onChangeSettings({ effort: nextEffort }).catch((err) => {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      });
     },
-    [isDraftingNew, onChangeSettings, session]
+    [onChangeSettings]
   );
 
   const handleChangeIntensity = useCallback(
     (nextIntensity: TaskIntensity) => {
       setTaskIntensity(nextIntensity);
-      if (session && !isDraftingNew) {
-        void onChangeSettings({ task_intensity: nextIntensity }).catch((err) => {
-          setLocalError(err instanceof Error ? err.message : String(err));
-        });
-      }
+      void onChangeSettings({ task_intensity: nextIntensity }).catch((err) => {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      });
     },
-    [isDraftingNew, onChangeSettings, session]
+    [onChangeSettings]
+  );
+
+  const handleChangeServiceTier = useCallback(
+    (nextTier: string | null) => {
+      setPermissions((prev) => ({ ...prev, serviceTier: nextTier }));
+      void onChangeSettings({ serviceTier: nextTier }).catch((err) => {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      });
+    },
+    [onChangeSettings]
   );
 
   const handleChangePermissions = useCallback(
@@ -779,19 +822,6 @@ export function ChatWorkspace({
     },
     [isDraftingNew, onChangeSettings, session]
   );
-
-  const handlePauseClick = useCallback(async () => {
-    if (!session || pauseBusy) return;
-    setPauseBusy(true);
-    setLocalError("");
-    try {
-      await onTogglePause(session);
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setPauseBusy(false);
-    }
-  }, [onTogglePause, pauseBusy, session]);
 
   const handleRetryClick = useCallback(
     async (messageId: string) => {
@@ -946,9 +976,10 @@ export function ChatWorkspace({
 
   const draftKey = useMemo(() => {
     if (!isDraftingNew && selectedSessionId) return selectedSessionId;
+    if (chatMode === "quick") return "new:quick";
     if (newTarget?.kind === "project") return `new:project:${newTarget.cwd}`;
     return "new:loose";
-  }, [isDraftingNew, newTarget, selectedSessionId]);
+  }, [chatMode, isDraftingNew, newTarget, selectedSessionId]);
 
   const effectiveWorkspacePath = useMemo(() => {
     if (!isDraftingNew && session?.cwd) return session.cwd;
@@ -964,7 +995,7 @@ export function ChatWorkspace({
   }, [isDraftingNew, newTarget, session?.cwd, workspacePath]);
 
   const handleExportMarkdown = useCallback(async () => {
-    if (exporting || conversationBlocks.length === 0) return;
+    if (exporting || !session?.id) return;
     setExporting(true);
     setLocalError("");
     try {
@@ -981,7 +1012,9 @@ export function ChatWorkspace({
       lines.push("");
       lines.push("---");
 
-      for (const block of conversationBlocks) {
+      const history = await loadChatExport(session.id);
+      const blocks = groupConversationMessages(buildV1ConversationMessages(history));
+      for (const block of blocks) {
         if (block.kind !== "message") continue;
         const msg = block.message;
         const body = messageDisplayText(msg.text || "");
@@ -1019,7 +1052,7 @@ export function ChatWorkspace({
       setExporting(false);
     }
   }, [
-    conversationBlocks,
+    session?.id,
     effectiveWorkspacePath,
     exporting,
     headerTitle,
@@ -1089,31 +1122,17 @@ export function ChatWorkspace({
                 <IconSummary size={14} />
                 <span>{t("chat.openSummary")}</span>
               </button>
-              <button
-                type="button"
-                className={cn(
-                  "cy-btn cy-btn-sm",
-                  session.paused ? "cy-btn-primary" : "cy-btn-ghost"
-                )}
-                disabled={pauseBusy}
-                onClick={() => void handlePauseClick()}
-                title={
-                  session.paused
-                    ? t("chat.resumeCoordinator")
-                    : t("chat.pauseCoordinator")
-                }
-              >
-                {session.paused ? <IconPlay size={13} /> : <IconPause size={13} />}
-                <span>
-                  {session.paused
-                    ? t("chat.resumeCoordinator")
-                    : t("chat.pauseCoordinator")}
-                </span>
-              </button>
+              {isV1Active && activeRun && onCancelRun && (
+                <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm"
+                  disabled={cancellingRun} onClick={() => void handleCancelRun(activeRun.id)}>
+                  <IconX size={14} />
+                  <span>{t("v1.cancelRun")}</span>
+                </button>
+              )}
             </>
           ) : null}
 
-          {asideMode === "collapsed" ? (
+          {asideMode === "collapsed" && chatMode !== "quick" ? (
             <button
               type="button"
               className="cy-btn cy-btn-ghost cy-btn-sm"
@@ -1246,13 +1265,32 @@ export function ChatWorkspace({
           onScroll={handleScroll}
         >
           {isEmptyView ? (
-            <section className="cy-empty-state" aria-label={t("chat.emptyTitle")}>
+            <section
+              className="cy-empty-state"
+              aria-label={chatMode === "quick" ? t("v1.quickEmptyHeroTitle") : t("chat.emptyTitle")}
+            >
               <div className="cy-empty-emblem">
                 <div className="cy-empty-halo" aria-hidden="true" />
                 <CodeYMarkLarge size={74} className="cy-empty-mark" />
               </div>
-              <h2 className="cy-empty-title">{t("chat.emptyTitle")}</h2>
-              <p className="cy-empty-subtitle">{t("chat.emptySubtitle")}</p>
+              <h2 className="cy-empty-title">
+                {chatMode === "quick" ? t("v1.quickEmptyHeroTitle") : t("chat.emptyTitle")}
+              </h2>
+              <p className="cy-empty-subtitle">
+                {chatMode === "quick" ? t("v1.quickEmptyHeroSubtitle") : t("chat.emptySubtitle")}
+              </p>
+              {chatMode === "quick" && onOpenImportChats ? (
+                <div style={{ marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-sm"
+                    onClick={onOpenImportChats}
+                  >
+                    <IconDownload size={13} />
+                    <span>{t("v1.harnessImportTitle")}</span>
+                  </button>
+                </div>
+              ) : null}
               <div className="cy-empty-tips">
                 <div className="cy-empty-tip-card">
                   <span className="cy-empty-tip-icon" aria-hidden="true">
@@ -1524,6 +1562,7 @@ export function ChatWorkspace({
             onConsumePrefill={handleConsumePrefill}
             onChangeModel={handleChangeModel}
             onChangeEffort={handleChangeEffort}
+            onChangeServiceTier={handleChangeServiceTier}
             onChangeIntensity={handleChangeIntensity}
             onChangePermissions={handleChangePermissions}
             onOpenModels={onOpenModels}

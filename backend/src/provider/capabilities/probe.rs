@@ -26,8 +26,7 @@ impl Store {
         id: &str,
         input: ProbeInput,
     ) -> Result<Capabilities> {
-        let (model, secret) = self.model_credentials(id).await?;
-        let selected = RegistryReply { model, secret };
+        let selected = self.resolve_model(client, id).await?;
         let requested = known_checks(&selected, input)?;
         let results = stream::iter(requested.into_iter().map(|key| {
             let selected = &selected;
@@ -209,6 +208,6 @@ async fn ask(
     effort: Option<&str>,
 ) -> Result<Reply> {
     provider::generate(client,selected,Prompt{
-        effort,instructions:"This is an isolated CodeY compatibility probe. Follow the request precisely.",history,files,tools,
+        effort,service_tier:None,instructions:"This is an isolated CodeY compatibility probe. Follow the request precisely.",history,files,tools,
     },|_|async{Ok(())}).await
 }

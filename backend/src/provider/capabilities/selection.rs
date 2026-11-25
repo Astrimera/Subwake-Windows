@@ -1,5 +1,6 @@
 use super::{Capabilities, read, validate_feature};
 use crate::error::{Fault, Result};
+use crate::provider::preferences::ModelPreferences;
 use crate::provider::registry::{Model, select_model, select_models};
 use crate::store::Store;
 use serde_json::{Value, json};
@@ -50,24 +51,67 @@ pub async fn choose(
         }
         return Ok(model);
     }
-    let mut candidates = select_models(db).await?;
+    let mut candidates = ranked_models(db).await?;
     if let Some(id) = preferred {
         candidates.sort_by_key(|entry| entry.id != id)
     }
     for model in candidates {
-        if effort.is_some_and(|level| !model.spec.efforts.iter().any(|value| value == level)) {
-            continue;
-        }
-        let profile = read(db, &model).await?;
-        if effort.is_none_or(|level| profile.permits_effort(level))
-            && required.iter().all(|feature| profile.supports(feature))
-        {
+        if eligible(db, &model, required, effort).await? {
             return Ok(model);
         }
     }
     Err(Fault::conflict(
         "no available model matches all required capabilities",
     ))
+}
+
+async fn ranked_models(db: &mut SqliteConnection) -> Result<Vec<Model>> {
+    let mut models = select_models(db).await?;
+    let order = ModelPreferences::read(db).await?;
+    models.sort_by_key(|model| {
+        order
+            .preferences
+            .iter()
+            .position(|slot| slot.as_deref() == Some(model.id.as_str()))
+            .unwrap_or(order.preferences.len())
+    });
+    Ok(models)
+}
+
+async fn eligible(
+    db: &mut SqliteConnection,
+    model: &Model,
+    required: &[String],
+    effort: Option<&str>,
+) -> Result<bool> {
+    if effort.is_some_and(|level| !model.spec.efforts.iter().any(|value| value == level)) {
+        return Ok(false);
+    }
+    if required.is_empty() && effort.is_none() {
+        return Ok(true);
+    }
+    let profile = read(db, model).await?;
+    Ok(effort.is_none_or(|level| profile.permits_effort(level))
+        && required.iter().all(|feature| profile.supports(feature)))
+}
+
+pub(crate) async fn preferred_task_model(
+    db: &mut SqliteConnection,
+    required: &[String],
+    effort: Option<&str>,
+) -> Result<Option<String>> {
+    for id in ModelPreferences::read(db)
+        .await?
+        .preferences
+        .into_iter()
+        .flatten()
+    {
+        let model = select_model(db, Some(&id), None).await?;
+        if eligible(db, &model, required, effort).await? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 fn require(profile: &Capabilities, required: &[String]) -> Result<()> {
@@ -99,7 +143,7 @@ impl Store {
             .unwrap_or_default();
         validate_requirements(&required)?;
         let mut db = self.pool.acquire().await?;
-        let models = select_models(&mut db).await?;
+        let models = ranked_models(&mut db).await?;
         let mut output = vec![];
         for mut model in models {
             let profile = read(&mut db, &model).await?;

@@ -1,3 +1,4 @@
+import { policyPermissions } from "../../electron/permissions.mjs";
 import type {
   AgentTask,
   AttachmentMeta,
@@ -10,7 +11,9 @@ import type {
   PendingRequest,
   PermissionSelection,
   SessionSummary,
+  TaskIntensity,
   V1Approval,
+  V1ChatgptAuthStatus,
   V1ChatListRow,
   V1ChatSettings,
   V1Decision,
@@ -45,16 +48,287 @@ export function isV1RunActive(state: string | null | undefined): boolean {
   return Boolean(state && V1_ACTIVE_RUN_STATES.has(state as V1RunState));
 }
 
+export const CODEY_DEFAULT_POLICY_STORAGE_KEY = "codey-default-policy";
+const CODEY_CHAT_EXTRAS_STORAGE_KEY = "codey-chat-extras";
+
+export interface DefaultPolicyPrefs {
+  approval_policy?: string | null;
+  sandbox_mode?: string | null;
+  model_reasoning_effort?: string | null;
+  service_tier?: string | null;
+}
+
+export interface LocalChatExtras {
+  task_intensity?: TaskIntensity | null;
+  service_tier?: string | null;
+}
+
+const VALID_V1_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const VALID_TASK_INTENSITIES = new Set<TaskIntensity>([
+  "light",
+  "basic",
+  "standard",
+  "deep",
+  "very_high",
+  "extreme",
+]);
+
+export function normalizeChatgptServiceTier(raw?: string | null): string | null {
+  if (!raw) return null;
+  const norm = raw.trim().toLowerCase();
+  if (!norm || norm === "default" || norm === "standard") return null;
+  if (norm === "fast" || norm === "priority") return "priority";
+  if (norm === "ultrafast") return "ultrafast";
+  if (norm === "flex") return "flex";
+  return norm;
+}
+
+export function normalizeTaskIntensity(raw?: string | null): TaskIntensity {
+  if (raw && VALID_TASK_INTENSITIES.has(raw as TaskIntensity)) {
+    return raw as TaskIntensity;
+  }
+  return "standard";
+}
+
+export function intensityToMaxSteps(intensity?: TaskIntensity | null): number {
+  switch (intensity) {
+    case "light":
+      return 8;
+    case "basic":
+      return 16;
+    case "standard":
+      return 32;
+    case "deep":
+      return 48;
+    case "very_high":
+      return 64;
+    case "extreme":
+      return 96;
+    default:
+      return 32;
+  }
+}
+
+export function loadLocalChatExtras(chatId: string): LocalChatExtras | null {
+  if (typeof localStorage === "undefined" || !chatId) return null;
+  try {
+    const raw = localStorage.getItem(CODEY_CHAT_EXTRAS_STORAGE_KEY);
+    if (!raw) return null;
+    const map = JSON.parse(raw);
+    if (!map || typeof map !== "object") return null;
+    const entry = (map as Record<string, unknown>)[chatId];
+    return entry && typeof entry === "object" ? (entry as LocalChatExtras) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalChatExtras(chatId: string, patch: LocalChatExtras): void {
+  if (typeof localStorage === "undefined" || !chatId) return;
+  try {
+    let map: Record<string, LocalChatExtras> = {};
+    const raw = localStorage.getItem(CODEY_CHAT_EXTRAS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        map = parsed as Record<string, LocalChatExtras>;
+      }
+    }
+    const prev = map[chatId] || {};
+    map[chatId] = {
+      ...prev,
+      ...patch,
+    };
+    const keys = Object.keys(map);
+    if (keys.length > 200) {
+      for (const oldKey of keys.slice(0, keys.length - 200)) {
+        delete map[oldKey];
+      }
+    }
+    localStorage.setItem(CODEY_CHAT_EXTRAS_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore restricted storage
+  }
+}
+
+export function saveDefaultPolicyPrefs(cfg: Record<string, unknown> | null | undefined): void {
+  if (typeof localStorage === "undefined" || !cfg) return;
+  try {
+    const payload: DefaultPolicyPrefs = {
+      approval_policy: typeof cfg.approval_policy === "string" ? cfg.approval_policy : null,
+      sandbox_mode: typeof cfg.sandbox_mode === "string" ? cfg.sandbox_mode : null,
+      model_reasoning_effort:
+        typeof cfg.model_reasoning_effort === "string" ? cfg.model_reasoning_effort : null,
+      service_tier:
+        typeof cfg.service_tier === "string"
+          ? normalizeChatgptServiceTier(cfg.service_tier)
+          : null,
+    };
+    localStorage.setItem(CODEY_DEFAULT_POLICY_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore restricted storage
+  }
+}
+
+export function loadDefaultPolicyPrefs(): DefaultPolicyPrefs | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(CODEY_DEFAULT_POLICY_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as DefaultPolicyPrefs) : null;
+  } catch {
+    return null;
+  }
+}
+
+function escapeTomlBasicString(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function parseTomlScalarString(raw: string): string | null {
+  const rhs = raw.trim();
+  if (!rhs) return null;
+  if (rhs.startsWith('"')) {
+    let out = "";
+    for (let i = 1; i < rhs.length; i += 1) {
+      const ch = rhs[i];
+      if (ch === "\\" && i + 1 < rhs.length) {
+        const next = rhs[i + 1];
+        if (next === '"' || next === "\\") {
+          out += next;
+          i += 1;
+          continue;
+        }
+        if (next === "n") {
+          out += "\n";
+          i += 1;
+          continue;
+        }
+        if (next === "t") {
+          out += "\t";
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === '"') {
+        return out;
+      }
+      out += ch;
+    }
+    return out;
+  }
+  if (rhs.startsWith("'")) {
+    const end = rhs.indexOf("'", 1);
+    return end >= 0 ? rhs.slice(1, end) : rhs.slice(1);
+  }
+  const bare = rhs.replace(/\s+#.*$/, "").trim();
+  return bare || null;
+}
+
+export function parseTopLevelTomlStrings(content: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!content) return result;
+  const clean = content.startsWith("\uFEFF") ? content.slice(1) : content;
+  const lines = clean.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (trimmed.startsWith("[")) break;
+    const match = trimmed.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
+    if (!match) continue;
+    const val = parseTomlScalarString(match[2]);
+    if (val !== null) {
+      result[match[1]] = val;
+    }
+  }
+  return result;
+}
+
+export function upsertTopLevelTomlString(
+  content: string,
+  key: string,
+  value: string | null
+): string {
+  const hasBom = content.startsWith("\uFEFF");
+  const body = hasBom ? content.slice(1) : content;
+  const eol = body.includes("\r\n") ? "\r\n" : "\n";
+  const prefix = hasBom ? "\uFEFF" : "";
+
+  if (!body.trim()) {
+    if (!value) return "";
+    return `${prefix}${key} = "${escapeTomlBasicString(value)}"${eol}`;
+  }
+
+  const lines = body.split(/\r?\n/);
+  let firstSectionIdx = lines.length;
+  for (let i = 0; i < lines.length; i += 1) {
+    if (lines[i].trim().startsWith("[")) {
+      firstSectionIdx = i;
+      break;
+    }
+  }
+
+  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const keyRe = new RegExp(`^\\s*${escapedKey}\\s*=`);
+
+  const matchedIndices: number[] = [];
+  for (let i = 0; i < firstSectionIdx; i += 1) {
+    if (keyRe.test(lines[i])) {
+      matchedIndices.push(i);
+    }
+  }
+
+  const nextLines = [...lines];
+  if (!value) {
+    for (let i = matchedIndices.length - 1; i >= 0; i -= 1) {
+      nextLines.splice(matchedIndices[i], 1);
+    }
+  } else {
+    const assignment = `${key} = "${escapeTomlBasicString(value)}"`;
+    if (matchedIndices.length > 0) {
+      nextLines[matchedIndices[0]] = assignment;
+      for (let i = matchedIndices.length - 1; i >= 1; i -= 1) {
+        nextLines.splice(matchedIndices[i], 1);
+      }
+    } else {
+      let lastTopContentIdx = -1;
+      for (let i = 0; i < firstSectionIdx; i += 1) {
+        if (nextLines[i].trim() !== "") {
+          lastTopContentIdx = i;
+        }
+      }
+      if (lastTopContentIdx >= 0) {
+        nextLines.splice(lastTopContentIdx + 1, 0, assignment);
+      } else if (firstSectionIdx === 0) {
+        nextLines.splice(0, 0, assignment, "");
+      } else {
+        nextLines.splice(0, 0, assignment);
+      }
+    }
+  }
+
+  while (nextLines.length > 0 && nextLines[nextLines.length - 1] === "") {
+    nextLines.pop();
+  }
+  if (nextLines.length === 0) return "";
+  return `${prefix}${nextLines.join(eol)}${eol}`;
+}
+
 export function defaultV1ChatSettings(): V1ChatSettings {
+  const prefs = loadDefaultPolicyPrefs();
+  const permissions = policyPermissions(prefs?.sandbox_mode, prefs?.approval_policy);
+  const rawEffort = prefs?.model_reasoning_effort?.trim().toLowerCase() || "";
+  const effort = rawEffort && VALID_V1_EFFORTS.has(rawEffort) ? rawEffort : null;
+  const serviceTier = normalizeChatgptServiceTier(prefs?.service_tier ?? null);
+
   return {
     role_id: null,
     model_id: null,
-    effort: null,
-    permissions: {
-      write: "ask",
-      shell: "ask",
-      mcp: "ask",
-    },
+    effort,
+    service_tier: serviceTier,
+    task_intensity: "standard",
+    permissions,
     skills: [],
     mcp_servers: [],
     plugins: [],
@@ -83,14 +357,8 @@ export function v1PermissionsToLegacy(perms?: V1Permissions | null): PermissionS
 }
 
 export function legacyPermissionsToV1(perm: PermissionSelection): V1Permissions {
-  if (perm.sandboxMode === "readOnly") {
-    return { write: "deny", shell: "deny", mcp: "ask" };
-  }
-  if (perm.sandboxMode === "dangerFullAccess" || perm.approvalPolicy === "never") {
-    return { write: "allow", shell: "allow", mcp: "allow" };
-  }
-  const decision: V1Decision = perm.approvalPolicy === "untrusted" ? "ask" : "ask";
-  return { write: decision, shell: decision, mcp: decision };
+  const sandbox = { readOnly: "read-only", workspaceWrite: "workspace-write", dangerFullAccess: "danger-full-access" }[perm.sandboxMode];
+  return policyPermissions(sandbox, perm.approvalPolicy);
 }
 
 export function classifyFileKind(file?: Partial<V1File> | null): "svg" | "image" | "file" {
@@ -146,7 +414,8 @@ export function mapV1ChatToSessionSummary(
 ): SessionSummary {
   const project = chat.project_id ? projectsById.get(chat.project_id) : undefined;
   const chatRuns = runsByChatId?.get(chat.id) || [];
-  const latestRun = chatRuns[0] || null;
+  const activeRun = chatRuns.find((run) => isV1RunActive(run.state));
+  const latestRun = activeRun || chatRuns[0] || null;
   const effectiveRunState = latestRun?.state || chat.run_state || null;
   const running = isV1RunActive(effectiveRunState);
 
@@ -158,14 +427,24 @@ export function mapV1ChatToSessionSummary(
       ).length
     : 0;
 
+  const localExtras = loadLocalChatExtras(chat.id);
+  const resolvedIntensity = normalizeTaskIntensity(
+    chat.settings?.task_intensity ?? localExtras?.task_intensity ?? "standard"
+  );
+  const resolvedServiceTier = normalizeChatgptServiceTier(
+    chat.settings?.service_tier !== undefined
+      ? chat.settings.service_tier
+      : localExtras?.service_tier ?? null
+  );
+
   return {
     id: chat.id,
     title: chat.title,
     cwd: project?.root || "",
-    model: latestRun?.model_id || chat.settings?.model_id || null,
-    effort: latestRun?.effort ?? chat.settings?.effort ?? null,
+    model: activeRun?.model_id || chat.settings?.model_id || null,
+    effort: activeRun ? activeRun.effort : chat.settings?.effort ?? null,
     scope: chat.kind === "top" ? "global" : "project",
-    task_intensity: "standard",
+    task_intensity: resolvedIntensity,
     thread_id: chat.id,
     turn_id: latestRun?.id ?? null,
     status: mapV1RunStateToSessionStatus(effectiveRunState),
@@ -176,15 +455,23 @@ export function mapV1ChatToSessionSummary(
     pending_count: effectiveRunState === "queued" ? 1 : 0,
     active_agent_count: (running ? 1 : 0) + activeChildTasks,
     options: JSON.stringify({
-      v1Settings: chat.settings,
+      v1Settings: {
+        ...chat.settings,
+        service_tier: resolvedServiceTier,
+        task_intensity: resolvedIntensity,
+      },
       ...v1PermissionsToLegacy(chat.settings?.permissions),
+      serviceTier: resolvedServiceTier,
     }),
-    created: chat.created_at,
-    updated: chat.updated_at,
+    created: chat.created_at / 1000,
+    updated: chat.updated_at / 1000,
     message_sequence: chat.read_seq + (chat.unread || 0),
     last_read_sequence: chat.read_seq,
     unread_count: chat.unread || 0,
     prompt_summary: null,
+    mode: chat.mode === "quick" ? "quick" : "workspace",
+    project_id: chat.project_id ?? null,
+    archived: Boolean(chat.archived),
   };
 }
 
@@ -200,9 +487,15 @@ export function filterModelEffortsByCapabilities(
 export function mapV1ModelsToConnections(
   models: V1Model[],
   summarySettings: V1SummarySettings | null,
-  capabilitiesByModel?: Record<string, V1ModelCapabilities>
+  capabilitiesByModel?: Record<string, V1ModelCapabilities>,
+  chatgptAuth?: V1ChatgptAuthStatus | null,
+  preferences: (string | null)[] = []
 ): ModelConnections {
-  const publicModels: CustomModelPublic[] = models.map((m) => ({
+  const apiModels = models.filter((m) => m.spec.auth !== "chatgpt");
+  const hasChatgptModels = models.some((m) => m.spec.auth === "chatgpt");
+  const chatgptConnected = Boolean(chatgptAuth?.connected || hasChatgptModels);
+
+  const publicModels: CustomModelPublic[] = apiModels.map((m) => ({
     id: m.id,
     name: m.spec.name,
     model: m.spec.model,
@@ -216,24 +509,21 @@ export function mapV1ModelsToConnections(
   }));
 
   return {
-    chatgpt: false,
+    chatgpt: chatgptConnected,
     openai: false,
     ready: models.length > 0,
-    loginPending: false,
+    loginPending: chatgptAuth?.status === "pending",
     models: publicModels,
-    preferenceModels: publicModels.map((m) => ({
+    preferenceModels: models.map((m) => ({
       id: m.id,
-      name: m.name,
-      model: m.model,
-      source: "api" as const,
+      name: m.spec.name,
+      model: m.spec.model,
+      source: m.spec.auth === "chatgpt" ? ("openai" as const) : ("api" as const),
+      auth: m.spec.auth ?? "api",
+      efforts: filterModelEffortsByCapabilities(m, capabilitiesByModel?.[m.id]),
+      serviceTiers: m.spec.service_tiers || [],
     })),
-    modelPreferences: [
-      models[0]?.id ?? null,
-      models[1]?.id ?? null,
-      models[2]?.id ?? null,
-      models[3]?.id ?? null,
-      models[4]?.id ?? null,
-    ],
+    modelPreferences: Array.from({ length: 5 }, (_, index) => preferences[index] ?? null),
     promptSummaryModel: summarySettings?.model_id ?? null,
     workspace: "",
     looseWorkspace: "",
@@ -250,6 +540,8 @@ export function mapV1ModelsToNativeList(
       id: m.id,
       model: m.spec.model,
       displayName: m.spec.name,
+      auth: m.spec.auth ?? "api",
+      serviceTiers: m.spec.service_tiers || [],
       supportedReasoningEfforts: efforts.map((e) => ({ reasoningEffort: e })),
       defaultReasoningEffort: efforts[0] ?? null,
     };
@@ -342,7 +634,7 @@ export function buildV1ConversationMessages(params: {
         role: "user",
         text: item.text || "",
         status: "delivered",
-        created: msg.created_at,
+        created: msg.created_at / 1000,
         phase: null,
         updated_revision: msg.seq,
         notification_sequence: msg.seq,
@@ -366,7 +658,7 @@ export function buildV1ConversationMessages(params: {
         role: "assistant",
         text,
         status: "delivered",
-        created: msg.created_at,
+        created: msg.created_at / 1000,
         phase: hasCalls ? "commentary" : "final_answer",
         updated_revision: msg.seq,
         notification_sequence: msg.seq,
@@ -381,7 +673,7 @@ export function buildV1ConversationMessages(params: {
         role: "progress",
         text: formatToolOutputBrief(item.name, item.output),
         status: "delivered",
-        created: msg.created_at,
+        created: msg.created_at / 1000,
         phase: "commentary",
         updated_revision: msg.seq,
         notification_sequence: msg.seq,
@@ -399,7 +691,7 @@ export function buildV1ConversationMessages(params: {
         role: "progress",
         text: item.text || "",
         status: "delivered",
-        created: msg.created_at,
+        created: msg.created_at / 1000,
         phase: "commentary",
         updated_revision: msg.seq,
         notification_sequence: msg.seq,
@@ -430,7 +722,7 @@ export function buildV1ConversationMessages(params: {
       role: "user",
       text: inp.item.text || "",
       status: inp.state === "applied" ? "delivered" : inp.state === "closed" ? "failed" : "pending",
-      created: inp.created_at,
+      created: inp.created_at / 1000,
       phase: null,
       updated_revision: inp.seq,
       notification_sequence: inp.seq,
@@ -461,7 +753,7 @@ export function buildV1ConversationMessages(params: {
       role: "assistant",
       text: streamingDelta.text,
       status: "streaming",
-      created: streamingDelta.updatedAt,
+      created: streamingDelta.updatedAt / 1000,
       phase: "final_answer",
       updated_revision: Number.MAX_SAFE_INTEGER,
       notification_sequence: 0,
@@ -509,8 +801,8 @@ export function mapV1TaskToAgentTask(
     checks: task.spec.checks || [],
     outputs: [],
     result: task.result_excerpt || null,
-    created_at: task.created_at,
-    updated_at: task.updated_at,
+    created_at: task.created_at / 1000,
+    updated_at: task.updated_at / 1000,
     cwd: project?.root || "",
     root_thread_id: task.source_chat_id,
     source_chat_id: task.source_chat_id,
@@ -565,8 +857,8 @@ export function mapV1RunsToAgents(
       turn_id: run.id,
       activity: isV1RunActive(run.state) ? run.state : null,
       error: run.error,
-      started_at: run.started_at ?? run.created_at,
-      updated_at: run.updated_at,
+      started_at: (run.started_at ?? run.created_at) / 1000,
+      updated_at: run.updated_at / 1000,
       task_summary: task?.spec.brief || undefined,
       latest_reply: task?.result_excerpt || undefined,
       steps: run.steps,

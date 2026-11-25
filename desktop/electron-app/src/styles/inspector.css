@@ -2545,17 +2545,11 @@ button.cy-git-branch-chip:active {
 }
 
 .cy-monitor-select {
+  min-height: 30px;
   height: 30px;
-  padding: 0 26px 0 9px;
+  padding: 0 9px;
   font-size: 12px;
-  appearance: none;
   background-color: var(--bg-main);
-  background-image: linear-gradient(45deg, transparent 50%, var(--fg-muted) 50%),
-    linear-gradient(135deg, var(--fg-muted) 50%, transparent 50%);
-  background-position: calc(100% - 13px) 12px, calc(100% - 9px) 12px;
-  background-size: 4px 4px;
-  background-repeat: no-repeat;
-  cursor: pointer;
 }
 
 .cy-monitor-model-select {

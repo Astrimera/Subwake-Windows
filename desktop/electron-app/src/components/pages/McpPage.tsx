@@ -3,6 +3,7 @@ import type {
   StatusTone,
   V1Capabilities,
   V1McpEntry,
+  V1McpImportFormat,
   V1McpImportResponse,
   V1McpOAuthStatus,
   V1McpProbeResult,
@@ -12,6 +13,7 @@ import { useI18n } from "../../i18n";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
+import { CustomSelect } from "../CustomSelect";
 import {
   IconAlert,
   IconCheck,
@@ -43,6 +45,7 @@ export interface McpPageProps {
 
 interface PendingMcpImportPreview {
   file: string;
+  format: V1McpImportFormat | "";
   data: V1McpImportResponse;
 }
 
@@ -567,14 +570,20 @@ export function McpPage({
     if (importingPreview || committingImport) return;
     try {
       const picked = await desktopBridge.pickSingleFile({
-        title: t("v1.extImportMcp"),
-        filters: [{ name: "JSON", extensions: ["json"] }],
+        title: t("v1.harnessPickMcpFile"),
+        filters: [
+          {
+            name: "MCP Config (JSON / JSONC / TOML)",
+            extensions: ["json", "jsonc", "toml"],
+          },
+          { name: "All Files", extensions: ["*"] },
+        ],
       });
       if (picked.canceled || !picked.path) return;
       const file = picked.path.trim();
       setImportingPreview(true);
       const preview = await v1Api.importMcpServers(file, true);
-      setPendingImport({ file, data: preview });
+      setPendingImport({ file, format: "", data: preview });
     } catch (err) {
       onNotify?.(errorMessage(err), "error");
     } finally {
@@ -582,11 +591,39 @@ export function McpPage({
     }
   }, [committingImport, importingPreview, onNotify, t]);
 
+  const handleChangeImportFormat = useCallback(
+    async (nextFormat: V1McpImportFormat | "") => {
+      if (!pendingImport || importingPreview || committingImport) return;
+      setImportingPreview(true);
+      try {
+        const preview = await v1Api.importMcpServers(
+          pendingImport.file,
+          true,
+          nextFormat || undefined
+        );
+        setPendingImport({
+          file: pendingImport.file,
+          format: nextFormat,
+          data: preview,
+        });
+      } catch (err) {
+        onNotify?.(errorMessage(err), "error");
+      } finally {
+        setImportingPreview(false);
+      }
+    },
+    [committingImport, importingPreview, onNotify, pendingImport]
+  );
+
   const handleConfirmMcpJsonImport = useCallback(async () => {
     if (!pendingImport || committingImport) return;
     setCommittingImport(true);
     try {
-      const res = await v1Api.importMcpServers(pendingImport.file, false);
+      const res = await v1Api.importMcpServers(
+        pendingImport.file,
+        false,
+        pendingImport.format || undefined
+      );
       setPendingImport(null);
       await loadServers(true);
       if (res?.mcp_servers?.[0]?.id) {
@@ -1051,9 +1088,31 @@ export function McpPage({
                   <h2 className="cy-card-title">
                     {t("v1.extImportMcp")} ({pendingImport.data.mcp_servers.length})
                   </h2>
+                  {pendingImport.data.format ? (
+                    <span className="cy-tag cy-mono" data-tone="active">
+                      {pendingImport.data.format}
+                    </span>
+                  ) : null}
                 </div>
                 <div className="cy-v1-preview-path cy-mono" title={pendingImport.file}>
                   {pendingImport.file}
+                </div>
+                <div style={{ marginTop: 6 }}>
+                  <CustomSelect
+                    value={pendingImport.format}
+                    disabled={importingPreview || committingImport}
+                    ariaLabel={t("v1.harnessFormatLabel")}
+                    options={[
+                      { value: "", label: t("v1.harnessMcpFormatAuto") },
+                      { value: "mcp_json", label: t("v1.harnessMcpFormatMcpJson") },
+                      { value: "codex_toml", label: t("v1.harnessMcpFormatCodexToml") },
+                      { value: "opencode_jsonc", label: t("v1.harnessMcpFormatOpencode") },
+                      { value: "gemini_settings", label: t("v1.harnessMcpFormatGemini") },
+                    ]}
+                    onChange={(val) =>
+                      void handleChangeImportFormat(val as V1McpImportFormat | "")
+                    }
+                  />
                 </div>
               </div>
 
@@ -1117,15 +1176,38 @@ export function McpPage({
                   </span>
                   <div className="cy-errors-list">
                     {pendingImport.data.report.map((item, idx) => {
-                      const text =
+                      const obj =
                         typeof item === "string"
-                          ? item
-                          : [item.name, item.status, item.detail]
-                              .filter(Boolean)
-                              .join(" · ");
+                          ? { name: "", status: "", detail: item }
+                          : item;
+                      const text = [obj.name, obj.status, obj.detail]
+                        .filter(Boolean)
+                        .join(" · ");
+                      const needsConfig = obj.status === "requires_configuration";
                       return (
-                        <div key={idx} className="cy-errors-row">
+                        <div
+                          key={idx}
+                          className="cy-errors-row"
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                          }}
+                        >
                           <span>{text}</span>
+                          {needsConfig && obj.name ? (
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-sm"
+                              onClick={() => {
+                                setAddName(obj.name || "");
+                                setAddFormOpen(true);
+                              }}
+                            >
+                              {t("v1.harnessMcpFillForm")}
+                            </button>
+                          ) : null}
                         </div>
                       );
                     })}

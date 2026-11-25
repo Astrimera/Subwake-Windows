@@ -563,10 +563,9 @@ describe("electron/main.cjs & preload.cjs parity + Git + Config IPC contract che
     assert.match(mainSource, /codey-ui\.log/);
     assert.match(mainSource, /MAX_UI_LOG_BYTES/);
     assert.match(mainSource, /watchChatgptLogin/);
-    assert.match(mainSource, /body\.apply === true/);
     assert.match(mainSource, /MAX_CODEX_CONFIG_BYTES/);
     assert.match(mainSource, /config\.toml/);
-    assert.match(mainSource, /syncNativeClientWithConnections/);
+    assert.doesNotMatch(mainSource, /nativeAppServerClient\.start/);
   });
 
   it("exposes all 9 new frozen bridge methods on window.codey in preload.cjs", () => {

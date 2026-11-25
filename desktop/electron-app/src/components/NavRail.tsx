@@ -10,19 +10,21 @@ import {
   IconPlug,
   IconPuzzle,
   IconSettings,
-  IconTerminal,
   IconUsers,
+  IconZap,
 } from "./Icons";
 import "../styles/codex-page.css";
 
 export interface NavRailProps {
   activePage: AppPageId;
+  quickSupported: boolean;
   onSelectPage: (page: AppPageId) => void;
   nativeStatus: NativeBackendStatus;
   onReconnectNative: () => void;
   activeAgentsCount?: number;
   pendingApprovalsCount?: number;
   unreadCodeyCount?: number;
+  unreadQuickCount?: number;
   runningAutomationsCount?: number;
 }
 
@@ -41,10 +43,10 @@ const TOP_NAV_ITEMS: TopNavItem[] = [
     renderIcon: () => <CodeYMarkSmall size={19} />,
   },
   {
-    id: "codex",
-    labelKey: "nav.codex",
+    id: "quick",
+    labelKey: "nav.quick",
     shortcut: "Ctrl+2",
-    renderIcon: () => <IconTerminal size={17} />,
+    renderIcon: () => <IconZap size={17} />,
   },
   {
     id: "skills",
@@ -90,12 +92,14 @@ function formatBadgeCount(count: number): string {
 
 export const NavRail = React.memo(function NavRail({
   activePage,
+  quickSupported,
   onSelectPage,
   nativeStatus,
   onReconnectNative,
   activeAgentsCount = 0,
   pendingApprovalsCount = 0,
   unreadCodeyCount = 0,
+  unreadQuickCount = 0,
   runningAutomationsCount = 0,
 }: NavRailProps) {
   const { t } = useI18n();
@@ -124,20 +128,28 @@ export const NavRail = React.memo(function NavRail({
         {TOP_NAV_ITEMS.map((item) => {
           const isActive = activePage === item.id;
           const label = t(item.labelKey);
-          const showUnread = item.id === "codey" && unreadCodeyCount > 0;
-          const showApprovals = item.id === "codex" && pendingApprovalsCount > 0;
+          const showCodeyUnread = item.id === "codey" && unreadCodeyCount > 0;
+          const showQuickUnread = item.id === "quick" && unreadQuickCount > 0;
+          const unreadForItem = showCodeyUnread
+            ? unreadCodeyCount
+            : showQuickUnread
+              ? unreadQuickCount
+              : 0;
+          const showUnread = unreadForItem > 0;
+          const showApprovals = item.id === "monitor" && pendingApprovalsCount > 0;
           const showAgentPulse = item.id === "monitor" && activeAgentsCount > 0;
           const showAutomationPulse = item.id === "automations" && runningAutomationsCount > 0;
           const showPulse = showAgentPulse || showAutomationPulse;
           const pulseCount = showAgentPulse ? activeAgentsCount : runningAutomationsCount;
 
           const ariaLabel = showUnread
-            ? `${label} (${t("sidebar.unreadLabel", { count: unreadCodeyCount })})`
+            ? `${label} (${t("sidebar.unreadLabel", { count: unreadForItem })})`
             : label;
 
           return (
             <button
               key={item.id}
+              disabled={item.id === "quick" && !quickSupported}
               type="button"
               className={cn("cy-navrail-btn", isActive && "is-active")}
               aria-label={ariaLabel}
@@ -151,7 +163,7 @@ export const NavRail = React.memo(function NavRail({
 
               {showUnread ? (
                 <span className="cy-navrail-badge cy-tabular" aria-hidden="true">
-                  {formatBadgeCount(unreadCodeyCount)}
+                  {formatBadgeCount(unreadForItem)}
                 </span>
               ) : null}
 

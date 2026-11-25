@@ -1,22 +1,24 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   LocalProject,
-  NativeSkillMetadata,
+  V1Capabilities,
   V1Project,
   V1ProjectContext,
   V1Skill,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
 import { basename, cn, normalizePath } from "../../lib/format";
-import { decodeBase64Utf8, desktopBridge, nativeRpc } from "../../lib/ipc";
-import { v1Api } from "../../lib/v1Client";
+import { desktopBridge } from "../../lib/ipc";
+import { hasV1Feature, v1Api } from "../../lib/v1Client";
 import { MarkdownContent } from "../MarkdownContent";
+import { CustomSelect } from "../CustomSelect";
 import {
   CodeYMarkSmall,
   IconAlert,
   IconBook,
   IconChevronDown,
   IconChevronRight,
+  IconDownload,
   IconExternalLink,
   IconFile,
   IconFileCode,
@@ -25,16 +27,18 @@ import {
   IconFolderPlus,
   IconRefresh,
   IconSearch,
-  IconTerminal,
   IconTrash,
   IconX,
+  IconZap,
 } from "../Icons";
 
 export interface SkillsPageProps {
   projects: LocalProject[];
   activeWorkspace: string;
-  onUseSkillInCodey: (skill: NativeSkillMetadata) => void;
-  onUseSkillInCodex: (skill: NativeSkillMetadata) => void;
+  v1Capabilities?: V1Capabilities | null;
+  onUseSkillInCodey: (skill: V1Skill, project?: V1Project) => void;
+  onUseSkillInQuick: (skill: V1Skill, project?: V1Project) => void;
+  onOpenSkillImport?: () => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1RefreshNonce?: number;
 }
@@ -99,22 +103,7 @@ function formatError(err: unknown): string {
 }
 
 function skillLocation(skill: V1Skill): string {
-  return skill.path || skill.directory || "";
-}
-
-function toNativeSkillMetadata(
-  skill: V1Skill,
-  source: "installed" | "project"
-): NativeSkillMetadata {
-  return {
-    name: skill.name,
-    description: skill.description || "",
-    shortDescription: skill.description || "",
-    path: skill.path || skill.directory || skill.id,
-    scope: source === "project" ? "repo" : "user",
-    enabled: true,
-    pluginId: null,
-  };
+  return skill.root || skill.path || skill.directory || "";
 }
 
 function formatSkippedItem(
@@ -132,12 +121,16 @@ function formatSkippedItem(
 export function SkillsPage({
   projects,
   activeWorkspace,
+  v1Capabilities,
   onUseSkillInCodey,
-  onUseSkillInCodex,
+  onUseSkillInQuick,
+  onOpenSkillImport,
   onNotify,
   v1RefreshNonce,
 }: SkillsPageProps) {
   const { t } = useI18n();
+  const supportsSkillImport =
+    !v1Capabilities || hasV1Feature(v1Capabilities, "skill_package_import");
 
   const [installedSkills, setInstalledSkills] = useState<V1Skill[]>([]);
   const [loading, setLoading] = useState(true);
@@ -162,12 +155,12 @@ export function SkillsPage({
   const [expandedInstructions, setExpandedInstructions] = useState<Record<string, boolean>>({});
 
   // Fallback SKILL.md read when body is absent
+  const [docError, setDocError] = useState("");
   const [fallbackDoc, setFallbackDoc] = useState<string | null>(null);
   const [docLoading, setDocLoading] = useState(false);
 
   const listReqIdRef = useRef(0);
   const contextReqIdRef = useRef(0);
-  const docReqIdRef = useRef(0);
   const deleteTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -359,44 +352,23 @@ export function SkillsPage({
     setConfirmDeleteId(null);
   }, [selectedItem?.key]);
 
-  // Load SKILL.md via fs/readFile only if v1 skill didn't include inline body
+  const selectedSkillId = selectedItem?.skill.id;
+  const selectedSkillBody = selectedItem?.skill.body;
+  const documentProject = selectedItem?.source === "project" ? selectedProjectId : undefined;
+  const supportsDocument = hasV1Feature(v1Capabilities, "skill_document");
   useEffect(() => {
-    const reqId = ++docReqIdRef.current;
-    const skill = selectedItem?.skill;
-    if (!skill) {
-      setFallbackDoc(null);
-      setDocLoading(false);
-      return;
-    }
-    if (skill.body && skill.body.trim()) {
-      setFallbackDoc(null);
-      setDocLoading(false);
-      return;
-    }
-    const targetPath = skill.path;
-    if (!targetPath) {
-      setFallbackDoc(null);
-      setDocLoading(false);
-      return;
-    }
-    setDocLoading(true);
+    let current = true;
     setFallbackDoc(null);
-    void nativeRpc<{ dataBase64: string }>("fs/readFile", { path: targetPath })
-      .then((res) => {
-        if (reqId !== docReqIdRef.current) return;
-        const decoded = decodeBase64Utf8(res?.dataBase64 || "");
-        setFallbackDoc(decoded.trim() ? decoded : null);
-      })
-      .catch(() => {
-        if (reqId !== docReqIdRef.current) return;
-        setFallbackDoc(null);
-      })
-      .finally(() => {
-        if (reqId === docReqIdRef.current) {
-          setDocLoading(false);
-        }
-      });
-  }, [selectedItem?.key, selectedItem?.skill?.body, selectedItem?.skill?.path]);
+    setDocError("");
+    setDocLoading(false);
+    if (!selectedSkillId || selectedSkillBody || !supportsDocument) return;
+    setDocLoading(true);
+    void v1Api.skillDocument(selectedSkillId, documentProject)
+      .then(({ body }) => { if (current) setFallbackDoc(body); })
+      .catch((error) => { if (current) setDocError(formatError(error)); })
+      .finally(() => { if (current) setDocLoading(false); });
+    return () => { current = false; };
+  }, [selectedSkillId, selectedSkillBody, documentProject, supportsDocument]);
 
   const rawDocContent = selectedItem?.skill.body || fallbackDoc || "";
   const parsedDoc = useMemo(() => {
@@ -494,6 +466,16 @@ export function SkillsPage({
           </div>
         </div>
         <div className="cy-page-actions">
+          {supportsSkillImport && onOpenSkillImport ? (
+            <button
+              type="button"
+              className="cy-btn cy-btn-primary"
+              onClick={onOpenSkillImport}
+            >
+              <IconDownload size={14} />
+              <span>{t("v1.harnessSkillImportBtn")}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="cy-btn cy-btn-mint"
@@ -599,27 +581,22 @@ export function SkillsPage({
                   <label className="cy-field-label" htmlFor="cy-skill-project-select">
                     {t("sidebar.projects")}
                   </label>
-                  <select
+                  <CustomSelect
                     id="cy-skill-project-select"
-                    className="cy-select cy-v1-project-select"
+                    className="cy-v1-project-select"
+                    ariaLabel={t("sidebar.projects")}
                     value={selectedProjectId}
-                    onChange={(e) => setSelectedProjectId(e.target.value)}
                     disabled={v1Projects.length === 0}
-                  >
-                    {v1Projects.length === 0 ? (
-                      <option value="">
-                        {projects.length === 0
-                          ? t("sidebar.emptyProjects")
-                          : t("sidebar.emptyProjects")}
-                      </option>
-                    ) : (
-                      v1Projects.map((proj) => (
-                        <option key={proj.id} value={proj.id}>
-                          {proj.title || basename(proj.root)} — {proj.root}
-                        </option>
-                      ))
-                    )}
-                  </select>
+                    options={
+                      v1Projects.length === 0
+                        ? [{ value: "", label: t("sidebar.emptyProjects") }]
+                        : v1Projects.map((proj) => ({
+                            value: proj.id,
+                            label: `${proj.title || basename(proj.root)} — ${proj.root}`,
+                          }))
+                    }
+                    onChange={(val) => setSelectedProjectId(val)}
+                  />
                 </div>
 
                 {selectedProject ? (
@@ -974,7 +951,7 @@ export function SkillsPage({
                     className="cy-btn cy-btn-mint"
                     onClick={() =>
                       onUseSkillInCodey(
-                        toNativeSkillMetadata(selectedItem.skill, selectedItem.source)
+                        selectedItem.skill, selectedItem.source === "project" ? selectedProject ?? undefined : undefined
                       )
                     }
                   >
@@ -984,14 +961,15 @@ export function SkillsPage({
                   <button
                     type="button"
                     className="cy-btn cy-btn-primary"
+                    disabled={!hasV1Feature(v1Capabilities, "quick_chat")}
                     onClick={() =>
-                      onUseSkillInCodex(
-                        toNativeSkillMetadata(selectedItem.skill, selectedItem.source)
+                      onUseSkillInQuick(
+                        selectedItem.skill, selectedItem.source === "project" ? selectedProject ?? undefined : undefined
                       )
                     }
                   >
-                    <IconTerminal size={14} />
-                    <span>{t("skills.useInCodex")}</span>
+                    <IconZap size={14} />
+                    <span>{t("skills.useInQuick")}</span>
                   </button>
                 </div>
               </div>
@@ -1039,7 +1017,7 @@ export function SkillsPage({
                   </div>
                 ) : !parsedDoc ? (
                   <p className="cy-card-subtitle" style={{ margin: 0 }}>
-                    {t("skills.docEmpty")}
+                    {docError || t("skills.docEmpty")}
                   </p>
                 ) : (
                   <>
@@ -1062,7 +1040,7 @@ export function SkillsPage({
                       </div>
                     ) : (
                       <p className="cy-card-subtitle" style={{ margin: 0 }}>
-                        {t("skills.docEmpty")}
+                        {docError || t("skills.docEmpty")}
                       </p>
                     )}
                   </>

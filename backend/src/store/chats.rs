@@ -16,6 +16,35 @@ pub struct NewChat {
     pub title: Option<String>,
     pub project_id: Option<String>,
     pub settings: ChatSettings,
+    pub mode: ChatMode,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMode {
+    #[default]
+    Workspace,
+    Quick,
+}
+
+impl ChatMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Workspace => "workspace",
+            Self::Quick => "quick",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ChatFilter<'a> {
+    pub project: Option<&'a str>,
+    pub search: &'a str,
+    pub archived: bool,
+    pub limit: Option<i64>,
+    pub cursor: Option<&'a str>,
+    pub scope: Option<&'a str>,
+    pub mode: Option<ChatMode>,
 }
 
 #[derive(Deserialize)]
@@ -68,8 +97,8 @@ pub(crate) async fn insert_chat(
     }
     let identifier = id();
     sqlx::query(
-        "INSERT INTO chats(id,kind,title,project_id,parent_id,depth,settings,created_at,updated_at)
-                 VALUES(?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO chats(id,kind,title,project_id,parent_id,depth,settings,created_at,updated_at,mode)
+                 VALUES(?,?,?,?,?,?,?,?,?,?)",
     )
     .bind(&identifier)
     .bind(kind)
@@ -80,6 +109,7 @@ pub(crate) async fn insert_chat(
     .bind(serde_json::to_string(&new.settings)?)
     .bind(now())
     .bind(now())
+    .bind(new.mode.as_str())
     .execute(&mut *db)
     .await?;
     super::events::event(db, "chat.created", Some(&identifier), None, None, json!({})).await?;
@@ -177,20 +207,22 @@ impl Store {
         Ok(chat)
     }
 
-    pub async fn find_chats(
-        &self,
-        project: Option<&str>,
-        search: &str,
-        archived: bool,
-        limit: i64,
-        cursor: Option<&str>,
-        scope: Option<&str>,
-    ) -> Result<Page<ChatListRow>> {
+    pub async fn find_chats(&self, filter: ChatFilter<'_>) -> Result<Page<ChatListRow>> {
+        let ChatFilter {
+            project,
+            search,
+            archived,
+            limit,
+            cursor,
+            scope,
+            mode,
+        } = filter;
         if search.len() > 512 {
             return Err(Fault::invalid("search is too long"));
         }
         let key = Cursor::decode(cursor)?;
-        let limit = limit.clamp(1, 200);
+        let limit = limit.unwrap_or(100).clamp(1, 200);
+        let mode = mode.map(ChatMode::as_str);
         let rows: Vec<ChatListRow> = sqlx::query_as(
             "SELECT c.*, (2*(c.kind='top')+c.pinned) AS priority,
              (SELECT COUNT(*) FROM messages m WHERE m.chat_id=c.id AND m.seq>c.read_seq
@@ -202,8 +234,10 @@ impl Store {
                  r.seq DESC LIMIT 1) AS run_state
              FROM chats c LEFT JOIN projects p ON p.id=c.project_id
              WHERE (? OR c.archived=0) AND (? IS NULL OR c.id=? OR c.parent_id=?)
+             AND (? IS NULL OR c.mode=?)
              AND (? IS NULL OR c.project_id=? OR p.root=? OR lower(p.title)=lower(?))
-             AND (?='' OR instr(lower(c.title),lower(?))>0 OR EXISTS(
+             AND (?='' OR instr(lower(c.title),lower(?))>0
+                  OR instr(lower(p.title),lower(?))>0 OR instr(lower(p.root),lower(?))>0 OR EXISTS(
                  SELECT 1 FROM messages m WHERE m.chat_id=c.id
                  AND json_extract(m.item,'$.type') IN ('user','assistant','notice')
                  AND instr(lower(json_extract(m.item,'$.text')),lower(?))>0)
@@ -212,8 +246,9 @@ impl Store {
              AND (? IS NULL OR (-(2*(c.kind='top')+c.pinned),-c.updated_at,c.id) > (?,?,?))
              ORDER BY priority DESC,c.updated_at DESC,c.id LIMIT ?")
             .bind(archived).bind(scope).bind(scope).bind(scope)
+            .bind(mode).bind(mode)
             .bind(project).bind(project).bind(project).bind(project)
-            .bind(search).bind(search).bind(search).bind(search)
+            .bind(search).bind(search).bind(search).bind(search).bind(search).bind(search)
             .bind(cursor).bind(key.as_ref().map(|key|key.0)).bind(key.as_ref().map(|key|key.1))
             .bind(key.as_ref().map(|key|key.2.as_str())).bind(limit+1).fetch_all(&self.pool).await?;
         Page::from_rows(rows, limit, |row| {

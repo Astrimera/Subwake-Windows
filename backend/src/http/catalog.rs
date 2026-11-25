@@ -1,12 +1,12 @@
 use super::Body;
 use crate::engine::{Service, SummarySettings};
 use crate::error::Result;
-use crate::extensions::{McpImport, McpSpec, PluginInstall, SkillInstall};
-use crate::provider::{self, Prompt, RegistryReply, registry::ModelInput};
+use crate::extensions::{McpImport, McpSpec, PluginInstall, SkillInstall, SkillsImport};
+use crate::provider::{self, Prompt, preferences::ModelPreferences, registry::ModelInput};
 use crate::types::Item;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{delete, get, post, put},
 };
 use serde_json::{Value, json};
@@ -20,11 +20,17 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/models/{id}", put(update_model).delete(remove_model))
         .route("/models/{id}/probe", post(probe))
         .route(
+            "/model-preferences",
+            get(model_preferences).put(set_model_preferences),
+        )
+        .route(
             "/summary-settings",
             get(summary_settings).put(set_summary_settings),
         )
         .route("/extensions", get(extensions))
         .route("/extensions/skills", post(add_skill))
+        .route("/extensions/skills/import", post(import_skills))
+        .route("/extensions/skills/{id}/document", get(skill_document))
         .route("/extensions/mcp_servers", post(add_mcp))
         .route("/extensions/mcp_servers/import", post(import_mcp))
         .route("/extensions/plugins", post(add_plugin))
@@ -33,6 +39,15 @@ pub fn routes() -> Router<Arc<Service>> {
 
 async fn models(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
     Ok(Json(json!({"models":s.store.models().await?})))
+}
+async fn model_preferences(State(s): State<Arc<Service>>) -> Result<Json<ModelPreferences>> {
+    Ok(Json(s.store.model_preferences().await?))
+}
+async fn set_model_preferences(
+    State(s): State<Arc<Service>>,
+    Body(input): Body<ModelPreferences>,
+) -> Result<Json<ModelPreferences>> {
+    Ok(Json(s.store.set_model_preferences(input).await?))
 }
 async fn create_model(
     State(s): State<Arc<Service>>,
@@ -54,19 +69,20 @@ async fn remove_model(
     Ok(Json(s.store.remove_model(&id).await?))
 }
 async fn probe(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    let (model, secret) = s.store.model_credentials(&id).await?;
-    let selected = RegistryReply { model, secret };
+    let selected = s.store.resolve_model(&s.client, &id).await?;
     let history = [Item::User {
         text: "Reply with OK.".into(),
         files: vec![],
     }];
     let result = tokio::time::timeout(
         Duration::from_secs(25),
-        provider::generate(
+        provider::generate_with_store(
             &s.client,
+            Some(&s.store),
             &selected,
             Prompt {
                 effort: None,
+                service_tier: None,
                 instructions: "CodeY connection test. Respond briefly.",
                 history: &history,
                 files: &HashMap::new(),
@@ -91,6 +107,21 @@ async fn set_summary_settings(
 async fn extensions(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
     Ok(Json(s.store.extensions().await?))
 }
+#[derive(serde::Deserialize)]
+struct SkillQuery {
+    project: Option<String>,
+}
+
+async fn skill_document(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(query): Query<SkillQuery>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        json!({"body": s.store.skill_document(id, query.project.as_deref()).await?}),
+    ))
+}
+
 async fn add_skill(
     State(s): State<Arc<Service>>,
     Body(body): Body<SkillInstall>,
@@ -99,6 +130,12 @@ async fn add_skill(
 }
 async fn add_mcp(State(s): State<Arc<Service>>, Body(body): Body<McpSpec>) -> Result<Json<Value>> {
     Ok(Json(json!(s.store.add_mcp(body).await?)))
+}
+async fn import_skills(
+    State(s): State<Arc<Service>>,
+    Body(body): Body<SkillsImport>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.store.import_skills(body).await?))
 }
 async fn import_mcp(
     State(s): State<Arc<Service>>,

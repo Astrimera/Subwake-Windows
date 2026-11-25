@@ -19,7 +19,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     let mut list = vec![
         def(
             "list_models",
-            "List configured models with tested capabilities. Optionally require capabilities such as vision or tools.",
+            "List configured models in saved preference order with tested capabilities. Optionally require capabilities such as vision or tools.",
             json!({"requires":names}),
             &[],
         ),

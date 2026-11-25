@@ -26,12 +26,13 @@ import {
   IconTrash,
   IconX,
 } from "../Icons";
+import { CustomSelect } from "../CustomSelect";
 import "../../styles/codex-page.css";
 
 export interface AutomationsPageProps {
   projects: LocalProject[];
   defaultWorkspace: string;
-  onOpenThreadInCodex: (threadId: string) => void;
+  onOpenChat?: (chatId: string) => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
@@ -362,7 +363,7 @@ function draftsEqual(a: AutomationDraft, b: AutomationDraft): boolean {
 export function AutomationsPage({
   projects,
   defaultWorkspace,
-  onOpenThreadInCodex,
+  onOpenChat,
   onNotify,
 }: AutomationsPageProps) {
   const { locale, t } = useI18n();
@@ -1077,23 +1078,23 @@ export function AutomationsPage({
                       {t("automations.workspaceLabel")}
                     </label>
                     <div className="cy-auto-cwd-row">
-                      <select
+                      <CustomSelect
                         id="cy-auto-cwd"
                         className="cy-select"
+                        ariaLabel={t("automations.workspaceLabel")}
                         value={draft.cwd}
-                        onChange={(e) =>
-                          setDraft((prev) => ({ ...prev, cwd: e.target.value }))
+                        options={
+                          workspaceOptions.length === 0
+                            ? [{ value: "", label: t("codex.selectProject") }]
+                            : workspaceOptions.map((opt) => ({
+                                value: opt.cwd,
+                                label: `${opt.label} — ${opt.cwd}`,
+                              }))
                         }
-                      >
-                        {workspaceOptions.length === 0 ? (
-                          <option value="">{t("codex.selectProject")}</option>
-                        ) : null}
-                        {workspaceOptions.map((opt) => (
-                          <option key={opt.cwd} value={opt.cwd}>
-                            {opt.label} — {opt.cwd}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={(val) =>
+                          setDraft((prev) => ({ ...prev, cwd: val }))
+                        }
+                      />
                       <button
                         type="button"
                         className="cy-btn cy-auto-pick-btn"
@@ -1270,46 +1271,42 @@ export function AutomationsPage({
                           <span>{t("automations.sandboxLabel")}</span>
                         </span>
                       </label>
-                      <select
+                      <CustomSelect
                         id="cy-auto-sandbox"
-                        className="cy-select"
+                        ariaLabel={t("automations.sandboxLabel")}
                         value={draft.sandbox}
-                        onChange={(e) =>
+                        options={SANDBOX_OPTIONS.map((opt) => ({
+                          value: opt.value,
+                          label: t(opt.labelKey),
+                        }))}
+                        onChange={(val) =>
                           setDraft((prev) => ({
                             ...prev,
-                            sandbox: e.target.value as AutomationItem["sandbox"],
+                            sandbox: val as AutomationItem["sandbox"],
                           }))
                         }
-                      >
-                        {SANDBOX_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {t(opt.labelKey)}
-                          </option>
-                        ))}
-                      </select>
+                      />
                     </div>
 
                     <div className="cy-field">
                       <label className="cy-field-label" htmlFor="cy-auto-approval">
                         {t("automations.approvalLabel")}
                       </label>
-                      <select
+                      <CustomSelect
                         id="cy-auto-approval"
-                        className="cy-select"
+                        ariaLabel={t("automations.approvalLabel")}
                         value={draft.approvalPolicy}
-                        onChange={(e) =>
+                        options={APPROVAL_OPTIONS.map((opt) => ({
+                          value: opt.value,
+                          label: t(opt.labelKey),
+                        }))}
+                        onChange={(val) =>
                           setDraft((prev) => ({
                             ...prev,
-                            approvalPolicy: e.target.value as AutomationItem["approvalPolicy"],
+                            approvalPolicy: val as AutomationItem["approvalPolicy"],
                           }))
                         }
-                      >
-                        {APPROVAL_OPTIONS.map((opt) => (
-                          <option key={opt.value} value={opt.value}>
-                            {t(opt.labelKey)}
-                          </option>
-                        ))}
-                      </select>
+                      />
                     </div>
                   </div>
                 </div>
@@ -1437,11 +1434,11 @@ export function AutomationsPage({
                                 ) : null}
                               </div>
 
-                              {run.threadId ? (
+                              {run.threadId && onOpenChat ? (
                                 <button
                                   type="button"
                                   className="cy-btn cy-btn-sm cy-auto-open-thread-btn"
-                                  onClick={() => onOpenThreadInCodex(run.threadId!)}
+                                  onClick={() => onOpenChat(run.threadId!)}
                                 >
                                   <IconTerminal size={12} />
                                   <span>{t("automations.openThread")}</span>

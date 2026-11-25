@@ -3,7 +3,14 @@ import type {
   V1Approval,
   V1Capabilities,
   V1Chat,
+  V1ChatgptAuthStatus,
+  V1ChatgptImportResponse,
+  V1ChatgptQuota,
+  V1ChatgptSyncModelsResponse,
+  V1ChatImportFormat,
+  V1ChatImportResponse,
   V1ChatListRow,
+  V1ChatMode,
   V1ChatSettings,
   V1ExtensionsCatalog,
   V1File,
@@ -14,6 +21,7 @@ import type {
   V1InputReceipt,
   V1LegacyImportResponse,
   V1McpEntry,
+  V1McpImportFormat,
   V1McpImportResponse,
   V1McpOAuthStatus,
   V1McpProbeResult,
@@ -33,6 +41,7 @@ import type {
   V1ServiceDiscoverResponse,
   V1ServiceInput,
   V1Skill,
+  V1SkillImportResponse,
   V1Snapshot,
   V1SummarySettings,
   V1SvgReadResponse,
@@ -102,6 +111,7 @@ export const v1Api = {
 
   /* Chats, Messages, Inputs & Summaries */
   listChats: (params?: {
+    mode?: V1ChatMode;
     project?: string;
     search?: string;
     archived?: boolean;
@@ -116,11 +126,13 @@ export const v1Api = {
     title?: string;
     project_id?: string | null;
     settings?: V1ChatSettings;
+    mode?: V1ChatMode;
   }) =>
     v1Call<V1Chat>("POST", "/chats", {
       ...(body.title ? { title: body.title } : {}),
       ...(body.project_id ? { project_id: body.project_id } : {}),
       ...(body.settings ? { settings: body.settings } : {}),
+      ...(body.mode === "quick" ? { mode: body.mode } : {}),
     }),
   getChat: (chatId: string) => v1Call<V1Chat>("GET", `/chats/${enc(chatId)}`),
   patchChat: (
@@ -313,22 +325,55 @@ export const v1Api = {
     v1Call<V1ModelCapabilities>("PUT", `/models/${enc(modelId)}/capabilities`, {
       overrides,
     }),
+  setModelPreferences: (preferences: (string | null)[]) =>
+    v1Call<{ preferences: (string | null)[] }>("PUT", "/model-preferences", { preferences }),
   getSummarySettings: () =>
     v1Call<V1SummarySettings>("GET", "/summary-settings"),
   setSummarySettings: (settings: V1SummarySettings) =>
     v1Call<V1SummarySettings>("PUT", "/summary-settings", settings),
 
-  /* Extensions, MCP OAuth, Roles & Legacy Imports */
+  /* Extensions, MCP OAuth, Roles & Harness Imports */
+  skillDocument: (id: string, project?: string) =>
+    v1Call<{ body: string }>("GET", `/extensions/skills/${enc(id)}/document${qs({ project })}`),
   getExtensions: () => v1Call<V1ExtensionsCatalog>("GET", "/extensions"),
   addSkill: (directory: string) =>
     v1Call<V1Skill>("POST", "/extensions/skills", { directory }),
+  importSkills: (path: string, preview = false) =>
+    v1Call<V1SkillImportResponse>(
+      "POST",
+      "/extensions/skills/import",
+      { path, preview },
+      { timeout: 60000 }
+    ),
   addMcpServer: (name: string, transport: V1McpTransport) =>
     v1Call<V1McpEntry>("POST", "/extensions/mcp_servers", { name, transport }),
-  importMcpServers: (file: string, preview = false) =>
+  importMcpServers: (
+    file: string,
+    preview = false,
+    format?: V1McpImportFormat | "" | null
+  ) =>
     v1Call<V1McpImportResponse>("POST", "/extensions/mcp_servers/import", {
       file,
       preview,
+      ...(format ? { format } : {}),
     }),
+  importChats: (body: {
+    files: string[];
+    format?: V1ChatImportFormat | "" | null;
+    project_id?: string | null;
+    preview?: boolean;
+  }) =>
+    v1Call<V1ChatImportResponse>(
+      "POST",
+      "/imports/chats",
+      {
+        files: body.files,
+        ...(body.format ? { format: body.format } : {}),
+        ...(body.project_id ? { project_id: body.project_id } : {}),
+        preview: Boolean(body.preview),
+      },
+      { timeout: 90000 }
+    ),
   addPlugin: <T extends boolean>(directory: string, preview: T) =>
     v1Call<T extends true ? V1PluginPreviewResponse : V1Plugin>(
       "POST",
@@ -368,6 +413,36 @@ export const v1Api = {
     include_credentials?: boolean;
   }) => v1Call<V1LegacyImportResponse>("POST", "/imports/legacy", body),
 
+  /* Native ChatGPT Subscription Auth, Codex Import & Quota */
+  getChatgptAuth: () =>
+    v1Call<V1ChatgptAuthStatus>("GET", "/auth/chatgpt"),
+  startChatgptLogin: () => desktopBridge.v1StartChatgptLogin(),
+  cancelChatgptLogin: () =>
+    v1Call<{ ok: boolean }>("POST", "/auth/chatgpt/login/cancel", {}),
+  importCodexAuth: (body?: { path?: string; sync_models?: boolean }) =>
+    v1Call<V1ChatgptImportResponse>(
+      "POST",
+      "/auth/chatgpt/import-codex",
+      body || {},
+      { timeout: 30000 }
+    ),
+  syncChatgptModels: () =>
+    v1Call<V1ChatgptSyncModelsResponse>(
+      "POST",
+      "/auth/chatgpt/models/sync",
+      {},
+      { timeout: 30000 }
+    ),
+  refreshChatgptQuota: () =>
+    v1Call<{ quota: V1ChatgptQuota }>(
+      "POST",
+      "/auth/chatgpt/quota",
+      {},
+      { timeout: 25000 }
+    ),
+  disconnectChatgpt: () =>
+    v1Call<{ ok: boolean }>("DELETE", "/auth/chatgpt"),
+
   /* Files & SVG */
   listChatFiles: (chatId: string, params?: { cursor?: string; limit?: number }) =>
     v1Call<{ files: V1File[]; next_cursor: string | null }>(
@@ -403,6 +478,43 @@ export const v1Api = {
       { timeout: 30000 }
     ),
 };
+
+async function allPagesBefore<T extends { seq: number }>(
+  fetchPage: (before?: number) => Promise<T[]>
+): Promise<T[]> {
+  const pages: T[][] = [];
+  let before: number | undefined;
+  while (true) {
+    const page = await fetchPage(before);
+    if (!page.length) break;
+    const oldest = page[0].seq;
+    if (before !== undefined && oldest >= before) throw new Error("Invalid history cursor");
+    pages.push(page);
+    before = oldest;
+    if (page.length < 200) break;
+  }
+  return pages.reverse().flat();
+}
+
+export async function loadChatExport(chatId: string) {
+  async function loadFiles() {
+    const files = new Map<string, V1File>();
+    let cursor: string | undefined;
+    do {
+      const page = await v1Api.listChatFiles(chatId, { cursor, limit: 200 });
+      for (const file of page.files) files.set(file.id, file);
+      if (page.next_cursor && page.next_cursor === cursor) throw new Error("Invalid file cursor");
+      cursor = page.next_cursor || undefined;
+    } while (cursor);
+    return files;
+  }
+  const [messages, inputs, filesById] = await Promise.all([
+    allPagesBefore(async (before) => (await v1Api.getChatMessages(chatId, { before, limit: 200 })).messages),
+    allPagesBefore(async (before) => (await v1Api.getChatInputs(chatId, { before, limit: 200 })).inputs),
+    loadFiles(),
+  ]);
+  return { chatId, messages, inputs, filesById };
+}
 
 export function hasV1Feature(
   caps: V1Capabilities | null | undefined,

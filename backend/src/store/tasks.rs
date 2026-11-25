@@ -188,6 +188,7 @@ impl Store {
                     title: Some(spec.title.clone()),
                     project_id: project,
                     settings,
+                    mode: super::ChatMode::Workspace,
                 },
                 Some(&parent),
             )
@@ -201,9 +202,12 @@ impl Store {
                 ));
             }
         }
-        if let Some(role) =
-            crate::extensions::roles::optional(&mut tx, target.settings.role_id.as_deref()).await?
-        {
+        let role =
+            crate::extensions::roles::optional(&mut tx, target.settings.role_id.as_deref()).await?;
+        let role_selects_model = role
+            .as_ref()
+            .is_some_and(|r| r.model_id.is_some() || r.model_hint.is_some());
+        if let Some(role) = role {
             for check in role.completion_checks {
                 if !spec.checks.contains(&check) {
                     spec.checks.push(check);
@@ -238,6 +242,24 @@ impl Store {
             spec.checks.join("\n"),
             spec.artifacts.join("\n")
         );
+        // A new child inherits the parent's settings. Its automatic assignment can use
+        // the ranked catalog, while an explicitly configured target or role keeps its model.
+        let ranked = if spec.model_id.is_none()
+            && !role_selects_model
+            && (spec.target_chat_id.is_none() || target.settings.model_id.is_none())
+        {
+            crate::provider::capabilities::selection::preferred_task_model(
+                &mut tx,
+                &spec.required_capabilities,
+                spec.effort.as_deref().or(target.settings.effort.as_deref()),
+            )
+            .await?
+        } else {
+            None
+        };
+        let effort = spec
+            .effort
+            .or_else(|| ranked.as_ref().and(target.settings.effort.clone()));
         let run = insert_submission(
             &mut tx,
             &target,
@@ -249,14 +271,14 @@ impl Store {
                     text: description,
                     files: vec![],
                 },
-                model_id: spec.model_id.or_else(|| {
+                model_id: spec.model_id.or(ranked).or_else(|| {
                     actor.map(|r| r.model_id.clone()).filter(|_| {
                         target.settings.model_id.is_none()
                             && target.settings.role_id.is_none()
                             && spec.required_capabilities.is_empty()
                     })
                 }),
-                effort: spec.effort,
+                effort,
                 max_steps: None,
             },
         )

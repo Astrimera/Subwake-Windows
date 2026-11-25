@@ -4,7 +4,6 @@ import type {
   AutomationItem,
   AutomationRunRecord,
   AutomationSchedule,
-  CodexLegacySidebarState,
   CodexRawConfigFile,
   CodeyAgentRoleEntry,
   CodeyDesktopBridge,
@@ -16,8 +15,6 @@ import type {
   GitDiffResponse,
   GitStatusResponse,
   ManagedAccount,
-  NativeBackendStatus,
-  NativeEventPayload,
   V1Capabilities,
   V1Event,
   V1File,
@@ -71,22 +68,6 @@ export async function apiRequest<T = unknown>(
   }
 }
 
-export async function nativeRpc<T = unknown>(
-  method: string,
-  params?: unknown,
-  options?: { timeout?: number }
-): Promise<T> {
-  return getBridge().nativeRpc<T>(method, params, options);
-}
-
-export async function nativeRespond(
-  requestId: string | number,
-  result: unknown,
-  error?: { code: number; message: string }
-): Promise<{ ok: boolean }> {
-  return getBridge().nativeRespond(requestId, result, error);
-}
-
 export function decodeBase64Utf8(base64: string): string {
   try {
     const binary = atob(base64);
@@ -102,7 +83,10 @@ export function decodeBase64Utf8(base64: string): string {
 
 export const desktopBridge = {
   pickFolder: () => getBridge().pickFolder(),
-  pickFiles: () => getBridge().pickFiles(),
+  pickFiles: (options?: {
+    title?: string;
+    filters?: Array<{ name: string; extensions: string[] }>;
+  }) => getBridge().pickFiles(options),
   listProjects: () => getBridge().listProjects(),
   saveProjects: (projects: Parameters<CodeyDesktopBridge["saveProjects"]>[0]) =>
     getBridge().saveProjects(projects),
@@ -116,17 +100,6 @@ export const desktopBridge = {
   onMenuCommand: (listener: Parameters<CodeyDesktopBridge["onMenuCommand"]>[0]) =>
     getBridge().onMenuCommand(listener),
   ensureBackend: () => getBridge().ensureBackend(),
-  nativeRpc: <T = unknown>(method: string, params?: unknown, options?: { timeout?: number }) =>
-    getBridge().nativeRpc<T>(method, params, options),
-  nativeRespond: (
-    requestId: string | number,
-    result: unknown,
-    error?: { code: number; message: string }
-  ) => getBridge().nativeRespond(requestId, result, error),
-  getNativeStatus: (): Promise<NativeBackendStatus> => getBridge().getNativeStatus(),
-  restartNative: (): Promise<NativeBackendStatus> => getBridge().restartNative(),
-  onNativeEvent: (listener: (event: NativeEventPayload) => void) =>
-    getBridge().onNativeEvent(listener),
   listAgentRoles: (projectCwd?: string | null): Promise<CodeyAgentRoleEntry[]> =>
     getBridge().listAgentRoles(projectCwd),
   saveAgentRole: (input: {
@@ -214,22 +187,11 @@ export const desktopBridge = {
   readCodexConfig: (): Promise<CodexRawConfigFile> =>
     getBridge().readCodexConfig
       ? getBridge().readCodexConfig!()
-      : Promise.resolve({ path: "", exists: false, content: "" }),
-  saveCodexConfig: (content: string): Promise<{ ok: boolean; path: string }> =>
+      : Promise.resolve({ path: "", exists: false, content: "", revision: "missing" }),
+  saveCodexConfig: (content: string, revision: string): Promise<{ ok: boolean; path: string; revision: string }> =>
     getBridge().saveCodexConfig
-      ? getBridge().saveCodexConfig!(content)
+      ? getBridge().saveCodexConfig!(content, revision)
       : Promise.reject(new Error("Config editor unavailable")),
-  readCodexSidebarState: (): Promise<CodexLegacySidebarState> =>
-    getBridge().readCodexSidebarState
-      ? getBridge().readCodexSidebarState!()
-      : Promise.resolve({
-          pinnedThreadIds: [],
-          projectlessThreadIds: [],
-          projectlessOutputDirs: {},
-          localProjects: [],
-          projectOrder: [],
-          threadProjectAssignments: {},
-        }),
   setTrayStatus: (info: { running?: number; unread?: number; approvals?: number }): Promise<{ ok: boolean }> =>
     getBridge().setTrayStatus
       ? getBridge().setTrayStatus!(info)
@@ -386,6 +348,11 @@ export const desktopBridge = {
     const fn = getBridge().v1StartMcpOAuth;
     if (!fn) return Promise.reject(new Error("MCP OAuth bridge unavailable"));
     return fn(serverId);
+  },
+  v1StartChatgptLogin: (): Promise<{ ok: boolean; expires_at?: number; callback_port?: number }> => {
+    const fn = getBridge().v1StartChatgptLogin;
+    if (!fn) return Promise.reject(new Error("ChatGPT login bridge unavailable"));
+    return fn();
   },
   pickSingleFile: (options?: {
     title?: string;

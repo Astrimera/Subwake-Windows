@@ -42,7 +42,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
 
     let backend = Backend::start(&root, &temp.path().join("codex-excluded")).await?;
     let capabilities = backend.get("/capabilities").await?;
-    assert_eq!(capabilities["schema_version"], 3);
+    assert_eq!(capabilities["schema_version"], 5);
     assert_eq!(capabilities["api_version"], 1);
     assert!(
         array(&capabilities["features"])
@@ -53,6 +53,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
         backend.get("/chats/existing/messages").await?["messages"][0]["item"]["text"],
         "existing durable message"
     );
+    assert_eq!(backend.get("/chats/existing").await?["mode"], "workspace");
     assert_eq!(
         backend.get("/chats/existing/inputs").await?["inputs"][0]["state"],
         "applied"
@@ -79,7 +80,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(version, 3);
+    assert_eq!(version, 5);
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await?;

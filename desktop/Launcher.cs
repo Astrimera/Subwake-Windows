@@ -27,7 +27,8 @@ internal static class Launcher
             string packagedElectron = Path.Combine(electronAppDir, "dist-electron", "CodeY.exe");
             string localElectron = Path.Combine(electronAppDir, "node_modules", "electron", "dist", "electron.exe");
             string electronDistIndex = Path.Combine(electronAppDir, "dist", "index.html");
-            bool useNewElectron = !legacyRequested && (File.Exists(packagedElectron) || (File.Exists(localElectron) && File.Exists(electronDistIndex)));
+            bool hasElectronBundle = File.Exists(packagedElectron) || (File.Exists(localElectron) && File.Exists(electronDistIndex));
+            bool useNewElectron = !legacyRequested;
 
             string cli = Path.Combine(root, "codex-rs", "target", "debug", "codex.exe");
             string supervisor = Path.Combine(Path.GetDirectoryName(cli), "codey-runtime.exe");
@@ -82,12 +83,16 @@ internal static class Launcher
 
             if (useNewElectron)
             {
-                if (!File.Exists(desktopExe))
+                if (!hasElectronBundle || !File.Exists(desktopExe))
                 {
-                    throw new FileNotFoundException("Required CodeY component is missing.", desktopExe);
+                    throw new FileNotFoundException("Required CodeY desktop frontend bundle is missing.", File.Exists(desktopExe) ? electronDistIndex : desktopExe);
                 }
                 string v1DataDir = CoordinatorService.ResolveV1DataDir();
                 string v1BackendExe = CoordinatorService.ResolveV1BackendExe(root);
+                if (string.IsNullOrEmpty(v1BackendExe) || !File.Exists(v1BackendExe))
+                {
+                    throw new FileNotFoundException("Required standalone codey-backend executable is missing.", Path.Combine(root, "backend", "target", "release", "codey-backend.exe"));
+                }
                 string v1BaseUrl = CoordinatorService.EnsureV1Backend(root, v1DataDir);
 
                 ProcessStartInfo start = new ProcessStartInfo(desktopExe);
@@ -104,16 +109,7 @@ internal static class Launcher
                     start.Arguments = "--user-data-dir=\"" + profile + "\"";
                 }
                 start.EnvironmentVariables["CODEY_DATA_DIR"] = v1DataDir;
-                if (!string.IsNullOrEmpty(v1BackendExe))
-                {
-                    start.EnvironmentVariables["CODEY_BACKEND_EXE"] = v1BackendExe;
-                }
-                start.EnvironmentVariables["CODEY_AGENT_DIR"] = Path.Combine(root, "desktop", "agents");
-                start.EnvironmentVariables["CODEX_ELECTRON_USER_DATA_PATH"] = profile;
-                if (File.Exists(cli))
-                {
-                    start.EnvironmentVariables["PATH"] = Path.GetDirectoryName(cli) + Path.PathSeparator + Environment.GetEnvironmentVariable("PATH");
-                }
+                start.EnvironmentVariables["CODEY_BACKEND_EXE"] = v1BackendExe;
 
                 using (Process process = Process.Start(start))
                 {
@@ -122,7 +118,7 @@ internal static class Launcher
                         DateTime.UtcNow.ToString("O"),
                         "Mode=electron-app",
                         "Desktop=" + desktopExe,
-                        "BackendV1=" + (v1BackendExe ?? ""),
+                        "BackendV1=" + v1BackendExe,
                         "DataDir=" + v1DataDir,
                         "BackendUrl=" + v1BaseUrl,
                         "Profile=" + profile,

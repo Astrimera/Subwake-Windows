@@ -29,6 +29,7 @@ import {
   IconStop,
   IconX,
 } from "./Icons";
+import { CustomSelect } from "./CustomSelect";
 import "../styles/inspector.css";
 
 export interface AgentsMonitorModalProps {
@@ -637,39 +638,36 @@ export function AgentsMonitorModal({
         )}
 
         <div className="cy-monitor-controls">
-          <select
-            className="cy-select cy-monitor-select cy-monitor-model-select"
-            aria-label={t("inspector.modelLabel")}
+          <CustomSelect
+            className="cy-monitor-select cy-monitor-model-select"
+            ariaLabel={t("inspector.modelLabel")}
             value={selectedModelId}
             disabled={visibleModels.length === 0 && !selectedModelId}
-            onChange={(e) => handleModelChange(agent, e.target.value)}
-          >
-            {selectedModelId && !hasSelectedInList && (
-              <option value={selectedModelId}>{selectedModelId}</option>
-            )}
-            {visibleModels.map((item) => {
-              const id = modelIdentifier(item);
-              return (
-                <option key={id} value={id}>
-                  {item.displayName || id}
-                </option>
-              );
-            })}
-          </select>
+            options={[
+              ...(selectedModelId && !hasSelectedInList
+                ? [{ value: selectedModelId, label: selectedModelId }]
+                : []),
+              ...visibleModels.map((item) => {
+                const id = modelIdentifier(item);
+                return { value: id, label: item.displayName || id };
+              }),
+            ]}
+            onChange={(val) => handleModelChange(agent, val)}
+          />
 
-          <select
-            className="cy-select cy-monitor-select cy-monitor-effort-select"
-            aria-label={t("inspector.effortLabel")}
+          <CustomSelect
+            className="cy-monitor-select cy-monitor-effort-select"
+            ariaLabel={t("inspector.effortLabel")}
             value={selectedEffort}
-            onChange={(e) => handleEffortChange(agent, e.target.value)}
-          >
-            <option value="">{t("monitor.inheritEffort")}</option>
-            {efforts.map((effortValue) => (
-              <option key={effortValue} value={effortValue}>
-                {effortValue}
-              </option>
-            ))}
-          </select>
+            options={[
+              { value: "", label: t("monitor.inheritEffort") },
+              ...efforts.map((effortValue) => ({
+                value: effortValue,
+                label: effortValue,
+              })),
+            ]}
+            onChange={(val) => handleEffortChange(agent, val)}
+          />
 
           <button
             type="button"

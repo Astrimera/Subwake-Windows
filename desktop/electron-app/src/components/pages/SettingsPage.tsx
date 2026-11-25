@@ -10,7 +10,6 @@ import type {
   ManagedAccountProvider,
   ModelConnections,
   NativeAccountInfo,
-  NativeBackendStatus,
   NativeConfigLayerInfo,
   NativeExperimentalFeature,
   NativeMemoryStatus,
@@ -25,6 +24,7 @@ import type {
   ThemePreference,
   UiScale,
   V1Capabilities,
+  V1ChatgptAuthStatus,
   V1Health,
   V1LegacyImportResponse,
   V1Model,
@@ -42,9 +42,13 @@ import {
   desktopBridge,
   hasDesktopBridge,
   makeRequestId,
-  nativeRpc,
 } from "../../lib/ipc";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
+import {
+  parseTopLevelTomlStrings,
+  saveDefaultPolicyPrefs,
+  upsertTopLevelTomlString,
+} from "../../lib/v1Adapters";
 import { basename, cn, formatBytes, normalizePath } from "../../lib/format";
 import {
   IconActivity,
@@ -52,6 +56,7 @@ import {
   IconArrowDown,
   IconArrowUp,
   IconBell,
+  IconBook,
   IconCheck,
   IconChevronDown,
   IconChevronRight,
@@ -90,6 +95,8 @@ import {
   IconX,
   IconZap,
 } from "../Icons";
+import { ChatgptSubscriptionCard } from "../ChatgptSubscriptionCard";
+import { CustomSelect, type CustomSelectOption } from "../CustomSelect";
 import "../../styles/modals.css";
 import "../../styles/settings.css";
 
@@ -104,13 +111,17 @@ export interface SettingsPageProps {
   onConnectionsUpdated: () => void;
   projects: LocalProject[];
   onProjectsUpdated: (projects: LocalProject[]) => void;
-  nativeStatus: NativeBackendStatus;
-  onReconnectNative: () => void;
+  backendReady?: boolean;
+  backendError?: string;
+  onReconnectBackend?: () => void;
+  onOpenHarnessImport?: (tab?: "chats" | "skills" | "mcp") => void;
   onOpenModelsModal: (startAdding?: boolean, editModelId?: string | null) => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1Capabilities?: V1Capabilities | null;
   v1Models?: V1Model[];
+  v1ChatgptAuth?: V1ChatgptAuthStatus | null;
   summarySettings?: V1SummarySettings | null;
+  onModelPreferencesSaved?: (slots: (string | null)[]) => void;
   onV1Refresh?: () => Promise<void> | void;
 }
 
@@ -553,6 +564,7 @@ const REASONING_EFFORT_OPTIONS = [
   "medium",
   "high",
   "xhigh",
+  "max",
 ] as const;
 
 function readInitialUiScale(): UiScale {
@@ -632,13 +644,17 @@ export function SettingsPage({
   onConnectionsUpdated,
   projects,
   onProjectsUpdated,
-  nativeStatus,
-  onReconnectNative,
+  backendReady = true,
+  backendError = "",
+  onReconnectBackend,
+  onOpenHarnessImport,
   onOpenModelsModal,
   onNotify,
   v1Capabilities = null,
   v1Models,
+  v1ChatgptAuth = null,
   summarySettings = null,
+  onModelPreferencesSaved,
   onV1Refresh,
 }: SettingsPageProps) {
   const { t, locale, preference, setPreference } = useI18n();
@@ -647,7 +663,7 @@ export function SettingsPage({
     [locale]
   );
 
-  const [section, setSection] = useState<SettingsSectionId>("account");
+  const [section, setSection] = useState<SettingsSectionId>("models");
 
   // Account & Usage state
   const [accountInfo, setAccountInfo] = useState<NativeAccountInfo | null>(null);
@@ -724,6 +740,7 @@ export function SettingsPage({
   const [rawConfigPath, setRawConfigPath] = useState("");
   const [rawConfigExists, setRawConfigExists] = useState(false);
   const [rawConfigContent, setRawConfigContent] = useState("");
+  const configRevision = useRef("");
   const [rawConfigSavedContent, setRawConfigSavedContent] = useState("");
   const [rawConfigLoaded, setRawConfigLoaded] = useState(false);
   const [rawConfigLoading, setRawConfigLoading] = useState(false);
@@ -819,7 +836,7 @@ export function SettingsPage({
   const rawConfigLoadedRef = useRef(rawConfigLoaded);
   rawConfigLoadedRef.current = rawConfigLoaded;
 
-  const nativeReady = nativeStatus.state === "ready";
+  const nativeReady = false;
   const isLoginPending = Boolean(
     !connections?.chatgpt && (connections?.loginPending || localLoginPending)
   );
@@ -907,23 +924,10 @@ export function SettingsPage({
     }
   }, []);
 
-  // Load Account section data
+  // Legacy Codex app-server RPC loaders removed in CodeY v0.3.0 (all CodeY state lives in Rust v1)
   const loadAccountSection = useCallback(async () => {
-    if (!nativeReady || !hasDesktopBridge()) return;
-    setAccountLoading(true);
-    try {
-      const [acctRes, limitsRes, usageRes] = await Promise.allSettled([
-        nativeRpc<NativeAccountInfo>("account/read", {}),
-        nativeRpc<NativeRateLimitsResponse>("account/rateLimits/read"),
-        nativeRpc<NativeUsageResponse>("account/usage/read"),
-      ]);
-      if (acctRes.status === "fulfilled") setAccountInfo(acctRes.value);
-      if (limitsRes.status === "fulfilled") setRateLimits(limitsRes.value);
-      if (usageRes.status === "fulfilled") setUsageData(usageRes.value);
-    } finally {
-      setAccountLoading(false);
-    }
-  }, [nativeReady]);
+    setAccountLoading(false);
+  }, []);
 
   // Load raw ~/.codex/config.toml file safely via Electron desktop bridge
   const loadRawConfig = useCallback(async () => {
@@ -934,11 +938,15 @@ export function SettingsPage({
       const file: CodexRawConfigFile = await desktopBridge.readCodexConfig();
       const resolvedPath = file?.path || "~/.codex/config.toml";
       const content = typeof file?.content === "string" ? file.content : "";
+      const parsed = parseTopLevelTomlStrings(content);
+      configRevision.current = file.revision;
       setRawConfigPath(resolvedPath);
       setRawConfigExists(Boolean(file?.exists));
       setRawConfigContent(content);
       setRawConfigSavedContent(content);
       setRawConfigLoaded(true);
+      setNativeConfig(parsed);
+      saveDefaultPolicyPrefs(parsed);
     } catch (err) {
       const msg = errorMessage(err);
       setRawConfigError(msg);
@@ -948,89 +956,26 @@ export function SettingsPage({
     }
   }, []);
 
-  // Load Permissions & Sandbox section data
   const loadPermissionsSection = useCallback(async () => {
-    if (!nativeReady || !hasDesktopBridge()) return;
+    if (!hasDesktopBridge()) {
+      setPermissionsLoading(false);
+      return;
+    }
     setPermissionsLoading(true);
     try {
-      const [cfgRes, reqRes, profRes, sbRes] = await Promise.allSettled([
-        nativeRpc<ConfigReadRpcResponse>("config/read", {
-          includeLayers: true,
-        }),
-        nativeRpc<ConfigRequirementsReadRpcResponse>("configRequirements/read"),
-        nativeRpc<{ data?: NativePermissionProfile[] }>(
-          "permissionProfile/list",
-          {}
-        ),
-        nativeRpc<NativeWindowsSandboxReadiness>("windowsSandbox/readiness"),
-      ]);
-      if (cfgRes.status === "fulfilled") {
-        setNativeConfig(cfgRes.value?.config || {});
-        setConfigLayers(
-          Array.isArray(cfgRes.value?.layers) ? cfgRes.value.layers : []
-        );
-        setConfigOrigins(
-          cfgRes.value?.origins && typeof cfgRes.value.origins === "object"
-            ? cfgRes.value.origins
-            : {}
-        );
-      }
-      if (reqRes.status === "fulfilled") {
-        const reqVal = reqRes.value?.requirements;
-        setConfigRequirements(
-          reqVal && typeof reqVal === "object" ? reqVal : null
-        );
-      }
-      if (profRes.status === "fulfilled") {
-        setProfiles(Array.isArray(profRes.value?.data) ? profRes.value.data : []);
-      }
-      if (sbRes.status === "fulfilled") {
-        setSandboxReadiness(sbRes.value);
-      }
+      await loadRawConfig();
     } finally {
       setPermissionsLoading(false);
     }
-  }, [nativeReady]);
+  }, [loadRawConfig]);
 
-  // Load Projects native list
   const loadNativeProjects = useCallback(async () => {
-    if (!nativeReady || !hasDesktopBridge()) {
-      setNativeProjects([]);
-      return;
-    }
-    try {
-      const res = await nativeRpc<{ data?: NativeProject[] }>(
-        "project/list",
-        {}
-      );
-      setNativeProjects(Array.isArray(res?.data) ? res.data : []);
-    } catch {
-      // Keep local projects functional if native project/list fails
-    }
-  }, [nativeReady]);
+    setNativeProjects([]);
+  }, []);
 
-  // Load Memory, Experimental Features & Diagnostics
   const loadMemorySection = useCallback(async () => {
-    if (!nativeReady || !hasDesktopBridge()) return;
-    setMemoryLoading(true);
-    try {
-      const [memRes, featRes, diagRes] = await Promise.allSettled([
-        nativeRpc<NativeMemoryStatus>("memory/status", {}),
-        nativeRpc<{ data?: NativeExperimentalFeature[] }>(
-          "experimentalFeature/list",
-          { limit: 100 }
-        ),
-        nativeRpc<NativeServerDiagnostics>("server/diagnostics", {}),
-      ]);
-      if (memRes.status === "fulfilled") setMemoryStatus(memRes.value);
-      if (featRes.status === "fulfilled") {
-        setFeatures(Array.isArray(featRes.value?.data) ? featRes.value.data : []);
-      }
-      if (diagRes.status === "fulfilled") setDiagnostics(diagRes.value);
-    } finally {
-      setMemoryLoading(false);
-    }
-  }, [nativeReady]);
+    setMemoryLoading(false);
+  }, []);
 
   // Keep local Rust v1 state synced with incoming props
   useEffect(() => {
@@ -1234,13 +1179,18 @@ export function SettingsPage({
     loadAccountSection,
   ]);
 
-  // Trigger section fetches on navigation or native readiness change
+  // Load permissions config.toml when navigating to Permissions section
+  useEffect(() => {
+    if (section === "permissions" && hasDesktopBridge()) {
+      void loadPermissionsSection();
+    }
+  }, [section, loadPermissionsSection]);
+
+  // Trigger legacy section fetches on navigation or native readiness change
   useEffect(() => {
     if (!nativeReady) return;
     if (section === "account") {
       void loadAccountSection();
-    } else if (section === "permissions") {
-      void loadPermissionsSection();
     } else if (section === "projects") {
       void loadNativeProjects();
     } else if (section === "memory") {
@@ -1251,42 +1201,9 @@ export function SettingsPage({
     nativeReady,
     connections?.chatgpt,
     loadAccountSection,
-    loadPermissionsSection,
     loadNativeProjects,
     loadMemorySection,
   ]);
-
-  // Listen for Windows Sandbox setupCompleted native notification
-  useEffect(() => {
-    if (!hasDesktopBridge()) return;
-    const unsubscribe = desktopBridge.onNativeEvent((event) => {
-      if (
-        event.kind === "notification" &&
-        event.method === "windowsSandbox/setupCompleted"
-      ) {
-        setSandboxSettingUp(false);
-        const success = Boolean(event.params?.success);
-        const errText =
-          typeof event.params?.error === "string" ? event.params.error : null;
-        if (success) {
-          notifyRef.current?.(t("settings.winSandboxReady"), "success");
-        } else {
-          notifyRef.current?.(
-            errText || t("status.failed"),
-            "error"
-          );
-        }
-        void nativeRpc<NativeWindowsSandboxReadiness>(
-          "windowsSandbox/readiness"
-        )
-          .then((res) => setSandboxReadiness(res))
-          .catch(() => {});
-      }
-    });
-    return () => {
-      unsubscribe();
-    };
-  }, [t]);
 
   // Lazy-load raw ~/.codex/config.toml when user expands the raw editor card
   useEffect(() => {
@@ -1338,21 +1255,9 @@ export function SettingsPage({
   );
 
   const handleSignOut = useCallback(async () => {
-    if (!nativeReady) return;
-    setAccountBusy(true);
-    try {
-      await nativeRpc("account/logout");
-      setAccountInfo((prev) => (prev ? { ...prev, account: null } : null));
-      setRateLimits(null);
-      notifyRef.current?.(t("settings.accountSignedOut"), "success");
-      connectionsUpdatedRef.current();
-      void Promise.all([loadAccountSection(), loadAccountsPool()]);
-    } catch (err) {
-      notifyRef.current?.(errorMessage(err), "error");
-    } finally {
-      setAccountBusy(false);
-    }
-  }, [nativeReady, loadAccountSection, loadAccountsPool, t]);
+    setAccountInfo((prev) => (prev ? { ...prev, account: null } : null));
+    setRateLimits(null);
+  }, []);
 
   /* ------------------------------------------------------------------------ */
   /* Multi-Account Pool Actions                                               */
@@ -1373,7 +1278,7 @@ export function SettingsPage({
 
   const handleToggleAutoManage = useCallback(async () => {
     if (accountsBusy || !hasDesktopBridge()) return;
-    const next = !(accountsState?.autoManage ?? true);
+    const next = !(accountsState?.autoManage ?? false);
     setAccountsBusy(true);
     setAccountsState((prev) => (prev ? { ...prev, autoManage: next } : prev));
     try {
@@ -1688,6 +1593,10 @@ export function SettingsPage({
     );
   }, [connections?.preferenceModels, customModels]);
 
+  const supportsModelPreferences = !hasV1Bridge || hasV1Feature(effectiveV1Caps, "model_preferences");
+  const unavailablePreference = preferenceSlots.some(
+    (id) => id !== null && !preferenceModels.some((entry) => entry.id === id)
+  );
   const preferencesChanged = useMemo(
     () => preferenceSlots.some((id, idx) => id !== savedPreferences[idx]),
     [preferenceSlots, savedPreferences]
@@ -1730,10 +1639,13 @@ export function SettingsPage({
   const handleSavePreferences = useCallback(async () => {
     setModelsBusy(true);
     try {
-      await apiRequest("/api/model-preferences", {
-        preferences: preferenceSlots,
-      });
-      connectionsUpdatedRef.current();
+      if (hasV1Bridge) {
+        const saved = await v1Api.setModelPreferences(preferenceSlots);
+        onModelPreferencesSaved?.(saved.preferences);
+      } else {
+        await apiRequest("/api/model-preferences", { preferences: preferenceSlots });
+        connectionsUpdatedRef.current();
+      }
       setPreferenceDraft(null);
       setPreferenceSaved(true);
       notifyRef.current?.(t("models.savedBadge"), "success");
@@ -1742,7 +1654,7 @@ export function SettingsPage({
     } finally {
       setModelsBusy(false);
     }
-  }, [preferenceSlots, t]);
+  }, [hasV1Bridge, onModelPreferencesSaved, preferenceSlots, t]);
 
   const handleRemoveCustomModel = useCallback(
     async (modelId: string) => {
@@ -2162,40 +2074,48 @@ export function SettingsPage({
 
   const handleConfigWrite = useCallback(
     async (keyPath: string, value: unknown) => {
-      if (!nativeReady) return;
+      if (!hasDesktopBridge() || savingConfigKey !== null) return;
       setSavingConfigKey(keyPath);
-      setNativeConfig((prev) => ({ ...(prev || {}), [keyPath]: value }));
+      setRawConfigError("");
       try {
-        await nativeRpc("config/value/write", {
+        if (rawConfigContent !== rawConfigSavedContent) {
+          throw new Error("Save or reload the raw configuration draft first.");
+        }
+        const current = await desktopBridge.readCodexConfig();
+        const baseContent = current.content;
+        if (rawConfigLoadedRef.current &&
+            parseTopLevelTomlStrings(rawConfigSavedContent)[keyPath] !== parseTopLevelTomlStrings(baseContent)[keyPath]) {
+          throw new Error("This setting changed on disk. Reload before editing it.");
+        }
+        const normalizedValue =
+          typeof value === "string" && value.trim() ? value.trim() : null;
+        const nextContent = upsertTopLevelTomlString(
+          baseContent,
           keyPath,
-          value,
-          mergeStrategy: "replace",
-        });
-        notifyRef.current?.(t("settings.configSaved"), "success");
-        const refreshed = await nativeRpc<ConfigReadRpcResponse>(
-          "config/read",
-          { includeLayers: true }
+          normalizedValue
         );
-        if (refreshed?.config) {
-          setNativeConfig(refreshed.config);
+        const res = await desktopBridge.saveCodexConfig(nextContent, current.revision);
+        configRevision.current = res.revision;
+        if (res?.path) {
+          setRawConfigPath(res.path);
         }
-        if (Array.isArray(refreshed?.layers)) {
-          setConfigLayers(refreshed.layers);
-        }
-        if (refreshed?.origins && typeof refreshed.origins === "object") {
-          setConfigOrigins(refreshed.origins);
-        }
-        if (rawConfigLoadedRef.current && !rawConfigDirtyRef.current) {
-          void loadRawConfig();
-        }
+        const parsed = parseTopLevelTomlStrings(nextContent);
+        setRawConfigExists(true);
+        setRawConfigContent(nextContent);
+        setRawConfigSavedContent(nextContent);
+        setRawConfigLoaded(true);
+        setNativeConfig(parsed);
+        saveDefaultPolicyPrefs(parsed);
+        notifyRef.current?.(t("settings.rawConfigSaved"), "success");
       } catch (err) {
-        notifyRef.current?.(errorMessage(err), "error");
-        void loadPermissionsSection();
+        const msg = errorMessage(err);
+        setRawConfigError(msg);
+        notifyRef.current?.(msg, "error");
       } finally {
         setSavingConfigKey(null);
       }
     },
-    [nativeReady, loadPermissionsSection, loadRawConfig, t]
+    [rawConfigContent, rawConfigSavedContent, savingConfigKey, t]
   );
 
   const handleSaveRawConfig = useCallback(async () => {
@@ -2203,32 +2123,17 @@ export function SettingsPage({
     setRawConfigSaving(true);
     setRawConfigError("");
     try {
-      const res = await desktopBridge.saveCodexConfig(rawConfigContent);
+      const res = await desktopBridge.saveCodexConfig(rawConfigContent, configRevision.current);
+      configRevision.current = res.revision;
       if (res?.path) {
         setRawConfigPath(res.path);
       }
+      const parsed = parseTopLevelTomlStrings(rawConfigContent);
       setRawConfigExists(true);
       setRawConfigSavedContent(rawConfigContent);
       setRawConfigLoaded(true);
-      if (nativeReady) {
-        try {
-          const refreshed = await nativeRpc<ConfigReadRpcResponse>(
-            "config/read",
-            { includeLayers: true }
-          );
-          if (refreshed?.config) {
-            setNativeConfig(refreshed.config);
-          }
-          if (Array.isArray(refreshed?.layers)) {
-            setConfigLayers(refreshed.layers);
-          }
-          if (refreshed?.origins && typeof refreshed.origins === "object") {
-            setConfigOrigins(refreshed.origins);
-          }
-        } catch {
-          // Best-effort refresh after raw TOML save
-        }
-      }
+      setNativeConfig(parsed);
+      saveDefaultPolicyPrefs(parsed);
       notifyRef.current?.(t("settings.rawConfigSaved"), "success");
     } catch (err) {
       const msg = errorMessage(err);
@@ -2237,7 +2142,7 @@ export function SettingsPage({
     } finally {
       setRawConfigSaving(false);
     }
-  }, [rawConfigContent, rawConfigSaving, rawConfigLoading, nativeReady, t]);
+  }, [rawConfigContent, rawConfigSaving, rawConfigLoading, t]);
 
   const handleCopyLayerJson = useCallback(async (layerKey: string, text: string) => {
     try {
@@ -2263,25 +2168,9 @@ export function SettingsPage({
     }
   }, []);
 
-  const handleStartSandboxSetup = useCallback(
-    async (mode: "elevated" | "unelevated") => {
-      if (!nativeReady || sandboxSettingUp) return;
-      setSandboxSettingUp(true);
-      try {
-        const res = await nativeRpc<{ started?: boolean }>(
-          "windowsSandbox/setupStart",
-          { mode }
-        );
-        if (res && res.started === false) {
-          setSandboxSettingUp(false);
-        }
-      } catch (err) {
-        setSandboxSettingUp(false);
-        notifyRef.current?.(errorMessage(err), "error");
-      }
-    },
-    [nativeReady, sandboxSettingUp]
-  );
+  const handleStartSandboxSetup = useCallback(async (_mode: "elevated" | "unelevated") => {
+    setSandboxSettingUp(false);
+  }, []);
 
   /* ------------------------------------------------------------------------ */
   /* Projects Actions                                                         */
@@ -2368,18 +2257,6 @@ export function SettingsPage({
         }
       }
 
-      if (nativeReady) {
-        try {
-          await nativeRpc("project/create", {
-            name: label,
-            roots: [{ path: folderPath }],
-            idempotencyKey: makeRequestId(),
-          });
-        } catch (err) {
-          notifyRef.current?.(errorMessage(err), "error");
-        }
-      }
-
       const alreadyLocal = projects.some((p) => normalizePath(p.cwd) === normKey);
       if (!alreadyLocal) {
         const nextLocal: LocalProject[] = [
@@ -2395,7 +2272,7 @@ export function SettingsPage({
         onProjectsUpdated(saved);
       }
 
-      await Promise.all([loadNativeProjects(), loadV1Projects()]);
+      await loadV1Projects();
       await onV1RefreshRef.current?.();
     } catch (err) {
       notifyRef.current?.(errorMessage(err), "error");
@@ -2405,10 +2282,8 @@ export function SettingsPage({
   }, [
     projectsBusy,
     hasV1Bridge,
-    nativeReady,
     projects,
     onProjectsUpdated,
-    loadNativeProjects,
     loadV1Projects,
   ]);
 
@@ -2417,9 +2292,6 @@ export function SettingsPage({
       if (projectsBusy) return;
       setProjectsBusy(true);
       try {
-        if (entry.nativeId && nativeReady) {
-          await nativeRpc("project/delete", { projectId: entry.nativeId });
-        }
         if (entry.localId || projects.some((p) => normalizePath(p.cwd) === entry.key)) {
           const filtered = projects.filter(
             (p) => p.id !== entry.localId && normalizePath(p.cwd) !== entry.key
@@ -2427,14 +2299,13 @@ export function SettingsPage({
           const saved = await desktopBridge.saveProjects(filtered);
           onProjectsUpdated(saved);
         }
-        await loadNativeProjects();
       } catch (err) {
         notifyRef.current?.(errorMessage(err), "error");
       } finally {
         setProjectsBusy(false);
       }
     },
-    [projectsBusy, nativeReady, projects, onProjectsUpdated, loadNativeProjects]
+    [projectsBusy, projects, onProjectsUpdated]
   );
 
   const handleOpenFolder = useCallback(async (folderPath: string) => {
@@ -2544,10 +2415,18 @@ export function SettingsPage({
       if (norm === "imported" || norm === "created" || norm === "updated") {
         return { label: t("v1.legacyStatusImported"), tone: "done" };
       }
-      if (norm === "reused" || norm === "existing") {
+      if (norm === "ready") {
+        return { label: bi("就绪", "Ready"), tone: "active" };
+      }
+      if (norm === "reused" || norm === "existing" || norm === "already_imported") {
         return { label: t("v1.legacyStatusReused"), tone: "active" };
       }
-      if (norm === "needs_configuration" || norm === "needs_config") {
+      if (
+        norm === "needs_configuration" ||
+        norm === "needs_config" ||
+        norm === "requires_configuration" ||
+        norm === "requires_credential"
+      ) {
         return { label: t("v1.legacyStatusNeedsConfig"), tone: "warn" };
       }
       if (norm === "skipped") {
@@ -2555,7 +2434,7 @@ export function SettingsPage({
       }
       return { label: status, tone: "idle" };
     },
-    [t]
+    [bi, t]
   );
 
   /* ------------------------------------------------------------------------ */
@@ -2579,69 +2458,23 @@ export function SettingsPage({
       window.clearTimeout(confirmResetTimerRef.current);
       confirmResetTimerRef.current = null;
     }
-    setMemoryBusy(true);
-    try {
-      await nativeRpc("memory/reset");
-      setConfirmResetMemory(false);
-      notifyRef.current?.(t("settings.memoryResetDone"), "success");
-      const refreshed = await nativeRpc<NativeMemoryStatus>("memory/status", {});
-      setMemoryStatus(refreshed);
-    } catch (err) {
-      notifyRef.current?.(errorMessage(err), "error");
-    } finally {
-      setMemoryBusy(false);
-    }
-  }, [nativeReady, memoryBusy, confirmResetMemory, t]);
+    setConfirmResetMemory(false);
+    setMemoryBusy(false);
+  }, []);
 
-  const handleToggleFeature = useCallback(
-    async (feature: NativeExperimentalFeature) => {
-      if (!nativeReady || togglingFeature) return;
-      const nextEnabled = !feature.enabled;
-      setTogglingFeature(feature.name);
-      setFeatures((prev) =>
-        prev.map((f) =>
-          f.name === feature.name ? { ...f, enabled: nextEnabled } : f
-        )
-      );
-      try {
-        await nativeRpc("config/value/write", {
-          keyPath: `features.${feature.name}`,
-          value: nextEnabled,
-          mergeStrategy: "replace",
-        });
-        await nativeRpc("experimentalFeature/enablement/set", {
-          enablement: { [feature.name]: nextEnabled },
-        }).catch(() => {});
-        notifyRef.current?.(t("settings.configSaved"), "success");
-      } catch (err) {
-        setFeatures((prev) =>
-          prev.map((f) =>
-            f.name === feature.name ? { ...f, enabled: feature.enabled } : f
-          )
-        );
-        notifyRef.current?.(errorMessage(err), "error");
-      } finally {
-        setTogglingFeature(null);
-      }
-    },
-    [nativeReady, togglingFeature, t]
-  );
+  const handleToggleFeature = useCallback(async (_feature: NativeExperimentalFeature) => {
+    setTogglingFeature(null);
+  }, []);
 
   const handleRefreshDiagnostics = useCallback(async () => {
-    if (!nativeReady) return;
     setMemoryLoading(true);
     try {
-      const diag = await nativeRpc<NativeServerDiagnostics>(
-        "server/diagnostics",
-        {}
-      );
-      setDiagnostics(diag);
-    } catch (err) {
-      notifyRef.current?.(errorMessage(err), "error");
+      await loadV1Diagnostics();
+      await onV1RefreshRef.current?.();
     } finally {
       setMemoryLoading(false);
     }
-  }, [nativeReady]);
+  }, [loadV1Diagnostics]);
 
   /* ------------------------------------------------------------------------ */
   /* Derived Render Data                                                      */
@@ -2746,26 +2579,14 @@ export function SettingsPage({
     return map;
   }, [configOrigins]);
 
-  const nativeStatusTone =
-    nativeStatus.state === "ready"
-      ? "done"
-      : nativeStatus.state === "starting"
-        ? "active"
-        : "error";
-
-  const nativeStatusLabel =
-    nativeStatus.state === "ready"
-      ? t("nav.nativeOnline")
-      : nativeStatus.state === "starting"
-        ? t("nav.nativeStarting")
-        : t("nav.nativeOffline");
+  const nativeStatusTone = backendReady ? "done" : "error";
+  const nativeStatusLabel = backendReady ? t("nav.nativeOnline") : t("nav.nativeOffline");
 
   const navItems: Array<{
     id: SettingsSectionId;
     label: string;
     icon: React.ReactNode;
   }> = [
-    { id: "account", label: t("settings.navAccount"), icon: <IconUsers size={15} /> },
     { id: "models", label: t("settings.navModels"), icon: <IconCpu size={15} /> },
     { id: "general", label: t("settings.navGeneral"), icon: <IconSliders size={15} /> },
     {
@@ -2782,20 +2603,22 @@ export function SettingsPage({
   /* ------------------------------------------------------------------------ */
 
   const renderOfflineBanner = () =>
-    !nativeReady ? (
+    !backendReady ? (
       <div className="cy-settings-offline-banner" role="status">
         <span className="cy-alert-inline">
           <IconAlert size={15} />
-          <span>{t("codex.nativeOfflineHint")}</span>
+          <span>{backendError || t("app.backendOffline")}</span>
         </span>
-        <button
-          type="button"
-          className="cy-btn cy-btn-sm"
-          onClick={onReconnectNative}
-        >
-          <IconRefresh size={12} />
-          <span>{t("nav.reconnectNative")}</span>
-        </button>
+        {onReconnectBackend ? (
+          <button
+            type="button"
+            className="cy-btn cy-btn-sm"
+            onClick={onReconnectBackend}
+          >
+            <IconRefresh size={12} />
+            <span>{t("v1.backendReconnectBtn")}</span>
+          </button>
+        ) : null}
       </div>
     ) : null;
 
@@ -2853,7 +2676,7 @@ export function SettingsPage({
     const acct = accountInfo?.account ?? null;
     const isSignedIn = Boolean(acct);
     const managedAccounts = accountsState?.accounts ?? [];
-    const autoManage = accountsState?.autoManage ?? true;
+    const autoManage = accountsState?.autoManage ?? false;
     const pendingChatgptAdd = Boolean(accountsState?.pendingChatgptAdd);
     const lastAutoSwitch = accountsState?.lastAutoSwitch ?? null;
     const hasActiveChatgptRow = managedAccounts.some(
@@ -3126,22 +2949,18 @@ export function SettingsPage({
                         <span className="cy-field-label">
                           {t("settings.accountsApiProviderLabel")}
                         </span>
-                        <select
-                          className="cy-select"
+                        <CustomSelect
                           value={apiProvider}
                           disabled={accountsBusy}
-                          onChange={(e) =>
-                            handleSelectApiProvider(
-                              e.target.value as ApiAccountProvider
-                            )
+                          ariaLabel={t("settings.accountsApiProviderLabel")}
+                          options={API_PROVIDER_PRESETS.map((preset) => ({
+                            value: preset.id,
+                            label: t(preset.labelKey),
+                          }))}
+                          onChange={(val) =>
+                            handleSelectApiProvider(val as ApiAccountProvider)
                           }
-                        >
-                          {API_PROVIDER_PRESETS.map((preset) => (
-                            <option key={preset.id} value={preset.id}>
-                              {t(preset.labelKey)}
-                            </option>
-                          ))}
-                        </select>
+                        />
                       </label>
 
                       <label className="cy-field">
@@ -3181,22 +3000,19 @@ export function SettingsPage({
                         <span className="cy-field-label">
                           {t("models.formProtocol")}
                         </span>
-                        <select
-                          className="cy-select"
+                        <CustomSelect
                           value={apiProtocol}
                           disabled={accountsBusy}
-                          onChange={(e) =>
-                            setApiProtocol(
-                              e.target.value as "" | "responses" | "chat_completions"
-                            )
+                          ariaLabel={t("models.formProtocol")}
+                          options={[
+                            { value: "", label: t("models.formProtocolAuto") },
+                            { value: "responses", label: "Responses" },
+                            { value: "chat_completions", label: "Chat Completions" },
+                          ]}
+                          onChange={(val) =>
+                            setApiProtocol(val as "" | "responses" | "chat_completions")
                           }
-                        >
-                          <option value="">{t("models.formProtocolAuto")}</option>
-                          <option value="responses">Responses</option>
-                          <option value="chat_completions">
-                            Chat Completions
-                          </option>
-                        </select>
+                        />
                       </label>
                     </div>
 
@@ -3881,70 +3697,187 @@ export function SettingsPage({
         </button>
       </header>
 
-      {/* ChatGPT Connection Card */}
-      <section
-        className={cn(
-          "cy-models-card cy-chatgpt-card",
-          connections?.chatgpt && "is-connected",
-          isLoginPending && "is-pending"
-        )}
-      >
-        <div className="cy-chatgpt-info">
-          <div className="cy-chatgpt-title-row">
-            <span className="cy-chatgpt-icon">
-              <IconSparkles size={15} />
-            </span>
-            <h2 className="cy-models-section-title">
-              {t("models.chatgptTitle")}
-            </h2>
-            <span
-              className="cy-status-dot"
-              data-tone={
-                connections?.chatgpt
-                  ? "done"
-                  : isLoginPending
-                    ? "active"
-                    : "idle"
+      {/* Native ChatGPT Subscription (OAuth Login, One-Click Codex Import & Live Quota) */}
+      {hasV1Bridge && (
+        <ChatgptSubscriptionCard
+          initialStatus={v1ChatgptAuth}
+          onUpdated={async () => {
+            await loadV1ModelsSection();
+            await onV1RefreshRef.current?.();
+            connectionsUpdatedRef.current();
+          }}
+          onNotify={(msg, tone) => notifyRef.current?.(msg, tone)}
+        />
+      )}
+
+      {/* Legacy CodeY custom-models.json Quick-Import Card */}
+      {hasV1Bridge && (
+        <section className="cy-page-card">
+          <div className="cy-page-card-head">
+            <div className="cy-page-card-title-row">
+              <span className="cy-page-card-icon">
+                <IconDownload size={15} />
+              </span>
+              <div>
+                <h2 className="cy-page-card-title">
+                  {bi(
+                    "导入旧版 CodeY 自定义 API 模型",
+                    "Import Legacy CodeY Custom API Models"
+                  )}
+                </h2>
+                <p className="cy-page-card-desc">
+                  {bi(
+                    "从旧版 CodeY 的 custom-models.json 导入自定义 API 模型。",
+                    "Import custom API models from a legacy custom-models.json file."
+                  )}
+                </p>
+              </div>
+            </div>
+            <div className="cy-page-card-actions">
+              <button
+                type="button"
+                className="cy-btn cy-btn-sm"
+                disabled={legacyBusy}
+                onClick={() => void handlePickLegacyImport("models")}
+              >
+                {legacyBusy ? (
+                  <IconRefresh size={13} className="cy-spin" />
+                ) : (
+                  <IconDownload size={13} />
+                )}
+                <span>{t("v1.legacyPickModels")}</span>
+              </button>
+            </div>
+          </div>
+
+          <label className="cy-checkbox-row cy-legacy-creds-toggle">
+            <input
+              type="checkbox"
+              checked={legacyIncludeCreds}
+              disabled={legacyBusy}
+              onChange={(e) =>
+                handleToggleLegacyIncludeCreds(e.target.checked)
               }
             />
-          </div>
-          <p className="cy-models-section-desc" role="status">
-            {connections?.chatgpt
-              ? t("models.chatgptConnected")
-              : isLoginPending
-                ? t("models.chatgptPending")
-                : t("models.chatgptIdle")}
-          </p>
-        </div>
+            <IconKey size={13} />
+            <span>{t("v1.legacyIncludeCreds")}</span>
+          </label>
 
-        <div className="cy-chatgpt-actions">
-          {isLoginPending ? (
-            <button
-              type="button"
-              className="cy-btn cy-btn-sm"
-              disabled={modelsBusy}
-              onClick={() => void handleChatGptAction("cancel")}
-            >
-              <IconRefresh size={13} className="cy-spin" />
-              <span>{t("models.chatgptCancel")}</span>
-            </button>
-          ) : !connections?.chatgpt ? (
-            <button
-              type="button"
-              className="cy-btn cy-btn-primary cy-btn-sm"
-              disabled={modelsBusy || !connections}
-              onClick={() => void handleChatGptAction("start")}
-            >
-              <span>{t("models.chatgptLogin")}</span>
-            </button>
-          ) : (
-            <span className="cy-pill" data-tone="done">
-              <IconCheck size={11} />
-              <span>{t("models.sourceChatgpt")}</span>
-            </span>
+          {legacyError && (
+            <div className="cy-alert" role="alert">
+              <span className="cy-alert-inline">
+                <IconAlert size={14} />
+                <span>{legacyError}</span>
+              </span>
+              <button
+                type="button"
+                className="cy-icon-btn"
+                aria-label={t("app.close")}
+                onClick={() => setLegacyError("")}
+              >
+                <IconX size={13} />
+              </button>
+            </div>
           )}
-        </div>
-      </section>
+
+          {legacyPreview && legacyPreview.kind === "models" && (
+            <div className="cy-legacy-preview-box">
+              <div className="cy-legacy-preview-head">
+                <div className="cy-legacy-preview-meta">
+                  <span className="cy-legacy-preview-title">
+                    {t("v1.legacyPreviewTitle")}
+                  </span>
+                  <span
+                    className="cy-pill"
+                    data-tone={legacyPreview.committed ? "done" : "active"}
+                  >
+                    {legacyPreview.committed
+                      ? t("v1.legacyStatusImported")
+                      : "custom-models.json"}
+                  </span>
+                  <span className="cy-pill cy-tabular">
+                    {legacyPreview.response.entries.length}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="cy-icon-btn"
+                  aria-label={t("app.close")}
+                  onClick={() => setLegacyPreview(null)}
+                >
+                  <IconX size={13} />
+                </button>
+              </div>
+              <div
+                className="cy-legacy-preview-path cy-mono"
+                title={legacyPreview.file}
+              >
+                {legacyPreview.file}
+              </div>
+              {legacyPreview.response.entries.length > 0 && (
+                <div className="cy-legacy-table-wrap">
+                  <table className="cy-legacy-table">
+                    <thead>
+                      <tr>
+                        <th>{bi("名称", "Name")}</th>
+                        <th>{bi("状态", "Status")}</th>
+                        <th>{bi("说明", "Detail")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {legacyPreview.response.entries.map((entry, idx) => {
+                        const meta = legacyStatusMeta(entry.status);
+                        return (
+                          <tr key={`${entry.name}-${idx}`}>
+                            <td className="cy-legacy-cell-name cy-mono">
+                              {entry.name}
+                            </td>
+                            <td>
+                              <span className="cy-pill" data-tone={meta.tone}>
+                                {meta.label}
+                              </span>
+                            </td>
+                            <td className="cy-legacy-cell-detail">
+                              {entry.detail || "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {!legacyPreview.committed && (
+                <div className="cy-legacy-preview-footer">
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-ghost cy-btn-sm"
+                    disabled={legacyBusy}
+                    onClick={() => setLegacyPreview(null)}
+                  >
+                    {t("app.cancel")}
+                  </button>
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-primary cy-btn-sm"
+                    disabled={
+                      legacyBusy || legacyPreview.response.entries.length === 0
+                    }
+                    onClick={() => void handleCommitLegacyImport()}
+                  >
+                    {legacyBusy ? (
+                      <IconRefresh size={12} className="cy-spin" />
+                    ) : (
+                      <IconCheck size={12} />
+                    )}
+                    <span>{t("v1.legacyCommitBtn")}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Rust v1 Shared Model Services Card */}
       {hasV1Bridge && v1ServicesSupported && (
@@ -4024,7 +3957,7 @@ export function SettingsPage({
                     {svcEditingId && svcEditingHasKey && !svcDraft.clear_secret && (
                       <span className="cy-pill cy-credential-pill" data-tone="done">
                         <IconKey size={10} />
-                        <span>DPAPI</span>
+                        <span>{bi("已存密钥", "Key saved")}</span>
                       </span>
                     )}
                   </span>
@@ -4037,7 +3970,7 @@ export function SettingsPage({
                       maxLength={4096}
                       placeholder={
                         svcEditingId && svcEditingHasKey
-                          ? bi("留空以保留已加密密钥", "Leave blank to keep stored key")
+                          ? bi("留空以保留已有密钥", "Leave blank to keep stored key")
                           : "sk-..."
                       }
                       value={svcDraft.api_key}
@@ -4094,7 +4027,7 @@ export function SettingsPage({
                     }}
                   />
                   <span>
-                    {bi("清除已存储的加密 API Key", "Clear stored encrypted API key")}
+                    {bi("清除已保存的 API Key", "Clear saved API key")}
                   </span>
                 </label>
               )}
@@ -4160,7 +4093,7 @@ export function SettingsPage({
                           {svc.encrypted_key && (
                             <span className="cy-pill" data-tone="done">
                               <IconKey size={10} />
-                              <span>DPAPI</span>
+                              <span>{bi("已存密钥", "Key saved")}</span>
                             </span>
                           )}
                           {svc.api_key_env && (
@@ -4268,17 +4201,16 @@ export function SettingsPage({
                             )}
                           </div>
 
-                          <select
-                            className="cy-select cy-discover-wire-select"
-                            aria-label={t("models.formProtocol")}
+                          <CustomSelect
+                            className="cy-discover-wire-select"
+                            ariaLabel={t("models.formProtocol")}
                             value={svcDiscoverWire}
-                            onChange={(e) =>
-                              setSvcDiscoverWire(e.target.value as V1Wire)
-                            }
-                          >
-                            <option value="chat_completions">Chat Completions</option>
-                            <option value="responses">Responses</option>
-                          </select>
+                            options={[
+                              { value: "chat_completions", label: "Chat Completions" },
+                              { value: "responses", label: "Responses" },
+                            ]}
+                            onChange={(val) => setSvcDiscoverWire(val as V1Wire)}
+                          />
 
                           <button
                             type="button"
@@ -4362,31 +4294,34 @@ export function SettingsPage({
 
         {hasV1Bridge ? (
           <>
-            <select
-              className="cy-select"
+            <CustomSelect
               value={v1Summary.model_id || ""}
               disabled={modelsBusy}
-              aria-label={t("models.summarySectionTitle")}
-              onChange={(e) =>
+              ariaLabel={t("models.summarySectionTitle")}
+              options={[
+                { value: "", label: t("models.summaryAuto") },
+                ...(v1Summary.model_id &&
+                !v1ModelsList.some((m) => m.id === v1Summary.model_id)
+                  ? [
+                      {
+                        value: v1Summary.model_id,
+                        label: t("models.unavailableModel", { id: v1Summary.model_id }),
+                        disabled: true,
+                      },
+                    ]
+                  : []),
+                ...v1ModelsList.map((entry) => ({
+                  value: entry.id,
+                  label: `${entry.spec.name} (${entry.spec.model})`,
+                })),
+              ]}
+              onChange={(val) =>
                 void handleUpdateV1Summary({
-                  model_id: e.target.value || null,
+                  model_id: val || null,
                   automatic: v1Summary.automatic,
                 })
               }
-            >
-              <option value="">{t("models.summaryAuto")}</option>
-              {v1Summary.model_id &&
-                !v1ModelsList.some((m) => m.id === v1Summary.model_id) && (
-                  <option value={v1Summary.model_id} disabled>
-                    {t("models.unavailableModel", { id: v1Summary.model_id })}
-                  </option>
-                )}
-              {v1ModelsList.map((entry) => (
-                <option key={entry.id} value={entry.id}>
-                  {`${entry.spec.name} (${entry.spec.model})`}
-                </option>
-              ))}
-            </select>
+            />
 
             <div className="cy-summary-auto-row">
               <span className="cy-summary-auto-label">
@@ -4412,38 +4347,47 @@ export function SettingsPage({
             </div>
           </>
         ) : (
-          <select
-            className="cy-select"
+          <CustomSelect
             value={summaryModel}
             disabled={modelsBusy || !connections}
-            aria-label={t("models.summarySectionTitle")}
-            onChange={(e) => void handleSummaryModelChange(e.target.value)}
-          >
-            <option value="">{t("models.summaryAuto")}</option>
-            {summaryModel &&
-              !preferenceModels.some((entry) => entry.id === summaryModel) && (
-                <option value={summaryModel} disabled>
-                  {t("models.unavailableModel", { id: summaryModel })}
-                </option>
-              )}
-            {preferenceModels.map((entry) => (
-              <option key={entry.id} value={entry.id}>
-                {entry.name}
-              </option>
-            ))}
-          </select>
+            ariaLabel={t("models.summarySectionTitle")}
+            options={[
+              { value: "", label: t("models.summaryAuto") },
+              ...(summaryModel &&
+              !preferenceModels.some((entry) => entry.id === summaryModel)
+                ? [
+                    {
+                      value: summaryModel,
+                      label: t("models.unavailableModel", { id: summaryModel }),
+                      disabled: true,
+                    },
+                  ]
+                : []),
+              ...preferenceModels.map((entry) => ({
+                value: entry.id,
+                label: entry.name,
+              })),
+            ]}
+            onChange={(val) => void handleSummaryModelChange(val)}
+          />
         )}
       </section>
 
-      {/* 5-Slot Model Preferences Card (shown when legacy preferenceModels exist) */}
-      {preferenceModels.length > 0 && (
+      {/* Model preference ranking */}
+      {(preferenceModels.length > 0 || preferenceSlots.some(Boolean)) && (
         <section className="cy-page-card">
           <div className="cy-page-card-head">
             <div>
               <h2 className="cy-page-card-title">
                 {t("models.preferencesTitle")}
               </h2>
-              <p className="cy-page-card-desc">{t("models.preferencesDesc")}</p>
+              <p className="cy-page-card-desc">
+                {!supportsModelPreferences
+                  ? t("models.preferencesUpgrade")
+                  : unavailablePreference
+                    ? t("models.preferencesUnavailable")
+                    : t("models.preferencesDesc")}
+              </p>
             </div>
           </div>
 
@@ -4459,42 +4403,39 @@ export function SettingsPage({
                 >
                   {t("models.prioritySlot", { index: index + 1 })}
                 </span>
-                <select
-                  className="cy-select"
+                <CustomSelect
                   value={id ?? ""}
                   disabled={
-                    modelsBusy || !connections || (!preferenceModels.length && !id)
+                    modelsBusy || !connections || !supportsModelPreferences || (!preferenceModels.length && !id)
                   }
-                  onChange={(e) =>
-                    updatePreferenceSlot(index, e.target.value || null)
-                  }
-                >
-                  <option value="">{t("models.unset")}</option>
-                  {id && !preferenceModels.some((entry) => entry.id === id) && (
-                    <option value={id}>
-                      {t("models.unavailableModel", { id })}
-                    </option>
-                  )}
-                  {preferenceModels.map((entry) => {
-                    const sourceLabel =
-                      entry.source === "openai"
-                        ? connections?.chatgpt
-                          ? t("models.sourceChatgpt")
-                          : t("models.sourceOpenai")
-                        : t("models.sourceApi");
-                    return (
-                      <option
-                        key={entry.id}
-                        value={entry.id}
-                        disabled={
-                          entry.id !== id && preferenceSlots.includes(entry.id)
-                        }
-                      >
-                        {`${entry.name} · ${sourceLabel}`}
-                      </option>
-                    );
-                  })}
-                </select>
+                  ariaLabel={t("models.prioritySlot", { index: index + 1 })}
+                  options={[
+                    { value: "", label: t("models.unset") },
+                    ...(id && !preferenceModels.some((entry) => entry.id === id)
+                      ? [
+                          {
+                            value: id,
+                            label: t("models.unavailableModel", { id }),
+                          },
+                        ]
+                      : []),
+                    ...preferenceModels.map((entry) => {
+                      const sourceLabel =
+                        entry.source === "openai"
+                          ? connections?.chatgpt
+                            ? t("models.sourceChatgpt")
+                            : t("models.sourceOpenai")
+                          : t("models.sourceApi");
+                      return {
+                        value: entry.id,
+                        label: `${entry.name} · ${sourceLabel}`,
+                        disabled:
+                          entry.id !== id && preferenceSlots.includes(entry.id),
+                      };
+                    }),
+                  ]}
+                  onChange={(val) => updatePreferenceSlot(index, val || null)}
+                />
               </label>
             ))}
           </div>
@@ -4509,7 +4450,10 @@ export function SettingsPage({
             <button
               type="button"
               className="cy-btn cy-btn-primary cy-btn-sm"
-              disabled={modelsBusy || !connections || !preferencesChanged}
+              disabled={
+                modelsBusy || !connections || !supportsModelPreferences ||
+                !preferencesChanged || unavailablePreference
+              }
               onClick={() => void handleSavePreferences()}
             >
               {t("models.savePreferences")}
@@ -4577,6 +4521,12 @@ export function SettingsPage({
                           <span className="cy-pill cy-protocol-pill">
                             {protocolLabel}
                           </span>
+                          {model.spec.auth === "chatgpt" && (
+                            <span className="cy-pill" data-tone="done">
+                              <IconSparkles size={10} />
+                              <span>{t("models.sourceChatgpt")}</span>
+                            </span>
+                          )}
                           {linkedSvc && (
                             <span className="cy-pill" data-tone="active">
                               <IconPlug size={10} />
@@ -4586,7 +4536,7 @@ export function SettingsPage({
                           {!linkedSvc && model.encrypted_key && (
                             <span className="cy-pill" data-tone="done">
                               <IconKey size={10} />
-                              <span>DPAPI</span>
+                              <span>{bi("已存密钥", "Key saved")}</span>
                             </span>
                           )}
                           {!linkedSvc && model.spec.api_key_env && (
@@ -5368,7 +5318,15 @@ export function SettingsPage({
       "sandbox_mode",
       "workspace-write"
     );
-    const serviceTier = readStringConfig(nativeConfig, "service_tier", "");
+    const rawServiceTier = readStringConfig(nativeConfig, "service_tier", "")
+      .trim()
+      .toLowerCase();
+    const serviceTier =
+      rawServiceTier === "default" || rawServiceTier === "standard"
+        ? ""
+        : rawServiceTier === "priority"
+          ? "fast"
+          : rawServiceTier;
     const reasoningEffort = readStringConfig(
       nativeConfig,
       "model_reasoning_effort",
@@ -5381,29 +5339,42 @@ export function SettingsPage({
     );
     const webSearch = readStringConfig(nativeConfig, "web_search", "cached");
 
-    const disabledControls = !nativeReady || savingConfigKey !== null;
+    const disabledControls =
+      !hasDesktopBridge() || permissionsLoading || savingConfigKey !== null;
 
-    const sandboxStatus = sandboxReadiness?.status ?? null;
-    const sandboxTone =
-      sandboxStatus === "ready"
-        ? "done"
-        : sandboxStatus === "notConfigured" || sandboxStatus === "updateRequired"
-          ? "warn"
-          : "idle";
-    const sandboxLabel =
-      sandboxStatus === "ready"
-        ? t("settings.winSandboxReady")
-        : sandboxStatus === "updateRequired"
-          ? t("settings.winSandboxUpdateRequired")
-          : sandboxStatus === "notConfigured"
-            ? t("settings.winSandboxNotConfigured")
-            : t("status.unknown");
+    const serviceTierOptions: CustomSelectOption[] = [
+      { value: "", label: t("chat.serviceTierDefault") },
+      ...(serviceTier &&
+      serviceTier !== "fast" &&
+      serviceTier !== "ultrafast" &&
+      serviceTier !== "flex"
+        ? [{ value: serviceTier, label: serviceTier }]
+        : []),
+      { value: "fast", label: t("chat.serviceTierFast") },
+      { value: "ultrafast", label: t("chat.serviceTierUltrafast") },
+      { value: "flex", label: t("chat.serviceTierFlex") },
+    ];
 
-    const activeRequirementEntries = configRequirements
-      ? Object.entries(configRequirements).filter(
-          ([, val]) => val !== null && val !== undefined
-        )
-      : [];
+    const reasoningEffortOptions: CustomSelectOption[] = [
+      { value: "", label: t("chat.effortDefault") },
+      ...(reasoningEffort &&
+      !(REASONING_EFFORT_OPTIONS as readonly string[]).includes(reasoningEffort)
+        ? [{ value: reasoningEffort, label: reasoningEffort }]
+        : []),
+      ...REASONING_EFFORT_OPTIONS.map((opt) => ({ value: opt, label: opt })),
+    ];
+
+    const webSearchOptions: CustomSelectOption[] = [
+      ...(webSearch &&
+      webSearch !== "disabled" &&
+      webSearch !== "cached" &&
+      webSearch !== "live"
+        ? [{ value: webSearch, label: webSearch }]
+        : []),
+      { value: "disabled", label: t("settings.webSearchDisabled") },
+      { value: "cached", label: t("settings.webSearchCached") },
+      { value: "live", label: t("settings.webSearchLive") },
+    ];
 
     const rawLineCount = rawConfigContent
       ? rawConfigContent.split(/\r?\n/).length
@@ -5420,7 +5391,7 @@ export function SettingsPage({
               {t("settings.permissionsTitle")}
             </p>
           </div>
-          {nativeReady && (
+          {hasDesktopBridge() && (
             <button
               type="button"
               className="cy-btn cy-btn-sm"
@@ -5462,19 +5433,20 @@ export function SettingsPage({
                 </label>
               </div>
               <div className="cy-setting-control">
-                <select
+                <CustomSelect
                   id="cy-cfg-approval-policy"
-                  className="cy-select"
                   value={approvalPolicy}
                   disabled={disabledControls}
-                  onChange={(e) =>
-                    void handleConfigWrite("approval_policy", e.target.value)
+                  ariaLabel={t("settings.approvalPolicyLabel")}
+                  options={[
+                    { value: "untrusted", label: t("chat.approvalUntrusted") },
+                    { value: "on-request", label: t("chat.approvalOnRequest") },
+                    { value: "never", label: t("chat.approvalNever") },
+                  ]}
+                  onChange={(val) =>
+                    void handleConfigWrite("approval_policy", val)
                   }
-                >
-                  <option value="untrusted">{t("chat.approvalUntrusted")}</option>
-                  <option value="on-request">{t("chat.approvalOnRequest")}</option>
-                  <option value="never">{t("chat.approvalNever")}</option>
-                </select>
+                />
               </div>
             </div>
 
@@ -5488,18 +5460,19 @@ export function SettingsPage({
                 </label>
               </div>
               <div className="cy-setting-control">
-                <select
+                <CustomSelect
                   id="cy-cfg-approvals-reviewer"
-                  className="cy-select"
                   value={approvalsReviewer}
                   disabled={disabledControls}
-                  onChange={(e) =>
-                    void handleConfigWrite("approvals_reviewer", e.target.value)
+                  ariaLabel={t("settings.approvalsReviewerLabel")}
+                  options={[
+                    { value: "user", label: t("chat.reviewerUser") },
+                    { value: "auto_review", label: t("chat.reviewerAuto") },
+                  ]}
+                  onChange={(val) =>
+                    void handleConfigWrite("approvals_reviewer", val)
                   }
-                >
-                  <option value="user">{t("chat.reviewerUser")}</option>
-                  <option value="auto_review">{t("chat.reviewerAuto")}</option>
-                </select>
+                />
               </div>
             </div>
 
@@ -5513,23 +5486,26 @@ export function SettingsPage({
                 </label>
               </div>
               <div className="cy-setting-control">
-                <select
+                <CustomSelect
                   id="cy-cfg-sandbox-mode"
-                  className="cy-select"
                   value={sandboxMode}
                   disabled={disabledControls}
-                  onChange={(e) =>
-                    void handleConfigWrite("sandbox_mode", e.target.value)
+                  ariaLabel={t("settings.sandboxModeLabel")}
+                  options={[
+                    { value: "read-only", label: t("chat.permReadOnly") },
+                    {
+                      value: "workspace-write",
+                      label: t("chat.permWorkspaceWrite"),
+                    },
+                    {
+                      value: "danger-full-access",
+                      label: t("chat.permFullAccess"),
+                    },
+                  ]}
+                  onChange={(val) =>
+                    void handleConfigWrite("sandbox_mode", val)
                   }
-                >
-                  <option value="read-only">{t("chat.permReadOnly")}</option>
-                  <option value="workspace-write">
-                    {t("chat.permWorkspaceWrite")}
-                  </option>
-                  <option value="danger-full-access">
-                    {t("chat.permFullAccess")}
-                  </option>
-                </select>
+                />
               </div>
             </div>
 
@@ -5543,27 +5519,16 @@ export function SettingsPage({
                 </label>
               </div>
               <div className="cy-setting-control">
-                <select
+                <CustomSelect
                   id="cy-cfg-service-tier"
-                  className="cy-select"
                   value={serviceTier}
                   disabled={disabledControls}
-                  onChange={(e) =>
-                    void handleConfigWrite(
-                      "service_tier",
-                      e.target.value || null
-                    )
+                  ariaLabel={t("settings.serviceTierLabel")}
+                  options={serviceTierOptions}
+                  onChange={(val) =>
+                    void handleConfigWrite("service_tier", val || null)
                   }
-                >
-                  <option value="">{t("chat.serviceTierDefault")}</option>
-                  {serviceTier &&
-                    serviceTier !== "fast" &&
-                    serviceTier !== "flex" && (
-                      <option value={serviceTier}>{serviceTier}</option>
-                    )}
-                  <option value="fast">{t("chat.serviceTierFast")}</option>
-                  <option value="flex">{t("chat.serviceTierFlex")}</option>
-                </select>
+                />
               </div>
             </div>
 
@@ -5577,31 +5542,19 @@ export function SettingsPage({
                 </label>
               </div>
               <div className="cy-setting-control">
-                <select
+                <CustomSelect
                   id="cy-cfg-reasoning-effort"
-                  className="cy-select"
                   value={reasoningEffort}
                   disabled={disabledControls}
-                  onChange={(e) =>
+                  ariaLabel={t("settings.reasoningEffortLabel")}
+                  options={reasoningEffortOptions}
+                  onChange={(val) =>
                     void handleConfigWrite(
                       "model_reasoning_effort",
-                      e.target.value || null
+                      val || null
                     )
                   }
-                >
-                  <option value="">{t("chat.effortDefault")}</option>
-                  {reasoningEffort &&
-                    !(REASONING_EFFORT_OPTIONS as readonly string[]).includes(
-                      reasoningEffort
-                    ) && (
-                      <option value={reasoningEffort}>{reasoningEffort}</option>
-                    )}
-                  {REASONING_EFFORT_OPTIONS.map((opt) => (
-                    <option key={opt} value={opt}>
-                      {opt}
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
             </div>
 
@@ -5615,25 +5568,21 @@ export function SettingsPage({
                 </label>
               </div>
               <div className="cy-setting-control">
-                <select
+                <CustomSelect
                   id="cy-cfg-reasoning-summary"
-                  className="cy-select"
                   value={reasoningSummary}
                   disabled={disabledControls}
-                  onChange={(e) =>
-                    void handleConfigWrite(
-                      "model_reasoning_summary",
-                      e.target.value
-                    )
+                  ariaLabel={t("settings.reasoningSummaryLabel")}
+                  options={[
+                    { value: "auto", label: t("settings.summaryAuto") },
+                    { value: "concise", label: t("settings.summaryConcise") },
+                    { value: "detailed", label: t("settings.summaryDetailed") },
+                    { value: "none", label: t("settings.summaryNone") },
+                  ]}
+                  onChange={(val) =>
+                    void handleConfigWrite("model_reasoning_summary", val)
                   }
-                >
-                  <option value="auto">{t("settings.summaryAuto")}</option>
-                  <option value="concise">{t("settings.summaryConcise")}</option>
-                  <option value="detailed">
-                    {t("settings.summaryDetailed")}
-                  </option>
-                  <option value="none">{t("settings.summaryNone")}</option>
-                </select>
+                />
               </div>
             </div>
 
@@ -5647,350 +5596,14 @@ export function SettingsPage({
                 </label>
               </div>
               <div className="cy-setting-control">
-                <select
+                <CustomSelect
                   id="cy-cfg-web-search"
-                  className="cy-select"
                   value={webSearch}
                   disabled={disabledControls}
-                  onChange={(e) =>
-                    void handleConfigWrite("web_search", e.target.value)
-                  }
-                >
-                  {webSearch &&
-                    webSearch !== "disabled" &&
-                    webSearch !== "cached" &&
-                    webSearch !== "live" && (
-                      <option value={webSearch}>{webSearch}</option>
-                    )}
-                  <option value="disabled">
-                    {t("settings.webSearchDisabled")}
-                  </option>
-                  <option value="cached">{t("settings.webSearchCached")}</option>
-                  <option value="live">{t("settings.webSearchLive")}</option>
-                </select>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* Managed Requirements Summary Card (shown when configRequirements/read returns non-null requirements) */}
-        {configRequirements !== null && (
-          <section className="cy-page-card cy-config-reqs-card">
-            <div className="cy-page-card-head">
-              <div className="cy-page-card-title-row">
-                <span className="cy-page-card-icon cy-config-reqs-icon">
-                  <IconShield size={15} />
-                </span>
-                <h2 className="cy-page-card-title">
-                  {t("settings.configRequirementsTitle")}
-                </h2>
-                <span className="cy-pill cy-tabular" data-tone="warn">
-                  {activeRequirementEntries.length}
-                </span>
-              </div>
-            </div>
-
-            {activeRequirementEntries.length === 0 ? (
-              <pre className="cy-config-layer-json cy-mono">
-                {formatJsonPreview(configRequirements)}
-              </pre>
-            ) : (
-              <div className="cy-config-reqs-list">
-                {activeRequirementEntries.map(([reqKey, reqVal]) => {
-                  const isPrimitive =
-                    typeof reqVal === "string" ||
-                    typeof reqVal === "number" ||
-                    typeof reqVal === "boolean";
-                  const isPrimitiveArray =
-                    Array.isArray(reqVal) &&
-                    reqVal.every(
-                      (item) =>
-                        typeof item === "string" ||
-                        typeof item === "number" ||
-                        typeof item === "boolean"
-                    );
-
-                  return (
-                    <div key={reqKey} className="cy-config-req-row">
-                      <code className="cy-config-req-key cy-mono">{reqKey}</code>
-                      {isPrimitive ? (
-                        <div className="cy-config-req-vals">
-                          <span
-                            className="cy-pill cy-mono"
-                            data-tone={
-                              typeof reqVal === "boolean"
-                                ? reqVal
-                                  ? "done"
-                                  : "idle"
-                                : "warn"
-                            }
-                          >
-                            {String(reqVal)}
-                          </span>
-                        </div>
-                      ) : isPrimitiveArray ? (
-                        <div className="cy-config-req-vals">
-                          {(reqVal as Array<string | number | boolean>).length ===
-                          0 ? (
-                            <span className="cy-pill cy-mono" data-tone="idle">
-                              []
-                            </span>
-                          ) : (
-                            (reqVal as Array<string | number | boolean>).map(
-                              (item, itemIdx) => (
-                                <span
-                                  key={`${reqKey}-${itemIdx}`}
-                                  className="cy-pill cy-mono"
-                                  data-tone="warn"
-                                >
-                                  {String(item)}
-                                </span>
-                              )
-                            )
-                          )}
-                        </div>
-                      ) : (
-                        <pre className="cy-config-layer-json cy-config-req-json cy-mono">
-                          {formatJsonPreview(reqVal)}
-                        </pre>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
-        )}
-
-        {/* Collapsible Config Layers & Origins Inspector Card */}
-        <section className="cy-page-card cy-collapsible-card">
-          <div className="cy-card-collapse-head">
-            <button
-              type="button"
-              className="cy-card-collapse-trigger"
-              aria-expanded={layersCardOpen}
-              onClick={() => setLayersCardOpen((open) => !open)}
-            >
-              <span className="cy-page-card-icon">
-                <IconLayers size={15} />
-              </span>
-              <span className="cy-card-collapse-text">
-                <span className="cy-page-card-title-row">
-                  <span className="cy-page-card-title">
-                    {t("settings.configLayersTitle")}
-                  </span>
-                  <span className="cy-pill cy-tabular">
-                    {sortedConfigLayers.length}
-                  </span>
-                </span>
-                <span className="cy-page-card-desc">
-                  {t("settings.configLayersDesc")}
-                </span>
-              </span>
-              <span className="cy-card-collapse-end">
-                <span className="cy-card-collapse-hint">
-                  {layersCardOpen ? t("app.collapse") : t("app.expand")}
-                </span>
-                <IconChevronDown
-                  size={15}
-                  className={cn(
-                    "cy-card-chevron",
-                    layersCardOpen && "is-open"
-                  )}
+                  ariaLabel={t("settings.webSearchLabel")}
+                  options={webSearchOptions}
+                  onChange={(val) => void handleConfigWrite("web_search", val)}
                 />
-              </span>
-            </button>
-          </div>
-
-          <div
-            className="cy-accordion-body"
-            data-open={layersCardOpen ? "true" : "false"}
-          >
-            <div className="cy-accordion-inner">
-              <div className="cy-card-collapse-content">
-                {sortedConfigLayers.length === 0 ? (
-                  <div className="cy-page-empty-box">
-                    <p>{t("settings.configLayersEmpty")}</p>
-                  </div>
-                ) : (
-                  <div className="cy-config-layers-list">
-                    {sortedConfigLayers.map((layer, idx) => {
-                      const identity = getConfigLayerIdentity(layer.name);
-                      const layerKey = `${identity}#${idx}`;
-                      const isExpanded = Boolean(expandedLayers[layerKey]);
-                      const sourceLabel = getConfigLayerSourceLabel(layer.name);
-                      const revealTarget =
-                        layer.name?.file || layer.name?.dotCodexFolder || "";
-                      const versionShort = formatVersionShort(layer.version);
-                      const layerTone = getConfigLayerTone(
-                        layer.name?.type || ""
-                      );
-                      const keyCount = countObjectKeys(layer.config);
-                      const originKeys = originsByLayerId.get(identity) || [];
-                      const jsonText = layersCardOpen
-                        ? formatJsonPreview(layer.config)
-                        : "";
-
-                      return (
-                        <div
-                          key={layerKey}
-                          className={cn(
-                            "cy-config-layer-item",
-                            isExpanded && "is-expanded",
-                            layer.disabledReason && "is-disabled"
-                          )}
-                        >
-                          <div className="cy-config-layer-head">
-                            <button
-                              type="button"
-                              className="cy-config-layer-toggle"
-                              aria-expanded={isExpanded}
-                              onClick={() =>
-                                setExpandedLayers((prev) => ({
-                                  ...prev,
-                                  [layerKey]: !prev[layerKey],
-                                }))
-                              }
-                            >
-                              <IconChevronRight
-                                size={14}
-                                className={cn(
-                                  "cy-config-layer-chevron",
-                                  isExpanded && "is-open"
-                                )}
-                              />
-                              <span
-                                className={cn(
-                                  "cy-config-layer-rank cy-mono cy-tabular",
-                                  idx === sortedConfigLayers.length - 1 &&
-                                    "is-top"
-                                )}
-                              >
-                                {`#${idx + 1}`}
-                              </span>
-                              <span
-                                className="cy-pill cy-mono"
-                                data-tone={
-                                  layer.disabledReason ? "warn" : layerTone
-                                }
-                              >
-                                {layer.name?.type || t("status.unknown")}
-                              </span>
-                              {layer.name?.profile && (
-                                <span className="cy-pill cy-mono" data-tone="active">
-                                  {layer.name.profile}
-                                </span>
-                              )}
-                              {sourceLabel && (
-                                <span
-                                  className="cy-config-layer-source cy-mono"
-                                  title={sourceLabel}
-                                >
-                                  {sourceLabel}
-                                </span>
-                              )}
-                              <span className="cy-config-layer-meta">
-                                {versionShort && (
-                                  <span
-                                    className="cy-config-layer-version cy-mono"
-                                    title={layer.version}
-                                  >
-                                    {versionShort}
-                                  </span>
-                                )}
-                                {layer.disabledReason && (
-                                  <span className="cy-pill" data-tone="warn">
-                                    {t("skills.disabled")}
-                                  </span>
-                                )}
-                                <span className="cy-pill cy-tabular">
-                                  {keyCount}
-                                </span>
-                              </span>
-                            </button>
-
-                            {revealTarget && hasDesktopBridge() && (
-                              <button
-                                type="button"
-                                className="cy-icon-btn cy-config-layer-reveal"
-                                aria-label={t("skills.revealFile")}
-                                title={t("skills.revealFile")}
-                                onClick={() => void handleRevealPath(revealTarget)}
-                              >
-                                <IconFolderOpen size={13} />
-                              </button>
-                            )}
-                          </div>
-
-                          {layer.disabledReason && (
-                            <div
-                              className="cy-config-layer-warning"
-                              role="status"
-                            >
-                              <IconAlert size={13} />
-                              <span>{layer.disabledReason}</span>
-                            </div>
-                          )}
-
-                          <div
-                            className="cy-accordion-body"
-                            data-open={isExpanded ? "true" : "false"}
-                          >
-                            <div className="cy-accordion-inner">
-                              <div className="cy-config-layer-body">
-                                {originKeys.length > 0 && (
-                                  <div className="cy-config-layer-origins">
-                                    {originKeys.map((originKey) => (
-                                      <span
-                                        key={originKey}
-                                        className="cy-config-origin-chip cy-mono"
-                                      >
-                                        <span
-                                          className="cy-status-dot"
-                                          data-tone="done"
-                                          aria-hidden="true"
-                                        />
-                                        <span>{originKey}</span>
-                                      </span>
-                                    ))}
-                                  </div>
-                                )}
-
-                                <div className="cy-config-layer-json-wrap">
-                                  <button
-                                    type="button"
-                                    className="cy-btn cy-btn-ghost cy-btn-sm cy-config-layer-copy"
-                                    onClick={() =>
-                                      void handleCopyLayerJson(
-                                        layerKey,
-                                        jsonText
-                                      )
-                                    }
-                                  >
-                                    {copiedLayerKey === layerKey ? (
-                                      <>
-                                        <IconCheck size={12} />
-                                        <span>{t("app.copied")}</span>
-                                      </>
-                                    ) : (
-                                      <>
-                                        <IconCopy size={12} />
-                                        <span>{t("app.copy")}</span>
-                                      </>
-                                    )}
-                                  </button>
-                                  <pre className="cy-config-layer-json cy-mono">
-                                    {jsonText}
-                                  </pre>
-                                </div>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
               </div>
             </div>
           </div>
@@ -6161,91 +5774,6 @@ export function SettingsPage({
             </div>
           </div>
         </section>
-
-        {/* Permission Profiles Card */}
-        <section className="cy-page-card">
-          <div className="cy-page-card-head">
-            <div className="cy-page-card-title-row">
-              <h2 className="cy-page-card-title">
-                {t("settings.profilesTitle")}
-              </h2>
-              <span className="cy-pill cy-tabular">{profiles.length}</span>
-            </div>
-          </div>
-
-          {profiles.length === 0 ? (
-            <div className="cy-page-empty-box">
-              <p>{t("settings.profilesEmpty")}</p>
-            </div>
-          ) : (
-            <div className="cy-profile-list">
-              {profiles.map((prof) => (
-                <div key={prof.id} className="cy-profile-item">
-                  <div className="cy-setting-info">
-                    <span className="cy-setting-label cy-mono">{prof.id}</span>
-                    {prof.description && (
-                      <span className="cy-setting-desc">{prof.description}</span>
-                    )}
-                  </div>
-                  <span
-                    className="cy-pill"
-                    data-tone={prof.allowed ? "done" : "warn"}
-                  >
-                    {prof.allowed
-                      ? t("plugins.accessible")
-                      : t("skills.disabled")}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {/* Windows Native Sandbox Card */}
-        <section className="cy-page-card">
-          <div className="cy-page-card-head">
-            <div className="cy-page-card-title-row">
-              <h2 className="cy-page-card-title">
-                {t("settings.winSandboxTitle")}
-              </h2>
-              <span className="cy-pill" data-tone={sandboxTone}>
-                <span className="cy-status-dot" data-tone={sandboxTone} />
-                <span>{sandboxLabel}</span>
-              </span>
-            </div>
-          </div>
-
-          <div className="cy-sandbox-row">
-            <div className="cy-setting-info">
-              <span className="cy-setting-label">
-                {sandboxSettingUp
-                  ? t("settings.winSandboxSettingUp")
-                  : sandboxLabel}
-              </span>
-            </div>
-            <div className="cy-page-card-actions">
-              <button
-                type="button"
-                className="cy-btn cy-btn-primary cy-btn-sm"
-                disabled={!nativeReady || sandboxSettingUp}
-                onClick={() => void handleStartSandboxSetup("elevated")}
-              >
-                {sandboxSettingUp && (
-                  <IconRefresh size={12} className="cy-spin" />
-                )}
-                <span>{t("settings.winSandboxSetupElevated")}</span>
-              </button>
-              <button
-                type="button"
-                className="cy-btn cy-btn-sm"
-                disabled={!nativeReady || sandboxSettingUp}
-                onClick={() => void handleStartSandboxSetup("unelevated")}
-              >
-                <span>{t("settings.winSandboxSetupUnelevated")}</span>
-              </button>
-            </div>
-          </div>
-        </section>
       </>
     );
   };
@@ -6351,6 +5879,50 @@ export function SettingsPage({
           </div>
         )}
       </section>
+
+      {/* Unified Cross-Harness Import Card (Conversations, Skills, MCP) */}
+      {hasV1Bridge && onOpenHarnessImport ? (
+        <section className="cy-page-card cy-legacy-import-card">
+          <div className="cy-page-card-head">
+            <div className="cy-page-card-title-row">
+              <span className="cy-page-card-icon">
+                <IconDownload size={15} />
+              </span>
+              <div>
+                <h2 className="cy-page-card-title">{t("v1.harnessImportCardTitle")}</h2>
+                <p className="cy-page-card-desc">{t("v1.harnessImportCardDesc")}</p>
+              </div>
+            </div>
+          </div>
+
+          <div className="cy-legacy-actions">
+            <button
+              type="button"
+              className="cy-btn cy-btn-primary cy-btn-sm"
+              onClick={() => onOpenHarnessImport("chats")}
+            >
+              <IconZap size={13} />
+              <span>{t("v1.harnessTabChats")}</span>
+            </button>
+            <button
+              type="button"
+              className="cy-btn cy-btn-sm"
+              onClick={() => onOpenHarnessImport("skills")}
+            >
+              <IconBook size={13} />
+              <span>{t("v1.harnessTabSkills")}</span>
+            </button>
+            <button
+              type="button"
+              className="cy-btn cy-btn-sm"
+              onClick={() => onOpenHarnessImport("mcp")}
+            >
+              <IconPlug size={13} />
+              <span>{t("v1.harnessTabMcp")}</span>
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       {/* Rust v1 Legacy CodeY Config Import Card */}
       {hasV1Bridge &&
@@ -6567,19 +6139,19 @@ export function SettingsPage({
             {t("settings.navMemory")}
           </h1>
           <p className="cy-settings-section-subtitle">
-            {t("settings.featuresDesc")}
+            {t("v1.backendStatusDesc")}
           </p>
         </div>
-        {nativeReady && (
+        {hasV1Bridge && (
           <button
             type="button"
             className="cy-btn cy-btn-sm"
-            disabled={memoryLoading}
-            onClick={() => void loadMemorySection()}
+            disabled={v1DiagLoading}
+            onClick={() => void loadV1Diagnostics()}
           >
             <IconRefresh
               size={13}
-              className={memoryLoading ? "cy-spin" : undefined}
+              className={v1DiagLoading ? "cy-spin" : undefined}
             />
             <span>{t("agentsPage.refresh")}</span>
           </button>
@@ -6587,127 +6159,6 @@ export function SettingsPage({
       </header>
 
       {renderOfflineBanner()}
-
-      {/* Memory v2 Card */}
-      <section className="cy-page-card">
-        <div className="cy-page-card-head">
-          <div className="cy-page-card-title-row">
-            <span className="cy-page-card-icon">
-              <IconDatabase size={15} />
-            </span>
-            <div>
-              <h2 className="cy-page-card-title">
-                {t("settings.memoryTitle")}
-              </h2>
-              <p className="cy-page-card-desc cy-tabular">
-                {memoryStatus
-                  ? t("settings.memoryConsolidated", {
-                      count: memoryStatus.v2ConsolidatedThreads,
-                    })
-                  : t("settings.memoryNotReady")}
-              </p>
-            </div>
-          </div>
-
-          <div className="cy-page-card-actions">
-            {memoryStatus && (
-              <span
-                className="cy-pill"
-                data-tone={memoryStatus.v2Ready ? "done" : "idle"}
-              >
-                {memoryStatus.v2Ready
-                  ? t("settings.memoryReady")
-                  : t("settings.memoryNotReady")}
-              </span>
-            )}
-            {confirmResetMemory && (
-              <button
-                type="button"
-                className="cy-btn cy-btn-ghost cy-btn-sm"
-                disabled={memoryBusy}
-                onClick={() => setConfirmResetMemory(false)}
-              >
-                {t("app.cancel")}
-              </button>
-            )}
-            <button
-              type="button"
-              className="cy-btn cy-btn-danger cy-btn-sm"
-              disabled={!nativeReady || memoryBusy}
-              onClick={() => void handleResetMemoryClick()}
-            >
-              <IconTrash size={13} />
-              <span>
-                {confirmResetMemory
-                  ? t("settings.memoryResetConfirm")
-                  : t("settings.memoryReset")}
-              </span>
-            </button>
-          </div>
-        </div>
-      </section>
-
-      {/* Experimental Features Card */}
-      <section className="cy-page-card">
-        <div className="cy-page-card-head">
-          <div>
-            <div className="cy-page-card-title-row">
-              <h2 className="cy-page-card-title">
-                {t("settings.featuresTitle")}
-              </h2>
-              <span className="cy-pill cy-tabular">{visibleFeatures.length}</span>
-            </div>
-            <p className="cy-page-card-desc">{t("settings.featuresDesc")}</p>
-          </div>
-        </div>
-
-        {visibleFeatures.length === 0 ? (
-          <div className="cy-page-empty-box">
-            <p>{t("settings.featuresEmpty")}</p>
-          </div>
-        ) : (
-          <div className="cy-feature-list">
-            {visibleFeatures.map((feature) => {
-              const badge = stageMeta(feature.stage);
-              const busyThis = togglingFeature === feature.name;
-              return (
-                <div key={feature.name} className="cy-feature-item">
-                  <div className="cy-feature-meta">
-                    <div className="cy-feature-title-row">
-                      <span className="cy-feature-name">
-                        {feature.displayName || feature.name}
-                      </span>
-                      <code className="cy-feature-key cy-mono">
-                        {feature.name}
-                      </code>
-                      <span className="cy-pill" data-tone={badge.tone}>
-                        {badge.label}
-                      </span>
-                    </div>
-                    {(feature.description || feature.announcement) && (
-                      <p className="cy-feature-desc">
-                        {feature.description || feature.announcement}
-                      </p>
-                    )}
-                  </div>
-
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={feature.enabled}
-                    aria-label={feature.displayName || feature.name}
-                    className="cy-switch"
-                    disabled={!nativeReady || busyThis}
-                    onClick={() => void handleToggleFeature(feature)}
-                  >
-                    <span className="cy-switch-thumb" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </section>
 
       {/* Rust v1 Backend & Capabilities Card */}
       {hasV1Bridge && (
@@ -6723,8 +6174,8 @@ export function SettingsPage({
                 </h2>
                 <p className="cy-page-card-desc">
                   {bi(
-                    "CodeY 独立 Rust 后端协议版本、数据库 Schema 与能力清单（GET /capabilities）",
-                    "CodeY Rust v1 backend protocol version, schema version, and advertised capabilities (GET /capabilities)"
+                    "CodeY Rust 后端协议版本、数据库 Schema 与能力清单",
+                    "CodeY Rust backend protocol version, schema version, and capabilities"
                   )}
                 </p>
               </div>
@@ -6858,8 +6309,13 @@ export function SettingsPage({
                 {t("settings.diagnosticsTitle")}
               </h2>
               <p className="cy-page-card-desc">
-                {t("settings.nativeStatusTitle")}
-                {nativeStatus.userAgent ? ` · ${nativeStatus.userAgent}` : ""}
+                {t("v1.backendStatusTitle")}
+                {effectiveV1Caps?.backend_version
+                  ? ` · v${effectiveV1Caps.backend_version}`
+                  : ""}
+                {effectiveV1Caps?.schema_version
+                  ? ` · Schema v${effectiveV1Caps.schema_version}`
+                  : ""}
               </p>
             </div>
           </div>
@@ -6870,46 +6326,38 @@ export function SettingsPage({
               <span>{nativeStatusLabel}</span>
             </span>
 
-            {nativeReady && (
-              <button
-                type="button"
-                className="cy-btn cy-btn-sm"
-                disabled={memoryLoading}
-                onClick={() => void handleRefreshDiagnostics()}
-              >
-                <IconRefresh
-                  size={12}
-                  className={memoryLoading ? "cy-spin" : undefined}
-                />
-                <span>{t("settings.diagnosticsRefresh")}</span>
-              </button>
-            )}
-
             <button
               type="button"
               className="cy-btn cy-btn-sm"
-              onClick={onReconnectNative}
+              disabled={memoryLoading}
+              onClick={() => {
+                void handleRefreshDiagnostics();
+                onReconnectBackend?.();
+              }}
             >
-              <IconRefresh size={12} />
-              <span>{t("settings.nativeRestart")}</span>
+              <IconRefresh
+                size={12}
+                className={memoryLoading ? "cy-spin" : undefined}
+              />
+              <span>{t("v1.backendReconnectBtn")}</span>
             </button>
           </div>
         </div>
 
-        {nativeStatus.error && (
+        {backendError && (
           <div className="cy-alert" role="alert">
             <span className="cy-alert-inline">
               <IconAlert size={14} />
-              <span>{nativeStatus.error}</span>
+              <span>{backendError}</span>
             </span>
           </div>
         )}
 
         <div className="cy-diag-metrics">
           <div className="cy-kpi-tile">
-            <span className="cy-kpi-label">{t("settings.diagnosticsPid")}</span>
+            <span className="cy-kpi-label">API Version</span>
             <span className="cy-kpi-value cy-mono cy-tabular">
-              {diagnostics?.process?.id ?? nativeStatus.pid ?? "—"}
+              v{effectiveV1Caps?.api_version ?? 1}
             </span>
           </div>
 

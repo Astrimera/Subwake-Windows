@@ -33,6 +33,8 @@ pub struct McpImport {
     pub file: PathBuf,
     #[serde(default)]
     pub preview: bool,
+    #[serde(default)]
+    pub format: import::mcp_config::McpFormat,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +77,26 @@ impl Store {
         Ok(json!({"skills":skills,"mcp_servers":servers,"plugins":plugins}))
     }
 
+    pub async fn skill_document(&self, id: String, project: Option<&str>) -> Result<String> {
+        let skill = if let Some(project_id) = project {
+            let root = self.project_root(project_id).await?;
+            tokio::task::spawn_blocking(move || {
+                super::project::skills(&root)?
+                    .0
+                    .into_iter()
+                    .find(|skill| skill.id == id)
+                    .ok_or_else(|| Fault::missing("project skill"))
+            })
+            .await
+            .map_err(Fault::internal)??
+        } else {
+            one::<Skill>(self, "skills", &id).await?
+        };
+        tokio::task::spawn_blocking(move || skill.file(None))
+            .await
+            .map_err(Fault::internal)?
+    }
+
     pub async fn add_skill(&self, request: SkillInstall) -> Result<Skill> {
         if !request.directory.is_absolute() {
             return Err(Fault::invalid("use an absolute skill directory"));
@@ -82,6 +104,10 @@ impl Store {
         let skill = tokio::task::spawn_blocking(move || Skill::read(&request.directory))
             .await
             .map_err(Fault::internal)??;
+        self.register_skill(skill).await
+    }
+
+    pub(super) async fn register_skill(&self, skill: Skill) -> Result<Skill> {
         let mut tx = self.write().await?;
         insert(&mut tx, "skills", &skill.id, &skill).await?;
         emit(&mut tx, "extensions.changed", json!({"id":skill.id})).await?;
@@ -101,9 +127,11 @@ impl Store {
 
     pub async fn import_mcp_servers(&self, request: McpImport) -> Result<Value> {
         let preview = request.preview;
-        let parts = tokio::task::spawn_blocking(move || import::inspect_servers(&request.file))
-            .await
-            .map_err(Fault::internal)??;
+        let (format, parts) = tokio::task::spawn_blocking(move || {
+            import::mcp_config::inspect(&request.file, request.format)
+        })
+        .await
+        .map_err(Fault::internal)??;
         if !preview && !parts.servers.is_empty() {
             let mut tx = self.write().await?;
             for server in &parts.servers {
@@ -112,7 +140,9 @@ impl Store {
             }
             self.commit(tx).await?;
         }
-        Ok(json!({"preview":preview,"mcp_servers":parts.servers,"report":parts.report}))
+        Ok(
+            json!({"preview":preview,"format":format,"mcp_servers":parts.servers,"report":parts.report}),
+        )
     }
 
     pub async fn import_plugin(&self, request: PluginInstall) -> Result<Value> {

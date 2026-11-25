@@ -56,6 +56,9 @@ export interface SessionSummary {
   active_agent_count: number;
   unread_count: number;
   prompt_summary: PromptSummary | null;
+  mode?: V1ChatMode;
+  project_id?: string | null;
+  archived?: boolean;
 }
 
 export interface SessionsResponse {
@@ -225,6 +228,8 @@ export interface NativeModel {
   description?: string;
   isDefault?: boolean;
   hidden?: boolean;
+  auth?: V1ModelAuth;
+  serviceTiers?: V1ServiceTierOption[];
   defaultReasoningEffort?: string | null;
   supportedReasoningEfforts?: (NativeModelEffort | string)[];
   supported_reasoning_efforts?: (NativeModelEffort | string)[];
@@ -285,7 +290,9 @@ export interface PreferenceModel {
   name: string;
   model: string;
   source: "api" | "openai";
+  auth?: V1ModelAuth;
   efforts?: string[];
+  serviceTiers?: V1ServiceTierOption[];
   context_window?: number | null;
 }
 
@@ -463,7 +470,7 @@ export interface WindowStateInfo {
 
 export type AppPageId =
   | "codey"
-  | "codex"
+  | "quick"
   | "skills"
   | "plugins"
   | "mcp"
@@ -567,6 +574,7 @@ export interface NativeConfigLayerInfo {
 }
 
 export interface CodexRawConfigFile {
+  revision: string;
   path: string;
   exists: boolean;
   content: string;
@@ -1197,6 +1205,10 @@ export interface V1Capabilities {
   schema_version?: number;
   features: string[];
   mcp_versions: string[];
+  import_formats?: {
+    chats?: string[];
+    mcp?: string[];
+  };
 }
 
 export interface V1ErrorPayload {
@@ -1218,6 +1230,8 @@ export interface V1ChatSettings {
   role_id?: string | null;
   model_id: string | null;
   effort: string | null;
+  service_tier?: string | null;
+  task_intensity?: TaskIntensity | null;
   permissions: V1Permissions;
   skills: string[];
   mcp_servers: string[];
@@ -1231,10 +1245,12 @@ export interface V1Project {
 }
 
 export type V1ChatKind = "top" | "project" | "standalone" | "agent";
+export type V1ChatMode = "workspace" | "quick";
 
 export interface V1Chat {
   id: string;
   kind: V1ChatKind | string;
+  mode?: V1ChatMode | string;
   title: string;
   project_id: string | null;
   parent_id: string | null;
@@ -1431,19 +1447,91 @@ export interface V1UncertainCall {
 }
 
 export type V1Wire = "responses" | "chat_completions";
+export type V1ModelAuth = "api" | "chatgpt";
+
+export interface V1ServiceTierOption {
+  id: string;
+  name: string;
+  description?: string | null;
+}
 
 export interface V1ModelSpec {
   name: string;
   model: string;
   url: string;
   wire: V1Wire;
+  auth?: V1ModelAuth;
   context_tokens: number;
   efforts: string[];
+  service_tiers?: V1ServiceTierOption[];
   image_input: boolean;
   input_price?: number | null;
   output_price?: number | null;
   api_key_env?: string | null;
   stream: boolean;
+}
+
+export interface V1ChatgptAccount {
+  id: string;
+  account_id: string;
+  email?: string | null;
+  plan_type?: string | null;
+  source: "oauth" | "codex_import" | string;
+  expires_at: number;
+  updated_at: number;
+}
+
+export interface V1ChatgptQuotaWindow {
+  used_percent: number;
+  window_minutes?: number | null;
+  resets_at?: number | null;
+}
+
+export interface V1ChatgptCredits {
+  has_credits: boolean;
+  unlimited: boolean;
+  balance?: string | null;
+}
+
+export interface V1ChatgptAdditionalRateLimit {
+  limit_id: string;
+  limit_name?: string | null;
+  primary?: V1ChatgptQuotaWindow | null;
+  secondary?: V1ChatgptQuotaWindow | null;
+}
+
+export interface V1ChatgptQuota {
+  plan_type?: string | null;
+  ordinary_usage_allowed?: boolean | null;
+  limit_reached?: boolean | null;
+  primary?: V1ChatgptQuotaWindow | null;
+  secondary?: V1ChatgptQuotaWindow | null;
+  credits?: V1ChatgptCredits | null;
+  additional_rate_limits?: V1ChatgptAdditionalRateLimit[];
+  updated_at: number;
+}
+
+export interface V1ChatgptAuthStatus {
+  connected: boolean;
+  status: "connected" | "pending" | "disconnected";
+  account: V1ChatgptAccount | null;
+  pending_login?: { expires_at: number } | null;
+  quota: V1ChatgptQuota | null;
+  codex_import_available: boolean;
+  codex_auth_path?: string | null;
+  model_count: number;
+}
+
+export interface V1ChatgptImportResponse {
+  account: V1ChatgptAccount;
+  source_path: string;
+  models_synced: number;
+  quota?: V1ChatgptQuota | null;
+}
+
+export interface V1ChatgptSyncModelsResponse {
+  models: V1Model[];
+  synced_count: number;
 }
 
 export interface V1Model {
@@ -1524,6 +1612,7 @@ export interface V1PromptSummaryView {
 }
 
 export interface V1Skill {
+  root?: string;
   id: string;
   name: string;
   description: string;
@@ -1609,10 +1698,54 @@ export interface V1PluginPreviewResponse {
   mcp_servers: V1McpEntry[];
 }
 
+export type V1ChatImportFormat =
+  | "codex_jsonl"
+  | "claude_jsonl"
+  | "opencode_json"
+  | "gemini_session"
+  | "portable_json";
+
+export type V1McpImportFormat =
+  | "mcp_json"
+  | "codex_toml"
+  | "opencode_jsonc"
+  | "gemini_settings";
+
 export interface V1McpImportResponse {
   preview: boolean;
+  format?: V1McpImportFormat | string;
   mcp_servers: V1McpEntry[];
-  report: Array<{ name?: string; status?: string; detail?: string } | string>;
+  report: Array<{ kind?: string; name?: string; status?: string; detail?: string } | string>;
+}
+
+export interface V1SkillImportEntry {
+  name: string;
+  id: string | null;
+  status: "ready" | "imported" | "already_imported" | "requires_configuration" | string;
+  files: number;
+  bytes: number;
+  detail: string | null;
+}
+
+export interface V1SkillImportResponse {
+  preview: boolean;
+  entries: V1SkillImportEntry[];
+}
+
+export interface V1ChatImportEntry {
+  file: string;
+  title: string | null;
+  format: V1ChatImportFormat | string | null;
+  status: "ready" | "imported" | "already_imported" | "requires_configuration" | string;
+  chat_id: string | null;
+  message_count: number;
+  skipped_records: number;
+  detail: string | null;
+}
+
+export interface V1ChatImportResponse {
+  preview: boolean;
+  entries: V1ChatImportEntry[];
 }
 
 export interface V1ExtensionsCatalog {
@@ -1718,6 +1851,7 @@ export interface V1Snapshot {
   runs: V1Run[];
   approvals: V1Approval[];
   models: V1Model[];
+  model_preferences?: (string | null)[];
   summary_settings: V1SummarySettings;
 }
 
@@ -1729,7 +1863,13 @@ export interface CodeyDesktopBridge {
   ): Promise<T>;
   abort(requestId: string): Promise<void>;
   pickFolder(): Promise<{ canceled: boolean; path?: string; label?: string }>;
-  pickFiles(): Promise<{ canceled: boolean; files: Array<{ path: string; name: string; size: number; isImage: boolean }> }>;
+  pickFiles(options?: {
+    title?: string;
+    filters?: Array<{ name: string; extensions: string[] }>;
+  }): Promise<{
+    canceled: boolean;
+    files: Array<{ path: string; name: string; size: number; isImage: boolean }>;
+  }>;
   listProjects(): Promise<LocalProject[]>;
   saveProjects(projects: LocalProject[]): Promise<LocalProject[]>;
   openPathSafe(targetPath: string, revealOnly?: boolean): Promise<{ ok: boolean; revealed?: boolean; opened?: boolean }>;
@@ -1738,20 +1878,6 @@ export interface CodeyDesktopBridge {
   onWindowState(listener: (state: WindowStateInfo) => void): () => void;
   onMenuCommand(listener: (command: string) => void): () => void;
   ensureBackend(): Promise<{ ok: boolean; status?: string; error?: string }>;
-  // Native Codex app-server JSON-RPC 2.0 channel
-  nativeRpc<T = unknown>(
-    method: string,
-    params?: unknown,
-    options?: { timeout?: number }
-  ): Promise<T>;
-  nativeRespond(
-    requestId: string | number,
-    result: unknown,
-    error?: { code: number; message: string }
-  ): Promise<{ ok: boolean }>;
-  getNativeStatus(): Promise<NativeBackendStatus>;
-  restartNative(): Promise<NativeBackendStatus>;
-  onNativeEvent(listener: (event: NativeEventPayload) => void): () => void;
   // CodeY Agent Role TOML files (safely scoped to builtin/user/project agent dirs)
   listAgentRoles(projectCwd?: string | null): Promise<CodeyAgentRoleEntry[]>;
   saveAgentRole(input: {
@@ -1783,10 +1909,9 @@ export interface CodeyDesktopBridge {
     target: "terminal" | "vscode" | "cursor" | "explorer"
   ): Promise<{ ok: boolean; error?: string }>;
   saveMarkdownFile?(defaultName: string, content: string): Promise<{ canceled: boolean; path?: string }>;
-  // Scoped $CODEX_HOME/config.toml & .codex-global-state.json sidebar read
+  // Scoped $CODEX_HOME/config.toml read/write
   readCodexConfig?(): Promise<CodexRawConfigFile>;
-  saveCodexConfig?(content: string): Promise<{ ok: boolean; path: string }>;
-  readCodexSidebarState?(): Promise<CodexLegacySidebarState>;
+  saveCodexConfig?(content: string, revision: string): Promise<{ ok: boolean; path: string; revision: string }>;
   // Dynamic tray status tooltip
   setTrayStatus?(info: { running?: number; unread?: number; approvals?: number }): Promise<{ ok: boolean }>;
   // Local scheduled automations
@@ -1823,6 +1948,7 @@ export interface CodeyDesktopBridge {
   onV1Event?(listener: (event: V1Event) => void): () => void;
   onV1StreamStatus?(listener: (status: V1StreamStatusPayload) => void): () => void;
   v1StartMcpOAuth?(serverId: string): Promise<{ ok: boolean; expires_at?: number }>;
+  v1StartChatgptLogin?(): Promise<{ ok: boolean; expires_at?: number; callback_port?: number }>;
   pickSingleFile?(options?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }): Promise<{ canceled: boolean; path?: string; name?: string }>;
 }
 

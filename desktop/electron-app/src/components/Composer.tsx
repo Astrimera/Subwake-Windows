@@ -15,7 +15,9 @@ import {
   normalizePath,
   resolveModelDisplayName,
 } from "../lib/format";
-import { desktopBridge, hasDesktopBridge, makeRequestId, nativeRpc } from "../lib/ipc";
+import { desktopBridge, hasDesktopBridge, makeRequestId } from "../lib/ipc";
+import { normalizeChatgptServiceTier } from "../lib/v1Adapters";
+import { CustomSelect } from "./CustomSelect";
 import type {
   ComposerAttachment,
   LocalProject,
@@ -29,6 +31,7 @@ import type {
   V1Decision,
   V1ExtensionsCatalog,
   V1Role,
+  V1ServiceTierOption,
 } from "../types/protocol";
 import {
   IconBot,
@@ -93,6 +96,7 @@ export interface ComposerProps {
   onInterrupt?: () => void;
   onChangeModel: (model: string) => void;
   onChangeEffort: (effort: string) => void;
+  onChangeServiceTier?: (tier: string | null) => void;
   onChangeIntensity?: (intensity: TaskIntensity) => void;
   onChangePermissions?: (perm: PermissionSelection) => void;
   onOpenModels?: () => void;
@@ -107,7 +111,7 @@ export interface ComposerProps {
   }) => Promise<void>;
 }
 
-type PopoverKind = "model" | "effort" | "intensity" | "permissions" | "target" | null;
+type PopoverKind = "model" | "effort" | "speed" | "intensity" | "permissions" | "target" | null;
 
 interface MentionTrigger {
   start: number;
@@ -256,7 +260,9 @@ interface UnifiedModelOption {
   label: string;
   sublabel: string;
   source: "api" | "openai";
+  isChatgpt: boolean;
   efforts: string[];
+  serviceTiers: V1ServiceTierOption[];
   defaultEffort?: string | null;
 }
 
@@ -466,6 +472,7 @@ export function Composer({
   onInterrupt,
   onChangeModel,
   onChangeEffort,
+  onChangeServiceTier,
   onChangeIntensity,
   onChangePermissions,
   onOpenModels,
@@ -686,14 +693,20 @@ export function Composer({
     return () => window.cancelAnimationFrame(frame);
   }, [openMenu, showTargetSearch]);
 
-  // Close popovers & mention menu on outside click or Escape
+  // Close popovers & mention menu on outside click, Escape, or window blur
   useEffect(() => {
     if (!openMenu && !showMentionPopover) return;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
-      if (shellRef.current && target && !shellRef.current.contains(target)) {
-        setOpenMenu(null);
-        if (mentionKey) {
+      const el = target instanceof Element ? target : target?.parentElement ?? null;
+      if (openMenu) {
+        const insideActive = el?.closest(`[data-cy-popover="${openMenu}"]`);
+        if (!insideActive) {
+          setOpenMenu(null);
+        }
+      }
+      if (showMentionPopover && mentionKey) {
+        if (shellRef.current && target && !shellRef.current.contains(target)) {
           setMentionDismissedKey(mentionKey);
         }
       }
@@ -709,11 +722,16 @@ export function Composer({
         }
       }
     };
-    document.addEventListener("pointerdown", handlePointerDown);
+    const handleWindowBlur = () => {
+      setOpenMenu(null);
+    };
+    window.addEventListener("pointerdown", handlePointerDown, true);
     document.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("blur", handleWindowBlur);
     return () => {
-      document.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("pointerdown", handlePointerDown, true);
       document.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("blur", handleWindowBlur);
     };
   }, [mentionKey, openMenu, showMentionPopover]);
 
@@ -736,46 +754,12 @@ export function Composer({
       return;
     }
 
-    const query = mentionTrigger.query;
-    const seq = ++mentionReqSeqRef.current;
-    let cancelled = false;
-    setMentionOffline(false);
-    setMentionLoading(true);
-    setOpenMenu(null);
-
-    const timer = window.setTimeout(() => {
-      void nativeRpc<{ files?: NativeFuzzyFileMatch[] }>(
-        "fuzzyFileSearch",
-        {
-          query,
-          roots: [effectiveWorkspaceRoot],
-          cancellationToken: MENTION_CANCEL_TOKEN,
-        },
-        { timeout: 3000 }
-      )
-        .then((res) => {
-          if (cancelled || mentionReqSeqRef.current !== seq) return;
-          const files = Array.isArray(res?.files) ? res.files.slice(0, MENTION_LIMIT) : [];
-          setMentionMatches(files);
-          setMentionActiveIndex(0);
-          setMentionHasResult(true);
-          setMentionLoading(false);
-          setMentionOffline(false);
-        })
-        .catch(() => {
-          // Native engine offline or request cancelled — fail silently without breaking typing
-          if (cancelled || mentionReqSeqRef.current !== seq) return;
-          setMentionMatches([]);
-          setMentionHasResult(false);
-          setMentionLoading(false);
-          setMentionOffline(true);
-        });
-    }, MENTION_DEBOUNCE_MS);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
+    // Legacy Codex app-server fuzzyFileSearch RPC removed in CodeY v0.3.0
+    setMentionMatches([]);
+    setMentionHasResult(false);
+    setMentionLoading(false);
+    setMentionOffline(true);
+    return undefined;
   }, [effectiveWorkspaceRoot, mentionActive, mentionTrigger]);
 
   // Keep active mention item scrolled into view during keyboard navigation
@@ -876,7 +860,9 @@ export function Composer({
         label: pref.name || pref.model || pref.id,
         sublabel: pref.model && pref.model !== pref.name ? pref.model : "",
         source: pref.source,
+        isChatgpt: pref.auth === "chatgpt" || pref.source === "openai",
         efforts,
+        serviceTiers: pref.serviceTiers || nativeMatch?.serviceTiers || [],
         defaultEffort: nativeMatch?.defaultReasoningEffort ?? null,
       });
       seenIds.add(pref.id);
@@ -899,7 +885,9 @@ export function Composer({
         label: custom.name || custom.model || custom.id,
         sublabel: custom.model && custom.model !== custom.name ? custom.model : "",
         source: "api",
+        isChatgpt: false,
         efforts,
+        serviceTiers: [],
         defaultEffort: nativeMatch?.defaultReasoningEffort ?? null,
       });
       seenIds.add(custom.id);
@@ -928,7 +916,9 @@ export function Composer({
           sublabel:
             native.model && native.model !== native.displayName ? native.model : "",
           source: "openai",
+          isChatgpt: native.auth !== "api",
           efforts: modelEfforts(native),
+          serviceTiers: native.serviceTiers || [],
           defaultEffort: native.defaultReasoningEffort ?? null,
         });
         seenIds.add(native.id);
@@ -987,6 +977,64 @@ export function Composer({
     [taskIntensity]
   );
 
+  // ChatGPT speed tier selector: shown and active ONLY when a ChatGPT model is selected/active
+  const isChatgptModelActive = Boolean(activeModelOption?.isChatgpt);
+  const chatgptSpeedTiers = useMemo<V1ServiceTierOption[]>(() => {
+    if (!isChatgptModelActive) return [];
+    const fromModel = activeModelOption?.serviceTiers || [];
+    if (fromModel.length > 0) return fromModel;
+    return [{ id: "priority", name: "Fast", description: null }];
+  }, [activeModelOption, isChatgptModelActive]);
+
+  const activeChatgptSpeedTier = useMemo(() => {
+    if (!isChatgptModelActive) return "";
+    const raw =
+      v1ChatSettings?.service_tier !== undefined
+        ? v1ChatSettings.service_tier
+        : permissions.serviceTier ?? null;
+    const norm = normalizeChatgptServiceTier(raw);
+    if (!norm) return "";
+    const matched = chatgptSpeedTiers.find(
+      (tier) => tier.id.toLowerCase() === norm.toLowerCase()
+    );
+    return matched ? matched.id : "";
+  }, [
+    chatgptSpeedTiers,
+    isChatgptModelActive,
+    permissions.serviceTier,
+    v1ChatSettings?.service_tier,
+  ]);
+
+  const activeSpeedTierLabel = useMemo(() => {
+    if (!activeChatgptSpeedTier) return t("chat.speedTierStandard");
+    const lower = activeChatgptSpeedTier.toLowerCase();
+    if (lower === "priority" || lower === "fast") return t("chat.speedTierFastShort");
+    if (lower === "ultrafast") return t("chat.speedTierUltrafastShort");
+    const matched = chatgptSpeedTiers.find((tier) => tier.id === activeChatgptSpeedTier);
+    return matched?.name || activeChatgptSpeedTier;
+  }, [activeChatgptSpeedTier, chatgptSpeedTiers, t]);
+
+  const handleSelectChatgptSpeedTier = useCallback(
+    (nextTier: string | null) => {
+      const normalized = normalizeChatgptServiceTier(nextTier);
+      if (onChangeServiceTier) {
+        onChangeServiceTier(normalized);
+      } else if (v1ChatSettings && onChangeV1Settings) {
+        void onChangeV1Settings({
+          ...v1ChatSettings,
+          service_tier: normalized,
+        });
+      } else {
+        onChangePermissions?.({
+          ...permissions,
+          serviceTier: normalized,
+        });
+      }
+      setOpenMenu(null);
+    },
+    [onChangePermissions, onChangeServiceTier, onChangeV1Settings, permissions, v1ChatSettings]
+  );
+
   const isV1PermMode = Boolean(v1ChatSettings && onChangeV1Settings);
 
   const emitV1Settings = useCallback(
@@ -996,6 +1044,8 @@ export function Composer({
         role_id: v1ChatSettings.role_id ?? null,
         model_id: v1ChatSettings.model_id ?? null,
         effort: v1ChatSettings.effort ?? null,
+        service_tier: v1ChatSettings.service_tier ?? null,
+        task_intensity: v1ChatSettings.task_intensity ?? taskIntensity,
         permissions: {
           write: v1ChatSettings.permissions?.write ?? "ask",
           shell: v1ChatSettings.permissions?.shell ?? "ask",
@@ -1007,7 +1057,7 @@ export function Composer({
       };
       void onChangeV1Settings(updater(base));
     },
-    [onChangeV1Settings, v1ChatSettings]
+    [onChangeV1Settings, taskIntensity, v1ChatSettings]
   );
 
   const handleToggleV1Extension = useCallback(
@@ -1665,7 +1715,7 @@ export function Composer({
 
       {showNewChatBanner && newChatTarget ? (
         onChangeNewChatTarget ? (
-          <div className="cy-composer-banner cy-composer-banner-wrap">
+          <div className="cy-composer-banner cy-composer-banner-wrap" data-cy-popover="target">
             <button
               type="button"
               className={cn(
@@ -2052,7 +2102,7 @@ export function Composer({
           </button>
 
           {/* Model selector */}
-          <div className="cy-popover-anchor">
+          <div className="cy-popover-anchor" data-cy-popover="model">
             <button
               type="button"
               className={cn("cy-composer-trigger", openMenu === "model" && "is-open")}
@@ -2122,9 +2172,11 @@ export function Composer({
                               opt.source === "api" ? "is-api" : "is-openai"
                             )}
                           >
-                            {opt.source === "api"
-                              ? t("models.sourceApi")
-                              : t("models.sourceOpenai")}
+                            {opt.isChatgpt
+                              ? t("models.sourceChatgpt")
+                              : opt.source === "api"
+                                ? t("models.sourceApi")
+                                : t("models.sourceOpenai")}
                           </span>
                         </div>
                         {opt.sublabel ? (
@@ -2157,7 +2209,7 @@ export function Composer({
           </div>
 
           {/* Reasoning effort selector */}
-          <div className="cy-popover-anchor">
+          <div className="cy-popover-anchor" data-cy-popover="effort">
             <button
               type="button"
               className={cn("cy-composer-trigger", openMenu === "effort" && "is-open")}
@@ -2228,9 +2280,89 @@ export function Composer({
             ) : null}
           </div>
 
+          {/* ChatGPT speed tier selector — shown & active ONLY when a ChatGPT model is selected */}
+          {isChatgptModelActive ? (
+            <div className="cy-popover-anchor" data-cy-popover="speed">
+              <button
+                type="button"
+                className={cn(
+                  "cy-composer-trigger",
+                  openMenu === "speed" && "is-open",
+                  activeChatgptSpeedTier && "is-accent"
+                )}
+                disabled={disabled}
+                aria-haspopup="listbox"
+                aria-expanded={openMenu === "speed"}
+                onClick={() => toggleMenu("speed")}
+                title={t("chat.speedTierLabel")}
+              >
+                <IconZap size={13} />
+                <span className="cy-composer-trigger-label">{activeSpeedTierLabel}</span>
+                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+              </button>
+
+              {openMenu === "speed" ? (
+                <div
+                  className="cy-popover-menu cy-popover-speed"
+                  role="listbox"
+                  aria-label={t("chat.speedTierLabel")}
+                >
+                  <div className="cy-popover-section-label">{t("chat.speedTierLabel")}</div>
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={!activeChatgptSpeedTier}
+                    className={cn("cy-popover-item", !activeChatgptSpeedTier && "is-selected")}
+                    onClick={() => handleSelectChatgptSpeedTier(null)}
+                  >
+                    <div className="cy-popover-item-main">
+                      <span className="cy-popover-item-title">{t("chat.speedTierStandard")}</span>
+                      <span className="cy-popover-item-desc">
+                        {t("chat.speedTierStandardDesc")}
+                      </span>
+                    </div>
+                    {!activeChatgptSpeedTier ? (
+                      <IconCheck size={13} className="cy-popover-check" />
+                    ) : null}
+                  </button>
+                  {chatgptSpeedTiers.map((tier) => {
+                    const isSelected = activeChatgptSpeedTier === tier.id;
+                    const lower = tier.id.toLowerCase();
+                    const tierLabel =
+                      lower === "priority" || lower === "fast"
+                        ? t("chat.serviceTierFast")
+                        : lower === "ultrafast"
+                          ? t("chat.serviceTierUltrafast")
+                          : tier.name || tier.id;
+                    return (
+                      <button
+                        key={tier.id}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={cn("cy-popover-item", isSelected && "is-selected")}
+                        onClick={() => handleSelectChatgptSpeedTier(tier.id)}
+                      >
+                        <div className="cy-popover-item-main">
+                          <span className="cy-popover-item-title">{tierLabel}</span>
+                          {tier.description ? (
+                            <span className="cy-popover-item-desc">{tier.description}</span>
+                          ) : null}
+                        </div>
+                        {isSelected ? (
+                          <IconCheck size={13} className="cy-popover-check" />
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {/* Task intensity selector (coordinator mode) */}
           {mode === "coordinator" ? (
-            <div className="cy-popover-anchor">
+            <div className="cy-popover-anchor" data-cy-popover="intensity">
               <button
                 type="button"
                 className={cn("cy-composer-trigger", openMenu === "intensity" && "is-open")}
@@ -2298,7 +2430,7 @@ export function Composer({
 
           {/* Permissions & execution options popover (coordinator & codex modes) */}
           {mode !== "history" ? (
-            <div className="cy-popover-anchor">
+            <div className="cy-popover-anchor" data-cy-popover="permissions">
               <button
                 type="button"
                 className={cn(
@@ -2437,25 +2569,27 @@ export function Composer({
                             >
                               {t("v1.chatRoleLabel")}
                             </label>
-                            <select
+                            <CustomSelect
                               id="cy-v1-chat-role-select"
-                              className="cy-input cy-v1-role-select"
+                              className="cy-v1-role-select"
+                              popoverOwner="permissions"
+                              ariaLabel={t("v1.chatRoleLabel")}
                               value={v1ChatSettings.role_id || ""}
-                              onChange={(e) => {
-                                const nextRoleId = e.target.value || null;
+                              options={[
+                                { value: "", label: t("v1.chatRoleNone") },
+                                ...v1Roles.map((role) => ({
+                                  value: role.id,
+                                  label: role.name,
+                                })),
+                              ]}
+                              onChange={(val) => {
+                                const nextRoleId = val || null;
                                 emitV1Settings((curr) => ({
                                   ...curr,
                                   role_id: nextRoleId,
                                 }));
                               }}
-                            >
-                              <option value="">{t("v1.chatRoleNone")}</option>
-                              {v1Roles.map((role) => (
-                                <option key={role.id} value={role.id}>
-                                  {role.name}
-                                </option>
-                              ))}
-                            </select>
+                            />
                           </div>
                         </>
                       ) : null}

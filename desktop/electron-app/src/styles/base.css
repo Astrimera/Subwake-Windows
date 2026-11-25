@@ -182,6 +182,159 @@ button:disabled {
   color: var(--fg-muted);
 }
 
+/* Themed CustomSelect (replaces native OS <select> popups) */
+.cy-select-trigger {
+  width: 100%;
+  min-height: 34px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  font-size: 13px;
+  line-height: 1.35;
+  padding: 6px 10px 6px 11px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease-smooth),
+    box-shadow var(--dur-fast) var(--ease-smooth),
+    background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+.cy-select-trigger:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+.cy-select-trigger:focus-visible,
+.cy-select-trigger.is-open {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--shadow-glow-accent);
+  background: var(--bg-surface);
+}
+.cy-select-trigger:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.cy-select-trigger-value {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cy-select-trigger-value.is-placeholder {
+  color: var(--fg-muted);
+}
+.cy-select-trigger-caret {
+  flex-shrink: 0;
+  color: var(--fg-muted);
+  transition: transform var(--dur-fast) var(--ease-out-expo),
+    color var(--dur-fast) var(--ease-smooth);
+}
+.cy-select-trigger.is-open .cy-select-trigger-caret {
+  transform: rotate(180deg);
+  color: var(--accent);
+}
+
+.cy-select-menu {
+  z-index: 1200;
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-lg);
+  backdrop-filter: blur(18px);
+}
+.cy-select-menu[data-placement="down"] {
+  animation: cy-select-pop-down var(--dur-fast) var(--ease-out-expo);
+}
+.cy-select-menu[data-placement="up"] {
+  animation: cy-select-pop-up var(--dur-fast) var(--ease-out-expo);
+}
+
+@keyframes cy-select-pop-down {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes cy-select-pop-up {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.cy-select-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: none;
+  background: transparent;
+  color: var(--fg-primary);
+  font-size: 13px;
+  line-height: 1.35;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+.cy-select-option:hover:not(:disabled),
+.cy-select-option.is-highlighted:not(:disabled) {
+  background: var(--bg-surface-hover);
+}
+.cy-select-option.is-selected {
+  background: var(--accent-soft);
+  color: var(--fg-primary);
+  font-weight: 500;
+}
+.cy-select-option.is-selected.is-highlighted {
+  background: var(--accent-soft);
+}
+.cy-select-option.is-disabled,
+.cy-select-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.cy-select-option-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+.cy-select-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cy-select-option-desc {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  font-weight: 400;
+}
+.cy-select-option-check {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
 /* Status Dots & Pills */
 .cy-status-dot {
   width: 7px;

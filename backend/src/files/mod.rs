@@ -3,6 +3,7 @@ mod context;
 mod guard;
 pub mod paths;
 mod svg;
+pub(crate) mod tree;
 pub mod workspace;
 
 pub use blobs::{File, Upload};

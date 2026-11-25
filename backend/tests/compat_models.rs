@@ -108,6 +108,112 @@ async fn discovers_models_probes_real_wire_capabilities_and_routes_required_task
 }
 
 #[tokio::test]
+async fn saved_priorities_survive_restart_and_route_eligible_subtasks() -> Result<()> {
+    async fn routed(b: &Backend, source: &str, key: &str, extra: Value) -> Result<String> {
+        let mut body = json!({"request_id":key,"title":key,"brief":"Reply briefly."});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let task = b.post(&format!("/chats/{source}/tasks"), body).await?;
+        let run = b
+            .poll(
+                &format!("/runs/{}", task["active_run_id"].as_str().unwrap()),
+                finished,
+            )
+            .await?;
+        assert_eq!(run["state"], "succeeded", "{run}");
+        Ok(run["model_id"].as_str().unwrap().to_owned())
+    }
+
+    let provider = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { chat_sse(Answer::Text("test reply")) }),
+    ))
+    .await?;
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let home = temp.path().join("unused");
+    let b = Backend::start(&data, &home).await?;
+    let first = b
+        .add_model(&provider.url, "first", "chat_completions")
+        .await?;
+    let second = b
+        .add_model(&provider.url, "second", "chat_completions")
+        .await?;
+    let empty = json!({"preferences":[null,null,null,null,null]});
+    assert_eq!(b.get("/model-preferences").await?, empty);
+    let choices = json!({"preferences":[null,second,null,first,null]});
+    assert_eq!(b.put("/model-preferences", choices.clone()).await?, choices);
+    for invalid in [
+        json!([first, null, first, null, null]),
+        json!([null, null, null, null, "missing"]),
+        json!([first]),
+        json!([null, null, null, null, null, null]),
+    ] {
+        let response = b
+            .client
+            .put(format!("{}/model-preferences", b.url))
+            .bearer_auth(&b.token)
+            .json(&json!({"preferences":invalid}))
+            .send()
+            .await?;
+        assert!(response.status().is_client_error());
+        assert_eq!(b.get("/model-preferences").await?, choices);
+    }
+    b.stop().await?;
+    let b = Backend::start(&data, &home).await?;
+    assert_eq!(
+        b.get("/state").await?["model_preferences"],
+        choices["preferences"]
+    );
+
+    let parent = b
+        .post("/chats", json!({"settings":{"model_id":first}}))
+        .await?;
+    let source = id(&parent);
+    assert_eq!(routed(&b, source, "ranked", json!({})).await?, second);
+    assert_eq!(
+        routed(&b, source, "explicit", json!({"model_id":first})).await?,
+        first
+    );
+    let pinned = b
+        .post("/chats", json!({"settings":{"model_id":first}}))
+        .await?;
+    assert_eq!(
+        routed(&b, source, "target", json!({"target_chat_id":id(&pinned)})).await?,
+        first
+    );
+    b.put(
+        &format!("/models/{first}/capabilities"),
+        json!({"overrides":{"vision":true}}),
+    )
+    .await?;
+    assert_eq!(
+        routed(
+            &b,
+            source,
+            "capable",
+            json!({"required_capabilities":["vision"]})
+        )
+        .await?,
+        first
+    );
+
+    b.delete(&format!("/models/{second}")).await?;
+    assert_eq!(
+        b.get("/model-preferences").await?["preferences"],
+        json!([null, null, null, first, null])
+    );
+    assert_eq!(b.put("/model-preferences", empty.clone()).await?, empty);
+    assert_eq!(
+        b.get("/state").await?["model_preferences"],
+        empty["preferences"]
+    );
+    b.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn switches_and_compacts_with_selected_provider_after_old_provider_disappears() -> Result<()>
 {
     let old = Server::start(Router::new().route(

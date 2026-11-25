@@ -683,24 +683,18 @@ describe("NativeAppServerClient (mock stdio JSON-RPC 2.0)", () => {
   });
 });
 
-describe("electron/main.cjs & preload.cjs native bridge contract check", () => {
-  it("registers all required native, agent-role, tray IPC handlers and menu commands", () => {
+describe("electron/main.cjs & preload.cjs v0.3.0 bridge contract check", () => {
+  it("registers agent-role, tray IPC handlers and open-quick menu without Codex app-server IPCs", () => {
     const mainSource = fs.readFileSync(
       path.join(appRoot, "electron", "main.cjs"),
       "utf8"
     );
     for (const channel of [
-      "codey:native-rpc",
-      "codey:native-respond",
-      "codey:native-status",
-      "codey:native-restart",
-      "codey:native-event",
       "codey:list-agent-roles",
       "codey:save-agent-role",
       "codey:delete-agent-role",
       "codey:get-tray-settings",
       "codey:set-tray-settings",
-      "codey:read-codex-sidebar-state",
     ]) {
       assert.ok(
         mainSource.includes(`"${channel}"`),
@@ -708,8 +702,23 @@ describe("electron/main.cjs & preload.cjs native bridge contract check", () => {
       );
     }
 
+    // Per HANDOFF.md v0.3.0: legacy Codex app-server IPCs and sidebar state read must be removed
+    for (const removedChannel of [
+      "codey:native-rpc",
+      "codey:native-respond",
+      "codey:native-status",
+      "codey:native-restart",
+      "codey:native-event",
+      "codey:read-codex-sidebar-state",
+    ]) {
+      assert.ok(
+        !mainSource.includes(`"${removedChannel}"`),
+        `Expected main.cjs to remove legacy Codex IPC channel ${removedChannel}`
+      );
+    }
+
     for (const cmd of [
-      "open-codex",
+      "open-quick",
       "open-skills",
       "open-plugins",
       "open-mcp",
@@ -724,31 +733,38 @@ describe("electron/main.cjs & preload.cjs native bridge contract check", () => {
 
     assert.match(mainSource, /new Tray\(/);
     assert.match(mainSource, /closeToTray/);
-    assert.match(mainSource, /skill\.md/);
     assert.match(mainSource, /SAFE_AGENT_ROLE_FILENAME_RE/);
   });
 
-  it("exposes all required bridge methods on window.codey in preload.cjs", () => {
+  it("exposes required bridge methods and omits legacy Codex app-server methods in preload.cjs", () => {
     const preloadSource = fs.readFileSync(
       path.join(appRoot, "electron", "preload.cjs"),
       "utf8"
     );
     for (const method of [
-      "nativeRpc(",
-      "nativeRespond(",
-      "getNativeStatus(",
-      "restartNative(",
-      "onNativeEvent(",
       "listAgentRoles(",
       "saveAgentRole(",
       "deleteAgentRole(",
       "getTraySettings(",
       "setTraySettings(",
-      "readCodexSidebarState(",
     ]) {
       assert.ok(
         preloadSource.includes(method),
         `Expected preload.cjs to expose ${method}`
+      );
+    }
+
+    for (const removedMethod of [
+      "nativeRpc(",
+      "nativeRespond(",
+      "getNativeStatus(",
+      "restartNative(",
+      "onNativeEvent(",
+      "readCodexSidebarState(",
+    ]) {
+      assert.ok(
+        !preloadSource.includes(removedMethod),
+        `Expected preload.cjs to remove legacy method ${removedMethod}`
       );
     }
   });

@@ -11,6 +11,7 @@ import { useI18n } from "../../i18n";
 import { basename, cn, normalizePath } from "../../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
+import { CustomSelect } from "../CustomSelect";
 import {
   IconAlert,
   IconBook,
@@ -851,29 +852,29 @@ export function AgentsHooksPage({
                   )}
                 </div>
 
-                <select
+                <CustomSelect
                   id="cy-v1-role-alias-select"
-                  className="cy-select"
+                  ariaLabel={t("v1.rolesSelectModel")}
                   value={
                     pendingImport.modelAliases[pendingImport.role.model_hint] ??
                     pendingImport.role.model_id ??
                     ""
                   }
                   disabled={pendingImport.repreviewing}
-                  onChange={(e) =>
+                  options={[
+                    { value: "", label: t("v1.rolesSelectModel") },
+                    ...availableModels.map((m) => ({
+                      value: m.id,
+                      label: `${m.spec.name} (${m.spec.model})`,
+                    })),
+                  ]}
+                  onChange={(val) =>
                     void handlePreviewModelAliasChange(
                       pendingImport.role.model_hint!,
-                      e.target.value
+                      val
                     )
                   }
-                >
-                  <option value="">{t("v1.rolesSelectModel")}</option>
-                  {availableModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.spec.name} ({m.spec.model})
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
             ) : null}
 

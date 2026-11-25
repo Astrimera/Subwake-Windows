@@ -38,8 +38,25 @@ const codeyBridge = Object.freeze({
     return ipcRenderer.invoke("codey:pick-folder");
   },
 
-  pickFiles() {
-    return ipcRenderer.invoke("codey:pick-files");
+  pickFiles(options) {
+    const cleanOptions =
+      options && typeof options === "object"
+        ? {
+            title:
+              typeof options.title === "string" ? options.title : undefined,
+            filters: Array.isArray(options.filters)
+              ? options.filters
+                  .filter((f) => f && typeof f === "object")
+                  .map((f) => ({
+                    name: typeof f.name === "string" ? f.name : "Files",
+                    extensions: Array.isArray(f.extensions)
+                      ? f.extensions.filter((e) => typeof e === "string")
+                      : [],
+                  }))
+              : undefined,
+          }
+        : undefined;
+    return ipcRenderer.invoke("codey:pick-files", cleanOptions);
   },
 
   listProjects() {
@@ -102,62 +119,6 @@ const codeyBridge = Object.freeze({
 
   ensureBackend() {
     return ipcRenderer.invoke("codey:ensure-backend");
-  },
-
-  nativeRpc(method, params, options) {
-    const cleanOptions =
-      options && typeof options === "object"
-        ? {
-            timeout:
-              typeof options.timeout === "number" ? options.timeout : undefined,
-          }
-        : undefined;
-    return ipcRenderer.invoke("codey:native-rpc", {
-      method,
-      params,
-      options: cleanOptions,
-    });
-  },
-
-  nativeRespond(requestId, result, error) {
-    const cleanError =
-      error && typeof error === "object"
-        ? {
-            code: typeof error.code === "number" ? error.code : -32000,
-            message:
-              typeof error.message === "string"
-                ? error.message
-                : String(error.message ?? "Error"),
-          }
-        : undefined;
-    return ipcRenderer.invoke("codey:native-respond", {
-      requestId,
-      result,
-      error: cleanError,
-    });
-  },
-
-  getNativeStatus() {
-    return ipcRenderer.invoke("codey:native-status");
-  },
-
-  restartNative() {
-    return ipcRenderer.invoke("codey:native-restart");
-  },
-
-  onNativeEvent(listener) {
-    if (typeof listener !== "function") {
-      return () => {};
-    }
-    const handler = (_event, payload) => {
-      if (payload && typeof payload === "object") {
-        listener(payload);
-      }
-    };
-    ipcRenderer.on("codey:native-event", handler);
-    return () => {
-      ipcRenderer.removeListener("codey:native-event", handler);
-    };
   },
 
   listAgentRoles(projectCwd) {
@@ -345,15 +306,8 @@ const codeyBridge = Object.freeze({
     return ipcRenderer.invoke("codey:read-codex-config");
   },
 
-  saveCodexConfig(content) {
-    return ipcRenderer.invoke(
-      "codey:save-codex-config",
-      typeof content === "string" ? content : ""
-    );
-  },
-
-  readCodexSidebarState() {
-    return ipcRenderer.invoke("codey:read-codex-sidebar-state");
+  saveCodexConfig(content, revision) {
+    return ipcRenderer.invoke("codey:save-codex-config", content, revision);
   },
 
   openInApp(cwd, target) {
@@ -653,6 +607,10 @@ const codeyBridge = Object.freeze({
       "codey:v1-mcp-oauth-start",
       typeof serverId === "string" ? serverId : ""
     );
+  },
+
+  v1StartChatgptLogin() {
+    return ipcRenderer.invoke("codey:v1-chatgpt-login-start");
   },
 
   pickSingleFile(options) {

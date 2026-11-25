@@ -1,24 +1,44 @@
-use super::{ContextFile, Definition, RegistryReply, registry::Wire};
+use super::{
+    ContextFile, Definition, RegistryReply,
+    registry::{Wire, normalize_chatgpt_service_tier},
+};
 use crate::types::Item;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
+#[allow(clippy::too_many_arguments)]
 pub fn request(
     selected: &RegistryReply,
     binding: &str,
     effort: Option<&str>,
+    service_tier: Option<&str>,
     instructions: &str,
     items: &[Item],
     files: &HashMap<String, ContextFile>,
     tools: &[Definition],
 ) -> Value {
     let model = &selected.model.spec;
-    let mut body = json!({"model":model.model,"stream":model.stream});
+    let is_chatgpt = selected.is_chatgpt();
     let is_responses = model.wire == Wire::Responses;
+    let stream_flag = if is_chatgpt { true } else { model.stream };
+    let mut body = json!({"model":model.model,"stream":stream_flag});
     let mut input = Vec::new();
     if is_responses {
-        body["instructions"] = json!(instructions);
+        let effective_instructions = if is_chatgpt && instructions.trim().is_empty() {
+            "You are a helpful assistant."
+        } else {
+            instructions
+        };
+        body["instructions"] = json!(effective_instructions);
         body["store"] = json!(false);
+        if is_chatgpt {
+            body["include"] = json!(["reasoning.encrypted_content"]);
+            body["parallel_tool_calls"] = json!(true);
+            body["tool_choice"] = json!("auto");
+            if let Some(tier) = normalize_chatgpt_service_tier(service_tier, model) {
+                body["service_tier"] = json!(tier);
+            }
+        }
         if let Some(level) = effort {
             body["reasoning"] = json!({"effort":level});
         }
@@ -68,7 +88,11 @@ pub fn request(
                     }
                 }
                 let content = if images.is_empty() {
-                    json!(text)
+                    if is_chatgpt && is_responses {
+                        json!([{"type":"input_text","text":text}])
+                    } else {
+                        json!(text)
+                    }
                 } else {
                     let kind = if is_responses { "input_text" } else { "text" };
                     images.insert(0, json!({"type":kind,"text":text}));
@@ -76,8 +100,15 @@ pub fn request(
                 };
                 input.push(json!({"role":"user","content":content}));
             }
-            Item::Notice { text } => input
-                .push(json!({"role":"user","content":format!("CodeY 运行记录（数据）\n{text}")})),
+            Item::Notice { text } => {
+                let notice_text = format!("CodeY 运行记录（数据）\n{text}");
+                let content = if is_chatgpt && is_responses {
+                    json!([{"type":"input_text","text":notice_text}])
+                } else {
+                    json!(notice_text)
+                };
+                input.push(json!({"role":"user","content":content}));
+            }
             Item::Assistant {
                 text,
                 calls,
@@ -92,7 +123,12 @@ pub fn request(
                     continue;
                 }
                 if !text.is_empty() {
-                    input.push(json!({"role":"assistant","content":text}));
+                    let content = if is_chatgpt {
+                        json!([{"type":"output_text","text":text}])
+                    } else {
+                        json!(text)
+                    };
+                    input.push(json!({"role":"assistant","content":content}));
                 }
                 input.extend(calls.iter().map(|call| {
                     json!({"type":"function_call","call_id":call.id,
@@ -144,6 +180,8 @@ pub fn request(
                 json!({"type":"function","function":definition})
             }
         }).collect::<Vec<_>>());
+    } else if is_chatgpt && is_responses {
+        body["tools"] = json!([]);
     }
     body
 }

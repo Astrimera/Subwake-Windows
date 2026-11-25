@@ -10,6 +10,8 @@ pub(crate) mod roles;
 mod stdio;
 
 pub use catalog::{McpImport, McpSpec, PluginInstall, SkillInstall};
+pub(crate) use import::mcp_config::FORMATS as MCP_IMPORT_FORMATS;
+pub use import::skills::SkillsImport;
 pub(crate) use import::stable_id;
 pub use mcp::McpSet;
 
@@ -38,6 +40,11 @@ impl Skill {
         let root = dunce::canonicalize(root)
             .map_err(|_| Fault::invalid("skill directory cannot be opened"))?;
         let text = read_skill(&root, "SKILL.md")?;
+        Self::parse(root, &text)
+    }
+
+    pub(crate) fn parse(root: PathBuf, text: &str) -> Result<Self> {
+        let text = text.trim_start_matches('\u{feff}');
         let mut lines = text.lines();
         let mut header = SkillHeader {
             name: None,

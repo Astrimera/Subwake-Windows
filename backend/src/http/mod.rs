@@ -1,4 +1,5 @@
 mod catalog;
+mod chatgpt_auth;
 mod chats;
 mod compat_models;
 mod compat_projects;
@@ -52,6 +53,7 @@ pub fn router(service: Arc<Service>, token: String) -> Router {
         .merge(work::routes())
         .merge(files::routes())
         .merge(catalog::routes())
+        .merge(chatgpt_auth::routes())
         .merge(oauth::routes())
         .merge(compat_models::routes())
         .merge(compat_projects::routes())
@@ -97,6 +99,7 @@ async fn health(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
 async fn capabilities() -> Json<Value> {
     let mut features = vec![
         "model_services",
+        "model_preferences",
         "model_capabilities",
         "plugin_import",
         "project_instructions",
@@ -104,15 +107,22 @@ async fn capabilities() -> Json<Value> {
         "agent_roles",
         "legacy_import",
         "mcp_config_import",
+        "quick_chat",
+        "harness_chat_import",
+        "skill_package_import",
+        "skill_document",
         "mcp_streamable_http",
         "events_replay",
     ];
     if cfg!(windows) {
         features.push("mcp_oauth");
+        features.push("chatgpt_auth");
+        features.push("chatgpt_service_tier");
     }
     Json(json!({
         "api_version":1,"backend_version":env!("CARGO_PKG_VERSION"),"schema_version":crate::store::SCHEMA_VERSION,
         "features":features,
+        "import_formats":{"chats":crate::imports::chats::FORMATS,"mcp":crate::extensions::MCP_IMPORT_FORMATS},
         "mcp_versions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26","2024-11-05"]
     }))
 }
@@ -128,13 +138,19 @@ async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
     let cursor: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM events")
         .fetch_one(&store.pool)
         .await?;
-    let chats = store.find_chats(None, "", false, 200, None, None).await?;
+    let chats = store
+        .find_chats(crate::store::ChatFilter {
+            limit: Some(200),
+            ..Default::default()
+        })
+        .await?;
     let tasks = store.tasks(None, None, None, 200).await?;
     Ok(Json(
         json!({"cursor":cursor,"top_chat_id":"top","projects":store.projects().await?,
         "chats":chats.rows,"chats_next_cursor":chats.next_cursor,"tasks":tasks.rows,"tasks_next_cursor":tasks.next_cursor,
         "runs":store.runs(None,None,200).await?,"approvals":store.approvals(true).await?,
-        "models":store.models().await?,"summary_settings":store.summary_settings().await?}),
+        "models":store.models().await?,"model_preferences":store.model_preferences().await?.preferences,
+        "summary_settings":store.summary_settings().await?}),
     ))
 }
 

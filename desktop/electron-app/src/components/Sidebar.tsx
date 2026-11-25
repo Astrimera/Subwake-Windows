@@ -38,9 +38,7 @@ import {
   IconGlobe,
   IconHistory,
   IconMore,
-  IconPause,
   IconPin,
-  IconPlay,
   IconPlus,
   IconSearch,
   IconSummary,
@@ -66,7 +64,7 @@ export interface SidebarProps {
   onOpenHistory: () => void;
   onOpenModels: () => void;
   onTogglePin: (session: SessionSummary) => void;
-  onTogglePause: (session: SessionSummary) => void;
+  onCancelSessionRun: (session: SessionSummary) => void;
   onOpenRename: (session: SessionSummary) => void;
   onOpenSummary: (session: SessionSummary) => void;
 }
@@ -195,7 +193,7 @@ interface SessionContextMenuProps {
   onTogglePin: (session: SessionSummary) => void;
   onOpenRename: (session: SessionSummary) => void;
   onOpenSummary: (session: SessionSummary) => void;
-  onTogglePause: (session: SessionSummary) => void;
+  onCancelSessionRun: (session: SessionSummary) => void;
 }
 
 function SessionContextMenu({
@@ -207,7 +205,7 @@ function SessionContextMenu({
   onTogglePin,
   onOpenRename,
   onOpenSummary,
-  onTogglePause,
+  onCancelSessionRun,
 }: SessionContextMenuProps) {
   const { t } = useI18n();
   const menuRef = useRef<HTMLDivElement>(null);
@@ -318,13 +316,13 @@ function SessionContextMenu({
       label: t("sidebar.menuSummary"),
       run: () => onOpenSummary(session),
     },
-    {
-      id: "pause",
-      icon: session.paused ? <IconPlay size={14} /> : <IconPause size={14} />,
-      label: session.paused ? t("sidebar.menuResume") : t("sidebar.menuPause"),
-      run: () => onTogglePause(session),
+    ...(session.running && session.turn_id ? [{
+      id: "cancel-run",
+      icon: <IconX size={14} />,
+      label: t("v1.cancelRun"),
+      run: () => onCancelSessionRun(session),
       dividerBefore: true,
-    },
+    }] : []),
   ];
 
   return createPortal(
@@ -565,7 +563,7 @@ export function Sidebar({
   onOpenHistory,
   onOpenModels,
   onTogglePin,
-  onTogglePause,
+  onCancelSessionRun,
   onOpenRename,
   onOpenSummary,
 }: SidebarProps) {
@@ -1471,7 +1469,7 @@ export function Sidebar({
           onTogglePin={onTogglePin}
           onOpenRename={onOpenRename}
           onOpenSummary={onOpenSummary}
-          onTogglePause={onTogglePause}
+          onCancelSessionRun={onCancelSessionRun}
         />
       )}
 

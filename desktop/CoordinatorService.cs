@@ -130,6 +130,7 @@ internal static class CoordinatorService
         start.WorkingDirectory = root;
         start.Arguments = "--data-dir \"" + dataDir + "\"";
         start.EnvironmentVariables["CODEY_DATA_DIR"] = dataDir;
+        ApplyWindowsSystemProxyIfUnset(start);
 
         using (Process process = Process.Start(start))
         {
@@ -149,6 +150,57 @@ internal static class CoordinatorService
             }
         }
         throw new IOException("CodeY v1 backend could not start within 30s. Data directory: " + dataDir);
+    }
+
+    private static void ApplyWindowsSystemProxyIfUnset(ProcessStartInfo start)
+    {
+        try
+        {
+            string existingHttps = Environment.GetEnvironmentVariable("HTTPS_PROXY");
+            string existingHttp = Environment.GetEnvironmentVariable("HTTP_PROXY");
+            if (!string.IsNullOrWhiteSpace(existingHttps) || !string.IsNullOrWhiteSpace(existingHttp))
+            {
+                if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("NO_PROXY")))
+                {
+                    start.EnvironmentVariables["NO_PROXY"] = "127.0.0.1,localhost,::1";
+                }
+                return;
+            }
+            using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(
+                @"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+            {
+                if (key == null) return;
+                object enabledObj = key.GetValue("ProxyEnable");
+                int enabled = enabledObj != null ? Convert.ToInt32(enabledObj) : 0;
+                if (enabled == 0) return;
+                string rawServer = key.GetValue("ProxyServer") as string;
+                if (string.IsNullOrWhiteSpace(rawServer)) return;
+                string chosen = rawServer.Trim();
+                if (chosen.Contains("="))
+                {
+                    string httpsPart = null;
+                    string httpPart = null;
+                    foreach (string seg in chosen.Split(';'))
+                    {
+                        string trimmed = seg.Trim();
+                        if (trimmed.StartsWith("https=", StringComparison.OrdinalIgnoreCase))
+                            httpsPart = trimmed.Substring(6).Trim();
+                        else if (trimmed.StartsWith("http=", StringComparison.OrdinalIgnoreCase))
+                            httpPart = trimmed.Substring(5).Trim();
+                    }
+                    chosen = !string.IsNullOrWhiteSpace(httpsPart) ? httpsPart : httpPart;
+                }
+                if (string.IsNullOrWhiteSpace(chosen)) return;
+                string proxyUrl = chosen.Contains("://") ? chosen : ("http://" + chosen);
+                start.EnvironmentVariables["HTTP_PROXY"] = proxyUrl;
+                start.EnvironmentVariables["HTTPS_PROXY"] = proxyUrl;
+                start.EnvironmentVariables["NO_PROXY"] = "127.0.0.1,localhost,::1";
+            }
+        }
+        catch
+        {
+            // Ignore proxy discovery errors
+        }
     }
 
     private static string ReadAddress(string runtime)

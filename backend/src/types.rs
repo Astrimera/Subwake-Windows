@@ -67,6 +67,10 @@ pub struct ChatSettings {
     pub role_id: Option<String>,
     pub model_id: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_intensity: Option<String>,
     pub permissions: Permissions,
     pub skills: Vec<String>,
     pub mcp_servers: Vec<String>,
@@ -77,6 +81,7 @@ pub struct ChatSettings {
 pub struct Chat {
     pub id: String,
     pub kind: String,
+    pub mode: String,
     pub title: String,
     pub project_id: Option<String>,
     pub parent_id: Option<String>,

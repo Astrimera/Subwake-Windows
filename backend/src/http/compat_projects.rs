@@ -2,6 +2,7 @@ use super::Body;
 use crate::engine::Service;
 use crate::error::Result;
 use crate::extensions::roles::RoleImport;
+use crate::imports::chats::ChatImport;
 use crate::legacy::ImportRequest;
 use axum::{
     Json, Router,
@@ -19,6 +20,7 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/roles/import", post(import_role))
         .route("/roles/{id}", delete(remove_role))
         .route("/imports/legacy", post(import_legacy))
+        .route("/imports/chats", post(import_chats))
 }
 
 #[derive(Deserialize)]
@@ -56,4 +58,10 @@ async fn import_legacy(
     Body(body): Body<ImportRequest>,
 ) -> Result<Json<Value>> {
     Ok(Json(s.store.import_legacy(body).await?))
+}
+async fn import_chats(
+    State(s): State<Arc<Service>>,
+    Body(body): Body<ChatImport>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.store.import_chats(body).await?))
 }

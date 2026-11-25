@@ -5,7 +5,9 @@ use crate::types::{id, nonempty, now};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
-pub use super::model_config::{Model, ModelInput, Wire};
+pub use super::model_config::{
+    Model, ModelAuth, ModelInput, Wire, normalize_chatgpt_service_tier,
+};
 
 pub async fn import_model(
     db: &mut SqliteConnection,
@@ -15,6 +17,11 @@ pub async fn import_model(
 ) -> Result<Option<String>> {
     let spec: ModelSpec = serde_json::from_value(spec)
         .map_err(|_| Fault::invalid("legacy model settings are invalid"))?;
+    if spec.auth != ModelAuth::Api {
+        return Err(Fault::invalid(
+            "subscription models are managed by account sync",
+        ));
+    }
     spec.validate()?;
     if preview {
         return Ok(None);
@@ -104,6 +111,29 @@ impl Store {
         Ok((model, secret))
     }
 
+    pub async fn resolve_model(
+        &self,
+        client: &reqwest::Client,
+        id: &str,
+    ) -> Result<super::RegistryReply> {
+        let (model, secret) = self.model_credentials(id).await?;
+        if model.spec.auth == ModelAuth::Chatgpt {
+            model.spec.endpoint()?;
+            let chatgpt = self.chatgpt_access_token(client, None).await?;
+            Ok(super::RegistryReply {
+                model,
+                secret: None,
+                chatgpt: Some(chatgpt),
+            })
+        } else {
+            Ok(super::RegistryReply {
+                model,
+                secret,
+                chatgpt: None,
+            })
+        }
+    }
+
     pub async fn save_model(&self, id_param: Option<&str>, mut input: ModelInput) -> Result<Model> {
         if let Some(key) = &input.api_key {
             nonempty(key, 8192, "API key")?;
@@ -118,6 +148,34 @@ impl Store {
         } else {
             None
         };
+        if let Some(previous) = &previous
+            && previous.spec.auth == ModelAuth::Chatgpt
+        {
+            if input.api_key.is_some()
+                || input.spec.api_key_env.is_some()
+                || input.service_id.is_some()
+                || input.clear_secret
+                || input.spec.url != previous.spec.url
+                || input.spec.wire != previous.spec.wire
+                || input.spec.model != previous.spec.model
+            {
+                return Err(Fault::invalid(
+                    "only the display name of a subscription model can be edited",
+                ));
+            }
+            let display_name = input.spec.name;
+            input.spec = previous.spec.clone();
+            input.spec.name = display_name;
+            sqlx::query("INSERT OR REPLACE INTO preferences(key,value) VALUES(?,?)")
+                .bind(format!("subscription_model_name:{}", previous.id))
+                .bind(&input.spec.name)
+                .execute(&mut *tx)
+                .await?;
+        } else if input.spec.auth == ModelAuth::Chatgpt {
+            return Err(Fault::invalid(
+                "subscription models are created by account sync",
+            ));
+        }
         let link = input
             .service_id
             .clone()
@@ -214,33 +272,54 @@ impl Store {
         if in_use {
             return Err(Fault::conflict("model is assigned to an unfinished run"));
         }
-        if sqlx::query("DELETE FROM models WHERE id=?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            == 0
-        {
-            return Err(Fault::missing("model"));
-        }
-        sqlx::query("UPDATE chats SET settings=json_remove(settings,'$.model_id','$.effort') WHERE json_extract(settings,'$.model_id')=?")
-            .bind(id).execute(&mut *tx).await?;
-        let roles: Vec<String> = sqlx::query_scalar(
-            "UPDATE roles SET spec=json_set(spec,'$.model_id',NULL)
-             WHERE json_extract(spec,'$.model_id')=? RETURNING id",
-        )
-        .bind(id)
-        .fetch_all(&mut *tx)
-        .await?;
-        for role in roles {
-            crate::store::emit(&mut tx, "roles.changed", json!({"id":role})).await?;
-        }
-        sqlx::query("DELETE FROM preferences WHERE key='summary_model' AND value=?")
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        super::super::store::emit(&mut tx, "model.removed", json!({"id":id})).await?;
+        delete_model_record(&mut tx, id).await?;
         self.commit(tx).await?;
         Ok(json!({"ok":true}))
     }
+}
+
+pub(super) async fn delete_model_record(db: &mut SqliteConnection, id: &str) -> Result<()> {
+    if sqlx::query("DELETE FROM models WHERE id=?")
+        .bind(id)
+        .execute(&mut *db)
+        .await?
+        .rows_affected()
+        == 0
+    {
+        return Err(Fault::missing("model"));
+    }
+    super::preferences::ModelPreferences::remove_model(db, id).await?;
+    let chats: Vec<String> = sqlx::query_scalar(
+        "UPDATE chats SET settings=json_remove(settings,'$.model_id','$.effort','$.service_tier')
+         WHERE json_extract(settings,'$.model_id')=? RETURNING id",
+    )
+    .bind(id)
+    .fetch_all(&mut *db)
+    .await?;
+    for chat in chats {
+        crate::store::event(db, "chat.updated", Some(&chat), None, None, json!({})).await?;
+    }
+    let roles: Vec<String> = sqlx::query_scalar(
+        "UPDATE roles SET spec=json_set(spec,'$.model_id',NULL)
+         WHERE json_extract(spec,'$.model_id')=? RETURNING id",
+    )
+    .bind(id)
+    .fetch_all(&mut *db)
+    .await?;
+    sqlx::query("DELETE FROM preferences WHERE key=?")
+        .bind(format!("subscription_model_name:{id}"))
+        .execute(&mut *db)
+        .await?;
+    for role in roles {
+        crate::store::emit(&mut *db, "roles.changed", json!({"id":role})).await?;
+    }
+    let summary = sqlx::query("DELETE FROM preferences WHERE key='summary_model' AND value=?")
+        .bind(id)
+        .execute(&mut *db)
+        .await?;
+    if summary.rows_affected() != 0 {
+        crate::store::emit(db, "summary.settings", json!({})).await?;
+    }
+    super::super::store::emit(&mut *db, "model.removed", json!({"id":id})).await?;
+    Ok(())
 }

@@ -148,6 +148,8 @@ describe("v1 route allowlist validation", () => {
       ["POST", "/projects"],
       ["GET", "/projects/proj_1/context?directory=src"],
       ["GET", "/chats?archived=true&limit=50"],
+      ["GET", "/chats?mode=quick&limit=100"],
+      ["GET", "/chats?mode=workspace&limit=100"],
       ["POST", "/chats"],
       ["GET", "/chats/top"],
       ["PATCH", "/chats/chat_1"],
@@ -188,10 +190,13 @@ describe("v1 route allowlist validation", () => {
       ["DELETE", "/model-services/svc_1"],
       ["GET", "/model-services/svc_1/discover"],
       ["POST", "/model-services/svc_1/models"],
+      ["GET", "/model-preferences"],
+      ["PUT", "/model-preferences"],
       ["GET", "/summary-settings"],
       ["PUT", "/summary-settings"],
       ["GET", "/extensions"],
       ["POST", "/extensions/skills"],
+      ["POST", "/extensions/skills/import"],
       ["POST", "/extensions/plugins"],
       ["POST", "/extensions/mcp_servers"],
       ["POST", "/extensions/mcp_servers/import"],
@@ -206,6 +211,15 @@ describe("v1 route allowlist validation", () => {
       ["POST", "/roles/import"],
       ["DELETE", "/roles/role_1"],
       ["POST", "/imports/legacy"],
+      ["POST", "/imports/chats"],
+      ["GET", "/auth/chatgpt"],
+      ["DELETE", "/auth/chatgpt"],
+      ["POST", "/auth/chatgpt/login/start"],
+      ["POST", "/auth/chatgpt/login/cancel"],
+      ["POST", "/auth/chatgpt/import-codex"],
+      ["POST", "/auth/chatgpt/models/sync"],
+      ["GET", "/auth/chatgpt/quota"],
+      ["POST", "/auth/chatgpt/quota"],
       ["GET", "/files/file_1"],
       ["GET", "/files/file_1/content"],
       ["GET", "/files/file_1/svg?revision=rev1"],
@@ -223,6 +237,7 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/unknown/route"],
       ["GET", "/api/v1/health"],
       ["DELETE", "/health"],
+      ["POST", "/model-preferences"],
       ["GET", "/admin/shutdown"],
       ["DELETE", "/extensions/unknown_kind/id1"],
       ["GET", "/chats/../health"],
@@ -435,6 +450,98 @@ describe("v1 HTTP transport against mock loopback server", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it("preserves v0.3.0 capabilities fields including schema_version and import_formats", async () => {
+    const expectedToken = "test-v1-token-v030";
+    const srv = await startLoopbackServer((req, res) => {
+      if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "unauthorized", message: "Bad token" } }));
+        return;
+      }
+      if (req.method === "GET" && req.url === "/api/v1/capabilities") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            api_version: 1,
+            backend_version: "0.3.0",
+            schema_version: 4,
+            features: [
+              "quick_chat",
+              "harness_chat_import",
+              "skill_package_import",
+              "mcp_config_import",
+              "mcp_oauth",
+            ],
+            import_formats: {
+              chats: [
+                "portable_json",
+                "codex_jsonl",
+                "claude_jsonl",
+                "opencode_json",
+                "gemini_session",
+              ],
+              mcp: [
+                "mcp_json",
+                "codex_toml",
+                "opencode_jsonc",
+                "gemini_settings",
+              ],
+            },
+            mcp_versions: ["2025-06-18", "2025-03-26"],
+          })
+        );
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { code: "not_found", message: "Missing" } }));
+    });
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-v1-caps-"));
+    try {
+      fs.writeFileSync(
+        path.join(tmp, "connection-v1.json"),
+        JSON.stringify({
+          api_version: 1,
+          base_url: `http://127.0.0.1:${srv.port}/api/v1`,
+          token: expectedToken,
+          pid: process.pid,
+        }),
+        "utf8"
+      );
+
+      const caps = await client.getBackendCapabilities(true, { dataDir: tmp });
+      assert.equal(caps.api_version, 1);
+      assert.equal(caps.backend_version, "0.3.0");
+      assert.equal(caps.schema_version, 4);
+      assert.deepEqual(caps.features, [
+        "quick_chat",
+        "harness_chat_import",
+        "skill_package_import",
+        "mcp_config_import",
+        "mcp_oauth",
+      ]);
+      assert.deepEqual(caps.import_formats, {
+        chats: [
+          "portable_json",
+          "codex_jsonl",
+          "claude_jsonl",
+          "opencode_json",
+          "gemini_session",
+        ],
+        mcp: [
+          "mcp_json",
+          "codex_toml",
+          "opencode_jsonc",
+          "gemini_settings",
+        ],
+      });
+      assert.deepEqual(caps.mcp_versions, ["2025-06-18", "2025-03-26"]);
+    } finally {
+      await srv.close();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("main.cjs and preload.cjs v1 IPC contract", () => {
@@ -453,6 +560,7 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
       "codey:v1-stream-start",
       "codey:v1-stream-stop",
       "codey:v1-mcp-oauth-start",
+      "codey:v1-chatgpt-login-start",
       "codey:pick-single-file",
     ];
 
@@ -489,6 +597,7 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
       "onV1Event(",
       "onV1StreamStatus(",
       "v1StartMcpOAuth(",
+      "v1StartChatgptLogin(",
       "pickSingleFile(",
     ];
 

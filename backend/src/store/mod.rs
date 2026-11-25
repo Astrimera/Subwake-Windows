@@ -28,8 +28,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
 
-pub use chats::{ChatChange, NewChat};
+pub(crate) use chats::insert_chat;
+pub use chats::{ChatChange, ChatFilter, ChatMode, NewChat};
 pub use effects::{CallStart, PendingCall, ToolAccess};
+pub(crate) use events::{event, insert_message};
 pub use migrate::VERSION as SCHEMA_VERSION;
 pub(crate) use permissions::scoped_settings;
 pub use requests::Submission;

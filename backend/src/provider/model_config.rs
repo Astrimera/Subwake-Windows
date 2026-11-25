@@ -20,6 +20,29 @@ impl Wire {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAuth {
+    #[default]
+    Api,
+    Chatgpt,
+}
+
+impl ModelAuth {
+    pub fn is_api(&self) -> bool {
+        matches!(self, Self::Api)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceTierOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
@@ -28,10 +51,14 @@ pub struct ModelSpec {
     #[serde(default)]
     pub url: String,
     pub wire: Wire,
+    #[serde(default, skip_serializing_if = "ModelAuth::is_api")]
+    pub auth: ModelAuth,
     #[serde(default = "default_context")]
     pub context_tokens: usize,
     #[serde(default)]
     pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<ServiceTierOption>,
     #[serde(default)]
     pub image_input: bool,
     #[serde(default)]
@@ -42,6 +69,38 @@ pub struct ModelSpec {
     pub api_key_env: Option<String>,
     #[serde(default = "stream_default")]
     pub stream: bool,
+}
+
+pub fn normalize_chatgpt_service_tier(raw: Option<&str>, model: &ModelSpec) -> Option<String> {
+    if model.auth != ModelAuth::Chatgpt {
+        return None;
+    }
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if matches!(lowered.as_str(), "default" | "standard") {
+        return None;
+    }
+    let canonical = match lowered.as_str() {
+        "fast" | "priority" => "priority",
+        other => other,
+    };
+    if !model.service_tiers.is_empty() {
+        if let Some(found) = model.service_tiers.iter().find(|tier| {
+            tier.id.eq_ignore_ascii_case(canonical)
+                || tier.id.eq_ignore_ascii_case(&lowered)
+                || tier.name.eq_ignore_ascii_case(&lowered)
+        }) {
+            return Some(found.id.clone());
+        }
+        return None;
+    }
+    match canonical {
+        "priority" | "ultrafast" => Some(canonical.to_owned()),
+        _ => None,
+    }
 }
 
 fn default_context() -> usize {
@@ -101,6 +160,14 @@ impl ModelSpec {
         } else {
             url.set_path(&format!("{current}/{required}"));
         }
+        if self.auth == ModelAuth::Chatgpt {
+            let trusted = format!("{}/responses", super::chatgpt::codex_responses_base());
+            if self.wire != Wire::Responses || url.as_str() != trusted {
+                return Err(Fault::invalid(
+                    "subscription models require the managed Responses endpoint",
+                ));
+            }
+        }
         Ok(url)
     }
 
@@ -115,6 +182,18 @@ impl ModelSpec {
         }
         for effort in &self.efforts {
             nonempty(effort, 32, "reasoning effort")?;
+        }
+        if self.service_tiers.len() > 8 {
+            return Err(Fault::invalid("too many service tiers configured on model"));
+        }
+        for tier in &self.service_tiers {
+            nonempty(&tier.id, 32, "service tier id")?;
+            nonempty(&tier.name, 64, "service tier name")?;
+            if let Some(desc) = &tier.description
+                && desc.len() > 200
+            {
+                return Err(Fault::invalid("service tier description is too long"));
+            }
         }
         if [self.input_price, self.output_price]
             .into_iter()

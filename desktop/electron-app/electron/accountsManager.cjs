@@ -4,7 +4,7 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const DEFAULT_FAILOVER_THRESHOLD_PCT = 98;
 const MIN_FAILOVER_THRESHOLD_PCT = 50;
 const MAX_FAILOVER_THRESHOLD_PCT = 100;
@@ -442,7 +442,7 @@ function encryptSecret(plainText, safeStorage) {
     const encrypted = safeStorage.encryptString(plainText);
     return `enc:${Buffer.from(encrypted).toString("base64")}`;
   }
-  return `plain:${Buffer.from(plainText, "utf8").toString("base64")}`;
+  throw new Error("Secure credential storage is unavailable");
 }
 
 function decryptSecret(blob, safeStorage) {
@@ -1075,7 +1075,7 @@ class AccountsManager {
   _createDefaultState() {
     return {
       version: SCHEMA_VERSION,
-      autoManage: true,
+      autoManage: false,
       failoverThresholdPct: DEFAULT_FAILOVER_THRESHOLD_PCT,
       activeChatgptAccountId: null,
       lastAutoSwitch: null,
@@ -1162,7 +1162,7 @@ class AccountsManager {
 
       this._state = {
         version: SCHEMA_VERSION,
-        autoManage: parsed.autoManage !== false,
+        autoManage: parsed.version >= 2 && parsed.autoManage === true,
         failoverThresholdPct: clampThreshold(parsed.failoverThresholdPct),
         activeChatgptAccountId: activeValid,
         lastAutoSwitch: sanitizeAutoSwitchEvent(parsed.lastAutoSwitch),
@@ -1172,6 +1172,18 @@ class AccountsManager {
       this._state = this._createDefaultState();
     }
 
+    // Upgrade an older vault only after every legacy secret can be protected.
+    // On failure the original file remains available for a later migration.
+    let migrated = false;
+    for (const account of this._state.accounts) {
+      if (account.encryptedAuthBlob?.startsWith("plain:")) {
+        account.encryptedAuthBlob = encryptSecret(
+          decryptSecret(account.encryptedAuthBlob, this._safeStorage), this._safeStorage
+        );
+        migrated = true;
+      }
+    }
+    if (migrated) await this._save();
     this._loaded = true;
   }
 
@@ -1270,7 +1282,7 @@ class AccountsManager {
     return null;
   }
 
-  async _snapshotCurrentAuthFile(nativeAccountInfo = null, explicitLabel = null) {
+  async _snapshotCurrentAuthFile(nativeAccountInfo = null, explicitLabel = null, allowImport = false) {
     const nowMs = this._nowFn();
     const rawText = await this._readAuthFileRaw();
     const claims = rawText
@@ -1307,6 +1319,7 @@ class AccountsManager {
       fingerprint: claims.fingerprint,
     });
 
+    if (!account && !allowImport) return null;
     if (!account && this._state.activeChatgptAccountId) {
       const currentActive = this._state.accounts.find(
         (a) =>
@@ -1676,6 +1689,7 @@ class AccountsManager {
   async _syncFromRuntimeInternal({
     checkFailover = false,
     forcePostPrefs = false,
+    importCurrent = false,
   } = {}) {
     await this._ensureLoaded();
     const nowMs = this._nowFn();
@@ -1690,7 +1704,9 @@ class AccountsManager {
       }
     }
 
-    await this._snapshotCurrentAuthFile(nativeAccount);
+    if (this._state.autoManage) {
+      await this._snapshotCurrentAuthFile(nativeAccount, null, importCurrent);
+    }
 
     let connections = await this._fetchConnections();
     if (connections) {
@@ -1954,7 +1970,7 @@ class AccountsManager {
 
           await this._runSerialized(async () => {
             await this._ensureLoaded();
-            await this._snapshotCurrentAuthFile(null, pendingLabel || null);
+            await this._snapshotCurrentAuthFile(null, pendingLabel || null, true);
             const connections = await this._fetchConnections();
             if (this._syncConnectionsAndNative) {
               await this._syncConnectionsAndNative(connections, {
@@ -2000,7 +2016,8 @@ class AccountsManager {
         throw new Error("External browser opener unavailable");
       }
 
-      // 1) Snapshot existing auth.json into vault BEFORE starting OAuth so existing account is preserved
+      if (!this._safeStorage?.isEncryptionAvailable?.()) throw new Error("Secure credential storage is unavailable");
+      // Refresh an already linked account before switching the active sign-in.
       await this._snapshotCurrentAuthFile(null);
       await this._save();
 
@@ -2452,6 +2469,9 @@ class AccountsManager {
       await this._ensureLoaded();
       if (isPlainObject(opts)) {
         if (typeof opts.autoManage === "boolean") {
+          if (opts.autoManage && !this._safeStorage?.isEncryptionAvailable?.()) {
+            throw new Error("Secure credential storage is unavailable");
+          }
           this._state.autoManage = opts.autoManage;
         }
         if (
@@ -2469,6 +2489,7 @@ class AccountsManager {
         return this._syncFromRuntimeInternal({
           checkFailover: true,
           forcePostPrefs: true,
+          importCurrent: opts.autoManage === true,
         });
       }
 

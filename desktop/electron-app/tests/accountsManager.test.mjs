@@ -671,8 +671,9 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
         pollIntervalMs: 25,
       });
 
-      // 1) Initial sync discovers Alice (ChatGPT) + AWS Quick (API) automatically
-      const state1 = await mgr.syncFromRuntime({ checkFailover: false });
+      const initial = await mgr.syncFromRuntime({ checkFailover: false });
+      assert.equal(initial.accounts.some((a) => a.kind === "chatgpt"), false);
+      const state1 = await mgr.setAutoManage({ autoManage: true });
       assert.equal(state1.accounts.length, 2);
       const alice = state1.accounts.find((a) => a.kind === "chatgpt");
       const aws = state1.accounts.find((a) => a.kind === "api");
@@ -886,6 +887,7 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
       const mgr = new AccountsManager({
         storagePath,
         authFilePath,
+        safeStorage: createMockSafeStorage(),
         requestBackend: async (routePath, body) => {
           if (routePath === "/api/model-connections/chatgpt") {
             if (body.action === "start") {
@@ -928,7 +930,7 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
     }
   });
 
-  it("handles array connect returns, activateAccount (API & ChatGPT), updateAccount, setAutoManage, and headless plain: vault fallback", async () => {
+  it("handles array connect returns, activateAccount (API & ChatGPT), updateAccount, setAutoManage, and secure vault requirements", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-accounts-extra-"));
     const storagePath = path.join(tmp, "accounts.json");
     const authFilePath = path.join(tmp, "auth.json");
@@ -985,23 +987,23 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
     };
 
     try {
-      // Headless environment (no safeStorage) -> stores "plain:" prefix and round-trips cleanly
+      // A missing OS key store must never create a reversible credential backup.
       fs.writeFileSync(authFilePath, authA, "utf8");
-      const mgr = new AccountsManager({
-        storagePath,
-        authFilePath,
-        safeStorage: null,
-        requestBackend,
-      });
+      const headless = new AccountsManager({ storagePath, authFilePath, safeStorage: null, requestBackend });
+      await assert.rejects(headless.setAutoManage({ autoManage: true }), /secure credential storage/i);
+      assert.equal(fs.existsSync(storagePath), false);
 
-      const s1 = await mgr.syncFromRuntime({ checkFailover: false });
+      const mgr = new AccountsManager({ storagePath, authFilePath, safeStorage: createMockSafeStorage(), requestBackend });
+      const s1 = await mgr.setAutoManage({ autoManage: true });
       const acctA = s1.accounts[0];
       const disk = JSON.parse(fs.readFileSync(storagePath, "utf8"));
-      assert.ok(disk.accounts[0].encryptedAuthBlob.startsWith("plain:"));
+      assert.ok(disk.accounts[0].encryptedAuthBlob.startsWith("enc:"));
 
       // Add second ChatGPT account by writing authB and syncing
       fs.writeFileSync(authFilePath, authB, "utf8");
-      const s2 = await mgr.syncFromRuntime({ checkFailover: false });
+      const unchanged = await mgr.syncFromRuntime({checkFailover:false});
+      assert.equal(unchanged.accounts.some((a)=>a.email === "b@example.com"), false);
+      const s2 = await mgr.setAutoManage({ autoManage: true });
       const acctB = s2.accounts.find((a) => a.email === "b@example.com");
       assert.ok(acctB);
       assert.equal(s2.activeChatgptAccountId, acctB.id);

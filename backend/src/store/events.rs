@@ -44,6 +44,24 @@ pub(crate) async fn run_event(
     .await
 }
 
+pub(crate) async fn insert_message(
+    db: &mut SqliteConnection,
+    chat: &str,
+    run_id: Option<&str>,
+    item: &Item,
+    created_at: i64,
+) -> Result<i64> {
+    let result =
+        sqlx::query("INSERT INTO messages(chat_id,run_id,item,created_at) VALUES(?,?,?,?)")
+            .bind(chat)
+            .bind(run_id)
+            .bind(serde_json::to_string(item)?)
+            .bind(created_at)
+            .execute(db)
+            .await?;
+    Ok(result.last_insert_rowid())
+}
+
 pub(crate) async fn append(
     db: &mut SqliteConnection,
     chat: &str,
@@ -51,15 +69,7 @@ pub(crate) async fn append(
     item: &Item,
 ) -> Result<i64> {
     let run_id = run.map(|r| r.id.as_str());
-    let result =
-        sqlx::query("INSERT INTO messages(chat_id,run_id,item,created_at) VALUES(?,?,?,?)")
-            .bind(chat)
-            .bind(run_id)
-            .bind(serde_json::to_string(item)?)
-            .bind(now())
-            .execute(&mut *db)
-            .await?;
-    let seq = result.last_insert_rowid();
+    let seq = insert_message(db, chat, run_id, item, now()).await?;
     sqlx::query("UPDATE chats SET updated_at=? WHERE id=?")
         .bind(now())
         .bind(chat)

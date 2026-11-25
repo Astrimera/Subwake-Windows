@@ -3,6 +3,8 @@ import type {
   ModelConnections,
   ReasoningEffort,
   V1Capabilities,
+  V1ChatgptAuthStatus,
+  V1LegacyImportResponse,
   V1Model,
   V1ModelCapabilities,
   V1ModelInput,
@@ -16,12 +18,15 @@ import { useI18n } from "../i18n";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
 import { hasV1Feature, v1Api } from "../lib/v1Client";
 import { cn } from "../lib/format";
+import { ChatgptSubscriptionCard } from "./ChatgptSubscriptionCard";
+import { CustomSelect } from "./CustomSelect";
 import {
   IconActivity,
   IconAlert,
   IconCheck,
   IconChevronDown,
   IconCpu,
+  IconDownload,
   IconEdit,
   IconEye,
   IconEyeOff,
@@ -48,6 +53,7 @@ export interface ModelsModalProps {
   onClose: () => void;
   onToast: (msg: string, tone?: "info" | "done" | "error") => void;
   v1Models?: V1Model[];
+  v1ChatgptAuth?: V1ChatgptAuthStatus | null;
   v1Capabilities?: V1Capabilities | null;
   summarySettings?: V1SummarySettings | null;
   onV1Updated?: () => Promise<void> | void;
@@ -208,6 +214,7 @@ export function ModelsModal({
   onClose,
   onToast,
   v1Models,
+  v1ChatgptAuth = null,
   v1Capabilities = null,
   summarySettings = null,
   onV1Updated,
@@ -276,6 +283,16 @@ export function ModelsModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [summarySaved, setSummarySaved] = useState(false);
+
+  // Inline legacy custom-models.json import state (credentials opt-in by default per HANDOFF.md)
+  const [legacyIncludeCreds, setLegacyIncludeCreds] = useState(false);
+  const [legacyBusy, setLegacyBusy] = useState(false);
+  const [legacyPreview, setLegacyPreview] = useState<{
+    file: string;
+    includeCredentials: boolean;
+    committed: boolean;
+    response: V1LegacyImportResponse;
+  } | null>(null);
 
   const addFormRef = useRef<HTMLFormElement | null>(null);
   const editItemRef = useRef<HTMLDivElement | null>(null);
@@ -961,9 +978,91 @@ export function ModelsModal({
     [t]
   );
 
+  const runLegacyModelsPreview = useCallback(
+    async (file: string, includeCreds: boolean) => {
+      setLegacyBusy(true);
+      setError("");
+      try {
+        const response = await v1Api.importLegacy({
+          file,
+          kind: "models",
+          preview: true,
+          include_credentials: includeCreds,
+        });
+        setLegacyPreview({
+          file,
+          includeCredentials: includeCreds,
+          committed: false,
+          response,
+        });
+      } catch (err) {
+        const msg = errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setLegacyBusy(false);
+      }
+    },
+    [onToast]
+  );
+
+  const handlePickLegacyModels = useCallback(async () => {
+    if (legacyBusy || busy || !hasDesktopBridge()) return;
+    try {
+      const picked = await desktopBridge.pickSingleFile({
+        title: t("v1.legacyPickModels"),
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (picked.canceled || !picked.path) return;
+      await runLegacyModelsPreview(picked.path, legacyIncludeCreds);
+    } catch (err) {
+      const msg = errorMessage(err);
+      setError(msg);
+      onToast(msg, "error");
+    }
+  }, [busy, legacyBusy, legacyIncludeCreds, onToast, runLegacyModelsPreview, t]);
+
+  const handleToggleLegacyCreds = useCallback(
+    (checked: boolean) => {
+      setLegacyIncludeCreds(checked);
+      if (legacyPreview && !legacyPreview.committed) {
+        void runLegacyModelsPreview(legacyPreview.file, checked);
+      }
+    },
+    [legacyPreview, runLegacyModelsPreview]
+  );
+
+  const handleCommitLegacyModels = useCallback(async () => {
+    if (!legacyPreview || legacyBusy || legacyPreview.committed) return;
+    setLegacyBusy(true);
+    setError("");
+    try {
+      const response = await v1Api.importLegacy({
+        file: legacyPreview.file,
+        kind: "models",
+        preview: false,
+        include_credentials: legacyPreview.includeCredentials,
+      });
+      setLegacyPreview((prev) =>
+        prev ? { ...prev, committed: true, response } : null
+      );
+      await fetchCatalog();
+      await onV1UpdatedRef.current?.();
+      await refreshConnectionsRef.current();
+      onToast(t("v1.legacyStatusImported"), "done");
+    } catch (err) {
+      const msg = errorMessage(err);
+      setError(msg);
+      onToast(msg, "error");
+    } finally {
+      setLegacyBusy(false);
+    }
+  }, [fetchCatalog, legacyBusy, legacyPreview, onToast, t]);
+
   if (!open) return null;
 
   const isEditing = Boolean(editingId);
+  const editingSubscription = models.find((m) => m.id === editingId)?.spec.auth === "chatgpt";
   const linkedService = draft.service_id ? servicesById.get(draft.service_id) : undefined;
   const endpointChangedWithEnv =
     isEditing &&
@@ -982,24 +1081,25 @@ export function ModelsModal({
       )}
       onSubmit={(event) => void handleSubmitModelForm(event)}
     >
+      {!editingSubscription && <>
       {/* Service link (if shared services exist) OR provider preset */}
       <div className={cn("cy-models-form-grid", isEditing && !services.length && "is-single")}>
         {!isEditing && !linkedService && (
           <label className="cy-field">
             <span className="cy-field-label">{t("models.formProvider")}</span>
-            <select
-              className="cy-select"
+            <CustomSelect
               value={provider}
               disabled={busy}
-              onChange={(event) => selectProvider(event.target.value)}
-            >
-              <option value="">{t("models.formProviderCustom")}</option>
-              {PROVIDER_PRESETS.map((preset) => (
-                <option key={preset.name} value={preset.name}>
-                  {preset.name}
-                </option>
-              ))}
-            </select>
+              ariaLabel={t("models.formProvider")}
+              options={[
+                { value: "", label: t("models.formProviderCustom") },
+                ...PROVIDER_PRESETS.map((preset) => ({
+                  value: preset.name,
+                  label: preset.name,
+                })),
+              ]}
+              onChange={(val) => selectProvider(val)}
+            />
           </label>
         )}
 
@@ -1008,38 +1108,44 @@ export function ModelsModal({
             <span className="cy-field-label">
               {bi("关联共享模型服务（选填）", "Linked Model Service (optional)")}
             </span>
-            <select
-              className="cy-select"
+            <CustomSelect
               value={draft.service_id}
               disabled={busy}
-              onChange={(event) => handleSelectLinkedService(event.target.value)}
-            >
-              <option value="">
-                {bi("独立端点配置（不绑定服务）", "Standalone endpoint (no shared service)")}
-              </option>
-              {services.map((svc) => (
-                <option key={svc.id} value={svc.id}>
-                  {`${svc.name} (${svc.url})`}
-                </option>
-              ))}
-            </select>
+              ariaLabel={bi("关联共享模型服务", "Linked Model Service")}
+              options={[
+                {
+                  value: "",
+                  label: bi(
+                    "独立端点配置（不绑定服务）",
+                    "Standalone endpoint (no shared service)"
+                  ),
+                },
+                ...services.map((svc) => ({
+                  value: svc.id,
+                  label: `${svc.name} (${svc.url})`,
+                })),
+              ]}
+              onChange={(val) => handleSelectLinkedService(val)}
+            />
           </label>
         )}
 
         <label className="cy-field">
           <span className="cy-field-label">{t("models.formProtocol")}</span>
-          <select
-            className="cy-select"
+          <CustomSelect
             value={draft.wire}
             disabled={busy}
-            onChange={(event) => updateDraft("wire", event.target.value as V1Wire)}
-          >
-            <option value="responses">Responses</option>
-            <option value="chat_completions">Chat Completions</option>
-          </select>
+            ariaLabel={t("models.formProtocol")}
+            options={[
+              { value: "responses", label: "Responses" },
+              { value: "chat_completions", label: "Chat Completions" },
+            ]}
+            onChange={(val) => updateDraft("wire", val as V1Wire)}
+          />
         </label>
       </div>
 
+      </>}
       {/* Model ID + Display Name */}
       <div className="cy-models-form-grid">
         <label className="cy-field">
@@ -1051,7 +1157,7 @@ export function ModelsModal({
             maxLength={240}
             placeholder="gpt-5 / claude-sonnet-4 / deepseek-chat"
             value={draft.model}
-            disabled={busy}
+            disabled={busy || editingSubscription}
             onChange={(event) => updateDraft("model", event.target.value)}
           />
         </label>
@@ -1070,6 +1176,7 @@ export function ModelsModal({
         </label>
       </div>
 
+      {!editingSubscription && <>
       {/* Endpoint URL & Credentials (hidden/inherited when bound to shared service) */}
       {linkedService ? (
         <div className="cy-v1-service-bound-note">
@@ -1081,7 +1188,7 @@ export function ModelsModal({
           {linkedService.encrypted_key && (
             <span className="cy-pill" data-tone="done">
               <IconKey size={11} />
-              <span>DPAPI</span>
+              <span>{bi("已存密钥", "Key saved")}</span>
             </span>
           )}
           {linkedService.api_key_env && (
@@ -1113,7 +1220,7 @@ export function ModelsModal({
                 {isEditing && editingHasEncryptedKey && !draft.clear_secret && (
                   <span className="cy-pill cy-credential-pill" data-tone="done">
                     <IconKey size={10} />
-                    <span>DPAPI</span>
+                    <span>{bi("已存密钥", "Key saved")}</span>
                   </span>
                 )}
               </span>
@@ -1126,7 +1233,7 @@ export function ModelsModal({
                   maxLength={4096}
                   placeholder={
                     isEditing && editingHasEncryptedKey
-                      ? bi("留空以保留已加密密钥", "Leave blank to keep stored key")
+                      ? bi("留空以保留已有密钥", "Leave blank to keep stored key")
                       : "sk-..."
                   }
                   value={draft.api_key}
@@ -1179,7 +1286,7 @@ export function ModelsModal({
                 }}
               />
               <span>
-                {bi("清除已存储的加密 API Key", "Clear stored encrypted API key")}
+                {bi("清除已保存的 API Key", "Clear saved API key")}
               </span>
             </label>
           )}
@@ -1197,8 +1304,8 @@ export function ModelsModal({
               <IconShield size={14} />
               <span>
                 {bi(
-                  "确认将现有环境变量凭据重新绑定到新的端点地址（rebind_credential）",
-                  "Confirm rebinding the same env credential to the new endpoint URL (rebind_credential)"
+                  "确认在新地址继续使用此环境变量",
+                  "Confirm reusing this env variable at the new URL"
                 )}
               </span>
             </label>
@@ -1314,6 +1421,7 @@ export function ModelsModal({
         </div>
       </div>
 
+      </>}
       <div className="cy-models-form-actions">
         {isEditing && editingId && (
           <button
@@ -1405,7 +1513,7 @@ export function ModelsModal({
             {editingServiceId && editingServiceHasKey && !serviceDraft.clear_secret && (
               <span className="cy-pill cy-credential-pill" data-tone="done">
                 <IconKey size={10} />
-                <span>DPAPI</span>
+                <span>{bi("已存密钥", "Key saved")}</span>
               </span>
             )}
           </span>
@@ -1418,7 +1526,7 @@ export function ModelsModal({
               maxLength={4096}
               placeholder={
                 editingServiceId && editingServiceHasKey
-                  ? bi("留空以保留已加密密钥", "Leave blank to keep stored key")
+                  ? bi("留空以保留已有密钥", "Leave blank to keep stored key")
                   : "sk-..."
               }
               value={serviceDraft.api_key}
@@ -1478,7 +1586,7 @@ export function ModelsModal({
             }}
           />
           <span>
-            {bi("清除已存储的加密 API Key", "Clear stored encrypted API key")}
+            {bi("清除已保存的 API Key", "Clear saved API key")}
           </span>
         </label>
       )}
@@ -1638,6 +1746,178 @@ export function ModelsModal({
             )
           ) : (
             <>
+              {/* 0. Native ChatGPT Subscription (OAuth Login, One-Click Codex Import & Live Quota) */}
+              <ChatgptSubscriptionCard
+                initialStatus={v1ChatgptAuth}
+                onUpdated={async () => {
+                  await fetchCatalog();
+                  await onV1UpdatedRef.current?.();
+                  await refreshConnectionsRef.current();
+                }}
+                onNotify={(msg, tone) =>
+                  onToast(msg, tone === "success" ? "done" : tone === "error" ? "error" : "info")
+                }
+              />
+
+              {/* 0b. Legacy custom-models.json Quick-Import (shown when no API models yet or previewing) */}
+              {(models.filter((m) => m.spec.auth !== "chatgpt").length === 0 || legacyPreview) && (
+                <section className="cy-models-card">
+                  <div className="cy-models-section-head">
+                    <div>
+                      <h3 className="cy-models-section-title">
+                        {bi(
+                          "从旧版 CodeY 导入自定义 API 模型",
+                          "Import Legacy CodeY Custom API Models"
+                        )}
+                      </h3>
+                      <p className="cy-models-section-desc">
+                        {bi(
+                          "导入旧版 CodeY 的 custom-models.json 模型配置。",
+                          "Import custom API models from a legacy custom-models.json file."
+                        )}
+                      </p>
+                    </div>
+                    {hasDesktopBridge() && (
+                      <button
+                        type="button"
+                        className="cy-btn cy-btn-sm"
+                        disabled={busy || legacyBusy}
+                        onClick={() => void handlePickLegacyModels()}
+                      >
+                        {legacyBusy ? (
+                          <IconRefresh size={13} className="cy-spin" />
+                        ) : (
+                          <IconDownload size={13} />
+                        )}
+                        <span>{t("v1.legacyPickModels")}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {hasDesktopBridge() && (
+                    <label className="cy-checkbox-row cy-legacy-creds-toggle">
+                      <input
+                        type="checkbox"
+                        checked={legacyIncludeCreds}
+                        disabled={legacyBusy}
+                        onChange={(event) =>
+                          handleToggleLegacyCreds(event.target.checked)
+                        }
+                      />
+                      <IconKey size={13} />
+                      <span>{t("v1.legacyIncludeCreds")}</span>
+                    </label>
+                  )}
+
+                  {legacyPreview && (
+                    <div className="cy-legacy-preview-box">
+                      <div className="cy-legacy-preview-head">
+                        <div className="cy-legacy-preview-meta">
+                          <span className="cy-legacy-preview-title">
+                            {t("v1.legacyPreviewTitle")}
+                          </span>
+                          <span
+                            className="cy-pill"
+                            data-tone={legacyPreview.committed ? "done" : "active"}
+                          >
+                            {legacyPreview.committed
+                              ? t("v1.legacyStatusImported")
+                              : "custom-models.json"}
+                          </span>
+                          <span className="cy-pill cy-tabular">
+                            {legacyPreview.response.entries.length}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          className="cy-icon-btn"
+                          aria-label={t("app.close")}
+                          onClick={() => setLegacyPreview(null)}
+                        >
+                          <IconX size={13} />
+                        </button>
+                      </div>
+                      <div
+                        className="cy-legacy-preview-path cy-mono"
+                        title={legacyPreview.file}
+                      >
+                        {legacyPreview.file}
+                      </div>
+                      {legacyPreview.response.entries.length > 0 && (
+                        <div className="cy-legacy-table-wrap">
+                          <table className="cy-legacy-table">
+                            <thead>
+                              <tr>
+                                <th>{bi("名称", "Name")}</th>
+                                <th>{bi("状态", "Status")}</th>
+                                <th>{bi("说明", "Detail")}</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {legacyPreview.response.entries.map((entry, idx) => {
+                                const norm = entry.status.trim().toLowerCase();
+                                const tone =
+                                  norm === "imported" || norm === "created" || norm === "updated"
+                                    ? "done"
+                                    : norm === "ready" || norm === "reused" || norm === "already_imported"
+                                      ? "active"
+                                      : norm === "requires_credential" ||
+                                          norm === "requires_configuration" ||
+                                          norm === "needs_configuration"
+                                        ? "warn"
+                                        : "idle";
+                                return (
+                                  <tr key={`${entry.name}-${idx}`}>
+                                    <td className="cy-legacy-cell-name cy-mono">
+                                      {entry.name}
+                                    </td>
+                                    <td>
+                                      <span className="cy-pill" data-tone={tone}>
+                                        {entry.status}
+                                      </span>
+                                    </td>
+                                    <td className="cy-legacy-cell-detail">
+                                      {entry.detail || "—"}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                      {!legacyPreview.committed && (
+                        <div className="cy-legacy-preview-footer">
+                          <button
+                            type="button"
+                            className="cy-btn cy-btn-ghost cy-btn-sm"
+                            disabled={legacyBusy}
+                            onClick={() => setLegacyPreview(null)}
+                          >
+                            {t("app.cancel")}
+                          </button>
+                          <button
+                            type="button"
+                            className="cy-btn cy-btn-primary cy-btn-sm"
+                            disabled={
+                              legacyBusy || legacyPreview.response.entries.length === 0
+                            }
+                            onClick={() => void handleCommitLegacyModels()}
+                          >
+                            {legacyBusy ? (
+                              <IconRefresh size={12} className="cy-spin" />
+                            ) : (
+                              <IconCheck size={12} />
+                            )}
+                            <span>{t("v1.legacyCommitBtn")}</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              )}
+
               {/* 1. Shared Model Services Card */}
               {servicesSupported && (
                 <section
@@ -1710,7 +1990,7 @@ export function ModelsModal({
                                   {svc.encrypted_key && (
                                     <span className="cy-pill" data-tone="done">
                                       <IconKey size={10} />
-                                      <span>DPAPI</span>
+                                      <span>{bi("已存密钥", "Key saved")}</span>
                                     </span>
                                   )}
                                   {svc.api_key_env && (
@@ -1817,15 +2097,16 @@ export function ModelsModal({
                                     )}
                                   </div>
 
-                                  <select
-                                    className="cy-select cy-discover-wire-select"
-                                    aria-label={t("models.formProtocol")}
+                                  <CustomSelect
+                                    className="cy-discover-wire-select"
+                                    ariaLabel={t("models.formProtocol")}
                                     value={discoverWire}
-                                    onChange={(e) => setDiscoverWire(e.target.value as V1Wire)}
-                                  >
-                                    <option value="chat_completions">Chat Completions</option>
-                                    <option value="responses">Responses</option>
-                                  </select>
+                                    options={[
+                                      { value: "chat_completions", label: "Chat Completions" },
+                                      { value: "responses", label: "Responses" },
+                                    ]}
+                                    onChange={(val) => setDiscoverWire(val as V1Wire)}
+                                  />
 
                                   <button
                                     type="button"
@@ -1916,31 +2197,34 @@ export function ModelsModal({
                   )}
                 </div>
 
-                <select
-                  className="cy-select"
+                <CustomSelect
                   value={summaryModelValue}
                   disabled={busy}
-                  aria-label={t("models.summarySectionTitle")}
-                  aria-describedby="cy-summary-model-description"
-                  onChange={(event) =>
+                  ariaLabel={t("models.summarySectionTitle")}
+                  ariaDescribedBy="cy-summary-model-description"
+                  options={[
+                    { value: "", label: t("models.summaryAuto") },
+                    ...(summaryMissingModel
+                      ? [
+                          {
+                            value: summaryModelValue,
+                            label: t("models.unavailableModel", { id: summaryModelValue }),
+                            disabled: true,
+                          },
+                        ]
+                      : []),
+                    ...models.map((entry) => ({
+                      value: entry.id,
+                      label: `${entry.spec.name} (${entry.spec.model})`,
+                    })),
+                  ]}
+                  onChange={(val) =>
                     void handleUpdateSummarySettings({
-                      model_id: event.target.value || null,
+                      model_id: val || null,
                       automatic: summary.automatic,
                     })
                   }
-                >
-                  <option value="">{t("models.summaryAuto")}</option>
-                  {summaryMissingModel && (
-                    <option value={summaryModelValue} disabled>
-                      {t("models.unavailableModel", { id: summaryModelValue })}
-                    </option>
-                  )}
-                  {models.map((entry) => (
-                    <option key={entry.id} value={entry.id}>
-                      {`${entry.spec.name} (${entry.spec.model})`}
-                    </option>
-                  ))}
-                </select>
+                />
 
                 <div className="cy-summary-auto-row">
                   <span className="cy-summary-auto-label">
@@ -1980,15 +2264,28 @@ export function ModelsModal({
                   </div>
 
                   {!adding && !editingId && (
-                    <button
-                      type="button"
-                      className="cy-btn cy-btn-primary cy-btn-sm"
-                      disabled={busy}
-                      onClick={startAddingModel}
-                    >
-                      <IconPlus size={13} />
-                      <span>{t("models.addApiButton")}</span>
-                    </button>
+                    <div className="cy-page-card-actions">
+                      {hasDesktopBridge() && models.length > 0 && (
+                        <button
+                          type="button"
+                          className="cy-btn cy-btn-sm"
+                          disabled={busy || legacyBusy}
+                          onClick={() => void handlePickLegacyModels()}
+                        >
+                          <IconDownload size={13} />
+                          <span>{t("v1.legacyPickModels")}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="cy-btn cy-btn-primary cy-btn-sm"
+                        disabled={busy}
+                        onClick={startAddingModel}
+                      >
+                        <IconPlus size={13} />
+                        <span>{t("models.addApiButton")}</span>
+                      </button>
+                    </div>
                   )}
                 </div>
 
@@ -2036,6 +2333,12 @@ export function ModelsModal({
                                 <span className="cy-pill cy-protocol-pill">
                                   {protocolLabel}
                                 </span>
+                                {model.spec.auth === "chatgpt" && (
+                                  <span className="cy-pill" data-tone="done">
+                                    <IconSparkles size={10} />
+                                    <span>{t("models.sourceChatgpt")}</span>
+                                  </span>
+                                )}
                                 {linkedSvc && (
                                   <span className="cy-pill" data-tone="active">
                                     <IconPlug size={10} />
@@ -2045,7 +2348,7 @@ export function ModelsModal({
                                 {!linkedSvc && model.encrypted_key && (
                                   <span className="cy-pill" data-tone="done">
                                     <IconKey size={10} />
-                                    <span>DPAPI</span>
+                                    <span>{bi("已存密钥", "Key saved")}</span>
                                   </span>
                                 )}
                                 {!linkedSvc && model.spec.api_key_env && (

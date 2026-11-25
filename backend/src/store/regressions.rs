@@ -118,7 +118,11 @@ async fn ready_dependency_cannot_displace_suspended_chat_owner() -> Result<()> {
     assert!(matches!(receipt.item,Item::User{text,..} if text=="accepted but cancelled"));
     assert!(receipt.message_seq.is_none());
     let listing = store
-        .find_chats(None, "accepted but cancelled", false, 10, None, None)
+        .find_chats(super::ChatFilter {
+            search: "accepted but cancelled",
+            limit: Some(10),
+            ..Default::default()
+        })
         .await?;
     assert_eq!(
         listing.rows[0].run_state.as_deref(),

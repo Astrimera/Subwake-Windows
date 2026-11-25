@@ -1,6 +1,8 @@
 pub mod capabilities;
 mod chat;
+pub mod chatgpt;
 mod model_config;
+pub mod preferences;
 pub mod registry;
 mod requests;
 mod responses;
@@ -9,9 +11,10 @@ pub mod services;
 pub mod stream;
 
 use crate::error::{Fault, Result};
+use crate::store::Store;
 use crate::types::{Call, Item, digest};
 use futures::StreamExt;
-use registry::{Model, Wire};
+use registry::{Model, ModelAuth, Wire};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -35,6 +38,13 @@ pub struct ContextFile {
 pub struct RegistryReply {
     pub model: Model,
     pub secret: Option<String>,
+    pub chatgpt: Option<chatgpt::ChatgptAccess>,
+}
+
+impl RegistryReply {
+    pub fn is_chatgpt(&self) -> bool {
+        self.model.spec.auth == ModelAuth::Chatgpt
+    }
 }
 
 #[derive(Default)]
@@ -48,6 +58,7 @@ pub struct Reply {
 
 pub struct Prompt<'a> {
     pub effort: Option<&'a str>,
+    pub service_tier: Option<&'a str>,
     pub instructions: &'a str,
     pub history: &'a [Item],
     pub files: &'a HashMap<String, ContextFile>,
@@ -67,6 +78,20 @@ pub async fn generate<F, Fut>(
     client: &reqwest::Client,
     selected: &RegistryReply,
     prompt: Prompt<'_>,
+    text: F,
+) -> Result<Reply>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    generate_with_store(client, None, selected, prompt, text).await
+}
+
+pub async fn generate_with_store<F, Fut>(
+    client: &reqwest::Client,
+    store: Option<&Store>,
+    selected: &RegistryReply,
+    prompt: Prompt<'_>,
     mut text: F,
 ) -> Result<Reply>
 where
@@ -75,6 +100,7 @@ where
 {
     let endpoint = selected.model.spec.endpoint()?;
     let wire = selected.model.spec.wire;
+    let is_chatgpt = selected.is_chatgpt();
     let binding = digest(
         format!(
             "{}\0{}\0{}\0{}\0{}",
@@ -90,6 +116,7 @@ where
         selected,
         &binding,
         prompt.effort,
+        prompt.service_tier,
         prompt.instructions,
         prompt.history,
         prompt.files,
@@ -98,16 +125,47 @@ where
     if serde_json::to_vec(&request)?.len() > 28 * 1024 * 1024 {
         return Err(Fault::invalid("model input exceeds CodeY transport limit"));
     }
+    let mut active_chatgpt = selected.chatgpt.clone();
+    let mut refreshed_on_401 = false;
     let mut response = None;
     for attempt in 0..3u32 {
         let mut call = client.post(endpoint.clone()).json(&request);
-        if let Some(key) = &selected.secret {
+        if is_chatgpt {
+            let access = active_chatgpt.as_ref().ok_or_else(|| {
+                Fault::invalid(
+                    "ChatGPT subscription is not connected; sign in or import from Codex",
+                )
+            })?;
+            call = chatgpt::apply_chatgpt_headers(call, access, true);
+        } else if let Some(key) = &selected.secret {
             call = call.bearer_auth(key);
         }
         match call.send().await {
             Ok(result) if result.status().is_success() => {
+                if is_chatgpt && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
+                {
+                    store
+                        .record_chatgpt_header_quota(&access.row_id, result.headers())
+                        .await;
+                }
                 response = Some(result);
                 break;
+            }
+            Ok(result)
+                if is_chatgpt
+                    && result.status().as_u16() == 401
+                    && !refreshed_on_401
+                    && store.is_some() =>
+            {
+                refreshed_on_401 = true;
+                if let Some(store) = store {
+                    active_chatgpt = Some(
+                        store
+                            .chatgpt_access_token(client, active_chatgpt.as_ref())
+                            .await?,
+                    );
+                    continue;
+                }
             }
             Ok(result)
                 if !(result.status().is_server_error() || result.status().as_u16() == 429)
@@ -125,11 +183,14 @@ where
         }
     }
     let response = response.ok_or_else(|| Fault::upstream("model service is unavailable"))?;
-    let streamed = response
+    let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(|mime| mime.starts_with("text/event-stream"));
+        .map(str::trim)
+        .unwrap_or("");
+    let streamed =
+        content_type.starts_with("text/event-stream") || (is_chatgpt && content_type.is_empty());
     let mut reply = if streamed {
         let mut frames = Box::pin(stream::frames(response));
         let mut responses = responses::ResponseEvents::default();

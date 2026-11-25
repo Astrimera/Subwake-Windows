@@ -28,6 +28,7 @@ const {
   trackWindowState,
 } = require("./windowState.cjs");
 const {
+  desktopRoot,
   requestBackend,
   abortRequest,
   abortAllRequests,
@@ -39,12 +40,7 @@ const {
   startEventStream,
   stopEventStream,
 } = require("./coordinatorClient.cjs");
-const {
-  ALLOWED_NATIVE_RPC_METHODS,
-  nativeAppServerClient,
-  parseAgentRoleToml,
-  desktopRoot,
-} = require("./nativeAppServerClient.cjs");
+const { parseAgentRoleToml } = require("./nativeAppServerClient.cjs");
 const {
   getGitStatus,
   getGitDiff,
@@ -1049,7 +1045,8 @@ function getAutomationsManager() {
   if (!automationsManager) {
     automationsManager = new AutomationsManager({
       storagePath: path.join(app.getPath("userData"), "automations.json"),
-      nativeClient: nativeAppServerClient,
+      v1Request,
+      ensureBackend,
       validateCwd: assertSafeLocalPathString,
       onUpdate: (items) => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -1070,50 +1067,14 @@ function getAccountsManager() {
       authFilePath: path.join(getCodexHomeDir(), "auth.json"),
       safeStorage,
       requestBackend,
-      syncConnectionsAndNative: async (state, options = {}) => {
-        const freshState =
-          state && typeof state === "object"
-            ? state
-            : await requestBackend("/api/model-connections", undefined, {
-                timeout: 5000,
-                target: "coordinator",
-              }).catch(() => null);
-        if (freshState) {
-          await syncNativeClientWithConnections(freshState, {
-            forceRestartIfRunning: Boolean(options.forceRestartIfRunning),
-          }).catch(() => {});
-          notifyModelConnectionsUpdated(freshState);
+      syncConnectionsAndNative: async (state) => {
+        if (state && typeof state === "object") {
+          return state;
         }
-        return freshState;
+        return null;
       },
-      readNativeAccount: async () => {
-        if (nativeAppServerClient.getStatus().state !== "ready") {
-          return null;
-        }
-        try {
-          return await nativeAppServerClient.request(
-            "account/read",
-            { refreshToken: false },
-            { timeout: 4000 }
-          );
-        } catch {
-          return null;
-        }
-      },
-      readNativeRateLimits: async () => {
-        if (nativeAppServerClient.getStatus().state !== "ready") {
-          return null;
-        }
-        try {
-          return await nativeAppServerClient.request(
-            "account/rateLimits/read",
-            {},
-            { timeout: 4000 }
-          );
-        } catch {
-          return null;
-        }
-      },
+      readNativeAccount: async () => null,
+      readNativeRateLimits: async () => null,
       openExternal: (u) => shell.openExternal(u),
       onUpdate: (state) => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -1181,7 +1142,7 @@ async function readCodexConfigFile() {
     lstat = await fs.promises.lstat(configPath);
   } catch (err) {
     if (err && err.code === "ENOENT") {
-      return { path: configPath, exists: false, content: "" };
+      return { path: configPath, exists: false, content: "", revision: "missing" };
     }
     throw err;
   }
@@ -1203,10 +1164,24 @@ async function readCodexConfigFile() {
   }
 
   const content = await fs.promises.readFile(configPath, "utf8");
-  return { path: configPath, exists: true, content };
+  return { path: configPath, exists: true, content, revision: configRevision(content) };
 }
 
-async function saveCodexConfigFile(content) {
+function configRevision(content) {
+  return crypto.createHash("sha256").update(content, "utf8").digest("hex");
+}
+
+let configWriteQueue = Promise.resolve();
+function saveCodexConfigFile(content, expectedRevision) {
+  const saved = configWriteQueue.then(() => writeCodexConfig(content, expectedRevision));
+  configWriteQueue = saved.catch(() => {});
+  return saved;
+}
+
+async function writeCodexConfig(content, expectedRevision) {
+  if (typeof expectedRevision !== "string" || !expectedRevision) {
+    throw new Error("Reload the configuration before saving");
+  }
   if (typeof content !== "string") {
     throw new Error("Codex config content must be a UTF-8 string");
   }
@@ -1238,17 +1213,22 @@ async function saveCodexConfigFile(content) {
   const realDir = await fs.promises.realpath(configDir);
   assertSafeLocalPathString(realDir);
   const targetPath = path.join(realDir, "config.toml");
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-
-  await fs.promises.writeFile(tmpPath, content, "utf8");
+  const tmpPath = `${targetPath}.${crypto.randomUUID()}.tmp`;
   try {
-    await fs.promises.rename(tmpPath, targetPath);
-  } catch {
-    await fs.promises.writeFile(targetPath, content, "utf8");
+    await fs.promises.writeFile(tmpPath, content, { encoding: "utf8", flag: "wx", mode: 0o600 });
+    const latest = await readCodexConfigFile();
+    if (latest.revision !== expectedRevision) {
+      throw new Error("Configuration changed on disk. Reload before saving.");
+    }
+    if (latest.exists) {
+      await fs.promises.rename(tmpPath, targetPath);
+    } else {
+      await fs.promises.link(tmpPath, targetPath);
+    }
+  } finally {
     await fs.promises.unlink(tmpPath).catch(() => {});
   }
-
-  return { ok: true, path: configPath };
+  return { ok: true, path: configPath, revision: configRevision(content) };
 }
 
 function getCodexGlobalStatePath() {
@@ -1680,55 +1660,12 @@ async function deleteAgentRole(targetPath) {
   return { ok: true };
 }
 
-async function syncNativeClientWithConnections(state, options = {}) {
-  if (!state || typeof state !== "object") return;
-  const forceRestartIfRunning = Boolean(options.forceRestartIfRunning);
-  const status = nativeAppServerClient.getStatus();
-  const isRunning = status.state === "ready" || status.state === "starting";
-  const prevConfig = nativeAppServerClient.getActiveLaunchConfig();
-  const nextConfig = nativeAppServerClient.setLaunchConnections(state);
-
-  if (!isRunning) {
-    return;
-  }
-
-  let shouldRestart = forceRestartIfRunning;
-  if (!shouldRestart && prevConfig) {
-    const models = Array.isArray(state.models) ? state.models : [];
-    const activeEntryStillExists =
-      typeof prevConfig.entryModel === "string" &&
-      models.some(
-        (m) => m && typeof m.id === "string" && m.id === prevConfig.entryModel
-      );
-    if (
-      prevConfig.apiOnly !== nextConfig.apiOnly ||
-      prevConfig.unconfigured !== nextConfig.unconfigured ||
-      (prevConfig.apiOnly && nextConfig.apiOnly && !activeEntryStillExists)
-    ) {
-      shouldRestart = true;
-    }
-  }
-
-  if (shouldRestart) {
-    await nativeAppServerClient.restart();
-  }
+async function syncNativeClientWithConnections(_state, _options = {}) {
+  // Removed in CodeY v0.3.0: CodeY desktop no longer launches or syncs a Codex app-server.
 }
 
-function notifyModelConnectionsUpdated(state) {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send("codey:native-event", {
-    kind: "notification",
-    method: "account/updated",
-    params: {
-      chatgpt: Boolean(state?.chatgpt),
-      openai: Boolean(state?.openai),
-      ready: Boolean(
-        state?.openai ||
-          state?.chatgpt ||
-          (Array.isArray(state?.models) && state.models.length > 0)
-      ),
-    },
-  });
+function notifyModelConnectionsUpdated(_state) {
+  // Removed in CodeY v0.3.0: model updates arrive via Rust v1 SSE events.
 }
 
 function watchChatgptLogin(expectedLoginId) {
@@ -1796,13 +1733,6 @@ async function handleModelConnections(body, requestId, timeout) {
   });
   if (state && state.chatgpt) {
     clearLoginState();
-  }
-  if (body && typeof body === "object" && body.apply === true) {
-    await syncNativeClientWithConnections(state, {
-      forceRestartIfRunning: false,
-    }).catch(() => {});
-  } else if (nativeAppServerClient.getStatus().state === "stopped") {
-    nativeAppServerClient.setLaunchConnections(state);
   }
   const models = Array.isArray(state?.models) ? state.models : [];
   const ready = Boolean(state?.openai || state?.chatgpt || models.length > 0);
@@ -2082,8 +2012,8 @@ function installApplicationMenu() {
         },
         { type: "separator" },
         {
-          label: "Native Codex",
-          click: () => emitMenuCommand("open-codex"),
+          label: "Quick Chat",
+          click: () => emitMenuCommand("open-quick"),
         },
         {
           label: "Skills",
@@ -2280,11 +2210,42 @@ function registerIpcHandlers() {
     };
   });
 
-  ipcMain.handle("codey:pick-files", async (event) => {
+  ipcMain.handle("codey:pick-files", async (event, options) => {
     assertTrustedSender(event);
-    const result = await dialog.showOpenDialog(mainWindow, {
+    /** @type {import("electron").OpenDialogOptions} */
+    const dialogOptions = {
       properties: ["openFile", "multiSelections"],
-    });
+    };
+    if (options && typeof options === "object") {
+      if (typeof options.title === "string" && options.title.trim().length > 0) {
+        dialogOptions.title = options.title.trim().slice(0, 120);
+      }
+      if (Array.isArray(options.filters)) {
+        const cleanFilters = [];
+        for (const item of options.filters.slice(0, 20)) {
+          if (!item || typeof item !== "object") continue;
+          const name =
+            typeof item.name === "string" && item.name.trim().length > 0
+              ? item.name.trim().slice(0, 80)
+              : "Files";
+          const extensions = Array.isArray(item.extensions)
+            ? item.extensions
+                .filter(
+                  (ext) =>
+                    typeof ext === "string" && /^[a-zA-Z0-9*]{1,16}$/.test(ext)
+                )
+                .slice(0, 32)
+            : [];
+          if (extensions.length > 0) {
+            cleanFilters.push({ name, extensions });
+          }
+        }
+        if (cleanFilters.length > 0) {
+          dialogOptions.filters = cleanFilters;
+        }
+      }
+    }
+    const result = await dialog.showOpenDialog(mainWindow, dialogOptions);
     if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
       return { canceled: true, files: [] };
     }
@@ -2374,104 +2335,6 @@ function registerIpcHandlers() {
     assertTrustedSender(event);
     return ensureBackend();
   });
-
-  ipcMain.handle("codey:native-rpc", async (event, req) => {
-    assertTrustedSender(event);
-    if (!req || typeof req !== "object" || typeof req.method !== "string") {
-      throw new Error("Invalid native RPC request");
-    }
-
-    const method = req.method;
-    if (!ALLOWED_NATIVE_RPC_METHODS.has(method)) {
-      throw new Error(`Unsupported native RPC method: ${method}`);
-    }
-
-    const params = req.params;
-    if (method === "fs/readFile") {
-      await assertSafeNativeReadFileParams(params);
-    }
-
-    const opts =
-      req.options && typeof req.options === "object" ? req.options : {};
-    const timeout =
-      typeof opts.timeout === "number" &&
-      Number.isFinite(opts.timeout) &&
-      opts.timeout > 0
-        ? opts.timeout
-        : undefined;
-
-    const result = await nativeAppServerClient.request(method, params, {
-      timeout,
-    });
-
-    if (
-      method === "mcpServer/oauth/login" &&
-      result &&
-      typeof result === "object" &&
-      typeof result.authorizationUrl === "string" &&
-      result.authorizationUrl.length > 0
-    ) {
-      let parsed;
-      try {
-        parsed = new URL(result.authorizationUrl);
-      } catch {
-        throw new Error("Invalid MCP OAuth authorization URL");
-      }
-      if (
-        parsed.protocol !== "https:" ||
-        parsed.username !== "" ||
-        parsed.password !== ""
-      ) {
-        throw new Error("Refused untrusted MCP OAuth authorization URL");
-      }
-      return {
-        ...result,
-        authorizationUrl: parsed.href,
-      };
-    }
-
-    return result;
-  });
-
-  ipcMain.handle("codey:native-respond", async (event, payload) => {
-    assertTrustedSender(event);
-    if (!payload || typeof payload !== "object") {
-      throw new Error("Invalid native RPC response payload");
-    }
-    const { requestId, result, error } = payload;
-    if (typeof requestId !== "string" && typeof requestId !== "number") {
-      throw new Error("Invalid native RPC requestId");
-    }
-    const cleanError =
-      error && typeof error === "object"
-        ? {
-            code: typeof error.code === "number" ? error.code : -32000,
-            message:
-              typeof error.message === "string"
-                ? error.message
-                : "Request rejected",
-          }
-        : undefined;
-    return nativeAppServerClient.respond(requestId, result, cleanError);
-  });
-
-  ipcMain.handle("codey:native-status", async (event) => {
-    assertTrustedSender(event);
-    return nativeAppServerClient.getStatus();
-  });
-
-  ipcMain.handle("codey:native-restart", async (event) => {
-    assertTrustedSender(event);
-    return nativeAppServerClient.restart({ refreshConnections: true });
-  });
-
-  if (!nativeEventsWired) {
-    nativeEventsWired = true;
-    nativeAppServerClient.onEvent((payload) => {
-      if (!mainWindow || mainWindow.isDestroyed()) return;
-      mainWindow.webContents.send("codey:native-event", payload);
-    });
-  }
 
   ipcMain.handle("codey:list-agent-roles", async (event, projectCwd) => {
     assertTrustedSender(event);
@@ -2602,14 +2465,9 @@ function registerIpcHandlers() {
     return readCodexConfigFile();
   });
 
-  ipcMain.handle("codey:save-codex-config", async (event, content) => {
+  ipcMain.handle("codey:save-codex-config", async (event, content, revision) => {
     assertTrustedSender(event);
-    return saveCodexConfigFile(content);
-  });
-
-  ipcMain.handle("codey:read-codex-sidebar-state", async (event) => {
-    assertTrustedSender(event);
-    return readCodexSidebarStateFile();
+    return saveCodexConfigFile(content, revision);
   });
 
   ipcMain.handle("codey:open-in-app", async (event, payload) => {
@@ -2792,6 +2650,11 @@ function registerIpcHandlers() {
   ipcMain.handle("codey:v1-mcp-oauth-start", async (event, serverId) => {
     assertTrustedSender(event);
     return handleV1McpOAuthStart(serverId);
+  });
+
+  ipcMain.handle("codey:v1-chatgpt-login-start", async (event) => {
+    assertTrustedSender(event);
+    return handleV1ChatgptLoginStart();
   });
 
   ipcMain.handle("codey:pick-single-file", async (event, options) => {
@@ -2985,6 +2848,41 @@ async function handleV1McpOAuthStart(serverId) {
   return {
     ok: true,
     ...(typeof res.expires_at === "number" ? { expires_at: res.expires_at } : {}),
+  };
+}
+
+async function handleV1ChatgptLoginStart() {
+  const res = await v1Request("POST", "/auth/chatgpt/login/start", {});
+  const rawUrl =
+    res && typeof res === "object" && typeof res.authorization_url === "string"
+      ? res.authorization_url
+      : "";
+  if (!rawUrl || rawUrl.length > 8192) {
+    throw new Error("Invalid ChatGPT OAuth authorization URL");
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("Invalid ChatGPT OAuth authorization URL");
+  }
+
+  const isOfficialOpenAI =
+    parsed.protocol === "https:" &&
+    parsed.hostname === "auth.openai.com" &&
+    parsed.port === "";
+  if (!isOfficialOpenAI || parsed.username !== "" || parsed.password !== "") {
+    throw new Error("Refused to open untrusted ChatGPT authorization URL");
+  }
+
+  await shell.openExternal(parsed.href);
+  return {
+    ok: true,
+    ...(typeof res.expires_at === "number" ? { expires_at: res.expires_at } : {}),
+    ...(typeof res.callback_port === "number"
+      ? { callback_port: res.callback_port }
+      : {}),
   };
 }
 
@@ -3279,7 +3177,6 @@ if (!gotSingleInstanceLock) {
       tray.destroy();
       tray = null;
     }
-    void nativeAppServerClient.shutdown();
     if (!backendShutdownDone) {
       event.preventDefault();
       if (!backendShutdownInFlight) {
