@@ -4958,6 +4958,16 @@ export function SettingsPage({
       { value: "dark", label: t("app.themeDark"), icon: <IconMoon size={13} /> },
       { value: "light", label: t("app.themeLight"), icon: <IconSun size={13} /> },
       {
+        value: "prism",
+        label: t("app.themePrism"),
+        icon: <IconSparkles size={13} className="cy-prism-accent-icon" />,
+      },
+      {
+        value: "prism-light",
+        label: t("app.themePrismLight"),
+        icon: <IconSparkles size={13} className="cy-prism-light-accent-icon" />,
+      },
+      {
         value: "system",
         label: t("app.themeSystem"),
         icon: <IconSliders size={13} />,
@@ -5062,7 +5072,11 @@ export function SettingsPage({
                         "cy-theme-preview",
                         opt.value === "dark"
                           ? "cy-theme-preview-dark"
-                          : "cy-theme-preview-light"
+                          : opt.value === "prism"
+                            ? "cy-theme-preview-prism"
+                            : opt.value === "prism-light"
+                              ? "cy-theme-preview-prism-light"
+                              : "cy-theme-preview-light"
                       )}
                     >
                       <div className="cy-theme-preview-sidebar">

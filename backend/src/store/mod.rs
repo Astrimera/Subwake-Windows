@@ -6,7 +6,7 @@ mod inputs;
 mod migrate;
 pub(crate) mod paging;
 mod permissions;
-mod project_lookup;
+mod projects;
 mod recovery;
 #[cfg(test)]
 mod regressions;

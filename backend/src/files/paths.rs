@@ -3,6 +3,22 @@ use crate::store::Store;
 use crate::types::Chat;
 use std::path::{Path, PathBuf};
 
+pub(crate) fn absolute_directory(raw: &str) -> Result<PathBuf> {
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(Fault::invalid("use an absolute directory path"));
+    }
+    let path =
+        dunce::canonicalize(path).map_err(|_| Fault::invalid("directory cannot be opened"))?;
+    if !path.is_dir() {
+        return Err(Fault::invalid("path must be an existing directory"));
+    }
+    if path.to_str().is_none() {
+        return Err(Fault::invalid("directory path must be Unicode"));
+    }
+    Ok(path)
+}
+
 pub fn relative(input: &str) -> Result<String> {
     let normalized = input.replace('\\', "/");
     let bad = normalized.is_empty()

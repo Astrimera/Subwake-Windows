@@ -160,8 +160,7 @@ impl Store {
             super::effects::assert_active(&mut tx, run).await?;
         }
         if let Some(reference) = &spec.project_id {
-            spec.project_id =
-                Some(super::project_lookup::resolve_project_id(&mut tx, reference).await?);
+            spec.project_id = Some(super::projects::resolve_project_id(&mut tx, reference).await?);
         }
         let project = spec.project_id.clone().or(parent.project_id.clone());
         let target = if let Some(id) = &spec.target_chat_id {

@@ -293,6 +293,22 @@ export function CommandPalette({
         run: () => onChangeTheme("light"),
       },
       {
+        id: "app:theme-prism",
+        group: "appearance",
+        label: t("command.switchPrism"),
+        keywords: "theme prism aurora dark colorful rainbow iridescent 炫彩 极光 深色 彩色 渐变 主题 外观",
+        icon: <IconSparkles size={15} className="cy-prism-accent-icon" />,
+        run: () => onChangeTheme("prism"),
+      },
+      {
+        id: "app:theme-prism-light",
+        group: "appearance",
+        label: t("command.switchPrismLight"),
+        keywords: "theme prism opal light pastel colorful rainbow iridescent 浅色 炫彩 流光 亮色 彩色 渐变 主题 外观",
+        icon: <IconSparkles size={15} className="cy-prism-light-accent-icon" />,
+        run: () => onChangeTheme("prism-light"),
+      },
+      {
         id: "app:theme-system",
         group: "appearance",
         label: t("app.themeSystem"),

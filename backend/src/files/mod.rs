@@ -2,6 +2,7 @@ mod blobs;
 mod context;
 mod guard;
 pub mod paths;
+pub(crate) mod project_folders;
 mod svg;
 pub(crate) mod tree;
 pub mod workspace;

@@ -138,3 +138,155 @@ fn answer(body: &Value) -> Answer {
         other => panic!("unexpected coordinator request: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn coordinator_selects_and_registers_a_folder_then_dispatches() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let selected = temp.path().join("workspaces").join("演示项目");
+    let other = temp.path().join("演示项目存档");
+    let data = temp.path().join("data");
+    tokio::fs::create_dir_all(&selected).await?;
+    tokio::fs::create_dir(&other).await?;
+    tokio::fs::write(selected.join("fixture.txt"), "project registration fixture").await?;
+    let canonical = dunce::canonicalize(selected)?;
+    let provider = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post({
+            let parent = temp.path().to_path_buf();
+            let canonical = canonical.clone();
+            let other = other.clone();
+            let data = data.clone();
+            move |Json(body): Json<Value>| {
+                let parent = parent.clone();
+                let canonical = canonical.clone();
+                let other = other.clone();
+                let data = data.clone();
+                async move {
+                    chat_sse(registration_answer(
+                        &body, &parent, &canonical, &other, &data,
+                    ))
+                }
+            }
+        }),
+    ))
+    .await?;
+    let backend = Backend::start(&data, &temp.path().join("unused")).await?;
+    backend
+        .add_model(&provider.url, "fixture", "chat_completions")
+        .await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let run = backend
+        .post(
+            "/chats/top/runs",
+            json!({"request_id":"register-folder","input":{
+                "text":"找到演示项目，把它登记为项目，然后派个代理核对 fixture.txt。"
+            }}),
+        )
+        .await?;
+    let end = backend
+        .poll(&format!("/runs/{}", id(&run)), |value| {
+            value["state"] == "failed" || value["state"] == "succeeded"
+        })
+        .await?;
+    assert_eq!(end["state"], "succeeded", "{end}");
+    let projects = backend.get("/projects").await?;
+    assert_eq!(array(&projects["projects"]).len(), 1);
+    let project = &projects["projects"][0];
+    assert_eq!(project["root"], json!(canonical));
+    assert_eq!(project["title"], "演示项目");
+    let tasks = backend.get("/tasks?chat_id=top").await?;
+    assert_eq!(tasks["tasks"][0]["spec"]["project_id"], id(project));
+    assert_eq!(tasks["tasks"][0]["result_excerpt"], WORKER_REPLY);
+    assert!(array(&backend.get("/approvals?pending_only=false").await?["approvals"]).is_empty());
+    backend.stop().await?;
+    Ok(())
+}
+
+fn registration_answer(
+    body: &Value,
+    parent: &std::path::Path,
+    canonical: &std::path::Path,
+    other: &std::path::Path,
+    storage: &std::path::Path,
+) -> Answer {
+    let messages = array(&body["messages"]);
+    let instructions = messages[0]["content"].as_str().unwrap();
+    let tools = array(&body["tools"]);
+    let available = |name: &str| tools.iter().any(|tool| tool["function"]["name"] == name);
+    let last_tool = last_chat_tool(body);
+    if instructions.contains("execution worker") {
+        assert!(!available("create_project") && !available("find_project_folders"));
+        return match last_tool {
+            None => call("forbidden", "create_project", json!({"root":other})),
+            Some(("forbidden", result)) => {
+                assert_eq!(result["ok"], false);
+                call("read", "read_file", json!({"path":"fixture.txt"}))
+            }
+            Some(("read", result)) => {
+                assert_eq!(
+                    result["lines"][0], "project registration fixture",
+                    "{result}"
+                );
+                Answer::Text(WORKER_REPLY)
+            }
+            other => panic!("unexpected worker request: {other:?}"),
+        };
+    }
+    assert!(instructions.contains("Global Coordinator"));
+    assert!(available("create_project") && available("find_project_folders"));
+    if messages.last().unwrap()["role"] == "user" {
+        if messages.last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains(WORKER_REPLY)
+        {
+            return Answer::Text("项目已登记，执行代理已核对文件。");
+        }
+        return call(
+            "find-folder",
+            "find_project_folders",
+            json!({"query":"演示项目","within":parent}),
+        );
+    }
+    match last_tool {
+        Some(("find-folder", result)) => {
+            assert_eq!(array(&result["folders"]).len(), 2, "{result}");
+            assert_eq!(result["folders"][0]["path"], json!(canonical));
+            call(
+                "invalid-directory",
+                "create_project",
+                json!({"root":storage}),
+            )
+        }
+        Some(("invalid-directory", result)) => {
+            assert_eq!(result["ok"], false);
+            call("register", "create_project", json!({"root":canonical}))
+        }
+        Some(("register", result)) => {
+            assert_eq!(result["created"], true, "{result}");
+            assert_eq!(result["project"]["title"], "演示项目");
+            call(
+                "repeat",
+                "create_project",
+                json!({"root":canonical.join("."),"title":"Would rename"}),
+            )
+        }
+        Some(("repeat", result)) => {
+            assert_eq!(result["created"], false, "{result}");
+            assert_eq!(result["project"]["title"], "演示项目");
+            call(
+                "spawn",
+                "spawn_agent",
+                json!({"title":"Read fixture","brief":"Read fixture.txt",
+                "project_id":id(&result["project"])}),
+            )
+        }
+        Some(("spawn", result)) => {
+            assert_eq!(result["ok"], true, "{result}");
+            Answer::Text("已派工。")
+        }
+        other => panic!("unexpected coordinator request: {other:?}"),
+    }
+}

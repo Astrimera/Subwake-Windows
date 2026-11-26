@@ -112,6 +112,7 @@ async fn capabilities() -> Json<Value> {
         "plugin_import",
         "project_instructions",
         "project_search",
+        "coordinator_project_registration",
         "project_skills",
         "agent_roles",
         "global_permissions",

@@ -2,8 +2,8 @@
 
 export type LocalePreference = "system" | "zh-CN" | "en-US";
 export type ResolvedLocale = "zh-CN" | "en-US";
-export type ThemePreference = "system" | "dark" | "light";
-export type ResolvedTheme = "dark" | "light";
+export type ThemePreference = "system" | "dark" | "light" | "prism" | "prism-light";
+export type ResolvedTheme = "dark" | "light" | "prism" | "prism-light";
 
 export type TaskIntensity =
   | "light"

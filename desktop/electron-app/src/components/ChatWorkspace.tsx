@@ -1125,7 +1125,13 @@ export function ChatWorkspace({
   const activeError = operationError || localError || pollError;
 
   return (
-    <main className={cn("cy-chat-workspace", workConversation && "cy-coordinator-conversation")}>
+    <main
+      className={cn(
+        "cy-chat-workspace",
+        chatMode === "workspace" && "cy-chat-bubbles",
+        workConversation && "cy-coordinator-conversation"
+      )}
+    >
       <header className="cy-chat-header">
         <div className="cy-chat-header-left">
           <span className="cy-chat-header-icon" aria-hidden="true">

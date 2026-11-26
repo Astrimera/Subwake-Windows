@@ -103,6 +103,46 @@ button:disabled {
   border-color: transparent;
 }
 
+[data-theme="prism"] .cy-btn-primary,
+[data-theme="prism-light"] .cy-btn-primary {
+  background: linear-gradient(135deg, #4f72ff 0%, #8b5cf6 54%, #ec4899 100%);
+  border-color: rgba(244, 180, 255, 0.28);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    0 6px 18px -6px rgba(139, 92, 246, 0.45);
+}
+[data-theme="prism"] .cy-btn-primary:hover:not(:disabled),
+[data-theme="prism-light"] .cy-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.07);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34),
+    0 8px 22px -6px rgba(236, 72, 153, 0.5);
+}
+
+.cy-prism-accent-icon {
+  color: #c084fc;
+}
+
+[data-theme="light"] .cy-prism-accent-icon {
+  color: #8b5cf6;
+}
+
+[data-theme="prism"] .cy-prism-accent-icon {
+  color: #f472b6;
+  filter: drop-shadow(0 0 6px rgba(244, 114, 182, 0.45));
+}
+
+.cy-prism-light-accent-icon {
+  color: #38bdf8;
+}
+
+[data-theme="light"] .cy-prism-light-accent-icon,
+[data-theme="prism-light"] .cy-prism-light-accent-icon {
+  color: #ec4899;
+}
+
+[data-theme="prism-light"] .cy-prism-light-accent-icon {
+  filter: drop-shadow(0 0 5px rgba(236, 72, 153, 0.35));
+}
+
 .cy-btn-ghost {
   border-color: transparent;
   background: transparent;
@@ -554,6 +594,66 @@ button:disabled {
   height: 100%;
   overflow: hidden;
   background: var(--bg-canvas);
+}
+
+[data-theme="prism"] .cy-app-root {
+  background: radial-gradient(
+      680px 440px at 12% 10%,
+      rgba(56, 242, 200, 0.16),
+      transparent 66%
+    ),
+    radial-gradient(
+      720px 480px at 88% 14%,
+      rgba(244, 114, 182, 0.2),
+      transparent 64%
+    ),
+    radial-gradient(
+      820px 540px at 56% 94%,
+      rgba(99, 102, 241, 0.24),
+      transparent 68%
+    ),
+    radial-gradient(
+      560px 400px at 22% 82%,
+      rgba(56, 189, 248, 0.14),
+      transparent 65%
+    ),
+    #0b0819;
+}
+
+[data-theme="prism-light"] .cy-app-root {
+  background: radial-gradient(
+      680px 460px at 10% 10%,
+      rgba(56, 242, 200, 0.28),
+      transparent 64%
+    ),
+    radial-gradient(
+      700px 460px at 88% 12%,
+      rgba(244, 114, 182, 0.27),
+      transparent 62%
+    ),
+    radial-gradient(
+      820px 540px at 56% 94%,
+      rgba(129, 140, 248, 0.28),
+      transparent 66%
+    ),
+    radial-gradient(
+      560px 400px at 22% 82%,
+      rgba(56, 189, 248, 0.24),
+      transparent 64%
+    ),
+    radial-gradient(
+      480px 340px at 78% 66%,
+      rgba(251, 191, 36, 0.14),
+      transparent 66%
+    ),
+    #f8f7ff;
+}
+
+[data-theme="prism"] .cy-page-stage,
+[data-theme="prism"] .cy-page,
+[data-theme="prism-light"] .cy-page-stage,
+[data-theme="prism-light"] .cy-page {
+  background: transparent;
 }
 
 .cy-workspace-shell {

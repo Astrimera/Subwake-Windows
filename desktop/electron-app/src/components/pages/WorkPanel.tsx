@@ -7,6 +7,7 @@ import {
   type WorkMemory, type WorkPlan, type WorkProposal, type WorkRun, type WorkSkillDraft, type WorkTrigger,
 } from "../../lib/responsibilities";
 import type { V1Approval, V1Chat, V1Model, V1Project } from "../../types/protocol";
+import { CustomSelect } from "../CustomSelect";
 import { IconChat, IconPlus, IconX } from "../Icons";
 
 const en = {
@@ -111,9 +112,12 @@ function TriggerEditor({ value, change, copy, chinese }: {
   return (
     <>
       <Field label={copy.trigger}>
-        <select value={value.kind} onChange={(e) => change(initialWorkTrigger(e.target.value as WorkTrigger["kind"]))}>
-          {Object.entries(display).map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}
-        </select>
+        <CustomSelect
+          value={value.kind}
+          ariaLabel={copy.trigger}
+          options={Object.entries(display).map(([kind, label]) => ({ value: kind, label }))}
+          onChange={(val) => change(initialWorkTrigger(val as WorkTrigger["kind"]))}
+        />
       </Field>
       {value.kind === "interval" && (
         <Field label={copy.minutes}><input required type="number" min={1} max={1440}
@@ -428,11 +432,13 @@ export function WorkPanel({
             <Field label={copy.name}><input required maxLength={180} value={editor.plan.title}
               onChange={(e) => setEditor({ ...editor, plan: { ...editor.plan, title: e.target.value } })} /></Field>
             <div className="cy-work-project-picker">
-              <Field label={copy.project}><select required value={editor.projectId} disabled={Boolean(editor.item)}
-                onChange={(e) => setEditor({ ...editor, projectId: e.target.value })}>
-                <option value="">{copy.selectProject}</option>
-                {projects.map((project) => <option value={project.id} key={project.id}>{project.title}</option>)}
-              </select></Field>
+              <Field label={copy.project}><CustomSelect value={editor.projectId} disabled={Boolean(editor.item)}
+                ariaLabel={copy.project}
+                options={[
+                  { value: "", label: copy.selectProject },
+                  ...projects.map((project) => ({ value: project.id, label: project.title })),
+                ]}
+                onChange={(val) => setEditor({ ...editor, projectId: val })} /></Field>
               {!editor.item && <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
                 onClick={() => void perform(async () => {
                   const projectId = await onPickProject();
@@ -445,28 +451,34 @@ export function WorkPanel({
               onChange={(e) => setEditor({ ...editor, plan: { ...editor.plan, deliverable: e.target.value } })} /></Field>
             <TriggerEditor value={editor.plan.trigger} copy={copy} chinese={chinese}
               change={(trigger) => setEditor({ ...editor, plan: { ...editor.plan, trigger } })} />
-            <Field label={copy.model}><select value={editor.plan.model_id || ""}
-              onChange={(e) => setEditor({ ...editor, plan: { ...editor.plan, model_id: e.target.value || null, effort: null } })}>
-              <option value="">{copy.defaultModel}</option>
-              {models.map((model) => <option key={model.id} value={model.id}>{model.spec.name}</option>)}
-            </select></Field>
-            {editor.plan.model_id && <Field label={copy.effort}><select value={editor.plan.effort || ""}
-              onChange={(e) => setEditor({ ...editor, plan: { ...editor.plan, effort: e.target.value || null } })}>
-              <option value="">{copy.defaultEffort}</option>
-              {models.find((model) => model.id === editor.plan.model_id)?.spec.efforts.map((effort) => <option key={effort}>{effort}</option>)}
-            </select></Field>}
+            <Field label={copy.model}><CustomSelect value={editor.plan.model_id || ""}
+              ariaLabel={copy.model}
+              options={[
+                { value: "", label: copy.defaultModel },
+                ...models.map((model) => ({ value: model.id, label: model.spec.name })),
+              ]}
+              onChange={(val) => setEditor({ ...editor, plan: { ...editor.plan, model_id: val || null, effort: null } })} /></Field>
+            {editor.plan.model_id && <Field label={copy.effort}><CustomSelect value={editor.plan.effort || ""}
+              ariaLabel={copy.effort}
+              options={[
+                { value: "", label: copy.defaultEffort },
+                ...(models.find((model) => model.id === editor.plan.model_id)?.spec.efforts.map((effort) => ({ value: effort, label: effort })) ?? []),
+              ]}
+              onChange={(val) => setEditor({ ...editor, plan: { ...editor.plan, effort: val || null } })} /></Field>}
           </>}
           {editor.type === "note" && <>
             <p className="cy-work-muted is-wide">{editor.item.plan.title} · {copy.noteHint}</p>
             <Field label={copy.note} wide><textarea required rows={3} maxLength={440}
               placeholder={copy.notePlaceholder} value={editor.text}
               onChange={(e) => setEditor({ ...editor, text: e.target.value })} /></Field>
-            <Field label={copy.noteExpiry}><select value={editor.expiry}
-              onChange={(e) => setEditor({ ...editor, expiry: e.target.value as typeof editor.expiry })}>
-              <option value="auto">{copy.autoExpiry}</option>
-              <option value="week">{copy.weekExpiry}</option>
-              <option value="ongoing">{copy.permanent}</option>
-            </select></Field>
+            <Field label={copy.noteExpiry}><CustomSelect value={editor.expiry}
+              ariaLabel={copy.noteExpiry}
+              options={[
+                { value: "auto", label: copy.autoExpiry },
+                { value: "week", label: copy.weekExpiry },
+                { value: "ongoing", label: copy.permanent },
+              ]}
+              onChange={(val) => setEditor({ ...editor, expiry: val as typeof editor.expiry })} /></Field>
           </>}
           {editor.type === "skill" && <>
             {editor.result && (
@@ -483,35 +495,40 @@ export function WorkPanel({
               onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, instructions: e.target.value } })} /></Field>
           </>}
           {editor.type === "memory" && <>
-            <Field label={copy.memoryType}><select value={editor.draft.kind}
+            <Field label={copy.memoryType}><CustomSelect value={editor.draft.kind}
               disabled={Boolean(editor.draft.responsibility_id)}
-              onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, kind: e.target.value as MemoryKind } })}>
-              {(["preference", "decision", "procedure", ...(editor.draft.responsibility_id ? ["adjustment"] : [])] as MemoryKind[])
-                .map((kind) => <option key={kind} value={kind}>{copy[kind]}</option>)}
-            </select></Field>
-            <Field label={copy.project}><select value={editor.draft.project_id || ""}
+              ariaLabel={copy.memoryType}
+              options={(["preference", "decision", "procedure", ...(editor.draft.responsibility_id ? ["adjustment"] : [])] as MemoryKind[])
+                .map((kind) => ({ value: kind, label: copy[kind] }))}
+              onChange={(val) => setEditor({ ...editor, draft: { ...editor.draft, kind: val as MemoryKind } })} /></Field>
+            <Field label={copy.project}><CustomSelect value={editor.draft.project_id || ""}
               disabled={Boolean(editor.draft.responsibility_id)}
-              onChange={(e) => setEditor({ ...editor, draft: {
-                ...editor.draft, project_id: e.target.value || null, source_chat_id: null, source_run_id: null,
-              } })}>
-              <option value="">{copy.allProjects}</option>
-              {projects.map((project) => <option key={project.id} value={project.id}>{project.title}</option>)}
-            </select></Field>
+              ariaLabel={copy.project}
+              options={[
+                { value: "", label: copy.allProjects },
+                ...projects.map((project) => ({ value: project.id, label: project.title })),
+              ]}
+              onChange={(val) => setEditor({ ...editor, draft: {
+                ...editor.draft, project_id: val || null, source_chat_id: null, source_run_id: null,
+              } })} /></Field>
             <Field label={copy.memoryText} wide><textarea required rows={3} maxLength={440} value={editor.draft.text}
               onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, text: e.target.value } })} /></Field>
             <Field label={copy.source}><input required maxLength={85} value={editor.draft.source}
               onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, source: e.target.value } })} /></Field>
             <Field label={copy.sourceConversation}>
-              <select value={editor.draft.source_chat_id || ""} disabled={Boolean(editor.draft.responsibility_id)}
-                onChange={(e) => setEditor({ ...editor, draft: {
-                  ...editor.draft, source_chat_id: e.target.value || null, source_run_id: null,
-                } })}>
-                <option value="">{copy.noSourceConversation}</option>
-                {editor.draft.source_chat_id && !chats.some((chat) => chat.id === editor.draft.source_chat_id) &&
-                  <option value={editor.draft.source_chat_id}>{copy.sourceConversation}</option>}
-                {chats.filter((chat) => !editor.draft.project_id || chat.project_id === editor.draft.project_id)
-                  .map((chat) => <option value={chat.id} key={chat.id}>{chat.title}</option>)}
-              </select>
+              <CustomSelect value={editor.draft.source_chat_id || ""} disabled={Boolean(editor.draft.responsibility_id)}
+                ariaLabel={copy.sourceConversation}
+                options={[
+                  { value: "", label: copy.noSourceConversation },
+                  ...(editor.draft.source_chat_id && !chats.some((chat) => chat.id === editor.draft.source_chat_id)
+                    ? [{ value: editor.draft.source_chat_id, label: copy.sourceConversation }]
+                    : []),
+                  ...chats.filter((chat) => !editor.draft.project_id || chat.project_id === editor.draft.project_id)
+                    .map((chat) => ({ value: chat.id, label: chat.title })),
+                ]}
+                onChange={(val) => setEditor({ ...editor, draft: {
+                  ...editor.draft, source_chat_id: val || null, source_run_id: null,
+                } })} />
             </Field>
             <Field label={copy.expires}>
               <input type="datetime-local" value={localDateInput(editor.draft.expires_at)}

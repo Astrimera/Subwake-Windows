@@ -69,6 +69,7 @@ impl Tools {
         let tier = Tier::of(chat);
         if tier == Tier::Coordinator {
             definitions.push(definitions::responsibility_proposal());
+            definitions.extend(definitions::project_registration());
         }
         definitions.append(&mut mcp.definitions);
         definitions.retain(|definition| {
@@ -153,6 +154,21 @@ impl Tools {
                     )
                     .await?;
                 Ok(json!({"ok":true,"projects":projects}))
+            }
+            "find_project_folders" => {
+                let request = serde_json::from_value(args)
+                    .map_err(|_| Fault::invalid("use string fields query and within"))?;
+                store.find_project_folders(request).await
+            }
+            "create_project" => {
+                let (project, created) = store
+                    .register_project(
+                        run,
+                        required(&args, "root")?.to_owned(),
+                        args["title"].as_str(),
+                    )
+                    .await?;
+                Ok(json!({"ok":true,"project":project,"created":created}))
             }
             "search_chats" => self.search(store, chat, &args).await,
             "read_chat" => self.read_chat(store, chat, &args).await,

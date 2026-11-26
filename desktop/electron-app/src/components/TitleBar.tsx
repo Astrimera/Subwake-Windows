@@ -18,6 +18,7 @@ import {
   IconMoon,
   IconSearch,
   IconSidebarLeft,
+  IconSliders,
   IconSparkles,
   IconSun,
   IconWinMax,
@@ -163,7 +164,9 @@ export function TitleBar({
   }> = [
     { value: "dark", label: t("app.themeDark"), icon: <IconMoon size={13} /> },
     { value: "light", label: t("app.themeLight"), icon: <IconSun size={13} /> },
-    { value: "system", label: t("app.themeSystem"), icon: <IconSparkles size={13} /> },
+    { value: "prism", label: t("app.themePrism"), icon: <IconSparkles size={13} className="cy-prism-accent-icon" /> },
+    { value: "prism-light", label: t("app.themePrismLight"), icon: <IconSparkles size={13} className="cy-prism-light-accent-icon" /> },
+    { value: "system", label: t("app.themeSystem"), icon: <IconSliders size={13} /> },
   ];
 
   return (
@@ -297,7 +300,15 @@ export function TitleBar({
               aria-haspopup="menu"
               aria-expanded={openPopover === "theme"}
             >
-              {resolvedTheme === "dark" ? <IconMoon size={15} /> : <IconSun size={15} />}
+              {resolvedTheme === "prism" ? (
+                <IconSparkles size={15} className="cy-prism-accent-icon" />
+              ) : resolvedTheme === "prism-light" ? (
+                <IconSparkles size={15} className="cy-prism-light-accent-icon" />
+              ) : resolvedTheme === "dark" ? (
+                <IconMoon size={15} />
+              ) : (
+                <IconSun size={15} />
+              )}
             </button>
             {openPopover === "theme" && (
               <div

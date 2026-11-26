@@ -168,6 +168,8 @@ cargo test --locked
 
 总控用 `search_projects({query})` 查找已登记的项目，包括尚未创建对话的工作区。返回的项目 ID 可用于创建负责人或执行代理。派工也接受唯一匹配的项目名、文件夹名或完整路径。存在同名项目时使用项目 ID 或完整路径。
 
+总控可用 `find_project_folders({query?,within?})` 查找现有文件夹，以 `within` 指定绝对父目录。省略 `within` 时搜索常见用户目录、已登记项目的相邻目录和 Windows 本地固定卷。返回 `folders`、`searched_roots` 和 `truncated`。确定路径后，总控调用 `create_project({root,title?})` 登记工作区，并用返回的 `project.id` 派工。默认标题为文件夹名，重复登记复用原项目。桌面通过 `project.saved` 事件刷新项目列表。
+
 派工请求可带 `role_id` 和 `required_capabilities`，例如 `["tools","vision"]`。创建代理会话时会应用所选角色和默认模型，角色的验收命令并入 `checks`。派到已有会话时角色需与该会话相符。指定模型时要求其满足所有能力条件。由后端选型时优先考虑原会话或角色的默认模型，再查找其他符合条件的模型。能力条件在该任务续跑和运行中切模型时继续校验，无法满足时返回 409。实际思考等级由 `effort` 和相应默认值决定。
 
 任务状态为 `open`、`review`、`completed`、`failed`、`cancelled`。展示 `active_run_id`、`run_model_id`、`run_effort`、`run_state` 和 `blocked_dependencies` 解释排队或阻塞。用 `parent_task_id` 组装任务树，用 `supervisor_run_id` 找到负责处理回报的运行。用 `target_chat_id` 和 `result_message_seq` 打开下属的完整消息。

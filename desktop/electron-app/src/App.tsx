@@ -177,7 +177,9 @@ function readStringStorage(key: string, fallback: string): string {
 }
 
 function resolveTheme(pref: ThemePreference): ResolvedTheme {
-  if (pref === "dark" || pref === "light") return pref;
+  if (pref === "dark" || pref === "light" || pref === "prism" || pref === "prism-light") {
+    return pref;
+  }
   if (typeof window !== "undefined" && window.matchMedia) {
     return window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   }
@@ -206,7 +208,13 @@ export function App() {
   // Theme, font scale & message density state
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
     const stored = readStringStorage(LS_THEME, "dark");
-    return stored === "light" || stored === "dark" || stored === "system" ? stored : "dark";
+    return stored === "light" ||
+      stored === "dark" ||
+      stored === "prism" ||
+      stored === "prism-light" ||
+      stored === "system"
+      ? stored
+      : "dark";
   });
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(themePref));
   const [uiScale, setUiScale] = useState<UiScale>(() => {

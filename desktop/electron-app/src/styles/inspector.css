@@ -18,6 +18,11 @@
   will-change: width;
 }
 
+[data-theme="prism"] .cy-inspector,
+[data-theme="prism-light"] .cy-inspector {
+  backdrop-filter: blur(22px);
+}
+
 .cy-inspector[data-mode="collapsed"] {
   width: 0;
   opacity: 0;

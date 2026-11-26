@@ -5,11 +5,10 @@ use super::{
 };
 use crate::agents::DelegationTarget;
 use crate::error::{Fault, Result};
-use crate::types::{Chat, ChatSettings, Project, id, nonempty, now};
+use crate::types::{Chat, ChatSettings, id, nonempty, now};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::SqliteConnection;
-use std::path::Path;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -118,45 +117,6 @@ pub(crate) async fn insert_chat(
 }
 
 impl Store {
-    pub async fn create_project(&self, title: String, root: String) -> Result<Project> {
-        nonempty(&title, 256, "project title")?;
-        let root = Path::new(&root);
-        if !root.is_absolute() {
-            return Err(Fault::invalid("project root must be an absolute directory"));
-        }
-        let root = dunce::canonicalize(root)
-            .map_err(|_| Fault::invalid("project root cannot be opened"))?;
-        if !root.is_dir() || root.starts_with(&self.root) || self.root.starts_with(&root) {
-            return Err(Fault::invalid(
-                "project and CodeY storage must be separate directories",
-            ));
-        }
-        let root = root
-            .to_str()
-            .ok_or_else(|| Fault::invalid("project path must be Unicode"))?;
-        let mut tx = self.write().await?;
-        let project: Project = sqlx::query_as(
-            "INSERT INTO projects(id,title,root) VALUES(?,?,?)
-                  ON CONFLICT(root) DO UPDATE SET title=excluded.title RETURNING *",
-        )
-        .bind(id())
-        .bind(title)
-        .bind(root)
-        .fetch_one(&mut *tx)
-        .await?;
-        super::events::event(
-            &mut tx,
-            "project.saved",
-            None,
-            None,
-            None,
-            json!({"project_id":project.id}),
-        )
-        .await?;
-        self.commit(tx).await?;
-        Ok(project)
-    }
-
     pub async fn chat(&self, id: &str) -> Result<Chat> {
         require_chat(&mut *self.pool.acquire().await?, id).await
     }

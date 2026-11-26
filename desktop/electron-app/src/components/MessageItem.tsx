@@ -200,21 +200,21 @@ export const MessageItem = React.memo(function MessageItem({
               className="cy-msg-actions-user"
             />
           ) : null}
-          {displayText ? (
-            <div className="cy-msg-user-bubble" title={exactTime || undefined}>
-              {displayText}
-            </div>
-          ) : null}
-          {hasAttachments ? (
-            <div className="cy-msg-user-attachments">
-              <MediaAttachments
-                sessionId={sessionId}
-                messageId={message.id}
-                attachments={message.attachments!}
-                onOpenSvg={onOpenSvg}
-                onOpenImageLightbox={onOpenImageLightbox}
-                onError={onError}
-              />
+          {displayText || hasAttachments ? (
+            <div className="cy-msg-user-content" title={exactTime || undefined}>
+              {displayText ? <div className="cy-msg-user-bubble">{displayText}</div> : null}
+              {hasAttachments ? (
+                <div className="cy-msg-user-attachments">
+                  <MediaAttachments
+                    sessionId={sessionId}
+                    messageId={message.id}
+                    attachments={message.attachments!}
+                    onOpenSvg={onOpenSvg}
+                    onOpenImageLightbox={onOpenImageLightbox}
+                    onError={onError}
+                  />
+                </div>
+              ) : null}
             </div>
           ) : null}
           {showStatus ? (
@@ -244,31 +244,35 @@ export const MessageItem = React.memo(function MessageItem({
         <CodeYMarkSmall size={17} />
       </div>
       <div className="cy-msg-assistant-col">
-        {displayText ? (
-          <MarkdownContent
-            content={displayText}
-            className="cy-msg-markdown"
-            workspacePath={workspacePath}
-          />
-        ) : null}
-        {hasAttachments ? (
-          <MediaAttachments
-            sessionId={sessionId}
-            messageId={message.id}
-            attachments={message.attachments!}
-            onOpenSvg={onOpenSvg}
-            onOpenImageLightbox={onOpenImageLightbox}
-            onError={onError}
-          />
-        ) : null}
-        {streamingActive ? (
-          <div className="cy-msg-streaming" role="status" aria-live="polite">
-            <span className="cy-waiting-dots" aria-hidden="true">
-              <span />
-              <span />
-              <span />
-            </span>
-            <span>{t("activity.streamingLabel")}</span>
+        {displayText || hasAttachments || streamingActive ? (
+          <div className="cy-msg-assistant-bubble">
+            {displayText ? (
+              <MarkdownContent
+                content={displayText}
+                className="cy-msg-markdown"
+                workspacePath={workspacePath}
+              />
+            ) : null}
+            {hasAttachments ? (
+              <MediaAttachments
+                sessionId={sessionId}
+                messageId={message.id}
+                attachments={message.attachments!}
+                onOpenSvg={onOpenSvg}
+                onOpenImageLightbox={onOpenImageLightbox}
+                onError={onError}
+              />
+            ) : null}
+            {streamingActive ? (
+              <div className="cy-msg-streaming" role="status" aria-live="polite">
+                <span className="cy-waiting-dots" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+                <span>{t("activity.streamingLabel")}</span>
+              </div>
+            ) : null}
           </div>
         ) : null}
       </div>

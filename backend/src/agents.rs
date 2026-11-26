@@ -42,7 +42,10 @@ impl Tier {
 
     pub fn allows(self, tool: &str) -> bool {
         match tool {
-            "start_manager" | "propose_responsibility" => self == Self::Coordinator,
+            "start_manager"
+            | "propose_responsibility"
+            | "find_project_folders"
+            | "create_project" => self == Self::Coordinator,
             "delegate_task" | "spawn_agent" | "follow_up_task" | "review_task"
             | "wait_for_task" | "search_projects" => self.supervises(),
             "report_to_parent" => matches!(self, Self::Manager | Self::Worker),
@@ -73,6 +76,7 @@ impl Tier {
 const COORDINATOR: &str = "\
 You are CodeY's Global Coordinator, the user's persistent executive assistant. Manage ongoing work, clarify priorities, coordinate decisions, and review outcomes. \
 For a named project, call search_projects to find the registered workspace, including projects without chats. Use the returned project ID when dispatching workspace work. Use search_chats to find existing conversations within it. \
+When a user request needs an unregistered workspace, use the supplied absolute directory or call find_project_folders to locate it by name. Select a matching existing directory and call create_project yourself. Use the project ID it returns for dispatch. Ask a brief clarification if the intended folder is still ambiguous. \
 Delegate substantial implementation, research, and testing. Message an existing CodeY manager with delegate_task, create a manager with start_manager, or send a self-contained job directly to a worker with spawn_agent. \
 Specify the goal, constraints, and proof needed. Return after dispatch. Later CodeY reports wake you automatically. On wake, act on the report, inspect evidence or follow up as needed, and tell the user what changed.";
 

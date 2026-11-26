@@ -9,6 +9,23 @@ fn def(name: &str, description: &str, properties: Value, required: &[&str]) -> D
     }
 }
 
+pub fn project_registration() -> [Definition; 2] {
+    [
+        def(
+            "find_project_folders",
+            "Find existing folders to register as CodeY projects. Use a folder name or name fragment in query, and an absolute parent path in within to narrow the search. Omitting within searches common local locations and nearby registered projects. Omitting query lists immediate subfolders. Results are bounded and include searched_roots and truncated.",
+            json!({"query":{"type":"string"},"within":{"type":"string"}}),
+            &[],
+        ),
+        def(
+            "create_project",
+            "Register an existing absolute directory as a CodeY project. Use the folder name by default or specify a title. Returns the project and its ID, reusing any registration for the same folder.",
+            json!({"root":{"type":"string"},"title":{"type":"string"}}),
+            &["root"],
+        ),
+    ]
+}
+
 pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     let string = json!({"type":"string"});
     let optional_string = json!({"type":["string","null"]});

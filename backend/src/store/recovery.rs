@@ -26,11 +26,12 @@ impl Store {
                 cancel_records(&mut tx, &run).await?;
                 continue;
             }
-            // These operations commit idempotent receipts before returning their tool output.
+            // These operations are safe to retry after an interruption.
             sqlx::query(
                 "UPDATE calls SET state='pending' WHERE run_id=? AND state='running'
                  AND json_extract(call,'$.name') IN
-                   ('delegate_task','spawn_agent','start_manager','follow_up_task','report_to_parent','review_task')",
+                   ('delegate_task','spawn_agent','start_manager','follow_up_task','report_to_parent','review_task',
+                    'find_project_folders','create_project')",
             )
             .bind(&run.id)
             .execute(&mut *tx)
