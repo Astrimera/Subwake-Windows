@@ -27,6 +27,8 @@ const V1_RESTART_BACKOFF_INITIAL_MS = 1000;
 const V1_RESTART_BACKOFF_MAX_MS = 15000;
 const V1_SSE_BACKOFF_INITIAL_MS = 500;
 const V1_SSE_BACKOFF_MAX_MS = 8000;
+const V1_SSE_HEADERS_TIMEOUT_MS = 10000;
+const V1_SSE_IDLE_TIMEOUT_MS = 45000; // The backend sends a keepalive every 15 seconds.
 
 const ALLOWED_V1_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
 
@@ -38,6 +40,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/health$/, methods: new Set(["GET"]) },
   { pattern: /^\/capabilities$/, methods: new Set(["GET"]) },
   { pattern: /^\/state$/, methods: new Set(["GET"]) },
+  { pattern: /^\/permissions$/, methods: new Set(["GET", "PATCH"]) },
   { pattern: /^\/events$/, methods: new Set(["GET"]) },
   { pattern: /^\/admin\/shutdown$/, methods: new Set(["POST"]) },
 
@@ -93,6 +96,11 @@ const V1_ROUTE_RULES = [
   },
 
   { pattern: /^\/model-preferences$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/responsibilities$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/responsibilities\/[^/]+$/, methods: new Set(["PUT"]) },
+  { pattern: /^\/responsibilities\/[^/]+\/(?:runs|notes|skill)$/, methods: new Set(["POST"]) },
+  { pattern: /^\/work-memories$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/work-memories\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
   { pattern: /^\/summary-settings$/, methods: new Set(["GET", "PUT"]) },
 
   { pattern: /^\/extensions$/, methods: new Set(["GET"]) },
@@ -1293,7 +1301,7 @@ async function connectSseSession(session) {
     return;
   }
 
-  if (!session.active || activeSseSession !== session || v1ShuttingDown) {
+  if (!session.active || activeSseSession !== session || v1ShuttingDown || session.req) {
     return;
   }
 
@@ -1324,6 +1332,34 @@ async function connectSseSession(session) {
     headers["Last-Event-ID"] = String(session.cursor);
   }
 
+  let deadline = null;
+  const clearDeadline = () => {
+    if (deadline) {
+      clearTimeout(deadline);
+      deadline = null;
+    }
+  };
+  const finishRequest = (errorMessage) => {
+    clearDeadline();
+    if (session.req === req) {
+      session.req = null;
+      scheduleSseReconnect(session, errorMessage);
+    }
+  };
+  const closeAndReconnect = (errorMessage) => {
+    finishRequest(errorMessage);
+    req.destroy();
+  };
+  const watch = (timeoutMs, errorMessage) => {
+    clearDeadline();
+    deadline = setTimeout(() => {
+      deadline = null;
+      closeAndReconnect(errorMessage);
+    }, timeoutMs);
+    deadline.unref();
+  };
+  const watchIdle = () => watch(V1_SSE_IDLE_TIMEOUT_MS, "CodeY event stream idle timeout");
+
   const req = http.request(
     {
       hostname: "127.0.0.1",
@@ -1333,22 +1369,20 @@ async function connectSseSession(session) {
       headers,
     },
     (response) => {
-      if (!session.active || activeSseSession !== session) {
-        response.resume();
+      clearDeadline();
+      response.on("error", (err) => finishRequest(err.message));
+      if (!session.active || activeSseSession !== session || session.req !== req) {
         req.destroy();
         return;
       }
 
       const statusCode = response.statusCode || 500;
       if (statusCode !== 200) {
-        response.resume();
-        if (session.req === req) {
-          session.req = null;
-        }
-        scheduleSseReconnect(session, `SSE connection failed (${statusCode})`);
+        closeAndReconnect(`SSE connection failed (${statusCode})`);
         return;
       }
 
+      watchIdle();
       session.backoffMs = V1_SSE_BACKOFF_INITIAL_MS;
       emitSseStatus(session, { state: "connected", cursor: session.cursor });
 
@@ -1356,9 +1390,10 @@ async function connectSseSession(session) {
       response.setEncoding("utf8");
 
       response.on("data", (chunk) => {
-        if (!session.active || activeSseSession !== session) {
+        if (!session.active || activeSseSession !== session || session.req !== req) {
           return;
         }
+        watchIdle();
         const items = parseSseChunk(parserState, chunk);
         for (const item of items) {
           if (item.event === "codey") {
@@ -1399,52 +1434,21 @@ async function connectSseSession(session) {
             } catch {
               if (item.data) errMsg = item.data;
             }
-            if (session.req === req) {
-              session.req = null;
-            }
-            try {
-              req.destroy();
-            } catch {
-              // ignore destroy errors
-            }
-            scheduleSseReconnect(session, errMsg);
+            closeAndReconnect(errMsg);
             return;
           }
         }
       });
 
-      const handleDisconnect = (err) => {
-        if (session.req === req) {
-          session.req = null;
-        }
-        if (session.active && activeSseSession === session && !v1ShuttingDown) {
-          scheduleSseReconnect(
-            session,
-            err instanceof Error ? err.message : undefined
-          );
-        }
-      };
-
-      response.on("end", () => handleDisconnect());
-      response.on("close", () => handleDisconnect());
-      response.on("error", (err) => handleDisconnect(err));
+      response.on("end", () => finishRequest());
+      response.on("close", () => finishRequest());
     }
   );
 
   session.req = req;
-
-  req.on("error", (err) => {
-    if (session.req === req) {
-      session.req = null;
-    }
-    if (session.active && activeSseSession === session && !v1ShuttingDown) {
-      scheduleSseReconnect(
-        session,
-        err instanceof Error ? err.message : "SSE socket error"
-      );
-    }
-  });
-
+  req.on("error", (err) => finishRequest(err.message));
+  req.on("close", () => finishRequest());
+  watch(V1_SSE_HEADERS_TIMEOUT_MS, "CodeY event stream timed out waiting for response headers");
   req.end();
 }
 
@@ -1659,6 +1663,7 @@ async function ensureBackendInternal() {
       cwd: repoRoot,
       env: spawnEnv,
       stdio: ["ignore", logFd, logFd],
+      detached: true,
       windowsHide: true,
     });
   } catch (err) {
@@ -1784,7 +1789,7 @@ function ensureBackend() {
   return inFlightEnsure;
 }
 
-async function shutdownBackend() {
+async function shutdownBackend({ preserveResponsibilities = false } = {}) {
   v1ShuttingDown = true;
   clearV1RestartTimer();
   stopEventStream();
@@ -1794,6 +1799,20 @@ async function shutdownBackend() {
     const endpoint =
       cachedV1Endpoint || (await readV1Connection(getV1DataDir()).catch(() => null));
     if (endpoint) {
+      if (preserveResponsibilities) {
+        const status = await sendV1HttpJson(
+          endpoint,
+          "GET",
+          endpoint.basePath + "/responsibilities/keep-alive",
+          undefined,
+          { timeout: 1500 }
+        ).catch(() => null);
+        if (status?.needed === true ||
+            (status === null && cachedV1Capabilities?.features.includes("responsibilities"))) {
+          v1Child?.unref();
+          return;
+        }
+      }
       await sendV1HttpJson(
         endpoint,
         "POST",

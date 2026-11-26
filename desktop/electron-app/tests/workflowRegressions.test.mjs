@@ -34,9 +34,11 @@ test("scheduled v1 tasks persist failures and reconcile a lost run acknowledgmen
   let finished = false;
   const submissions = [];
   const v1Request = async (method, route, body) => {
+    if (route === "/capabilities") return { features: ["global_permissions"] };
     if (route === "/projects") return { projects: [{ root, id: "project" }] };
     if (route === "/chats") {
       assert.deepEqual(body.settings.permissions, { write: "deny", shell: "deny", mcp: "deny" });
+      assert.deepEqual(body.settings.permission_ceiling, body.settings.permissions);
       assert.equal(body.project_id, "project");
       return { id: "chat" };
     }

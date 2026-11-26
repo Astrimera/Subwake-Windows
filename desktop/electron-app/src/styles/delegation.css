@@ -1,0 +1,144 @@
+.cy-delegation-architecture {
+  width: 100%;
+  max-width: 760px;
+  margin-inline: auto;
+}
+
+.cy-delegation-tree,
+.cy-task-report-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cy-delegation-tree {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cy-delegation-tree > li {
+  min-width: 0;
+}
+
+.cy-delegation-tree .cy-delegation-tree {
+  margin-block-start: 8px;
+  margin-inline-start: 9px;
+  padding-inline-start: 12px;
+  border-inline-start: 1px solid var(--border-hairline);
+}
+
+.cy-delegated-approval {
+  align-self: stretch;
+  min-width: 0;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.cy-delegated-approval > summary,
+.cy-task-reports > summary {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+  color: var(--fg-secondary);
+}
+
+.cy-delegated-approval > summary {
+  min-height: 38px;
+  padding: 7px 11px;
+  font-size: 13px;
+}
+
+.cy-delegated-approval > summary::-webkit-details-marker,
+.cy-task-reports > summary::-webkit-details-marker {
+  display: none;
+}
+
+.cy-delegated-approval > summary > svg,
+.cy-task-reports > summary > svg {
+  flex: none;
+}
+
+.cy-delegated-approval-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--fg-primary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-disclosure-chevron {
+  margin-inline-start: auto;
+  transition: transform 160ms ease;
+}
+
+details[open] > summary .cy-disclosure-chevron {
+  transform: rotate(180deg);
+}
+
+.cy-delegated-approval > .cy-approval-card {
+  margin: 0 8px 8px;
+}
+
+.cy-task-reports {
+  border-block-start: 1px solid var(--border-hairline);
+  color: var(--fg-secondary);
+}
+
+.cy-task-reports > summary {
+  min-height: 35px;
+  padding-block: 5px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cy-task-report-list {
+  display: grid;
+  gap: 8px;
+}
+
+.cy-task-report {
+  overflow-wrap: anywhere;
+}
+
+.cy-task-report + .cy-task-report {
+  padding-block-start: 8px;
+  border-block-start: 1px solid var(--border-hairline);
+}
+
+.cy-task-report-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: 12px;
+}
+
+.cy-task-report p {
+  margin: 4px 0;
+  white-space: pre-wrap;
+  color: var(--fg-primary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.cy-task-report-error {
+  margin: 0;
+  color: var(--fg-secondary);
+  font-size: 12px;
+}
+
+.cy-chat-workspace [data-block-id]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  border-radius: var(--radius-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cy-disclosure-chevron {
+    transition: none;
+  }
+}

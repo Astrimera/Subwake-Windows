@@ -253,7 +253,7 @@ async fn applies_role_and_project_guidance_to_scoped_runtime() -> Result<()> {
     let chat = backend
         .post(
             "/chats",
-            json!({"project_id":id(&project),"settings":{"role_id":id(&role)}}),
+            json!({"mode":"quick","project_id":id(&project),"settings":{"role_id":id(&role)}}),
         )
         .await?;
     let run = backend

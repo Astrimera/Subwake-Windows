@@ -6,15 +6,19 @@ mod inputs;
 mod migrate;
 pub(crate) mod paging;
 mod permissions;
+mod project_lookup;
 mod recovery;
 #[cfg(test)]
 mod regressions;
 mod requests;
+pub(crate) mod responsibilities;
 mod runs;
 mod summaries;
+mod supervision;
 mod task_followup;
 mod task_review;
 mod tasks;
+pub(crate) mod work_memory;
 
 use crate::error::{Fault, Result};
 use crate::types::now;
@@ -33,8 +37,9 @@ pub use chats::{ChatChange, ChatFilter, ChatMode, NewChat};
 pub use effects::{CallStart, PendingCall, ToolAccess};
 pub(crate) use events::{event, insert_message};
 pub use migrate::VERSION as SCHEMA_VERSION;
-pub(crate) use permissions::scoped_settings;
+pub use permissions::{GlobalPermissions, PermissionPatch};
 pub use requests::Submission;
+pub(crate) use runs::RunLane;
 pub use summaries::{Summary, SummarySettings};
 pub use tasks::{Task, TaskSpec};
 
@@ -78,6 +83,7 @@ impl Store {
         .bind(now())
         .execute(&mut *tx)
         .await?;
+        permissions::initialize(&mut tx).await?;
         tx.commit().await?;
         std::fs::create_dir_all(root.join("files")).map_err(Fault::internal)?;
         Ok(Self {

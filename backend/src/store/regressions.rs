@@ -1,4 +1,4 @@
-use super::{CallStart, NewChat, Store, Submission, TaskSpec, ToolAccess};
+use super::{CallStart, NewChat, RunLane, Store, Submission, TaskSpec, ToolAccess};
 use crate::provider::registry::ModelInput;
 use crate::types::{Call, Input, Item, Run};
 use anyhow::Result;
@@ -15,7 +15,7 @@ pub(super) async fn fresh() -> Result<(tempfile::TempDir, Store)> {
     Ok((directory, store))
 }
 
-fn prompt(key: &str, text: &str) -> Submission {
+pub(super) fn prompt(key: &str, text: &str) -> Submission {
     Submission {
         request_id: key.into(),
         input: Input {
@@ -37,6 +37,7 @@ pub(super) fn task_spec(key: &str, target: &str) -> TaskSpec {
         project_id: None,
         model_id: None,
         effort: None,
+        target_tier: None,
         role_id: None,
         required_capabilities: vec![],
         checks: vec![],
@@ -45,14 +46,17 @@ pub(super) fn task_spec(key: &str, target: &str) -> TaskSpec {
     }
 }
 
-async fn claim(store: &Store) -> Result<Run> {
+pub(super) async fn claim(store: &Store) -> Result<Run> {
     Ok(store
-        .claim(std::iter::empty())
+        .claim(std::iter::empty(), &ALL_LANES)
         .await?
-        .expect("available run"))
+        .expect("available run")
+        .run)
 }
 
-async fn assistant(store: &Store, run: &Run, tool: Option<&str>) -> Result<()> {
+const ALL_LANES: [RunLane; 3] = [RunLane::Coordinator, RunLane::Manager, RunLane::Execution];
+
+pub(super) async fn assistant(store: &Store, run: &Run, tool: Option<&str>) -> Result<()> {
     let calls: Vec<_> = tool
         .map(|tool| Call {
             id: "fixture-call".into(),
@@ -98,7 +102,7 @@ async fn ready_dependency_cannot_displace_suspended_chat_owner() -> Result<()> {
         .await?;
     assert_eq!(claim(&store).await?.id, later.id);
     store.apply_inputs(&later).await?;
-    assistant(&store, &later, Some("run_command")).await?;
+    assistant(&store, &later, Some("ask_user")).await?;
     let pending = store.next_call(&later).await?.unwrap();
     store
         .ask(&later, &pending, json!({"kind":"permission"}))
@@ -139,7 +143,7 @@ async fn ready_dependency_cannot_displace_suspended_chat_owner() -> Result<()> {
     store.decide(&id, true).await?;
     assert!(
         store
-            .claim([later.id.as_str()].into_iter())
+            .claim([later.id.as_str()].into_iter(), &ALL_LANES)
             .await?
             .is_none()
     );
@@ -165,7 +169,12 @@ async fn ready_dependency_cannot_displace_suspended_chat_owner() -> Result<()> {
 #[tokio::test]
 async fn interrupted_tool_retries_with_new_approval_and_current_permissions() -> Result<()> {
     let (_temp, store) = fresh().await?;
-    let chat = store.create_chat(NewChat::default()).await?;
+    let chat = store
+        .create_chat(NewChat {
+            mode: super::ChatMode::Quick,
+            ..NewChat::default()
+        })
+        .await?;
     store
         .submit(&chat.id, prompt("ask", "Use approved tool"))
         .await?;
@@ -175,11 +184,10 @@ async fn interrupted_tool_retries_with_new_approval_and_current_permissions() ->
     let call = store.next_call(&run).await?.unwrap();
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings)
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
             .await?,
         CallStart::NeedsApproval
     ));
-    store.ask(&run, &call, json!({"kind":"permission"})).await?;
     let old = store.approvals(true).await?[0]["id"]
         .as_str()
         .unwrap()
@@ -189,7 +197,7 @@ async fn interrupted_tool_retries_with_new_approval_and_current_permissions() ->
     let call = store.next_call(&run).await?.unwrap();
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings)
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
             .await?,
         CallStart::Started
     ));
@@ -199,11 +207,10 @@ async fn interrupted_tool_retries_with_new_approval_and_current_permissions() ->
     let call = store.next_call(&run).await?.unwrap();
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings)
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
             .await?,
         CallStart::NeedsApproval
     ));
-    store.ask(&run, &call, json!({"kind":"permission"})).await?;
     let new = store.approvals(true).await?[0]["id"]
         .as_str()
         .unwrap()
@@ -211,29 +218,92 @@ async fn interrupted_tool_retries_with_new_approval_and_current_permissions() ->
     assert_ne!(old, new);
     assert_eq!(store.decide(&old, true).await?.state, "waiting_approval");
     assert_eq!(store.approvals(true).await?[0]["id"], new);
-    store.decide(&new, true).await?;
+    store
+        .change_global_permissions(serde_json::from_value(json!({"shell":"allow"}))?)
+        .await?;
+    assert!(store.approvals(true).await?.is_empty());
+    assert_eq!(store.run(&run.id).await?.state, "queued");
+    store
+        .change_global_permissions(serde_json::from_value(json!({"shell":"ask"}))?)
+        .await?;
     let run = claim(&store).await?;
     let call = store.next_call(&run).await?.unwrap();
-    let mut deny = chat.settings.clone();
-    deny.permissions.shell = crate::types::Decision::Deny;
+    assert!(!call.approved);
+    assert!(matches!(
+        store
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
+            .await?,
+        CallStart::NeedsApproval
+    ));
+    let approval = store.approvals(true).await?.remove(0);
+    assert_ne!(approval["id"], new);
+    store.decide(approval["id"].as_str().unwrap(), true).await?;
+    let run = claim(&store).await?;
+    let call = store.next_call(&run).await?.unwrap();
     store
-        .change_chat(
-            &chat.id,
-            super::ChatChange {
-                title: None,
-                settings: Some(deny),
-                pinned: None,
-                archived: None,
-                read_through: None,
-            },
-        )
+        .change_global_permissions(serde_json::from_value(json!({"shell":"deny"}))?)
         .await?;
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings)
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
             .await?,
         CallStart::Denied
     ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_denial_clears_pending_calls_and_read_only_ceiling_still_applies() -> Result<()> {
+    let (_temp, store) = fresh().await?;
+    let chat = store
+        .create_chat(NewChat {
+            mode: super::ChatMode::Quick,
+            ..NewChat::default()
+        })
+        .await?;
+    store
+        .submit(&chat.id, prompt("shell", "Try a fixture command"))
+        .await?;
+    let run = claim(&store).await?;
+    store.apply_inputs(&run).await?;
+    assistant(&store, &run, Some("run_command")).await?;
+    let call = store.next_call(&run).await?.unwrap();
+    assert!(matches!(
+        store
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
+            .await?,
+        CallStart::NeedsApproval
+    ));
+    store
+        .change_global_permissions(serde_json::from_value(json!({"write":"allow"}))?)
+        .await?;
+    assert_eq!(store.approvals(true).await?.len(), 1);
+    store
+        .change_global_permissions(serde_json::from_value(json!({"shell":"deny"}))?)
+        .await?;
+    assert_eq!(store.run(&run.id).await?.state, "queued");
+    assert!(store.approvals(true).await?.is_empty());
+    assert!(store.next_call(&run).await?.is_none());
+
+    let scheduled = store
+        .create_chat(NewChat {
+            settings: serde_json::from_value(
+                json!({"permission_ceiling":{"shell":"deny","write":"deny","mcp":"deny"}}),
+            )?,
+            ..NewChat::default()
+        })
+        .await?;
+    let mut spec = task_spec("scheduled-worker", "");
+    spec.target_chat_id = None;
+    let task = store.delegate(&scheduled.id, None, spec).await?;
+    store
+        .change_global_permissions(serde_json::from_value(json!({"shell":"allow"}))?)
+        .await?;
+    let child = store.run(task.active_run_id.as_deref().unwrap()).await?;
+    assert_eq!(
+        store.execution_policy(&child).await?.0.shell,
+        crate::types::Decision::Deny
+    );
     Ok(())
 }
 
@@ -250,7 +320,13 @@ async fn followup_receipt_remains_idempotent_after_worker_finishes() -> Result<(
     let top = store.chat("top").await?;
     assert!(matches!(
         store
-            .start_call(&actor, &call, ToolAccess::Ordinary, &top.settings)
+            .start_call(
+                &actor,
+                &call,
+                ToolAccess::Ordinary,
+                &top.settings,
+                &json!({})
+            )
             .await?,
         CallStart::Started
     ));
@@ -272,10 +348,9 @@ async fn followup_receipt_remains_idempotent_after_worker_finishes() -> Result<(
     assert_eq!(store.task_runs(&task.id, None, 20).await?.len(), 1);
     assert_eq!(store.inputs(&worker.id, None, 20).await?.len(), 2);
 
-    let existing = store.create_chat(NewChat::default()).await?;
-    let old = store
-        .delegate(&worker.id, None, task_spec("old", &existing.id))
-        .await?;
+    let mut sibling = task_spec("sibling", "");
+    sibling.target_chat_id = None;
+    let old = store.delegate("top", None, sibling).await?;
     assert!(
         store
             .follow_up_task(

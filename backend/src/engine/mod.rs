@@ -1,6 +1,7 @@
 mod context;
 mod context_summary;
 mod prompt_summary;
+mod responsibilities;
 mod summary;
 mod tool_sessions;
 mod turn;
@@ -9,7 +10,7 @@ pub use crate::store::SummarySettings;
 
 use crate::error::{Fault, Result};
 use crate::provider;
-use crate::store::Store;
+use crate::store::{RunLane, Store};
 use crate::types::Run;
 use futures::FutureExt;
 use std::collections::HashMap;
@@ -27,9 +28,14 @@ pub struct Service {
     pub(crate) writes: Arc<Mutex<()>>,
     pub(crate) oauth: crate::extensions::oauth::Broker,
     pub(crate) chatgpt: crate::provider::chatgpt::Broker,
-    active: Mutex<HashMap<String, CancellationToken>>,
+    active: Mutex<HashMap<String, ActiveRun>>,
     suspended_tools: Mutex<HashMap<String, tool_sessions::LoadedTools>>,
     workers: usize,
+}
+
+struct ActiveRun {
+    cancel: CancellationToken,
+    lane: RunLane,
 }
 
 impl Service {
@@ -54,6 +60,7 @@ impl Service {
 
     pub async fn schedule(self: Arc<Self>) -> anyhow::Result<()> {
         let summaries = tokio::spawn(self.clone().summaries());
+        let responsibilities = tokio::spawn(self.clone().schedule_responsibilities());
         let mut running = JoinSet::new();
         let mut failed_dispatches = 0;
         let mut failure: anyhow::Result<()> = Ok(());
@@ -89,21 +96,49 @@ impl Service {
         while running.join_next().await.is_some() {}
         self.suspended_tools.lock().await.clear();
         summaries.await?;
+        responsibilities.await?;
         failure
     }
 
     async fn dispatch(self: &Arc<Self>, running: &mut JoinSet<Result<()>>) -> Result<()> {
+        self.store.deliver_pending_reports().await?;
         self.store.wake_waiters().await?;
-        while !self.shutdown.is_cancelled() && running.len() < self.workers {
+        let slots = [
+            (RunLane::Coordinator, 1),
+            (RunLane::Manager, self.workers.min(4)),
+            (RunLane::Execution, self.workers),
+        ];
+        let limit: usize = slots.iter().map(|(_, count)| count).sum();
+        while !self.shutdown.is_cancelled() && running.len() < limit {
             let mut active = self.active.lock().await;
-            let Some(run) = self.store.claim(active.keys().map(String::as_str)).await? else {
+            let available: Vec<_> = slots
+                .iter()
+                .filter(|(lane, limit)| {
+                    active.values().filter(|run| run.lane == *lane).count() < *limit
+                })
+                .map(|(lane, _)| *lane)
+                .collect();
+            if available.is_empty() {
+                break;
+            }
+            let Some(claimed) = self
+                .store
+                .claim(active.keys().map(String::as_str), &available)
+                .await?
+            else {
                 break;
             };
             let cancel = CancellationToken::new();
-            active.insert(run.id.clone(), cancel.clone());
+            active.insert(
+                claimed.run.id.clone(),
+                ActiveRun {
+                    cancel: cancel.clone(),
+                    lane: claimed.lane,
+                },
+            );
             drop(active);
             let svc = self.clone();
-            running.spawn(async move { svc.drive(run, cancel).await });
+            running.spawn(async move { svc.drive(claimed.run, cancel).await });
         }
         Ok(())
     }
@@ -136,8 +171,8 @@ impl Service {
     pub async fn cancel(&self, id: &str) -> Result<Run> {
         let run = self.store.request_cancel(id).await?;
         self.suspended_tools.lock().await.remove(id);
-        if let Some(token) = self.active.lock().await.get(id) {
-            token.cancel();
+        if let Some(active) = self.active.lock().await.get(id) {
+            active.cancel.cancel();
         }
         Ok(run)
     }

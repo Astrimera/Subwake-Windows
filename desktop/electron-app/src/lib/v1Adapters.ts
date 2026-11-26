@@ -1,3 +1,5 @@
+import { readWorkProposal } from "./responsibilities";
+import { isDelegationNotice } from "./v1Delegation";
 import { policyPermissions } from "../../electron/permissions.mjs";
 import type {
   AgentTask,
@@ -46,6 +48,26 @@ export const V1_TERMINAL_RUN_STATES = new Set<V1RunState>([
 
 export function isV1RunActive(state: string | null | undefined): boolean {
   return Boolean(state && V1_ACTIVE_RUN_STATES.has(state as V1RunState));
+}
+
+export function canSteerV1Run(run: V1Run | null | undefined): run is V1Run {
+  return Boolean(run && isV1RunActive(run.state) && !run.awaiting_reports && !run.cancel_requested);
+}
+
+function runRank(run: V1Run): number {
+  if (!isV1RunActive(run.state)) return 0;
+  if (!canSteerV1Run(run)) return 1;
+  return run.started_at != null ? 3 : 2;
+}
+
+function preferRun(candidate: V1Run, current: V1Run): boolean {
+  const rank = runRank(candidate) - runRank(current);
+  return rank > 0 || (rank === 0 && candidate.seq > current.seq);
+}
+
+export function selectV1ChatRun(runs: V1Run[]): V1Run | null {
+  return runs.reduce<V1Run | null>((current, candidate) =>
+    current == null || preferRun(candidate, current) ? candidate : current, null);
 }
 
 export const CODEY_DEFAULT_POLICY_STORAGE_KEY = "codey-default-policy";
@@ -414,10 +436,11 @@ export function mapV1ChatToSessionSummary(
 ): SessionSummary {
   const project = chat.project_id ? projectsById.get(chat.project_id) : undefined;
   const chatRuns = runsByChatId?.get(chat.id) || [];
-  const activeRun = chatRuns.find((run) => isV1RunActive(run.state));
-  const latestRun = activeRun || chatRuns[0] || null;
+  const latestRun = selectV1ChatRun(chatRuns);
+  const activeRun = canSteerV1Run(latestRun) ? latestRun : null;
   const effectiveRunState = latestRun?.state || chat.run_state || null;
-  const running = isV1RunActive(effectiveRunState);
+  const waitingForReports = Boolean(latestRun?.awaiting_reports);
+  const running = !waitingForReports && isV1RunActive(effectiveRunState);
 
   const activeChildTasks = tasks
     ? tasks.filter(
@@ -447,12 +470,12 @@ export function mapV1ChatToSessionSummary(
     task_intensity: resolvedIntensity,
     thread_id: chat.id,
     turn_id: latestRun?.id ?? null,
-    status: mapV1RunStateToSessionStatus(effectiveRunState),
+    status: waitingForReports ? "waiting_reports" : mapV1RunStateToSessionStatus(effectiveRunState),
     error: latestRun?.error || null,
     pinned: chat.pinned ? 1 : 0,
     paused: 0,
     running,
-    pending_count: effectiveRunState === "queued" ? 1 : 0,
+    pending_count: running && effectiveRunState === "queued" ? 1 : 0,
     active_agent_count: (running ? 1 : 0) + activeChildTasks,
     options: JSON.stringify({
       v1Settings: {
@@ -470,9 +493,23 @@ export function mapV1ChatToSessionSummary(
     unread_count: chat.unread || 0,
     prompt_summary: null,
     mode: chat.mode === "quick" ? "quick" : "workspace",
+    chat_kind: chat.kind,
     project_id: chat.project_id ?? null,
     archived: Boolean(chat.archived),
   };
+}
+
+// Older selections may contain the provider's model slug. Never guess between
+// two registered providers that offer the same slug.
+export function resolveV1ModelReference(
+  models: readonly V1Model[],
+  reference: string | null | undefined
+): V1Model | undefined {
+  if (!reference) return undefined;
+  const byId = models.find((model) => model.id === reference);
+  if (byId) return byId;
+  const bySlug = models.filter((model) => model.spec.model === reference);
+  return bySlug.length === 1 ? bySlug[0] : undefined;
 }
 
 export function filterModelEffortsByCapabilities(
@@ -605,8 +642,9 @@ export function buildV1ConversationMessages(params: {
   filesById: Map<string, V1File>;
   streamingDelta?: StreamingDeltaState | null;
   activeRun?: V1Run | null;
+  supervisor?: boolean;
 }): CoordinatorMessage[] {
-  const { chatId, messages, inputs, filesById, streamingDelta, activeRun } = params;
+  const { chatId, messages, inputs, filesById, streamingDelta, activeRun, supervisor } = params;
   const out: CoordinatorMessage[] = [];
   const appliedMessageSeqs = new Set<number>();
 
@@ -623,6 +661,7 @@ export function buildV1ConversationMessages(params: {
     const item = msg.item;
     if (item.type === "user") {
       const receipt = receiptByMsgSeq.get(msg.seq);
+      if (supervisor && receipt?.user_authored === false) continue;
       const attachments =
         Array.isArray(item.files) && item.files.length > 0
           ? buildAttachmentsFromFileIds(item.files, filesById)
@@ -645,10 +684,12 @@ export function buildV1ConversationMessages(params: {
         attachments,
       });
     } else if (item.type === "assistant") {
-      const hasCalls = Array.isArray(item.calls) && item.calls.length > 0;
-      const callSummary = hasCalls
-        ? item.calls.map((c) => `${c.name}()`).join(" · ")
-        : "";
+      if (supervisor && item.calls?.length) continue;
+      const calls = Array.isArray(item.calls)
+        ? item.calls.filter((call) => call.name !== "propose_responsibility")
+        : [];
+      const hasCalls = calls.length > 0;
+      const callSummary = calls.map((c) => `${c.name}()`).join(" · ");
       const text = item.text || (hasCalls ? callSummary : "");
       if (!text.trim() && !hasCalls) continue;
       out.push({
@@ -666,15 +707,17 @@ export function buildV1ConversationMessages(params: {
         run_id: msg.run_id,
       });
     } else if (item.type === "tool") {
+      const proposal = item.name === "propose_responsibility" ? readWorkProposal(item.output) : null;
+      if (supervisor && !proposal) continue;
       out.push({
         id: `msg:${msg.seq}`,
         session_id: chatId,
         thread_id: chatId,
-        role: "progress",
-        text: formatToolOutputBrief(item.name, item.output),
+        role: proposal ? "assistant" : "progress",
+        text: proposal?.plan.title || formatToolOutputBrief(item.name, item.output),
         status: "delivered",
         created: msg.created_at / 1000,
-        phase: "commentary",
+        phase: proposal ? "final_answer" : "commentary",
         updated_revision: msg.seq,
         notification_sequence: msg.seq,
         seq: msg.seq,
@@ -684,6 +727,7 @@ export function buildV1ConversationMessages(params: {
         tool_output: item.output,
       });
     } else if (item.type === "notice") {
+      if (supervisor && isDelegationNotice(item.text)) continue;
       out.push({
         id: `msg:${msg.seq}`,
         session_id: chatId,
@@ -710,7 +754,7 @@ export function buildV1ConversationMessages(params: {
     const dedupKey = `${inp.run_id}:${inp.request_id}`;
     if (seenReceiptKeys.has(dedupKey)) continue;
     seenReceiptKeys.add(dedupKey);
-    if (inp.item.type !== "user") continue;
+    if (inp.item.type !== "user" || (supervisor && !inp.user_authored)) continue;
     const attachments =
       Array.isArray(inp.item.files) && inp.item.files.length > 0
         ? buildAttachmentsFromFileIds(inp.item.files, filesById)
@@ -744,7 +788,7 @@ export function buildV1ConversationMessages(params: {
     streamingDelta &&
     streamingDelta.chatId === chatId &&
     streamingDelta.text.trim().length > 0 &&
-    (!activeRun || isV1RunActive(activeRun.state))
+    (!activeRun || (streamingDelta.runId === activeRun.id && activeRun.state === "running"))
   ) {
     out.push({
       id: `stream:${streamingDelta.runId}:${streamingDelta.step}`,
@@ -807,7 +851,10 @@ export function mapV1TaskToAgentTask(
     root_thread_id: task.source_chat_id,
     source_chat_id: task.source_chat_id,
     target_chat_id: task.target_chat_id,
+    target_kind: targetChat?.kind ?? (task.spec.target_tier === "worker" ? "agent"
+      : task.spec.target_tier === "manager" ? "standalone" : undefined),
     parent_task_id: task.parent_task_id,
+    supervisor_run_id: task.supervisor_run_id,
     active_run_id: task.active_run_id,
     run_state: task.run_state,
     run_model_id: task.run_model_id,
@@ -827,11 +874,11 @@ export function mapV1RunsToAgents(
   projectsById: Map<string, V1Project>,
   tasksById: Map<string, V1Task>
 ): CoordinatorAgent[] {
-  // Keep latest run per chat_id so each chat/worker appears cleanly once
+  // Keep one row per chat, preferring a live assignment over a newer finished turn.
   const latestByChat = new Map<string, V1Run>();
   for (const r of runs) {
     const existing = latestByChat.get(r.chat_id);
-    if (!existing || r.seq > existing.seq) {
+    if (!existing || preferRun(r, existing)) {
       latestByChat.set(r.chat_id, r);
     }
   }

@@ -69,10 +69,7 @@ async fn sync_models(State(service): State<Arc<Service>>) -> Result<Json<Value>>
 }
 
 async fn refresh_quota(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
-    let quota = service
-        .store
-        .refresh_chatgpt_quota(&service.client)
-        .await?;
+    let quota = service.store.refresh_chatgpt_quota(&service.client).await?;
     Ok(Json(json!({"quota": quota})))
 }
 

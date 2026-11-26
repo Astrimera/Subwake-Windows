@@ -9,6 +9,7 @@ use std::fmt;
 #[derive(Debug)]
 pub struct Fault {
     status: StatusCode,
+    transient_transport: bool,
     pub code: &'static str,
     pub message: String,
 }
@@ -19,6 +20,7 @@ impl Fault {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
+            transient_transport: false,
             code,
             message: message.into(),
         }
@@ -38,6 +40,15 @@ impl Fault {
     }
     pub fn upstream(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_GATEWAY, "provider_error", message)
+    }
+    pub fn upstream_transport(message: impl Into<String>) -> Self {
+        Self {
+            transient_transport: true,
+            ..Self::upstream(message)
+        }
+    }
+    pub fn is_transient_transport(&self) -> bool {
+        self.transient_transport
     }
     pub fn internal(error: impl fmt::Display) -> Self {
         tracing::error!(%error, "CodeY operation failed");

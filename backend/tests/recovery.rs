@@ -38,6 +38,9 @@ async fn interrupted_command_keeps_same_run_and_requires_resolution() -> Result<
     tokio::fs::create_dir(&root).await?;
     let old = tmp.path().join("unused");
     let backend = Backend::start(&data, &old).await?;
+    backend
+        .patch("/permissions", json!({"shell":"allow"}))
+        .await?;
     let model_id = backend
         .add_model(&model.url, "worker", "chat_completions")
         .await?;
@@ -45,14 +48,18 @@ async fn interrupted_command_keeps_same_run_and_requires_resolution() -> Result<
         .put("/summary-settings", json!({"automatic":false}))
         .await?;
     let project = backend
-        .project_chat(
-            &root,
-            json!({"model_id":model_id,"permissions":{"shell":"allow"}}),
+        .post("/projects", json!({"title":"Recovery test","root":root}))
+        .await?;
+    let chat = backend
+        .post(
+            "/chats",
+            json!({"mode":"quick","project_id":id(&project),
+            "settings":{"model_id":model_id}}),
         )
         .await?;
     let submission = backend
         .post(
-            &format!("/chats/{project}/runs"),
+            &format!("/chats/{}/runs", id(&chat)),
             json!({
                 "request_id":"interruption","input":{"text":"Run the isolated test."}
             }),

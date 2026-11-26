@@ -1,6 +1,6 @@
 # CodeY Rust 后端交接
 
-版本 0.3.0，HTTP 协议版本 1，SQLite schema 版本 5。快速对话、旧入口替换和显式导入的桌面接入见“快速对话与跨 Harness 导入”。
+版本 0.4.0，HTTP 协议版本 1，SQLite schema 版本 7。三层派工、自动回报与桌面接入见“三层派工与自动唤醒”。快速对话和显式导入见“快速对话与跨 Harness 导入”。
 
 ## 构建与启动
 
@@ -14,11 +14,11 @@ cargo test --locked
 .\target\release\codey-backend.exe --data-dir "$env:LOCALAPPDATA\CodeY\backend-v1"
 ```
 
-- 默认监听 `127.0.0.1:0`，由系统分配端口。`--bind` 只接受回环地址，`--workers` 控制同时活跃的执行数，默认 6，范围 1–32。
+- 默认监听 `127.0.0.1:0`，由系统分配端口。`--bind` 只接受回环地址。`--workers` 控制执行代理与快速对话共用的并发额度，默认 6，范围 1–32。总控有独立的 1 个额度，负责人有独立的 `min(--workers, 4)` 个额度。
 - 启动器必须选一个 CodeY 专用的用户目录。`--data-dir` 优先于 `CODEY_DATA_DIR`，Windows 默认 `%LOCALAPPDATA%\CodeY\backend-v1`，Unix 默认 `$XDG_DATA_HOME/CodeY/backend-v1` 或 `~/.local/share/CodeY/backend-v1`。同一目录一次由一个后端进程持锁。
 - 后端打开 SQLite、恢复中断状态后，在数据目录写出 `connection-v1.json`。主进程读出 `api_version`、`base_url`、`token` 和 `pid`，发出带凭据的 `GET /health`，收到 `status: "ready"` 即可加载。上次崩溃可能留下旧连接文件，应以本次进程和健康检查为准。
-- `/api/v1` 下所有 API 请求使用 `Authorization: Bearer <token>`。由 Electron 主进程持有连接凭据，通过 preload 提供受限 IPC 并转发事件。后端拒绝带 `Origin` 的 API 请求，请从主进程发 HTTP 请求。对系统浏览器开放的回调为监听根地址上的 `GET /oauth/mcp/callback`，使用一次性 OAuth state 校验。连接文件随启动轮换，正常退出后移除。主进程应监控子进程退出，并使用带退避的重启。正常退出时先发 `POST /admin/shutdown`，再等待进程退出。
-- 数据目录包含 `codey.sqlite3`（含运行时 WAL）、`files/` 和显式导入的 `skills/`。启动前备份上一版 CodeY 专用数据目录。新进程将已交付的 schema 2、3 或 4 通过事务升级至 5，保留会话 ID、历史、任务、审批、事件游标和文件引用。已有会话默认归入 `workspace`。schema 5 新增订阅账号存储。回滚旧程序时需停服并恢复升级前对应版本的备份。全新目录只有新建的顶层会话。CodeY 会话和扩展使用自己的存储，历史导入从用户选定的文件开始。
+- `/api/v1` 下所有 API 请求使用 `Authorization: Bearer <token>`。由 Electron 主进程持有连接凭据，通过 preload 提供受限 IPC 并转发事件。后端拒绝带 `Origin` 的 API 请求，请从主进程发 HTTP 请求。对系统浏览器开放的回调为监听根地址上的 `GET /oauth/mcp/callback`，使用一次性 OAuth state 校验。连接文件随启动轮换，正常退出后移除。主进程应监控子进程退出，并使用带退避的重启。桌面退出时通过 `GET /responsibilities/keep-alive` 查询待处理的派工回报、任务与长期事项是否需要后台服务。返回 `needed:false` 时发 `POST /admin/shutdown`，再等待进程退出。
+- 数据目录包含 `codey.sqlite3`（含运行时 WAL）、`files/` 和显式导入的 `skills/`。启动前备份上一版 CodeY 专用数据目录。新进程在事务中将已交付的 schema 2–6 升级至 7，保留会话 ID、类型、历史、任务、审批、事件游标和文件引用。schema 5 加入订阅账号存储，schema 6 加入长期事项和工作记忆，schema 7 加入监督运行关联和回报队列。回滚旧程序时需停服并恢复升级前对应版本的备份。全新目录只有新建的顶层会话。CodeY 会话和扩展使用自己的存储，历史导入从用户选定的文件开始。
 - 单用户桌面后端。内置文件工具以登记的项目目录为边界。文件和父路径以实际打开的句柄核验。获准的 shell、已启用的本机 MCP 程序以当前用户身份执行，具备该用户的操作系统权限。内置命令进程保留常用 PATH、Rust 和 MSVC 开发变量，并配置 Windows PowerShell 输出为 UTF-8。以审批卡明确展示实际操作。MCP 的连接和工具发现也会启动已启用的服务器，导入插件时请把服务器命令、参数和环境变量映射展示给用户。
 
 ## 目录与依赖方向
@@ -28,7 +28,9 @@ cargo test --locked
 | `src/lib.rs`、`src/main.rs` | 进程入口、专用数据目录、监听、连接文件 |
 | `src/http/` | 本地 v1 API、路由鉴权、SSE |
 | `src/engine/` | 活跃运行调度、模型与工具循环、摘要、上下文 |
+| `src/agents.rs` | 三层角色的身份、提示词和内置工具边界 |
 | `src/store/` | SQLite schema、会话、输入回执、任务、审批、恢复、事件 |
+| `src/store/supervision/` | 持久化子任务回报、给父运行投递输入、恢复或创建自动跟进轮次 |
 | `src/provider/` | 模型目录、共享服务凭据、能力探测与选型、Responses 和 Chat Completions 适配 |
 | `src/tools/`、`src/process.rs` | 工具定义、会话与任务工具、审批后的工作区操作、子进程生命周期 |
 | `src/extensions/` | 项目规则、Skills、插件清单、角色导入、MCP 协商和 OAuth |
@@ -48,8 +50,8 @@ cargo test --locked
 | 方法与路径 | 请求及响应 |
 | --- | --- |
 | `GET /health` | `{status,backend,api_version,version}` |
-| `GET /capabilities` | `{api_version,backend_version,schema_version,features,mcp_versions,import_formats}`。快速对话与导入用 `quick_chat`、`harness_chat_import`、`skill_package_import` 和 `mcp_config_import` 判断。订阅认证和服务档位分别由 `chatgpt_auth`、`chatgpt_service_tier` 标记，技能正文读取由 `skill_document` 标记。`import_formats` 返回支持的 `chats`、`mcp` 格式，省略 `format` 时自动识别。`mcp_oauth` 仅在支持 DPAPI 的 Windows 构建出现 |
-| `GET /state` | `{cursor,top_chat_id,projects,chats,chats_next_cursor,tasks,tasks_next_cursor,runs,approvals,models,summary_settings}`，用于启动视图 |
+| `GET /capabilities` | `{api_version,backend_version,schema_version,features,mcp_versions,import_formats}`。三层派工和后台唤醒由 `three_tier_delegation`、`delegation_wakeups` 标记。快速对话与导入由 `quick_chat`、`harness_chat_import`、`skill_package_import`、`mcp_config_import` 标记。订阅认证、服务档位、技能正文、长期事项和事项草案分别对应 `chatgpt_auth`、`chatgpt_service_tier`、`skill_document`、`responsibilities`、`responsibility_proposals`。`import_formats` 返回支持的 `chats`、`mcp` 格式，省略 `format` 时自动识别。`mcp_oauth` 仅在支持 DPAPI 的 Windows 构建出现 |
+| `GET /state` | `{cursor,top_chat_id,projects,chats,chats_next_cursor,tasks,tasks_next_cursor,runs,approvals,models,global_permissions,summary_settings}`，用于启动视图 |
 | `GET /events?after=seq` | SSE。支持 `Last-Event-ID` |
 | `POST /admin/shutdown` | 返回 `{ok:true}` 后停止接单 |
 | `GET /projects` | `{projects}` |
@@ -62,7 +64,7 @@ cargo test --locked
 | `GET /chats/{id}/inputs` | `{inputs}`，接受输入回执，按输入 seq 升序，支持 `before`、`limit` |
 | `GET /chats/{id}/runs` | `{runs}`，按新到旧，支持 `before` 及 `limit` |
 | `POST /chats/{id}/runs` | 发送一条消息，返回 `Run` |
-| `GET /runs/{id}` | 单个 `Run`，含状态、选择的模型和思考等级、步数、错误 |
+| `GET /runs/{id}` | 单个 `Run`，含状态、`awaiting_reports`、选择的模型和思考等级、步数、错误 |
 | `POST /runs/{id}/steer` | `{request_id,input}`，将跟进加入当前 run，模型在下一步读取 |
 | `PATCH /runs/{id}/model` | `{model_id,effort?}`，下一次模型请求使用新选项 |
 | `POST /runs/{id}/cancel` | 请求取消，等待 `run.state` 进入终态 |
@@ -82,10 +84,58 @@ cargo test --locked
 ```
 
 - 会话 `kind` 取 `top`、`project`、`standalone`、`agent`。`mode` 选择快速对话或工作区视图，项目侧栏按 `project_id` 归组。列表额外有 `unread` 和 `run_state`。在 `/inputs` 读取已接受的输入，包括未送到模型就终止的输入。每条回执包含 `seq`、`run_id`、`request_id`、`item`、`user_authored`、`state`、`message_seq` 和 `created_at`。回执状态是 `pending`、`applied` 或 `closed`。用 `run_id` 与 `request_id` 合并本地回显，通过 `message_seq` 和已显示的会话消息去重。输入 seq 与消息 seq 各自独立。
-- `Chat.settings` 形如 `{model_id,effort,role_id?,permissions:{write,shell,mcp},skills:[],mcp_servers:[],plugins:[]}`。`permissions` 取 `ask`、`allow` 或 `deny`，默认为 `ask`。受派运行同时遵守派工链和会话父链的更严格权限及工具限制。修改会话设置时传完整对象并保留现有的 `role_id`。
-- `Run.state` 取 `queued`、`running`、`waiting_approval`、`waiting_workers`、`needs_recovery`、`succeeded`、`failed`、`cancelled`。同一个会话同时只运行一条请求，其他会话可以并行。`started_at` 表示首次领取执行时间。等待审批、子任务和恢复的 run 持续占用其会话的执行权。执行请求的模型和思考等级也可由代理通过 `set_model`、`list_models` 选择。
-- 重启会重新排队模型阶段和已完成工具后的阶段。已经发出、尚无结果的工具进入 `needs_recovery`。用户核对实际副作用后选择 `skip` 或 `retry`，重试会重新检查权限并生成独立的新审批 ID。待审批和待子任务保留原关联。取消或跟进可能与上一个模型回包并发，UI 以持久化运行状态为准。
+- `Chat.settings` 形如 `{model_id,effort,role_id?,permission_ceiling?,skills:[],mcp_servers:[],plugins:[]}`。修改会话设置时传完整对象并保留现有的 `role_id` 与 `permission_ceiling`。旧版 `settings.permissions` 仍可读写以兼容旧会话数据，当前允许项由 `/permissions` 管理。
+- `Run.state` 取 `queued`、`running`、`waiting_approval`、`waiting_workers`、`needs_recovery`、`succeeded`、`failed`、`cancelled`。同一会话同时只执行一个 run。`started_at` 表示首次领取执行时间。等待审批或恢复的 run 保有会话执行权。`awaiting_reports:true` 表示监督轮次已交还会话执行权，可以发送新消息。唤醒后会回到 `running` 并清除该标记，继续原监督轮次。代理可以通过 `set_model`、`list_models` 选择模型及思考等级。
+- 重启会重新排队模型阶段和已完成工具后的阶段。派工、跟进、回报和验收可复用已提交的回执。已发出但结果不明的工作区工具进入 `needs_recovery`，用户核对实际副作用后选择 `skip` 或 `retry`。重试会重新检查权限并生成独立的新审批 ID。待审批和待子任务保留原关联。UI 以持久化运行状态为准。
 - `Message` 形如 `{seq,chat_id,run_id,item,created_at}`。`item.type` 取 `user`、`assistant`、`tool`、`notice`。`user.files` 为附件 ID，`assistant` 含 `text` 及 `calls`，`tool` 含 `name`、`call_id` 与 `output`。
+
+### 全局工具权限
+
+`GET /permissions` 返回 `{permissions:{write,shell,mcp},revision}`，同 `GET /state` 的 `global_permissions` 字段。`PATCH /permissions` 按字段合并，例如 `{"shell":"allow"}`。三个字段各取 `ask`、`allow` 或 `deny`。前端检测 `global_permissions` 能力，统一使用这份设置，并按 `revision` 接收 `permissions.changed` 事件。首次升级以原全局总控的设置为初值，新库三项均为 `ask`。
+
+现有和新建会话在开始工具调用时读取当前策略。派工链和会话父链的角色限制及显式 `permission_ceiling` 仍适用。定时任务通过 `permission_ceiling` 保留自己的运行上限。
+
+修改某项权限会重新判断该类别的待审批调用。允许时原调用重新入队，执行前再次检查权限。禁止时该调用以权限拒绝结束，原轮次继续处理。事件 `approval.resolved` 的 `source` 为 `global_permissions`。已开始的工具和 `question` 类待答复保持原状态。
+
+### 长期事项、调度与工作记忆
+
+| 方法与路径 | 请求及响应 |
+| --- | --- |
+| `GET /responsibilities` | `{items}`。每个事项含项目 ID、专属会话 ID、计划、下次触发时间及最近五次运行。运行条目含状态、结果摘要和可用的外部来源 |
+| `POST /responsibilities` | `{request_id,project_id,plan}`。以请求 ID 去重，创建时登记一个固定会话 |
+| `PUT /responsibilities/{id}` | `{revision,plan?,paused?}`。编辑计划、暂停或恢复。并发编辑使用版本号校验 |
+| `POST /responsibilities/{id}/runs` | `{request_id}`。立即运行一次。同一事项的自动或手动运行依次使用该事项会话 |
+| `POST /responsibilities/{id}/notes` | `{request_id,text,expires_at?}`。确认并储存只对该事项生效的补充要求 |
+| `POST /responsibilities/{id}/skill` | `{run_id,name,description,instructions}`。以这件事项的成功运行作为来源，在托管目录生成 `SKILL.md` 并登记到技能目录 |
+| `GET /work-memories` | `{items}` |
+| `POST /work-memories` | `{request_id,memory}`。记忆包含 `kind`、`text`、`source` 和可选的项目、事项、来源会话、来源运行及到期时间 |
+| `PUT /work-memories/{id}`、`DELETE /work-memories/{id}` | 修改记忆传完整对象，删除返回 `{ok:true}` |
+| `GET /responsibilities/keep-alive` | `{needed}`。覆盖长期事项、活跃的委派运行和待送达回报，供主进程决定退出桌面时是否保留后端 |
+
+- 总控对话中的 `propose_responsibility` 工具生成草案，回执会保存到该对话的工具消息。桌面显示草案，并在用户确认后以回执中的 `request_id` 调用创建接口。已有事项会返回该请求 ID，客户端可据此恢复确认状态。日历草案未指定 UTC 偏移时，桌面在确认时使用本机偏移。
+- `plan` 包含 `title`、`objective`、`deliverable`、`trigger`，模型 ID 和思考等级为可选。事项会话按负责人角色规划和派工，使用其权限和审批。触发回执和运行队列在同一 SQLite 事务中提交。若错过了多个调度时间，后端恢复时最多补触发一次，再从当前时间计算下次触发。
+- `trigger.kind` 接受 `manual`、`interval`、`calendar` 和 `github`。`interval` 使用 `minutes`。`calendar` 使用 `days`（星期日为 0）、`hour`、`minute` 与固定 `offset_minutes`（相对 UTC 的分钟数）。固定偏移按保存的值执行。
+- `github` 使用 `owner`、`repo`、`branch`、`minutes`，检查间隔至少 5 分钟。Rust 后端通过 GitHub API 读取分支头，首次成功检查建立基线，之后每个首次出现的新提交触发一次。私有仓库可以在启动后端的环境设置 `CODEY_GITHUB_TOKEN`，令牌需要对指定仓库的 Contents 具备读取权限。
+- 后台调度需要电脑保持唤醒。退出桌面后，只要还有待执行的定时事项或未结束的事项运行，已有 Rust 进程会保留。下次打开桌面会重新连接该进程。
+- 用户确认的工作记忆会按全局、项目或事项范围进入模型上下文。临时要求到期后自动停止注入。原会话摘要继续承担对话历史压缩。
+
+### 三层派工与自动唤醒
+
+| 角色 | API 标识 | 职责和派工入口 |
+| --- | --- | --- |
+| 全局总控 | `kind:"top"` | 与用户讨论优先级，跟踪事项和验收。用 `start_manager` 启动负责人，用 `spawn_agent` 直接派执行代理，用 `delegate_task` 把新任务交给现有负责人或执行代理 |
+| CodeY 负责人 | `mode:"workspace"`，`kind:"project"` 或 `"standalone"` | 按项目或主题拆解任务，通过 `spawn_agent` 启动执行代理，通过 `delegate_task` 复用自己已有的执行代理。检查结果和证据，再向派工的总控回报。用户直接找负责人时，由负责人直接答复 |
+| 执行代理 | `kind:"agent"` | 通过项目工具读写文件、运行命令、调试和验证，使用 `publish_artifact` 交付。最终结果交给当前任务的派工方。执行会话可以在新任务中重复使用 |
+| 快速对话 | `mode:"quick"` | 直接处理用户发送的消息，使用现有快速对话入口 |
+
+总控和负责人可以查看项目、任务与交付证据，内置工作区写文件、命令和发布工具由执行代理处理。两层监督会话默认用几句短话说明进展、结果或待决定事项。详细解释、日志或 diff 按用户要求展开。执行代理显式回报用 `report_to_parent({message,status?})`，`status` 取 `progress` 或 `blocked`，默认 `progress`。用户对工具的审批仍通过原审批接口处理。
+
+已有的 `workspace` 会话升级后按负责人身份运行。升级前停在审批中的工具继续时会重新检查角色权限。原会话可派执行代理承接写文件和运行命令的步骤。
+
+1. **派出任务。** 创建子任务会立即返回任务 ID，随后由后端调度。两层监督会话都可通过 `follow_up_task` 补充自己派出的任务，可选切换模型和思考等级。用 `task_status` 查询进展，旧 `wait_for_task` 也会立即返回当前状态。任务完成验收后，可以用同一个 `target_chat_id` 发一个新任务。
+2. **交还执行权。** 监督代理发出简短答复后，如果自己派出的任务还在运行，原 run 进入 `waiting_workers` 并设置 `awaiting_reports:true`，让出并发额度和会话执行权。等待期间创建新对话轮次仍走 `POST /chats/{id}/runs`。若用户明确在补充该监督轮次，使用原 run 的 `/steer`。客户端用 `model.started`、`model.delta` 和终止事件控制回复动画。等待回报时保持输入框可用。
+3. **回报和唤醒。** 执行代理的进展、待审批、待恢复、失败、取消和最终结果都会入库。负责人有下属任务在运行时，回复是给上级的进展回报。下属结束后，负责人可以核对证据、续派工作，或者完成这一轮并向总控回报。总控直接派执行代理时只经过一跳。运行时将回报作为 `item.type:"notice"`、`user_authored:false` 投递，恢复关联的监督 run。原 run 已结束或没有关联时，后端会给父会话排一个跟进轮次。桌面只消费状态和消息事件即可。
+4. **恢复和取消。** 回报、运行状态和输入回执在 SQLite 中保存。重启后继续投递待处理回报。归档会话恢复后接收积存的回报。取消监督轮次后，下属的后续回报可在父会话历史查看。取消执行任务使用该执行 run 的取消接口。
 
 ### 派工、证据和审批
 
@@ -114,11 +164,15 @@ cargo test --locked
 }
 ```
 
-省略 `target_chat_id` 会创建独立的 agent 会话，可选 `project_id`。已有目标 ID 会使用同一个会话、历史和正常发消息链路来接收任务，模型和思考等级写入该任务的执行记录。顶层可在 CodeY 范围按项目搜索、读取和选择目标。普通会话的模型只可委派给其子会话。后端在目标执行完成后产生任务状态事件，把执行回复的摘录发回来源会话，并保存 `result_message_seq` 供客户端打开执行者的完整消息。顶层可以用 `list_tasks` 查找任务、用 `wait_for_task` 等待回传、用 `read_task_artifact` 核读实际产物。遇到仍受依赖阻塞的任务时，等待工具会先返回前置任务状态，调度者可以处理需要验收的条件。
+省略 `target_chat_id` 时通过 `target_tier:"manager"` 创建负责人，或通过 `target_tier:"worker"` 创建执行代理，默认创建执行代理。指定项目用 `project_id`。提供已有目标 ID 会沿用该会话的历史和正常发消息链路。总控可按项目搜索并选择目标。负责人只可选择自己已有的执行代理。工作区文件与验收命令需要项目上下文。
+
+总控用 `search_projects({query})` 查找已登记的项目，包括尚未创建对话的工作区。返回的项目 ID 可用于创建负责人或执行代理。派工也接受唯一匹配的项目名、文件夹名或完整路径。存在同名项目时使用项目 ID 或完整路径。
 
 派工请求可带 `role_id` 和 `required_capabilities`，例如 `["tools","vision"]`。创建代理会话时会应用所选角色和默认模型，角色的验收命令并入 `checks`。派到已有会话时角色需与该会话相符。指定模型时要求其满足所有能力条件。由后端选型时优先考虑原会话或角色的默认模型，再查找其他符合条件的模型。能力条件在该任务续跑和运行中切模型时继续校验，无法满足时返回 409。实际思考等级由 `effort` 和相应默认值决定。
 
-任务状态为 `open`、`review`、`completed`、`failed`、`cancelled`。展示 `active_run_id`、`run_model_id`、`run_effort`、`run_state` 和 `blocked_dependencies` 解释排队或阻塞。验收数据以当前 run 下 `run_command` 的零退出码和 `publish_artifact` 的文件快照为证。验收命令要求文本匹配，产物按项目相对路径匹配。`evidence.command_results` 提供近期命令的退出码和 stdout/stderr 摘录，完整输出见执行会话的工具消息。`evidence.prerequisites` 提供前置任务的状态。检查和交付物可留空，由审查者核对对话结果后结单。任务后续行为有独立的 run，用实际 `expected_run_id` 防止误验收旧轮次。
+任务状态为 `open`、`review`、`completed`、`failed`、`cancelled`。展示 `active_run_id`、`run_model_id`、`run_effort`、`run_state` 和 `blocked_dependencies` 解释排队或阻塞。用 `parent_task_id` 组装任务树，用 `supervisor_run_id` 找到负责处理回报的运行。用 `target_chat_id` 和 `result_message_seq` 打开下属的完整消息。
+
+同一项目内，由负责人在当前轮次验收完成的执行代理任务，可作为该负责人任务的交付证据。`evidence.accepted_worker_tasks` 返回这些执行任务 ID，`evidence.command_results` 提供退出码和有限的输出摘录，产物是 `publish_artifact` 保存的快照。查看产物详情时按文件 ID 加载，调用 `read_task_artifact` 时可用持有快照的任务 ID。验收命令按文本匹配，产物按项目相对路径匹配。检查和交付物可留空，由审查者核对结果后结单。用 `expected_run_id` 验收相应轮次。
 
 ### 模型、摘要与服务目录
 
@@ -245,15 +299,17 @@ data: {"seq":123,"kind":"message.appended","chat_id":"top","run_id":"<run-id>","
 | `extensions.authenticated`、`extensions.disconnected` | `data.id` 对应 MCP 服务器的 OAuth 状态 |
 | `roles.changed` | 角色列表和引用此角色的会话设置视图 |
 | `legacy.imported` | 按 `data.kind` 刷新项目或模型目录 |
+| `delegation.reported` | 外层 `chat_id` 是父会话，`run_id` 和 `task_id` 是回报来源的下属运行和任务。`data` 含 `report_seq`、`kind`、`child_chat_id`、可空的 `child_message_seq` 和 `approval_id`。`kind` 取 `progress`、`result`、`blocked`、`failed` 或 `cancelled` |
+| `delegation.delivered` | 同一 `data.report_seq` 对应的回报输入已入队。用 `wake_run_id`、`request_id` 对照 `input.applied` 或 `/inputs`，再按 `message_seq` 去重。仅展示于历史的回报中两个字段均可为空 |
 
 ## 前端接入清单
 
 1. **安装包和启动。** 在 `desktop/Launcher.cs` 及 `desktop/CoordinatorService.cs` 的启动路径接入 `codey-backend.exe`，携带独立数据目录。启动器和 Electron 主进程统一管理一个进程，等待 v1 健康检查。旧安装的配置留在旧数据目录。
 2. **传输适配。** 在 `desktop/electron-app/electron/coordinatorClient.cjs` 实现连接文件发现、Bearer 请求、SSE 断线恢复。在 `main.cjs`、`preload.cjs` 暴露会话、任务、审批、模型、文件 IPC。CodeY 这些操作走 Rust v1 路由，停止为它们创建 `nativeAppServerClient.cjs` 的 app-server 会话。浏览器和编辑器仍可使用桌面自身提供的窗口和渲染服务。
 3. **协议类型与缓存。** 在 `desktop/electron-app/src/types/protocol.ts` 增加 `Chat`、`Run`、`Task`、`Event`、`File` 和带错误码的响应类型。在 `App.tsx` 按新会话 ID、消息 seq 和 run ID 建缓存，展示 `top`，按 `project_id`、`pinned` 和 `updated_at` 生成 Projects、Pinned、Recent。接收 `unread/read_seq`，阅读完成后回写 read_through。
-4. **发送、进度与验收。** 给 `Composer.tsx` 的附件回显和发送接 `files` 与 `runs`，当前会话跟进接 `steer`，任务卡跟进接 `follow-up`，模型切换接 `model`。`TaskArchitecture.tsx`、`RightInspector.tsx`、`AgentsMonitorModal.tsx` 从 task/run 读取状态和证据，用 `target_chat_id` 打开原对话，以 `input.accepted` 标记接收，以 `input.applied` 显示送达执行记录。`AgentGroups.tsx` 按活跃与终态分组，进行中的代理默认只显示名称，已结束组默认折叠。`ApprovalCard.tsx` 展示批准、拒绝和回答。恢复卡显示待确认的工具和两种动作。运行中的回复以状态加增量文本更新，终态关掉等待动画。
+4. **发送、进度与验收。** 在 `protocol.ts` 和 `v1Adapters.ts` 接收 `awaiting_reports`、`supervisor_run_id`、`accepted_worker_tasks` 和新 SSE 事件。等回报的轮次显示“等待下属回报”，`Composer.tsx` 可继续发送独立消息。父会话主区显示正常的助理答复，回报摘录、日志和原消息链接放进可展开的任务详情。任务卡用 `parent_task_id` 画层级，跟进接 `follow-up`，模型切换接 `model`，用 `target_chat_id` 打开下属会话。进行中的代理默认只显示名称，已结束组默认折叠。审批卡通过工作代理的审批 ID 提交决定，恢复卡沿用原动作。
 5. **设置、摘要和文件。** 在 `ModelsModal.tsx` 与 `components/pages/SettingsPage.tsx` 接模型、摘要模型和扩展目录。在 `SummaryModal.tsx` 用 `summary.updated` 触发拉取。在 `MediaAttachments.tsx`、`ArtifactPreviewModal.tsx` 和 `components/svg/SvgEditorModal.tsx` 消费 Rust 的文件记录，预览需通过主进程读取，SVG 保存加版本参数。
-6. **联调验收。** 用新数据目录启动。登记实际可用的模型和项目，验证初始只有顶层会话、向原 CodeY 项目会话派工并切换模型、跟进与消息计数、审批、文件/图片、独立扩展、断线续读、重启恢复和任务验收。端到端回归使用独立运行目录、隔离环境和本地模拟模型/MCP。真实模型与桌面验收在接入后执行。获准的模型 endpoint 和 MCP 服务器可在集成环境单独运行探测。
+6. **联调验收。** 用独立数据目录登记可用模型与项目。让总控分别走“总控 → 负责人 → 执行代理”和“总控 → 执行代理”。执行代理占满额度时给总控发一条新消息。触发一次待审批并重启后端，批准后等结果自动逐级回传。检查跟进、模型切换、证据和 SSE 断线续读。端到端回归使用本地模拟模型。真实模型与桌面效果在接入后联调。
 
 ## 兼容功能接入
 
@@ -314,4 +370,4 @@ MCP 文件导入仅登记连接定义。可用组件提交后仍由用户按会�
 
 ## 交付范围
 
-本次交付独立 Rust 后端、回归测试和本文。隔离测试覆盖旧数据升级、启动时的会话隔离、快速对话与导入后续聊、重复导入、Skill 资源复制，以及跨 Harness MCP 配置的预览、登记和主动探测。桌面入口按本文接入后进行实际 UI 联调。
+Rust 回归覆盖三层派工、直接派执行代理、进展和阻塞自动唤醒、执行满载时回复用户、重启后恢复审批与交付，以及回报去重。Electron 已接入三层任务树、等待回报时独立发送、下属审批、回报历史和原回复定位。桌面联调使用独立数据目录及本地模拟模型。

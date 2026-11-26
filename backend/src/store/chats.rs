@@ -3,6 +3,7 @@ use super::{
     paging::{Cursor, Page},
     require_chat,
 };
+use crate::agents::DelegationTarget;
 use crate::error::{Fault, Result};
 use crate::types::{Chat, ChatSettings, Project, id, nonempty, now};
 use serde::{Deserialize, Serialize};
@@ -71,15 +72,15 @@ pub struct ChatListRow {
 pub(crate) async fn insert_chat(
     db: &mut SqliteConnection,
     new: NewChat,
-    parent: Option<&Chat>,
+    parent: Option<(&Chat, DelegationTarget)>,
 ) -> Result<Chat> {
-    let title = new.title.as_deref().unwrap_or(if parent.is_some() {
-        "执行代理"
-    } else {
-        "新对话"
-    });
+    let worker = matches!(parent, Some((_, DelegationTarget::Worker)));
+    let title = new
+        .title
+        .as_deref()
+        .unwrap_or(if worker { "执行代理" } else { "新对话" });
     nonempty(title, 256, "chat title")?;
-    let kind = if parent.is_some() {
+    let kind = if worker {
         "agent"
     } else if new.project_id.is_some() {
         "project"
@@ -104,8 +105,8 @@ pub(crate) async fn insert_chat(
     .bind(kind)
     .bind(title)
     .bind(&new.project_id)
-    .bind(parent.map(|p| &p.id))
-    .bind(parent.map_or(0, |p| p.depth + 1))
+    .bind(parent.map(|(p, _)| &p.id))
+    .bind(parent.map_or(0, |(p, _)| p.depth + 1))
     .bind(serde_json::to_string(&new.settings)?)
     .bind(now())
     .bind(now())
@@ -154,12 +155,6 @@ impl Store {
         .await?;
         self.commit(tx).await?;
         Ok(project)
-    }
-
-    pub async fn projects(&self) -> Result<Vec<Project>> {
-        Ok(sqlx::query_as("SELECT * FROM projects ORDER BY title,id")
-            .fetch_all(&self.pool)
-            .await?)
     }
 
     pub async fn chat(&self, id: &str) -> Result<Chat> {
@@ -230,6 +225,7 @@ impl Store {
                AND COALESCE(json_extract(m.item,'$.text'),'') <> '') AS unread,
              (SELECT r.state FROM runs r WHERE r.chat_id=c.id ORDER BY
                  (r.state IN ('succeeded','failed','cancelled')) ASC,
+                 (r.awaiting_reports<>0) ASC,
                  CASE WHEN r.state NOT IN ('succeeded','failed','cancelled') THEN (r.started_at IS NULL) ELSE 0 END,
                  r.seq DESC LIMIT 1) AS run_state
              FROM chats c LEFT JOIN projects p ON p.id=c.project_id

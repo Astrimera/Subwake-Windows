@@ -1,8 +1,7 @@
 use super::Service;
 use crate::error::Result;
-use crate::extensions::roles;
 use crate::tools::Tools;
-use crate::types::{Chat, Run};
+use crate::types::{Chat, Decision, Run};
 use serde_json::json;
 use std::time::Instant;
 
@@ -19,21 +18,29 @@ impl Service {
         chat: &Chat,
         previous: Option<LoadedTools>,
     ) -> Result<LoadedTools> {
-        let mcp_access = self.store.effective_permissions(run).await?.mcp;
-        let scopes = roles::scopes(&mut *self.store.pool.acquire().await?, run).await?;
+        let (permissions, scopes) = self.store.execution_policy(run).await?;
+        let mcp_access = permissions.mcp;
         let revision = self.store.extension_revision().await?;
         let configuration = serde_json::to_vec(&(
             &chat.settings.skills,
             &chat.settings.mcp_servers,
             &chat.settings.plugins,
-            mcp_access,
+            mcp_access == Decision::Deny,
             &scopes,
             revision,
         ))?;
         if let Some(existing) = previous.filter(|state| state.configuration == configuration) {
             return Ok(existing);
         }
-        let tools = Tools::load(&self.store, &self.client, chat, mcp_access, &scopes).await?;
+        let tools = Tools::load(
+            &self.store,
+            &self.client,
+            chat,
+            run.task_id.is_some(),
+            mcp_access,
+            &scopes,
+        )
+        .await?;
         if !tools.unavailable.is_empty() {
             self.store
                 .emit_run(
@@ -90,14 +97,13 @@ impl Service {
         for (id, loaded_at) in candidates {
             let run = self.store.run(&id).await?;
             let chat = self.store.chat(&run.chat_id).await?;
-            let access = self.store.effective_permissions(&run).await?.mcp;
-            let scopes = roles::scopes(&mut *self.store.pool.acquire().await?, &run).await?;
+            let (permissions, scopes) = self.store.execution_policy(&run).await?;
             let revision = self.store.extension_revision().await?;
             let config = serde_json::to_vec(&(
                 &chat.settings.skills,
                 &chat.settings.mcp_servers,
                 &chat.settings.plugins,
-                access,
+                permissions.mcp == Decision::Deny,
                 &scopes,
                 revision,
             ))?;

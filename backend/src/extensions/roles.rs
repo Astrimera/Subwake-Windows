@@ -1,7 +1,7 @@
 mod formats;
 mod policy;
 
-pub(crate) use policy::{RoleScope, scopes};
+pub(crate) use policy::RoleScope;
 
 use crate::error::{Fault, Result};
 use crate::store::{Store, emit};

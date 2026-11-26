@@ -72,6 +72,8 @@ pub struct ChatSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_intensity: Option<String>,
     pub permissions: Permissions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_ceiling: Option<Permissions>,
     pub skills: Vec<String>,
     pub mcp_servers: Vec<String>,
     pub plugins: Vec<String>,
@@ -181,6 +183,10 @@ pub struct Run {
     pub effort: Option<String>,
     pub steps: i64,
     pub max_steps: i64,
+    #[serde(default)]
+    pub awaiting_reports: bool,
+    #[serde(skip)]
+    pub turn_start_step: i64,
     pub answer_ready: bool,
     pub error: Option<String>,
     pub cancel_requested: bool,

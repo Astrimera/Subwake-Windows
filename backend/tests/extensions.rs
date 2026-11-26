@@ -49,7 +49,7 @@ async fn responses_plugin_mcp_question_summary_events_and_svg() -> Result<()> {
     let chat = backend
         .project_chat(
             &project,
-            json!({"model_id":model,"plugins":[id(&imported)],"permissions":{"mcp":"allow"}}),
+            json!({"model_id":model,"plugins":[id(&imported)]}),
         )
         .await?;
     let skill = imported["skills"][0].as_str().unwrap();
@@ -65,8 +65,25 @@ async fn responses_plugin_mcp_question_summary_events_and_svg() -> Result<()> {
     let waiting = backend
         .poll("/approvals", |v| !array(&v["approvals"]).is_empty())
         .await?;
+    assert_eq!(waiting["approvals"][0]["detail"]["kind"], "permission");
+    assert_eq!(
+        waiting["approvals"][0]["detail"]["mcp"]["server_name"],
+        "Testing MCP"
+    );
+    backend
+        .patch("/permissions", json!({"mcp":"allow"}))
+        .await?;
+    let waiting = backend
+        .poll("/approvals", |v| {
+            v["approvals"][0]["detail"]["kind"] == "question"
+        })
+        .await?;
     let approval = &waiting["approvals"][0];
-    assert_eq!(approval["detail"]["kind"], "question");
+    backend.patch("/permissions", json!({"mcp":"deny"})).await?;
+    assert_eq!(
+        backend.get("/approvals").await?["approvals"][0]["id"],
+        id(approval)
+    );
     backend
         .post(
             &format!("/runs/{run_id}/steer"),

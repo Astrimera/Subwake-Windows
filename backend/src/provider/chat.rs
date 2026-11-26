@@ -61,7 +61,7 @@ impl ChatEvents {
 
     pub fn result(self, done: bool, model: &str) -> Result<Reply> {
         if !done && !self.finished {
-            return Err(Fault::upstream(
+            return Err(Fault::upstream_transport(
                 "Chat Completions stream ended before its final event",
             ));
         }

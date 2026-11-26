@@ -30,8 +30,14 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             &["model_id"],
         ),
         def(
+            "search_projects",
+            "Find registered workspaces by project name, folder, path, or ID, including projects that have no chats yet. Use the returned ID for project_id when dispatching.",
+            json!({"query":string}),
+            &[],
+        ),
+        def(
             "search_chats",
-            "Find CodeY chats by project, title, or message text.",
+            "Find existing CodeY chats by project, title, or message text. Use search_projects for the project directory itself.",
             json!({"project":optional_string,"search":string,"cursor":string,"archived":{"type":"boolean"}}),
             &[],
         ),
@@ -43,13 +49,19 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "delegate_task",
-            "Create a durable task in an existing CodeY chat or a new child chat. Specify precise requirements and proof.",
+            "Asynchronously assign an existing manager or worker by chat ID. Managers can assign their own workers. Omit the target to start a new worker. Reports wake you automatically.",
             task.clone(),
             &["title", "brief"],
         ),
         def(
             "spawn_agent",
-            "Create a child CodeY chat with separate context and assign a task. You can select model and effort.",
+            "Start a hands-on worker with a separate chat. Include the goal, constraints, and evidence required. The worker reports back automatically.",
+            task.clone(),
+            &["title", "brief"],
+        ),
+        def(
+            "start_manager",
+            "Start a new CodeY manager chat for a project or workstream. It will organize workers and report progress and results to you.",
             task,
             &["title", "brief"],
         ),
@@ -67,7 +79,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "wait_for_task",
-            "Suspend until the delegated task returns or needs review. A blocked task returns its prerequisites for action first.",
+            "Read the current task status immediately. Reports wake you automatically, so let your turn end after dispatch.",
             json!({"task_id":string}),
             &["task_id"],
         ),
@@ -82,6 +94,12 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             "Add requirements to the active run, or start another run in the same task and target chat.",
             json!({"task_id":string,"text":string,"model_id":optional_string,"effort":optional_string}),
             &["task_id", "text"],
+        ),
+        def(
+            "report_to_parent",
+            "Send a material progress update or actionable blocker to the supervisor for this assignment. Normal turn completion already delivers the final answer.",
+            json!({"message":string,"status":{"type":"string","enum":["progress","blocked"]}}),
+            &["message"],
         ),
         def(
             "ask_user",
@@ -132,4 +150,35 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
                 "params":{"type":"object"}}),&["server_id","method"]));
     }
     list
+}
+
+pub fn responsibility_proposal() -> Definition {
+    def(
+        "propose_responsibility",
+        "Prepare a draft for recurring work the user requested. A confirmation card lets the user review and create it. Use the exact registered project title or ID when known. For calendar schedules, omit the UTC offset to use the desktop's local offset.",
+        json!({
+            "title":{"type":"string"},
+            "project":{"type":["string","null"]},
+            "objective":{"type":"string"},
+            "deliverable":{"type":"string"},
+            "trigger":{
+                "type":"object",
+                "additionalProperties":false,
+                "description":"Provide only fields for the chosen kind. manual needs no others. interval needs minutes. calendar needs days, hour, minute, and optionally offset_minutes. github needs owner, repo, branch, and minutes (at least 5).",
+                "properties":{
+                    "kind":{"type":"string","enum":["manual","interval","calendar","github"]},
+                    "minutes":{"type":"integer","minimum":1,"maximum":1440},
+                    "days":{"type":"array","items":{"type":"integer","minimum":0,"maximum":6},"description":"Selected days with Sunday as 0"},
+                    "hour":{"type":"integer","minimum":0,"maximum":23},
+                    "minute":{"type":"integer","minimum":0,"maximum":59},
+                    "offset_minutes":{"type":["integer","null"],"minimum":-840,"maximum":840},
+                    "owner":{"type":"string"},
+                    "repo":{"type":"string"},
+                    "branch":{"type":"string"}
+                },
+                "required":["kind"]
+            }
+        }),
+        &["title", "objective", "deliverable", "trigger"],
+    )
 }

@@ -24,6 +24,8 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     sqlx::raw_sql("
         PRAGMA user_version=2;
         INSERT INTO preferences(key,value) VALUES('automatic_summaries','0');
+        INSERT INTO chats(id,kind,title,settings,created_at,updated_at) VALUES('top','top','Original coordinator',
+          '{\"permissions\":{\"shell\":\"allow\"}}',10,10);
         INSERT INTO chats(id,kind,title,settings,created_at,updated_at) VALUES('existing','standalone','Existing v2 chat','{}',10,10);
         INSERT INTO models(id,spec,key_epoch,created_at) VALUES('old-model',
           '{\"name\":\"Old model\",\"model\":\"m\",\"url\":\"http://127.0.0.1:7/v1\",\"wire\":\"responses\"}','old-key',10);
@@ -42,8 +44,14 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
 
     let backend = Backend::start(&root, &temp.path().join("codex-excluded")).await?;
     let capabilities = backend.get("/capabilities").await?;
-    assert_eq!(capabilities["schema_version"], 5);
+    assert_eq!(capabilities["schema_version"], 7);
     assert_eq!(capabilities["api_version"], 1);
+    assert_eq!(
+        backend.get("/permissions").await?,
+        json!({
+            "permissions":{"write":"ask","shell":"allow","mcp":"ask"},"revision":0
+        })
+    );
     assert!(
         array(&capabilities["features"])
             .iter()
@@ -80,7 +88,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(version, 5);
+    assert_eq!(version, 7);
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await?;

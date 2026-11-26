@@ -76,10 +76,21 @@ pub(super) async fn enqueue(
 }
 
 pub(super) async fn apply_inputs(db: &mut SqliteConnection, run: &Run) -> Result<bool> {
+    apply_pending(db, run, false).await
+}
+
+pub(super) async fn preserve_notices(db: &mut SqliteConnection, run: &Run) -> Result<()> {
+    apply_pending(db, run, true).await.map(|_| ())
+}
+
+async fn apply_pending(db: &mut SqliteConnection, run: &Run, notices_only: bool) -> Result<bool> {
     let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT seq,item FROM inputs WHERE run_id=? AND message_seq IS NULL ORDER BY seq",
+        "SELECT seq,item FROM inputs WHERE run_id=? AND message_seq IS NULL
+           AND (NOT ? OR (user_authored=0 AND json_extract(item,'$.type')='notice'))
+         ORDER BY seq",
     )
     .bind(&run.id)
+    .bind(notices_only)
     .fetch_all(&mut *db)
     .await?;
     for (seq, item) in &rows {

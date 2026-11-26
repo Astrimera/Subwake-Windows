@@ -161,7 +161,8 @@ function getSessionStatusDisplay(session: SessionSummary): {
   const isPaused = Boolean(session.paused);
   const isWaitingUser = session.status === "waiting_user";
   const isQueued = session.pending_count > 0;
-  const visible = running || isError || isPaused || isWaitingUser || isQueued;
+  const visible = running || isError || isPaused || isWaitingUser || isQueued
+    || session.status === "waiting_reports";
 
   let tone: StatusTone = statusTone(session.status);
   if (isError) {
@@ -658,15 +659,11 @@ export function Sidebar({
       looseRoots,
       filterQuery
     );
-    const keepEmptyOnSearch =
-      Boolean(filterQuery.trim()) && statusFilter === "all";
+    if (statusFilter === "all") return grouped;
     return {
       ...grouped,
       projects: grouped.projects.filter(
-        (g) =>
-          g.sessions.length > 0 ||
-          isDraftingProject(g) ||
-          keepEmptyOnSearch
+        (g) => g.sessions.length > 0 || isDraftingProject(g)
       ),
     };
   }, [

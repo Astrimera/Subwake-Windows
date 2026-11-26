@@ -1,0 +1,95 @@
+import { useState } from "react";
+import { useI18n } from "../i18n";
+import { ALL_DAYS, WORK_DAYS, planWithLocalTime, workApi, type Responsibility, type WorkProposal, type WorkTrigger } from "../lib/responsibilities";
+import type { V1Project } from "../types/protocol";
+import { IconCalendar, IconCheck } from "./Icons";
+
+function scheduleLabel(trigger: WorkTrigger, locale: string) {
+  const chinese = locale === "zh-CN";
+  switch (trigger.kind) {
+    case "manual":
+      return chinese ? "手动触发" : "Manually";
+    case "interval":
+      return chinese ? `每隔 ${trigger.minutes} 分钟` : `Every ${trigger.minutes} min`;
+    case "github":
+      return `GitHub · ${trigger.owner}/${trigger.repo} · ${trigger.branch}`;
+    case "calendar": {
+      const days = new Set(trigger.days);
+      const labels = chinese
+        ? ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+        : ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+      const selected = days.size === ALL_DAYS.length ? (chinese ? "每天" : "Daily")
+        : days.size === WORK_DAYS.length && WORK_DAYS.every((day) => days.has(day))
+          ? (chinese ? "每个工作日" : "Weekdays")
+          : labels.filter((_, index) => days.has(index)).join(chinese ? "、" : ", ");
+      const pad = (n: number) => String(n).padStart(2, "0");
+      const offset = Math.abs(trigger.offset_minutes);
+      const zone = `UTC${trigger.offset_minutes < 0 ? "-" : "+"}${pad(Math.floor(offset / 60))}:${pad(offset % 60)}`;
+      return `${selected} ${pad(trigger.hour)}:${pad(trigger.minute)} (${zone})`;
+    }
+  }
+}
+
+interface Props {
+  proposal: WorkProposal;
+  project?: V1Project;
+  created?: Responsibility;
+  onReview: (proposal: WorkProposal) => void;
+  onCreated: (item: Responsibility) => void;
+  onOpenChat: (id: string) => void;
+}
+
+export function WorkProposalCard({ proposal, project, created, onReview, onCreated, onOpenChat }: Props) {
+  const { locale, t } = useI18n();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  const plan = created?.plan ?? planWithLocalTime(proposal);
+  const projectName = project?.title || proposal.project_hint;
+
+  async function confirm() {
+    if (!project || created || pending) return;
+    setError("");
+    setPending(true);
+    try {
+      onCreated(await workApi.create(proposal.request_id, project.id, plan));
+    } catch (failure) {
+      setError((failure instanceof Error ? failure.message : String(failure))
+        .replace(/^Error invoking remote method '[^']+': Error: /, ""));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <section className="cy-chat-work-proposal" aria-label={t(created ? "workChat.created" : "workChat.draft")}>
+      <div className="cy-chat-work-proposal-label">
+        {created ? <IconCheck size={14} /> : <IconCalendar size={14} />}
+        {t(created ? "workChat.created" : "workChat.draft")}
+      </div>
+      <h3>{plan.title}</h3>
+      <p>{plan.objective}</p>
+      <dl>
+        <div><dt>{t("workChat.project")}</dt><dd>{projectName || t("workChat.pickProject")}</dd></div>
+        <div><dt>{t("workChat.trigger")}</dt><dd>{scheduleLabel(plan.trigger, locale)}</dd></div>
+        <div><dt>{t("workChat.deliverable")}</dt><dd>{plan.deliverable}</dd></div>
+      </dl>
+      <div className="cy-work-actions">
+        {created ? (
+          <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(created.chat_id)}>
+            {t("workChat.openWorkChat")}
+          </button>
+        ) : (
+          <>
+            {project && <button type="button" className="cy-btn cy-btn-primary cy-btn-sm" disabled={pending}
+              onClick={() => void confirm()}>{t(pending ? "workChat.creating" : "workChat.confirm")}</button>}
+            <button type="button" className={project ? "cy-btn cy-btn-ghost cy-btn-sm" : "cy-btn cy-btn-primary cy-btn-sm"}
+              disabled={pending} onClick={() => onReview(proposal)}>
+              {t(project ? "workChat.editDraft" : "workChat.pickProject")}
+            </button>
+          </>
+        )}
+      </div>
+      {error && <p className="cy-work-error" role="alert">{error}</p>}
+    </section>
+  );
+}

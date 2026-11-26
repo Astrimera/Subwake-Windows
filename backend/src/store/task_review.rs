@@ -1,10 +1,11 @@
 use super::{
     Store,
-    events::{append, event},
+    events::event,
+    supervision::{Report, ReportKind, last_reply, report, report_failed_dependencies},
     tasks::{Task, require_task},
 };
 use crate::error::{Fault, Result};
-use crate::types::{Item, Run, nonempty, now};
+use crate::types::{Run, nonempty, now};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
@@ -75,18 +76,32 @@ impl Store {
 }
 
 async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) -> Result<Value> {
+    let workers: Vec<(String, String)> = sqlx::query_as(
+        "SELECT child.id, child.active_run_id FROM tasks child
+         JOIN chats worker ON worker.id=child.target_chat_id
+         JOIN chats parent ON parent.id=?
+         WHERE child.parent_task_id=? AND child.supervisor_run_id=?
+           AND child.state='completed' AND worker.kind='agent' AND worker.project_id=parent.project_id",
+    ).bind(&task.target_chat_id).bind(&task.id).bind(run).fetch_all(&mut *db).await?;
+    let runs = serde_json::to_string(
+        &std::iter::once(run)
+            .chain(workers.iter().map(|(_, run)| run.as_str()))
+            .collect::<Vec<_>>(),
+    )?;
     let commands: Vec<String> = sqlx::query_scalar(
         "SELECT json_extract(CASE WHEN json_valid(call->>'$.arguments') THEN call->>'$.arguments' ELSE '{}' END,'$.command')
-        FROM calls WHERE run_id=? AND state='done' AND json_extract(call,'$.name')='run_command'
+        FROM calls WHERE run_id IN (SELECT value FROM json_each(?))
+          AND state='done' AND json_extract(call,'$.name')='run_command'
           AND json_extract(output,'$.exit_code')=0 AND json_extract(output,'$.ok')=1",
     )
-    .bind(run)
+    .bind(&runs)
     .fetch_all(&mut *db)
     .await?;
     let artifacts: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT id,workspace_path,sha256 FROM files WHERE run_id=? AND workspace_path IS NOT NULL",
+        "SELECT id,workspace_path,sha256 FROM files
+         WHERE run_id IN (SELECT value FROM json_each(?)) AND workspace_path IS NOT NULL",
     )
-    .bind(run)
+    .bind(&runs)
     .fetch_all(&mut *db)
     .await?;
     let command_results: Vec<String> = sqlx::query_scalar(
@@ -96,10 +111,11 @@ async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) -> Result<V
           'stdout',substr(json_extract(output,'$.stdout'),1,1400),
           'stderr',substr(json_extract(output,'$.stderr'),1,1400),
           'outcome_unknown',json_extract(output,'$.outcome_unknown'))
-         FROM calls WHERE run_id=? AND state='done' AND json_extract(call,'$.name')='run_command'
+         FROM calls WHERE run_id IN (SELECT value FROM json_each(?))
+           AND state='done' AND json_extract(call,'$.name')='run_command'
          ORDER BY seq DESC LIMIT 24",
     )
-    .bind(run)
+    .bind(&runs)
     .fetch_all(&mut *db)
     .await?;
     let prerequisites: Vec<String> = sqlx::query_scalar(
@@ -126,6 +142,7 @@ async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) -> Result<V
         .collect();
     Ok(
         json!({"run_id":run,"passed_commands":commands,"command_results":decode(command_results)?,"prerequisites":decode(prerequisites)?,
+        "accepted_worker_tasks":workers.iter().map(|(id, _)| id).collect::<Vec<_>>(),
         "artifacts":artifacts.iter().map(|(id,path,sha)|json!({"id":id,"path":path,"sha256":sha})).collect::<Vec<_>>(),
         "missing_checks":missing_checks,"missing_artifacts":missing_artifacts}),
     )
@@ -140,14 +157,7 @@ pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &st
         return Ok(());
     }
     let reply: Option<(i64, String)> = if state == "review" {
-        sqlx::query_as(
-            "SELECT seq,substr(json_extract(item,'$.text'),1,950) FROM messages
-            WHERE run_id=? AND json_extract(item,'$.type')='assistant'
-                AND json_array_length(item,'$.calls')=0 ORDER BY seq DESC LIMIT 1",
-        )
-        .bind(&run.id)
-        .fetch_optional(&mut *db)
-        .await?
+        last_reply(db, run).await?
     } else {
         None
     };
@@ -159,19 +169,33 @@ pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &st
         .bind(id)
         .execute(&mut *db)
         .await?;
-    let mut notice = format!(
-        "任务 {}（{}）已进入 {}，执行记录 {}",
-        task.spec.title, id, state, run.id
-    );
-    if let Some((_, result)) = reply {
-        notice.push_str("\n执行代理的回复摘要\n");
-        notice.push_str(&result);
-    }
-    append(
+    let (kind, text) = match state {
+        "review" => (
+            ReportKind::Result,
+            reply
+                .as_ref()
+                .map(|(_, text)| text.clone())
+                .unwrap_or_default(),
+        ),
+        "failed" => (
+            ReportKind::Failed,
+            super::runs::require_run(db, &run.id)
+                .await?
+                .error
+                .unwrap_or_default(),
+        ),
+        _ => (ReportKind::Cancelled, "执行已取消。".into()),
+    };
+    report(
         db,
-        &task.source_chat_id,
-        None,
-        &Item::Notice { text: notice },
+        run,
+        Report {
+            key: "final",
+            kind,
+            text: &text,
+            message_seq: result_seq,
+            approval_id: None,
+        },
     )
     .await?;
     event(
@@ -183,6 +207,9 @@ pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &st
         json!({"state":state,"target_chat_id":task.target_chat_id,"result_message_seq":result_seq}),
     )
     .await?;
+    if matches!(state, "failed" | "cancelled") {
+        report_failed_dependencies(db, id).await?;
+    }
     Ok(())
 }
 
@@ -193,7 +220,7 @@ mod tests {
         NewChat,
         regressions::{fresh, task_spec},
     };
-    use crate::types::Call;
+    use crate::types::{Call, Item};
 
     #[tokio::test]
     async fn malformed_command_arguments_remain_reviewable() -> anyhow::Result<()> {
@@ -202,7 +229,11 @@ mod tests {
         let task = store
             .delegate("top", None, task_spec("inspect", &chat.id))
             .await?;
-        let run = store.claim(std::iter::empty()).await?.unwrap();
+        let run = store
+            .claim(std::iter::empty(), &[crate::store::RunLane::Manager])
+            .await?
+            .unwrap()
+            .run;
         store.apply_inputs(&run).await?;
         let call = Call {
             id: "fixture".into(),

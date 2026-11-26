@@ -1,0 +1,336 @@
+use super::{Store, emit, require_chat, responsibilities};
+use crate::error::{Fault, Result};
+use crate::extensions::{Skill, stable_id};
+use crate::types::{Chat, digest, id, nonempty, now};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sqlx::SqliteConnection;
+use std::io::{ErrorKind, Write};
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    Preference,
+    Decision,
+    Procedure,
+    Adjustment,
+}
+
+impl MemoryKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Preference => "preference",
+            Self::Decision => "decision",
+            Self::Procedure => "procedure",
+            Self::Adjustment => "adjustment",
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryDraft {
+    pub kind: MemoryKind,
+    pub text: String,
+    pub project_id: Option<String>,
+    pub responsibility_id: Option<String>,
+    pub source: String,
+    pub source_chat_id: Option<String>,
+    pub source_run_id: Option<String>,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewMemory {
+    pub request_id: String,
+    pub memory: MemoryDraft,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkNote {
+    pub request_id: String,
+    pub text: String,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Serialize, sqlx::FromRow)]
+pub struct WorkMemory {
+    pub id: String,
+    pub kind: String,
+    pub text: String,
+    pub project_id: Option<String>,
+    pub responsibility_id: Option<String>,
+    pub source: String,
+    pub source_chat_id: Option<String>,
+    pub source_run_id: Option<String>,
+    pub expires_at: Option<i64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkSkill {
+    pub run_id: String,
+    pub name: String,
+    pub description: String,
+    pub instructions: String,
+}
+
+async fn validate(db: &mut SqliteConnection, draft: &mut MemoryDraft) -> Result<()> {
+    nonempty(&draft.text, 1800, "memory text")?;
+    nonempty(&draft.source, 360, "memory source")?;
+
+    if let Some(responsibility) = &draft.responsibility_id {
+        let item = responsibilities::require(&mut *db, responsibility).await?;
+        if draft
+            .project_id
+            .as_ref()
+            .is_some_and(|project| project != &item.project_id)
+        {
+            return Err(Fault::invalid(
+                "memory scope does not match the responsibility",
+            ));
+        }
+        draft.project_id = Some(item.project_id);
+        if draft
+            .source_chat_id
+            .as_ref()
+            .is_some_and(|chat| chat != &item.chat_id)
+        {
+            return Err(Fault::invalid(
+                "memory source must belong to the responsibility",
+            ));
+        }
+        draft.source_chat_id = Some(item.chat_id);
+    } else if matches!(draft.kind, MemoryKind::Adjustment) {
+        return Err(Fault::invalid("an adjustment needs a responsibility"));
+    }
+    if let Some(project) = &draft.project_id {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)")
+            .bind(project)
+            .fetch_one(&mut *db)
+            .await?;
+        if !exists {
+            return Err(Fault::missing("project"));
+        }
+    }
+    if let Some(run) = &draft.source_run_id {
+        let chat: String = sqlx::query_scalar("SELECT chat_id FROM runs WHERE id=?")
+            .bind(run)
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or_else(|| Fault::missing("memory source run"))?;
+        if draft.source_chat_id.as_ref().is_some_and(|id| id != &chat) {
+            return Err(Fault::invalid("memory source run and conversation differ"));
+        }
+        draft.source_chat_id = Some(chat);
+    }
+    if let Some(chat) = &draft.source_chat_id {
+        let source = require_chat(db, chat).await?;
+        if draft.project_id.is_some() && draft.project_id != source.project_id {
+            return Err(Fault::invalid("memory source belongs to another project"));
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    pub async fn work_memories(&self) -> Result<Vec<WorkMemory>> {
+        Ok(
+            sqlx::query_as("SELECT * FROM work_memories ORDER BY updated_at DESC,id")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn remember(&self, request: NewMemory) -> Result<WorkMemory> {
+        nonempty(&request.request_id, 160, "request_id")?;
+        let hash = digest(&serde_json::to_vec(&request.memory)?);
+        let mut tx = self.write().await?;
+        if let Some(previous) = sqlx::query_as::<_, (String, String)>(
+            "SELECT id,create_hash FROM work_memories WHERE request_key=?",
+        )
+        .bind(&request.request_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if previous.1 != hash {
+                return Err(Fault::conflict(
+                    "request_id already represents different memory",
+                ));
+            }
+            return Ok(sqlx::query_as("SELECT * FROM work_memories WHERE id=?")
+                .bind(previous.0)
+                .fetch_one(&mut *tx)
+                .await?);
+        }
+
+        let mut draft = request.memory;
+        validate(&mut tx, &mut draft).await?;
+        let memory_id = id();
+        let ts = now();
+        let record = sqlx::query_as(
+            "INSERT INTO work_memories(id,request_key,create_hash,kind,text,project_id,responsibility_id,
+             source,source_chat_id,source_run_id,expires_at,created_at,updated_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *"
+        ).bind(&memory_id).bind(request.request_id).bind(hash).bind(draft.kind.name()).bind(draft.text)
+          .bind(draft.project_id).bind(draft.responsibility_id).bind(draft.source).bind(draft.source_chat_id)
+          .bind(draft.source_run_id).bind(draft.expires_at).bind(ts).bind(ts).fetch_one(&mut *tx).await?;
+        emit(&mut tx, "work.memory_changed", json!({"id":memory_id})).await?;
+        self.commit(tx).await?;
+        Ok(record)
+    }
+
+    pub async fn adjust_responsibility(&self, key: String, note: WorkNote) -> Result<WorkMemory> {
+        self.remember(NewMemory {
+            request_id: note.request_id,
+            memory: MemoryDraft {
+                kind: MemoryKind::Adjustment,
+                text: note.text,
+                project_id: None,
+                responsibility_id: Some(key),
+                source: "Responsibility follow-up".into(),
+                source_chat_id: None,
+                source_run_id: None,
+                expires_at: note.expires_at,
+            },
+        })
+        .await
+    }
+
+    pub async fn edit_work_memory(&self, key: &str, mut draft: MemoryDraft) -> Result<WorkMemory> {
+        let mut tx = self.write().await?;
+        validate(&mut tx, &mut draft).await?;
+        let record = sqlx::query_as(
+            "UPDATE work_memories SET kind=?,text=?,project_id=?,responsibility_id=?,source=?,
+             source_chat_id=?,source_run_id=?,expires_at=?,updated_at=? WHERE id=? RETURNING *",
+        )
+        .bind(draft.kind.name())
+        .bind(draft.text)
+        .bind(draft.project_id)
+        .bind(draft.responsibility_id)
+        .bind(draft.source)
+        .bind(draft.source_chat_id)
+        .bind(draft.source_run_id)
+        .bind(draft.expires_at)
+        .bind(now())
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fault::missing("work memory"))?;
+        emit(&mut tx, "work.memory_changed", json!({"id":key})).await?;
+        self.commit(tx).await?;
+        Ok(record)
+    }
+
+    pub async fn forget_work_memory(&self, key: &str) -> Result<()> {
+        let mut tx = self.write().await?;
+        sqlx::query("DELETE FROM work_memories WHERE id=?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        emit(&mut tx, "work.memory_changed", json!({"id":key})).await?;
+        self.commit(tx).await
+    }
+
+    pub async fn active_work_memory(&self, chat: &Chat) -> Result<String> {
+        let entries: Vec<(String,String)> = sqlx::query_as(
+            "SELECT m.kind,m.text FROM work_memories m
+             WHERE (m.expires_at IS NULL OR m.expires_at>?)
+             AND ((m.responsibility_id IS NULL AND (m.project_id IS NULL OR m.project_id=?))
+                OR m.responsibility_id IN (SELECT id FROM responsibilities WHERE chat_id=?))
+             ORDER BY (m.responsibility_id IS NOT NULL) DESC,(m.project_id IS NOT NULL) DESC,m.updated_at DESC,id
+             LIMIT 16"
+        ).bind(now()).bind(&chat.project_id).bind(&chat.id).fetch_all(&self.pool).await?;
+        if entries.is_empty() {
+            return Ok(String::new());
+        }
+        let selected: Vec<_> = entries
+            .into_iter()
+            .map(|(kind, text)| json!({"kind":kind,"text":text}))
+            .collect();
+        Ok(format!(
+            "\nCurrent user-confirmed memory for this scope. Apply the newest relevant entries. \
+             Earlier turns may discuss superseded or expired notes.\n{}\n",
+            serde_json::to_string(&selected)?
+        ))
+    }
+
+    pub async fn save_responsibility_skill(&self, key: &str, draft: WorkSkill) -> Result<Skill> {
+        if draft.name.is_empty()
+            || draft.name.len() > 64
+            || draft.name.starts_with('-')
+            || draft.name.ends_with('-')
+            || !draft
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+        {
+            return Err(Fault::invalid(
+                "skill name must contain lowercase letters, digits or hyphens",
+            ));
+        }
+        nonempty(&draft.description, 900, "skill description")?;
+        nonempty(&draft.instructions, 24_000, "skill instructions")?;
+        let verified: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM responsibility_runs w JOIN runs r ON r.id=w.run_id
+             WHERE w.responsibility_id=? AND r.id=? AND r.state='succeeded')",
+        )
+        .bind(key)
+        .bind(&draft.run_id)
+        .fetch_one(&self.pool)
+        .await?;
+        if !verified {
+            return Err(Fault::conflict(
+                "select a completed run of this responsibility",
+            ));
+        }
+        let root = self.root.join("skills").join("responsibilities").join(key);
+        let directory = root.join(&draft.name);
+        let managed_root = self.root.clone();
+        let skill_key = format!("{key}:{}", draft.name);
+        let source_run = draft.run_id;
+        let header =
+            serde_yaml::to_string(&json!({"name":draft.name,"description":draft.description}))
+                .map_err(Fault::internal)?;
+        let contents = format!(
+            "---\n{}---\n\n{}\n\nSource CodeY run: {}\n",
+            header,
+            draft.instructions.trim(),
+            source_run
+        );
+        let skill = tokio::task::spawn_blocking(move || {
+            std::fs::create_dir_all(&directory).map_err(Fault::internal)?;
+            if dunce::canonicalize(&directory).map_err(Fault::internal)? != directory {
+                return Err(Fault::conflict("managed skill directory changed"));
+            }
+            let target = directory.join("SKILL.md");
+            let mut temporary =
+                tempfile::NamedTempFile::new_in(&directory).map_err(Fault::internal)?;
+            temporary
+                .write_all(contents.as_bytes())
+                .map_err(Fault::internal)?;
+            temporary.as_file().sync_all().map_err(Fault::internal)?;
+            match temporary.persist_noclobber(&target) {
+                Ok(_) => {}
+                Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                    if Skill::read(&directory)?.file(None)? != contents {
+                        return Err(Fault::conflict(
+                            "a skill of this name already exists for this responsibility",
+                        ));
+                    }
+                }
+                Err(error) => return Err(Fault::internal(error)),
+            }
+            let mut skill = Skill::read(&directory)?;
+            skill.id = stable_id(&managed_root, "responsibility-skill", &skill_key);
+            Ok(skill)
+        })
+        .await
+        .map_err(Fault::internal)??;
+        self.register_skill(skill).await
+    }
+}

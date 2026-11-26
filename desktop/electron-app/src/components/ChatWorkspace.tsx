@@ -16,8 +16,16 @@ import {
 } from "../lib/format";
 import { desktopBridge } from "../lib/ipc";
 import { loadChatExport } from "../lib/v1Client";
-import { buildV1ConversationMessages, isV1RunActive, V1_TERMINAL_RUN_STATES } from "../lib/v1Adapters";
+import { readWorkProposal, type WorkProposal } from "../lib/responsibilities";
+import {
+  buildV1ConversationMessages,
+  canSteerV1Run,
+  isV1RunActive,
+  v1PermissionsToLegacy,
+  V1_TERMINAL_RUN_STATES,
+} from "../lib/v1Adapters";
 import type {
+  ChatMessageJump,
   ComposerAttachment,
   CoordinatorState,
   LocalProject,
@@ -31,6 +39,7 @@ import type {
   V1ChatSettings,
   V1ExtensionsCatalog,
   V1ModelCapabilities,
+  V1Permissions,
   V1Role,
   V1Run,
   V1UncertainCall,
@@ -42,6 +51,8 @@ import {
   CodeYMarkSmall,
   IconAlert,
   IconArrowDown,
+  IconBot,
+  IconCalendar,
   IconCheck,
   IconChevronDown,
   IconChevronUp,
@@ -90,8 +101,11 @@ export interface ChatWorkspaceProps {
   onReplyRequest: (body: Record<string, unknown>) => Promise<void>;
   onChangeSettings: (patch: Record<string, unknown>) => Promise<void>;
   activeRun?: V1Run | null;
+  messageJump?: ChatMessageJump | null;
   recoveryCalls?: V1UncertainCall[];
   v1ChatSettings?: V1ChatSettings | null;
+  globalPermissions?: V1Permissions | null;
+  onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
   v1Roles?: V1Role[];
   v1Extensions?: V1ExtensionsCatalog | null;
   v1CapabilitiesByModel?: Record<string, V1ModelCapabilities>;
@@ -104,6 +118,11 @@ export interface ChatWorkspaceProps {
   onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void>;
   chatMode?: "workspace" | "quick";
   onOpenImportChats?: () => void;
+  workConversation?: {
+    actions: React.ReactNode;
+    onPlanInChat?: () => void;
+    renderProposal: (proposal: WorkProposal) => React.ReactNode;
+  };
   onSendMessage: (payload: {
     text: string;
     attachments: ComposerAttachment[];
@@ -234,8 +253,11 @@ export function ChatWorkspace({
   onReplyRequest,
   onChangeSettings,
   activeRun,
+  messageJump,
   recoveryCalls,
   v1ChatSettings,
+  globalPermissions,
+  onChangeGlobalPermissions,
   v1Roles,
   v1Extensions,
   v1CapabilitiesByModel,
@@ -244,6 +266,7 @@ export function ChatWorkspace({
   onChangeV1Settings,
   chatMode = "workspace",
   onOpenImportChats,
+  workConversation,
   onSendMessage,
 }: ChatWorkspaceProps) {
   const { locale, t } = useI18n();
@@ -325,14 +348,26 @@ export function ChatWorkspace({
     }
   }, [onConsumePrefill]);
 
-  // Sync local composer settings from session without firing onChangeSettings
+  // The workspace stays mounted when the user moves from a chat to a draft.
+  const draftComposerSettings = isDraftingNew ? v1ChatSettings : null;
   useEffect(() => {
-    if (!session || isDraftingNew) return;
+    if (isDraftingNew) {
+      setSelectedModel(draftComposerSettings?.model_id ?? "");
+      setSelectedEffort(draftComposerSettings?.effort ?? "");
+      setTaskIntensity(draftComposerSettings?.task_intensity ?? "standard");
+      setPermissions({
+        ...v1PermissionsToLegacy(draftComposerSettings?.permissions),
+        serviceTier: draftComposerSettings?.service_tier ?? null,
+      });
+      return;
+    }
+    if (!session) return;
     setSelectedModel(session.model || "");
     setSelectedEffort(session.effort || "");
     setTaskIntensity(session.task_intensity || "standard");
     setPermissions(extractPermissions(session.options));
   }, [
+    draftComposerSettings,
     isDraftingNew,
     session?.id,
     session?.model,
@@ -344,10 +379,13 @@ export function ChatWorkspace({
   // Live 1-second timer while awaiting reply or actively running
   const isV1Terminal = Boolean(activeRun && V1_TERMINAL_RUN_STATES.has(activeRun.state));
   const isV1Active = Boolean(activeRun && isV1RunActive(activeRun.state));
+  const isSteering = canSteerV1Run(activeRun);
+  const waitingForReports = Boolean(isV1Active && activeRun?.awaiting_reports);
 
   const shouldTickTimer = Boolean(
     !isDraftingNew &&
       !isV1Terminal &&
+      !waitingForReports &&
       (activeRun
         ? activeRun.state === "running" ||
           activeRun.state === "queued" ||
@@ -388,12 +426,14 @@ export function ChatWorkspace({
     () => (isDraftingNew ? [] : state?.requests || []),
     [isDraftingNew, state?.requests]
   );
+  const hasOwnApproval = pendingRequests.some((request) => !request.delegated_task_title);
+  const modelStartedAt = state?.activity?.started_at;
 
   const replyActivity = useMemo(() => {
-    if (isDraftingNew || isV1Terminal) return null;
+    if (isDraftingNew || isV1Terminal || waitingForReports) return null;
     if (activeRun) {
       if (
-        pendingRequests.length > 0 ||
+        hasOwnApproval ||
         activeRun.state === "waiting_approval" ||
         activeRun.state === "needs_recovery"
       ) {
@@ -406,7 +446,7 @@ export function ChatWorkspace({
         return t("activity.waitingAgents");
       }
       if (activeRun.state === "running") {
-        const startedAt = activeRun.started_at || activeRun.created_at;
+        const startedAt = modelStartedAt ?? activeRun.started_at ?? activeRun.created_at;
         if (startedAt) {
           const startedSec = startedAt > 1_000_000_000_000 ? startedAt / 1000 : startedAt;
           const seconds = Math.max(0, Math.floor(nowMs / 1000 - startedSec));
@@ -419,7 +459,7 @@ export function ChatWorkspace({
       return null;
     }
     return computeReplyActivity(state, session, nowMs, t);
-  }, [activeRun, isDraftingNew, isV1Terminal, nowMs, pendingRequests.length, session, state, t]);
+  }, [activeRun, isDraftingNew, isV1Terminal, waitingForReports, nowMs, hasOwnApproval, modelStartedAt, session, state, t]);
 
   const conversationBlocks = useMemo(
     () => (isDraftingNew ? [] : groupConversationMessages(state?.messages || [])),
@@ -571,17 +611,25 @@ export function ChatWorkspace({
       ? matchedBlockIds[safeSearchIndex]
       : null;
 
-  const scrollToBlock = useCallback((blockId: string) => {
+  const scrollToBlock = useCallback((blockId: string, focus = false) => {
     const container = scrollRef.current;
-    if (!container) return;
+    if (!container) return false;
     const nodes = container.querySelectorAll<HTMLElement>("[data-block-id]");
     for (const node of nodes) {
       if (node.getAttribute("data-block-id") === blockId) {
         stickToBottomRef.current = false;
-        node.scrollIntoView({ behavior: "smooth", block: "center" });
-        break;
+        node.scrollIntoView({
+          behavior: focus || window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+          block: "center",
+        });
+        if (focus) {
+          node.tabIndex = -1;
+          node.focus({ preventScroll: true });
+        }
+        return true;
       }
     }
+    return false;
   }, []);
 
   useEffect(() => {
@@ -683,6 +731,16 @@ export function ChatWorkspace({
     });
     return () => window.cancelAnimationFrame(frame);
   }, [streamSignature]);
+
+  const jumpedNonce = useRef(0);
+  useEffect(() => {
+    if (!messageJump || selectedSessionId !== messageJump.chatId ||
+        jumpedNonce.current === messageJump.nonce) return;
+    const frame = window.requestAnimationFrame(() => {
+      if (scrollToBlock(`msg:${messageJump.seq}`, true)) jumpedNonce.current = messageJump.nonce;
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [conversationBlocks, messageJump, scrollToBlock, selectedSessionId]);
 
   // Explicit user setting handlers
   const handleChangeModel = useCallback(
@@ -929,11 +987,13 @@ export function ChatWorkspace({
       if (newTarget?.kind === "project") return newTarget.label;
       return t("chat.defaultTitle");
     }
+    if (session?.scope === "global") return t("sidebar.globalCodey");
     return session?.title || t("chat.defaultTitle");
-  }, [isDraftingNew, newTarget, session?.title, t]);
+  }, [isDraftingNew, newTarget, session?.scope, session?.title, t]);
 
   const headerTone = useMemo(() => {
     if (isDraftingNew || !session) return "idle";
+    if (waitingForReports) return "idle";
     if (activeRun) {
       switch (activeRun.state) {
         case "waiting_approval":
@@ -958,10 +1018,11 @@ export function ChatWorkspace({
     if (pendingRequests.length > 0 || session.status === "waiting_user") return "warn";
     if (replyActivity || session.running) return "active";
     return statusTone(session.status);
-  }, [activeRun, isDraftingNew, pendingRequests.length, replyActivity, session]);
+  }, [activeRun, isDraftingNew, pendingRequests.length, replyActivity, session, waitingForReports]);
 
   const headerStatusText = useMemo(() => {
     if (isDraftingNew || !session) return null;
+    if (waitingForReports) return t("delegation.waiting");
     if (activeRun) {
       if (activeRun.state === "needs_recovery") return t("v1.recoveryTitle");
       if (activeRun.state === "waiting_approval") return t("status.waiting_user");
@@ -972,7 +1033,7 @@ export function ChatWorkspace({
     }
     if (replyActivity) return replyActivity;
     return t(sessionActivityKey(session));
-  }, [activeRun, isDraftingNew, replyActivity, session, t]);
+  }, [activeRun, isDraftingNew, replyActivity, session, t, waitingForReports]);
 
   const draftKey = useMemo(() => {
     if (!isDraftingNew && selectedSessionId) return selectedSessionId;
@@ -1064,12 +1125,14 @@ export function ChatWorkspace({
   const activeError = operationError || localError || pollError;
 
   return (
-    <main className="cy-chat-workspace">
+    <main className={cn("cy-chat-workspace", workConversation && "cy-coordinator-conversation")}>
       <header className="cy-chat-header">
         <div className="cy-chat-header-left">
           <span className="cy-chat-header-icon" aria-hidden="true">
             {!isDraftingNew && session?.scope === "global" ? (
               <IconGlobe size={16} />
+            ) : !isDraftingNew && session?.chat_kind === "agent" ? (
+              <IconBot size={16} />
             ) : newTarget?.kind === "project" || (!isDraftingNew && session?.cwd) ? (
               <IconFolder size={16} />
             ) : (
@@ -1088,6 +1151,7 @@ export function ChatWorkspace({
         </div>
 
         <div className="cy-chat-header-actions">
+          {workConversation?.actions}
           {!isDraftingNew && session ? (
             <>
               {conversationBlocks.length > 0 ? (
@@ -1265,7 +1329,16 @@ export function ChatWorkspace({
           onScroll={handleScroll}
         >
           {isEmptyView ? (
-            <section
+            workConversation ? (
+              <section className="cy-coordinator-welcome">
+                <h2>{t("workChat.welcome")}</h2>
+                {workConversation.onPlanInChat && (
+                  <button type="button" className="cy-btn cy-btn-sm" onClick={workConversation.onPlanInChat}>
+                    <IconCalendar size={14} />{t("workChat.begin")}
+                  </button>
+                )}
+              </section>
+            ) : <section
               className="cy-empty-state"
               aria-label={chatMode === "quick" ? t("v1.quickEmptyHeroTitle") : t("chat.emptyTitle")}
             >
@@ -1331,6 +1404,9 @@ export function ChatWorkspace({
                   const key = block.kind === "process" ? block.id : block.message.id;
                   const isSearchMatch = matchedBlockIdSet.has(key);
                   const isSearchActive = activeMatchBlockId === key;
+                  const proposal = workConversation && block.kind === "message"
+                    && block.message.tool_name === "propose_responsibility"
+                    ? readWorkProposal(block.message.tool_output) : null;
                   return (
                     <React.Fragment key={key}>
                       {showDivider && typeof blockTimestamp === "number" ? (
@@ -1353,6 +1429,10 @@ export function ChatWorkspace({
                           onOpenImageLightbox={handleOpenLightbox}
                           onError={setLocalError}
                         />
+                      ) : proposal && workConversation ? (
+                        <div data-block-id={key} className={cn(isSearchMatch && "cy-proposal-search-match", isSearchActive && "is-active")}>
+                          {workConversation.renderProposal(proposal)}
+                        </div>
                       ) : (
                         <>
                           <MessageItem
@@ -1431,13 +1511,19 @@ export function ChatWorkspace({
                 </div>
               ))}
 
-              {pendingRequests.map((req) => (
-                <ApprovalCard
-                  key={req.id}
-                  request={req}
-                  onReply={onReplyRequest}
-                />
-              ))}
+              {pendingRequests.map((req) => req.delegated_task_title ? (
+                <details key={req.id} className="cy-delegated-approval">
+                  <summary>
+                    <IconAlert size={14} />
+                    <span>{t("delegation.approval")}</span>
+                    <span className="cy-delegated-approval-title" title={req.delegated_task_title}>
+                      {req.delegated_task_title}
+                    </span>
+                    <IconChevronDown size={13} className="cy-disclosure-chevron" />
+                  </summary>
+                  <ApprovalCard request={req} onReply={onReplyRequest} />
+                </details>
+              ) : <ApprovalCard key={req.id} request={req} onReply={onReplyRequest} />)}
 
               {showWaitingBubble && replyActivity ? (
                 <WaitingBubble label={replyActivity} />
@@ -1548,13 +1634,15 @@ export function ChatWorkspace({
             workspaceLabel={effectiveWorkspaceLabel}
             workspaceRoot={effectiveWorkspacePath}
             installedPlugins={installedPlugins}
-            isRunning={isV1Active}
+            isRunning={isSteering}
             onInterrupt={
-              isV1Active && activeRun && onCancelRun
+              isSteering && activeRun && onCancelRun
                 ? () => void handleCancelRun(activeRun.id)
                 : undefined
             }
             v1ChatSettings={v1ChatSettings}
+            globalPermissions={globalPermissions}
+            onChangeGlobalPermissions={onChangeGlobalPermissions}
             v1Roles={v1Roles}
             v1Extensions={v1Extensions}
             onChangeV1Settings={onChangeV1Settings}

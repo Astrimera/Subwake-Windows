@@ -103,6 +103,26 @@ pub(crate) async fn insert_submission(
     user_authored: bool,
     request: Submission,
 ) -> Result<Run> {
+    insert_run(db, chat, task_id, user_authored, false, request).await
+}
+
+pub(super) async fn insert_report_submission(
+    db: &mut SqliteConnection,
+    chat: &Chat,
+    task_id: Option<&str>,
+    request: Submission,
+) -> Result<Run> {
+    insert_run(db, chat, task_id, false, true, request).await
+}
+
+async fn insert_run(
+    db: &mut SqliteConnection,
+    chat: &Chat,
+    task_id: Option<&str>,
+    user_authored: bool,
+    report: bool,
+    request: Submission,
+) -> Result<Run> {
     nonempty(&request.request_id, 160, "request_id")?;
     let hash = digest(&serde_json::to_vec(&(task_id, &request))?);
     let cached: Option<(String, String)> =
@@ -176,11 +196,18 @@ pub(crate) async fn insert_submission(
     .bind(now())
     .fetch_one(&mut *db)
     .await?;
+    let item = if report {
+        Item::Notice {
+            text: request.input.text,
+        }
+    } else {
+        Item::from(request.input)
+    };
     enqueue(
         db,
         &run,
         &request.request_id,
-        &serde_json::to_string(&Item::from(request.input))?,
+        &serde_json::to_string(&item)?,
         user_authored,
     )
     .await?;

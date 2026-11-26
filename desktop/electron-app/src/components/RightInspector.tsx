@@ -38,6 +38,7 @@ export interface RightInspectorProps {
   state: CoordinatorState | null;
   session: SessionSummary | null;
   workspacePath: string;
+  delegationEnabled?: boolean;
   connections?: ModelConnections | null;
   onInterruptAgent: (threadId: string, turnId: string) => Promise<void>;
   onOpenSvg: (doc: SvgDocumentRef) => void;
@@ -58,6 +59,7 @@ export function RightInspector({
   state,
   session,
   workspacePath,
+  delegationEnabled,
   connections,
   onInterruptAgent,
   onOpenSvg,
@@ -456,6 +458,7 @@ export function RightInspector({
               aria-controls="cy-inspector-panel-tasks"
               tabIndex={isCollapsed ? -1 : activeTab === "tasks" ? 0 : -1}
               title={t("inspector.tabTasks")}
+              aria-label={t("inspector.tabTasks")}
               className={cn(
                 "cy-inspector-tab",
                 activeTab === "tasks" && "is-active"
@@ -465,7 +468,7 @@ export function RightInspector({
             >
               <IconLayers size={12.5} />
               <span className="cy-inspector-tab-label">
-                {t("inspector.tabTasks")}
+                {t(delegationEnabled ? "delegation.tabs.tasks" : "inspector.tabTasks")}
               </span>
               <span className="cy-inspector-tab-count cy-tabular">
                 {tasks.length}
@@ -483,6 +486,7 @@ export function RightInspector({
               aria-controls="cy-inspector-panel-agents"
               tabIndex={isCollapsed ? -1 : activeTab === "agents" ? 0 : -1}
               title={t("inspector.tabAgents")}
+              aria-label={t("inspector.tabAgents")}
               className={cn(
                 "cy-inspector-tab",
                 activeTab === "agents" && "is-active"
@@ -492,7 +496,7 @@ export function RightInspector({
             >
               <IconBot size={12.5} />
               <span className="cy-inspector-tab-label">
-                {t("inspector.tabAgents")}
+                {t(delegationEnabled ? "delegation.tabs.agents" : "inspector.tabAgents")}
               </span>
               <span
                 className={cn(
@@ -515,6 +519,7 @@ export function RightInspector({
               aria-controls="cy-inspector-panel-changes"
               tabIndex={isCollapsed ? -1 : activeTab === "changes" ? 0 : -1}
               title={t("inspector.tabChanges")}
+              aria-label={t("inspector.tabChanges")}
               className={cn(
                 "cy-inspector-tab",
                 activeTab === "changes" && "is-active"
@@ -524,7 +529,7 @@ export function RightInspector({
             >
               <IconGitBranch size={12.5} />
               <span className="cy-inspector-tab-label">
-                {t("inspector.tabChanges")}
+                {t(delegationEnabled ? "delegation.tabs.changes" : "inspector.tabChanges")}
               </span>
               {gitStatus?.isRepo && (
                 <span
@@ -549,6 +554,7 @@ export function RightInspector({
               aria-controls="cy-inspector-panel-events"
               tabIndex={isCollapsed ? -1 : activeTab === "events" ? 0 : -1}
               title={t("inspector.tabEvents")}
+              aria-label={t("inspector.tabEvents")}
               className={cn(
                 "cy-inspector-tab",
                 activeTab === "events" && "is-active"
@@ -558,7 +564,7 @@ export function RightInspector({
             >
               <IconActivity size={12.5} />
               <span className="cy-inspector-tab-label">
-                {t("inspector.tabEvents")}
+                {t(delegationEnabled ? "delegation.tabs.events" : "inspector.tabEvents")}
               </span>
               <span className="cy-inspector-tab-count cy-tabular">
                 {events.length}
@@ -581,6 +587,7 @@ export function RightInspector({
               models={models}
               rootThreadId={rootThreadId}
               wide={isExpanded}
+              delegationEnabled={delegationEnabled}
               onOpenSvg={onOpenSvg}
               onOpenArtifact={onOpenArtifact}
               onOpenChat={onOpenChat}

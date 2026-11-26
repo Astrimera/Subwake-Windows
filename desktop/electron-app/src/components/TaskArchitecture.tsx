@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentTask,
   CoordinatorAgent,
@@ -22,6 +22,8 @@ import type { TaskPlanNode } from "../lib/format";
 import { hasDesktopBridge, makeRequestId } from "../lib/ipc";
 import { isV1RunActive } from "../lib/v1Adapters";
 import { v1Api } from "../lib/v1Client";
+import { DelegationTree } from "./DelegationTree";
+import { TaskReports } from "./TaskReports";
 import {
   IconAlert,
   IconBot,
@@ -43,6 +45,7 @@ export interface TaskArchitectureProps {
   models: NativeModel[];
   rootThreadId: string | null | undefined;
   wide: boolean;
+  delegationEnabled?: boolean;
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onOpenArtifact: (sessionId: string, path: string) => Promise<void>;
   onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
@@ -54,6 +57,8 @@ export interface TaskArchitectureProps {
 function resolveTaskTone(state: string | undefined | null): StatusTone {
   switch (state) {
     case "review":
+    case "waiting_approval":
+    case "needs_recovery":
       return "warn";
     case "open":
       return "active";
@@ -102,6 +107,7 @@ export function TaskArchitecture({
   models,
   rootThreadId,
   wide,
+  delegationEnabled = false,
   onOpenSvg,
   onOpenArtifact,
   onOpenChat,
@@ -120,6 +126,7 @@ export function TaskArchitecture({
   const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [reviewBusyIds, setReviewBusyIds] = useState<Record<string, boolean>>({});
   const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
+  const detailRequestIds = useRef(new Map<string, number>());
 
   useEffect(() => {
     setFocusedId(null);
@@ -127,14 +134,18 @@ export function TaskArchitecture({
   }, [sessionId]);
 
   const plans = useMemo(
-    () => buildTaskPlans(tasks, agents, rootThreadId),
-    [tasks, agents, rootThreadId]
+    () => delegationEnabled ? [] : buildTaskPlans(tasks, agents, rootThreadId),
+    [tasks, agents, rootThreadId, delegationEnabled]
   );
+  const tasksById = useMemo(() => new Map(tasks.map((task) => [task.id, task])), [tasks]);
 
   const listSeparator = locale === "zh-CN" ? "、" : ", ";
 
   const fetchTaskDetail = useCallback(async (taskId: string) => {
     if (!hasDesktopBridge() || !window.codey?.v1Request) return;
+    const requestId = (detailRequestIds.current.get(taskId) ?? 0) + 1;
+    detailRequestIds.current.set(taskId, requestId);
+    const isCurrent = () => detailRequestIds.current.get(taskId) === requestId;
     setDetailLoadingIds((prev) => ({ ...prev, [taskId]: true }));
     setDetailErrors((prev) => {
       if (!prev[taskId]) return prev;
@@ -144,14 +155,14 @@ export function TaskArchitecture({
     });
     try {
       const detail = await v1Api.getTaskDetail(taskId);
-      setDetailsByTaskId((prev) => ({ ...prev, [taskId]: detail }));
+      if (isCurrent()) setDetailsByTaskId((prev) => ({ ...prev, [taskId]: detail }));
     } catch (err) {
-      setDetailErrors((prev) => ({
+      if (isCurrent()) setDetailErrors((prev) => ({
         ...prev,
         [taskId]: err instanceof Error ? err.message : String(err),
       }));
     } finally {
-      setDetailLoadingIds((prev) => {
+      if (isCurrent()) setDetailLoadingIds((prev) => {
         const next = { ...prev };
         delete next[taskId];
         return next;
@@ -159,16 +170,11 @@ export function TaskArchitecture({
     }
   }, []);
 
-  const handleToggleTask = useCallback(
-    (identity: string, task: AgentTask) => {
-      const willOpen = focusedId !== identity;
-      setFocusedId(willOpen ? identity : null);
-      if (willOpen && isV1TaskLike(task)) {
-        void fetchTaskDetail(task.id);
-      }
-    },
-    [fetchTaskDetail, focusedId]
-  );
+  const focusedTask = focusedId ? tasksById.get(focusedId) : undefined;
+  const focusedTaskId = focusedTask && isV1TaskLike(focusedTask) ? focusedTask.id : null;
+  useEffect(() => {
+    if (focusedTaskId) void fetchTaskDetail(focusedTaskId);
+  }, [fetchTaskDetail, focusedTaskId, focusedTask?.active_run_id, focusedTask?.state, focusedTask?.updated_at]);
 
   const handleOpenDeliverable = async (path: string, fileId?: string) => {
     if (fileId) {
@@ -287,17 +293,26 @@ export function TaskArchitecture({
   const renderTaskCard = (node: TaskPlanNode, planId: string) => {
     const { task, subagent, dependencyTitles } = node;
     const identity = `${planId}:${task.id}`;
-    const isOpen = focusedId === identity;
-    const detail = detailsByTaskId[task.id];
+    const isOpen = focusedId === task.id;
+    const cachedDetail = detailsByTaskId[task.id];
+    const detail = cachedDetail && cachedDetail.task.active_run_id === task.active_run_id &&
+      cachedDetail.task.updated_at >= Math.round(task.updated_at * 1000) ? cachedDetail : undefined;
     const effectiveState = detail?.task.state ?? task.state;
-    const effectiveRunState = detail?.task.run_state ?? task.run_state ?? null;
+    const effectiveRunState = task.run_state ?? detail?.task.run_state ?? null;
     const effectiveRunId = detail?.task.active_run_id ?? task.active_run_id ?? null;
     const effectiveTargetChat = detail?.task.target_chat_id ?? task.target_chat_id ?? null;
     const effectiveResultSeq = detail?.task.result_message_seq ?? task.result_message_seq ?? null;
     const blockedDeps = detail?.task.blocked_dependencies ?? task.blocked_dependencies ?? 0;
 
-    const tone = resolveTaskTone(effectiveState);
-    const stateLabel = translateStatus(effectiveState, t);
+    const displayState = delegationEnabled && !blockedDeps &&
+      (effectiveState === "open" || effectiveState === "running") &&
+      isV1RunActive(effectiveRunState) ? effectiveRunState : effectiveState;
+    const tone = resolveTaskTone(displayState);
+    const stateLabel = delegationEnabled && displayState === "waiting_workers"
+      ? t("delegation.waiting")
+      : delegationEnabled && displayState === "waiting_approval"
+        ? t("delegation.awaitingApproval")
+        : translateStatus(displayState, t);
     const detailId = `cy-task-detail-${identity.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 
     const summaryText = (task.result || task.instructions || "")
@@ -325,6 +340,7 @@ export function TaskArchitecture({
     const subagentTone = subagent ? resolveTaskTone(subagent.status) : "idle";
     const requiredCaps = task.required_capabilities || [];
     const evidence = detail?.evidence;
+    const acceptedWorkers = evidence?.accepted_worker_tasks ?? [];
     const detailLoading = Boolean(detailLoadingIds[task.id]);
     const detailError = detailErrors[task.id];
     const actionError = actionErrors[task.id];
@@ -344,7 +360,7 @@ export function TaskArchitecture({
           className="cy-task-trigger"
           aria-expanded={isOpen}
           aria-controls={detailId}
-          onClick={() => handleToggleTask(identity, task)}
+          onClick={() => setFocusedId(isOpen ? null : task.id)}
         >
           <span className="cy-task-head">
             <span className="cy-status-dot" data-tone={tone} />
@@ -368,13 +384,16 @@ export function TaskArchitecture({
             >
               <IconBot size={11} />
               <span>
-                {subagentModelSummary
-                  ? t("inspector.subagentBadge", { model: subagentModelSummary })
-                  : t("inspector.subagentNoModel")}
+                {delegationEnabled && task.target_kind
+                  ? [t(task.target_kind === "agent" ? "delegation.worker" : "delegation.manager"),
+                      subagentModelSummary].filter(Boolean).join(" · ")
+                  : subagentModelSummary
+                    ? t("inspector.subagentBadge", { model: subagentModelSummary })
+                    : t("inspector.subagentNoModel")}
               </span>
             </span>
 
-            {effectiveRunState && (
+            {!delegationEnabled && effectiveRunState && (
               <span
                 className="cy-pill"
                 data-tone={resolveTaskTone(effectiveRunState)}
@@ -445,6 +464,10 @@ export function TaskArchitecture({
                   </div>
                   <p className="cy-field-value cy-task-result">{task.result}</p>
                 </div>
+              )}
+
+              {isOpen && delegationEnabled && task.source_chat_id && (
+                <TaskReports taskId={task.id} sourceChatId={task.source_chat_id} onOpenChat={onOpenChat} />
               )}
 
               {subagent && (
@@ -541,6 +564,23 @@ export function TaskArchitecture({
 
               {evidence && (
                 <div className="cy-task-evidence">
+                  {acceptedWorkers.length > 0 && (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">
+                        {t("delegation.acceptedWorkers", { count: acceptedWorkers.length })}
+                      </div>
+                      {onOpenChat && acceptedWorkers.map((id) => {
+                        const worker = tasksById.get(id);
+                        return worker?.target_chat_id ? (
+                          <button key={id} type="button" className="cy-btn cy-btn-ghost cy-btn-sm"
+                            tabIndex={isOpen ? 0 : -1}
+                            onClick={() => onOpenChat(worker.target_chat_id!, worker.result_message_seq ?? undefined)}>
+                            <IconExternalLink size={12} /><span>{worker.title}</span>
+                          </button>
+                        ) : null;
+                      })}
+                    </div>
+                  )}
                   {evidence.command_results.length > 0 && (
                     <div className="cy-task-field">
                       <div className="cy-field-label">
@@ -813,7 +853,7 @@ export function TaskArchitecture({
     );
   };
 
-  if (plans.length === 0) {
+  if (tasks.length === 0) {
     return (
       <div className="cy-inspector-empty">
         <div className="cy-inspector-empty-icon">
@@ -822,6 +862,11 @@ export function TaskArchitecture({
         <p className="cy-inspector-empty-text">{t("inspector.emptyTasks")}</p>
       </div>
     );
+  }
+
+  if (delegationEnabled) {
+    return <DelegationTree tasks={tasks} agents={agents} rootChatId={rootThreadId}
+      renderTask={(node) => renderTaskCard(node, "delegation")} />;
   }
 
   return (

@@ -5,6 +5,7 @@ mod compat_models;
 mod compat_projects;
 mod files;
 mod oauth;
+mod responsibilities;
 mod work;
 
 use crate::engine::Service;
@@ -47,10 +48,15 @@ pub fn router(service: Arc<Service>, token: String) -> Router {
         .route("/health", get(health))
         .route("/capabilities", get(capabilities))
         .route("/state", get(snapshot))
+        .route(
+            "/permissions",
+            get(global_permissions).patch(update_permissions),
+        )
         .route("/events", get(events))
         .route("/admin/shutdown", post(shutdown))
         .merge(chats::routes())
         .merge(work::routes())
+        .merge(responsibilities::routes())
         .merge(files::routes())
         .merge(catalog::routes())
         .merge(chatgpt_auth::routes())
@@ -100,11 +106,17 @@ async fn capabilities() -> Json<Value> {
     let mut features = vec![
         "model_services",
         "model_preferences",
+        "responsibilities",
+        "responsibility_proposals",
         "model_capabilities",
         "plugin_import",
         "project_instructions",
+        "project_search",
         "project_skills",
         "agent_roles",
+        "global_permissions",
+        "three_tier_delegation",
+        "delegation_wakeups",
         "legacy_import",
         "mcp_config_import",
         "quick_chat",
@@ -132,6 +144,23 @@ async fn shutdown(State(service): State<Arc<Service>>) -> Json<Value> {
     Json(json!({"ok":true}))
 }
 
+async fn global_permissions(
+    State(service): State<Arc<Service>>,
+) -> Result<Json<crate::store::GlobalPermissions>> {
+    Ok(Json(service.store.global_permissions().await?))
+}
+
+async fn update_permissions(
+    State(service): State<Arc<Service>>,
+    Body(patch): Body<crate::store::PermissionPatch>,
+) -> Result<Json<crate::store::GlobalPermissions>> {
+    let updated = service.store.change_global_permissions(patch).await?;
+    if let Err(error) = service.reconcile_tool_sessions().await {
+        tracing::warn!(%error, "Could not refresh suspended tool sessions after a permission change");
+    }
+    Ok(Json(updated))
+}
+
 async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
     let store = &service.store;
     // Read the watermark first. Changes during this snapshot are replayed by SSE.
@@ -150,6 +179,7 @@ async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
         "chats":chats.rows,"chats_next_cursor":chats.next_cursor,"tasks":tasks.rows,"tasks_next_cursor":tasks.next_cursor,
         "runs":store.runs(None,None,200).await?,"approvals":store.approvals(true).await?,
         "models":store.models().await?,"model_preferences":store.model_preferences().await?.preferences,
+        "global_permissions":store.global_permissions().await?,
         "summary_settings":store.summary_settings().await?}),
     ))
 }

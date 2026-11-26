@@ -1,0 +1,52 @@
+import React from "react";
+import { useI18n } from "../i18n";
+import { cn } from "../lib/format";
+import type { V1Permissions } from "../types/protocol";
+
+const rows = [
+  { key: "write", label: "v1.permWrite" },
+  { key: "shell", label: "v1.permShell" },
+  { key: "mcp", label: "v1.permMcp" },
+] as const;
+
+const decisions = [
+  { value: "ask", label: "v1.permAsk" },
+  { value: "allow", label: "v1.permAllow" },
+  { value: "deny", label: "v1.permDeny" },
+] as const;
+
+export function PermissionMatrix({ permissions, onChange, disabled }: {
+  permissions: V1Permissions;
+  onChange: (patch: Partial<V1Permissions>) => void;
+  disabled?: boolean;
+}) {
+  const { t } = useI18n();
+  return rows.map(({ key, label }) => (
+    <div key={key} className="cy-v1-perm-row">
+      <span className="cy-v1-perm-row-label">{t(label)}</span>
+      <div className="cy-perm-seg-group cy-v1-perm-pills" role="radiogroup" aria-label={t(label)}>
+        {decisions.map(({ value, label: decisionLabel }) => {
+          const active = permissions[key] === value;
+          return (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              disabled={disabled}
+              className={cn(
+                "cy-perm-seg-btn",
+                active && "is-active",
+                active && value === "allow" && "is-mint",
+                active && value === "deny" && "is-danger"
+              )}
+              onClick={() => onChange({ [key]: value })}
+            >
+              <span>{t(decisionLabel)}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  ));
+}

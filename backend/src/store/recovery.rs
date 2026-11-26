@@ -2,7 +2,9 @@ use super::{
     Store,
     effects::{close_calls, skip_unknown},
     events::run_event,
+    inputs::preserve_notices,
     runs::{change_state, require_run},
+    supervision::{Report, ReportKind, report},
     task_review::settle_task,
 };
 use crate::error::{Fault, Result};
@@ -24,6 +26,15 @@ impl Store {
                 cancel_records(&mut tx, &run).await?;
                 continue;
             }
+            // These operations commit idempotent receipts before returning their tool output.
+            sqlx::query(
+                "UPDATE calls SET state='pending' WHERE run_id=? AND state='running'
+                 AND json_extract(call,'$.name') IN
+                   ('delegate_task','spawn_agent','start_manager','follow_up_task','report_to_parent','review_task')",
+            )
+            .bind(&run.id)
+            .execute(&mut *tx)
+            .await?;
             let unclear = sqlx::query(
                 "UPDATE calls SET state='uncertain' WHERE run_id=? AND state='running'",
             )
@@ -36,7 +47,21 @@ impl Store {
             let reason = unclear.then_some(
                 "backend stopped during a tool call; confirm its effects before retrying",
             );
-            change_state(&mut tx, &run, state, reason).await?;
+            let transition = change_state(&mut tx, &run, state, reason).await?;
+            if unclear {
+                report(
+                    &mut tx,
+                    &run,
+                    Report {
+                        key: &format!("recovery:{transition}"),
+                        kind: ReportKind::Blocked,
+                        text: "重启时发现工具结果未确认，需要核对后继续。",
+                        message_seq: None,
+                        approval_id: None,
+                    },
+                )
+                .await?;
+            }
             run_event(&mut tx, &run, "run.recovered", json!({"state":state})).await?;
         }
         self.commit(tx).await
@@ -130,6 +155,7 @@ pub(super) async fn finalize_cancel(
 
 async fn cancel_records(db: &mut sqlx::SqliteConnection, run: &Run) -> Result<()> {
     close_calls(db, run, "run cancelled").await?;
+    preserve_notices(db, run).await?;
     sqlx::query(
         "UPDATE approvals SET state='cancelled',resolved_at=? WHERE run_id=? AND state='pending'",
     )

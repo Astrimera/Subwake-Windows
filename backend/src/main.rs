@@ -12,6 +12,7 @@ struct Args {
     data_dir: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:0")]
     bind: SocketAddr,
+    /// Concurrent execution-agent and quick-chat runs. Supervisors have separate capacity.
     #[arg(long, default_value_t = 6)]
     workers: usize,
 }

@@ -26,6 +26,59 @@ const formatMod = await loadTsModule("src/lib/format.ts");
 const highlightMod = await loadTsModule("src/lib/highlight.ts");
 const zhMod = await loadTsModule("src/i18n/zh-CN.ts");
 const enMod = await loadTsModule("src/i18n/en-US.ts");
+const v1Adapters = await loadTsModule("src/lib/v1Adapters.ts");
+const v1Delegation = await loadTsModule("src/lib/v1Delegation.ts");
+
+it("prefers the live chat owner and leaves an awaiting supervisor out of steer routing", () => {
+  const waiting = { id: "waiting", seq: 4, state: "waiting_workers", awaiting_reports: true };
+  const wakeQueued = { ...waiting, state: "queued" };
+  const finished = { id: "finished", seq: 6, state: "succeeded" };
+  const queued = { id: "queued", seq: 7, state: "queued", started_at: null };
+  const live = { id: "live", seq: 2, state: "running", started_at: 1 };
+  assert.equal(v1Adapters.selectV1ChatRun([finished, waiting]), waiting);
+  assert.equal(v1Adapters.canSteerV1Run(waiting), false);
+  assert.equal(v1Adapters.canSteerV1Run(wakeQueued), false);
+  assert.equal(v1Adapters.selectV1ChatRun([wakeQueued, queued]), queued);
+  assert.equal(v1Adapters.selectV1ChatRun([queued, live, waiting]), live);
+  assert.equal(v1Adapters.canSteerV1Run(live), true);
+});
+
+it("groups manager and worker tasks by assignment, retaining independent direct workers", () => {
+  const manager = { id: "manager", title: "Manager", created_at: 1, depends_on: [], target_chat_id: "manager-chat" };
+  const worker = { id: "worker", title: "Worker", created_at: 2, depends_on: ["direct"],
+    parent_task_id: "manager", target_chat_id: "worker-chat", active_run_id: "worker-run" };
+  const direct = { id: "direct", title: "Direct", created_at: 3, depends_on: [] };
+  const agent = { run_id: "worker-run", thread_id: "worker-chat" };
+  const tree = v1Delegation.buildDelegationTree([worker, manager, direct], [agent], "top");
+  assert.deepEqual(tree.map(({ task, children }) => [task.id, children.map(({ task }) => task.id)]),
+    [["direct", []], ["manager", ["worker"]]]);
+  assert.equal(tree[1].children[0].subagent, agent);
+  assert.deepEqual(tree[1].children[0].dependencyTitles, ["Direct"]);
+});
+
+it("keeps internal delegation reports and tool chatter out of the supervisor transcript", () => {
+  const notice = { type: "notice", text: "下属回报 · 核验文件 · 已回报\n已验证。\n任务 t1 · 对话 child · 执行 r1 · 消息 23" };
+  const messages = [
+    { seq: 1, item: { type: "user", text: "Internal assignment", files: [] }, created_at: 1 },
+    { seq: 2, item: notice, created_at: 2 },
+    { seq: 3, item: { type: "assistant", text: "Running...", calls: [{ name: "delegate_task" }] }, created_at: 3 },
+    { seq: 4, item: { type: "assistant", text: "已验收。", calls: [] }, created_at: 4 },
+  ];
+  const inputs = [
+    { seq: 1, run_id: "parent", request_id: "task:t1", state: "applied", message_seq: 1,
+      user_authored: false, item: messages[0].item, created_at: 1 },
+    { seq: 2, run_id: "parent", request_id: "delegation-report:10:abc", state: "applied",
+      message_seq: 2, user_authored: false, item: notice, created_at: 2 },
+  ];
+  const reports = v1Delegation.collectDelegationReports(messages, inputs, "t1");
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].childMessageSeq, 23);
+  assert.equal(reports[0].text, "已验证。");
+  const chat = v1Adapters.buildV1ConversationMessages({
+    chatId: "parent", messages, inputs, filesById: new Map(), supervisor: true,
+  });
+  assert.deepEqual(chat.map(({ text }) => text), ["已验收。"]);
+});
 
 const {
   ACTIVE_AGENT_STATUSES,

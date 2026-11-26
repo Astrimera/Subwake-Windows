@@ -3181,7 +3181,7 @@ if (!gotSingleInstanceLock) {
       event.preventDefault();
       if (!backendShutdownInFlight) {
         backendShutdownInFlight = true;
-        void shutdownBackend()
+        void shutdownBackend({ preserveResponsibilities: true })
           .catch(() => {})
           .finally(() => {
             backendShutdownDone = true;

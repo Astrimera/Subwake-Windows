@@ -57,6 +57,7 @@ export interface SessionSummary {
   unread_count: number;
   prompt_summary: PromptSummary | null;
   mode?: V1ChatMode;
+  chat_kind?: V1ChatKind | string;
   project_id?: string | null;
   archived?: boolean;
 }
@@ -126,7 +127,9 @@ export interface AgentTask {
   root_thread_id?: string;
   source_chat_id?: string;
   target_chat_id?: string;
+  target_kind?: V1ChatKind | string;
   parent_task_id?: string | null;
+  supervisor_run_id?: string | null;
   active_run_id?: string | null;
   run_state?: V1RunState | null;
   run_model_id?: string | null;
@@ -198,6 +201,7 @@ export interface PendingRequest {
   chat_id?: string;
   task_id?: string | null;
   detail?: V1ApprovalDetail;
+  delegated_task_title?: string;
 }
 
 export interface PendingInboxItem {
@@ -1226,6 +1230,11 @@ export interface V1Permissions {
   mcp: V1Decision;
 }
 
+export interface V1GlobalPermissions {
+  permissions: V1Permissions;
+  revision: number;
+}
+
 export interface V1ChatSettings {
   role_id?: string | null;
   model_id: string | null;
@@ -1233,6 +1242,7 @@ export interface V1ChatSettings {
   service_tier?: string | null;
   task_intensity?: TaskIntensity | null;
   permissions: V1Permissions;
+  permission_ceiling?: V1Permissions;
   skills: string[];
   mcp_servers: string[];
   plugins: string[];
@@ -1320,6 +1330,7 @@ export interface V1Run {
   chat_id: string;
   task_id: string | null;
   state: V1RunState;
+  awaiting_reports?: boolean;
   model_id: string;
   effort: string | null;
   steps: number;
@@ -1337,6 +1348,7 @@ export interface V1TaskSpec {
   title: string;
   brief: string;
   target_chat_id?: string | null;
+  target_tier?: "manager" | "worker" | null;
   project_id?: string | null;
   model_id?: string | null;
   effort?: string | null;
@@ -1354,6 +1366,7 @@ export interface V1Task {
   source_chat_id: string;
   target_chat_id: string;
   parent_task_id: string | null;
+  supervisor_run_id?: string | null;
   spec: V1TaskSpec;
   state: V1TaskState;
   active_run_id: string | null;
@@ -1399,6 +1412,7 @@ export interface V1TaskEvidence {
   command_results: V1TaskCommandEvidence[];
   prerequisites: V1TaskPrerequisiteEvidence[];
   artifacts: V1TaskArtifactEvidence[];
+  accepted_worker_tasks?: string[];
   missing_checks: string[];
   missing_artifacts: string[];
 }
@@ -1834,6 +1848,13 @@ export interface V1Event {
   created_at: number;
 }
 
+export interface ChatMessageJump {
+  chatId: string;
+  seq: number;
+  nonce: number;
+  message?: V1Message;
+}
+
 export interface V1StreamStatusPayload {
   state: "connected" | "reconnecting" | "disconnected" | "resync";
   cursor?: number;
@@ -1852,6 +1873,7 @@ export interface V1Snapshot {
   approvals: V1Approval[];
   models: V1Model[];
   model_preferences?: (string | null)[];
+  global_permissions?: V1GlobalPermissions;
   summary_settings: V1SummarySettings;
 }
 

@@ -107,7 +107,7 @@ impl Store {
         self.register_skill(skill).await
     }
 
-    pub(super) async fn register_skill(&self, skill: Skill) -> Result<Skill> {
+    pub(crate) async fn register_skill(&self, skill: Skill) -> Result<Skill> {
         let mut tx = self.write().await?;
         insert(&mut tx, "skills", &skill.id, &skill).await?;
         emit(&mut tx, "extensions.changed", json!({"id":skill.id})).await?;

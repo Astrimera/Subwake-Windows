@@ -9,17 +9,23 @@ mod responses;
 pub mod secret;
 pub mod services;
 pub mod stream;
+#[cfg(test)]
+mod transport_tests;
 
 use crate::error::{Fault, Result};
 use crate::store::Store;
 use crate::types::{Call, Item, digest};
 use futures::StreamExt;
 use registry::{Model, ModelAuth, Wire};
+use reqwest::StatusCode;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
+
+const MODEL_TIME_LIMIT: Duration = Duration::from_secs(420);
+const MODEL_MAX_ATTEMPTS: u32 = 3;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Definition {
@@ -69,7 +75,7 @@ pub fn client() -> anyhow::Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(12))
         .read_timeout(Duration::from_secs(90))
-        .timeout(Duration::from_secs(420))
+        .timeout(MODEL_TIME_LIMIT)
         .redirect(reqwest::redirect::Policy::none())
         .build()?)
 }
@@ -125,64 +131,95 @@ where
     if serde_json::to_vec(&request)?.len() > 28 * 1024 * 1024 {
         return Err(Fault::invalid("model input exceeds CodeY transport limit"));
     }
-    let mut active_chatgpt = selected.chatgpt.clone();
-    let mut refreshed_on_401 = false;
-    let mut response = None;
-    for attempt in 0..3u32 {
-        let mut call = client.post(endpoint.clone()).json(&request);
-        if is_chatgpt {
-            let access = active_chatgpt.as_ref().ok_or_else(|| {
-                Fault::invalid(
-                    "ChatGPT subscription is not connected; sign in or import from Codex",
-                )
-            })?;
-            call = chatgpt::apply_chatgpt_headers(call, access, true);
-        } else if let Some(key) = &selected.secret {
-            call = call.bearer_auth(key);
-        }
-        match call.send().await {
-            Ok(result) if result.status().is_success() => {
-                if is_chatgpt && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
-                {
-                    store
-                        .record_chatgpt_header_quota(&access.row_id, result.headers())
-                        .await;
-                }
-                response = Some(result);
-                break;
+    tokio::time::timeout(MODEL_TIME_LIMIT, async {
+        let mut active_chatgpt = selected.chatgpt.clone();
+        let mut refreshed_on_401 = false;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let mut call = client.post(endpoint.clone()).json(&request);
+            if is_chatgpt {
+                let access = active_chatgpt.as_ref().ok_or_else(|| {
+                    Fault::invalid(
+                        "ChatGPT subscription is not connected; sign in or import from Codex",
+                    )
+                })?;
+                call = chatgpt::apply_chatgpt_headers(call, access, true);
+            } else if let Some(key) = &selected.secret {
+                call = call.bearer_auth(key);
             }
-            Ok(result)
-                if is_chatgpt
-                    && result.status().as_u16() == 401
-                    && !refreshed_on_401
-                    && store.is_some() =>
-            {
-                refreshed_on_401 = true;
-                if let Some(store) = store {
-                    active_chatgpt = Some(
+
+            let failure = match call.send().await {
+                Ok(response) if response.status().is_success() => {
+                    if is_chatgpt
+                        && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
+                    {
                         store
-                            .chatgpt_access_token(client, active_chatgpt.as_ref())
-                            .await?,
-                    );
-                    continue;
+                            .record_chatgpt_header_quota(&access.row_id, response.headers())
+                            .await;
+                    }
+                    let mut delivered_text = false;
+                    let result = read_reply(response, wire, is_chatgpt, &binding, &mut |delta| {
+                        delivered_text = true;
+                        text(delta)
+                    })
+                    .await;
+                    match result {
+                        Err(error) if error.is_transient_transport() && !delivered_text => error,
+                        result => return result,
+                    }
                 }
+                Ok(response) => {
+                    let status = response.status();
+                    if is_chatgpt
+                        && status == StatusCode::UNAUTHORIZED
+                        && !refreshed_on_401
+                        && attempt < MODEL_MAX_ATTEMPTS
+                        && let Some(store) = store
+                    {
+                        refreshed_on_401 = true;
+                        active_chatgpt = Some(
+                            store
+                                .chatgpt_access_token(client, active_chatgpt.as_ref())
+                                .await?,
+                        );
+                        continue;
+                    }
+                    let error =
+                        Fault::upstream(format!("model service returned HTTP {}", status.as_u16()));
+                    if !status.is_server_error() && status != StatusCode::TOO_MANY_REQUESTS {
+                        return Err(error);
+                    }
+                    error
+                }
+                Err(error) => Fault::upstream(if error.is_timeout() {
+                    "model request timed out waiting for HTTP response headers"
+                } else {
+                    "model request failed before receiving HTTP response headers"
+                }),
+            };
+            if attempt == MODEL_MAX_ATTEMPTS {
+                return Err(failure);
             }
-            Ok(result)
-                if !(result.status().is_server_error() || result.status().as_u16() == 429)
-                    || attempt == 2 =>
-            {
-                return Err(Fault::upstream(format!(
-                    "model service returned HTTP {}",
-                    result.status().as_u16()
-                )));
-            }
-            Err(_) if attempt == 2 => {
-                return Err(Fault::upstream("model service is unreachable or timed out"));
-            }
-            _ => tokio::time::sleep(Duration::from_millis(450 * (1 << attempt))).await,
+            tracing::warn!(attempt, reason = %failure, "retrying model request");
+            tokio::time::sleep(Duration::from_millis(450 * (1 << (attempt - 1)))).await;
         }
-    }
-    let response = response.ok_or_else(|| Fault::upstream("model service is unavailable"))?;
+    })
+    .await
+    .map_err(|_| Fault::upstream("model request exceeded its total time limit"))?
+}
+
+async fn read_reply<F, Fut>(
+    response: reqwest::Response,
+    wire: Wire,
+    is_chatgpt: bool,
+    binding: &str,
+    text: &mut F,
+) -> Result<Reply>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -209,7 +246,7 @@ where
                     Wire::ChatCompletions => chat.push(value)?,
                 },
             };
-            if let Some(delta) = next {
+            if let Some(delta) = next.filter(|delta| !delta.is_empty()) {
                 received += delta.len();
                 if received > 1024 * 1024 {
                     return Err(Fault::upstream("model output is too large"));
@@ -227,14 +264,14 @@ where
             text(pending).await?;
         }
         match wire {
-            Wire::Responses => responses.result(&binding)?,
-            Wire::ChatCompletions => chat.result(done, &binding)?,
+            Wire::Responses => responses.result(binding)?,
+            Wire::ChatCompletions => chat.result(done, binding)?,
         }
     } else {
         let body = stream::json_response(response).await?;
         match wire {
-            Wire::Responses => responses::json_result(&body, &binding)?,
-            Wire::ChatCompletions => chat::json_result(&body, &binding)?,
+            Wire::Responses => responses::json_result(&body, binding)?,
+            Wire::ChatCompletions => chat::json_result(&body, binding)?,
         }
     };
     reply.streamed = streamed;

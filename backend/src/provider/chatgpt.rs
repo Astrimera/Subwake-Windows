@@ -207,7 +207,7 @@ impl Broker {
     async fn cancel_matching_login(&self, store: &Store, state: Option<&str>) -> Result<Value> {
         let had_pending = {
             let mut guard = self.pending.lock().await;
-            if state.is_some_and(|expected| !guard.as_ref().is_some_and(|p| p.state == expected)) {
+            if state.is_some_and(|expected| guard.as_ref().is_none_or(|p| p.state != expected)) {
                 return Ok(json!({"ok":true}));
             }
             if let Some(active) = guard.take() {
@@ -648,7 +648,9 @@ fn build_stored_tokens(
     let id_auth = id_claims.as_ref().and_then(|v| v.get(AUTH_CLAIM_KEY));
     let access_auth = access_claims.as_ref().and_then(|v| v.get(AUTH_CLAIM_KEY));
     let id_profile = id_claims.as_ref().and_then(|v| v.get(PROFILE_CLAIM_KEY));
-    let access_profile = access_claims.as_ref().and_then(|v| v.get(PROFILE_CLAIM_KEY));
+    let access_profile = access_claims
+        .as_ref()
+        .and_then(|v| v.get(PROFILE_CLAIM_KEY));
 
     let account_id = explicit_account_id
         .filter(|s| !s.trim().is_empty())
@@ -707,16 +709,14 @@ pub fn detect_codex_auth_path() -> Option<PathBuf> {
 }
 
 fn parse_codex_auth_file(path: &Path) -> Result<StoredTokens> {
-    let meta = std::fs::metadata(path)
-        .map_err(|_| Fault::missing("Codex auth.json file"))?;
+    let meta = std::fs::metadata(path).map_err(|_| Fault::missing("Codex auth.json file"))?;
     if !meta.is_file() {
         return Err(Fault::invalid("selected Codex auth path is not a file"));
     }
     if meta.len() as usize > MAX_AUTH_FILE_BYTES {
         return Err(Fault::invalid("Codex auth.json exceeds 2 MiB size limit"));
     }
-    let raw = std::fs::read(path)
-        .map_err(|_| Fault::invalid("failed to read Codex auth.json"))?;
+    let raw = std::fs::read(path).map_err(|_| Fault::invalid("failed to read Codex auth.json"))?;
     let text = std::str::from_utf8(raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw))
         .map_err(|_| Fault::invalid("Codex auth.json is not valid UTF-8"))?;
     let doc: Value = serde_json::from_str(text)
@@ -743,7 +743,10 @@ fn parse_codex_auth_file(path: &Path) -> Result<StoredTokens> {
 
     let provenance = tokens.get("oauth_provenance").and_then(Value::as_object);
     let issuer = non_empty_str(provenance.and_then(|p| p.get("issuer")))
-        .filter(|s| s.eq_ignore_ascii_case(DEFAULT_ISSUER) || loopback_override("CODEY_TEST_CHATGPT_ISSUER").as_deref() == Some(s.as_str()))
+        .filter(|s| {
+            s.eq_ignore_ascii_case(DEFAULT_ISSUER)
+                || loopback_override("CODEY_TEST_CHATGPT_ISSUER").as_deref() == Some(s.as_str())
+        })
         .unwrap_or_else(issuer_base);
     let client_id = non_empty_str(provenance.and_then(|p| p.get("client_id")))
         .unwrap_or_else(|| CLIENT_ID.to_owned());
@@ -792,7 +795,10 @@ pub fn apply_chatgpt_headers(
         )
 }
 
-pub fn parse_rate_limit_headers(headers: &HeaderMap, existing_plan: Option<String>) -> Option<ChatgptQuota> {
+pub fn parse_rate_limit_headers(
+    headers: &HeaderMap,
+    existing_plan: Option<String>,
+) -> Option<ChatgptQuota> {
     let primary = parse_header_window(headers, "x-codex-primary");
     let secondary = parse_header_window(headers, "x-codex-secondary");
     let credits = parse_header_credits(headers);
@@ -839,8 +845,8 @@ fn parse_header_window(headers: &HeaderMap, prefix: &str) -> Option<QuotaWindow>
 }
 
 fn parse_header_credits(headers: &HeaderMap) -> Option<CreditsInfo> {
-    let has_credits = header_str(headers, "x-codex-credits-has-credits")
-        .and_then(|s| s.parse::<bool>().ok())?;
+    let has_credits =
+        header_str(headers, "x-codex-credits-has-credits").and_then(|s| s.parse::<bool>().ok())?;
     let unlimited = header_str(headers, "x-codex-credits-unlimited")
         .and_then(|s| s.parse::<bool>().ok())
         .unwrap_or(false);
@@ -898,10 +904,7 @@ fn parse_usage_payload(body: &Value) -> ChatgptQuota {
         });
 
     let mut additional_rate_limits = Vec::new();
-    if let Some(list) = body
-        .get("additional_rate_limits")
-        .and_then(Value::as_array)
-    {
+    if let Some(list) = body.get("additional_rate_limits").and_then(Value::as_array) {
         for item in list {
             let Some(obj) = item.as_object() else {
                 continue;
@@ -938,9 +941,24 @@ fn parse_usage_payload(body: &Value) -> ChatgptQuota {
 
 fn fallback_chatgpt_models(base_url: &str) -> Vec<ModelSpec> {
     let presets: &[(&str, &str, usize, &[&str])] = &[
-        ("GPT-5.4", "gpt-5.4", 272_000, &["low", "medium", "high", "xhigh"]),
-        ("GPT-5.3 Codex", "gpt-5.3-codex", 272_000, &["low", "medium", "high", "xhigh"]),
-        ("GPT-5.4 Mini", "gpt-5.4-mini", 272_000, &["low", "medium", "high"]),
+        (
+            "GPT-5.4",
+            "gpt-5.4",
+            272_000,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "GPT-5.3 Codex",
+            "gpt-5.3-codex",
+            272_000,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "GPT-5.4 Mini",
+            "gpt-5.4-mini",
+            272_000,
+            &["low", "medium", "high"],
+        ),
     ];
     presets
         .iter()
@@ -1005,7 +1023,9 @@ fn parse_chatgpt_models_catalog(body: &Value, base_url: &str) -> Vec<ModelSpec> 
                 let maybe = lvl
                     .as_str()
                     .or_else(|| lvl.get("effort").and_then(Value::as_str));
-                if let Some(effort) = maybe.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 32)
+                if let Some(effort) = maybe
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.len() <= 32)
                     && !efforts.iter().any(|e| e == effort)
                     && efforts.len() < 16
                 {
@@ -1645,24 +1665,22 @@ impl Store {
     }
 
     pub async fn record_chatgpt_header_quota(&self, row_id: &str, headers: &HeaderMap) {
-        let existing_plan: Option<String> = sqlx::query_scalar(
-            "SELECT plan_type FROM chatgpt_accounts WHERE id=?",
-        )
-        .bind(row_id)
-        .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
+        let existing_plan: Option<String> =
+            sqlx::query_scalar("SELECT plan_type FROM chatgpt_accounts WHERE id=?")
+                .bind(row_id)
+                .fetch_optional(&self.pool)
+                .await
+                .ok()
+                .flatten();
         let Some(mut parsed) = parse_rate_limit_headers(headers, existing_plan) else {
             return;
         };
         // Preserve additional_rate_limits or ordinary_usage_allowed if already cached
-        if let Ok(Some(Some(existing_json))) = sqlx::query_scalar::<_, Option<String>>(
-            "SELECT quota FROM chatgpt_accounts WHERE id=?",
-        )
-        .bind(row_id)
-        .fetch_optional(&self.pool)
-        .await
+        if let Ok(Some(Some(existing_json))) =
+            sqlx::query_scalar::<_, Option<String>>("SELECT quota FROM chatgpt_accounts WHERE id=?")
+                .bind(row_id)
+                .fetch_optional(&self.pool)
+                .await
             && let Ok(prev) = serde_json::from_str::<ChatgptQuota>(&existing_json)
         {
             if parsed.primary.is_none() {

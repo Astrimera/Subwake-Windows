@@ -48,13 +48,22 @@ impl Backend {
         excluded_home: &Path,
         extra_env: &[(&str, &str)],
     ) -> Result<Self> {
+        Self::start_with_workers(root, excluded_home, extra_env, 3).await
+    }
+
+    pub async fn start_with_workers(
+        root: &Path,
+        excluded_home: &Path,
+        extra_env: &[(&str, &str)],
+        workers: usize,
+    ) -> Result<Self> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_codey-backend"));
         cmd.env_clear()
             .kill_on_drop(true)
             .env("CODEX_HOME", excluded_home)
             .arg("--data-dir")
             .arg(root)
-            .args(["--workers", "3"])
+            .args(["--workers", &workers.to_string()])
             .stdout(std::process::Stdio::null());
         for name in ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
             if let Some(value) = std::env::var_os(name) {

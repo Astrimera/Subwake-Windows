@@ -2,9 +2,11 @@ mod attachments;
 mod chat;
 mod definitions;
 mod mcp_result;
+mod responsibilities;
 mod tasks;
 mod workspace;
 
+use crate::agents::Tier;
 use crate::error::{Fault, Result};
 use crate::extensions::{McpSet, Skill, project, roles::RoleScope};
 use crate::provider::Definition;
@@ -29,6 +31,7 @@ impl Tools {
         store: &Store,
         client: &reqwest::Client,
         chat: &Chat,
+        assigned: bool,
         mcp_access: Decision,
         roles: &RoleScope,
     ) -> Result<Self> {
@@ -63,8 +66,17 @@ impl Tools {
             !catalog.skills.is_empty(),
             !mcp.definitions.is_empty() || instructions.contains("\n- MCP "),
         );
+        let tier = Tier::of(chat);
+        if tier == Tier::Coordinator {
+            definitions.push(definitions::responsibility_proposal());
+        }
         definitions.append(&mut mcp.definitions);
         definitions.retain(|definition| {
+            if !tier.allows(&definition.name)
+                || (definition.name == "report_to_parent" && !assigned)
+            {
+                return false;
+            }
             let detail = mcp.approval_details(&definition.name, &Value::Null);
             let alias = tool_alias(&detail);
             roles.allows(
@@ -94,37 +106,8 @@ impl Tools {
         self.mcp.has_sessions()
     }
 
-    pub fn approval_details(&self, name: &str, args: &Value) -> Value {
-        self.mcp.approval_details(name, args)
-    }
-
     pub fn access(&self, name: &str, args: &Value) -> ToolAccess {
-        match name {
-            "write_file" => ToolAccess::Write,
-            "run_command" => ToolAccess::Shell,
-            "read_skill" => ToolAccess::Skill,
-            name if name == "mcp_data" || self.mcp.contains(name) => {
-                let detail = self.approval_details(name, args);
-                ToolAccess::Mcp {
-                    alias: tool_alias(&detail),
-                    server_id: detail["server_id"].as_str().map(str::to_owned),
-                }
-            }
-            _ => ToolAccess::Ordinary,
-        }
-    }
-
-    pub async fn wait_target(
-        &self,
-        store: &Store,
-        chat: &Chat,
-        args: &Value,
-    ) -> Result<Option<String>> {
-        let task = tasks::allowed_task(store, chat, required(args, "task_id")?).await?;
-        if task.target_chat_id == chat.id {
-            return Err(Fault::invalid("cannot wait for this chat's own run"));
-        }
-        Ok((task.state == "open" && task.blocked_dependencies == 0).then_some(task.id))
+        ToolAccess::classify(name, self.mcp.approval_details(name, args))
     }
 
     pub async fn execute(
@@ -162,10 +145,30 @@ impl Tools {
                     .await?;
                 Ok(json!({"ok":true,"model_id":run.model_id,"effort":run.effort}))
             }
+            "search_projects" => {
+                let projects = store
+                    .search_projects(
+                        args["query"].as_str().unwrap_or_default(),
+                        chat.project_id.as_deref(),
+                    )
+                    .await?;
+                Ok(json!({"ok":true,"projects":projects}))
+            }
             "search_chats" => self.search(store, chat, &args).await,
             "read_chat" => self.read_chat(store, chat, &args).await,
-            "delegate_task" | "spawn_agent" => {
-                tasks::delegate(store, run, &call.id, name == "spawn_agent", args).await
+            "propose_responsibility" => responsibilities::propose(store, run, &call.id, args).await,
+            "delegate_task" | "spawn_agent" | "start_manager" => {
+                tasks::delegate(store, run, &call.id, name, args).await
+            }
+            "report_to_parent" => {
+                store
+                    .report_to_parent(
+                        run,
+                        &call.id,
+                        args["status"].as_str().unwrap_or("progress"),
+                        required(&args, "message")?,
+                    )
+                    .await
             }
             "list_tasks" => tasks::list(store, chat, &args).await,
             "task_status" | "wait_for_task" => {
@@ -233,7 +236,7 @@ pub fn required<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| Fault::invalid(format!("{key} must be a string")))
 }
 
-fn tool_alias(detail: &Value) -> Option<String> {
+pub(crate) fn tool_alias(detail: &Value) -> Option<String> {
     let server = detail["server_name"].as_str()?;
     let tool = detail["tool_name"].as_str()?;
     Some(format!("mcp__{server}__{tool}"))

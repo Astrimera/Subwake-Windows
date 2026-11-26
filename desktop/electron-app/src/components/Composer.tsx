@@ -13,11 +13,11 @@ import {
   formatBytes,
   modelEfforts,
   normalizePath,
-  resolveModelDisplayName,
 } from "../lib/format";
 import { desktopBridge, hasDesktopBridge, makeRequestId } from "../lib/ipc";
 import { normalizeChatgptServiceTier } from "../lib/v1Adapters";
 import { CustomSelect } from "./CustomSelect";
+import { PermissionMatrix } from "./PermissionMatrix";
 import type {
   ComposerAttachment,
   LocalProject,
@@ -28,8 +28,8 @@ import type {
   PermissionSelection,
   TaskIntensity,
   V1ChatSettings,
-  V1Decision,
   V1ExtensionsCatalog,
+  V1Permissions,
   V1Role,
   V1ServiceTierOption,
 } from "../types/protocol";
@@ -101,6 +101,8 @@ export interface ComposerProps {
   onChangePermissions?: (perm: PermissionSelection) => void;
   onOpenModels?: () => void;
   v1ChatSettings?: V1ChatSettings | null;
+  globalPermissions?: V1Permissions | null;
+  onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
   v1Roles?: V1Role[];
   v1Extensions?: V1ExtensionsCatalog | null;
   onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void> | void;
@@ -235,24 +237,6 @@ const SERVICE_TIERS: Array<{
   { value: "", labelKey: "chat.serviceTierDefault" },
   { value: "fast", labelKey: "chat.serviceTierFast" },
   { value: "flex", labelKey: "chat.serviceTierFlex" },
-];
-
-const V1_DECISIONS: Array<{
-  value: V1Decision;
-  labelKey: string;
-}> = [
-  { value: "ask", labelKey: "v1.permAsk" },
-  { value: "allow", labelKey: "v1.permAllow" },
-  { value: "deny", labelKey: "v1.permDeny" },
-];
-
-const V1_PERMISSION_ROWS: Array<{
-  key: "write" | "shell" | "mcp";
-  labelKey: string;
-}> = [
-  { key: "write", labelKey: "v1.permWrite" },
-  { key: "shell", labelKey: "v1.permShell" },
-  { key: "mcp", labelKey: "v1.permMcp" },
 ];
 
 interface UnifiedModelOption {
@@ -477,6 +461,8 @@ export function Composer({
   onChangePermissions,
   onOpenModels,
   v1ChatSettings,
+  globalPermissions,
+  onChangeGlobalPermissions,
   v1Roles,
   v1Extensions,
   onChangeV1Settings,
@@ -930,12 +916,13 @@ export function Composer({
     return list;
   }, [connections, models]);
 
+  const modelReference = selectedModel && selectedModel !== "codey-unconfigured" ? selectedModel : null;
   const activeModelOption = useMemo(() => {
-    if (selectedModel && selectedModel !== "codey-unconfigured") {
-      return (
-        modelOptions.find((m) => m.id === selectedModel || m.sublabel === selectedModel) ||
-        null
-      );
+    if (modelReference) {
+      const exact = modelOptions.find((model) => model.id === modelReference);
+      if (exact) return exact;
+      const aliases = modelOptions.filter((model) => (model.sublabel || model.label) === modelReference);
+      return aliases.length === 1 ? aliases[0] : null;
     }
     const defaultNative = models.find(
       (m) => m.isDefault && m.id !== "codey-unconfigured" && m.model !== "codey-unconfigured"
@@ -944,15 +931,11 @@ export function Composer({
       return modelOptions.find((m) => m.id === defaultNative.id) || null;
     }
     return modelOptions[0] || null;
-  }, [modelOptions, models, selectedModel]);
+  }, [modelOptions, models, modelReference]);
 
-  const activeModelLabel = useMemo(() => {
-    if (!selectedModel || selectedModel === "codey-unconfigured") {
-      return t("chat.modelDefault");
-    }
-    if (activeModelOption) return activeModelOption.label;
-    return resolveModelDisplayName(models, selectedModel) || selectedModel;
-  }, [activeModelOption, models, selectedModel, t]);
+  const activeModelLabel = !modelReference
+    ? t("chat.modelDefault")
+    : activeModelOption?.label || t("models.unavailableModel", { id: modelReference });
 
   // Dynamically compute supported reasoning efforts for current model
   const supportedEfforts = useMemo(() => {
@@ -1036,6 +1019,8 @@ export function Composer({
   );
 
   const isV1PermMode = Boolean(v1ChatSettings && onChangeV1Settings);
+  const v1Permissions = globalPermissions ?? v1ChatSettings?.permissions;
+  const permissionLabel = t(globalPermissions ? "v1.permGlobal" : "chat.permissionsLabel");
 
   const emitV1Settings = useCallback(
     (updater: (current: V1ChatSettings) => V1ChatSettings) => {
@@ -1046,6 +1031,7 @@ export function Composer({
         effort: v1ChatSettings.effort ?? null,
         service_tier: v1ChatSettings.service_tier ?? null,
         task_intensity: v1ChatSettings.task_intensity ?? taskIntensity,
+        permission_ceiling: v1ChatSettings.permission_ceiling,
         permissions: {
           write: v1ChatSettings.permissions?.write ?? "ask",
           shell: v1ChatSettings.permissions?.shell ?? "ask",
@@ -1089,8 +1075,8 @@ export function Composer({
   }, [v1ChatSettings]);
 
   const v1PermSummaryLabel = useMemo(() => {
-    if (!v1ChatSettings) return "";
-    const p = v1ChatSettings.permissions;
+    if (!v1Permissions) return "";
+    const p = v1Permissions;
     if (p.write === "allow" && p.shell === "allow" && p.mcp === "allow") {
       return t("v1.permAllow");
     }
@@ -1100,8 +1086,8 @@ export function Composer({
     if (p.write === "ask" && p.shell === "ask" && p.mcp === "ask") {
       return t("v1.permAsk");
     }
-    return t("chat.permissionsLabel");
-  }, [t, v1ChatSettings]);
+    return permissionLabel;
+  }, [permissionLabel, t, v1Permissions]);
 
   const activeSandboxLabel = useMemo(() => {
     if (isV1PermMode) return v1PermSummaryLabel;
@@ -1134,9 +1120,10 @@ export function Composer({
     : isGuardianActive || isFastTierActive || activeDisabledPluginCount > 0;
 
   const permTriggerTooltip = useMemo(() => {
-    if (isV1PermMode && v1ChatSettings) {
-      const p = v1ChatSettings.permissions;
+    if (isV1PermMode && v1Permissions) {
+      const p = v1Permissions;
       const parts = [
+        permissionLabel,
         `${t("v1.permWrite")}: ${t(`v1.perm${p.write[0].toUpperCase()}${p.write.slice(1)}`)}`,
         `${t("v1.permShell")}: ${t(`v1.perm${p.shell[0].toUpperCase()}${p.shell.slice(1)}`)}`,
         `${t("v1.permMcp")}: ${t(`v1.perm${p.mcp[0].toUpperCase()}${p.mcp.slice(1)}`)}`,
@@ -1166,8 +1153,9 @@ export function Composer({
     activeServiceTier,
     activeV1Role,
     isV1PermMode,
+    permissionLabel,
     t,
-    v1ChatSettings,
+    v1Permissions,
   ]);
 
   const isBusy = sending || localSending;
@@ -2126,8 +2114,8 @@ export function Composer({
                 <button
                   type="button"
                   role="option"
-                  aria-selected={!selectedModel}
-                  className={cn("cy-popover-item", !selectedModel && "is-selected")}
+                  aria-selected={!modelReference}
+                  className={cn("cy-popover-item", !modelReference && "is-selected")}
                   onClick={() => {
                     onChangeModel("");
                     setOpenMenu(null);
@@ -2136,7 +2124,7 @@ export function Composer({
                   <div className="cy-popover-item-main">
                     <span className="cy-popover-item-title">{t("chat.modelDefault")}</span>
                   </div>
-                  {!selectedModel ? <IconCheck size={13} className="cy-popover-check" /> : null}
+                  {!modelReference ? <IconCheck size={13} className="cy-popover-check" /> : null}
                 </button>
 
                 {modelOptions.length > 0 ? (
@@ -2150,7 +2138,7 @@ export function Composer({
                 )}
 
                 {modelOptions.map((opt) => {
-                  const isSelected = selectedModel === opt.id;
+                  const isSelected = Boolean(modelReference && activeModelOption?.id === opt.id);
                   return (
                     <button
                       key={opt.id}
@@ -2438,8 +2426,8 @@ export function Composer({
                   openMenu === "permissions" && "is-open",
                   (!isV1PermMode && permissions.sandboxMode === "dangerFullAccess") ||
                     (isV1PermMode &&
-                      v1ChatSettings?.permissions.write === "allow" &&
-                      v1ChatSettings?.permissions.shell === "allow")
+                      v1Permissions?.write === "allow" &&
+                      v1Permissions?.shell === "allow")
                     ? "is-warn"
                     : false,
                   hasPermBadges && "has-perm-badges"
@@ -2508,56 +2496,27 @@ export function Composer({
                 <div
                   className="cy-popover-menu cy-popover-permissions cy-perm-popover"
                   role="menu"
-                  aria-label={t("chat.permissionsLabel")}
+                  aria-label={permissionLabel}
                 >
-                  {isV1PermMode && v1ChatSettings ? (
+                  {isV1PermMode && v1ChatSettings && v1Permissions ? (
                     <div className="cy-v1-perm-matrix">
                       <div className="cy-popover-section-label">
-                        {t("chat.permissionsLabel")}
+                        {permissionLabel}
                       </div>
-
-                      {V1_PERMISSION_ROWS.map((row) => {
-                        const current = v1ChatSettings.permissions?.[row.key] || "ask";
-                        return (
-                          <div key={row.key} className="cy-v1-perm-row">
-                            <span className="cy-v1-perm-row-label">{t(row.labelKey)}</span>
-                            <div
-                              className="cy-perm-seg-group cy-v1-perm-pills"
-                              role="radiogroup"
-                              aria-label={t(row.labelKey)}
-                            >
-                              {V1_DECISIONS.map((dec) => {
-                                const active = current === dec.value;
-                                return (
-                                  <button
-                                    key={dec.value}
-                                    type="button"
-                                    role="radio"
-                                    aria-checked={active}
-                                    className={cn(
-                                      "cy-perm-seg-btn",
-                                      active && "is-active",
-                                      active && dec.value === "allow" && "is-mint",
-                                      active && dec.value === "deny" && "is-danger"
-                                    )}
-                                    onClick={() => {
-                                      emitV1Settings((curr) => ({
-                                        ...curr,
-                                        permissions: {
-                                          ...curr.permissions,
-                                          [row.key]: dec.value,
-                                        },
-                                      }));
-                                    }}
-                                  >
-                                    <span>{t(dec.labelKey)}</span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        );
-                      })}
+                      <PermissionMatrix
+                        permissions={v1Permissions}
+                        disabled={disabled}
+                        onChange={(patch) => {
+                          if (globalPermissions && onChangeGlobalPermissions) {
+                            onChangeGlobalPermissions(patch);
+                          } else {
+                            emitV1Settings((current) => ({
+                              ...current,
+                              permissions: { ...current.permissions, ...patch },
+                            }));
+                          }
+                        }}
+                      />
 
                       {v1Roles && v1Roles.length > 0 ? (
                         <>

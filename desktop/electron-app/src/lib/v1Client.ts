@@ -15,6 +15,7 @@ import type {
   V1ExtensionsCatalog,
   V1File,
   V1FileContentResult,
+  V1GlobalPermissions,
   V1Health,
   V1HttpMethod,
   V1Input,
@@ -31,6 +32,7 @@ import type {
   V1ModelCapabilities,
   V1ModelInput,
   V1ModelService,
+  V1Permissions,
   V1Plugin,
   V1PluginPreviewResponse,
   V1Project,
@@ -98,6 +100,8 @@ export const v1Api = {
   capabilities: () => desktopBridge.v1Capabilities(),
   state: (signal?: AbortSignal) =>
     v1Call<V1Snapshot>("GET", "/state", undefined, { signal, timeout: 15000 }),
+  updatePermissions: (patch: Partial<V1Permissions>) =>
+    v1Call<V1GlobalPermissions>("PATCH", "/permissions", patch),
 
   /* Projects */
   listProjects: () => v1Call<{ projects: V1Project[] }>("GET", "/projects"),

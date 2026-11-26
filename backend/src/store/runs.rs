@@ -1,12 +1,30 @@
 use super::{
     Store,
     events::{append, run_event},
-    inputs::apply_inputs,
+    inputs::{apply_inputs, preserve_notices},
+    supervision::{Report, ReportKind, report, suspend_if_pending},
 };
 use crate::error::{Fault, Result};
 use crate::types::{Call, Item, Run, id, now};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, sqlx::Type)]
+#[serde(rename_all = "snake_case")]
+#[sqlx(rename_all = "snake_case")]
+pub(crate) enum RunLane {
+    Coordinator,
+    Manager,
+    Execution,
+}
+
+#[derive(sqlx::FromRow)]
+pub(crate) struct ClaimedRun {
+    #[sqlx(flatten)]
+    pub run: Run,
+    pub lane: RunLane,
+}
 
 pub(crate) async fn require_run(db: &mut SqliteConnection, id: &str) -> Result<Run> {
     sqlx::query_as("SELECT * FROM runs WHERE id=?")
@@ -21,16 +39,26 @@ pub(crate) async fn change_state(
     run: &Run,
     state: &str,
     error: Option<&str>,
-) -> Result<()> {
-    sqlx::query("UPDATE runs SET state=?,error=?,updated_at=? WHERE id=?")
+) -> Result<i64> {
+    let awaiting: bool = sqlx::query_scalar(
+        "UPDATE runs SET state=?,error=?,updated_at=?,
+         awaiting_reports=CASE WHEN ? IN ('succeeded','failed','cancelled') THEN 0 ELSE awaiting_reports END
+         WHERE id=? RETURNING awaiting_reports",
+    )
         .bind(state)
         .bind(error)
         .bind(now())
+        .bind(state)
         .bind(&run.id)
-        .execute(&mut *db)
+        .fetch_one(&mut *db)
         .await?;
-    run_event(db, run, "run.state", json!({"state":state,"error":error})).await?;
-    Ok(())
+    run_event(
+        db,
+        run,
+        "run.state",
+        json!({"state":state,"error":error,"awaiting_reports":awaiting}),
+    )
+    .await
 }
 
 impl Store {
@@ -55,15 +83,26 @@ impl Store {
         .await?)
     }
 
-    pub async fn claim<'a>(&self, busy: impl Iterator<Item = &'a str>) -> Result<Option<Run>> {
+    pub(crate) async fn claim<'a>(
+        &self,
+        busy: impl Iterator<Item = &'a str>,
+        lanes: &[RunLane],
+    ) -> Result<Option<ClaimedRun>> {
         let busy: Vec<_> = busy.collect();
         let mut tx = self.write().await?;
-        let selected: Option<Run> = sqlx::query_as(
-            "SELECT r.* FROM runs r WHERE r.state='queued' AND r.cancel_requested=0
+        let selected: Option<ClaimedRun> = sqlx::query_as(
+            "WITH candidates AS (
+                SELECT r.*, CASE WHEN c.kind='top' THEN 'coordinator'
+                  WHEN c.kind='agent' OR c.mode='quick' THEN 'execution' ELSE 'manager' END AS lane
+                FROM runs r JOIN chats c ON c.id=r.chat_id
+             )
+             SELECT r.* FROM candidates r WHERE r.state='queued' AND r.cancel_requested=0
+             AND r.lane IN (SELECT value FROM json_each(?))
              AND r.id NOT IN (SELECT value FROM json_each(?))
              AND NOT EXISTS(SELECT 1 FROM runs a WHERE a.chat_id=r.chat_id AND a.id<>r.id
-                 AND ((a.started_at IS NOT NULL AND a.state NOT IN ('succeeded','failed','cancelled'))
-                    OR (r.started_at IS NULL AND a.seq<r.seq AND a.state='queued' AND (
+                 AND ((a.started_at IS NOT NULL AND a.awaiting_reports=0 AND a.state NOT IN ('succeeded','failed','cancelled'))
+                    OR (a.state='queued' AND a.awaiting_reports=0
+                        AND (r.awaiting_reports<>0 OR (r.started_at IS NULL AND a.seq<r.seq)) AND (
                         a.task_id IS NULL OR NOT EXISTS (
                             SELECT 1 FROM task_dependencies d JOIN tasks t ON t.id=d.prerequisite
                             WHERE d.task_id=a.task_id AND t.state<>'completed'
@@ -73,25 +112,33 @@ impl Store {
                  WHERE d.task_id=r.task_id AND t.state<>'completed')
              ORDER BY r.seq LIMIT 1",
         )
+        .bind(serde_json::to_string(lanes)?)
         .bind(serde_json::to_string(&busy)?)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some(mut run) = selected else {
+        let Some(ClaimedRun { mut run, lane }) = selected else {
             return Ok(None);
         };
-        if run.started_at.is_none() {
-            let started_at = now();
-            sqlx::query("UPDATE runs SET started_at=? WHERE id=?")
-                .bind(started_at)
-                .bind(&run.id)
-                .execute(&mut *tx)
-                .await?;
+        if run.started_at.is_none() || run.awaiting_reports {
+            let started_at = run.started_at.unwrap_or_else(now);
+            if run.awaiting_reports {
+                run.turn_start_step = run.steps;
+            }
+            sqlx::query(
+                "UPDATE runs SET started_at=?,awaiting_reports=0,turn_start_step=? WHERE id=?",
+            )
+            .bind(started_at)
+            .bind(run.turn_start_step)
+            .bind(&run.id)
+            .execute(&mut *tx)
+            .await?;
             run.started_at = Some(started_at);
+            run.awaiting_reports = false;
         }
         change_state(&mut tx, &run, "running", None).await?;
         self.commit(tx).await?;
         run.state = "running".into();
-        Ok(Some(run))
+        Ok(Some(ClaimedRun { run, lane }))
     }
 
     pub async fn apply_inputs(&self, run: &Run) -> Result<()> {
@@ -177,6 +224,10 @@ impl Store {
             self.commit(tx).await?;
             return Ok(false);
         }
+        if suspend_if_pending(&mut tx, &current).await? {
+            self.commit(tx).await?;
+            return Ok(true);
+        }
         change_state(&mut tx, run, "succeeded", None).await?;
         super::task_review::settle_task(&mut tx, run, "review").await?;
         self.commit(tx).await?;
@@ -203,10 +254,23 @@ impl Store {
                 .bind(id)
                 .execute(&mut *tx)
                 .await?;
-            change_state(&mut tx, &run, "needs_recovery", Some(message)).await?;
+            let transition = change_state(&mut tx, &run, "needs_recovery", Some(message)).await?;
+            report(
+                &mut tx,
+                &run,
+                Report {
+                    key: &format!("recovery:{transition}"),
+                    kind: ReportKind::Blocked,
+                    text: "一次工具调用的结果未确认，需要核对后继续。",
+                    message_seq: None,
+                    approval_id: None,
+                },
+            )
+            .await?;
         } else {
             super::effects::close_calls(&mut tx, &run, "run ended before this tool could run")
                 .await?;
+            preserve_notices(&mut tx, &run).await?;
             change_state(&mut tx, &run, "failed", Some(message)).await?;
             super::task_review::settle_task(&mut tx, &run, "failed").await?;
         }

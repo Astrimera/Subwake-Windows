@@ -747,9 +747,14 @@ class AutomationsManager {
         if (!chosen) throw new Error("Choose a configured, unambiguous automation model");
         modelId = chosen.id;
       }
+      const permissions = policyPermissions(item.sandbox, item.approvalPolicy);
+      const capabilities = await this._v1Request("GET", "/capabilities");
       const chat = await this._v1Request("POST", "/chats", {
         title: item.name, project_id: project.id,
-        settings: { model_id: modelId, effort: item.effort, permissions: policyPermissions(item.sandbox, item.approvalPolicy) },
+        settings: {
+          model_id: modelId, effort: item.effort, permissions,
+          ...(capabilities.features?.includes("global_permissions") ? { permission_ceiling: permissions } : {}),
+        },
       });
       record.threadId = chat.id;
       // Persist the exact request before submission so a lost reply or restart can be reconciled.

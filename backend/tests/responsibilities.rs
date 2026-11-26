@@ -1,0 +1,386 @@
+mod support;
+
+use anyhow::Result;
+use axum::{Json, Router, routing::post};
+use serde_json::{Value, json};
+use sqlx::{SqlitePool, sqlite::SqliteConnectOptions};
+use std::sync::{Arc, Mutex};
+use support::{Answer, Backend, Server, array, call, chat_sse, id, last_chat_tool};
+
+#[tokio::test]
+async fn work_continues_in_one_chat_with_scoped_memory_and_durable_triggers() -> Result<()> {
+    let requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observations = requests.clone();
+    let provider = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let observations = observations.clone();
+            async move {
+                let messages = body["messages"].to_string();
+                let needs_answer = messages.contains("Run the inventory review.")
+                    && !messages.contains("Inventory review delivered.");
+                observations.lock().unwrap().push(messages);
+                if needs_answer && last_chat_tool(&body).is_none() {
+                    chat_sse(call(
+                        "fixture-question",
+                        "ask_user",
+                        json!({"question":"Review which area?"}),
+                    ))
+                } else {
+                    chat_sse(Answer::Text("Inventory review delivered."))
+                }
+            }
+        }),
+    ))
+    .await?;
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("backend");
+    let excluded = temp.path().join("unused");
+    let fixture = temp.path().join("fixture");
+    let unrelated = temp.path().join("unrelated");
+    tokio::fs::create_dir(&fixture).await?;
+    tokio::fs::create_dir(&unrelated).await?;
+    let backend = Backend::start(&data, &excluded).await?;
+    let model = backend
+        .add_model(&provider.url, "fixture-reviewer", "chat_completions")
+        .await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let project = backend
+        .post("/projects", json!({"title":"Fixture","root":fixture}))
+        .await?;
+    let plan = json!({
+        "request_id":"fixture-responsibility", "project_id":id(&project),
+        "plan":{"title":"Inventory review","objective":"Run the inventory review.",
+            "deliverable":"Report the results with evidence.","trigger":{"kind":"interval","minutes":10},
+            "model_id":model,"effort":"low"}
+    });
+    let work = backend.post("/responsibilities", plan.clone()).await?;
+    assert_eq!(
+        backend.post("/responsibilities", plan).await?["chat_id"],
+        work["chat_id"]
+    );
+    let path = format!("/responsibilities/{}", id(&work));
+    let chat = work["chat_id"].as_str().unwrap();
+    let detail = backend.get(&format!("/chats/{chat}")).await?;
+    assert_eq!(detail["project_id"], project["id"]);
+    assert_eq!(detail["settings"]["permissions"]["shell"], "ask");
+    assert_eq!(
+        backend.get("/responsibilities/keep-alive").await?["needed"],
+        true
+    );
+
+    let note = backend
+        .post(
+            &format!("{path}/notes"),
+            json!({
+                "request_id":"work-note", "text":"Scope marker: current responsibility only."
+            }),
+        )
+        .await?;
+    assert_eq!(note["source_chat_id"], chat);
+    assert_eq!(note["project_id"], project["id"]);
+    backend
+        .post(
+            &format!("{path}/notes"),
+            json!({
+                "request_id":"expired-note", "text":"Expired note must stay out.", "expires_at":1
+            }),
+        )
+        .await?;
+    let project_memory = json!({
+        "kind":"decision","text":"Old project decision.","source":"Fixture decision",
+        "project_id":id(&project),"source_chat_id":chat
+    });
+    let memory = backend
+        .post(
+            "/work-memories",
+            json!({
+                "request_id":"project-decision","memory":project_memory.clone()
+            }),
+        )
+        .await?;
+    let mut edited = project_memory;
+    edited["text"] = json!("Updated project decision.");
+    backend
+        .put(&format!("/work-memories/{}", id(&memory)), edited)
+        .await?;
+    let preference = backend.post("/work-memories",json!({
+        "request_id":"confirmed-preference","memory":{
+            "kind":"preference","text":"Use concise result summaries.","source":"Fixture preference"
+        }
+    })).await?;
+
+    let trigger = format!("{path}/runs");
+    let run = backend
+        .post(&trigger, json!({"request_id":"click-once"}))
+        .await?;
+    let duplicate = backend
+        .post(&trigger, json!({"request_id":"click-once"}))
+        .await?;
+    assert_eq!(duplicate["run_id"], run["run_id"]);
+    let run_id = run["run_id"].as_str().unwrap();
+    let run_path = format!("/runs/{run_id}");
+    backend
+        .poll(&run_path, |value| value["state"] == "waiting_approval")
+        .await?;
+    let approvals = backend.get("/approvals?pending_only=true").await?;
+    let question = array(&approvals["approvals"])
+        .iter()
+        .find(|value| value["run_id"] == run_id)
+        .unwrap();
+    assert_eq!(question["detail"]["kind"], "question");
+    backend
+        .post(
+            &format!("/approvals/{}/resolve", id(question)),
+            json!({"decision":"answer","answer":"Only the fixture."}),
+        )
+        .await?;
+    backend
+        .poll(&run_path, |value| value["state"] == "succeeded")
+        .await?;
+    let list = backend.get("/responsibilities").await?;
+    let returned = &list["items"][0];
+    assert_eq!(returned["runs"][0]["result"], "Inventory review delivered.");
+    assert!(returned["runs"][0]["result_seq"].as_i64().is_some());
+
+    let reusable = json!({
+        "run_id":run_id,"name":"inventory-review","description":"Review a fixture inventory.",
+        "instructions":"Collect the paths and review the results."
+    });
+    let skill = backend
+        .post(&format!("{path}/skill"), reusable.clone())
+        .await?;
+    let retry = backend.post(&format!("{path}/skill"), reusable).await?;
+    assert_eq!(retry["id"], skill["id"]);
+    let document = backend
+        .get(&format!("/extensions/skills/{}/document", id(&skill)))
+        .await?;
+    assert!(
+        document
+            .to_string()
+            .contains("Collect the paths and review the results.")
+    );
+    assert!(document.to_string().contains(run_id));
+
+    let other_chat = backend
+        .project_chat(&unrelated, json!({"model_id":model}))
+        .await?;
+    let other_run = backend
+        .post(
+            &format!("/chats/{other_chat}/runs"),
+            json!({
+                "request_id":"another-project","input":{"text":"Other project question."}
+            }),
+        )
+        .await?;
+    backend
+        .poll(&format!("/runs/{}", id(&other_run)), |value| {
+            value["state"] == "succeeded"
+        })
+        .await?;
+    {
+        let messages = requests.lock().unwrap();
+        let target = messages
+            .iter()
+            .find(|body| body.contains("Run the inventory review."))
+            .unwrap();
+        assert!(target.contains("current responsibility only"));
+        assert!(target.contains("Updated project decision."));
+        assert!(target.contains("Use concise result summaries."));
+        assert!(!target.contains("Old project decision."));
+        assert!(!target.contains("Expired note must stay out."));
+        let other = messages
+            .iter()
+            .find(|body| body.contains("Other project question."))
+            .unwrap();
+        assert!(other.contains("Use concise result summaries."));
+        assert!(!other.contains("Updated project decision."));
+        assert!(!other.contains("current responsibility only"));
+    }
+
+    backend
+        .delete(&format!("/work-memories/{}", id(&preference)))
+        .await?;
+    backend.stop().await?;
+    // Advance the stored clock while the process is down to exercise restart catch-up.
+    let db =
+        SqlitePool::connect_with(SqliteConnectOptions::new().filename(data.join("codey.sqlite3")))
+            .await?;
+    sqlx::query("UPDATE responsibilities SET next_at=1 WHERE id=?")
+        .bind(id(&work))
+        .execute(&db)
+        .await?;
+    db.close().await;
+
+    let backend = Backend::start(&data, &excluded).await?;
+    let caught_up = backend
+        .poll("/responsibilities", |value| {
+            value["items"][0]["runs"][0]["cause"] == "schedule"
+                && value["items"][0]["runs"][0]["run_state"] == "succeeded"
+        })
+        .await?;
+    let updated = &caught_up["items"][0];
+    assert_eq!(updated["chat_id"], chat);
+    assert_eq!(array(&updated["runs"]).len(), 2);
+    assert_ne!(updated["runs"][0]["run_id"], run_id);
+    let scheduled_run = updated["runs"][0]["run_id"].as_str().unwrap();
+    let scheduled = backend.get(&format!("/runs/{scheduled_run}")).await?;
+    assert_eq!(scheduled["chat_id"], chat);
+    {
+        let messages = requests.lock().unwrap();
+        let latest = messages.last().unwrap();
+        assert!(latest.contains("Inventory review delivered."));
+        assert!(!latest.contains("Use concise result summaries."));
+    }
+    backend.stop().await?;
+    let backend = Backend::start(&data, &excluded).await?;
+    let still_two = backend.get("/responsibilities").await?;
+    assert_eq!(array(&still_two["items"][0]["runs"]).len(), 2);
+    let paused = backend
+        .put(&path, json!({"revision":updated["revision"],"paused":true}))
+        .await?;
+    assert!(paused["next_at"].is_null());
+    assert_eq!(
+        backend.get("/responsibilities/keep-alive").await?["needed"],
+        false
+    );
+    backend.stop().await
+}
+
+#[tokio::test]
+async fn coordinator_model_proposes_work_and_only_confirmation_creates_it() -> Result<()> {
+    let provider = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let tools = array(&body["tools"]);
+            let can_propose = tools
+                .iter()
+                .any(|tool| tool["function"]["name"] == "propose_responsibility");
+            let history = body["messages"].to_string();
+            if history.contains("A plain project question.") {
+                assert!(
+                    !can_propose,
+                    "project chats must not offer the proposal tool"
+                );
+                return chat_sse(Answer::Text("Project reply."));
+            }
+            assert!(
+                can_propose,
+                "global conversation should offer the proposal tool"
+            );
+            if let Some(("draft-work", output)) = last_chat_tool(&body) {
+                assert_eq!(output["status"], "awaiting_user_confirmation");
+                return chat_sse(Answer::Text("Here is the draft for you to confirm."));
+            }
+            if !history.contains("At 9 in the morning.") {
+                return chat_sse(Answer::Text("What time on weekdays?"));
+            }
+            assert!(history.contains("Schedule the inventory review for Fixture."));
+            chat_sse(call(
+                "draft-work",
+                "propose_responsibility",
+                json!({
+                    "title":"Inventory review",
+                    "project":"Fixture",
+                    "objective":"Review the inventory each weekday.",
+                    "deliverable":"Report missing inventory.",
+                    "trigger":{"kind":"calendar","days":[1,2,3,4,5],"hour":9,"minute":0}
+                }),
+            ))
+        }),
+    ))
+    .await?;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    tokio::fs::create_dir(&root).await?;
+    let backend =
+        Backend::start(&temp.path().join("backend"), &temp.path().join("excluded")).await?;
+    let model = backend
+        .add_model(&provider.url, "fixture-planner", "chat_completions")
+        .await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let project = backend
+        .post("/projects", json!({"title":"Fixture","root":root}))
+        .await?;
+    let state = backend.get("/state").await?;
+    let top = state["top_chat_id"].as_str().unwrap();
+    let endpoint = format!("/chats/{top}/runs");
+    for (key, text) in [
+        (
+            "draft-about-review",
+            "Schedule the inventory review for Fixture.",
+        ),
+        ("draft-time", "At 9 in the morning."),
+    ] {
+        let run = backend
+            .post(
+                &endpoint,
+                json!({
+                    "request_id":key,"model_id":model,"input":{"text":text}
+                }),
+            )
+            .await?;
+        backend
+            .poll(&format!("/runs/{}", id(&run)), |value| {
+                value["state"] == "succeeded"
+            })
+            .await?;
+    }
+    let messages = backend.get(&format!("/chats/{top}/messages")).await?;
+    let timeline = array(&messages["messages"]);
+    assert!(
+        timeline
+            .iter()
+            .any(|m| m["item"]["text"] == "What time on weekdays?")
+    );
+    let proposal = timeline
+        .iter()
+        .find_map(|m| {
+            let item = &m["item"];
+            (item["type"] == "tool" && item["name"] == "propose_responsibility")
+                .then_some(&item["output"]["draft"])
+        })
+        .expect("the model proposal is persisted in the top conversation");
+    assert_eq!(proposal["project_id"], project["id"]);
+    assert_eq!(proposal["local_time"], true);
+    assert_eq!(proposal["plan"]["trigger"]["hour"], 9);
+    assert!(array(&backend.get("/responsibilities").await?["items"]).is_empty());
+    assert_eq!(
+        backend.get("/responsibilities/keep-alive").await?["needed"],
+        false
+    );
+
+    let mut confirmed_plan = proposal["plan"].clone();
+    confirmed_plan["trigger"]["offset_minutes"] = json!(480);
+    let confirmation = json!({
+        "request_id":proposal["request_id"],"project_id":project["id"],"plan":confirmed_plan,
+    });
+    let work = backend
+        .post("/responsibilities", confirmation.clone())
+        .await?;
+    assert_eq!(work["request_id"], proposal["request_id"]);
+    let retry = backend.post("/responsibilities", confirmation).await?;
+    assert_eq!(retry["chat_id"], work["chat_id"]);
+    assert_eq!(
+        backend.get("/responsibilities/keep-alive").await?["needed"],
+        true
+    );
+    let refreshed = backend.get("/responsibilities").await?;
+    assert_eq!(refreshed["items"][0]["request_id"], proposal["request_id"]);
+
+    let chat = work["chat_id"].as_str().unwrap();
+    let follow_up = backend.post(&format!("/chats/{chat}/runs"),json!({
+        "request_id":"run-project","model_id":model,"input":{"text":"A plain project question."}
+    })).await?;
+    backend
+        .poll(&format!("/runs/{}", id(&follow_up)), |value| {
+            value["state"] == "succeeded"
+        })
+        .await?;
+    backend.stop().await
+}

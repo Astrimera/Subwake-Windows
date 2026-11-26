@@ -393,6 +393,7 @@ export function sessionActivityKey(session: SessionSummary): string {
     return session.running ? "status.pausedWithAgents" : "status.paused";
   }
   if (session.status === "waiting_user") return "status.waiting_user";
+  if (session.status === "waiting_reports") return "delegation.waiting";
   if (session.running || ACTIVE_AGENT_STATUSES.has(session.status)) {
     return "status.running";
   }

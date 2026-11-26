@@ -30,6 +30,7 @@ import type {
   V1Model,
   V1ModelCapabilities,
   V1ModelService,
+  V1Permissions,
   V1Project,
   V1ServiceDiscoverResponse,
   V1ServiceInput,
@@ -97,6 +98,7 @@ import {
 } from "../Icons";
 import { ChatgptSubscriptionCard } from "../ChatgptSubscriptionCard";
 import { CustomSelect, type CustomSelectOption } from "../CustomSelect";
+import { PermissionMatrix } from "../PermissionMatrix";
 import "../../styles/modals.css";
 import "../../styles/settings.css";
 
@@ -121,6 +123,8 @@ export interface SettingsPageProps {
   v1Models?: V1Model[];
   v1ChatgptAuth?: V1ChatgptAuthStatus | null;
   summarySettings?: V1SummarySettings | null;
+  globalPermissions?: V1Permissions | null;
+  onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
   onModelPreferencesSaved?: (slots: (string | null)[]) => void;
   onV1Refresh?: () => Promise<void> | void;
 }
@@ -654,6 +658,8 @@ export function SettingsPage({
   v1Models,
   v1ChatgptAuth = null,
   summarySettings = null,
+  globalPermissions,
+  onChangeGlobalPermissions,
   onModelPreferencesSaved,
   onV1Refresh,
 }: SettingsPageProps) {
@@ -5388,7 +5394,7 @@ export function SettingsPage({
               {t("settings.navPermissions")}
             </h1>
             <p className="cy-settings-section-subtitle">
-              {t("settings.permissionsTitle")}
+              {t(globalPermissions ? "v1.permGlobalDescription" : "settings.permissionsTitle")}
             </p>
           </div>
           {hasDesktopBridge() && (
@@ -5396,7 +5402,10 @@ export function SettingsPage({
               type="button"
               className="cy-btn cy-btn-sm"
               disabled={permissionsLoading}
-              onClick={() => void loadPermissionsSection()}
+              onClick={() => {
+                void loadPermissionsSection();
+                if (globalPermissions) void onV1Refresh?.();
+              }}
             >
               <IconRefresh
                 size={13}
@@ -5409,6 +5418,24 @@ export function SettingsPage({
 
         {renderOfflineBanner()}
 
+        {globalPermissions && onChangeGlobalPermissions && (
+          <section className="cy-page-card">
+            <div className="cy-page-card-head">
+              <div className="cy-page-card-title-row">
+                <span className="cy-page-card-icon"><IconShield size={15} /></span>
+                <h2 className="cy-page-card-title">{t("v1.permGlobal")}</h2>
+              </div>
+            </div>
+            <div className="cy-v1-perm-matrix">
+              <PermissionMatrix
+                permissions={globalPermissions}
+                onChange={onChangeGlobalPermissions}
+                disabled={!backendReady}
+              />
+            </div>
+          </section>
+        )}
+
         {/* config.toml Execution Policy Card */}
         <section className="cy-page-card">
           <div className="cy-page-card-head">
@@ -5417,7 +5444,7 @@ export function SettingsPage({
                 <IconShield size={15} />
               </span>
               <h2 className="cy-page-card-title">
-                {t("settings.permissionsTitle")}
+                {t(globalPermissions ? "v1.permLegacyTitle" : "settings.permissionsTitle")}
               </h2>
             </div>
           </div>

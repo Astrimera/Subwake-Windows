@@ -12,6 +12,8 @@ import "./styles/pages.css";
 import "./styles/codex-page.css";
 import "./styles/ecosystem.css";
 import "./styles/settings.css";
+import "./styles/coordinator-work.css";
+import "./styles/delegation.css";
 import { I18nProvider } from "./i18n";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { App } from "./App";

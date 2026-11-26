@@ -335,9 +335,9 @@ async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh()
     )
     .await?;
 
-    // 1. Capabilities advertise chatgpt_auth, chatgpt_service_tier & schema_version 5
+    // The subscription features remain available after the supervisor migration.
     let caps = backend.get("/capabilities").await?;
-    assert_eq!(caps["schema_version"], 5);
+    assert_eq!(caps["schema_version"], 7);
     assert!(array(&caps["features"]).contains(&json!("chatgpt_auth")));
     assert!(array(&caps["features"]).contains(&json!("chatgpt_service_tier")));
 

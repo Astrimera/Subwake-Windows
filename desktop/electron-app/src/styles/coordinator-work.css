@@ -1,0 +1,430 @@
+.cy-thread-stage {
+  position: relative;
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  container: thread-stage / inline-size;
+}
+
+.cy-coordinator-conversation {
+  container: coordinator-chat / inline-size;
+}
+
+.cy-coordinator-tools {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 3px;
+  padding-right: 5px;
+  border-right: 1px solid var(--border-hairline);
+}
+
+.cy-coordinator-tools .cy-btn {
+  color: var(--fg-secondary);
+}
+
+.cy-coordinator-tools .cy-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+}
+
+.cy-coordinator-welcome {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 15px;
+  min-height: 100%;
+  padding: 24px 0 40px;
+  text-align: center;
+}
+
+.cy-coordinator-welcome h2 {
+  margin: 0;
+  font-size: clamp(18px, 2.5cqi, 25px);
+  letter-spacing: -.025em;
+  font-weight: 600;
+}
+
+.cy-chat-work-proposal {
+  max-width: 600px;
+  margin: 8px 0;
+  padding: 15px 16px;
+  color: var(--fg-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  overflow-wrap: anywhere;
+}
+
+.cy-chat-work-proposal-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-secondary);
+}
+
+.cy-chat-work-proposal h3 {
+  margin: 0 0 5px;
+  font-size: 15px;
+}
+
+.cy-chat-work-proposal p,
+.cy-chat-work-proposal dd {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.cy-chat-work-proposal > p,
+.cy-chat-work-proposal dl {
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.cy-chat-work-proposal dl {
+  display: grid;
+  gap: 5px;
+  margin: 10px 0 13px;
+}
+
+.cy-chat-work-proposal dl > div {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px;
+}
+
+.cy-chat-work-proposal dt {
+  color: var(--fg-muted);
+  min-width: 3.7em;
+}
+
+.cy-chat-work-proposal > p.cy-work-error {
+  margin-top: 9px;
+}
+
+.cy-proposal-search-match .cy-chat-work-proposal {
+  border-color: var(--accent);
+}
+
+.cy-proposal-search-match.is-active .cy-chat-work-proposal {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.cy-work-panel {
+  position: absolute;
+  z-index: 9;
+  inset-block: 52px 0;
+  inset-inline-end: 0;
+  display: flex;
+  flex-direction: column;
+  width: min(390px, calc(100% - 36px));
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg-main);
+  border-inline-start: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-lg);
+}
+
+.cy-work-header {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 52px;
+  padding-inline: 16px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.cy-work-header h2,
+.cy-work-inner h2,
+.cy-work-inner h3,
+.cy-work-inner p {
+  margin: 0;
+}
+
+.cy-work-panel h2 {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.cy-work-panel h3 {
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 620;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.cy-work-inner {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 14px 16px 24px;
+}
+
+.cy-work-card > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 10px;
+}
+
+@container thread-stage (min-width: 970px) {
+  .cy-work-panel {
+    position: relative;
+    inset: auto;
+    flex: 0 0 374px;
+    width: auto;
+    box-shadow: none;
+  }
+}
+
+@container coordinator-chat (max-width: 660px) {
+  .cy-coordinator-conversation .cy-chat-header {
+    gap: 6px;
+    padding-inline: 12px;
+  }
+
+  .cy-coordinator-tools .cy-btn > span,
+  .cy-coordinator-conversation .cy-chat-header-actions > .cy-btn > span {
+    display: none;
+  }
+
+  .cy-coordinator-tools .cy-btn,
+  .cy-coordinator-conversation .cy-chat-header-actions > .cy-btn {
+    width: 32px;
+    padding-inline: 0;
+    justify-content: center;
+  }
+}
+
+@container coordinator-chat (max-width: 500px) {
+  .cy-coordinator-conversation .cy-chat-status-pill {
+    display: none;
+  }
+}
+
+.cy-work-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.cy-work-actions .cy-btn {
+  min-height: 34px;
+}
+
+.cy-work-card .cy-work-actions .cy-btn {
+  min-height: 30px;
+}
+
+.cy-work-panel-actions {
+  margin-bottom: 16px;
+}
+
+.cy-work-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  margin-bottom: 20px;
+}
+
+.cy-work-editor h2,
+.cy-work-editor .is-wide {
+  grid-column: 1 / -1;
+}
+
+.cy-work-field {
+  display: grid;
+  grid-template-rows: min-content minmax(0, 1fr);
+  gap: 7px;
+  min-width: 0;
+}
+
+.cy-work-field > span,
+.cy-work-days legend {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cy-work-field :is(input, textarea, select) {
+  width: 100%;
+  min-width: 0;
+  min-height: 38px;
+  padding: 8px 10px;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.5;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-main);
+}
+
+.cy-work-field textarea {
+  resize: vertical;
+}
+
+.cy-work-field :is(input, select, textarea):focus-visible {
+  border-color: var(--accent);
+  outline: 2px solid color-mix(in srgb, var(--accent) 32%, transparent);
+  outline-offset: 1px;
+}
+
+.cy-work-project-picker {
+  display: flex;
+  align-items: end;
+  gap: 8px;
+}
+
+.cy-work-project-picker .cy-work-field {
+  flex: 1 1 auto;
+}
+
+.cy-work-project-picker .cy-btn {
+  min-height: 38px;
+  flex: none;
+}
+
+.cy-work-days {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+}
+
+.cy-work-days label {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding-inline: 7px;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.cy-work-days input {
+  accent-color: var(--accent);
+  width: 15px;
+  height: 15px;
+}
+
+.cy-work-groups,
+.cy-work-group,
+.cy-work-memory-list {
+  display: grid;
+  min-width: 0;
+  gap: 10px;
+}
+
+.cy-work-groups {
+  gap: 16px;
+}
+
+.cy-work-group > h2 {
+  padding-block: 4px 7px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.cy-work-card {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 13px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+}
+
+
+.cy-work-status {
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  flex: none;
+  background: var(--bg-main);
+  border: 1px solid var(--border-hairline);
+}
+
+.cy-work-result {
+  font-size: 13px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cy-work-groups .cy-work-result {
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.cy-work-muted,
+.cy-work-empty,
+.cy-work-history,
+.cy-work-details {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.cy-work-empty {
+  padding: 4px 0 14px;
+}
+
+.cy-work-details > summary {
+  cursor: pointer;
+  padding-block: 3px;
+}
+
+.cy-work-details > .cy-work-actions {
+  padding-block: 7px;
+}
+
+.cy-work-history {
+  display: grid;
+  gap: 6px;
+  padding-left: 18px;
+  margin: 5px 0 0;
+}
+
+.cy-work-history a {
+  color: var(--accent);
+  margin-inline-start: 8px;
+}
+
+.cy-work-banner,
+.cy-work-feedback {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.cy-work-inner :is(.cy-work-banner, .cy-work-feedback) {
+  margin-bottom: 14px;
+}
+
+.cy-work-error {
+  color: var(--danger, #dd4f57);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.cy-work-approval {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+}

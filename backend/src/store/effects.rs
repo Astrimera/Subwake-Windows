@@ -1,11 +1,14 @@
 use super::{
     Store,
+    approvals::record_request,
     events::{append, run_event},
-    permissions::effective_permissions,
+    permissions::{PermissionKind, execution_policy},
     require_chat,
     runs::{change_state, require_run},
 };
+use crate::agents::Tier;
 use crate::error::{Fault, Result};
+use crate::extensions::roles::RoleScope;
 use crate::types::{Call, ChatSettings, Decision, Item, Run};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
@@ -21,12 +24,43 @@ pub struct PendingCall {
 pub enum ToolAccess {
     Write,
     Shell,
-    Mcp {
-        alias: Option<String>,
-        server_id: Option<String>,
-    },
+    Mcp(Value),
     Skill,
     Ordinary,
+}
+
+impl ToolAccess {
+    pub(crate) fn classify(name: &str, mcp: Value) -> Self {
+        match name {
+            "write_file" => Self::Write,
+            "run_command" => Self::Shell,
+            "read_skill" => Self::Skill,
+            name if name.starts_with("mcp_") => Self::Mcp(mcp),
+            _ => Self::Ordinary,
+        }
+    }
+
+    pub(super) fn permission(&self) -> Option<PermissionKind> {
+        match self {
+            Self::Write => Some(PermissionKind::Write),
+            Self::Shell => Some(PermissionKind::Shell),
+            Self::Mcp(_) => Some(PermissionKind::Mcp),
+            Self::Skill | Self::Ordinary => None,
+        }
+    }
+
+    fn mcp_detail(&self) -> &Value {
+        match self {
+            Self::Mcp(detail) => detail,
+            _ => &Value::Null,
+        }
+    }
+
+    pub(super) fn allowed_by(&self, scopes: &RoleScope, name: &str) -> bool {
+        let detail = self.mcp_detail();
+        let alias = crate::tools::tool_alias(detail);
+        scopes.allows(name, alias.as_deref(), detail["server_id"].as_str())
+    }
 }
 
 pub enum CallStart {
@@ -48,19 +82,22 @@ impl Store {
         call: &PendingCall,
         access: ToolAccess,
         settings: &ChatSettings,
+        arguments: &Value,
     ) -> Result<CallStart> {
         let mut tx = self.write().await?;
         assert_active(&mut tx, run).await?;
-        let (alias, server) = match &access {
-            ToolAccess::Mcp { alias, server_id } => (alias.as_deref(), server_id.as_deref()),
-            _ => (None, None),
-        };
-        let roles = crate::extensions::roles::scopes(&mut tx, run).await?;
-        if !roles.allows(&call.call.name, alias, server) {
+        let chat = require_chat(&mut tx, &run.chat_id).await?;
+        if !Tier::of(&chat).allows(&call.call.name)
+            || (call.call.name == "report_to_parent" && run.task_id.is_none())
+        {
             return Ok(CallStart::Denied);
         }
-        if matches!(access, ToolAccess::Mcp { .. } | ToolAccess::Skill) {
-            let current = require_chat(&mut tx, &run.chat_id).await?.settings;
+        let (policy, roles) = execution_policy(&mut tx, run).await?;
+        if !access.allowed_by(&roles, &call.call.name) {
+            return Ok(CallStart::Denied);
+        }
+        if matches!(access, ToolAccess::Mcp(_) | ToolAccess::Skill) {
+            let current = chat.settings;
             if current.skills != settings.skills
                 || current.mcp_servers != settings.mcp_servers
                 || current.plugins != settings.plugins
@@ -69,15 +106,25 @@ impl Store {
                 return Ok(CallStart::Reload);
             }
         }
-        let decision = match access {
-            ToolAccess::Write => effective_permissions(&mut tx, run).await?.write,
-            ToolAccess::Shell => effective_permissions(&mut tx, run).await?.shell,
-            ToolAccess::Mcp { .. } => effective_permissions(&mut tx, run).await?.mcp,
-            ToolAccess::Skill | ToolAccess::Ordinary => Decision::Allow,
-        };
+        let decision = access
+            .permission()
+            .map_or(Decision::Allow, |kind| kind.decision(&policy));
         match decision {
             Decision::Deny => return Ok(CallStart::Denied),
-            Decision::Ask if !call.approved => return Ok(CallStart::NeedsApproval),
+            Decision::Ask if !call.approved => {
+                record_request(
+                    &mut tx,
+                    run,
+                    call,
+                    json!({
+                        "kind":"permission", "tool":call.call.name, "arguments":arguments,
+                        "mcp":access.mcp_detail(), "project_id":chat.project_id
+                    }),
+                )
+                .await?;
+                self.commit(tx).await?;
+                return Ok(CallStart::NeedsApproval);
+            }
             _ => {}
         }
         let updated = sqlx::query(
@@ -105,43 +152,6 @@ impl Store {
     pub async fn finish_call(&self, run: &Run, call: &PendingCall, output: &Value) -> Result<()> {
         let mut tx = self.write().await?;
         record_output(&mut tx, run, &call.id, &call.call, output).await?;
-        self.commit(tx).await
-    }
-
-    pub async fn wait_for_task(&self, run: &Run, call: &PendingCall, task: &str) -> Result<()> {
-        let mut tx = self.write().await?;
-        assert_active(&mut tx, run).await?;
-        let cycle: bool = sqlx::query_scalar(
-            "WITH RECURSIVE targets(id) AS (
-            SELECT target_chat_id FROM tasks WHERE id=?
-            UNION SELECT t.target_chat_id FROM targets x
-            JOIN runs r ON r.chat_id=x.id AND r.state='waiting_workers'
-            JOIN calls c ON c.run_id=r.id AND c.state='waiting'
-            JOIN tasks t ON t.id=c.wait_task
-          ) SELECT EXISTS(SELECT 1 FROM targets WHERE id=?)",
-        )
-        .bind(task)
-        .bind(&run.chat_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if cycle {
-            return Err(Fault::conflict(
-                "waiting would create a cycle between chats",
-            ));
-        }
-        sqlx::query("UPDATE calls SET state='waiting',wait_task=? WHERE id=? AND state='pending'")
-            .bind(task)
-            .bind(&call.id)
-            .execute(&mut *tx)
-            .await?;
-        change_state(&mut tx, run, "waiting_workers", None).await?;
-        run_event(
-            &mut tx,
-            run,
-            "run.waiting_for_task",
-            json!({"task_id":task}),
-        )
-        .await?;
         self.commit(tx).await
     }
 
@@ -221,7 +231,7 @@ pub(super) async fn release_wait(db: &mut SqliteConnection, run: &Run) -> Result
         "the user sent a follow-up while the run was waiting",
     )
     .await?;
-    change_state(db, run, "queued", None).await
+    change_state(db, run, "queued", None).await.map(|_| ())
 }
 
 pub(super) async fn skip_unknown(

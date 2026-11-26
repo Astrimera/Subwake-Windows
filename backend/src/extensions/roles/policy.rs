@@ -1,6 +1,6 @@
 use super::Role;
 use crate::error::Result;
-use crate::types::{ChatSettings, Run};
+use crate::types::ChatSettings;
 use sqlx::SqliteConnection;
 
 #[derive(serde::Serialize)]
@@ -8,21 +8,23 @@ pub struct RoleScope {
     pub roles: Vec<Role>,
 }
 
-pub async fn scopes(db: &mut SqliteConnection, run: &Run) -> Result<RoleScope> {
-    let settings = crate::store::scoped_settings(db, run).await?;
-    let mut ids = std::collections::BTreeSet::new();
-    let mut roles = vec![];
-    for ChatSettings { role_id, .. } in settings {
-        if let Some(id) = role_id
-            && ids.insert(id.clone())
-        {
-            roles.push(super::get(db, &id).await?);
-        }
-    }
-    Ok(RoleScope { roles })
-}
-
 impl RoleScope {
+    pub(crate) async fn from_settings(
+        db: &mut SqliteConnection,
+        settings: &[ChatSettings],
+    ) -> Result<Self> {
+        let mut ids = std::collections::BTreeSet::new();
+        let mut roles = vec![];
+        for ChatSettings { role_id, .. } in settings {
+            if let Some(id) = role_id
+                && ids.insert(id)
+            {
+                roles.push(super::get(db, id).await?);
+            }
+        }
+        Ok(Self { roles })
+    }
+
     pub fn allows(&self, name: &str, label: Option<&str>, server_id: Option<&str>) -> bool {
         self.roles.iter().all(|role| {
             let valid = |pattern: &String| {

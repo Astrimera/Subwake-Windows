@@ -179,8 +179,10 @@ async fn saved_priorities_survive_restart_and_route_eligible_subtasks() -> Resul
     let pinned = b
         .post("/chats", json!({"settings":{"model_id":first}}))
         .await?;
+    b.patch("/chats/top", json!({"settings":{"model_id":first}}))
+        .await?;
     assert_eq!(
-        routed(&b, source, "target", json!({"target_chat_id":id(&pinned)})).await?,
+        routed(&b, "top", "target", json!({"target_chat_id":id(&pinned)})).await?,
         first
     );
     b.put(

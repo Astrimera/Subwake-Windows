@@ -17,7 +17,13 @@ pub fn frames(response: reqwest::Response) -> impl Stream<Item = Result<Frame>> 
         let mut data = Vec::new();
         let mut received = 0usize;
         while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|_| Fault::upstream("upstream stream disconnected"))?;
+            let chunk = chunk.map_err(|error| {
+                Fault::upstream_transport(if error.is_timeout() {
+                    "upstream stream timed out"
+                } else {
+                    "upstream stream disconnected"
+                })
+            })?;
             received += chunk.len();
             if received > 2 * LIMIT {
                 Err(Fault::upstream("upstream SSE body exceeded its size limit"))?;
@@ -65,7 +71,13 @@ pub async fn json_response(response: reqwest::Response) -> Result<Value> {
     let mut stream = response.bytes_stream();
     let mut data = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| Fault::upstream("upstream response disconnected"))?;
+        let chunk = chunk.map_err(|error| {
+            Fault::upstream_transport(if error.is_timeout() {
+                "upstream response body timed out"
+            } else {
+                "upstream response disconnected"
+            })
+        })?;
         if data.len() + chunk.len() > LIMIT {
             return Err(Fault::upstream("upstream body is too large"));
         }

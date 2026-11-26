@@ -66,7 +66,13 @@ async fn modern_mcp_negotiation_preserves_tool_arguments_and_required_headers() 
     let selected = b
         .add_model(&model.url, "fixture", "chat_completions")
         .await?;
-    let chat=b.post("/chats",json!({"settings":{"model_id":selected,"mcp_servers":[id(&entry)],"permissions":{"mcp":"allow"}}})).await?;
+    b.patch("/permissions", json!({"mcp":"allow"})).await?;
+    let chat = b
+        .post(
+            "/chats",
+            json!({"settings":{"model_id":selected,"mcp_servers":[id(&entry)]}}),
+        )
+        .await?;
     let run = b
         .post(
             &format!("/chats/{}/runs", id(&chat)),

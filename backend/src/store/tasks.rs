@@ -6,6 +6,7 @@ use super::{
     requests::{Submission, insert_submission},
     require_chat,
 };
+use crate::agents::{DelegationTarget, Tier};
 use crate::error::{Fault, Result};
 use crate::types::{Input, Run, digest, id, nonempty, now};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,8 @@ pub struct TaskSpec {
     pub project_id: Option<String>,
     pub model_id: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tier: Option<DelegationTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -40,6 +43,7 @@ pub struct Task {
     pub source_chat_id: String,
     pub target_chat_id: String,
     pub parent_task_id: Option<String>,
+    pub supervisor_run_id: Option<String>,
     #[sqlx(json)]
     pub spec: TaskSpec,
     pub state: String,
@@ -143,22 +147,42 @@ impl Store {
             }
             return require_task(&mut tx, &id).await;
         }
+        let tier = Tier::of(&parent);
+        if !tier.supervises() {
+            return Err(Fault::invalid(
+                "only a coordinator or manager can delegate work",
+            ));
+        }
+        if let Some(run) = actor {
+            if run.chat_id != parent.id {
+                return Err(Fault::invalid("the run belongs to a different supervisor"));
+            }
+            super::effects::assert_active(&mut tx, run).await?;
+        }
+        if let Some(reference) = &spec.project_id {
+            spec.project_id =
+                Some(super::project_lookup::resolve_project_id(&mut tx, reference).await?);
+        }
         let project = spec.project_id.clone().or(parent.project_id.clone());
         let target = if let Some(id) = &spec.target_chat_id {
             let target = require_chat(&mut tx, id).await?;
-            if target.id == parent.id || target.kind == "top" {
-                return Err(Fault::invalid("choose another project or agent chat"));
+            let target_tier = Tier::of(&target);
+            if target.id == parent.id || !matches!(target_tier, Tier::Manager | Tier::Worker) {
+                return Err(Fault::invalid("choose another manager or worker chat"));
+            }
+            if spec
+                .target_tier
+                .is_some_and(|requested| requested.tier() != target_tier)
+            {
+                return Err(Fault::invalid("the target chat has a different tier"));
             }
             if spec.project_id.is_some() && target.project_id != spec.project_id {
                 return Err(Fault::invalid("target chat is in a different project"));
             }
-            if actor.is_some()
-                && parent.kind != "top"
-                && target.parent_id.as_deref() != Some(source)
+            if tier == Tier::Manager
+                && (target_tier != Tier::Worker || target.parent_id.as_deref() != Some(source))
             {
-                return Err(Fault::invalid(
-                    "a project agent can delegate to its own child chats",
-                ));
+                return Err(Fault::invalid("a manager can message its own worker chats"));
             }
             if let Some(role) = &spec.role_id
                 && target.settings.role_id.as_ref() != Some(role)
@@ -169,10 +193,12 @@ impl Store {
             }
             target
         } else {
-            if parent.depth >= 5 {
-                return Err(Fault::invalid("delegation depth limit reached"));
+            let target_tier = spec.target_tier.unwrap_or_default();
+            if tier == Tier::Manager && target_tier != DelegationTarget::Worker {
+                return Err(Fault::invalid("only the coordinator can start a manager"));
             }
-            if actor.is_some() && parent.kind != "top" && project != parent.project_id {
+            if tier == Tier::Manager && parent.project_id.is_some() && project != parent.project_id
+            {
                 return Err(Fault::invalid("child agent must use the parent project"));
             }
             let mut settings = parent.settings.clone();
@@ -190,7 +216,7 @@ impl Store {
                     settings,
                     mode: super::ChatMode::Workspace,
                 },
-                Some(&parent),
+                Some((&parent, target_tier)),
             )
             .await?
         };
@@ -221,9 +247,10 @@ impl Store {
             ));
         }
         let identifier = id();
-        sqlx::query("INSERT INTO tasks(id,source_chat_id,target_chat_id,parent_task_id,request_key,request_hash,spec,state,
-            created_at,updated_at) VALUES(?,?,?,?,?,?,?,'open',?,?)").bind(&identifier)
+        sqlx::query("INSERT INTO tasks(id,source_chat_id,target_chat_id,parent_task_id,supervisor_run_id,request_key,request_hash,spec,state,
+            created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'open',?,?)").bind(&identifier)
             .bind(source).bind(&target.id).bind(actor.and_then(|a| a.task_id.as_deref()))
+            .bind(actor.map(|a| a.id.as_str()))
             .bind(&spec.request_id).bind(hash).bind(serde_json::to_string(&spec)?)
             .bind(now()).bind(now()).execute(&mut *tx).await?;
         for dependency in &spec.depends_on {
@@ -288,6 +315,7 @@ impl Store {
             .bind(&identifier)
             .execute(&mut *tx)
             .await?;
+        super::supervision::report_failed_dependencies(&mut tx, &identifier).await?;
         event(
             &mut tx,
             "task.dispatched",

@@ -27,6 +27,8 @@ In CodeY, open **Settings → Models & API**. Sign in with your ChatGPT subscrip
 ## Working in CodeY
 
 - Use **Your CodeY** to register project folders, delegate subtasks to agents, review approvals, and open task outputs.
+- Ask the model in the **Global Hub** to arrange recurring work. Review and confirm the draft in the conversation. Open **Responsibilities** beside the chat to see runs, approvals, and deliveries. Scheduled runs share one project conversation and continue after the desktop exits while the computer is awake.
+- Use **Work memory** to edit preferences, project decisions, and temporary instructions and link them to source conversations. Save a completed workflow as a Skill for reuse.
 - **Quick Chat** supports standalone and project-linked conversations. Search by title or message text, archive old chats, and export complete conversations.
 - **Model preferences** let you rank up to five models for automatic assignment to subtasks. CodeY checks the task's capability requirements before choosing a model.
 - Run **Automations** on demand or on a schedule while CodeY is running. Open a run to see its status and result.

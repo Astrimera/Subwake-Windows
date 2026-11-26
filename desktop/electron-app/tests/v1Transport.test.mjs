@@ -4,6 +4,7 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import http from "node:http";
+import { EventEmitter, once } from "node:events";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -142,6 +143,8 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/health"],
       ["GET", "/capabilities"],
       ["GET", "/state"],
+      ["GET", "/permissions"],
+      ["PATCH", "/permissions"],
       ["GET", "/events?after=42"],
       ["POST", "/admin/shutdown"],
       ["GET", "/projects"],
@@ -190,6 +193,16 @@ describe("v1 route allowlist validation", () => {
       ["DELETE", "/model-services/svc_1"],
       ["GET", "/model-services/svc_1/discover"],
       ["POST", "/model-services/svc_1/models"],
+      ["GET", "/responsibilities"],
+      ["POST", "/responsibilities"],
+      ["PUT", "/responsibilities/resp1"],
+      ["POST", "/responsibilities/resp1/runs"],
+      ["POST", "/responsibilities/resp1/notes"],
+      ["POST", "/responsibilities/resp1/skill"],
+      ["GET", "/work-memories"],
+      ["POST", "/work-memories"],
+      ["PUT", "/work-memories/note1"],
+      ["DELETE", "/work-memories/note1"],
       ["GET", "/model-preferences"],
       ["PUT", "/model-preferences"],
       ["GET", "/summary-settings"],
@@ -289,6 +302,82 @@ describe("v1 SSE parser", () => {
     assert.equal(events[0].event, "codey_error");
     assert.equal(events[0].data, '{"error":"stream lost"}');
   });
+});
+
+it("reconnects v1 events when headers or stream data stall and resumes from the cursor", async (t) => {
+  const observed = new EventEmitter();
+  const srv = await startLoopbackServer((req, res) => {
+    observed.emit("request", req, res);
+  });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-v1-sse-"));
+  const stopWaiting = new AbortController();
+  const watchdog = setTimeout(() => stopWaiting.abort(), 5000);
+  const next = (event) => once(observed, event, { signal: stopWaiting.signal });
+  const statuses = [];
+
+  try {
+    fs.writeFileSync(
+      path.join(tmp, "connection-v1.json"),
+      JSON.stringify({
+        api_version: 1,
+        base_url: "http://127.0.0.1:" + srv.port + "/api/v1",
+        token: "test-v1-event-recovery",
+        pid: process.pid,
+      })
+    );
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const first = next("request");
+    client.startEventStream({
+      afterSeq: 5,
+      dataDir: tmp,
+      onStatus: (status) => {
+        statuses.push(status.state);
+        observed.emit(status.state, status);
+      },
+      onEvent: (event) => observed.emit("codey-event", event),
+    });
+    const [firstRequest] = await first;
+    assert.equal(firstRequest.url, "/api/v1/events?after=5");
+
+    const headerTimeout = next("reconnecting");
+    t.mock.timers.tick(10000);
+    assert.match((await headerTimeout)[0].error, /response headers/i);
+
+    const second = next("request");
+    t.mock.timers.tick(500);
+    const [secondRequest, secondResponse] = await second;
+    assert.equal(secondRequest.headers["last-event-id"], "5");
+    const connected = next("connected");
+    secondResponse.writeHead(200, { "Content-Type": "text/event-stream" });
+    secondResponse.flushHeaders();
+    await connected;
+
+    t.mock.timers.tick(30000);
+    const event = next("codey-event");
+    secondResponse.write(':keepalive\n\nid: 7\nevent: codey\ndata: {"seq":7}\n\n');
+    assert.equal((await event)[0].seq, 7);
+    t.mock.timers.tick(20000);
+    assert.equal(statuses.filter((state) => state === "reconnecting").length, 1);
+
+    const idleTimeout = next("reconnecting");
+    t.mock.timers.tick(25000);
+    const [status] = await idleTimeout;
+    assert.match(status.error, /idle/i);
+    assert.equal(status.cursor, 7);
+
+    const third = next("request");
+    t.mock.timers.tick(500);
+    const [thirdRequest] = await third;
+    assert.equal(thirdRequest.url, "/api/v1/events?after=7");
+    assert.equal(thirdRequest.headers["last-event-id"], "7");
+  } finally {
+    client.stopEventStream();
+    t.mock.timers.reset();
+    clearTimeout(watchdog);
+    srv.server.closeAllConnections();
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
 
 describe("v1 HTTP transport against mock loopback server", () => {
@@ -577,7 +666,7 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
     }
 
     assert.match(mainSource, /stopEventStream\(\)/);
-    assert.match(mainSource, /shutdownBackend\(\)/);
+    assert.match(mainSource, /shutdownBackend\(\{\s*preserveResponsibilities:\s*true\s*\}\)/);
   });
 
   it("exposes all matching v1 bridge methods in preload.cjs", () => {

@@ -6,6 +6,7 @@ use super::{
     runs::require_run,
     tasks::{Task, require_task},
 };
+use crate::agents::Tier;
 use crate::error::{Fault, Result};
 use crate::types::{Run, digest, nonempty, now};
 use serde_json::json;
@@ -44,6 +45,12 @@ impl Store {
                     "a delegated run can follow up on its own child tasks",
                 ));
             }
+            let source = require_chat(&mut tx, &actor.chat_id).await?;
+            if !Tier::of(&source).supervises() {
+                return Err(Fault::invalid(
+                    "only a supervisor can message a delegated task",
+                ));
+            }
         }
         let cached: Option<(String, String)> = sqlx::query_as(
             "SELECT run_id,request_hash FROM task_followups WHERE task_id=? AND request_key=?",
@@ -59,6 +66,22 @@ impl Store {
                 ));
             }
             return require_run(&mut tx, &id).await;
+        }
+        if let Some(actor) = actor {
+            super::effects::assert_active(&mut tx, actor).await?;
+            if actor.task_id == task.parent_task_id {
+                sqlx::query(
+                    "UPDATE tasks SET supervisor_run_id=?
+                     WHERE id=? AND (supervisor_run_id IS NULL OR EXISTS(
+                       SELECT 1 FROM runs r WHERE r.id=supervisor_run_id
+                        AND r.state IN ('succeeded','failed','cancelled')
+                     ))",
+                )
+                .bind(&actor.id)
+                .bind(task_id)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         let current = task
             .active_run_id
@@ -133,21 +156,22 @@ async fn continue_task(
     }
     let run = insert_submission(db, &chat, Some(&task.id), user_authored, request).await?;
     if old.is_none() {
-        sqlx::query("UPDATE tasks SET state='open',active_run_id=?,result_message_seq=NULL,updated_at=? WHERE id=?")
-            .bind(&run.id)
-            .bind(now())
-            .bind(&task.id)
-            .execute(&mut *db)
-            .await?;
-        event(
-            db,
-            "task.continued",
-            Some(&task.source_chat_id),
-            Some(&run.id),
-            Some(&task.id),
-            json!({}),
-        )
-        .await?;
+        attach_run(db, task, &run).await?;
     }
     Ok(run)
+}
+
+pub(super) async fn attach_run(db: &mut SqliteConnection, task: &Task, run: &Run) -> Result<()> {
+    sqlx::query("UPDATE tasks SET state='open',active_run_id=?,result_message_seq=NULL,updated_at=? WHERE id=?")
+        .bind(&run.id).bind(now()).bind(&task.id).execute(&mut *db).await?;
+    event(
+        db,
+        "task.continued",
+        Some(&task.source_chat_id),
+        Some(&run.id),
+        Some(&task.id),
+        json!({}),
+    )
+    .await?;
+    Ok(())
 }

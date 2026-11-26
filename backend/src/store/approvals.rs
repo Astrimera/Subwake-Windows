@@ -3,31 +3,18 @@ use super::{
     effects::{PendingCall, assert_active, record_output},
     events::run_event,
     runs::{change_state, require_run},
+    supervision::{Report, ReportKind, report},
 };
 use crate::error::{Fault, Result};
-use crate::types::{Run, id, now};
+use crate::types::{Call, Run, id, now};
 use serde_json::{Value, json};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 
 impl Store {
     pub async fn ask(&self, run: &Run, call: &PendingCall, detail: Value) -> Result<()> {
         let mut tx = self.write().await?;
         assert_active(&mut tx, run).await?;
-        let approval = id();
-        sqlx::query("INSERT INTO approvals(id,call_id,run_id,detail,state,created_at) VALUES(?,?,?,?,'pending',?)")
-            .bind(&approval).bind(&call.id).bind(&run.id).bind(detail.to_string()).bind(now()).execute(&mut *tx).await?;
-        sqlx::query("UPDATE calls SET state='approval' WHERE id=? AND state='pending'")
-            .bind(&call.id)
-            .execute(&mut *tx)
-            .await?;
-        change_state(&mut tx, run, "waiting_approval", None).await?;
-        run_event(
-            &mut tx,
-            run,
-            "approval.requested",
-            json!({"approval_id":approval,"call_id":call.id,"provider_call_id":call.call.id,"detail":detail}),
-        )
-        .await?;
+        record_request(&mut tx, run, call, detail).await?;
         self.commit(tx).await
     }
 
@@ -62,36 +49,16 @@ impl Store {
         if state != "pending" || run.state != "waiting_approval" || run.cancel_requested {
             return Err(Fault::conflict("approval has already been resolved"));
         }
-        sqlx::query("UPDATE approvals SET state=?,resolved_at=? WHERE id=?")
-            .bind(decision)
-            .bind(now())
-            .bind(approval)
-            .execute(&mut *tx)
-            .await?;
-        if allow {
-            sqlx::query("UPDATE calls SET state='pending',approved=1 WHERE id=?")
-                .bind(&call_id)
-                .execute(&mut *tx)
-                .await?;
-        } else {
-            let call = serde_json::from_str(&call_json)?;
-            record_output(
-                &mut tx,
-                &run,
-                &call_id,
-                &call,
-                &json!({"ok":false,"error":"user denied the tool call"}),
-            )
-            .await?;
-        }
-        run_event(
+        resolve_permission(
             &mut tx,
             &run,
-            "approval.resolved",
-            json!({"approval_id":approval,"decision":decision}),
+            approval,
+            &call_id,
+            &serde_json::from_str(&call_json)?,
+            allow,
+            true,
         )
         .await?;
-        change_state(&mut tx, &run, "queued", None).await?;
         self.commit(tx).await?;
         self.run(&run_id).await
     }
@@ -149,4 +116,104 @@ impl Store {
         self.commit(tx).await?;
         self.run(&run_id).await
     }
+}
+
+pub(super) async fn record_request(
+    db: &mut SqliteConnection,
+    run: &Run,
+    call: &PendingCall,
+    detail: Value,
+) -> Result<()> {
+    let changed = sqlx::query(
+        "UPDATE calls SET state='approval' WHERE id=? AND run_id=? AND state='pending'",
+    )
+    .bind(&call.id)
+    .bind(&run.id)
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
+    if changed != 1 {
+        return Err(Fault::conflict("tool no longer pending"));
+    }
+    let approval = id();
+    sqlx::query("INSERT INTO approvals(id,call_id,run_id,detail,state,created_at) VALUES(?,?,?,?,'pending',?)")
+        .bind(&approval).bind(&call.id).bind(&run.id).bind(detail.to_string()).bind(now()).execute(&mut *db).await?;
+    change_state(db, run, "waiting_approval", None).await?;
+    run_event(
+        db,
+        run,
+        "approval.requested",
+        json!({"approval_id":approval,"call_id":call.id,"provider_call_id":call.call.id,"detail":detail}),
+    )
+    .await?;
+    let blocker = detail["question"]
+        .as_str()
+        .unwrap_or("执行已暂停，需要批准工具调用。");
+    report(
+        db,
+        run,
+        Report {
+            key: &format!("approval:{approval}"),
+            kind: ReportKind::Blocked,
+            text: blocker,
+            message_seq: None,
+            approval_id: Some(&approval),
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn resolve_for_policy(
+    db: &mut SqliteConnection,
+    run: &Run,
+    approval: &str,
+    call_id: &str,
+    call: &Call,
+    allow: bool,
+) -> Result<()> {
+    resolve_permission(db, run, approval, call_id, call, allow, false).await
+}
+
+async fn resolve_permission(
+    db: &mut SqliteConnection,
+    run: &Run,
+    approval: &str,
+    call_id: &str,
+    call: &Call,
+    allow: bool,
+    manual: bool,
+) -> Result<()> {
+    let decision = if allow { "approved" } else { "denied" };
+    sqlx::query("UPDATE approvals SET state=?,resolved_at=? WHERE id=?")
+        .bind(decision)
+        .bind(now())
+        .bind(approval)
+        .execute(&mut *db)
+        .await?;
+    if allow {
+        // A policy update requeues the original call, which still reads the latest policy at start.
+        sqlx::query("UPDATE calls SET state='pending',approved=? WHERE id=?")
+            .bind(manual)
+            .bind(call_id)
+            .execute(&mut *db)
+            .await?;
+    } else {
+        let error = if manual {
+            "user denied the tool call"
+        } else {
+            "denied by tool permissions"
+        };
+        record_output(db, run, call_id, call, &json!({"ok":false,"error":error})).await?;
+    }
+    let source = if manual { "user" } else { "global_permissions" };
+    run_event(
+        db,
+        run,
+        "approval.resolved",
+        json!({"approval_id":approval,"decision":decision,"source":source}),
+    )
+    .await?;
+    change_state(db, run, "queued", None).await?;
+    Ok(())
 }

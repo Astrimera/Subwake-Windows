@@ -33,9 +33,9 @@ impl ResponseEvents {
     }
 
     pub fn result(self, model_id: &str) -> Result<Reply> {
-        let complete = self
-            .completed
-            .ok_or_else(|| Fault::upstream("Responses stream ended before response.completed"))?;
+        let complete = self.completed.ok_or_else(|| {
+            Fault::upstream_transport("Responses stream ended before response.completed")
+        })?;
         let items = complete["output"]
             .as_array()
             .filter(|items| !items.is_empty())
