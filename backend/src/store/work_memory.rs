@@ -17,7 +17,7 @@ pub enum MemoryKind {
 }
 
 impl MemoryKind {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Preference => "preference",
             Self::Decision => "decision",
@@ -38,6 +38,8 @@ pub struct MemoryDraft {
     pub source_chat_id: Option<String>,
     pub source_run_id: Option<String>,
     pub expires_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_chat_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +70,8 @@ pub struct WorkMemory {
     pub expires_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub scope_chat_id: Option<String>,
+    pub agent_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -79,10 +83,21 @@ pub struct WorkSkill {
     pub instructions: String,
 }
 
-async fn validate(db: &mut SqliteConnection, draft: &mut MemoryDraft) -> Result<()> {
+pub(super) async fn validate(db: &mut SqliteConnection, draft: &mut MemoryDraft) -> Result<()> {
     nonempty(&draft.text, 1800, "memory text")?;
     nonempty(&draft.source, 360, "memory source")?;
 
+    if let Some(chat_id) = &draft.scope_chat_id {
+        let chat = require_chat(db, chat_id).await?;
+        if draft.responsibility_id.is_some()
+            || (draft.project_id.is_some() && draft.project_id != chat.project_id)
+        {
+            return Err(Fault::invalid(
+                "memory scope does not match the conversation",
+            ));
+        }
+        draft.project_id = chat.project_id;
+    }
     if let Some(responsibility) = &draft.responsibility_id {
         let item = responsibilities::require(&mut *db, responsibility).await?;
         if draft
@@ -130,7 +145,10 @@ async fn validate(db: &mut SqliteConnection, draft: &mut MemoryDraft) -> Result<
     }
     if let Some(chat) = &draft.source_chat_id {
         let source = require_chat(db, chat).await?;
-        if draft.project_id.is_some() && draft.project_id != source.project_id {
+        if source.kind != "top"
+            && draft.project_id.is_some()
+            && draft.project_id != source.project_id
+        {
             return Err(Fault::invalid("memory source belongs to another project"));
         }
     }
@@ -174,11 +192,12 @@ impl Store {
         let ts = now();
         let record = sqlx::query_as(
             "INSERT INTO work_memories(id,request_key,create_hash,kind,text,project_id,responsibility_id,
-             source,source_chat_id,source_run_id,expires_at,created_at,updated_at)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *"
+             source,source_chat_id,source_run_id,expires_at,created_at,updated_at,scope_chat_id)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *"
         ).bind(&memory_id).bind(request.request_id).bind(hash).bind(draft.kind.name()).bind(draft.text)
           .bind(draft.project_id).bind(draft.responsibility_id).bind(draft.source).bind(draft.source_chat_id)
-          .bind(draft.source_run_id).bind(draft.expires_at).bind(ts).bind(ts).fetch_one(&mut *tx).await?;
+          .bind(draft.source_run_id).bind(draft.expires_at).bind(ts).bind(ts).bind(draft.scope_chat_id)
+          .fetch_one(&mut *tx).await?;
         emit(&mut tx, "work.memory_changed", json!({"id":memory_id})).await?;
         self.commit(tx).await?;
         Ok(record)
@@ -196,6 +215,7 @@ impl Store {
                 source_chat_id: None,
                 source_run_id: None,
                 expires_at: note.expires_at,
+                scope_chat_id: None,
             },
         })
         .await
@@ -203,6 +223,12 @@ impl Store {
 
     pub async fn edit_work_memory(&self, key: &str, mut draft: MemoryDraft) -> Result<WorkMemory> {
         let mut tx = self.write().await?;
+        draft.scope_chat_id =
+            sqlx::query_scalar("SELECT scope_chat_id FROM work_memories WHERE id=?")
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| Fault::missing("work memory"))?;
         validate(&mut tx, &mut draft).await?;
         let record = sqlx::query_as(
             "UPDATE work_memories SET kind=?,text=?,project_id=?,responsibility_id=?,source=?,
@@ -237,24 +263,46 @@ impl Store {
     }
 
     pub async fn active_work_memory(&self, chat: &Chat) -> Result<String> {
-        let entries: Vec<(String,String)> = sqlx::query_as(
-            "SELECT m.kind,m.text FROM work_memories m
+        let supervise = crate::agents::Tier::of(chat).supervises();
+        let entries: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT m.id,m.kind,m.text FROM work_memories m
              WHERE (m.expires_at IS NULL OR m.expires_at>?)
+             AND (m.agent_key IS NULL OR ?)
+             AND (m.scope_chat_id IS NULL OR m.scope_chat_id=?)
              AND ((m.responsibility_id IS NULL AND (m.project_id IS NULL OR m.project_id=?))
                 OR m.responsibility_id IN (SELECT id FROM responsibilities WHERE chat_id=?))
-             ORDER BY (m.responsibility_id IS NOT NULL) DESC,(m.project_id IS NOT NULL) DESC,m.updated_at DESC,id
-             LIMIT 16"
-        ).bind(now()).bind(&chat.project_id).bind(&chat.id).fetch_all(&self.pool).await?;
+             ORDER BY (m.responsibility_id IS NOT NULL) DESC,(m.scope_chat_id IS NOT NULL) DESC,
+                (m.project_id IS NOT NULL) DESC,m.updated_at DESC,id
+             LIMIT 8",
+        )
+        .bind(now())
+        .bind(supervise)
+        .bind(&chat.id)
+        .bind(&chat.project_id)
+        .bind(&chat.id)
+        .fetch_all(&self.pool)
+        .await?;
         if entries.is_empty() {
             return Ok(String::new());
         }
-        let selected: Vec<_> = entries
-            .into_iter()
-            .map(|(kind, text)| json!({"kind":kind,"text":text}))
-            .collect();
+        let mut selected = Vec::new();
+        let mut remaining = 3400;
+        for (id, kind, text) in entries {
+            if remaining < 150 {
+                break;
+            }
+            let limit = (remaining - 120).min(720).min(text.len());
+            let mut end = limit;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            selected
+                .push(json!({"id":id,"kind":kind,"text":&text[..end],"partial":end < text.len()}));
+            remaining -= end + 120;
+        }
         Ok(format!(
-            "\nCurrent user-confirmed memory for this scope. Apply the newest relevant entries. \
-             Earlier turns may discuss superseded or expired notes.\n{}\n",
+            "\nSaved memory for this scope, as context. Apply relevant entries and prefer the latest explicit user instructions. \
+             Use long_term_memory to retrieve relevant older or partial entries if available.\n{}\n",
             serde_json::to_string(&selected)?
         ))
     }

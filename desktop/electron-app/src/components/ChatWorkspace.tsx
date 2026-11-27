@@ -32,6 +32,7 @@ import type {
   MediaPreview,
   ModelConnections,
   NewChatTarget,
+  PendingRequest,
   PermissionSelection,
   SessionSummary,
   SvgDocumentRef,
@@ -51,6 +52,7 @@ import {
   CodeYMarkSmall,
   IconAlert,
   IconArrowDown,
+  IconArrowLeft,
   IconBot,
   IconCalendar,
   IconCheck,
@@ -73,6 +75,14 @@ import {
   IconX,
 } from "./Icons";
 import { MessageItem, ProcessGroupItem, TimeDivider, WaitingBubble } from "./MessageItem";
+
+export interface ChatHierarchyNav {
+  role: "coordinator" | "manager" | "worker";
+  parentChatId?: string | null;
+  parentLabel?: string | null;
+  projectLabel?: string | null;
+  onNavigateParent?: () => void;
+}
 
 export interface ChatWorkspaceProps {
   state: CoordinatorState | null;
@@ -117,7 +127,11 @@ export interface ChatWorkspaceProps {
   ) => Promise<void>;
   onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void>;
   chatMode?: "workspace" | "quick";
+  showTaskIntensity?: boolean;
+  hierarchyNav?: ChatHierarchyNav | null;
+  onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
   onOpenImportChats?: () => void;
+  headerActions?: React.ReactNode;
   workConversation?: {
     actions: React.ReactNode;
     onPlanInChat?: () => void;
@@ -226,6 +240,70 @@ interface LightboxImage {
   path?: string;
 }
 
+function DelegatedApprovalDisclosure({
+  request,
+  defaultOpen,
+  onReply,
+  onOpenChat,
+}: {
+  request: PendingRequest;
+  defaultOpen: boolean;
+  onReply: (body: Record<string, unknown>) => Promise<void>;
+  onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
+}) {
+  const { t } = useI18n();
+  const [expanded, setExpanded] = useState(defaultOpen);
+  const targetChatId = request.chat_id || request.thread_id || null;
+
+  return (
+    <div
+      className="cy-delegated-approval"
+      data-open={expanded ? "true" : "false"}
+    >
+      <div className="cy-delegated-approval-head">
+        <button
+          type="button"
+          className="cy-delegated-approval-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          <IconAlert size={14} />
+          <span>{t("delegation.approval")}</span>
+          <span
+            className="cy-delegated-approval-title"
+            title={request.delegated_task_title}
+          >
+            {request.delegated_task_title}
+          </span>
+          <IconChevronDown size={13} className="cy-disclosure-chevron" />
+        </button>
+        {onOpenChat && targetChatId ? (
+          <button
+            type="button"
+            className="cy-delegated-approval-jump"
+            onClick={() => onOpenChat(targetChatId)}
+            title={t("delegation.openApprovalChat")}
+          >
+            <IconExternalLink size={11.5} />
+            <span>{t("delegation.openApprovalChat")}</span>
+          </button>
+        ) : null}
+      </div>
+      <div
+        className="cy-accordion-body"
+        data-open={expanded ? "true" : "false"}
+        aria-hidden={!expanded}
+      >
+        <div className="cy-accordion-inner">
+          <div className="cy-delegated-approval-body">
+            <ApprovalCard request={request} onReply={onReply} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function ChatWorkspace({
   state,
   session,
@@ -265,8 +343,12 @@ export function ChatWorkspace({
   onResolveRecovery,
   onChangeV1Settings,
   chatMode = "workspace",
+  showTaskIntensity,
+  hierarchyNav,
+  onOpenChat,
   onOpenImportChats,
   workConversation,
+  headerActions,
   onSendMessage,
 }: ChatWorkspaceProps) {
   const { locale, t } = useI18n();
@@ -303,8 +385,17 @@ export function ChatWorkspace({
   const prefillSeqRef = useRef(0);
   const lastExternalNonceRef = useRef<number | null>(null);
   const forwardedSourceRef = useRef<"external" | "quote" | null>(null);
+  const seenBlocksByStreamRef = useRef<Map<string, Set<string>>>(new Map());
+  const primedStreamsRef = useRef<Set<string>>(new Set());
+  const enteredAnimRef = useRef<Map<string, "send" | "receive" | "process">>(new Map());
+  const lastUserSubmitAtRef = useRef<number>(0);
 
   const isDraftingNew = Boolean(newTarget) || !selectedSessionId;
+  const streamKey = isDraftingNew
+    ? newTarget?.kind === "project"
+      ? `draft:project:${newTarget.cwd}`
+      : "draft:loose"
+    : session?.id || selectedSessionId || "none";
 
   // Forward external prefill with a unified monotonically increasing nonce
   useEffect(() => {
@@ -698,8 +789,12 @@ export function ChatWorkspace({
 
   // Stick to bottom as messages stream or arrive, and flag new replies when scrolled up
   const lastMsg = state?.messages?.[state.messages.length - 1];
-  const replySignature = `${state?.messages?.length || 0}:${lastMsg?.id || ""}:${lastMsg?.text?.length || 0}`;
-  const streamSignature = `${conversationBlocks.length}:${lastMsg?.id || ""}:${lastMsg?.text?.length || 0}:${pendingRequests.length}:${showWaitingBubble ? 1 : 0}`;
+  const lastMsgStableId =
+    lastMsg?.role === "user" && lastMsg.request_id
+      ? `user-req:${lastMsg.request_id}`
+      : lastMsg?.id || "";
+  const replySignature = `${state?.messages?.length || 0}:${lastMsgStableId}:${lastMsg?.text?.length || 0}`;
+  const streamSignature = `${conversationBlocks.length}:${lastMsgStableId}:${lastMsg?.text?.length || 0}:${pendingRequests.length}:${showWaitingBubble ? 1 : 0}`;
 
   const lastSessionForNewRef = useRef<string | null>(selectedSessionId);
   const prevReplySigRef = useRef<string>(replySignature);
@@ -948,6 +1043,8 @@ export function ChatWorkspace({
       setLocalError("");
       stickToBottomRef.current = true;
       setHasNewBelow(false);
+      lastUserSubmitAtRef.current = Date.now();
+      primedStreamsRef.current.add(streamKey);
       try {
         await onSendMessage({
           ...payload,
@@ -971,6 +1068,7 @@ export function ChatWorkspace({
       permissions,
       selectedEffort,
       selectedModel,
+      streamKey,
       t,
       taskIntensity,
       workspacePath,
@@ -1124,6 +1222,128 @@ export function ChatWorkspace({
 
   const activeError = operationError || localError || pollError;
 
+  // Stable visual key for user messages so optimistic -> input -> persisted msg
+  // promotions keep the same DOM element and play the send animation only once.
+  const getBlockStableKey = useCallback(
+    (block: (typeof conversationBlocks)[number]): string => {
+      if (block.kind === "process") return block.id;
+      if (block.message.role === "user" && block.message.request_id) {
+        return `user-req:${block.message.request_id}`;
+      }
+      return block.message.id;
+    },
+    []
+  );
+
+  // Track newly sent / received message blocks per session so live messages animate
+  // smoothly without replaying animations when switching chats or loading history.
+  const blockEnterAnims = useMemo(() => {
+    const result = new Map<string, "send" | "receive" | "process">();
+    const seen = seenBlocksByStreamRef.current.get(streamKey);
+    const isPrimed = primedStreamsRef.current.has(streamKey);
+    const recentFirstSend =
+      !isPrimed &&
+      Date.now() - lastUserSubmitAtRef.current < 3500 &&
+      conversationBlocks.length <= 3;
+
+    for (const block of conversationBlocks) {
+      const stableKey = getBlockStableKey(block);
+      const persisted = enteredAnimRef.current.get(stableKey);
+      if (persisted) {
+        result.set(stableKey, persisted);
+        continue;
+      }
+      const isNewLive = (isPrimed || recentFirstSend) && (!seen || !seen.has(stableKey));
+      if (isNewLive) {
+        const anim: "send" | "receive" | "process" =
+          block.kind === "process"
+            ? "process"
+            : block.message.role === "user"
+              ? "send"
+              : "receive";
+        result.set(stableKey, anim);
+      }
+    }
+    return result;
+  }, [conversationBlocks, getBlockStableKey, streamKey]);
+
+  useEffect(() => {
+    enteredAnimRef.current.clear();
+  }, [streamKey]);
+
+  useEffect(() => {
+    let seen = seenBlocksByStreamRef.current.get(streamKey);
+    if (!seen) {
+      seen = new Set<string>();
+      seenBlocksByStreamRef.current.set(streamKey, seen);
+    }
+    for (const [key, anim] of blockEnterAnims.entries()) {
+      enteredAnimRef.current.set(key, anim);
+    }
+    for (const block of conversationBlocks) {
+      const stableKey = getBlockStableKey(block);
+      seen.add(stableKey);
+    }
+    if (conversationBlocks.length > 0) {
+      primedStreamsRef.current.add(streamKey);
+    }
+  }, [blockEnterAnims, conversationBlocks, getBlockStableKey, streamKey]);
+
+  const workspaceActivity = useMemo(() => {
+    const tasks = state?.tasks ?? [];
+    const agents = state?.agents ?? [];
+    const rootId = session?.thread_id ?? session?.id ?? null;
+    const activeAgents = agents.filter(
+      (a) =>
+        a.thread_id &&
+        a.thread_id !== rootId &&
+        (isV1RunActive(a.status) || ACTIVE_AGENT_STATUSES.has(a.status || ""))
+    ).length;
+    const activeTasks = tasks.filter(
+      (tk) =>
+        tk.state === "open" ||
+        tk.state === "running" ||
+        isV1RunActive(tk.run_state)
+    ).length;
+    return {
+      runningCount: Math.max(activeAgents, activeTasks),
+      totalTasks: tasks.length,
+    };
+  }, [session?.id, session?.thread_id, state?.agents, state?.tasks]);
+
+  useEffect(() => {
+    const onBack = hierarchyNav?.onNavigateParent;
+    if (!onBack || chatMode === "quick") return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === "ArrowLeft") {
+        if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+        e.preventDefault();
+        onBack();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [chatMode, hierarchyNav?.onNavigateParent]);
+
+  const showWorkerBack = Boolean(
+    !isDraftingNew &&
+      chatMode !== "quick" &&
+      hierarchyNav?.role === "worker" &&
+      hierarchyNav.onNavigateParent
+  );
+  const showManagerProjectTag = Boolean(
+    !isDraftingNew &&
+      chatMode !== "quick" &&
+      hierarchyNav?.role === "manager" &&
+      hierarchyNav.projectLabel &&
+      hierarchyNav.projectLabel.trim().toLowerCase() !== headerTitle.trim().toLowerCase()
+  );
+  const statusPillInteractive = Boolean(
+    waitingForReports && asideMode === "collapsed" && chatMode !== "quick"
+  );
+  const effectiveStatusTone =
+    waitingForReports && workspaceActivity.runningCount > 0 ? "active" : headerTone;
+
   return (
     <main
       className={cn(
@@ -1134,6 +1354,26 @@ export function ChatWorkspace({
     >
       <header className="cy-chat-header">
         <div className="cy-chat-header-left">
+          {showWorkerBack && hierarchyNav?.onNavigateParent ? (
+            <>
+              <button
+                type="button"
+                className="cy-chat-back-btn"
+                onClick={hierarchyNav.onNavigateParent}
+                title={`${t("delegation.backToParent", {
+                  name: hierarchyNav.parentLabel || t("sidebar.globalCodey"),
+                })} (Alt+←)`}
+              >
+                <IconArrowLeft size={13} />
+                <span className="cy-chat-back-label">
+                  {hierarchyNav.parentLabel || t("sidebar.globalCodey")}
+                </span>
+              </button>
+              <span className="cy-chat-breadcrumb-sep" aria-hidden="true">
+                /
+              </span>
+            </>
+          ) : null}
           <span className="cy-chat-header-icon" aria-hidden="true">
             {!isDraftingNew && session?.scope === "global" ? (
               <IconGlobe size={16} />
@@ -1148,16 +1388,60 @@ export function ChatWorkspace({
           <h1 className="cy-chat-title" title={headerTitle}>
             {headerTitle}
           </h1>
-          {headerStatusText ? (
-            <span className="cy-pill cy-chat-status-pill" data-tone={headerTone}>
-              <span className="cy-status-dot" data-tone={headerTone} />
-              <span>{headerStatusText}</span>
+          {showManagerProjectTag && hierarchyNav?.projectLabel ? (
+            <span
+              className="cy-chat-project-tag"
+              title={effectiveWorkspacePath || hierarchyNav.projectLabel}
+            >
+              {hierarchyNav.projectLabel}
             </span>
+          ) : null}
+          {!isDraftingNew &&
+          chatMode !== "quick" &&
+          hierarchyNav &&
+          hierarchyNav.role !== "coordinator" ? (
+            <span className="cy-chat-role-tag" data-role={hierarchyNav.role}>
+              {hierarchyNav.role === "worker"
+                ? t("delegation.roleWorker")
+                : t("delegation.roleManager")}
+            </span>
+          ) : null}
+          {headerStatusText ? (
+            statusPillInteractive ? (
+              <button
+                type="button"
+                className="cy-pill cy-chat-status-pill is-interactive"
+                data-tone={effectiveStatusTone}
+                onClick={onShowAside}
+                title={t("delegation.clickToInspect")}
+              >
+                <span
+                  className={cn(
+                    "cy-status-dot",
+                    workspaceActivity.runningCount > 0 && "is-breathing"
+                  )}
+                  data-tone={effectiveStatusTone}
+                />
+                <span>{headerStatusText}</span>
+              </button>
+            ) : (
+              <span className="cy-pill cy-chat-status-pill" data-tone={effectiveStatusTone}>
+                <span
+                  className={cn(
+                    "cy-status-dot",
+                    effectiveStatusTone === "active" && "is-breathing"
+                  )}
+                  data-tone={effectiveStatusTone}
+                />
+                <span>{headerStatusText}</span>
+              </span>
+            )
           ) : null}
         </div>
 
         <div className="cy-chat-header-actions">
           {workConversation?.actions}
+          {headerActions}
           {!isDraftingNew && session ? (
             <>
               {conversationBlocks.length > 0 ? (
@@ -1205,12 +1489,34 @@ export function ChatWorkspace({
           {asideMode === "collapsed" && chatMode !== "quick" ? (
             <button
               type="button"
-              className="cy-btn cy-btn-ghost cy-btn-sm"
+              className={cn(
+                "cy-btn cy-btn-ghost cy-btn-sm cy-workspace-toggle-btn",
+                workspaceActivity.runningCount > 0 && "has-live"
+              )}
               onClick={onShowAside}
               title={t("chat.showWorkspace")}
             >
               <IconSidebarRight size={14} />
               <span>{t("chat.showWorkspace")}</span>
+              {workspaceActivity.runningCount > 0 ? (
+                <span
+                  className="cy-workspace-live-pill cy-tabular"
+                  aria-label={t("delegation.workspaceRunning", {
+                    count: workspaceActivity.runningCount,
+                  })}
+                >
+                  <span
+                    className="cy-status-dot is-breathing"
+                    data-tone="active"
+                    aria-hidden="true"
+                  />
+                  <span>{workspaceActivity.runningCount}</span>
+                </span>
+              ) : workspaceActivity.totalTasks > 0 ? (
+                <span className="cy-workspace-count-pill cy-tabular">
+                  {workspaceActivity.totalTasks}
+                </span>
+              ) : null}
             </button>
           ) : null}
         </div>
@@ -1395,7 +1701,7 @@ export function ChatWorkspace({
               </div>
             </section>
           ) : (
-            <div className="cy-chat-stream">
+            <div key={streamKey} className="cy-chat-stream">
               {(() => {
                 let lastDividerTimestamp: number | null = null;
                 return conversationBlocks.map((block) => {
@@ -1408,13 +1714,15 @@ export function ChatWorkspace({
                     lastDividerTimestamp = blockTimestamp;
                   }
                   const key = block.kind === "process" ? block.id : block.message.id;
+                  const stableKey = getBlockStableKey(block);
+                  const enterAnim = blockEnterAnims.get(stableKey) ?? null;
                   const isSearchMatch = matchedBlockIdSet.has(key);
                   const isSearchActive = activeMatchBlockId === key;
                   const proposal = workConversation && block.kind === "message"
                     && block.message.tool_name === "propose_responsibility"
                     ? readWorkProposal(block.message.tool_output) : null;
                   return (
-                    <React.Fragment key={key}>
+                    <React.Fragment key={stableKey}>
                       {showDivider && typeof blockTimestamp === "number" ? (
                         <TimeDivider timestamp={blockTimestamp} />
                       ) : null}
@@ -1428,6 +1736,7 @@ export function ChatWorkspace({
                             !isV1Terminal &&
                             block.messages.some((m) => m.status === "streaming")
                           }
+                          isNew={enterAnim === "process"}
                           workspacePath={effectiveWorkspacePath}
                           searchHighlight={isSearchMatch}
                           searchActive={isSearchActive}
@@ -1446,6 +1755,11 @@ export function ChatWorkspace({
                             sessionId={session?.id || selectedSessionId || ""}
                             isStreaming={
                               !isV1Terminal && block.message.status === "streaming"
+                            }
+                            enterAnimation={
+                              enterAnim === "send" || enterAnim === "receive"
+                                ? enterAnim
+                                : null
                             }
                             workspacePath={effectiveWorkspacePath}
                             onQuote={handleQuoteMessage}
@@ -1517,18 +1831,14 @@ export function ChatWorkspace({
                 </div>
               ))}
 
-              {pendingRequests.map((req) => req.delegated_task_title ? (
-                <details key={req.id} className="cy-delegated-approval">
-                  <summary>
-                    <IconAlert size={14} />
-                    <span>{t("delegation.approval")}</span>
-                    <span className="cy-delegated-approval-title" title={req.delegated_task_title}>
-                      {req.delegated_task_title}
-                    </span>
-                    <IconChevronDown size={13} className="cy-disclosure-chevron" />
-                  </summary>
-                  <ApprovalCard request={req} onReply={onReplyRequest} />
-                </details>
+              {pendingRequests.map((req, idx) => req.delegated_task_title ? (
+                <DelegatedApprovalDisclosure
+                  key={req.id}
+                  request={req}
+                  defaultOpen={pendingRequests.length === 1 || idx === 0}
+                  onReply={onReplyRequest}
+                  onOpenChat={onOpenChat}
+                />
               ) : <ApprovalCard key={req.id} request={req} onReply={onReplyRequest} />)}
 
               {showWaitingBubble && replyActivity ? (
@@ -1631,6 +1941,7 @@ export function ChatWorkspace({
             selectedModel={selectedModel}
             selectedEffort={selectedEffort}
             taskIntensity={taskIntensity}
+            showTaskIntensity={showTaskIntensity}
             permissions={permissions}
             newChatTarget={newTarget}
             showNewChatBanner={Boolean(newTarget)}
@@ -1651,6 +1962,7 @@ export function ChatWorkspace({
             onChangeGlobalPermissions={onChangeGlobalPermissions}
             v1Roles={v1Roles}
             v1Extensions={v1Extensions}
+            globalCoordinator={hierarchyNav?.role === "coordinator"}
             onChangeV1Settings={onChangeV1Settings}
             prefill={forwardedPrefill}
             onConsumePrefill={handleConsumePrefill}

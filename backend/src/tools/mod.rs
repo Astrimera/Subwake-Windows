@@ -67,9 +67,24 @@ impl Tools {
             !mcp.definitions.is_empty() || instructions.contains("\n- MCP "),
         );
         let tier = Tier::of(chat);
+        if tier.supervises() {
+            definitions.push(definitions::long_term_memory());
+        }
         if tier == Tier::Coordinator {
+            definitions.push(crate::http::agent_app::definition());
             definitions.push(definitions::responsibility_proposal());
             definitions.extend(definitions::project_registration());
+        }
+        if cfg!(windows)
+            && (tier == Tier::Coordinator
+                || chat
+                    .settings
+                    .plugins
+                    .iter()
+                    .any(|id| id == crate::computer::ID))
+            && roles.allows_server(crate::computer::ID)
+        {
+            definitions.push(crate::computer::definition());
         }
         definitions.append(&mut mcp.definitions);
         definitions.retain(|definition| {
@@ -108,7 +123,7 @@ impl Tools {
     }
 
     pub fn access(&self, name: &str, args: &Value) -> ToolAccess {
-        ToolAccess::classify(name, self.mcp.approval_details(name, args))
+        ToolAccess::classify(name, args, self.mcp.approval_details(name, args))
     }
 
     pub async fn execute(
@@ -122,6 +137,7 @@ impl Tools {
     ) -> Result<Value> {
         let name = call.call.name.as_str();
         match name {
+            "long_term_memory" => store.agent_memory(run, args).await,
             "list_models" => store.model_choices(&args).await,
             "read_project_instructions" => {
                 let root = self

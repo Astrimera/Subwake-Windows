@@ -26,15 +26,18 @@ pub enum ToolAccess {
     Shell,
     Mcp(Value),
     Skill,
+    Confirm,
     Ordinary,
 }
 
 impl ToolAccess {
-    pub(crate) fn classify(name: &str, mcp: Value) -> Self {
+    pub(crate) fn classify(name: &str, arguments: &Value, mcp: Value) -> Self {
         match name {
             "write_file" => Self::Write,
             "run_command" => Self::Shell,
             "read_skill" => Self::Skill,
+            "codey_app" => crate::http::agent_app::access(arguments),
+            crate::computer::TOOL => crate::computer::access(arguments),
             name if name.starts_with("mcp_") => Self::Mcp(mcp),
             _ => Self::Ordinary,
         }
@@ -45,7 +48,7 @@ impl ToolAccess {
             Self::Write => Some(PermissionKind::Write),
             Self::Shell => Some(PermissionKind::Shell),
             Self::Mcp(_) => Some(PermissionKind::Mcp),
-            Self::Skill | Self::Ordinary => None,
+            Self::Skill | Self::Confirm | Self::Ordinary => None,
         }
     }
 
@@ -106,9 +109,13 @@ impl Store {
                 return Ok(CallStart::Reload);
             }
         }
-        let decision = access
-            .permission()
-            .map_or(Decision::Allow, |kind| kind.decision(&policy));
+        let decision = if matches!(access, ToolAccess::Confirm) {
+            Decision::Ask
+        } else {
+            access
+                .permission()
+                .map_or(Decision::Allow, |kind| kind.decision(&policy))
+        };
         match decision {
             Decision::Deny => return Ok(CallStart::Denied),
             Decision::Ask if !call.approved => {

@@ -579,45 +579,47 @@ export function RightInspector({
           id={`cy-inspector-panel-${activeTab}`}
           aria-labelledby={`cy-inspector-tab-${activeTab}`}
         >
-          {activeTab === "tasks" && (
-            <TaskArchitecture
-              sessionId={sessionId}
-              tasks={tasks}
-              agents={agents}
-              models={models}
-              rootThreadId={rootThreadId}
-              wide={isExpanded}
-              delegationEnabled={delegationEnabled}
-              onOpenSvg={onOpenSvg}
-              onOpenArtifact={onOpenArtifact}
-              onOpenChat={onOpenChat}
-              onOpenV1File={onOpenV1File}
-              onFollowUpTask={onFollowUpTask}
-              onReviewTask={onReviewTask}
-            />
-          )}
+          <div key={activeTab} className="cy-inspector-tab-stage">
+            {activeTab === "tasks" && (
+              <TaskArchitecture
+                sessionId={sessionId}
+                tasks={tasks}
+                agents={agents}
+                models={models}
+                rootThreadId={rootThreadId}
+                wide={isExpanded}
+                delegationEnabled={delegationEnabled}
+                onOpenSvg={onOpenSvg}
+                onOpenArtifact={onOpenArtifact}
+                onOpenChat={onOpenChat}
+                onOpenV1File={onOpenV1File}
+                onFollowUpTask={onFollowUpTask}
+                onReviewTask={onReviewTask}
+              />
+            )}
 
-          {activeTab === "agents" && (
-            <AgentGroups
-              agents={agents}
-              models={models}
-              rootThreadId={rootThreadId}
-              onInterrupt={onInterruptAgent}
-              onOpenChat={onOpenChat}
-            />
-          )}
+            {activeTab === "agents" && (
+              <AgentGroups
+                agents={agents}
+                models={models}
+                rootThreadId={rootThreadId}
+                onInterrupt={onInterruptAgent}
+                onOpenChat={onOpenChat}
+              />
+            )}
 
-          {activeTab === "changes" && (
-            <GitChangesPanel
-              cwd={displayPath}
-              status={gitStatus}
-              loading={gitLoading}
-              onRefresh={handleManualGitRefresh}
-              onReviewChanges={onReviewGitChanges}
-            />
-          )}
+            {activeTab === "changes" && (
+              <GitChangesPanel
+                cwd={displayPath}
+                status={gitStatus}
+                loading={gitLoading}
+                onRefresh={handleManualGitRefresh}
+                onReviewChanges={onReviewGitChanges}
+              />
+            )}
 
-          {activeTab === "events" && <EventTimeline events={events} />}
+            {activeTab === "events" && <EventTimeline events={events} />}
+          </div>
         </div>
       </div>
     </aside>

@@ -1,6 +1,15 @@
 # CodeY Rust 后端交接
 
-版本 0.4.0，HTTP 协议版本 1，SQLite schema 版本 7。三层派工、自动回报与桌面接入见“三层派工与自动唤醒”。快速对话和显式导入见“快速对话与跨 Harness 导入”。
+版本 0.4.0，HTTP 协议版本 1，SQLite schema 版本 9。三层派工与桌面接入见“三层派工与自动唤醒”。长期记忆、应用操作和独立 Windows 桌面见下节。
+
+## 长期记忆、应用操作与独立 Windows 桌面
+
+- 总控和普通 CodeY 对话使用 `long_term_memory` 工具保存、搜索和删除长期记忆。总控可保存全局或项目数据。项目负责人默认保存到自己的项目，独立对话默认保存到当前对话。条目带有来源对话和运行 ID，以同一作用域及 `key` 更新。前端从 `GET /work-memories?chat_id={id}` 获取可见记忆，收到 `work.memory_changed` 时刷新。总控的面板可浏览所有条目。新增的 `scope_chat_id` 标记对话范围，`agent_key` 标记由代理维护的条目。
+- 总控使用 `codey_app` 管理 CodeY。以 `action:"describe"` 查看操作分组，再按分组读取参数。工具复用 v1 的 Skill、插件、MCP、会话、事项、模型和文件路由。安装和设置沿用运行的全局权限及角色限制。修改全局权限及处理不确定的运行恢复需要用户确认。需要账号或 MCP OAuth 授权时继续使用系统登录页。
+- Windows 扩展目录包含 ID 为 `computer-use-ultra` 的内置插件。总控可直接使用，其他会话通过 `settings.plugins` 启用。模型工具默认使用 `session:"background"` 直接在宿主机后台以零抢焦点方式操作已开应用（UIA / LegacyIAccessible 直调 + 子窗口后台消息投递 + WGC / `PrintWindow` 静默截窗，无需虚拟机或 Windows Sandbox），必要时可用 `session:"foreground"` 进行带焦点与光标自动还原的前台辅助操作。使用 `window_state` 或 `desktop_state` 获取截图和可访问性数据，坐标按返回截图图像像素自动换算，并支持 `observe_after` 动作后立即回传新截图。
+- 「插件 → Computer Use Ultra」可管理宿主机后台引擎：通过 `GET /extensions/computer-use-ultra/session` 查询状态/策略/最近动作，`POST /extensions/computer-use-ultra/session` 提交 `start`、`stop`、`pause`、`resume` 或 `update_policy`（前台兜底开关与可控窗口白名单），`GET /extensions/computer-use-ultra/windows` 列出可控宿主机窗口，`POST /extensions/computer-use-ultra/preview` 零焦点截取窗口缩略预览。
+
+后台控制进程运行在当前交互式桌面会话内，严格遵守暂停开关与窗口白名单范围，默认不移动物理鼠标也不切换用户前台焦点；受保护或锁定的桌面会返回操作错误。
 
 ## 构建与启动
 
@@ -18,7 +27,7 @@ cargo test --locked
 - 启动器必须选一个 CodeY 专用的用户目录。`--data-dir` 优先于 `CODEY_DATA_DIR`，Windows 默认 `%LOCALAPPDATA%\CodeY\backend-v1`，Unix 默认 `$XDG_DATA_HOME/CodeY/backend-v1` 或 `~/.local/share/CodeY/backend-v1`。同一目录一次由一个后端进程持锁。
 - 后端打开 SQLite、恢复中断状态后，在数据目录写出 `connection-v1.json`。主进程读出 `api_version`、`base_url`、`token` 和 `pid`，发出带凭据的 `GET /health`，收到 `status: "ready"` 即可加载。上次崩溃可能留下旧连接文件，应以本次进程和健康检查为准。
 - `/api/v1` 下所有 API 请求使用 `Authorization: Bearer <token>`。由 Electron 主进程持有连接凭据，通过 preload 提供受限 IPC 并转发事件。后端拒绝带 `Origin` 的 API 请求，请从主进程发 HTTP 请求。对系统浏览器开放的回调为监听根地址上的 `GET /oauth/mcp/callback`，使用一次性 OAuth state 校验。连接文件随启动轮换，正常退出后移除。主进程应监控子进程退出，并使用带退避的重启。桌面退出时通过 `GET /responsibilities/keep-alive` 查询待处理的派工回报、任务与长期事项是否需要后台服务。返回 `needed:false` 时发 `POST /admin/shutdown`，再等待进程退出。
-- 数据目录包含 `codey.sqlite3`（含运行时 WAL）、`files/` 和显式导入的 `skills/`。启动前备份上一版 CodeY 专用数据目录。新进程在事务中将已交付的 schema 2–6 升级至 7，保留会话 ID、类型、历史、任务、审批、事件游标和文件引用。schema 5 加入订阅账号存储，schema 6 加入长期事项和工作记忆，schema 7 加入监督运行关联和回报队列。回滚旧程序时需停服并恢复升级前对应版本的备份。全新目录只有新建的顶层会话。CodeY 会话和扩展使用自己的存储，历史导入从用户选定的文件开始。
+- 数据目录包含 `codey.sqlite3`（含运行时 WAL）、`files/` 和显式导入的 `skills/`。启动前备份上一版 CodeY 专用数据目录。新进程在事务中升级已交付的 schema 2–8，保留会话 ID、类型、历史、任务、审批、事件游标和文件引用。schema 9 在原工作记忆表中加入对话范围与代理维护的条目键。回滚旧程序时需停服并恢复升级前对应版本的备份。全新目录只有新建的顶层会话。CodeY 会话和扩展使用自己的存储，历史导入从用户选定的文件开始。
 - 单用户桌面后端。内置文件工具以登记的项目目录为边界。文件和父路径以实际打开的句柄核验。获准的 shell、已启用的本机 MCP 程序以当前用户身份执行，具备该用户的操作系统权限。内置命令进程保留常用 PATH、Rust 和 MSVC 开发变量，并配置 Windows PowerShell 输出为 UTF-8。以审批卡明确展示实际操作。MCP 的连接和工具发现也会启动已启用的服务器，导入插件时请把服务器命令、参数和环境变量映射展示给用户。
 
 ## 目录与依赖方向
@@ -34,6 +43,7 @@ cargo test --locked
 | `src/provider/` | 模型目录、共享服务凭据、能力探测与选型、Responses 和 Chat Completions 适配 |
 | `src/tools/`、`src/process.rs` | 工具定义、会话与任务工具、审批后的工作区操作、子进程生命周期 |
 | `src/extensions/` | 项目规则、Skills、插件清单、角色导入、MCP 协商和 OAuth |
+| `src/computer/` | Windows 交互式会话、UI Automation、窗口截图与输入 |
 | `src/imports/chats/` | 外部会话格式识别、文本归一化、导入回执及去重 |
 | `src/legacy/` | 用户显式选择的旧桌面项目和模型配置导入 |
 | `src/files/` | 附件、不可变交付物、工作区路径、SVG 版本检查 |
@@ -54,7 +64,7 @@ cargo test --locked
 | `GET /state` | `{cursor,top_chat_id,projects,chats,chats_next_cursor,tasks,tasks_next_cursor,runs,approvals,models,global_permissions,summary_settings}`，用于启动视图 |
 | `GET /events?after=seq` | SSE。支持 `Last-Event-ID` |
 | `POST /admin/shutdown` | 返回 `{ok:true}` 后停止接单 |
-| `GET /projects` | `{projects}` |
+| `GET /projects` | `{projects}`，项目的 `manager_chat_id` 是固定负责人会话 ID，首次启动前为空 |
 | `POST /projects` | `{title,root}`，根目录为已存在、绝对、可解析的项目目录。同一路径更新标题 |
 | `GET /chats` | `{chats,next_cursor}`。可用 `mode=quick` 或 `mode=workspace` 筛选。查询 `project` 接受项目 ID、名称或登记路径，`search` 匹配标题和历史文本。`archived=true` 包含归档。续页使用同样的筛选条件和 `cursor` |
 | `POST /chats` | `{title?,project_id?,settings?,mode?}`，返回 `Chat`。`mode` 接受 `quick` 或 `workspace`，默认 `workspace` |
@@ -78,14 +88,14 @@ cargo test --locked
   "request_id": "<uuid>",
   "input": {"text": "按现有约定检查这个项目", "files": ["<file-id>"]},
   "model_id": "<model-entry-id>",
-  "effort": "high",
-  "max_steps": 32
+  "effort": "high"
 }
 ```
 
 - 会话 `kind` 取 `top`、`project`、`standalone`、`agent`。`mode` 选择快速对话或工作区视图，项目侧栏按 `project_id` 归组。列表额外有 `unread` 和 `run_state`。在 `/inputs` 读取已接受的输入，包括未送到模型就终止的输入。每条回执包含 `seq`、`run_id`、`request_id`、`item`、`user_authored`、`state`、`message_seq` 和 `created_at`。回执状态是 `pending`、`applied` 或 `closed`。用 `run_id` 与 `request_id` 合并本地回显，通过 `message_seq` 和已显示的会话消息去重。输入 seq 与消息 seq 各自独立。
 - `Chat.settings` 形如 `{model_id,effort,role_id?,permission_ceiling?,skills:[],mcp_servers:[],plugins:[]}`。修改会话设置时传完整对象并保留现有的 `role_id` 与 `permission_ceiling`。旧版 `settings.permissions` 仍可读写以兼容旧会话数据，当前允许项由 `/permissions` 管理。
 - `Run.state` 取 `queued`、`running`、`waiting_approval`、`waiting_workers`、`needs_recovery`、`succeeded`、`failed`、`cancelled`。同一会话同时只执行一个 run。`started_at` 表示首次领取执行时间。等待审批或恢复的 run 保有会话执行权。`awaiting_reports:true` 表示监督轮次已交还会话执行权，可以发送新消息。唤醒后会回到 `running` 并清除该标记，继续原监督轮次。代理可以通过 `set_model`、`list_models` 选择模型及思考等级。
+- `unlimited_run_steps` 表示运行可以持续调用模型。`steps` 记录实际次数。旧客户端仍可传 `max_steps`，新创建的运行用 `max_steps:0` 表示无限步数。
 - 重启会重新排队模型阶段和已完成工具后的阶段。派工、跟进、回报和验收可复用已提交的回执。已发出但结果不明的工作区工具进入 `needs_recovery`，用户核对实际副作用后选择 `skip` 或 `retry`。重试会重新检查权限并生成独立的新审批 ID。待审批和待子任务保留原关联。UI 以持久化运行状态为准。
 - `Message` 形如 `{seq,chat_id,run_id,item,created_at}`。`item.type` 取 `user`、`assistant`、`tool`、`notice`。`user.files` 为附件 ID，`assistant` 含 `text` 及 `calls`，`tool` 含 `name`、`call_id` 与 `output`。
 
@@ -123,7 +133,7 @@ cargo test --locked
 
 | 角色 | API 标识 | 职责和派工入口 |
 | --- | --- | --- |
-| 全局总控 | `kind:"top"` | 与用户讨论优先级，跟踪事项和验收。用 `start_manager` 启动负责人，用 `spawn_agent` 直接派执行代理，用 `delegate_task` 把新任务交给现有负责人或执行代理 |
+| 全局总控 | `kind:"top"` | 跟踪事项和验收。用 `delegate_task` 加 `project_id` 给项目的固定负责人派工。无项目的工作支持用 `spawn_agent` 直接派执行代理 |
 | CodeY 负责人 | `mode:"workspace"`，`kind:"project"` 或 `"standalone"` | 按项目或主题拆解任务，通过 `spawn_agent` 启动执行代理，通过 `delegate_task` 复用自己已有的执行代理。检查结果和证据，再向派工的总控回报。用户直接找负责人时，由负责人直接答复 |
 | 执行代理 | `kind:"agent"` | 通过项目工具读写文件、运行命令、调试和验证，使用 `publish_artifact` 交付。最终结果交给当前任务的派工方。执行会话可以在新任务中重复使用 |
 | 快速对话 | `mode:"quick"` | 直接处理用户发送的消息，使用现有快速对话入口 |
@@ -164,9 +174,9 @@ cargo test --locked
 }
 ```
 
-省略 `target_chat_id` 时通过 `target_tier:"manager"` 创建负责人，或通过 `target_tier:"worker"` 创建执行代理，默认创建执行代理。指定项目用 `project_id`。提供已有目标 ID 会沿用该会话的历史和正常发消息链路。总控可按项目搜索并选择目标。负责人只可选择自己已有的执行代理。工作区文件与验收命令需要项目上下文。
+总控的项目派工及跟进使用项目的固定负责人。首次派工创建 `manager_chat_id`，以后的派工和新建项目对话复用该会话。负责人用 `spawn_agent` 派并行执行代理，也可选择自己已有的执行代理。`project_manager_chat` 标记此协议能力。既有对话和运行记录保留，项目侧栏显示固定负责人，执行代理在负责人工作区显示。
 
-总控用 `search_projects({query})` 查找已登记的项目，包括尚未创建对话的工作区。返回的项目 ID 可用于创建负责人或执行代理。派工也接受唯一匹配的项目名、文件夹名或完整路径。存在同名项目时使用项目 ID 或完整路径。
+总控用 `search_projects({query})` 查找已登记的项目，包括尚未创建对话的工作区。返回的项目 ID 可用于派给项目负责人。派工也接受唯一匹配的项目名、文件夹名或完整路径。存在同名项目时使用项目 ID 或完整路径。
 
 总控可用 `find_project_folders({query?,within?})` 查找现有文件夹，以 `within` 指定绝对父目录。省略 `within` 时搜索常见用户目录、已登记项目的相邻目录和 Windows 本地固定卷。返回 `folders`、`searched_roots` 和 `truncated`。确定路径后，总控调用 `create_project({root,title?})` 登记工作区，并用返回的 `project.id` 派工。默认标题为文件夹名，重复登记复用原项目。桌面通过 `project.saved` 事件刷新项目列表。
 

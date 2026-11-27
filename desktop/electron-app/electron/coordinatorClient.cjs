@@ -104,6 +104,9 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/summary-settings$/, methods: new Set(["GET", "PUT"]) },
 
   { pattern: /^\/extensions$/, methods: new Set(["GET"]) },
+  { pattern: /^\/extensions\/computer-use-ultra\/session$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/extensions\/computer-use-ultra\/windows$/, methods: new Set(["GET"]) },
+  { pattern: /^\/extensions\/computer-use-ultra\/preview$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/skills$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/skills\/import$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/skills\/[^/]+\/document$/, methods: new Set(["GET"]) },

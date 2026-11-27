@@ -11,7 +11,7 @@ import { CustomSelect } from "../CustomSelect";
 import { IconChat, IconPlus, IconX } from "../Icons";
 
 const en = {
-  work: "Responsibilities", memory: "Work memory",
+  work: "Responsibilities", memory: "Long-term memory",
   throughChat: "Plan in chat", manualCreate: "Create manually",
   plan: "Confirm the responsibility", editPlan: "Edit responsibility", name: "Name",
   objective: "Objective", deliverable: "Expected deliverable", deliverableDefault: "Report the conclusion, supporting evidence, and any decisions I need to make.",
@@ -33,7 +33,7 @@ const en = {
   skillName: "Skill name", skillDescription: "Description", skillSteps: "Reusable steps and checks", skillSaved: "Skill added to the catalog",
   addMemory: "Add memory", memoryType: "Type", preference: "Preference", decision: "Project decision",
   procedure: "Verified workflow", adjustment: "Responsibility instruction", memoryText: "What should CodeY remember?",
-  source: "Source", manualSource: "Entered by the user", allProjects: "All projects",
+  source: "Source", manualSource: "Entered by the user", allProjects: "Global", thisChat: "This conversation",
   expires: "Expires", removeMemory: "Forget", confirmForget: "Forget this memory?", expired: "Expired",
   saved: "Saved", loading: "Loading…",
   sourceConversation: "Source conversation", noSourceConversation: "No conversation linked",
@@ -41,7 +41,7 @@ const en = {
 };
 type Copy = typeof en;
 const zh: Copy = {
-  work: "长期事项", memory: "工作记忆",
+  work: "长期事项", memory: "长期记忆",
   throughChat: "在对话中安排", manualCreate: "手动新建",
   plan: "确认长期事项", editPlan: "编辑长期事项", name: "名称",
   objective: "目标", deliverable: "交付要求", deliverableDefault: "给出结论、支持证据和需要我决定的事项。",
@@ -63,7 +63,7 @@ const zh: Copy = {
   skillName: "Skill 名称", skillDescription: "描述", skillSteps: "可复用的步骤和检查", skillSaved: "已加入技能目录",
   addMemory: "添加记忆", memoryType: "类型", preference: "个人偏好", decision: "项目决策",
   procedure: "已验证流程", adjustment: "事项要求", memoryText: "希望 CodeY 记住什么？",
-  source: "来源", manualSource: "用户手动录入", allProjects: "所有项目",
+  source: "来源", manualSource: "用户手动录入", allProjects: "全局", thisChat: "当前对话",
   expires: "到期时间", removeMemory: "忘记", confirmForget: "忘记这条记忆？", expired: "已过期",
   saved: "已保存", loading: "正在加载…",
   sourceConversation: "来源会话", noSourceConversation: "未关联会话",
@@ -80,6 +80,7 @@ export type WorkPanelTab = "work" | "memory";
 
 interface Props {
   tab: WorkPanelTab;
+  memoryChat?: Pick<V1Chat, "id" | "project_id">;
   proposal?: WorkProposal;
   items: ResponsibilityView[];
   workLoading: boolean;
@@ -200,7 +201,7 @@ function localDateInput(milliseconds: number | null) {
 }
 
 export function WorkPanel({
-  tab, proposal, items, workLoading, workError, projects, models, approvals, chats,
+  tab, memoryChat, proposal, items, workLoading, workError, projects, models, approvals, chats,
   onPickProject, onOpenChat, onClose, onPlanInChat, onCreated, onRefreshWork,
 }: Props) {
   const { locale } = useI18n();
@@ -221,18 +222,19 @@ export function WorkPanel({
   const manualKeys = useRef(new Map<string, string>());
   const clock = new Intl.DateTimeFormat(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
   const projectTitle = (id: string | null) => projects.find((project) => project.id === id)?.title || copy.allProjects;
+  const memoryChatId = memoryChat?.id;
 
   const refreshMemory = useCallback(async () => {
     const seq = ++requestSeq.current;
     try {
-      const memory = await workApi.memories();
+      const memory = await workApi.memories(memoryChatId);
       if (seq === requestSeq.current) setMemories(memory.items);
     } catch (failure) {
       if (seq === requestSeq.current) setError(displayError(failure));
     } finally {
       if (seq === requestSeq.current) setMemoryLoading(false);
     }
-  }, []);
+  }, [memoryChatId]);
 
   useEffect(() => {
     headingRef.current?.focus();
@@ -279,8 +281,9 @@ export function WorkPanel({
   function addMemory() {
     setEditor({
       type: "memory", key: makeRequestId(),
-      draft: { kind: "preference", text: "", source: copy.manualSource, project_id: null,
-        responsibility_id: null, source_chat_id: null, source_run_id: null, expires_at: null },
+      draft: { kind: "preference", text: "", source: copy.manualSource, project_id: memoryChat?.project_id || null,
+        responsibility_id: null, source_chat_id: memoryChatId || null, source_run_id: null, expires_at: null,
+        scope_chat_id: memoryChat?.project_id ? null : memoryChatId || null },
     });
   }
 
@@ -501,15 +504,19 @@ export function WorkPanel({
               options={(["preference", "decision", "procedure", ...(editor.draft.responsibility_id ? ["adjustment"] : [])] as MemoryKind[])
                 .map((kind) => ({ value: kind, label: copy[kind] }))}
               onChange={(val) => setEditor({ ...editor, draft: { ...editor.draft, kind: val as MemoryKind } })} /></Field>
-            <Field label={copy.project}><CustomSelect value={editor.draft.project_id || ""}
-              disabled={Boolean(editor.draft.responsibility_id)}
+            <Field label={copy.project}><CustomSelect value={editor.draft.scope_chat_id ? "@chat" : editor.draft.project_id || ""}
+              disabled={Boolean(editor.draft.responsibility_id || (editor.id && editor.draft.scope_chat_id))}
               ariaLabel={copy.project}
               options={[
-                { value: "", label: copy.allProjects },
-                ...projects.map((project) => ({ value: project.id, label: project.title })),
+                ...(!memoryChat || (editor.id && !editor.draft.project_id && !editor.draft.scope_chat_id)
+                  ? [{ value: "", label: copy.allProjects }] : []),
+                ...(memoryChat || editor.draft.scope_chat_id ? [{ value: "@chat", label: copy.thisChat }] : []),
+                ...projects.filter((project) => !memoryChat || project.id === memoryChat.project_id)
+                  .map((project) => ({ value: project.id, label: project.title })),
               ]}
               onChange={(val) => setEditor({ ...editor, draft: {
-                ...editor.draft, project_id: val || null, source_chat_id: null, source_run_id: null,
+                ...editor.draft, project_id: val === "@chat" ? memoryChat?.project_id || null : val || null,
+                scope_chat_id: val === "@chat" ? memoryChatId || null : null, source_chat_id: null, source_run_id: null,
               } })} /></Field>
             <Field label={copy.memoryText} wide><textarea required rows={3} maxLength={440} value={editor.draft.text}
               onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, text: e.target.value } })} /></Field>
@@ -523,7 +530,7 @@ export function WorkPanel({
                   ...(editor.draft.source_chat_id && !chats.some((chat) => chat.id === editor.draft.source_chat_id)
                     ? [{ value: editor.draft.source_chat_id, label: copy.sourceConversation }]
                     : []),
-                  ...chats.filter((chat) => !editor.draft.project_id || chat.project_id === editor.draft.project_id)
+                  ...chats.filter((chat) => !editor.draft.project_id || chat.kind === "top" || chat.project_id === editor.draft.project_id)
                     .map((chat) => ({ value: chat.id, label: chat.title })),
                 ]}
                 onChange={(val) => setEditor({ ...editor, draft: {
@@ -567,27 +574,51 @@ export function WorkPanel({
           </div>
         ) : <div className="cy-work-memory-list">
           {memories.length === 0 && <p className="cy-work-empty">{copy.empty}</p>}
-          {memories.map((memory) => <article key={memory.id} className="cy-work-card">
-            <header><h3>{copy[memory.kind]}</h3>
-              <span className="cy-work-muted">{memory.responsibility_id
-                ? items.find((item) => item.id === memory.responsibility_id)?.plan.title
-                : projectTitle(memory.project_id)}</span>
-            </header>
-            <p className="cy-work-result">{memory.text}</p>
-            <p className="cy-work-muted">{copy.source} · {memory.source === "Responsibility follow-up" && chinese ? "事项补充要求" : memory.source}
-              {memory.expires_at ? ` · ${memory.expires_at <= Date.now() ? copy.expired : copy.expires} ${clock.format(memory.expires_at)}` : ""}</p>
-            <div className="cy-work-actions">
-              {memory.source_chat_id && <button type="button" className="cy-btn cy-btn-sm"
-                onClick={() => onOpenChat(memory.source_chat_id!)}>{copy.sourceConversation}</button>}
-              <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
-                const { id, created_at: _created, updated_at: _updated, ...draft } = memory;
-                setEditor({ type: "memory", id, key: makeRequestId(), draft });
-              }}>{copy.edit}</button>
-              <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
-                if (window.confirm(copy.confirmForget)) void perform(async () => { await workApi.forget(memory.id); });
-              }}>{copy.removeMemory}</button>
-            </div>
-          </article>)}
+          {memories.map((memory) => {
+            const scopeTone = memory.responsibility_id
+              ? "responsibility"
+              : memory.scope_chat_id
+                ? "chat"
+                : memory.project_id
+                  ? "project"
+                  : "global";
+            const scopeLabel = memory.responsibility_id
+              ? items.find((item) => item.id === memory.responsibility_id)?.plan.title
+              : memory.scope_chat_id
+                ? chats.find((chat) => chat.id === memory.scope_chat_id)?.title || copy.thisChat
+                : projectTitle(memory.project_id);
+            const isExpired = Boolean(memory.expires_at && memory.expires_at <= Date.now());
+            return <article key={memory.id} className="cy-work-card is-memory">
+              <header className="cy-work-memory-head">
+                <h3 className="cy-work-memory-kind" data-kind={memory.kind}>{copy[memory.kind]}</h3>
+                {scopeLabel && (
+                  <span className="cy-work-scope-pill" data-scope={scopeTone} title={scopeLabel}>
+                    {scopeLabel}
+                  </span>
+                )}
+              </header>
+              <p className="cy-work-result">{memory.text}</p>
+              <p className="cy-work-muted cy-work-memory-meta">
+                <span>{copy.source} · {memory.source === "Responsibility follow-up" && chinese ? "事项补充要求" : memory.source}</span>
+                {memory.expires_at && (
+                  <span className={isExpired ? "cy-work-expiry-pill is-expired" : "cy-work-expiry-pill"}>
+                    {isExpired ? copy.expired : copy.expires} {clock.format(memory.expires_at)}
+                  </span>
+                )}
+              </p>
+              <div className="cy-work-actions">
+                {memory.source_chat_id && <button type="button" className="cy-btn cy-btn-sm"
+                  onClick={() => onOpenChat(memory.source_chat_id!)}>{copy.sourceConversation}</button>}
+                <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
+                  const { id, created_at: _created, updated_at: _updated, agent_key: _key, ...draft } = memory;
+                  setEditor({ type: "memory", id, key: makeRequestId(), draft });
+                }}>{copy.edit}</button>
+                <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
+                  if (window.confirm(copy.confirmForget)) void perform(async () => { await workApi.forget(memory.id); });
+                }}>{copy.removeMemory}</button>
+              </div>
+            </article>;
+          })}
         </div>}
       </div>
     </aside>

@@ -5,12 +5,14 @@ import { ACTIVE_AGENT_STATUSES, cn } from "../lib/format";
 import {
   IconActivity,
   IconBook,
+  IconBot,
   IconCalendar,
   IconChat,
   IconCheck,
   IconCompose,
   IconCpu,
   IconDownload,
+  IconFolder,
   IconFolderPlus,
   IconGlobe,
   IconHistory,
@@ -247,6 +249,8 @@ export function CommandPalette({
 
     const sessionItems: PaletteItem[] = sortedSessions.map((s) => {
       const isGlobal = s.scope === "global";
+      const isWorker = s.chat_kind === "agent";
+      const isProjectManager = s.chat_kind === "project";
       const isPinned = Boolean(s.pinned) && !isGlobal;
       const isRunning = Boolean(
         s.running || ACTIVE_AGENT_STATUSES.has(s.status)
@@ -254,18 +258,28 @@ export function CommandPalette({
       const label = isGlobal
         ? s.title || t("sidebar.globalCodey")
         : s.title || t("chat.defaultTitle");
-      const subtitle = isGlobal ? t("sidebar.globalCodeyDesc") : s.cwd;
+      const subtitle = isGlobal
+        ? t("sidebar.globalCodeyDesc")
+        : isWorker
+          ? [t("delegation.roleWorker"), s.cwd].filter(Boolean).join(" · ")
+          : isProjectManager
+            ? [t("delegation.roleManager"), s.cwd].filter(Boolean).join(" · ")
+            : s.cwd;
 
       return {
         id: `session:${s.id}`,
         group: "sessions",
         label,
         subtitle,
-        keywords: `${s.title} ${s.cwd} ${isGlobal ? "global top-level 顶层" : ""}`,
+        keywords: `${s.title} ${s.cwd} ${isGlobal ? "global top-level 顶层 总控" : isWorker ? "worker agent 执行代理" : isProjectManager ? "project manager 项目 负责人" : ""}`,
         icon: isGlobal ? (
           <IconGlobe size={15} />
+        ) : isWorker ? (
+          <IconBot size={14} />
         ) : isPinned ? (
           <IconPin size={14} />
+        ) : isProjectManager ? (
+          <IconFolder size={14} />
         ) : (
           <IconChat size={14} />
         ),
@@ -296,17 +310,9 @@ export function CommandPalette({
         id: "app:theme-prism",
         group: "appearance",
         label: t("command.switchPrism"),
-        keywords: "theme prism aurora dark colorful rainbow iridescent 炫彩 极光 深色 彩色 渐变 主题 外观",
+        keywords: "theme prism aurora opal fluid glow dark light colorful rainbow iridescent 炫彩 极光 流体 光效 深色 浅色 彩色 渐变 主题 外观",
         icon: <IconSparkles size={15} className="cy-prism-accent-icon" />,
         run: () => onChangeTheme("prism"),
-      },
-      {
-        id: "app:theme-prism-light",
-        group: "appearance",
-        label: t("command.switchPrismLight"),
-        keywords: "theme prism opal light pastel colorful rainbow iridescent 浅色 炫彩 流光 亮色 彩色 渐变 主题 外观",
-        icon: <IconSparkles size={15} className="cy-prism-light-accent-icon" />,
-        run: () => onChangeTheme("prism-light"),
       },
       {
         id: "app:theme-system",

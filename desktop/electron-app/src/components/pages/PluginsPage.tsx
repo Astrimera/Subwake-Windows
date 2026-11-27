@@ -10,6 +10,7 @@ import type {
   V1Skill,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
+import { ComputerUseSession } from "./ComputerUseSession";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
@@ -24,6 +25,7 @@ import {
   IconRefresh,
   IconSearch,
   IconShield,
+  IconSparkles,
   IconTerminal,
   IconTrash,
   IconX,
@@ -198,7 +200,7 @@ export function PluginsPage({
   onNotify,
   v1RefreshNonce,
 }: PluginsPageProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   const [catalog, setCatalog] = useState<V1ExtensionsCatalog>({
     skills: [],
@@ -743,7 +745,11 @@ export function PluginsPage({
                     key={plugin.id}
                     role="button"
                     tabIndex={0}
-                    className={cn("cy-plugin-card", isSelected && "is-selected")}
+                    className={cn(
+                      "cy-plugin-card",
+                      plugin.format === "builtin" && "is-builtin",
+                      isSelected && "is-selected"
+                    )}
                     onClick={() => setSelectedPluginId(plugin.id)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
@@ -753,7 +759,13 @@ export function PluginsPage({
                     }}
                   >
                     <div className="cy-plugin-card-head">
-                      <span className="cy-plugin-avatar" aria-hidden="true">
+                      <span
+                        className={cn(
+                          "cy-plugin-avatar",
+                          plugin.format === "builtin" && "is-builtin"
+                        )}
+                        aria-hidden="true"
+                      >
                         {getMonogram(plugin.name)}
                       </span>
                       <div className="cy-plugin-card-identity">
@@ -771,19 +783,32 @@ export function PluginsPage({
                     </p>
 
                     <div className="cy-plugin-card-badges">
-                      {plugin.format ? (
+                      {plugin.format === "builtin" ? (
+                        <span className="cy-tag" data-tone="mint">
+                          <IconSparkles size={10} />
+                          <span>{t("plugins.builtinBadge")}</span>
+                        </span>
+                      ) : plugin.format ? (
                         <span className="cy-tag cy-mono" data-tone="accent">
                           {plugin.format}
                         </span>
                       ) : null}
-                      <span className="cy-tag cy-tabular" data-tone="mint">
+                      {plugin.enabled_by_default === "coordinator" ? (
+                        <span className="cy-tag" data-tone="accent">
+                          <IconCheck size={10} />
+                          <span>
+                            {locale === "zh-CN" ? "总控默认启用" : "Auto in Global"}
+                          </span>
+                        </span>
+                      ) : null}
+                      {plugin.format !== "builtin" && <span className="cy-tag cy-tabular" data-tone="mint">
                         <IconBook size={10} />
                         <span>{plugin.skills?.length || 0}</span>
-                      </span>
-                      <span className="cy-tag cy-tabular" data-tone="active">
+                      </span>}
+                      {plugin.format !== "builtin" && <span className="cy-tag cy-tabular" data-tone="active">
                         <IconPlug size={10} />
                         <span>{plugin.mcp_servers?.length || 0}</span>
-                      </span>
+                      </span>}
                       {warnCount > 0 ? (
                         <span className="cy-tag cy-tabular" data-tone="warn">
                           <IconAlert size={10} />
@@ -799,9 +824,9 @@ export function PluginsPage({
 
                     <div className="cy-plugin-card-footer">
                       <span className="cy-plugin-card-source">
-                        {t("plugins.installedBadge")}
+                        {plugin.format === "builtin" ? t("plugins.builtinBadge") : t("plugins.installedBadge")}
                       </span>
-                      <div className="cy-plugin-card-actions">
+                      {plugin.format !== "builtin" && <div className="cy-plugin-card-actions">
                         <button
                           type="button"
                           className={cn(
@@ -818,7 +843,7 @@ export function PluginsPage({
                               : t("app.delete")}
                           </span>
                         </button>
-                      </div>
+                      </div>}
                     </div>
                   </div>
                 );
@@ -846,7 +871,12 @@ export function PluginsPage({
                     <h2 className="cy-plugin-detail-title">{selectedPlugin.name}</h2>
                     <div className="cy-plugin-detail-sub">
                       <span className="cy-mono">{selectedPlugin.id}</span>
-                      {selectedPlugin.format ? (
+                      {selectedPlugin.format === "builtin" ? (
+                        <span className="cy-tag" data-tone="mint">
+                          <IconSparkles size={10} />
+                          <span>{t("plugins.builtinBadge")}</span>
+                        </span>
+                      ) : selectedPlugin.format ? (
                         <span className="cy-tag cy-mono" data-tone="accent">
                           {selectedPlugin.format}
                         </span>
@@ -865,7 +895,7 @@ export function PluginsPage({
                 </button>
               </div>
 
-              <div className="cy-plugin-detail-actions">
+              {selectedPlugin.format !== "builtin" && <div className="cy-plugin-detail-actions">
                 <button
                   type="button"
                   className={cn(
@@ -882,10 +912,11 @@ export function PluginsPage({
                       : t("plugins.uninstall")}
                   </span>
                 </button>
-              </div>
+              </div>}
             </div>
 
             <div className="cy-plugin-detail-body">
+              {selectedPlugin.id === "computer-use-ultra" ? <ComputerUseSession /> : <>
               {selectedPlugin.description ? (
                 <p className="cy-plugin-detail-desc">{selectedPlugin.description}</p>
               ) : null}
@@ -999,6 +1030,7 @@ export function PluginsPage({
                   </div>
                 </div>
               ) : null}
+              </>}
             </div>
           </aside>
         ) : null}

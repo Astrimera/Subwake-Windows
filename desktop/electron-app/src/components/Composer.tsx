@@ -80,6 +80,7 @@ export interface ComposerProps {
   selectedModel: string;
   selectedEffort: string;
   taskIntensity: TaskIntensity;
+  showTaskIntensity?: boolean;
   permissions: PermissionSelection;
   newChatTarget?: NewChatTarget | null;
   showNewChatBanner?: boolean;
@@ -105,6 +106,7 @@ export interface ComposerProps {
   onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
   v1Roles?: V1Role[];
   v1Extensions?: V1ExtensionsCatalog | null;
+  globalCoordinator?: boolean;
   onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void> | void;
   onSubmit: (payload: {
     text: string;
@@ -440,6 +442,7 @@ export function Composer({
   selectedModel,
   selectedEffort,
   taskIntensity,
+  showTaskIntensity = true,
   permissions,
   newChatTarget,
   showNewChatBanner = false,
@@ -465,6 +468,7 @@ export function Composer({
   onChangeGlobalPermissions,
   v1Roles,
   v1Extensions,
+  globalCoordinator = false,
   onChangeV1Settings,
   onSubmit,
 }: ComposerProps) {
@@ -476,6 +480,7 @@ export function Composer({
   const [focused, setFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [localSending, setLocalSending] = useState(false);
+  const [sendLaunching, setSendLaunching] = useState(false);
 
   // @file mention autocomplete state
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
@@ -507,6 +512,7 @@ export function Composer({
   const mentionedFilesRef = useRef<Map<string, MentionedFileEntry>>(new Map());
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const voiceHintTimerRef = useRef<number | null>(null);
+  const sendLaunchTimerRef = useRef<number | null>(null);
 
   const effectiveWorkspaceRoot = useMemo(() => {
     const direct = workspaceRoot?.trim();
@@ -568,6 +574,9 @@ export function Composer({
       stopVoiceRecognition(true);
       if (voiceHintTimerRef.current !== null) {
         window.clearTimeout(voiceHintTimerRef.current);
+      }
+      if (sendLaunchTimerRef.current !== null) {
+        window.clearTimeout(sendLaunchTimerRef.current);
       }
       if (prefillRafRef.current !== null) {
         window.cancelAnimationFrame(prefillRafRef.current);
@@ -1463,6 +1472,14 @@ export function Composer({
     setMentionMatches([]);
     setMentionHasResult(false);
     setLocalSending(true);
+    setSendLaunching(true);
+    if (sendLaunchTimerRef.current !== null) {
+      window.clearTimeout(sendLaunchTimerRef.current);
+    }
+    sendLaunchTimerRef.current = window.setTimeout(() => {
+      setSendLaunching(false);
+      sendLaunchTimerRef.current = null;
+    }, 460);
     try {
       await onSubmit({
         text: effectiveText,
@@ -1603,7 +1620,8 @@ export function Composer({
         dragging && "is-dragging",
         disabled && "is-disabled",
         mode === "history" && "is-history",
-        isRunning && "is-running"
+        isRunning && "is-running",
+        sendLaunching && "is-sent-pulse"
       )}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -2349,7 +2367,7 @@ export function Composer({
           ) : null}
 
           {/* Task intensity selector (coordinator mode) */}
-          {mode === "coordinator" ? (
+          {mode === "coordinator" && showTaskIntensity ? (
             <div className="cy-popover-anchor" data-cy-popover="intensity">
               <button
                 type="button"
@@ -2603,7 +2621,8 @@ export function Composer({
                                 );
                               })}
                               {v1Extensions.plugins.map((plugin) => {
-                                const selected = (v1ChatSettings.plugins || []).includes(
+                                const automatic = globalCoordinator && plugin.enabled_by_default === "coordinator";
+                                const selected = automatic || (v1ChatSettings.plugins || []).includes(
                                   plugin.id
                                 );
                                 return (
@@ -2612,12 +2631,22 @@ export function Composer({
                                     type="button"
                                     role="switch"
                                     aria-checked={selected}
-                                    className={cn("cy-v1-ext-chip", selected && "is-active")}
+                                    disabled={automatic}
+                                    className={cn(
+                                      "cy-v1-ext-chip",
+                                      selected && "is-active",
+                                      automatic && "is-auto"
+                                    )}
                                     title={plugin.description || plugin.name}
                                     onClick={() => handleToggleV1Extension("plugins", plugin.id)}
                                   >
                                     <span className="cy-v1-ext-chip-kind">Plugin</span>
                                     <span className="cy-v1-ext-chip-name">{plugin.name}</span>
+                                    {automatic ? (
+                                      <span className="cy-v1-ext-chip-auto">
+                                        {locale === "zh-CN" ? "默认" : "Auto"}
+                                      </span>
+                                    ) : null}
                                   </button>
                                 );
                               })}
@@ -2841,7 +2870,11 @@ export function Composer({
 
           <button
             type="button"
-            className={cn("cy-composer-send", canSend && "is-ready")}
+            className={cn(
+              "cy-composer-send",
+              canSend && "is-ready",
+              sendLaunching && "is-launching"
+            )}
             disabled={!canSend}
             onClick={() => void doSubmit()}
             title={isBusy ? t("chat.sending") : t("chat.sendButton")}

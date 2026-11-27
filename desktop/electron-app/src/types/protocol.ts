@@ -2,7 +2,7 @@
 
 export type LocalePreference = "system" | "zh-CN" | "en-US";
 export type ResolvedLocale = "zh-CN" | "en-US";
-export type ThemePreference = "system" | "dark" | "light" | "prism" | "prism-light";
+export type ThemePreference = "system" | "dark" | "light" | "prism";
 export type ResolvedTheme = "dark" | "light" | "prism" | "prism-light";
 
 export type TaskIntensity =
@@ -1252,6 +1252,7 @@ export interface V1Project {
   id: string;
   title: string;
   root: string;
+  manager_chat_id?: string | null;
 }
 
 export type V1ChatKind = "top" | "project" | "standalone" | "agent";
@@ -1702,6 +1703,7 @@ export interface V1Plugin {
   skills: string[];
   mcp_servers: string[];
   format?: string | null;
+  enabled_by_default?: "coordinator";
   report?: V1PluginReportEntry[] | Record<string, unknown> | null;
 }
 

@@ -174,7 +174,7 @@ async fn reconcile_pending(db: &mut SqliteConnection, patch: &PermissionPatch) -
     for (approval, run_id, call_id, raw_call, detail) in pending {
         let call: crate::types::Call = serde_json::from_str(&raw_call)?;
         let detail: Value = serde_json::from_str(&detail)?;
-        let access = ToolAccess::classify(&call.name, detail["mcp"].clone());
+        let access = ToolAccess::classify(&call.name, &detail["arguments"], detail["mcp"].clone());
         let Some(kind) = access.permission().filter(|kind| kind.edited(patch)) else {
             continue;
         };

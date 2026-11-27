@@ -29,7 +29,8 @@ async fn coordinator_finds_and_dispatches_to_registered_projects_without_chats()
     let project = backend
         .post("/projects", json!({"title":"Empty project","root":root}))
         .await?;
-    let chats = backend.get("/chats?project=bare-workspace").await?;
+    let chat_list = format!("/chats?project={}", id(&project));
+    let chats = backend.get(&chat_list).await?;
     assert!(array(&chats["chats"]).is_empty());
 
     for folder in ["other-one", "other-two"] {
@@ -69,14 +70,39 @@ async fn coordinator_finds_and_dispatches_to_registered_projects_without_chats()
     let task = &tasks["tasks"][0];
     assert_eq!(task["spec"]["project_id"], id(&project));
     assert_eq!(task["result_excerpt"], WORKER_REPLY);
-    let worker = backend
+    let manager = backend
         .get(&format!(
             "/chats/{}",
             task["target_chat_id"].as_str().unwrap()
         ))
         .await?;
-    assert_eq!(worker["kind"], "agent");
-    assert_eq!(worker["project_id"], id(&project));
+    assert_eq!(manager["kind"], "project");
+    assert_eq!(manager["project_id"], id(&project));
+    let project_chats = backend.get(&chat_list).await?;
+    let worker = array(&project_chats["chats"])
+        .iter()
+        .find(|chat| chat["kind"] == "agent")
+        .unwrap();
+    assert_eq!(worker["parent_id"], id(&manager));
+    let same = backend
+        .post(
+            "/chats",
+            json!({"title":"Another manager","project_id":id(&project)}),
+        )
+        .await?;
+    assert_eq!(same["id"], manager["id"]);
+    assert_eq!(
+        backend.get("/projects").await?["projects"][0]["manager_chat_id"],
+        manager["id"]
+    );
+    let again = backend
+        .post(
+            "/chats/top/tasks",
+            json!({"request_id":"next-work","target_chat_id":id(worker),
+        "title":"Check the routing","brief":"Reuse the project manager."}),
+        )
+        .await?;
+    assert_eq!(again["target_chat_id"], manager["id"]);
     let replies = backend.get("/chats/top/messages").await?;
     assert!(
         array(&replies["messages"])
@@ -107,12 +133,19 @@ fn answer(body: &Value) -> Answer {
             other => panic!("unexpected worker request: {other:?}"),
         };
     }
+    if instructions.contains("workstream manager") {
+        return manager_answer(body);
+    }
     assert!(instructions.contains("Global Coordinator"));
     assert!(available("search_projects"));
     let last = messages.last().unwrap();
     if last["role"] == "user" {
-        if last["content"].as_str().unwrap().contains(WORKER_REPLY) {
+        let text = last["content"].as_str().unwrap();
+        if text.contains(WORKER_REPLY) {
             return Answer::Text(DONE);
+        }
+        if text.contains("下属回报") {
+            return Answer::Text("Waiting for the worker result.");
         }
         return call(
             "find-project",
@@ -234,15 +267,18 @@ fn registration_answer(
             other => panic!("unexpected worker request: {other:?}"),
         };
     }
+    if instructions.contains("workstream manager") {
+        return manager_answer(body);
+    }
     assert!(instructions.contains("Global Coordinator"));
     assert!(available("create_project") && available("find_project_folders"));
     if messages.last().unwrap()["role"] == "user" {
-        if messages.last().unwrap()["content"]
-            .as_str()
-            .unwrap()
-            .contains(WORKER_REPLY)
-        {
+        let text = messages.last().unwrap()["content"].as_str().unwrap();
+        if text.contains(WORKER_REPLY) {
             return Answer::Text("项目已登记，执行代理已核对文件。");
+        }
+        if text.contains("下属回报") {
+            return Answer::Text("等待负责人验收。");
         }
         return call(
             "find-folder",
@@ -289,4 +325,29 @@ fn registration_answer(
         }
         other => panic!("unexpected coordinator request: {other:?}"),
     }
+}
+
+fn manager_answer(body: &Value) -> Answer {
+    let last = array(&body["messages"]).last().unwrap();
+    if last["role"] == "user" {
+        if last["content"].as_str().unwrap().contains(WORKER_REPLY) {
+            return Answer::Text(WORKER_REPLY);
+        }
+        if last["content"]
+            .as_str()
+            .unwrap()
+            .contains("Check the routing")
+        {
+            return Answer::Text("Routing verified.");
+        }
+        return call(
+            "work",
+            "spawn_agent",
+            json!({"title":"Read fixture","brief":"Read fixture.txt"}),
+        );
+    }
+    let (id, result) = last_chat_tool(body).unwrap();
+    assert_eq!(id, "work");
+    assert_eq!(result["ok"], true, "{result}");
+    Answer::Text("Worker assigned.")
 }

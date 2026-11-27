@@ -93,9 +93,20 @@ async fn skill(
     Ok(Json(s.store.save_responsibility_skill(&id, input).await?))
 }
 
-async fn memories(State(s): State<Arc<Service>>) -> Result<Json<Entries<WorkMemory>>> {
+#[derive(serde::Deserialize)]
+struct MemoryQuery {
+    chat_id: Option<String>,
+}
+
+async fn memories(
+    State(s): State<Arc<Service>>,
+    axum::extract::Query(query): axum::extract::Query<MemoryQuery>,
+) -> Result<Json<Entries<WorkMemory>>> {
     Ok(Json(Entries {
-        items: s.store.work_memories().await?,
+        items: match query.chat_id {
+            Some(id) => s.store.memory_for_chat(&id).await?,
+            None => s.store.work_memories().await?,
+        },
     }))
 }
 

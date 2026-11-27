@@ -74,6 +74,13 @@ impl Store {
         let skills: Vec<Skill> = all(self, "skills").await?;
         let servers: Vec<McpEntry> = all(self, "mcp_servers").await?;
         let plugins: Vec<Plugin> = all(self, "plugins").await?;
+        let mut plugins = serde_json::to_value(plugins)?;
+        if let Some(builtin) = crate::computer::installed() {
+            plugins
+                .as_array_mut()
+                .expect("plugin list")
+                .insert(0, builtin);
+        }
         Ok(json!({"skills":skills,"mcp_servers":servers,"plugins":plugins}))
     }
 
@@ -226,6 +233,9 @@ impl Store {
             }
         }
         for selected in &settings.plugins {
+            if cfg!(windows) && selected == crate::computer::ID {
+                continue;
+            }
             let plugin: Plugin = one(self, "plugins", selected).await?;
             skills.extend(plugin.skills);
             servers.extend(plugin.mcp_servers);

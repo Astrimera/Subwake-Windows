@@ -28,6 +28,7 @@ pub struct Service {
     pub(crate) writes: Arc<Mutex<()>>,
     pub(crate) oauth: crate::extensions::oauth::Broker,
     pub(crate) chatgpt: crate::provider::chatgpt::Broker,
+    pub(crate) computer: crate::computer::ComputerUse,
     active: Mutex<HashMap<String, ActiveRun>>,
     suspended_tools: Mutex<HashMap<String, tool_sessions::LoadedTools>>,
     workers: usize,
@@ -46,6 +47,7 @@ impl Service {
         loopback: &str,
     ) -> anyhow::Result<Self> {
         Ok(Self {
+            computer: crate::computer::ComputerUse::new(&store.root),
             store,
             client: provider::client()?,
             shutdown,
@@ -95,6 +97,7 @@ impl Service {
         self.shutdown.cancel();
         while running.join_next().await.is_some() {}
         self.suspended_tools.lock().await.clear();
+        self.computer.shutdown().await;
         summaries.await?;
         responsibilities.await?;
         failure

@@ -77,6 +77,7 @@
   backdrop-filter: blur(16px);
   flex-shrink: 0;
   z-index: 4;
+  container-type: inline-size;
 }
 
 [data-theme="light"] .cy-chat-header {
@@ -99,9 +100,10 @@
 .cy-chat-header-left {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
   flex: 1;
+  overflow: hidden;
 }
 
 .cy-chat-header-icon {
@@ -147,11 +149,190 @@
   text-overflow: ellipsis;
 }
 
+.cy-chat-status-pill.is-interactive {
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
+}
+.cy-chat-status-pill.is-interactive:hover {
+  border-color: color-mix(in srgb, var(--tone-active) 48%, transparent);
+  filter: brightness(1.06);
+}
+.cy-chat-status-pill.is-interactive:active {
+  transform: scale(0.97);
+}
+
+.cy-chat-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  min-width: 28px;
+  max-width: 156px;
+  padding: 0 9px 0 7px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-weight: 520;
+  flex: 0 1 auto;
+  overflow: hidden;
+  animation: cy-chip-in 200ms var(--ease-out-expo);
+  transition: background var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
+}
+.cy-chat-back-btn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--fg-primary);
+}
+.cy-chat-back-btn:hover svg {
+  transform: translateX(-2px);
+}
+.cy-chat-back-btn:active {
+  transform: scale(0.96);
+}
+.cy-chat-back-btn svg {
+  flex-shrink: 0;
+  transition: transform var(--dur-fast) var(--ease-spring);
+}
+.cy-chat-back-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-chat-breadcrumb-sep {
+  color: var(--fg-muted);
+  opacity: 0.55;
+  font-size: 12.5px;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.cy-chat-project-tag,
+.cy-chat-role-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 540;
+  white-space: nowrap;
+  flex-shrink: 0;
+  animation: cy-chip-in 210ms var(--ease-out-expo);
+}
+
+.cy-chat-project-tag {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--fg-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.cy-chat-role-tag {
+  color: var(--fg-muted);
+  background: var(--bg-surface-hover);
+  border: 1px solid var(--border-hairline);
+}
+.cy-chat-role-tag[data-role="manager"] {
+  color: var(--brand-mint);
+  background: var(--brand-mint-dim);
+  border-color: var(--brand-mint-border);
+}
+.cy-chat-role-tag[data-role="worker"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.cy-workspace-toggle-btn {
+  gap: 6px;
+}
+.cy-workspace-toggle-btn svg {
+  transition: transform var(--dur-fast) var(--ease-spring);
+}
+.cy-workspace-toggle-btn:hover svg {
+  transform: translateX(-1px);
+}
+.cy-workspace-toggle-btn.has-live {
+  border-color: color-mix(in srgb, var(--tone-active) 34%, transparent);
+  background: color-mix(in srgb, var(--tone-active-soft) 55%, transparent);
+  color: var(--fg-primary);
+}
+.cy-workspace-toggle-btn.has-live:hover {
+  border-color: color-mix(in srgb, var(--tone-active) 52%, transparent);
+  background: color-mix(in srgb, var(--tone-active-soft) 80%, transparent);
+}
+
+.cy-workspace-live-pill,
+.cy-workspace-count-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5.5px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+  animation: cy-badge-pop 260ms var(--ease-spring);
+}
+.cy-workspace-live-pill {
+  background: var(--tone-active-soft);
+  color: var(--tone-active);
+}
+.cy-workspace-live-pill .cy-status-dot {
+  width: 5.5px;
+  height: 5.5px;
+}
+.cy-workspace-count-pill {
+  background: var(--bg-surface-active);
+  color: var(--fg-secondary);
+}
+
 .cy-chat-header-actions {
   display: flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
+}
+
+@container (max-width: 620px) {
+  .cy-chat-project-tag {
+    display: none;
+  }
+}
+
+@container (max-width: 520px) {
+  .cy-chat-role-tag {
+    display: none;
+  }
+  .cy-chat-header-actions .cy-btn:not(.cy-workspace-toggle-btn) > span {
+    display: none;
+  }
+  .cy-chat-header-actions .cy-btn:not(.cy-workspace-toggle-btn) {
+    padding: 0 7px;
+  }
+}
+
+@container (max-width: 420px) {
+  .cy-chat-back-label,
+  .cy-chat-breadcrumb-sep {
+    display: none;
+  }
+  .cy-chat-back-btn {
+    padding: 0 6px;
+  }
 }
 
 /* Top Banners */
@@ -199,6 +380,7 @@
   display: flex;
   flex-direction: column;
   gap: var(--chat-msg-gap);
+  animation: cy-chat-switch-in 190ms var(--ease-out-expo);
 }
 
 /* Empty State */
@@ -338,10 +520,25 @@
 .cy-msg-row {
   position: relative;
   border-radius: var(--radius-md);
-  animation: cy-fade-up var(--dur-base) var(--ease-out-expo);
   transition: background var(--dur-base) var(--ease-smooth),
     outline-color var(--dur-base) var(--ease-smooth),
     box-shadow var(--dur-base) var(--ease-smooth);
+}
+
+.cy-msg-row.cy-msg-enter-send {
+  transform-origin: bottom right;
+  animation: cy-msg-send-in 340ms var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.cy-msg-row.cy-msg-enter-receive {
+  transform-origin: bottom left;
+  animation: cy-msg-receive-in 360ms var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.cy-icon-pop {
+  animation: cy-icon-pop 280ms var(--ease-spring);
 }
 
 .cy-msg-row.is-search-match {
@@ -649,7 +846,14 @@
 }
 
 /* Waiting Bubble */
+.cy-waiting-bubble {
+  transform-origin: bottom left;
+  animation: cy-waiting-in 300ms var(--ease-spring-soft) both;
+}
+
 .cy-waiting-pill {
+  position: relative;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   gap: 10px;
@@ -660,6 +864,42 @@
   background: var(--bg-surface);
   color: var(--fg-secondary);
   font-size: 12.5px;
+}
+
+.cy-waiting-pill::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 45%;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.08) 50%,
+    transparent 100%
+  );
+  animation: cy-sheen-sweep 2.4s var(--ease-smooth) infinite;
+  pointer-events: none;
+}
+
+[data-theme="light"] .cy-waiting-pill::after,
+[data-theme="prism-light"] .cy-waiting-pill::after {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(52, 224, 161, 0.14) 50%,
+    transparent 100%
+  );
+}
+
+.cy-chat-bubbles .cy-msg-assistant-bubble {
+  transition: border-color var(--dur-base) var(--ease-smooth),
+    box-shadow var(--dur-base) var(--ease-smooth);
+}
+
+.cy-chat-bubbles .cy-msg-assistant-bubble.is-streaming {
+  border-color: color-mix(in srgb, var(--brand-mint) 42%, var(--border-subtle));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--brand-mint) 14%, transparent),
+    0 8px 24px -10px color-mix(in srgb, var(--brand-mint) 26%, transparent);
 }
 
 .cy-waiting-text {
@@ -995,9 +1235,13 @@
   border-radius: 10px;
   border-color: rgba(255, 255, 255, 0.065);
   background: rgba(255, 255, 255, 0.04);
+  transition: border-color var(--dur-fast) var(--ease-smooth),
+    background var(--dur-base) var(--ease-smooth),
+    border-radius var(--dur-base) var(--ease-out-expo),
+    box-shadow var(--dur-base) var(--ease-smooth);
 }
 
-.cy-chat-bubbles .cy-process-group[open] {
+.cy-chat-bubbles .cy-process-group:is([open], [data-open="true"]) {
   width: min(92%, 680px);
   border-radius: 13px;
   background: #151a24;
@@ -1008,7 +1252,7 @@
   background: rgba(15, 23, 42, 0.036);
 }
 
-[data-theme="light"] .cy-chat-bubbles .cy-process-group[open] {
+[data-theme="light"] .cy-chat-bubbles .cy-process-group:is([open], [data-open="true"]) {
   background: #ffffff;
   box-shadow: 0 2px 10px -4px rgba(15, 23, 42, 0.08);
 }
@@ -1019,7 +1263,7 @@
   backdrop-filter: blur(12px);
 }
 
-[data-theme="prism"] .cy-chat-bubbles .cy-process-group[open] {
+[data-theme="prism"] .cy-chat-bubbles .cy-process-group:is([open], [data-open="true"]) {
   background: rgba(26, 19, 54, 0.88);
   border-color: rgba(196, 181, 253, 0.24);
 }
@@ -1041,7 +1285,7 @@
   backdrop-filter: blur(12px);
 }
 
-[data-theme="prism-light"] .cy-chat-bubbles .cy-process-group[open] {
+[data-theme="prism-light"] .cy-chat-bubbles .cy-process-group:is([open], [data-open="true"]) {
   background: rgba(255, 255, 255, 0.9);
   border-color: rgba(124, 58, 237, 0.2);
 }
@@ -1107,7 +1351,13 @@
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
   overflow: hidden;
-  transition: border-color var(--dur-fast) var(--ease-smooth);
+  transition: border-color var(--dur-fast) var(--ease-smooth),
+    background var(--dur-fast) var(--ease-smooth),
+    box-shadow var(--dur-base) var(--ease-smooth);
+}
+
+.cy-process-group.cy-process-enter {
+  animation: cy-card-in 280ms var(--ease-out-expo) both;
 }
 
 .cy-process-group:hover {
@@ -1131,11 +1381,13 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
   padding: 8px 12px;
   cursor: pointer;
   list-style: none;
   font-size: 12px;
   color: var(--fg-secondary);
+  text-align: left;
   user-select: none;
   transition: background var(--dur-fast) var(--ease-smooth),
     color var(--dur-fast) var(--ease-smooth);
@@ -1156,7 +1408,7 @@
   transition: transform var(--dur-base) var(--ease-out-expo);
 }
 
-.cy-process-group[open] .cy-process-chevron {
+.cy-process-group:is([open], [data-open="true"]) .cy-process-chevron {
   transform: rotate(90deg);
 }
 
@@ -1258,7 +1510,7 @@
   background: var(--tone-error-soft);
   color: var(--tone-error);
   font-size: 12.5px;
-  animation: cy-fade-up var(--dur-base) var(--ease-out-expo);
+  animation: cy-card-in 280ms var(--ease-out-expo);
 }
 
 .cy-failed-banner-copy {
@@ -2068,7 +2320,11 @@
     var(--bg-surface) 24%
   );
   box-shadow: var(--shadow-sm);
-  animation: cy-fade-up var(--dur-base) var(--ease-out-expo);
+  animation: cy-card-in 280ms var(--ease-out-expo);
+}
+
+.cy-approval-card:hover {
+  border-color: rgba(245, 176, 65, 0.5);
 }
 
 .cy-approval-header {
@@ -2230,7 +2486,7 @@
   background: var(--bg-glass);
   backdrop-filter: blur(18px);
   box-shadow: var(--shadow-md);
-  animation: cy-fade-up var(--dur-fast) var(--ease-out-expo);
+  animation: cy-search-bar-in 190ms var(--ease-out-expo);
   transition: border-color var(--dur-fast) var(--ease-smooth),
     box-shadow var(--dur-fast) var(--ease-smooth);
 }
@@ -2331,7 +2587,7 @@
   font-size: 12px;
   font-weight: 500;
   box-shadow: var(--shadow-md);
-  animation: cy-fade-up var(--dur-fast) var(--ease-out-expo);
+  animation: cy-scroll-btn-in 230ms var(--ease-spring-soft);
   transition: background var(--dur-fast) var(--ease-smooth),
     border-color var(--dur-fast) var(--ease-smooth),
     box-shadow var(--dur-fast) var(--ease-smooth),
@@ -2341,7 +2597,11 @@
 .cy-scroll-bottom-btn:hover {
   background: var(--bg-elevated);
   border-color: var(--border-strong);
-  transform: translateX(-50%) translateY(-1px);
+  transform: translateX(-50%) translateY(-2px);
+}
+
+.cy-scroll-bottom-btn:active {
+  transform: translateX(-50%) scale(0.95);
 }
 
 .cy-scroll-bottom-btn.has-new {
@@ -2575,9 +2835,14 @@
   animation: cy-prism-flow 7s ease infinite;
 }
 
+.cy-composer-shell.is-sent-pulse {
+  animation: cy-composer-send-wave 460ms var(--ease-out-expo);
+}
+
 .cy-composer-shell.is-dragging {
   border-color: var(--brand-mint);
   box-shadow: var(--shadow-md), var(--shadow-glow-mint);
+  transform: scale(1.006);
 }
 
 .cy-composer-shell.is-disabled {
@@ -2605,6 +2870,7 @@
   font-size: 13px;
   font-weight: 600;
   pointer-events: none;
+  animation: cy-fade-in 160ms var(--ease-out-expo);
 }
 
 /* New Chat Banner inside Composer */
@@ -3000,7 +3266,14 @@
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
-  animation: cy-fade-up var(--dur-fast) var(--ease-out-expo);
+  animation: cy-chip-in 220ms var(--ease-spring-soft);
+  transition: border-color var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.cy-composer-chip:hover {
+  border-color: var(--border-strong);
+  transform: translateY(-1px);
 }
 
 .cy-composer-chip-thumb {
@@ -3136,13 +3409,18 @@
   font-weight: 500;
   transition: background var(--dur-fast) var(--ease-smooth),
     border-color var(--dur-fast) var(--ease-smooth),
-    color var(--dur-fast) var(--ease-smooth);
+    color var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
 }
 
 .cy-composer-trigger:hover:not(:disabled) {
   background: var(--bg-surface-hover);
   border-color: var(--border-hairline);
   color: var(--fg-primary);
+}
+
+.cy-composer-trigger:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .cy-composer-trigger.is-open {
@@ -3317,7 +3595,15 @@
 }
 
 .cy-composer-send.is-ready:active:not(:disabled) {
-  transform: scale(0.94);
+  transform: scale(0.92);
+}
+
+.cy-composer-send.is-launching {
+  transform: scale(1.06);
+}
+
+.cy-composer-send.is-launching svg {
+  animation: cy-send-arrow-launch 420ms var(--ease-out-expo);
 }
 
 /* Custom Upward Dropdown Popovers */
@@ -3339,7 +3625,8 @@
   border: 1px solid var(--border-subtle);
   background: var(--bg-elevated);
   box-shadow: var(--shadow-lg);
-  animation: cy-popover-up var(--dur-fast) var(--ease-out-expo);
+  transform-origin: bottom left;
+  animation: cy-popover-up 180ms var(--ease-spring-soft);
 }
 
 .cy-popover-models {
@@ -4208,7 +4495,7 @@
     var(--bg-elevated) 100%
   );
   box-shadow: var(--shadow-sm);
-  animation: cy-fade-up var(--dur-base) var(--ease-out-expo);
+  animation: cy-card-in 280ms var(--ease-out-expo);
 }
 
 [data-theme="light"] .cy-recovery-card {
@@ -4364,7 +4651,9 @@
   font-weight: 500;
   line-height: 1.2;
   color: var(--fg-muted);
-  transition: color var(--dur-fast) var(--ease-smooth);
+  animation: cy-receipt-in 240ms var(--ease-out-expo) both;
+  transition: color var(--dur-fast) var(--ease-smooth),
+    opacity var(--dur-fast) var(--ease-smooth);
 }
 
 .cy-msg-receipt-pill.is-pending {
@@ -4468,6 +4757,30 @@
   background: var(--brand-mint-dim);
   border-color: var(--brand-mint-border);
   color: var(--brand-mint);
+}
+
+.cy-v1-ext-chip.is-active.is-auto:disabled {
+  opacity: 0.92;
+  cursor: default;
+  border-style: dashed;
+  background: linear-gradient(
+    135deg,
+    var(--brand-mint-dim) 0%,
+    var(--accent-soft) 100%
+  );
+  border-color: var(--brand-mint-border);
+  color: var(--brand-mint);
+}
+
+.cy-v1-ext-chip-auto {
+  padding: 1px 5px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--brand-mint) 18%, transparent);
+  font-size: 9.5px;
+  font-weight: 650;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+  flex-shrink: 0;
 }
 
 .cy-v1-ext-chip-kind {

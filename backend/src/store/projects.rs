@@ -1,9 +1,61 @@
-use super::{Store, effects::assert_active, events::event};
+use super::{NewChat, Store, effects::assert_active, events::event, insert_chat, require_chat};
+use crate::agents::DelegationTarget;
 use crate::error::{Fault, Result};
 use crate::files::paths::absolute_directory;
-use crate::types::{Project, Run, id, nonempty};
+use crate::types::{Chat, Project, Run, id, nonempty};
 use serde_json::json;
 use sqlx::SqliteConnection;
+
+pub(super) async fn project_manager(
+    db: &mut SqliteConnection,
+    mut new: NewChat,
+    coordinator: Option<&Chat>,
+) -> Result<Chat> {
+    let project = new
+        .project_id
+        .clone()
+        .ok_or_else(|| Fault::invalid("choose a project"))?;
+    let (existing, title): (Option<String>, String) =
+        sqlx::query_as("SELECT manager_chat_id,title FROM projects WHERE id=?")
+            .bind(&project)
+            .fetch_optional(&mut *db)
+            .await?
+            .ok_or_else(|| Fault::missing("project"))?;
+    if let Some(id) = existing {
+        let mut chat = require_chat(db, &id).await?;
+        if chat.archived {
+            sqlx::query("UPDATE chats SET archived=0 WHERE id=?")
+                .bind(&id)
+                .execute(&mut *db)
+                .await?;
+            event(db, "chat.updated", Some(&id), None, None, json!({})).await?;
+            chat.archived = false;
+        }
+        return Ok(chat);
+    }
+    new.title.get_or_insert(title);
+    let chat = insert_chat(
+        db,
+        new,
+        coordinator.map(|parent| (parent, DelegationTarget::Manager)),
+    )
+    .await?;
+    sqlx::query("UPDATE projects SET manager_chat_id=? WHERE id=?")
+        .bind(&chat.id)
+        .bind(&project)
+        .execute(&mut *db)
+        .await?;
+    event(
+        db,
+        "project.saved",
+        None,
+        None,
+        None,
+        json!({"project_id":project}),
+    )
+    .await?;
+    Ok(chat)
+}
 
 async fn registered(db: &mut SqliteConnection) -> Result<Vec<Project>> {
     Ok(sqlx::query_as("SELECT * FROM projects ORDER BY title,id")

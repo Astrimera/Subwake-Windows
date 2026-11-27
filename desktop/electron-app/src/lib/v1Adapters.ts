@@ -631,36 +631,123 @@ export interface StreamingDeltaState {
   updatedAt: number;
 }
 
+export interface OptimisticUserMessage {
+  request_id: string;
+  chat_id: string;
+  text: string;
+  attachments?: AttachmentMeta[];
+  created_at: number;
+}
+
 /**
- * Merges persisted v1 messages, accepted input receipts (deduplicating via message_seq),
- * and live model.delta streaming output into an ordered timeline of CoordinatorMessages.
+ * Monotonically merges a newly fetched message window with existing cached messages for a chat,
+ * preventing an older out-of-order HTTP response from wiping out newly sent or appended messages.
+ */
+export function mergeV1MessagesMonotonic(
+  existing: V1Message[] | undefined,
+  incoming: V1Message[]
+): V1Message[] {
+  if (!existing || existing.length === 0) return incoming;
+  if (incoming.length === 0) return existing;
+
+  const incomingMaxSeq = incoming.reduce((max, m) => Math.max(max, m.seq), -Infinity);
+  const existingMaxSeq = existing.reduce((max, m) => Math.max(max, m.seq), -Infinity);
+
+  // Fast path: incoming snapshot is at least as fresh as existing cache
+  if (incomingMaxSeq >= existingMaxSeq) {
+    return incoming;
+  }
+
+  // Incoming response came from an older snapshot than what we already have: preserve newer tail
+  const bySeq = new Map<number, V1Message>();
+  for (const m of incoming) bySeq.set(m.seq, m);
+  for (const m of existing) {
+    if (m.seq > incomingMaxSeq || !bySeq.has(m.seq)) {
+      bySeq.set(m.seq, m);
+    }
+  }
+  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/**
+ * Monotonically merges a newly fetched input receipt window with existing cached receipts for a chat,
+ * ensuring newer inputs and applied `message_seq` transitions are never regressed by stale fetches.
+ */
+export function mergeV1InputsMonotonic(
+  existing: V1InputReceipt[] | undefined,
+  incoming: V1InputReceipt[]
+): V1InputReceipt[] {
+  if (!existing || existing.length === 0) return incoming;
+  if (incoming.length === 0) return existing;
+
+  const incomingMaxSeq = incoming.reduce((max, i) => Math.max(max, i.seq), -Infinity);
+  const existingBySeq = new Map<number, V1InputReceipt>(existing.map((i) => [i.seq, i]));
+  const merged = new Map<number, V1InputReceipt>();
+
+  for (const inp of incoming) {
+    const prev = existingBySeq.get(inp.seq);
+    if (prev && typeof prev.message_seq === "number" && typeof inp.message_seq !== "number") {
+      // Never regress an already-applied receipt back to pending
+      merged.set(inp.seq, prev);
+    } else {
+      merged.set(inp.seq, inp);
+    }
+  }
+
+  for (const prev of existing) {
+    if (prev.seq > incomingMaxSeq && !merged.has(prev.seq)) {
+      merged.set(prev.seq, prev);
+    }
+  }
+
+  return [...merged.values()].sort((a, b) => a.seq - b.seq);
+}
+
+/**
+ * Merges persisted v1 messages, accepted input receipts (deduplicating ONLY when the
+ * corresponding message seq is actually present in `messages`), local optimistic user
+ * messages, and live model.delta streaming output into an ordered timeline.
  */
 export function buildV1ConversationMessages(params: {
   chatId: string;
   messages: V1Message[];
   inputs: V1InputReceipt[];
   filesById: Map<string, V1File>;
+  optimisticMessages?: OptimisticUserMessage[];
   streamingDelta?: StreamingDeltaState | null;
   activeRun?: V1Run | null;
   supervisor?: boolean;
 }): CoordinatorMessage[] {
-  const { chatId, messages, inputs, filesById, streamingDelta, activeRun, supervisor } = params;
+  const {
+    chatId,
+    messages,
+    inputs,
+    filesById,
+    optimisticMessages,
+    streamingDelta,
+    activeRun,
+    supervisor,
+  } = params;
   const out: CoordinatorMessage[] = [];
-  const appliedMessageSeqs = new Set<number>();
+  const materializedMessageSeqs = new Set<number>();
+  const seenRequestIds = new Set<string>();
 
   // Map message_seq -> receipt so applied user messages show their delivery status cleanly
   const receiptByMsgSeq = new Map<number, V1InputReceipt>();
   for (const inp of inputs) {
     if (typeof inp.message_seq === "number") {
       receiptByMsgSeq.set(inp.message_seq, inp);
-      appliedMessageSeqs.add(inp.message_seq);
     }
   }
 
   for (const msg of messages) {
+    materializedMessageSeqs.add(msg.seq);
     const item = msg.item;
     if (item.type === "user") {
       const receipt = receiptByMsgSeq.get(msg.seq);
+      if (receipt?.request_id) {
+        seenRequestIds.add(receipt.request_id);
+      }
       if (supervisor && receipt?.user_authored === false) continue;
       const attachments =
         Array.isArray(item.files) && item.files.length > 0
@@ -745,10 +832,15 @@ export function buildV1ConversationMessages(params: {
     }
   }
 
-  // Append any accepted input receipts not yet materialized in persisted messages
+  // Append any accepted input receipts whose message_seq is NOT YET present in `messages`.
+  // Previously this checked `appliedMessageSeqs` populated from `inputs` itself, which caused
+  // applied inputs to vanish whenever `inputs` refreshed slightly ahead of `messages`.
   const seenReceiptKeys = new Set<string>();
   for (const inp of inputs) {
-    if (typeof inp.message_seq === "number" && appliedMessageSeqs.has(inp.message_seq)) {
+    if (inp.request_id) {
+      seenRequestIds.add(inp.request_id);
+    }
+    if (typeof inp.message_seq === "number" && materializedMessageSeqs.has(inp.message_seq)) {
       continue;
     }
     const dedupKey = `${inp.run_id}:${inp.request_id}`;
@@ -760,7 +852,7 @@ export function buildV1ConversationMessages(params: {
         ? buildAttachmentsFromFileIds(inp.item.files, filesById)
         : undefined;
     out.push({
-      id: `input:${inp.seq}`,
+      id: typeof inp.message_seq === "number" ? `msg:${inp.message_seq}` : `input:${inp.seq}`,
       session_id: chatId,
       thread_id: chatId,
       role: "user",
@@ -768,8 +860,9 @@ export function buildV1ConversationMessages(params: {
       status: inp.state === "applied" ? "delivered" : inp.state === "closed" ? "failed" : "pending",
       created: inp.created_at / 1000,
       phase: null,
-      updated_revision: inp.seq,
-      notification_sequence: inp.seq,
+      updated_revision: typeof inp.message_seq === "number" ? inp.message_seq : inp.seq,
+      notification_sequence: typeof inp.message_seq === "number" ? inp.message_seq : inp.seq,
+      seq: typeof inp.message_seq === "number" ? inp.message_seq : undefined,
       run_id: inp.run_id,
       request_id: inp.request_id,
       input_state: inp.state,
@@ -777,8 +870,45 @@ export function buildV1ConversationMessages(params: {
     });
   }
 
-  // Sort persisted messages + pending inputs by created_at (keeping seq order on ties)
+  // Append any local optimistic user messages not yet reflected in persisted messages or receipts
+  if (optimisticMessages && optimisticMessages.length > 0) {
+    for (const opt of optimisticMessages) {
+      if (opt.chat_id !== chatId) continue;
+      if (seenRequestIds.has(opt.request_id)) continue;
+      // Fallback match if backend persisted the user message without an accompanying receipt row
+      const optCreatedSec = opt.created_at / 1000;
+      const alreadyMaterialized = out.some(
+        (m) =>
+          m.role === "user" &&
+          !m.request_id &&
+          m.text === opt.text &&
+          Math.abs((m.created || 0) - optCreatedSec) <= 15
+      );
+      if (alreadyMaterialized) continue;
+      seenRequestIds.add(opt.request_id);
+      out.push({
+        id: `opt:${opt.request_id}`,
+        session_id: chatId,
+        thread_id: chatId,
+        role: "user",
+        text: opt.text,
+        status: "queued",
+        created: optCreatedSec,
+        phase: null,
+        updated_revision: Number.MAX_SAFE_INTEGER - 1,
+        notification_sequence: 0,
+        request_id: opt.request_id,
+        input_state: "pending",
+        attachments: opt.attachments,
+      });
+    }
+  }
+
+  // Sort persisted messages by seq when both have seq; otherwise order by created timestamp
   out.sort((a, b) => {
+    if (typeof a.seq === "number" && typeof b.seq === "number" && a.seq !== b.seq) {
+      return a.seq - b.seq;
+    }
     if (a.created !== b.created) return a.created - b.created;
     return (a.seq ?? a.updated_revision) - (b.seq ?? b.updated_revision);
   });

@@ -162,9 +162,45 @@ impl Store {
         if let Some(reference) = &spec.project_id {
             spec.project_id = Some(super::projects::resolve_project_id(&mut tx, reference).await?);
         }
-        let project = spec.project_id.clone().or(parent.project_id.clone());
-        let target = if let Some(id) = &spec.target_chat_id {
-            let target = require_chat(&mut tx, id).await?;
+        let requested = match &spec.target_chat_id {
+            Some(id) => Some(require_chat(&mut tx, id).await?),
+            None => None,
+        };
+        if let (Some(project), Some(target)) = (&spec.project_id, &requested)
+            && target.project_id.as_ref() != Some(project)
+        {
+            return Err(Fault::invalid("target chat is in a different project"));
+        }
+        let project = spec
+            .project_id
+            .clone()
+            .or_else(|| {
+                requested
+                    .as_ref()
+                    .and_then(|target| target.project_id.clone())
+            })
+            .or_else(|| parent.project_id.clone());
+        if tier == Tier::Manager && project != parent.project_id {
+            return Err(Fault::invalid("send project work to its CodeY manager"));
+        }
+        let routes_to_manager = tier == Tier::Coordinator && project.is_some();
+        let target = if routes_to_manager {
+            let settings = child_settings(&mut tx, &parent, spec.role_id.as_deref()).await?;
+            spec.project_id = project.clone();
+            spec.target_tier = Some(DelegationTarget::Manager);
+            let chat = super::projects::project_manager(
+                &mut tx,
+                NewChat {
+                    project_id: project,
+                    settings,
+                    ..NewChat::default()
+                },
+                Some(&parent),
+            )
+            .await?;
+            spec.target_chat_id.clone_from(&Some(chat.id.clone()));
+            chat
+        } else if let Some(target) = requested {
             let target_tier = Tier::of(&target);
             if target.id == parent.id || !matches!(target_tier, Tier::Manager | Tier::Worker) {
                 return Err(Fault::invalid("choose another manager or worker chat"));
@@ -175,20 +211,10 @@ impl Store {
             {
                 return Err(Fault::invalid("the target chat has a different tier"));
             }
-            if spec.project_id.is_some() && target.project_id != spec.project_id {
-                return Err(Fault::invalid("target chat is in a different project"));
-            }
             if tier == Tier::Manager
                 && (target_tier != Tier::Worker || target.parent_id.as_deref() != Some(source))
             {
                 return Err(Fault::invalid("a manager can message its own worker chats"));
-            }
-            if let Some(role) = &spec.role_id
-                && target.settings.role_id.as_ref() != Some(role)
-            {
-                return Err(Fault::invalid(
-                    "assign the role to the target chat before delegation",
-                ));
             }
             target
         } else {
@@ -196,17 +222,7 @@ impl Store {
             if tier == Tier::Manager && target_tier != DelegationTarget::Worker {
                 return Err(Fault::invalid("only the coordinator can start a manager"));
             }
-            if tier == Tier::Manager && parent.project_id.is_some() && project != parent.project_id
-            {
-                return Err(Fault::invalid("child agent must use the parent project"));
-            }
-            let mut settings = parent.settings.clone();
-            if let Some(role) = &spec.role_id {
-                crate::extensions::roles::get(&mut tx, role).await?;
-                settings.role_id = Some(role.clone());
-                settings.model_id = None;
-                settings.effort = None;
-            }
+            let settings = child_settings(&mut tx, &parent, spec.role_id.as_deref()).await?;
             insert_chat(
                 &mut tx,
                 NewChat {
@@ -219,6 +235,13 @@ impl Store {
             )
             .await?
         };
+        if let Some(role) = &spec.role_id
+            && target.settings.role_id.as_ref() != Some(role)
+        {
+            return Err(Fault::invalid(
+                "assign the role to the target chat before delegation",
+            ));
+        }
         for dependency in &spec.depends_on {
             let prior = require_task(&mut tx, dependency).await?;
             if prior.source_chat_id != source {
@@ -327,6 +350,21 @@ impl Store {
         self.commit(tx).await?;
         self.task(&identifier).await
     }
+}
+
+async fn child_settings(
+    db: &mut SqliteConnection,
+    parent: &crate::types::Chat,
+    role: Option<&str>,
+) -> Result<crate::types::ChatSettings> {
+    let mut settings = parent.settings.clone();
+    if let Some(role) = role {
+        crate::extensions::roles::get(db, role).await?;
+        settings.role_id = Some(role.into());
+        settings.model_id = None;
+        settings.effort = None;
+    }
+    Ok(settings)
 }
 
 fn validate(spec: &TaskSpec) -> Result<()> {

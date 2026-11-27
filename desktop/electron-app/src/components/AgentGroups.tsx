@@ -3,6 +3,7 @@ import type { CoordinatorAgent, NativeModel, StatusTone } from "../types/protoco
 import { useI18n } from "../i18n";
 import {
   ACTIVE_AGENT_STATUSES,
+  cn,
   resolveModelDisplayName,
   statusTone,
 } from "../lib/format";
@@ -160,31 +161,48 @@ export function AgentGroups({
         data-tone={tone}
         data-open={isOpen ? "true" : "false"}
       >
-        <button
-          type="button"
-          className="cy-agent-trigger"
-          aria-expanded={isOpen}
-          aria-controls={detailId}
-          tabIndex={groupVisible ? 0 : -1}
-          onClick={() => toggleCard(agent.thread_id)}
-        >
-          <span className="cy-status-dot" data-tone={tone} />
-          <span className="cy-agent-title-block">
-            <span className="cy-agent-name">{displayName}</span>
-            {showSecondaryPath && (
-              <span className="cy-agent-subpath cy-mono">
-                {agent.agentPath}
+        <div className="cy-agent-trigger-row">
+          <button
+            type="button"
+            className="cy-agent-trigger"
+            aria-expanded={isOpen}
+            aria-controls={detailId}
+            tabIndex={groupVisible ? 0 : -1}
+            onClick={() => toggleCard(agent.thread_id)}
+          >
+            <span className="cy-status-dot" data-tone={tone} />
+            <span className="cy-agent-title-block">
+              <span className="cy-agent-name">{displayName}</span>
+              {showSecondaryPath && (
+                <span className="cy-agent-subpath cy-mono">
+                  {agent.agentPath}
+                </span>
+              )}
+            </span>
+            {/* Per HANDOFF #4: active agents show ONLY their name + breathing dot by default */}
+            {(!isActiveGroup || isOpen) && (
+              <span className="cy-pill" data-tone={tone}>
+                {statusText}
               </span>
             )}
-          </span>
-          {/* Per HANDOFF #4: active agents show ONLY their name + breathing dot by default */}
-          {(!isActiveGroup || isOpen) && (
-            <span className="cy-pill" data-tone={tone}>
-              {statusText}
-            </span>
-          )}
-          <IconChevronDown size={14} className="cy-agent-chevron" />
-        </button>
+            <IconChevronDown size={14} className="cy-agent-chevron" />
+          </button>
+          {onOpenChat && targetChatId ? (
+            <button
+              type="button"
+              className={cn(
+                "cy-agent-quick-open",
+                isActiveGroup && !isOpen && "is-hover-reveal"
+              )}
+              tabIndex={groupVisible ? 0 : -1}
+              title={t("v1.taskOpenChat")}
+              aria-label={t("v1.taskOpenChat")}
+              onClick={() => onOpenChat(targetChatId)}
+            >
+              <IconExternalLink size={13} />
+            </button>
+          ) : null}
+        </div>
 
         <div
           id={detailId}
@@ -232,11 +250,9 @@ export function AgentGroups({
                   </span>
                 )}
 
-                {typeof agent.steps === "number" &&
-                  typeof agent.max_steps === "number" &&
-                  agent.max_steps > 0 && (
+                {typeof agent.steps === "number" && (
                     <span className="cy-pill cy-tabular">
-                      {agent.steps} / {agent.max_steps}
+                      {t("activity.modelStepCount", { count: agent.steps })}
                     </span>
                   )}
               </div>

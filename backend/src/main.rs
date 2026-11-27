@@ -15,11 +15,20 @@ struct Args {
     /// Concurrent execution-agent and quick-chat runs. Supervisors have separate capacity.
     #[arg(long, default_value_t = 6)]
     workers: usize,
+    #[arg(long, hide = true, requires = "computer_session_replies")]
+    computer_session: Option<PathBuf>,
+    #[arg(long, hide = true, requires = "computer_session")]
+    computer_session_replies: Option<PathBuf>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let (Some(requests), Some(replies)) =
+        (&args.computer_session, &args.computer_session_replies)
+    {
+        return codey_backend::serve_computer_session(requests, replies);
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(false)

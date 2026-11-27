@@ -19,7 +19,7 @@ pub struct NewChat {
     pub mode: ChatMode,
 }
 
-#[derive(Clone, Copy, Default, Deserialize)]
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatMode {
     #[default]
@@ -124,7 +124,14 @@ impl Store {
     pub async fn create_chat(&self, new: NewChat) -> Result<Chat> {
         let mut tx = self.write().await?;
         super::requests::validate_chat_settings(&mut tx, &new.settings).await?;
-        let chat = insert_chat(&mut tx, new, None).await?;
+        let chat = if new.mode == ChatMode::Workspace
+            && new.project_id.is_some()
+            && new.settings.permission_ceiling.is_none()
+        {
+            super::projects::project_manager(&mut tx, new, None).await?
+        } else {
+            insert_chat(&mut tx, new, None).await?
+        };
         self.commit(tx).await?;
         Ok(chat)
     }
@@ -179,7 +186,7 @@ impl Store {
         let limit = limit.unwrap_or(100).clamp(1, 200);
         let mode = mode.map(ChatMode::as_str);
         let rows: Vec<ChatListRow> = sqlx::query_as(
-            "SELECT c.*, (2*(c.kind='top')+c.pinned) AS priority,
+            "SELECT c.*, (4*(c.kind='top')+2*COALESCE(p.manager_chat_id=c.id,0)+c.pinned) AS priority,
              (SELECT COUNT(*) FROM messages m WHERE m.chat_id=c.id AND m.seq>c.read_seq
                AND json_extract(m.item,'$.type') IN ('assistant','notice')
                AND COALESCE(json_extract(m.item,'$.text'),'') <> '') AS unread,
@@ -199,7 +206,7 @@ impl Store {
                  AND instr(lower(json_extract(m.item,'$.text')),lower(?))>0)
                  OR EXISTS(SELECT 1 FROM inputs i JOIN runs r ON i.run_id=r.id
                  WHERE r.chat_id=c.id AND instr(lower(json_extract(i.item,'$.text')),lower(?))>0))
-             AND (? IS NULL OR (-(2*(c.kind='top')+c.pinned),-c.updated_at,c.id) > (?,?,?))
+             AND (? IS NULL OR (-priority,-c.updated_at,c.id) > (?,?,?))
              ORDER BY priority DESC,c.updated_at DESC,c.id LIMIT ?")
             .bind(archived).bind(scope).bind(scope).bind(scope)
             .bind(mode).bind(mode)

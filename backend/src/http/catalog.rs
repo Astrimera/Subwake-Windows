@@ -34,6 +34,18 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/extensions/mcp_servers", post(add_mcp))
         .route("/extensions/mcp_servers/import", post(import_mcp))
         .route("/extensions/plugins", post(add_plugin))
+        .route(
+            "/extensions/computer-use-ultra/session",
+            get(computer_status).post(computer_session),
+        )
+        .route(
+            "/extensions/computer-use-ultra/windows",
+            get(computer_windows),
+        )
+        .route(
+            "/extensions/computer-use-ultra/preview",
+            post(computer_preview),
+        )
         .route("/extensions/{kind}/{id}", delete(remove_extension))
 }
 
@@ -106,6 +118,81 @@ async fn set_summary_settings(
 }
 async fn extensions(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
     Ok(Json(s.store.extensions().await?))
+}
+
+async fn computer_status(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
+    Ok(Json(
+        s.computer
+            .perform(json!({"session":"background","action":"status"}))
+            .await?,
+    ))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopSession {
+    action: String,
+    allow_foreground_fallback: Option<bool>,
+    allowed_window_ids: Option<Vec<String>>,
+}
+
+async fn computer_session(
+    State(s): State<Arc<Service>>,
+    Body(input): Body<DesktopSession>,
+) -> Result<Json<Value>> {
+    match input.action.as_str() {
+        "start" | "stop" => Ok(Json(
+            s.computer
+                .perform(json!({"session": "background", "action": input.action}))
+                .await?,
+        )),
+        "pause" => {
+            s.computer.set_paused(true).await;
+            Ok(Json(
+                s.computer
+                    .perform(json!({"session": "background", "action": "status"}))
+                    .await?,
+            ))
+        }
+        "resume" => {
+            s.computer.set_paused(false).await;
+            Ok(Json(
+                s.computer
+                    .perform(json!({"session": "background", "action": "status"}))
+                    .await?,
+            ))
+        }
+        "update_policy" => {
+            s.computer
+                .update_policy(input.allow_foreground_fallback, input.allowed_window_ids)
+                .await;
+            Ok(Json(
+                s.computer
+                    .perform(json!({"session": "background", "action": "status"}))
+                    .await?,
+            ))
+        }
+        _ => Err(crate::error::Fault::invalid(
+            "use start, stop, pause, resume, or update_policy",
+        )),
+    }
+}
+
+async fn computer_windows(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
+    Ok(Json(s.computer.list_host_windows().await?))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopPreview {
+    window_id: String,
+}
+
+async fn computer_preview(
+    State(s): State<Arc<Service>>,
+    Body(input): Body<DesktopPreview>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.computer.preview_host_window(input.window_id).await?))
 }
 #[derive(serde::Deserialize)]
 struct SkillQuery {

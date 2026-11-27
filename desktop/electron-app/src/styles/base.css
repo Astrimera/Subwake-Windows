@@ -101,6 +101,8 @@ button:disabled {
 .cy-btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: transparent;
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
 }
 
 [data-theme="prism"] .cy-btn-primary,
@@ -242,11 +244,15 @@ button:disabled {
   transition: border-color var(--dur-fast) var(--ease-smooth),
     box-shadow var(--dur-fast) var(--ease-smooth),
     background var(--dur-fast) var(--ease-smooth),
-    color var(--dur-fast) var(--ease-smooth);
+    color var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
 }
 .cy-select-trigger:hover:not(:disabled) {
   border-color: var(--border-strong);
   background: var(--bg-surface-hover);
+}
+.cy-select-trigger:active:not(:disabled) {
+  transform: scale(0.988);
 }
 .cy-select-trigger:focus-visible,
 .cy-select-trigger.is-open {
@@ -334,11 +340,15 @@ button:disabled {
   text-align: left;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-smooth),
-    color var(--dur-fast) var(--ease-smooth);
+    color var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
 }
 .cy-select-option:hover:not(:disabled),
 .cy-select-option.is-highlighted:not(:disabled) {
   background: var(--bg-surface-hover);
+}
+.cy-select-option:active:not(:disabled) {
+  transform: scale(0.99);
 }
 .cy-select-option.is-selected {
   background: var(--accent-soft);
@@ -373,6 +383,7 @@ button:disabled {
 .cy-select-option-check {
   flex-shrink: 0;
   color: var(--accent);
+  animation: cy-icon-pop 240ms var(--ease-spring);
 }
 
 /* Status Dots & Pills */
@@ -412,6 +423,9 @@ button:disabled {
   font-variant-numeric: tabular-nums;
   color: var(--tone-idle);
   background: var(--tone-idle-soft);
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth);
 }
 .cy-pill[data-tone="active"] {
   color: var(--tone-active);

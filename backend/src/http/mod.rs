@@ -1,3 +1,4 @@
+pub(crate) mod agent_app;
 mod catalog;
 mod chatgpt_auth;
 mod chats;
@@ -44,7 +45,15 @@ where
 }
 
 pub fn router(service: Arc<Service>, token: String) -> Router {
-    let api = Router::new()
+    let api = api_routes().layer(from_fn_with_state(Arc::new(token), authenticate));
+    Router::new()
+        .nest("/api/v1", api)
+        .route("/oauth/mcp/callback", get(oauth::callback))
+        .with_state(service)
+}
+
+fn api_routes() -> Router<Arc<Service>> {
+    Router::new()
         .route("/health", get(health))
         .route("/capabilities", get(capabilities))
         .route("/state", get(snapshot))
@@ -64,11 +73,6 @@ pub fn router(service: Arc<Service>, token: String) -> Router {
         .merge(compat_models::routes())
         .merge(compat_projects::routes())
         .fallback(|| async { Fault::missing("API route") })
-        .layer(from_fn_with_state(Arc::new(token), authenticate));
-    Router::new()
-        .nest("/api/v1", api)
-        .route("/oauth/mcp/callback", get(oauth::callback))
-        .with_state(service)
 }
 
 async fn authenticate(State(token): State<Arc<String>>, request: Request, next: Next) -> Response {
@@ -107,12 +111,16 @@ async fn capabilities() -> Json<Value> {
         "model_services",
         "model_preferences",
         "responsibilities",
+        "agent_long_term_memory",
+        "coordinator_app_control",
         "responsibility_proposals",
         "model_capabilities",
         "plugin_import",
         "project_instructions",
         "project_search",
         "coordinator_project_registration",
+        "project_manager_chat",
+        "unlimited_run_steps",
         "project_skills",
         "agent_roles",
         "global_permissions",
@@ -128,6 +136,7 @@ async fn capabilities() -> Json<Value> {
         "events_replay",
     ];
     if cfg!(windows) {
+        features.push("computer_use_ultra");
         features.push("mcp_oauth");
         features.push("chatgpt_auth");
         features.push("chatgpt_service_tier");

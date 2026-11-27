@@ -63,18 +63,21 @@ import {
   mapV1ProjectToLocal,
   mapV1RunsToAgents,
   mapV1TaskToAgentTask,
+  mergeV1InputsMonotonic,
+  mergeV1MessagesMonotonic,
   normalizeChatgptServiceTier,
   normalizeTaskIntensity,
   resolveV1ModelReference,
   saveLocalChatExtras,
   selectV1ChatRun,
+  type OptimisticUserMessage,
   type StreamingDeltaState,
 } from "./lib/v1Adapters";
 import { delegationRole } from "./lib/v1Delegation";
 import { basename, cn, isSvgPath, normalizePath } from "./lib/format";
 import { TitleBar } from "./components/TitleBar";
 import { NavRail } from "./components/NavRail";
-import { Sidebar } from "./components/Sidebar";
+import { Sidebar, type ProjectSidebarActivity } from "./components/Sidebar";
 import { QuickChatSidebar } from "./components/QuickChatSidebar";
 import { ChatWorkspace } from "./components/ChatWorkspace";
 import { WorkPanel, type WorkPanelTab } from "./components/pages/WorkPanel";
@@ -93,6 +96,18 @@ import {
 } from "./components/HarnessImportModal";
 import { ArtifactPreviewModal } from "./components/ArtifactPreviewModal";
 import { SvgEditorModal } from "./components/svg/SvgEditorModal";
+import { PrismAtmosphere } from "./components/PrismAtmosphere";
+import {
+  cloneDefaultPrismToneConfig,
+  getActivePrismToneConfig,
+  loadPrismSettings,
+  sanitizePrismToneConfig,
+  savePrismSettings,
+  type PrismEffectStyle,
+  type PrismSettings,
+  type PrismTone,
+  type PrismToneConfig,
+} from "./lib/prismSettings";
 import { ErrorBoundary, ToastStack, type ToastItem, type ToastTone } from "./components/ErrorBoundary";
 import { CodeYMarkLarge, IconAlert, IconCalendar, IconDatabase, IconRefresh } from "./components/Icons";
 
@@ -176,8 +191,11 @@ function readStringStorage(key: string, fallback: string): string {
   }
 }
 
-function resolveTheme(pref: ThemePreference): ResolvedTheme {
-  if (pref === "dark" || pref === "light" || pref === "prism" || pref === "prism-light") {
+function resolveTheme(pref: ThemePreference, prismTone: PrismTone): ResolvedTheme {
+  if (pref === "prism") {
+    return prismTone === "light" ? "prism-light" : "prism";
+  }
+  if (pref === "dark" || pref === "light") {
     return pref;
   }
   if (typeof window !== "undefined" && window.matchMedia) {
@@ -205,18 +223,27 @@ export function App() {
   const { t } = useI18n();
   const bridgeAvailable = hasDesktopBridge();
 
-  // Theme, font scale & message density state
+  // Theme, font scale & message density state (auto-migrates legacy "prism-light" into unified "prism" + light tone)
+  const initialStoredThemeRef = useRef<string | null>(null);
+  if (initialStoredThemeRef.current === null) {
+    initialStoredThemeRef.current = readStringStorage(LS_THEME, "dark");
+  }
+  const [prismSettings, setPrismSettings] = useState<PrismSettings>(() =>
+    loadPrismSettings(initialStoredThemeRef.current)
+  );
   const [themePref, setThemePref] = useState<ThemePreference>(() => {
-    const stored = readStringStorage(LS_THEME, "dark");
+    const stored = initialStoredThemeRef.current || "dark";
+    if (stored === "prism-light") return "prism";
     return stored === "light" ||
       stored === "dark" ||
       stored === "prism" ||
-      stored === "prism-light" ||
       stored === "system"
       ? stored
       : "dark";
   });
-  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(themePref));
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
+    resolveTheme(themePref, prismSettings.tone)
+  );
   const [uiScale, setUiScale] = useState<UiScale>(() => {
     const stored = readStringStorage(LS_UI_SCALE, "default");
     return stored === "compact" || stored === "comfortable" ? stored : "default";
@@ -225,6 +252,49 @@ export function App() {
     const stored = readStringStorage(LS_CHAT_DENSITY, "default");
     return stored === "compact" || stored === "relaxed" ? stored : "default";
   });
+  const [settingsSectionRequest, setSettingsSectionRequest] = useState<{
+    section: "account" | "models" | "general" | "permissions" | "projects" | "memory";
+    nonce: number;
+  } | null>(null);
+
+  useEffect(() => {
+    savePrismSettings(prismSettings);
+  }, [prismSettings]);
+
+  const handleUpdatePrismSettings = useCallback(
+    (patch: {
+      tone?: PrismTone;
+      effectStyle?: PrismEffectStyle;
+      toneConfig?: Partial<PrismToneConfig>;
+    }) => {
+      setPrismSettings((prev) => {
+        const nextTone = patch.tone ?? prev.tone;
+        const nextEffect = patch.effectStyle ?? prev.effectStyle;
+        const nextToneCfg = patch.toneConfig
+          ? sanitizePrismToneConfig({ ...prev[nextTone], ...patch.toneConfig }, nextTone)
+          : prev[nextTone];
+        return {
+          ...prev,
+          tone: nextTone,
+          effectStyle: nextEffect,
+          [nextTone]: nextToneCfg,
+        };
+      });
+    },
+    []
+  );
+
+  const handleResetPrismSettings = useCallback(() => {
+    setPrismSettings((prev) => ({
+      ...prev,
+      [prev.tone]: cloneDefaultPrismToneConfig(prev.tone),
+    }));
+  }, []);
+
+  const handleOpenAppearanceSettings = useCallback(() => {
+    setSettingsSectionRequest({ section: "general", nonce: Date.now() });
+    setActivePage("settings");
+  }, []);
 
   // Layout & Navigation state
   const [activePage, setActivePage] = useState<AppPageId>(() => {
@@ -295,8 +365,11 @@ export function App() {
   const [v1Capabilities, setV1Capabilities] = useState<V1Capabilities | null>(null);
   const quickSupported = hasV1Feature(v1Capabilities, "quick_chat");
   const responsibilitiesSupported = hasV1Feature(v1Capabilities, "responsibilities");
+  const longTermMemorySupported = hasV1Feature(v1Capabilities, "agent_long_term_memory");
   const proposalsSupported = hasV1Feature(v1Capabilities, "responsibility_proposals");
   const delegationSupported = hasV1Feature(v1Capabilities, "three_tier_delegation");
+  const singleProjectManager = hasV1Feature(v1Capabilities, "project_manager_chat");
+  const unlimitedRunSteps = hasV1Feature(v1Capabilities, "unlimited_run_steps");
   const [workPanel, setWorkPanel] = useState<{ tab: WorkPanelTab; proposal?: WorkProposal } | null>(null);
   const workPanelOpener = useRef<HTMLElement | null>(null);
   const [coordinatorAsideMode, setCoordinatorAsideMode] = useState<AsideMode>("collapsed");
@@ -320,9 +393,16 @@ export function App() {
   const [v1Extensions, setV1Extensions] = useState<V1ExtensionsCatalog | null>(null);
   const [v1Roles, setV1Roles] = useState<V1Role[]>([]);
 
-  // Per-chat caches (messages, input receipts, files, streaming deltas, recovery calls, recent events)
+  // Per-chat caches (messages, input receipts, optimistic sends, files, streaming deltas, recovery calls, recent events)
   const [messagesByChat, setMessagesByChat] = useState<Record<string, V1Message[]>>({});
   const [inputsByChat, setInputsByChat] = useState<Record<string, V1InputReceipt[]>>({});
+  const [optimisticMessagesByChat, setOptimisticMessagesByChat] = useState<
+    Record<string, OptimisticUserMessage[]>
+  >({});
+  const optimisticMessagesRef = useRef<Record<string, OptimisticUserMessage[]>>({});
+  optimisticMessagesRef.current = optimisticMessagesByChat;
+  const chatTimelineGenRef = useRef<Map<string, number>>(new Map());
+  const prevSseStateRef = useRef<V1StreamStatusPayload["state"]>("disconnected");
   const [messageJump, setMessageJump] = useState<ChatMessageJump | null>(null);
   const messageJumpNonce = useRef(0);
   const [modelStartedByRun, setModelStartedByRun] = useState<Record<string, number>>({});
@@ -443,7 +523,7 @@ export function App() {
   // Apply theme, UI scale & chat density
   useEffect(() => {
     const apply = () => {
-      const next = resolveTheme(themePref);
+      const next = resolveTheme(themePref, prismSettings.tone);
       setResolvedTheme(next);
       document.documentElement.dataset.theme = next;
     };
@@ -457,7 +537,7 @@ export function App() {
     const mq = window.matchMedia("(prefers-color-scheme: light)");
     mq.addEventListener("change", apply);
     return () => mq.removeEventListener("change", apply);
-  }, [themePref]);
+  }, [themePref, prismSettings.tone]);
 
   useEffect(() => {
     if (uiScale === "default") delete document.documentElement.dataset.scale;
@@ -712,45 +792,124 @@ export function App() {
     });
   }, []);
 
-  const loadChatDetails = useCallback(async (chatId: string) => {
-    if (!chatId) return;
-    try {
-      const [msgRes, inpRes, fileRes, runRes] = await Promise.all([
-        v1Api.getChatMessages(chatId, { limit: 200 }),
-        v1Api.getChatInputs(chatId, { limit: 200 }),
-        v1Api.listChatFiles(chatId, { limit: 200 }),
-        v1Api.getChatRuns(chatId, { limit: 30 }),
-      ]);
-      setMessagesByChat((prev) => ({ ...prev, [chatId]: msgRes.messages || [] }));
-      setInputsByChat((prev) => ({ ...prev, [chatId]: inpRes.inputs || [] }));
-      if (fileRes.files?.length) {
-        setFilesById((prev) => {
-          const next = { ...prev };
-          for (const f of fileRes.files) next[f.id] = f;
-          return next;
-        });
+  const pruneConfirmedOptimistic = useCallback(
+    (chatId: string, messages: V1Message[], inputs: V1InputReceipt[]) => {
+      if (!optimisticMessagesRef.current[chatId]?.length) return;
+      const confirmedReqIds = new Set<string>();
+      for (const inp of inputs) {
+        if (inp.request_id) confirmedReqIds.add(inp.request_id);
       }
-      if (runRes.runs?.length) {
-        setV1Runs((prev) => {
-          const map = new Map(prev.map((r) => [r.id, r]));
-          for (const r of runRes.runs) map.set(r.id, r);
-          return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
+      const nowMs = Date.now();
+      setOptimisticMessagesByChat((prev) => {
+        const list = prev[chatId];
+        if (!list || list.length === 0) return prev;
+        const remaining = list.filter((opt) => {
+          if (confirmedReqIds.has(opt.request_id)) return false;
+          // Also clear if a persisted user message with matching text & close timestamp arrived
+          const matchedPersisted = messages.some(
+            (m) =>
+              m.item.type === "user" &&
+              (m.item.text || "") === opt.text &&
+              Math.abs(m.created_at - opt.created_at) <= 15_000
+          );
+          if (matchedPersisted) return false;
+          // Drop stale entries older than 5 minutes so nothing lingers forever
+          return nowMs - opt.created_at < 300_000;
         });
-        const needsRec = runRes.runs.find((r) => r.state === "needs_recovery");
-        if (needsRec) {
-          void v1Api
-            .getRunRecovery(needsRec.id)
-            .then((rec) =>
-              setRecoveryCallsByRun((prev) => ({ ...prev, [needsRec.id]: rec.calls || [] }))
-            )
-            .catch(() => {});
+        if (remaining.length === list.length) return prev;
+        const next = { ...prev };
+        if (remaining.length === 0) {
+          delete next[chatId];
+        } else {
+          next[chatId] = remaining;
         }
+        return next;
+      });
+    },
+    []
+  );
+
+  const syncChatTimeline = useCallback(
+    async (chatId: string) => {
+      if (!chatId) return;
+      const gen = (chatTimelineGenRef.current.get(chatId) || 0) + 1;
+      chatTimelineGenRef.current.set(chatId, gen);
+      try {
+        const [msgRes, inpRes] = await Promise.all([
+          v1Api.getChatMessages(chatId, { limit: 200 }),
+          v1Api.getChatInputs(chatId, { limit: 200 }),
+        ]);
+        const incomingMessages = msgRes.messages || [];
+        const incomingInputs = inpRes.inputs || [];
+        setMessagesByChat((prev) => ({
+          ...prev,
+          [chatId]: mergeV1MessagesMonotonic(prev[chatId], incomingMessages),
+        }));
+        setInputsByChat((prev) => ({
+          ...prev,
+          [chatId]: mergeV1InputsMonotonic(prev[chatId], incomingInputs),
+        }));
+        pruneConfirmedOptimistic(chatId, incomingMessages, incomingInputs);
+      } catch {
+        // Ignore transient background refresh failures; next event or retry will resync
       }
-      setPollError("");
-    } catch (err) {
-      setPollError(err instanceof Error ? err.message : String(err));
-    }
-  }, []);
+    },
+    [pruneConfirmedOptimistic]
+  );
+
+  const loadChatDetails = useCallback(
+    async (chatId: string) => {
+      if (!chatId) return;
+      const gen = (chatTimelineGenRef.current.get(chatId) || 0) + 1;
+      chatTimelineGenRef.current.set(chatId, gen);
+      try {
+        const [msgRes, inpRes, fileRes, runRes] = await Promise.all([
+          v1Api.getChatMessages(chatId, { limit: 200 }),
+          v1Api.getChatInputs(chatId, { limit: 200 }),
+          v1Api.listChatFiles(chatId, { limit: 200 }),
+          v1Api.getChatRuns(chatId, { limit: 30 }),
+        ]);
+        const incomingMessages = msgRes.messages || [];
+        const incomingInputs = inpRes.inputs || [];
+        setMessagesByChat((prev) => ({
+          ...prev,
+          [chatId]: mergeV1MessagesMonotonic(prev[chatId], incomingMessages),
+        }));
+        setInputsByChat((prev) => ({
+          ...prev,
+          [chatId]: mergeV1InputsMonotonic(prev[chatId], incomingInputs),
+        }));
+        pruneConfirmedOptimistic(chatId, incomingMessages, incomingInputs);
+        if (fileRes.files?.length) {
+          setFilesById((prev) => {
+            const next = { ...prev };
+            for (const f of fileRes.files) next[f.id] = f;
+            return next;
+          });
+        }
+        if (runRes.runs?.length) {
+          setV1Runs((prev) => {
+            const map = new Map(prev.map((r) => [r.id, r]));
+            for (const r of runRes.runs) map.set(r.id, r);
+            return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
+          });
+          const needsRec = runRes.runs.find((r) => r.state === "needs_recovery");
+          if (needsRec) {
+            void v1Api
+              .getRunRecovery(needsRec.id)
+              .then((rec) =>
+                setRecoveryCallsByRun((prev) => ({ ...prev, [needsRec.id]: rec.calls || [] }))
+              )
+              .catch(() => {});
+          }
+        }
+        setPollError("");
+      } catch (err) {
+        setPollError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [pruneConfirmedOptimistic]
+  );
 
   const refreshV1Snapshot = useCallback(
     async (options?: { startStream?: boolean }) => {
@@ -783,7 +942,9 @@ export function App() {
 
         if (snapRes.status === "fulfilled") {
           const snap = snapRes.value;
-          lastSeqRef.current = Math.max(lastSeqRef.current, snap.cursor || 0);
+          const prevSeq = lastSeqRef.current;
+          const snapCursor = snap.cursor || 0;
+          lastSeqRef.current = Math.max(prevSeq, snapCursor);
           setTopChatId(snap.top_chat_id || "top");
           setV1Projects(snap.projects || []);
           mergeV1ChatRows(snap.chats || []);
@@ -805,6 +966,10 @@ export function App() {
           void loadModelCapabilities(snap.models || [], resolvedCaps);
 
           setSelectedSessionId((prev) => prev || snap.top_chat_id || null);
+          // If snapshot advanced past our SSE cursor, reconcile active chat so skipped SSE events never drop messages
+          if (snapCursor > prevSeq && activeChatIdRef.current) {
+            void syncChatTimeline(activeChatIdRef.current);
+          }
           // Load recovery calls for any run currently in needs_recovery
           for (const run of snap.runs || []) {
             if (run.state === "needs_recovery") {
@@ -833,7 +998,7 @@ export function App() {
         setSidebarError(msg);
       }
     },
-    [applyGlobalPermissions, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows]
+    [applyGlobalPermissions, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows, syncChatTimeline]
   );
 
   const bootstrapBackend = useCallback(async () => {
@@ -988,6 +1153,8 @@ export function App() {
     if (!bridgeAvailable || !backendReady) return;
 
     const offStatus = desktopBridge.onV1StreamStatus((status) => {
+      const prevState = prevSseStateRef.current;
+      prevSseStateRef.current = status.state;
       setSseStatus(status);
       if (status.state === "resync") {
         // Clear stale streaming buffers and recover from fresh snapshot
@@ -998,6 +1165,12 @@ export function App() {
             void loadChatDetails(activeChatIdRef.current);
           }
         });
+      } else if (
+        status.state === "connected" &&
+        prevState === "reconnecting" &&
+        activeChatIdRef.current
+      ) {
+        void syncChatTimeline(activeChatIdRef.current);
       }
     });
 
@@ -1079,15 +1252,7 @@ export function App() {
             });
           }
           if (ev.chat_id && ev.chat_id === activeId) {
-            void Promise.all([
-              v1Api.getChatMessages(ev.chat_id, { limit: 200 }),
-              v1Api.getChatInputs(ev.chat_id, { limit: 200 }),
-            ])
-              .then(([mRes, iRes]) => {
-                setMessagesByChat((prev) => ({ ...prev, [ev.chat_id!]: mRes.messages || [] }));
-                setInputsByChat((prev) => ({ ...prev, [ev.chat_id!]: iRes.inputs || [] }));
-              })
-              .catch(() => {});
+            void syncChatTimeline(ev.chat_id);
           }
           void v1Api
             .listChats({ limit: 200 })
@@ -1099,17 +1264,13 @@ export function App() {
         case "input.accepted":
         case "input.applied": {
           if (ev.chat_id && ev.chat_id === activeId) {
-            void v1Api
-              .getChatInputs(ev.chat_id, { limit: 200 })
-              .then((iRes) =>
-                setInputsByChat((prev) => ({ ...prev, [ev.chat_id!]: iRes.inputs || [] }))
-              )
-              .catch(() => {});
+            void syncChatTimeline(ev.chat_id);
           }
           break;
         }
 
         case "run.queued":
+        case "run.steered":
         case "run.state":
         case "run.model_selected":
         case "run.recovered":
@@ -1164,14 +1325,16 @@ export function App() {
                           urgent: true,
                         })
                         .catch(() => {});
-                    } else if (run.state === "succeeded") {
-                      void desktopBridge
-                        .sendNotification({
+                    } else if (run.state === "succeeded" && ev.kind === "run.state" && ev.data.state === "succeeded") {
+                      void v1Api.getChat(run.chat_id).then((chat) => {
+                        if (chat.kind === "agent") return;
+                        return desktopBridge.sendNotification({
                           title: t("notifications.completedTitle"),
-                          body: t("notifications.completedBody", { title: run.chat_id }),
+                          body: t("notifications.completedBody", { title: chat.title }),
                           sessionId: run.chat_id,
                           page: "codey",
-                        })
+                        });
+                      })
                         .catch(() => {});
                     }
                   }
@@ -1192,13 +1355,12 @@ export function App() {
               })
               .catch(() => {});
           }
-          if (ev.chat_id && ev.chat_id === activeId && ev.kind === "tool.completed") {
-            void v1Api
-              .getChatMessages(ev.chat_id, { limit: 200 })
-              .then((mRes) =>
-                setMessagesByChat((prev) => ({ ...prev, [ev.chat_id!]: mRes.messages || [] }))
-              )
-              .catch(() => {});
+          if (
+            ev.chat_id &&
+            ev.chat_id === activeId &&
+            (ev.kind === "tool.completed" || ev.kind === "run.steered" || ev.kind === "run.queued")
+          ) {
+            void syncChatTimeline(ev.chat_id);
           }
           void v1Api
             .listChats({ limit: 200 })
@@ -1253,6 +1415,15 @@ export function App() {
                 const row = { unread: prior?.unread ?? 0, run_state: prior?.run_state ?? null, ...chat };
                 return [...prev.filter(c => c.id !== id), row].sort((a, b) => b.updated_at - a.updated_at);
               });
+              if (ev.kind === "chat.created" && chat.kind === "project" && chat.project_id) {
+                setV1Projects((prev) =>
+                  prev.map((p) =>
+                    p.id === chat.project_id && !p.manager_chat_id
+                      ? { ...p, manager_chat_id: chat.id }
+                      : p
+                  )
+                );
+              }
             }).catch(() => {});
           }
           break;
@@ -1283,12 +1454,7 @@ export function App() {
             .then((r) => setV1Tasks(r.tasks || []))
             .catch(() => {});
           if (ev.chat_id && ev.chat_id === activeId) {
-            void v1Api
-              .getChatMessages(ev.chat_id, { limit: 200 })
-              .then((mRes) =>
-                setMessagesByChat((prev) => ({ ...prev, [ev.chat_id!]: mRes.messages || [] }))
-              )
-              .catch(() => {});
+            void syncChatTimeline(ev.chat_id);
           }
           break;
         }
@@ -1422,7 +1588,7 @@ export function App() {
       offStatus();
       offEvent();
     };
-  }, [applyGlobalPermissions, bridgeAvailable, backendReady, loadChatDetails, refreshModelCatalog, refreshV1Snapshot, t, topChatId]);
+  }, [applyGlobalPermissions, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId]);
 
   /* ============================================================================
    * Derived View Models (Projects, Sessions, Connections, Active CoordState)
@@ -1460,8 +1626,12 @@ export function App() {
   // Workspace chats (mode="workspace" or omitted on 0.2.x backends)
   const sessions = useMemo<SessionSummary[]>(
     () =>
-      allSessions.filter((s) => (s.mode || "workspace") !== "quick" && !s.archived),
-    [allSessions]
+      allSessions.filter((s) =>
+        (s.mode || "workspace") !== "quick" && !s.archived &&
+        chatsById.get(s.id)?.kind !== "agent" &&
+        (!singleProjectManager || !s.project_id || projectsById.get(s.project_id)?.manager_chat_id === s.id)
+      ),
+    [allSessions, chatsById, projectsById, singleProjectManager]
   );
 
   // Quick chats (mode="quick", archived toggle handled inside QuickChatSidebar)
@@ -1479,14 +1649,17 @@ export function App() {
 
   const globalChatActive = activePage === "codey" && activeSession?.id === topChatId;
   const isCoordinatorChat = responsibilitiesSupported && globalChatActive;
-  const openWorkPanel = isCoordinatorChat ? workPanel : null;
+  const managerMemory = longTermMemorySupported && activePage === "codey" && !globalChatActive &&
+    activeSession && activeChat && activeChat.mode !== "quick" && activeChat.kind !== "agent"
+    ? activeChat : null;
+  const openWorkPanel = isCoordinatorChat || (managerMemory && workPanel?.tab === "memory") ? workPanel : null;
   const workOverview = useResponsibilities(isCoordinatorChat);
   const activeAsideMode = openWorkPanel ? "collapsed" : globalChatActive ? coordinatorAsideMode : asideMode;
 
   useEffect(() => {
-    if (!isCoordinatorChat) setWorkPanel(null);
+    setWorkPanel(null);
     if (!globalChatActive) setCoordinatorAsideMode("collapsed");
-  }, [globalChatActive, isCoordinatorChat]);
+  }, [globalChatActive, activeSession?.id]);
 
   const changeActiveAside = useCallback((mode: AsideMode) => {
     if (globalChatActive) {
@@ -1510,6 +1683,16 @@ export function App() {
     setWorkPanel(null);
     workPanelOpener.current?.focus();
   }
+
+  const memoryButton = (
+    <button type="button" className={cn("cy-btn cy-btn-ghost cy-btn-sm", openWorkPanel?.tab === "memory" && "is-active")}
+      aria-label={t("workChat.memory")} title={t("workChat.memory")}
+      aria-expanded={openWorkPanel?.tab === "memory"}
+      aria-controls={openWorkPanel?.tab === "memory" ? "cy-coordinator-work-panel" : undefined}
+      onClick={() => showWorkPanel("memory")}>
+      <IconDatabase size={15} /><span>{t("workChat.memory")}</span>
+    </button>
+  );
 
   function planWorkInChat() {
     setWorkPanel(null);
@@ -1562,6 +1745,7 @@ export function App() {
           messages: targetMessage && !history.some((message) => message.seq === targetMessage.seq)
             ? [targetMessage, ...history] : history,
           inputs: inputsByChat[cid] || [],
+          optimisticMessages: optimisticMessagesByChat[cid],
           filesById: filesMap,
           streamingDelta: activeDelta,
           activeRun: activeChatRun,
@@ -1571,12 +1755,17 @@ export function App() {
 
     const scopedTasks = cid
       ? v1Tasks
-          .filter(
-            (tk) =>
-              cid === topChatId ||
-              tk.source_chat_id === cid ||
-              tk.target_chat_id === cid
-          )
+          .filter((tk) => {
+            const target = chatsById.get(tk.target_chat_id);
+            const projectId = target?.project_id || tk.spec.project_id;
+            const worker = target?.kind === "agent" || tk.spec.target_tier === "worker";
+            if (tk.source_chat_id === topChatId && projectId && worker && singleProjectManager) {
+              return cid !== topChatId && (
+                tk.target_chat_id === cid || projectsById.get(projectId)?.manager_chat_id === cid
+              );
+            }
+            return tk.source_chat_id === cid || tk.target_chat_id === cid;
+          })
           .map((tk) => {
             const run = tk.active_run_id ? runsById.get(tk.active_run_id) : undefined;
             return mapV1TaskToAgentTask(run ? { ...tk, run_state: run.state } : tk, projectsById, chatsById);
@@ -1584,6 +1773,7 @@ export function App() {
       : [];
 
     const scopedTaskById = new Map(scopedTasks.map((task) => [task.id, task]));
+    const visibleChatIds = new Set([cid, ...scopedTasks.map((task) => task.target_chat_id)]);
     const scopedRuns = cid
       ? v1Runs.filter((r) => {
           if (r.chat_id === cid) return true;
@@ -1602,6 +1792,12 @@ export function App() {
             if (approval.state !== "pending") return [];
             const request = mapV1ApprovalToPendingRequest(approval);
             if (approval.chat_id === cid) return [request];
+            if (cid === topChatId && approval.task_id) {
+              const task = tasksById.get(approval.task_id);
+              return task?.target_chat_id === approval.chat_id
+                ? [{ ...request, delegated_task_title: task.spec.title }]
+                : [];
+            }
             const task = supervisor && approval.task_id ? scopedTaskById.get(approval.task_id) : null;
             return task?.target_chat_id === approval.chat_id
               ? [{ ...request, delegated_task_title: task.title }]
@@ -1610,7 +1806,7 @@ export function App() {
       : [];
 
     const scopedEvents = cid
-      ? recentEvents.filter((e) => e.session_id === cid || cid === topChatId)
+      ? recentEvents.filter((e) => visibleChatIds.has(e.session_id))
       : [];
 
     return {
@@ -1648,11 +1844,13 @@ export function App() {
     activeChat,
     activeChatRun,
     delegationSupported,
+    singleProjectManager,
     messageJump,
     modelStartedByRun,
     streamingDeltasByRun,
     messagesByChat,
     inputsByChat,
+    optimisticMessagesByChat,
     filesMap,
     v1Tasks,
     v1Runs,
@@ -1885,10 +2083,20 @@ export function App() {
 
   const handleStartNewChat = useCallback((target: NewChatTarget) => {
     setOperationError("");
+    if (target.kind === "project") {
+      const matchedProject =
+        (target.projectId ? projectsById.get(target.projectId) : undefined) ||
+        v1Projects.find((p) => normalizePath(p.root) === normalizePath(target.cwd));
+      const manager = matchedProject?.manager_chat_id;
+      if (manager && !chatsById.get(manager)?.archived) {
+        handleSelectSession(manager);
+        return;
+      }
+    }
     setIsNewDraft(true);
     setSelectedSessionId(null);
     setNewTarget(target);
-  }, []);
+  }, [chatsById, projectsById, v1Projects, handleSelectSession]);
 
   const handleStartNewQuickChat = useCallback((target?: NewChatTarget) => {
     setOperationError("");
@@ -2387,7 +2595,7 @@ export function App() {
     uploads: Map<string, string>;
     model: string | null;
     effort: string | null;
-    maxSteps: number;
+    maxSteps?: number;
     modelRejected?: boolean;
   }>());
   const handleSendMessage = useCallback(
@@ -2500,6 +2708,15 @@ export function App() {
             run_state: null,
           },
         ]);
+        if (projectId && !isQuickView && savedChat.kind === "project") {
+          setV1Projects((prev) =>
+            prev.map((p) =>
+              p.id === projectId && !p.manager_chat_id
+                ? { ...p, manager_chat_id: savedChat.id }
+                : p
+            )
+          );
+        }
         if (draftKey) pendingDraft.current = { key: draftKey, chatId };
       }
 
@@ -2510,46 +2727,90 @@ export function App() {
           uploads: pending?.uploads ?? new Map(),
           model: resolvedModel?.id ?? null,
           effort: resolvedEffort,
-          maxSteps: intensityToMaxSteps(payload.taskIntensity),
+          maxSteps: unlimitedRunSteps ? undefined : intensityToMaxSteps(payload.taskIntensity),
           targetRun,
         };
         pendingMessages.current.set(chatId, pending);
       }
-      const fileIds: string[] = [];
-      for (const attachment of payload.attachments) {
-        let fileId = pending.uploads.get(attachment.id);
-        if (!fileId) {
-          const uploaded = attachment.path
-            ? await v1Api.uploadLocalFile(chatId, attachment.path)
-            : attachment.dataUrl
-              ? await v1Api.uploadChatFile(chatId, attachment.name || "attachment.png", stripDataUrlBase64(attachment.dataUrl))
-              : null;
-          if (!uploaded) throw new Error("Attachment contents are unavailable");
-          fileId = uploaded.id;
-          pending.uploads.set(attachment.id, fileId);
-          setFilesById((prev) => ({ ...prev, [uploaded.id]: uploaded }));
+
+      const targetChatId = chatId;
+      const optimisticEntry: OptimisticUserMessage = {
+        request_id: pending.requestId,
+        chat_id: targetChatId,
+        text: payload.text,
+        attachments:
+          payload.attachments.length > 0
+            ? payload.attachments.map((att, idx) => ({
+                index: idx,
+                name: att.name,
+                kind: classifyFileKind({ name: att.name, media_type: att.kind === "image" ? "image/*" : undefined }),
+                bytes: att.size,
+                workspace_path: att.path ?? null,
+              }))
+            : undefined,
+        created_at: Date.now(),
+      };
+      setOptimisticMessagesByChat((prev) => {
+        const list = prev[targetChatId] || [];
+        if (list.some((item) => item.request_id === optimisticEntry.request_id)) return prev;
+        return { ...prev, [targetChatId]: [...list, optimisticEntry] };
+      });
+
+      const removeOptimistic = () => {
+        setOptimisticMessagesByChat((prev) => {
+          const list = prev[targetChatId];
+          if (!list) return prev;
+          const nextList = list.filter((item) => item.request_id !== optimisticEntry.request_id);
+          if (nextList.length === list.length) return prev;
+          const next = { ...prev };
+          if (nextList.length === 0) delete next[targetChatId];
+          else next[targetChatId] = nextList;
+          return next;
+        });
+      };
+
+      let run: V1Run;
+      try {
+        const fileIds: string[] = [];
+        for (const attachment of payload.attachments) {
+          let fileId = pending.uploads.get(attachment.id);
+          if (!fileId) {
+            const uploaded = attachment.path
+              ? await v1Api.uploadLocalFile(targetChatId, attachment.path)
+              : attachment.dataUrl
+                ? await v1Api.uploadChatFile(targetChatId, attachment.name || "attachment.png", stripDataUrlBase64(attachment.dataUrl))
+                : null;
+            if (!uploaded) throw new Error("Attachment contents are unavailable");
+            fileId = uploaded.id;
+            pending.uploads.set(attachment.id, fileId);
+            setFilesById((prev) => ({ ...prev, [uploaded.id]: uploaded }));
+          }
+          fileIds.push(fileId);
         }
-        fileIds.push(fileId);
+        const input = { text: payload.text, files: fileIds };
+        run = pending.targetRun
+          ? await v1Api.steerRun(pending.targetRun, pending.requestId, input)
+          : await v1Api.submitRun(targetChatId, {
+              request_id: pending.requestId,
+              input,
+              model_id: pending.model,
+              effort: pending.effort,
+              max_steps: pending.maxSteps,
+            }).catch(handleModelRejection);
+      } catch (err) {
+        removeOptimistic();
+        throw err;
       }
-      const input = { text: payload.text, files: fileIds };
-      const run = pending.targetRun
-        ? await v1Api.steerRun(pending.targetRun, pending.requestId, input)
-        : await v1Api.submitRun(chatId, {
-            request_id: pending.requestId,
-            input,
-            model_id: pending.model,
-            effort: pending.effort,
-            max_steps: pending.maxSteps,
-          }).catch(handleModelRejection);
-      if (pendingMessages.current.get(chatId) === pending) pendingMessages.current.delete(chatId);
+
+      if (pendingMessages.current.get(targetChatId) === pending) pendingMessages.current.delete(targetChatId);
       if (draftKey && pendingDraft.current?.key === draftKey) {
         pendingDraft.current = null;
         if (isQuickView) {
           setIsNewQuickDraft(false);
-          setSelectedQuickChatId(chatId);
+          setSelectedQuickChatId(targetChatId);
         } else {
           setIsNewDraft(false);
-          setSelectedSessionId(chatId);
+          setSelectedSessionId(targetChatId);
         }
       }
       setV1Runs((prev) => {
@@ -2557,7 +2818,14 @@ export function App() {
         map.set(run.id, run);
         return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
       });
-      void loadChatDetails(chatId);
+      void loadChatDetails(targetChatId);
+      // Safety reconciliation if initial sync or SSE lagged behind input acceptance
+      const sentRequestId = optimisticEntry.request_id;
+      window.setTimeout(() => {
+        if (optimisticMessagesRef.current[targetChatId]?.some((item) => item.request_id === sentRequestId)) {
+          void syncChatTimeline(targetChatId);
+        }
+      }, 450);
     },
     [
       activeChat,
@@ -2573,7 +2841,9 @@ export function App() {
       refreshModelCatalog,
       resolveSendModel,
       restoredSelection,
+      syncChatTimeline,
       t,
+      unlimitedRunSteps,
       v1CapabilitiesByModel,
       v1Projects,
     ]
@@ -2585,20 +2855,48 @@ export function App() {
       const runs = runsByChatId.get(chatId) || [];
       const running = selectV1ChatRun(runs);
       const reqId = makeRequestId();
-      if (canSteerV1Run(running)) {
-        await v1Api.steerRun(running.id, reqId, { text, files: [] });
-      } else {
-        const model = await resolveSendModel(activeChat?.settings?.model_id);
-        await v1Api.submitRun(chatId, {
-          request_id: reqId,
-          input: { text, files: [] },
-          model_id: model.id,
-          effort: activeChat?.settings?.effort || null,
+      const optimisticEntry: OptimisticUserMessage = {
+        request_id: reqId,
+        chat_id: chatId,
+        text,
+        created_at: Date.now(),
+      };
+      setOptimisticMessagesByChat((prev) => ({
+        ...prev,
+        [chatId]: [...(prev[chatId] || []), optimisticEntry],
+      }));
+      try {
+        if (canSteerV1Run(running)) {
+          await v1Api.steerRun(running.id, reqId, { text, files: [] });
+        } else {
+          const model = await resolveSendModel(activeChat?.settings?.model_id);
+          await v1Api.submitRun(chatId, {
+            request_id: reqId,
+            input: { text, files: [] },
+            model_id: model.id,
+            effort: activeChat?.settings?.effort || null,
+          });
+        }
+      } catch (err) {
+        setOptimisticMessagesByChat((prev) => {
+          const list = prev[chatId];
+          if (!list) return prev;
+          const nextList = list.filter((item) => item.request_id !== reqId);
+          const next = { ...prev };
+          if (nextList.length === 0) delete next[chatId];
+          else next[chatId] = nextList;
+          return next;
         });
+        throw err;
       }
       void loadChatDetails(chatId);
+      window.setTimeout(() => {
+        if (optimisticMessagesRef.current[chatId]?.some((item) => item.request_id === reqId)) {
+          void syncChatTimeline(chatId);
+        }
+      }, 450);
     },
-    [activeChat, loadChatDetails, resolveSendModel, runsByChatId, topChatId]
+    [activeChat, loadChatDetails, resolveSendModel, runsByChatId, syncChatTimeline, topChatId]
   );
 
   const handleWindowAction = useCallback(
@@ -2650,6 +2948,104 @@ export function App() {
     totalPendingApprovals,
   ]);
 
+  const projectActivityById = useMemo<Record<string, ProjectSidebarActivity>>(() => {
+    const map: Record<string, ProjectSidebarActivity> = {};
+    for (const p of v1Projects) {
+      map[p.id] = {
+        managerSessionId: p.manager_chat_id ?? null,
+        activeWorkers: 0,
+        pendingApprovals: 0,
+      };
+    }
+    const activeWorkerChatsByProject = new Map<string, Set<string>>();
+    for (const run of v1Runs) {
+      if (!isV1RunActive(run.state)) continue;
+      const chat = chatsById.get(run.chat_id);
+      if (chat?.kind !== "agent") continue;
+      const task = run.task_id ? tasksById.get(run.task_id) : undefined;
+      const pid = chat.project_id || task?.spec.project_id || null;
+      if (!pid || !map[pid]) continue;
+      let set = activeWorkerChatsByProject.get(pid);
+      if (!set) {
+        set = new Set<string>();
+        activeWorkerChatsByProject.set(pid, set);
+      }
+      set.add(chat.id);
+    }
+    for (const [pid, set] of activeWorkerChatsByProject.entries()) {
+      if (map[pid]) map[pid].activeWorkers = set.size;
+    }
+    for (const approval of v1Approvals) {
+      if (approval.state !== "pending") continue;
+      const chat = chatsById.get(approval.chat_id);
+      const task = approval.task_id ? tasksById.get(approval.task_id) : undefined;
+      const pid = chat?.project_id || task?.spec.project_id || null;
+      if (pid && map[pid]) {
+        map[pid].pendingApprovals += 1;
+      }
+    }
+    return map;
+  }, [chatsById, tasksById, v1Approvals, v1Projects, v1Runs]);
+
+  const activeHierarchyNav = useMemo(() => {
+    if (isQuickView || isNewDraft || !activeChat) return null;
+    const role = delegationRole(activeChat);
+    if (!role) return null;
+    const projectLabel = activeChat.project_id
+      ? projectsById.get(activeChat.project_id)?.title || null
+      : null;
+    if (role !== "worker") {
+      return {
+        role,
+        parentChatId: null as string | null,
+        parentLabel: null as string | null,
+        projectLabel,
+      };
+    }
+    const matchingTasks = v1Tasks
+      .filter((tk) => tk.target_chat_id === activeChat.id && tk.source_chat_id !== activeChat.id)
+      .sort((a, b) => b.updated_at - a.updated_at);
+    const rawParentId =
+      matchingTasks[0]?.source_chat_id ||
+      (activeChat.parent_id && activeChat.parent_id !== activeChat.id
+        ? activeChat.parent_id
+        : null) ||
+      (activeChat.project_id
+        ? projectsById.get(activeChat.project_id)?.manager_chat_id || null
+        : null) ||
+      topChatId;
+    const parentChatId = rawParentId === activeChat.id ? topChatId : rawParentId;
+    const parentChat = chatsById.get(parentChatId);
+    const parentLabel =
+      parentChatId === topChatId
+        ? t("sidebar.globalCodey")
+        : parentChat?.project_id
+          ? projectsById.get(parentChat.project_id)?.title || parentChat.title
+          : parentChat?.title || t("sidebar.globalCodey");
+    return {
+      role,
+      parentChatId,
+      parentLabel,
+      projectLabel,
+      onNavigateParent: () => handleSelectSession(parentChatId),
+    };
+  }, [
+    activeChat,
+    chatsById,
+    handleSelectSession,
+    isNewDraft,
+    isQuickView,
+    projectsById,
+    t,
+    topChatId,
+    v1Tasks,
+  ]);
+
+  const activeParentProjectId =
+    activeHierarchyNav?.role === "worker" ? activeChat?.project_id || null : null;
+  const activeParentSessionId =
+    activeHierarchyNav?.role === "worker" ? activeHierarchyNav.parentChatId || null : null;
+
   const summarySession = useMemo(
     () => (summarySessionId ? allSessions.find((s) => s.id === summarySessionId) || null : null),
     [summarySessionId, allSessions]
@@ -2663,8 +3059,17 @@ export function App() {
       ? "recovering"
       : "running";
 
+  const isPrismTheme = resolvedTheme === "prism" || resolvedTheme === "prism-light";
+
   return (
     <div className="cy-app-root">
+      {isPrismTheme ? (
+        <PrismAtmosphere
+          tone={prismSettings.tone}
+          effectStyle={prismSettings.effectStyle}
+          config={getActivePrismToneConfig(prismSettings)}
+        />
+      ) : null}
       <TitleBar
         sidebarOpen={activePage === "codey" ? sidebarOpen : false}
         onToggleSidebar={() => {
@@ -2688,6 +3093,10 @@ export function App() {
         themePref={themePref}
         resolvedTheme={resolvedTheme}
         onChangeTheme={setThemePref}
+        prismSettings={prismSettings}
+        onUpdatePrismSettings={handleUpdatePrismSettings}
+        onResetPrismSettings={handleResetPrismSettings}
+        onOpenAppearanceSettings={handleOpenAppearanceSettings}
         windowState={windowState}
         onWindowAction={handleWindowAction}
         backendStatus={backendStatus}
@@ -2776,6 +3185,10 @@ export function App() {
                 newTarget={isNewDraft ? newTarget : null}
                 connections={connections}
                 error={sidebarError}
+                singleProjectManager={singleProjectManager}
+                activeParentProjectId={activeParentProjectId}
+                activeParentSessionId={activeParentSessionId}
+                projectActivityById={projectActivityById}
                 onSelectSession={handleSelectSession}
                 onStartNewChat={handleStartNewChat}
                 onCreateProject={() => void handleCreateProject()}
@@ -2821,6 +3234,9 @@ export function App() {
               <ErrorBoundary label="ChatWorkspace">
                 <ChatWorkspace
                   state={coordState}
+                  showTaskIntensity={!unlimitedRunSteps}
+                  hierarchyNav={activeHierarchyNav}
+                  onOpenChat={handleOpenChatMessage}
                   session={activeSession}
                   selectedSessionId={isNewDraft ? null : activeSession?.id || null}
                   newTarget={isNewDraft ? newTarget : null}
@@ -2863,6 +3279,7 @@ export function App() {
                   }}
                   onReplyRequest={handleReplyRequest}
                   onChangeSettings={handleChangeSettings}
+                  headerActions={managerMemory ? <div className="cy-coordinator-tools">{memoryButton}</div> : undefined}
                   workConversation={isCoordinatorChat ? {
                     actions: (
                       <div className="cy-coordinator-tools">
@@ -2873,13 +3290,7 @@ export function App() {
                           onClick={() => showWorkPanel("work")}>
                           <IconCalendar size={15} /><span>{t("workChat.work")}</span>
                         </button>
-                        <button type="button" className={cn("cy-btn cy-btn-ghost cy-btn-sm", openWorkPanel?.tab === "memory" && "is-active")}
-                          aria-label={t("workChat.memory")} title={t("workChat.memory")}
-                          aria-expanded={openWorkPanel?.tab === "memory"}
-                          aria-controls={openWorkPanel?.tab === "memory" ? "cy-coordinator-work-panel" : undefined}
-                          onClick={() => showWorkPanel("memory")}>
-                          <IconDatabase size={15} /><span>{t("workChat.memory")}</span>
-                        </button>
+                        {memoryButton}
                       </div>
                     ),
                     onPlanInChat: proposalsSupported ? planWorkInChat : undefined,
@@ -2899,8 +3310,9 @@ export function App() {
               {openWorkPanel && (
                 <ErrorBoundary label="WorkPanel">
                   <WorkPanel
-                    key={openWorkPanel.proposal?.request_id || openWorkPanel.tab}
+                    key={openWorkPanel.proposal?.request_id || `${activeSession?.id}-${openWorkPanel.tab}`}
                     tab={openWorkPanel.tab}
+                    memoryChat={managerMemory || undefined}
                     proposal={openWorkPanel.proposal}
                     items={workOverview.items}
                     workLoading={workOverview.loading}
@@ -3016,6 +3428,7 @@ export function App() {
                 <ErrorBoundary label="QuickChatWorkspace">
                   <ChatWorkspace
                     chatMode="quick"
+                    showTaskIntensity={!unlimitedRunSteps}
                     state={coordState}
                     session={isQuickView ? activeSession : null}
                     selectedSessionId={
@@ -3216,6 +3629,10 @@ export function App() {
                   <SettingsPage
                     themePref={themePref}
                     onChangeTheme={setThemePref}
+                    prismSettings={prismSettings}
+                    onUpdatePrismSettings={handleUpdatePrismSettings}
+                    onResetPrismSettings={handleResetPrismSettings}
+                    requestedSection={settingsSectionRequest}
                     uiScale={uiScale}
                     onChangeUiScale={setUiScale}
                     chatDensity={chatDensity}

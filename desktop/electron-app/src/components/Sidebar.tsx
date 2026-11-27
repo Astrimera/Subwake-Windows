@@ -47,6 +47,12 @@ import {
   IconX,
 } from "./Icons";
 
+export interface ProjectSidebarActivity {
+  managerSessionId?: string | null;
+  activeWorkers: number;
+  pendingApprovals: number;
+}
+
 export interface SidebarProps {
   open: boolean;
   sessions: SessionSummary[];
@@ -56,6 +62,10 @@ export interface SidebarProps {
   newTarget: NewChatTarget | null;
   connections: ModelConnections | null;
   error: string;
+  singleProjectManager?: boolean;
+  activeParentProjectId?: string | null;
+  activeParentSessionId?: string | null;
+  projectActivityById?: Record<string, ProjectSidebarActivity>;
   onSelectSession: (id: string) => void;
   onStartNewChat: (target: NewChatTarget) => void;
   onCreateProject: () => void;
@@ -361,6 +371,8 @@ function SessionContextMenu({
 interface ProjectContextMenuProps {
   group: ProjectGroup;
   project: LocalProject | null;
+  managerSession?: SessionSummary | null;
+  singleProjectManager?: boolean;
   x: number;
   y: number;
   alignRight?: boolean;
@@ -368,11 +380,17 @@ interface ProjectContextMenuProps {
   onStartNewChat: (group: ProjectGroup) => void;
   onOpenInApp: (cwd: string, target: "explorer" | "terminal" | "vscode") => void;
   onRemoveProject?: (project: LocalProject) => void;
+  onTogglePin?: (session: SessionSummary) => void;
+  onOpenRename?: (session: SessionSummary) => void;
+  onOpenSummary?: (session: SessionSummary) => void;
+  onCancelSessionRun?: (session: SessionSummary) => void;
 }
 
 function ProjectContextMenu({
   group,
   project,
+  managerSession,
+  singleProjectManager,
   x,
   y,
   alignRight,
@@ -380,6 +398,10 @@ function ProjectContextMenu({
   onStartNewChat,
   onOpenInApp,
   onRemoveProject,
+  onTogglePin,
+  onOpenRename,
+  onOpenSummary,
+  onCancelSessionRun,
 }: ProjectContextMenuProps) {
   const { t } = useI18n();
   const menuRef = useRef<HTMLDivElement>(null);
@@ -465,6 +487,70 @@ function ProjectContextMenu({
     };
   }, [onClose]);
 
+  const managerActions: Array<{
+    id: string;
+    icon: React.ReactNode;
+    label: string;
+    run: () => void;
+    dividerBefore?: boolean;
+    danger?: boolean;
+  }> =
+    singleProjectManager && managerSession
+      ? [
+          ...(onTogglePin
+            ? [
+                {
+                  id: "pin",
+                  icon: <IconPin size={14} />,
+                  label: managerSession.pinned
+                    ? t("sidebar.menuUnpin")
+                    : t("sidebar.menuPin"),
+                  run: () => onTogglePin(managerSession),
+                },
+              ]
+            : []),
+          ...(onOpenRename
+            ? [
+                {
+                  id: "rename",
+                  icon: <IconEdit size={14} />,
+                  label: t("sidebar.menuRename"),
+                  run: () => onOpenRename(managerSession),
+                },
+              ]
+            : []),
+          ...(onOpenSummary
+            ? [
+                {
+                  id: "summary",
+                  icon: <IconSummary size={14} />,
+                  label: t("sidebar.menuSummary"),
+                  run: () => onOpenSummary(managerSession),
+                },
+              ]
+            : []),
+          ...(managerSession.running && managerSession.turn_id && onCancelSessionRun
+            ? [
+                {
+                  id: "cancel-run",
+                  icon: <IconX size={14} />,
+                  label: t("v1.cancelRun"),
+                  run: () => onCancelSessionRun(managerSession),
+                },
+              ]
+            : []),
+        ]
+      : [
+          {
+            id: "new-chat",
+            icon: <IconCompose size={14} />,
+            label: singleProjectManager
+              ? t("sidebar.openProjectManager", { name: group.label })
+              : t("sidebar.newChatInProject", { name: group.label }),
+            run: () => onStartNewChat(group),
+          },
+        ];
+
   const actions: Array<{
     id: string;
     icon: React.ReactNode;
@@ -473,12 +559,7 @@ function ProjectContextMenu({
     dividerBefore?: boolean;
     danger?: boolean;
   }> = [
-    {
-      id: "new-chat",
-      icon: <IconCompose size={14} />,
-      label: t("sidebar.newChatInProject", { name: group.label }),
-      run: () => onStartNewChat(group),
-    },
+    ...managerActions,
     ...(group.cwd
       ? [
           {
@@ -486,6 +567,7 @@ function ProjectContextMenu({
             icon: <IconFolderOpen size={14} />,
             label: t("sidebar.projectOpenFolder"),
             run: () => onOpenInApp(group.cwd, "explorer"),
+            dividerBefore: singleProjectManager && Boolean(managerSession),
           },
           {
             id: "open-terminal",
@@ -556,6 +638,10 @@ export function Sidebar({
   newTarget,
   connections,
   error,
+  singleProjectManager = false,
+  activeParentProjectId = null,
+  activeParentSessionId = null,
+  projectActivityById,
   onSelectSession,
   onStartNewChat,
   onCreateProject,
@@ -623,18 +709,32 @@ export function Sidebar({
     let running = 0;
     let unread = 0;
     let errorCount = 0;
+    const countedRunningProjectIds = new Set<string>();
     for (const s of sessions) {
       if (s.scope === "global") continue;
-      if (matchesStatusFilter(s, "running")) running += 1;
+      if (matchesStatusFilter(s, "running")) {
+        running += 1;
+        if (s.project_id) countedRunningProjectIds.add(s.project_id);
+      }
       if (matchesStatusFilter(s, "unread")) unread += 1;
       if (matchesStatusFilter(s, "error")) errorCount += 1;
+    }
+    if (singleProjectManager && projectActivityById) {
+      for (const [projectId, activity] of Object.entries(projectActivityById)) {
+        if (
+          !countedRunningProjectIds.has(projectId) &&
+          (activity.activeWorkers > 0 || activity.pendingApprovals > 0)
+        ) {
+          running += 1;
+        }
+      }
     }
     return {
       running,
       unread,
       error: errorCount,
     };
-  }, [sessions]);
+  }, [projectActivityById, sessions, singleProjectManager]);
 
   const filteredSessions = useMemo(() => {
     if (statusFilter === "all") return sessions;
@@ -652,6 +752,25 @@ export function Sidebar({
     [newTarget]
   );
 
+  const sessionsById = useMemo(
+    () => new Map(sessions.map((s) => [s.id, s])),
+    [sessions]
+  );
+
+  const resolveProjectManagerSession = useCallback(
+    (group: ProjectGroup): SessionSummary | null => {
+      if (group.projectId) {
+        const managerId = projectActivityById?.[group.projectId]?.managerSessionId;
+        if (managerId) {
+          const matched = sessionsById.get(managerId);
+          if (matched) return matched;
+        }
+      }
+      return group.sessions[0] || null;
+    },
+    [projectActivityById, sessionsById]
+  );
+
   const groups = useMemo(() => {
     const grouped = groupSessions(
       filteredSessions,
@@ -662,9 +781,17 @@ export function Sidebar({
     if (statusFilter === "all") return grouped;
     return {
       ...grouped,
-      projects: grouped.projects.filter(
-        (g) => g.sessions.length > 0 || isDraftingProject(g)
-      ),
+      projects: grouped.projects.filter((g) => {
+        if (g.sessions.length > 0 || isDraftingProject(g)) return true;
+        if (!singleProjectManager) return false;
+        const manager = resolveProjectManagerSession(g);
+        if (manager && matchesStatusFilter(manager, statusFilter)) return true;
+        const activity = g.projectId ? projectActivityById?.[g.projectId] : undefined;
+        if (statusFilter === "running" && activity && (activity.activeWorkers > 0 || activity.pendingApprovals > 0)) {
+          return true;
+        }
+        return false;
+      }),
     };
   }, [
     filteredSessions,
@@ -673,6 +800,9 @@ export function Sidebar({
     filterQuery,
     statusFilter,
     isDraftingProject,
+    singleProjectManager,
+    resolveProjectManagerSession,
+    projectActivityById,
   ]);
 
   const findRegisteredProject = useCallback(
@@ -795,8 +925,25 @@ export function Sidebar({
       ...projectMenuState,
       group: liveGroup,
       project: findRegisteredProject(liveGroup),
+      managerSession: resolveProjectManagerSession(liveGroup),
     };
-  }, [findRegisteredProject, groups.projects, projectMenuState]);
+  }, [findRegisteredProject, groups.projects, projectMenuState, resolveProjectManagerSession]);
+
+  const handleOpenProjectManager = useCallback(
+    (group: ProjectGroup, managerSession: SessionSummary | null) => {
+      if (managerSession) {
+        onSelectSession(managerSession.id);
+        return;
+      }
+      onStartNewChat({
+        kind: "project",
+        projectId: group.projectId,
+        cwd: group.cwd,
+        label: group.label,
+      });
+    },
+    [onSelectSession, onStartNewChat]
+  );
 
   const globalSession = groups.global;
   const globalStatus = globalSession
@@ -1070,6 +1217,9 @@ export function Sidebar({
             className={cn(
               "cy-sb-global-card",
               isGlobalActive && "is-active",
+              !isGlobalActive &&
+                Boolean(globalSession && activeParentSessionId === globalSession.id) &&
+                "is-child-active",
               globalSession && menuState?.sessionId === globalSession.id && "is-menu-open"
             )}
             onContextMenu={(e) => {
@@ -1217,6 +1367,188 @@ export function Sidebar({
                     <div className="cy-sb-projects-list">
                       {groups.projects.map((group) => {
                         const isDraftingHere = isDraftingProject(group);
+                        const isProjectMenuOpen =
+                          projectMenuState?.group.id === group.id;
+
+                        if (singleProjectManager) {
+                          const managerSession = resolveProjectManagerSession(group);
+                          const managerStatus = managerSession
+                            ? getSessionStatusDisplay(managerSession)
+                            : null;
+                          const activity = group.projectId
+                            ? projectActivityById?.[group.projectId]
+                            : undefined;
+                          const activeWorkers = activity?.activeWorkers ?? 0;
+                          const pendingApprovals = activity?.pendingApprovals ?? 0;
+                          const isProjectActive = Boolean(
+                            isDraftingHere ||
+                              (managerSession &&
+                                selectedSessionId === managerSession.id &&
+                                !newTarget)
+                          );
+                          const isChildActive = Boolean(
+                            !isProjectActive &&
+                              group.projectId &&
+                              activeParentProjectId === group.projectId
+                          );
+                          const unreadCount = managerSession?.unread_count ?? 0;
+                          const managerTitle = (managerSession?.title || "").trim();
+                          const showTopicSubtitle =
+                            Boolean(managerTitle) &&
+                            managerTitle.toLowerCase() !== group.label.trim().toLowerCase();
+
+                          return (
+                            <div
+                              key={group.id}
+                              className={cn(
+                                "cy-sb-project-card",
+                                isProjectActive && "is-active",
+                                isChildActive && "is-child-active",
+                                isProjectMenuOpen && "is-menu-open"
+                              )}
+                              onContextMenu={(e) =>
+                                openProjectMenuFromContext(e, group)
+                              }
+                            >
+                              <button
+                                type="button"
+                                className="cy-sb-project-card-btn"
+                                onClick={() =>
+                                  handleOpenProjectManager(group, managerSession)
+                                }
+                                title={
+                                  managerTitle && showTopicSubtitle
+                                    ? `${group.label} · ${managerTitle}\n${group.cwd}`
+                                    : group.cwd || group.label
+                                }
+                                aria-current={isProjectActive ? "page" : undefined}
+                              >
+                                <span
+                                  className="cy-sb-project-card-icon"
+                                  aria-hidden="true"
+                                >
+                                  {isProjectActive || isChildActive ? (
+                                    <IconFolderOpen size={14} />
+                                  ) : (
+                                    <IconFolder size={14} />
+                                  )}
+                                </span>
+
+                                <span className="cy-sb-project-card-main">
+                                  <span className="cy-sb-project-card-name">
+                                    {group.label}
+                                  </span>
+                                  {pendingApprovals > 0 ? (
+                                    <span
+                                      className="cy-sb-row-status"
+                                      data-tone="warn"
+                                    >
+                                      <span
+                                        className="cy-status-dot cy-sb-row-dot is-breathing"
+                                        data-tone="warn"
+                                        aria-hidden="true"
+                                      />
+                                      <span className="cy-sb-row-status-text">
+                                        {t("sidebar.projectNeedsApproval", {
+                                          count: pendingApprovals,
+                                        })}
+                                      </span>
+                                    </span>
+                                  ) : managerStatus?.visible && managerStatus.running ? (
+                                    <span
+                                      className="cy-sb-row-status"
+                                      data-tone={managerStatus.tone}
+                                    >
+                                      <span
+                                        className="cy-status-dot cy-sb-row-dot is-breathing"
+                                        data-tone={managerStatus.tone}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="cy-sb-row-status-text">
+                                        {t(managerStatus.key)}
+                                      </span>
+                                    </span>
+                                  ) : activeWorkers > 0 ? (
+                                    <span
+                                      className="cy-sb-row-status"
+                                      data-tone="active"
+                                    >
+                                      <span
+                                        className="cy-status-dot cy-sb-row-dot is-breathing"
+                                        data-tone="active"
+                                        aria-hidden="true"
+                                      />
+                                      <span className="cy-sb-row-status-text">
+                                        {t("sidebar.projectWorkersRunning", {
+                                          count: activeWorkers,
+                                        })}
+                                      </span>
+                                    </span>
+                                  ) : managerStatus?.visible ? (
+                                    <span
+                                      className="cy-sb-row-status"
+                                      data-tone={managerStatus.tone}
+                                    >
+                                      <span
+                                        className="cy-status-dot cy-sb-row-dot"
+                                        data-tone={managerStatus.tone}
+                                        aria-hidden="true"
+                                      />
+                                      <span className="cy-sb-row-status-text">
+                                        {t(managerStatus.key)}
+                                      </span>
+                                    </span>
+                                  ) : isDraftingHere ? (
+                                    <span className="cy-sb-project-card-sub">
+                                      {t("sidebar.draftNewChat")}
+                                    </span>
+                                  ) : showTopicSubtitle ? (
+                                    <span className="cy-sb-project-card-sub">
+                                      {managerTitle}
+                                    </span>
+                                  ) : !managerSession ? (
+                                    <span className="cy-sb-project-card-sub is-empty">
+                                      {t("sidebar.projectManagerEmpty")}
+                                    </span>
+                                  ) : null}
+                                </span>
+
+                                {pendingApprovals > 0 ? (
+                                  <span
+                                    className="cy-sb-approval-badge cy-tabular"
+                                    aria-label={t("sidebar.projectNeedsApproval", {
+                                      count: pendingApprovals,
+                                    })}
+                                  >
+                                    {pendingApprovals > 99 ? "99+" : pendingApprovals}
+                                  </span>
+                                ) : unreadCount > 0 ? (
+                                  <span
+                                    className="cy-sb-unread cy-tabular"
+                                    aria-label={t("sidebar.unreadLabel", {
+                                      count: unreadCount,
+                                    })}
+                                  >
+                                    {unreadCount > 99 ? "99+" : unreadCount}
+                                  </span>
+                                ) : null}
+                              </button>
+
+                              <button
+                                type="button"
+                                className="cy-sb-row-more cy-sb-project-card-more"
+                                onClick={(e) => openProjectMenuFromButton(e, group)}
+                                title={t("sidebar.projectActions")}
+                                aria-label={t("sidebar.projectActions")}
+                                aria-haspopup="menu"
+                                aria-expanded={isProjectMenuOpen}
+                              >
+                                <IconMore size={14} />
+                              </button>
+                            </div>
+                          );
+                        }
+
                         const isGroupOpen =
                           isFiltering || isDraftingHere || !collapsed[group.id];
                         const isListExpanded =
@@ -1226,9 +1558,6 @@ export function Sidebar({
                           : group.sessions.slice(0, PROJECT_CHAT_LIMIT);
                         const hiddenCount =
                           group.sessions.length - visibleSessions.length;
-
-                        const isProjectMenuOpen =
-                          projectMenuState?.group.id === group.id;
 
                         return (
                           <div key={group.id} className="cy-sb-project">
@@ -1474,6 +1803,8 @@ export function Sidebar({
         <ProjectContextMenu
           group={activeProjectMenu.group}
           project={activeProjectMenu.project}
+          managerSession={activeProjectMenu.managerSession}
+          singleProjectManager={singleProjectManager}
           x={activeProjectMenu.x}
           y={activeProjectMenu.y}
           alignRight={activeProjectMenu.alignRight}
@@ -1481,6 +1812,10 @@ export function Sidebar({
           onStartNewChat={handleStartNewChatInGroup}
           onOpenInApp={handleOpenProjectInApp}
           onRemoveProject={onRemoveProject}
+          onTogglePin={onTogglePin}
+          onOpenRename={onOpenRename}
+          onOpenSummary={onOpenSummary}
+          onCancelSessionRun={onCancelSessionRun}
         />
       )}
     </aside>

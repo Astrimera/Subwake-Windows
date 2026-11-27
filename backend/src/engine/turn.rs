@@ -6,9 +6,10 @@ use crate::store::{CallStart, PendingCall};
 use crate::tools::{Tools, required};
 use crate::types::{Chat, Item, Run, nonempty};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 impl Service {
-    pub(super) async fn turn(&self, claimed: Run) -> Result<()> {
+    pub(super) async fn turn(self: &Arc<Self>, claimed: Run) -> Result<()> {
         let id = claimed.id;
         let mut previous = self.suspended_tools.lock().await.remove(&id);
         loop {
@@ -31,11 +32,6 @@ impl Service {
                     return Ok(());
                 }
             } else {
-                if run.steps - run.turn_start_step >= run.max_steps {
-                    return Err(Fault::conflict(
-                        "run reached its configured model step limit",
-                    ));
-                }
                 self.store.apply_inputs(&run).await?;
                 let selected = self.store.run(&id).await?;
                 self.model(&selected, &chat, &state.tools).await?;
@@ -173,7 +169,7 @@ impl Service {
     }
 
     async fn tool(
-        &self,
+        self: &Arc<Self>,
         run: &Run,
         chat: &Chat,
         tools: &mut Tools,
@@ -241,10 +237,16 @@ impl Service {
             CallStart::NeedsApproval => return Ok(true),
             CallStart::Started => {}
         }
-        let result = match tools
-            .execute(&self.store, chat, run, &call, args, self.writes.clone())
-            .await
-        {
+        let output = match name {
+            "codey_app" => crate::http::agent_app::execute(self.clone(), chat, args).await,
+            crate::computer::TOOL => crate::computer::execute(self, run, args).await,
+            _ => {
+                tools
+                    .execute(&self.store, chat, run, &call, args, self.writes.clone())
+                    .await
+            }
+        };
+        let result = match output {
             Ok(output) => output,
             Err(error) => json!({"ok":false,"error":error.message}),
         };

@@ -194,7 +194,7 @@ export const v1Api = {
         input: body.input,
         model_id: body.model_id ?? null,
         effort: body.effort ?? null,
-        max_steps: body.max_steps ?? 32,
+        max_steps: body.max_steps,
       },
       { timeout: 30000 }
     ),
@@ -251,7 +251,7 @@ export const v1Api = {
       input: body.input,
       model_id: body.model_id ?? null,
       effort: body.effort ?? null,
-      max_steps: body.max_steps ?? 32,
+        max_steps: body.max_steps,
     }),
   followUpTask: (
     taskId: string,
@@ -268,7 +268,7 @@ export const v1Api = {
       input: body.input,
       model_id: body.model_id ?? null,
       effort: body.effort ?? null,
-      max_steps: body.max_steps ?? 32,
+        max_steps: body.max_steps,
     }),
   reviewTask: (taskId: string, expected_run_id: string, note: string) =>
     v1Call<V1Task>("POST", `/tasks/${enc(taskId)}/review`, {

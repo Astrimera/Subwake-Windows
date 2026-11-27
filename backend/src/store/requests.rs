@@ -66,6 +66,9 @@ pub(crate) async fn validate_chat_settings(
             ));
         }
         for id in selected {
+            if cfg!(windows) && query.contains("FROM plugins") && id == crate::computer::ID {
+                continue;
+            }
             let exists: i64 = sqlx::query_scalar(query)
                 .bind(id)
                 .fetch_one(&mut *db)
@@ -174,10 +177,6 @@ async fn insert_run(
         effort,
     )
     .await?;
-    let max_steps = request.max_steps.unwrap_or(32);
-    if !(1..=96).contains(&max_steps) {
-        return Err(Fault::invalid("max_steps must be in 1..=96"));
-    }
     let identifier = id();
     let run: Run = sqlx::query_as(
         "INSERT INTO runs(id,chat_id,task_id,request_key,request_hash,state,
@@ -191,7 +190,7 @@ async fn insert_run(
     .bind(hash)
     .bind(&chosen.id)
     .bind(effort)
-    .bind(max_steps)
+    .bind(0)
     .bind(now())
     .bind(now())
     .fetch_one(&mut *db)

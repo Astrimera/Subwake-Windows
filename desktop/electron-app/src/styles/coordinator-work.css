@@ -41,6 +41,9 @@
   background: rgba(255, 255, 255, 0.06);
   color: var(--fg-primary);
 }
+.cy-coordinator-tools .cy-btn:active:not(:disabled) {
+  transform: scale(0.96);
+}
 
 [data-theme="light"] .cy-coordinator-tools .cy-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.65);
@@ -175,8 +178,10 @@
     0 2px 8px rgba(0, 0, 0, 0.3);
   overflow: hidden;
   overflow-wrap: anywhere;
+  animation: cy-card-in 300ms var(--ease-out-expo) both;
   transition: border-color var(--dur-fast) var(--ease-smooth),
-    box-shadow var(--dur-fast) var(--ease-smooth);
+    box-shadow var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-out-expo);
 }
 
 [data-theme="light"] .cy-chat-work-proposal {
@@ -217,6 +222,8 @@
 
 .cy-chat-work-proposal:hover {
   border-color: var(--border-strong);
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-sm);
 }
 
 .cy-chat-work-proposal-label {
@@ -624,14 +631,112 @@
   border-radius: var(--radius-md);
   background: var(--bg-surface);
   box-shadow: var(--shadow-xs);
+  animation: cy-card-in 240ms var(--ease-out-expo) both;
   transition: border-color var(--dur-fast) var(--ease-smooth),
     box-shadow var(--dur-fast) var(--ease-smooth),
-    transform var(--dur-fast) var(--ease-smooth);
+    transform var(--dur-fast) var(--ease-out-expo);
 }
 
 .cy-work-card:hover {
   border-color: var(--border-subtle);
   box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+
+.cy-work-card.is-memory {
+  gap: 8px;
+}
+
+.cy-work-memory-head {
+  align-items: center;
+}
+
+.cy-work-panel h3.cy-work-memory-kind {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 8.5px;
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+}
+
+.cy-work-panel h3.cy-work-memory-kind[data-kind="decision"] {
+  background: var(--tone-active-soft);
+  border-color: color-mix(in srgb, var(--tone-active) 34%, transparent);
+  color: var(--tone-active);
+}
+
+.cy-work-panel h3.cy-work-memory-kind[data-kind="procedure"] {
+  background: var(--tone-done-soft);
+  border-color: var(--brand-mint-border);
+  color: var(--tone-done);
+}
+
+.cy-work-panel h3.cy-work-memory-kind[data-kind="adjustment"] {
+  background: var(--tone-warn-soft);
+  border-color: color-mix(in srgb, var(--tone-warn) 34%, transparent);
+  color: var(--tone-warn);
+}
+
+.cy-work-scope-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 170px;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-work-scope-pill[data-scope="chat"] {
+  background: var(--tone-active-soft);
+  border-color: color-mix(in srgb, var(--tone-active) 28%, transparent);
+  color: var(--tone-active);
+}
+
+.cy-work-scope-pill[data-scope="global"] {
+  background: var(--brand-mint-dim);
+  border-color: var(--brand-mint-border);
+  color: var(--brand-mint);
+}
+
+.cy-work-memory-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.cy-work-expiry-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-muted);
+}
+
+.cy-work-expiry-pill.is-expired {
+  background: var(--tone-warn-soft);
+  border-color: color-mix(in srgb, var(--tone-warn) 34%, transparent);
+  color: var(--tone-warn);
+  font-weight: 600;
 }
 
 .cy-work-status {

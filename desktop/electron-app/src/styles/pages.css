@@ -560,6 +560,7 @@
 .cy-btn-mint:hover:not(:disabled) {
   filter: brightness(1.06);
   border-color: transparent;
+  transform: translateY(-1px);
   box-shadow: var(--shadow-glow-mint);
 }
 

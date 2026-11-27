@@ -131,7 +131,11 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
             .to_string()
             .contains("authorization_required")
     );
-    assert!(array(&back.get("/extensions").await?["plugins"]).is_empty());
+    assert!(
+        array(&back.get("/extensions").await?["plugins"])
+            .iter()
+            .all(|plugin| plugin["format"] == "builtin")
+    );
     let mcp_file = portable.join("mcp.json");
     let mcp = back
         .post(

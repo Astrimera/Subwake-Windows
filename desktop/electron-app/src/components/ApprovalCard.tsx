@@ -60,7 +60,10 @@ function formatV1Arguments(args: unknown): string {
   }
 }
 
-function buildV1PermissionView(detail: V1ApprovalDetail): {
+function buildV1PermissionView(
+  detail: V1ApprovalDetail,
+  locale: string
+): {
   tool: string;
   action: string;
   summary: string;
@@ -75,14 +78,32 @@ function buildV1PermissionView(detail: V1ApprovalDetail): {
   const command = typeof detail.command === "string" ? detail.command.trim() : "";
   const path = typeof detail.path === "string" ? detail.path.trim() : "";
   const argsText = formatV1Arguments(detail.arguments);
-  const mcpLabel = detail.mcp
-    ? `${detail.mcp.server_name} · ${detail.mcp.tool_name}`
-    : null;
+  let mcpLabel: string | null = null;
+  if (detail.mcp) {
+    const mcpExtra = detail.mcp as Record<string, unknown>;
+    if (detail.mcp.server_id === "computer-use-ultra") {
+      const zh = locale === "zh-CN";
+      const sess =
+        mcpExtra.session === "background"
+          ? zh
+            ? "后台零焦点"
+            : "Zero-focus BG"
+          : mcpExtra.session === "foreground"
+            ? zh
+              ? "前台辅助"
+              : "Foreground"
+            : "";
+      const act = typeof mcpExtra.action === "string" ? mcpExtra.action : detail.mcp.tool_name;
+      mcpLabel = [detail.mcp.server_name, sess, act].filter(Boolean).join(" · ");
+    } else {
+      mcpLabel = `${detail.mcp.server_name} · ${detail.mcp.tool_name}`;
+    }
+  }
   return { tool, action, summary, command, path, argsText, mcpLabel };
 }
 
 export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const v1Detail = request.detail;
   const isV1 = Boolean(v1Detail);
   const isV1Question = Boolean(v1Detail && v1Detail.kind === "question");
@@ -192,8 +213,8 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
   };
 
   const v1Perm = useMemo(
-    () => (isV1 && !isV1Question && v1Detail ? buildV1PermissionView(v1Detail) : null),
-    [isV1, isV1Question, v1Detail]
+    () => (isV1 && !isV1Question && v1Detail ? buildV1PermissionView(v1Detail, locale) : null),
+    [isV1, isV1Question, v1Detail, locale]
   );
 
   const legacyDetail = useMemo(

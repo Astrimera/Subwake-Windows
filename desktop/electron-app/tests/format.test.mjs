@@ -28,6 +28,7 @@ const zhMod = await loadTsModule("src/i18n/zh-CN.ts");
 const enMod = await loadTsModule("src/i18n/en-US.ts");
 const v1Adapters = await loadTsModule("src/lib/v1Adapters.ts");
 const v1Delegation = await loadTsModule("src/lib/v1Delegation.ts");
+const prismSettingsMod = await loadTsModule("src/lib/prismSettings.ts");
 
 it("prefers the live chat owner and leaves an awaiting supervisor out of steer routing", () => {
   const waiting = { id: "waiting", seq: 4, state: "waiting_workers", awaiting_reports: true };
@@ -1462,5 +1463,175 @@ describe("groupCodexThreads", () => {
     assert.deepEqual(byEmptyLabel.recent, []);
     assert.deepEqual(byEmptyLabel.projects.map((g) => g.projectId), ["proj-empty"]);
     assert.deepEqual(byEmptyLabel.projects[0].threads, []);
+  });
+});
+
+describe("sent message visibility & monotonic timeline sync", () => {
+  it("keeps an applied input visible even if messages fetch has not materialized message_seq yet", () => {
+    const messages = [
+      {
+        seq: 10,
+        chat_id: "c1",
+        run_id: "r1",
+        item: { type: "assistant", text: "Earlier reply", calls: [] },
+        created_at: 1000,
+      },
+    ];
+    const inputs = [
+      {
+        seq: 5,
+        run_id: "r2",
+        request_id: "req-missing-msg",
+        item: { type: "user", text: "Just sent this", files: [] },
+        user_authored: true,
+        state: "applied",
+        message_seq: 11,
+        created_at: 2000,
+      },
+    ];
+
+    const beforeCatchup = v1Adapters.buildV1ConversationMessages({
+      chatId: "c1",
+      messages,
+      inputs,
+      filesById: new Map(),
+    });
+    assert.equal(beforeCatchup.length, 2);
+    assert.equal(beforeCatchup[1].role, "user");
+    assert.equal(beforeCatchup[1].text, "Just sent this");
+    assert.equal(beforeCatchup[1].request_id, "req-missing-msg");
+    assert.equal(beforeCatchup[1].id, "msg:11");
+
+    // Once messages catches up with seq 11, it deduplicates to a single entry
+    const afterCatchup = v1Adapters.buildV1ConversationMessages({
+      chatId: "c1",
+      messages: [
+        ...messages,
+        {
+          seq: 11,
+          chat_id: "c1",
+          run_id: "r2",
+          item: { type: "user", text: "Just sent this", files: [] },
+          created_at: 2001,
+        },
+      ],
+      inputs,
+      filesById: new Map(),
+    });
+    assert.equal(afterCatchup.length, 2);
+    assert.equal(afterCatchup[1].id, "msg:11");
+    assert.equal(afterCatchup[1].request_id, "req-missing-msg");
+  });
+
+  it("renders optimistic user messages immediately and deduplicates once confirmed", () => {
+    const optimistic = [
+      {
+        request_id: "req-opt-1",
+        chat_id: "c1",
+        text: "Hello live",
+        created_at: 3000,
+      },
+    ];
+
+    const immediate = v1Adapters.buildV1ConversationMessages({
+      chatId: "c1",
+      messages: [],
+      inputs: [],
+      optimisticMessages: optimistic,
+      filesById: new Map(),
+    });
+    assert.equal(immediate.length, 1);
+    assert.equal(immediate[0].id, "opt:req-opt-1");
+    assert.equal(immediate[0].text, "Hello live");
+
+    const withReceipt = v1Adapters.buildV1ConversationMessages({
+      chatId: "c1",
+      messages: [],
+      inputs: [
+        {
+          seq: 1,
+          run_id: "r1",
+          request_id: "req-opt-1",
+          item: { type: "user", text: "Hello live", files: [] },
+          user_authored: true,
+          state: "pending",
+          message_seq: null,
+          created_at: 3010,
+        },
+      ],
+      optimisticMessages: optimistic,
+      filesById: new Map(),
+    });
+    assert.equal(withReceipt.length, 1);
+    assert.equal(withReceipt[0].id, "input:1");
+  });
+
+  it("prevents stale out-of-order message/input responses from wiping newer sent entries", () => {
+    const newerMessages = [
+      { seq: 1, chat_id: "c1", run_id: "r1", item: { type: "user", text: "A", files: [] }, created_at: 100 },
+      { seq: 2, chat_id: "c1", run_id: "r2", item: { type: "user", text: "B", files: [] }, created_at: 200 },
+    ];
+    const staleMessages = [newerMessages[0]];
+    const mergedMessages = v1Adapters.mergeV1MessagesMonotonic(newerMessages, staleMessages);
+    assert.deepEqual(mergedMessages.map((m) => m.seq), [1, 2]);
+
+    const newerInputs = [
+      { seq: 1, run_id: "r1", request_id: "req1", item: { type: "user", text: "A", files: [] }, user_authored: true, state: "applied", message_seq: 1, created_at: 100 },
+      { seq: 2, run_id: "r2", request_id: "req2", item: { type: "user", text: "B", files: [] }, user_authored: true, state: "pending", message_seq: null, created_at: 200 },
+    ];
+    const staleInputs = [
+      { ...newerInputs[0], state: "pending", message_seq: null },
+    ];
+    const mergedInputs = v1Adapters.mergeV1InputsMonotonic(newerInputs, staleInputs);
+    assert.deepEqual(mergedInputs.map((i) => i.seq), [1, 2]);
+    assert.equal(mergedInputs[0].message_seq, 1);
+    assert.equal(mergedInputs[0].state, "applied");
+  });
+});
+
+describe("prism background customization settings", () => {
+  it("uses unified Prism defaults with fluid style, dark tone, and gentle low motion/interaction values", () => {
+    const defaults = prismSettingsMod.DEFAULT_PRISM_SETTINGS;
+    assert.equal(defaults.tone, "dark");
+    assert.equal(defaults.effectStyle, "fluid");
+    for (const tone of ["dark", "light"]) {
+      const cfg = defaults[tone];
+      assert.ok(cfg.flowSpeed > 0 && cfg.flowSpeed <= 30, `${tone} flowSpeed should default low`);
+      assert.ok(cfg.mouseStrength > 0 && cfg.mouseStrength <= 25, `${tone} mouseStrength should default low`);
+      assert.equal(cfg.colors.length, 4);
+      assert.ok(prismSettingsMod.isDefaultPrismToneConfig(cfg, tone));
+      assert.ok(prismSettingsMod.matchingPrismPresetId(cfg.colors, tone));
+    }
+  });
+
+  it("sanitizes out-of-range values, malformed colors, and migrates legacy prism-light storage cleanly", () => {
+    const cleaned = prismSettingsMod.sanitizePrismSettings(
+      {
+        effectStyle: "glow",
+        prism: {
+          flowSpeed: 180,
+          mouseStrength: -10,
+          colors: ["#abc", "not-a-color", "#112233", ""],
+        },
+        "prism-light": {
+          flowSpeed: "bad",
+          mouseStrength: 45.6,
+          colors: ["#ff00aa"],
+        },
+      },
+      "prism-light"
+    );
+    assert.equal(cleaned.tone, "light");
+    assert.equal(cleaned.effectStyle, "glow");
+    assert.equal(cleaned.dark.flowSpeed, 100);
+    assert.equal(cleaned.dark.mouseStrength, 0);
+    assert.equal(cleaned.dark.colors[0], "#aabbcc");
+    assert.equal(cleaned.dark.colors[1], prismSettingsMod.DEFAULT_PRISM_SETTINGS.dark.colors[1]);
+    assert.equal(cleaned.dark.colors[2], "#112233");
+    assert.equal(cleaned.light.flowSpeed, prismSettingsMod.DEFAULT_PRISM_SETTINGS.light.flowSpeed);
+    assert.equal(cleaned.light.mouseStrength, 46);
+    assert.equal(cleaned.light.colors[0], "#ff00aa");
+    assert.deepEqual(prismSettingsMod.hexToRgb255("#ff00aa"), [255, 0, 170]);
+    assert.equal(prismSettingsMod.getActivePrismToneConfig(cleaned), cleaned.light);
   });
 });

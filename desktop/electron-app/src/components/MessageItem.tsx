@@ -60,6 +60,7 @@ export interface MessageItemProps {
   message: CoordinatorMessage;
   sessionId: string;
   isStreaming?: boolean;
+  enterAnimation?: "send" | "receive" | null;
   workspacePath?: string;
   onQuote?: (text: string) => void;
   searchHighlight?: boolean;
@@ -140,7 +141,7 @@ function MessageActionBar({
         title={copyTitle}
         aria-label={copyTitle}
       >
-        {copied ? <IconCheck size={12} /> : <IconCopy size={12} />}
+        {copied ? <IconCheck size={12} className="cy-icon-pop" /> : <IconCopy size={12} />}
       </button>
       {onQuote ? (
         <button
@@ -161,6 +162,7 @@ export const MessageItem = React.memo(function MessageItem({
   message,
   sessionId,
   isStreaming = false,
+  enterAnimation = null,
   workspacePath,
   onQuote,
   searchHighlight = false,
@@ -186,6 +188,7 @@ export const MessageItem = React.memo(function MessageItem({
       <article
         className={cn(
           "cy-msg-row cy-msg-user",
+          enterAnimation === "send" && "cy-msg-enter-send",
           searchHighlight && "is-search-match",
           searchActive && "is-search-active"
         )}
@@ -233,6 +236,8 @@ export const MessageItem = React.memo(function MessageItem({
     <article
       className={cn(
         "cy-msg-row cy-msg-assistant",
+        enterAnimation === "receive" && "cy-msg-enter-receive",
+        streamingActive && "is-streaming",
         searchHighlight && "is-search-match",
         searchActive && "is-search-active"
       )}
@@ -245,7 +250,7 @@ export const MessageItem = React.memo(function MessageItem({
       </div>
       <div className="cy-msg-assistant-col">
         {displayText || hasAttachments || streamingActive ? (
-          <div className="cy-msg-assistant-bubble">
+          <div className={cn("cy-msg-assistant-bubble", streamingActive && "is-streaming")}>
             {displayText ? (
               <MarkdownContent
                 content={displayText}
@@ -293,6 +298,7 @@ export interface ProcessGroupItemProps {
   sessionId: string;
   blockId?: string;
   isStreaming?: boolean;
+  isNew?: boolean;
   workspacePath?: string;
   searchHighlight?: boolean;
   searchActive?: boolean;
@@ -307,6 +313,7 @@ export const ProcessGroupItem = React.memo(function ProcessGroupItem({
   sessionId,
   blockId,
   isStreaming = false,
+  isNew = false,
   workspacePath,
   searchHighlight = false,
   searchActive = false,
@@ -315,22 +322,30 @@ export const ProcessGroupItem = React.memo(function ProcessGroupItem({
   onError,
 }: ProcessGroupItemProps) {
   const { t } = useI18n();
+  const [open, setOpen] = useState(false);
   const title =
     summary && summary.trim()
       ? summary.trim()
       : t("chat.processSummaryFallback", { count: messages.length });
 
   return (
-    <details
+    <div
       className={cn(
         "cy-process-group",
         isStreaming && "is-streaming",
+        isNew && "cy-process-enter",
         searchHighlight && "is-search-match",
         searchActive && "is-search-active"
       )}
+      data-open={open ? "true" : "false"}
       data-block-id={blockId}
     >
-      <summary className="cy-process-summary">
+      <button
+        type="button"
+        className="cy-process-summary"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
         <IconChevronRight size={13} className="cy-process-chevron" />
         <IconActivity size={13} className="cy-process-icon" />
         <span className="cy-process-title" title={title}>
@@ -351,52 +366,60 @@ export const ProcessGroupItem = React.memo(function ProcessGroupItem({
         {messages.length > 1 ? (
           <span className="cy-process-count cy-tabular">{messages.length}</span>
         ) : null}
-      </summary>
-      <div className="cy-process-body">
-        {messages.map((item) => {
-          const text = messageDisplayText(item.text || "");
-          const hasAttachments = Boolean(item.attachments && item.attachments.length > 0);
-          return (
-            <div
-              key={item.id}
-              className={cn(
-                "cy-process-step",
-                item.role === "progress" ? "is-progress" : "is-commentary"
-              )}
-            >
-              <span className="cy-process-step-dot" aria-hidden="true" />
-              <div className="cy-process-step-content">
-                {item.role === "progress" ? (
-                  <div className="cy-process-step-line">
-                    <span className="cy-process-step-text">{text || item.text}</span>
+      </button>
+      <div
+        className="cy-accordion-body"
+        data-open={open ? "true" : "false"}
+        aria-hidden={!open}
+      >
+        <div className="cy-accordion-inner">
+          <div className="cy-process-body">
+            {messages.map((item) => {
+              const text = messageDisplayText(item.text || "");
+              const hasAttachments = Boolean(item.attachments && item.attachments.length > 0);
+              return (
+                <div
+                  key={item.id}
+                  className={cn(
+                    "cy-process-step",
+                    item.role === "progress" ? "is-progress" : "is-commentary"
+                  )}
+                >
+                  <span className="cy-process-step-dot" aria-hidden="true" />
+                  <div className="cy-process-step-content">
+                    {item.role === "progress" ? (
+                      <div className="cy-process-step-line">
+                        <span className="cy-process-step-text">{text || item.text}</span>
+                      </div>
+                    ) : (
+                      <>
+                        {text ? (
+                          <MarkdownContent
+                            content={text}
+                            className="cy-md-compact"
+                            workspacePath={workspacePath}
+                          />
+                        ) : null}
+                        {hasAttachments ? (
+                          <MediaAttachments
+                            sessionId={sessionId}
+                            messageId={item.id}
+                            attachments={item.attachments!}
+                            onOpenSvg={onOpenSvg}
+                            onOpenImageLightbox={onOpenImageLightbox}
+                            onError={onError}
+                          />
+                        ) : null}
+                      </>
+                    )}
                   </div>
-                ) : (
-                  <>
-                    {text ? (
-                      <MarkdownContent
-                        content={text}
-                        className="cy-md-compact"
-                        workspacePath={workspacePath}
-                      />
-                    ) : null}
-                    {hasAttachments ? (
-                      <MediaAttachments
-                        sessionId={sessionId}
-                        messageId={item.id}
-                        attachments={item.attachments!}
-                        onOpenSvg={onOpenSvg}
-                        onOpenImageLightbox={onOpenImageLightbox}
-                        onError={onError}
-                      />
-                    ) : null}
-                  </>
-                )}
-              </div>
-            </div>
-          );
-        })}
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </div>
-    </details>
+    </div>
   );
 });
 

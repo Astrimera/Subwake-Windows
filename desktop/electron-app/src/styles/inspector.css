@@ -408,6 +408,10 @@ button.cy-git-branch-chip:active {
   padding: 14px;
 }
 
+.cy-inspector-tab-stage {
+  animation: cy-panel-tab-in 190ms var(--ease-out-expo);
+}
+
 /* Shared Empty State */
 .cy-inspector-empty {
   display: flex;
@@ -669,9 +673,11 @@ button.cy-git-branch-chip:active {
   border-radius: 11px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
+  animation: cy-card-in 240ms var(--ease-out-expo) both;
   transition: border-color var(--dur-fast) var(--ease-smooth),
     box-shadow var(--dur-fast) var(--ease-smooth),
-    background var(--dur-fast) var(--ease-smooth);
+    background var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-out-expo);
 }
 
 .cy-task-card::before {
@@ -688,6 +694,9 @@ button.cy-git-branch-chip:active {
 .cy-task-card[data-tone="active"] {
   --card-tone: var(--tone-active);
 }
+.cy-task-card[data-tone="active"]::before {
+  animation: cy-bar-pulse 2s ease-in-out infinite;
+}
 .cy-task-card[data-tone="done"] {
   --card-tone: var(--tone-done);
 }
@@ -703,6 +712,10 @@ button.cy-git-branch-chip:active {
 
 .cy-task-card:hover {
   border-color: var(--border-subtle);
+  box-shadow: var(--shadow-xs);
+}
+.cy-task-card[data-open="false"]:hover {
+  transform: translateY(-1px);
 }
 
 .cy-task-card[data-open="true"] {
@@ -710,19 +723,56 @@ button.cy-git-branch-chip:active {
   box-shadow: var(--shadow-xs);
 }
 
+.cy-task-trigger-row {
+  display: flex;
+  align-items: flex-start;
+  min-width: 0;
+  transition: background var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-task-trigger-row:hover {
+  background: var(--bg-surface-hover);
+}
+
 .cy-task-trigger {
   display: flex;
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
-  width: 100%;
-  padding: 10px 11px 10px 14px;
+  flex: 1;
+  min-width: 0;
+  padding: 10px 10px 10px 14px;
   text-align: left;
-  transition: background var(--dur-fast) var(--ease-smooth);
 }
 
-.cy-task-trigger:hover {
-  background: var(--bg-surface-hover);
+.cy-task-quick-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin: 7px 8px 0 0;
+  border-radius: 7px;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.cy-task-quick-open:hover {
+  background: var(--bg-surface-active);
+  color: var(--fg-primary);
+}
+.cy-task-quick-open svg {
+  transition: transform var(--dur-fast) var(--ease-spring);
+}
+.cy-task-quick-open:hover svg {
+  transform: translate(1px, -1px);
+}
+
+.cy-task-quick-open:active {
+  transform: scale(0.93);
 }
 
 .cy-task-head {
@@ -1023,12 +1073,18 @@ button.cy-git-branch-chip:active {
   border-radius: 11px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
+  animation: cy-card-in 240ms var(--ease-out-expo) both;
   transition: border-color var(--dur-fast) var(--ease-smooth),
-    box-shadow var(--dur-fast) var(--ease-smooth);
+    box-shadow var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-out-expo);
 }
 
 .cy-agent-card:hover {
   border-color: var(--border-subtle);
+  box-shadow: var(--shadow-xs);
+}
+.cy-agent-card[data-open="false"]:hover {
+  transform: translateY(-1px);
 }
 
 .cy-agent-card[data-open="true"] {
@@ -1036,18 +1092,74 @@ button.cy-git-branch-chip:active {
   box-shadow: var(--shadow-xs);
 }
 
+.cy-agent-trigger-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  transition: background var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-agent-trigger-row:hover {
+  background: var(--bg-surface-hover);
+}
+
 .cy-agent-trigger {
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 100%;
-  padding: 10px 11px;
+  flex: 1;
+  min-width: 0;
+  padding: 10px 10px 10px 11px;
   text-align: left;
-  transition: background var(--dur-fast) var(--ease-smooth);
 }
 
-.cy-agent-trigger:hover {
-  background: var(--bg-surface-hover);
+.cy-agent-quick-open {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  margin-right: 8px;
+  border-radius: 7px;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+  transition: width var(--dur-fast) var(--ease-out-expo),
+    margin-right var(--dur-fast) var(--ease-out-expo),
+    opacity var(--dur-fast) var(--ease-smooth),
+    background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.cy-agent-quick-open.is-hover-reveal {
+  width: 0;
+  margin-right: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.cy-agent-card:hover .cy-agent-quick-open.is-hover-reveal,
+.cy-agent-card:focus-within .cy-agent-quick-open.is-hover-reveal {
+  width: 26px;
+  margin-right: 8px;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.cy-agent-quick-open:hover {
+  background: var(--bg-surface-active);
+  color: var(--fg-primary);
+}
+.cy-agent-quick-open svg {
+  transition: transform var(--dur-fast) var(--ease-spring);
+}
+.cy-agent-quick-open:hover svg {
+  transform: translate(1px, -1px);
+}
+
+.cy-agent-quick-open:active {
+  transform: scale(0.93);
 }
 
 .cy-agent-title-block {

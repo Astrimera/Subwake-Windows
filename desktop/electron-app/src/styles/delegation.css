@@ -49,6 +49,7 @@
   background: var(--bg-surface);
   box-shadow: var(--shadow-xs);
   overflow: hidden;
+  animation: cy-card-in 280ms var(--ease-out-expo) both;
   transition: border-color var(--dur-fast) var(--ease-smooth),
     box-shadow var(--dur-fast) var(--ease-smooth);
 }
@@ -62,9 +63,56 @@
   border-color: rgba(245, 176, 65, 0.48);
 }
 
-.cy-delegated-approval[open] {
+.cy-delegated-approval[open],
+.cy-delegated-approval[data-open="true"] {
   border-color: rgba(245, 176, 65, 0.45);
   box-shadow: var(--shadow-sm);
+}
+
+.cy-delegated-approval-head {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  min-height: 40px;
+  padding-inline-end: 10px;
+  gap: 6px;
+  background: linear-gradient(
+    90deg,
+    var(--tone-warn-soft) 0%,
+    transparent 65%
+  );
+  transition: background var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-delegated-approval-head:hover {
+  background: linear-gradient(
+    90deg,
+    var(--tone-warn-soft) 0%,
+    var(--bg-surface-hover) 80%
+  );
+}
+
+.cy-delegated-approval-toggle {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 6px 8px 13px;
+  font-size: 13px;
+  color: var(--fg-secondary);
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+}
+
+.cy-delegated-approval-toggle > svg {
+  flex: none;
+}
+
+.cy-delegated-approval-toggle > svg:first-child {
+  color: var(--tone-warn);
 }
 
 .cy-delegated-approval > summary,
@@ -116,6 +164,7 @@
 
 .cy-delegated-approval-title {
   min-width: 0;
+  flex: 1;
   overflow: hidden;
   color: var(--fg-primary);
   font-weight: 550;
@@ -123,18 +172,49 @@
   white-space: nowrap;
 }
 
+.cy-delegated-approval-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  font-weight: 520;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+.cy-delegated-approval-jump:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--fg-primary);
+}
+
 .cy-disclosure-chevron {
-  margin-inline-start: auto;
+  margin-inline-start: 2px;
   color: var(--fg-muted);
   transition: transform 160ms var(--ease-out-expo);
 }
 
-details[open] > summary .cy-disclosure-chevron {
+details[open] > summary .cy-disclosure-chevron,
+.cy-delegated-approval[data-open="true"] .cy-disclosure-chevron {
   transform: rotate(180deg);
 }
 
-.cy-delegated-approval > .cy-approval-card {
-  margin: 6px 10px 10px;
+.cy-delegated-approval > .cy-approval-card,
+.cy-delegated-approval-body {
+  padding: 6px 10px 10px;
+}
+
+.cy-delegated-approval-body > .cy-approval-card {
+  margin: 0;
+  animation: none;
 }
 
 /* Task Delegation Reports Accordion inside TaskArchitecture */

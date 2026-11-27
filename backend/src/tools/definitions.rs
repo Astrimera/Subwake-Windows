@@ -26,6 +26,18 @@ pub fn project_registration() -> [Definition; 2] {
     ]
 }
 
+pub fn long_term_memory() -> Definition {
+    def(
+        "long_term_memory",
+        "Remember durable facts (key, kind, text), recall memories (query, optional project_id or limit), or forget a memory (id). Reuse the same key when updating an entry. Coordinator defaults to global, project manager to project, and a manager without a project to its chat.",
+        json!({"action":{"enum":["remember","recall","forget"]},"key":{"type":"string"},
+            "kind":{"enum":["preference","decision","procedure"]},"text":{"type":"string"},
+            "scope":{"enum":["global","project","chat"]},"query":{"type":"string"},
+            "project_id":{"type":"string"},"limit":{"type":"integer"},"id":{"type":"string"}}),
+        &["action"],
+    )
+}
+
 pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     let string = json!({"type":"string"});
     let optional_string = json!({"type":["string","null"]});
@@ -66,19 +78,19 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "delegate_task",
-            "Asynchronously assign an existing manager or worker by chat ID. Managers can assign their own workers. Omit the target to start a new worker. Reports wake you automatically.",
+            "Assign work asynchronously. For project work, the coordinator sets project_id and CodeY routes it to that project's single manager. A manager can assign its own workers. Reports wake you automatically.",
             task.clone(),
             &["title", "brief"],
         ),
         def(
             "spawn_agent",
-            "Start a hands-on worker with a separate chat. Include the goal, constraints, and evidence required. The worker reports back automatically.",
+            "As a project manager, start a hands-on worker for an independent job. The coordinator uses this tool for work without a project. Include the goal, constraints and required evidence.",
             task.clone(),
             &["title", "brief"],
         ),
         def(
             "start_manager",
-            "Start a new CodeY manager chat for a project or workstream. It will organize workers and report progress and results to you.",
+            "Assign a CodeY manager. Supply project_id to use the project's existing manager or create it on first use. The manager organizes workers and reports back.",
             task,
             &["title", "brief"],
         ),

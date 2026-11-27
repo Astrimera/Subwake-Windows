@@ -52,6 +52,16 @@ import {
 } from "../../lib/v1Adapters";
 import { basename, cn, formatBytes, normalizePath } from "../../lib/format";
 import {
+  getActivePrismToneConfig,
+  isDefaultPrismToneConfig,
+  matchingPrismPresetId,
+  PRISM_COLOR_PRESETS,
+  type PrismEffectStyle,
+  type PrismSettings,
+  type PrismTone,
+  type PrismToneConfig,
+} from "../../lib/prismSettings";
+import {
   IconActivity,
   IconAlert,
   IconArrowDown,
@@ -105,6 +115,14 @@ import "../../styles/settings.css";
 export interface SettingsPageProps {
   themePref: ThemePreference;
   onChangeTheme: (theme: ThemePreference) => void;
+  prismSettings?: PrismSettings;
+  onUpdatePrismSettings?: (patch: {
+    tone?: PrismTone;
+    effectStyle?: PrismEffectStyle;
+    toneConfig?: Partial<PrismToneConfig>;
+  }) => void;
+  onResetPrismSettings?: () => void;
+  requestedSection?: { section: SettingsSectionId; nonce: number } | null;
   uiScale?: UiScale;
   onChangeUiScale?: (scale: UiScale) => void;
   chatDensity?: ChatDensity;
@@ -640,6 +658,10 @@ function handleRadioKeyDown<T extends string>(
 export function SettingsPage({
   themePref,
   onChangeTheme,
+  prismSettings,
+  onUpdatePrismSettings,
+  onResetPrismSettings,
+  requestedSection = null,
   uiScale,
   onChangeUiScale,
   chatDensity,
@@ -670,6 +692,15 @@ export function SettingsPage({
   );
 
   const [section, setSection] = useState<SettingsSectionId>("models");
+  const lastRequestedSectionNonceRef = useRef<number | null>(null);
+  const [prismStudioExpanded, setPrismStudioExpanded] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (!requestedSection) return;
+    if (lastRequestedSectionNonceRef.current === requestedSection.nonce) return;
+    lastRequestedSectionNonceRef.current = requestedSection.nonce;
+    setSection(requestedSection.section);
+  }, [requestedSection]);
 
   // Account & Usage state
   const [accountInfo, setAccountInfo] = useState<NativeAccountInfo | null>(null);
@@ -4960,12 +4991,16 @@ export function SettingsPage({
       {
         value: "prism",
         label: t("app.themePrism"),
-        icon: <IconSparkles size={13} className="cy-prism-accent-icon" />,
-      },
-      {
-        value: "prism-light",
-        label: t("app.themePrismLight"),
-        icon: <IconSparkles size={13} className="cy-prism-light-accent-icon" />,
+        icon: (
+          <IconSparkles
+            size={13}
+            className={
+              prismSettings?.tone === "light"
+                ? "cy-prism-light-accent-icon"
+                : "cy-prism-accent-icon"
+            }
+          />
+        ),
       },
       {
         value: "system",
@@ -5073,10 +5108,10 @@ export function SettingsPage({
                         opt.value === "dark"
                           ? "cy-theme-preview-dark"
                           : opt.value === "prism"
-                            ? "cy-theme-preview-prism"
-                            : opt.value === "prism-light"
+                            ? prismSettings?.tone === "light"
                               ? "cy-theme-preview-prism-light"
-                              : "cy-theme-preview-light"
+                              : "cy-theme-preview-prism"
+                            : "cy-theme-preview-light"
                       )}
                     >
                       <div className="cy-theme-preview-sidebar">
@@ -5107,6 +5142,336 @@ export function SettingsPage({
               );
             })}
           </div>
+
+          {prismSettings && onUpdatePrismSettings && (() => {
+            const isPrismActive = themePref === "prism";
+            const showStudio = isPrismActive || prismStudioExpanded;
+            const tone = prismSettings.tone;
+            const effectStyle = prismSettings.effectStyle;
+            const cfg = getActivePrismToneConfig(prismSettings);
+            const presets = PRISM_COLOR_PRESETS[tone];
+            const activePresetId = matchingPrismPresetId(cfg.colors, tone);
+            const isDefault = isDefaultPrismToneConfig(cfg, tone);
+
+            if (!showStudio) {
+              return (
+                <div className="cy-prism-studio-collapsed">
+                  <button
+                    type="button"
+                    className="cy-prism-studio-expand-btn"
+                    onClick={() => {
+                      setPrismStudioExpanded(true);
+                      onChangeTheme("prism");
+                    }}
+                  >
+                    <IconSparkles size={13} className="cy-prism-accent-icon" />
+                    <span>{t("settings.prismStudioExpand")}</span>
+                    <IconChevronRight size={13} />
+                  </button>
+                </div>
+              );
+            }
+
+            return (
+              <div
+                className="cy-prism-studio"
+                data-prism-tone={tone}
+                data-prism-effect={effectStyle}
+              >
+                <div className="cy-prism-studio-head">
+                  <div className="cy-prism-studio-title-wrap">
+                    <span className="cy-prism-studio-title">
+                      <IconSparkles
+                        size={14}
+                        className={
+                          tone === "light"
+                            ? "cy-prism-light-accent-icon"
+                            : "cy-prism-accent-icon"
+                        }
+                      />
+                      <span>{t("settings.prismStudioTitle")}</span>
+                    </span>
+                    <span className="cy-prism-studio-desc">
+                      {t("settings.prismStudioDesc")}
+                    </span>
+                  </div>
+                  <div className="cy-prism-studio-head-actions">
+                    {onResetPrismSettings && (
+                      <button
+                        type="button"
+                        className="cy-btn cy-btn-ghost cy-btn-sm"
+                        disabled={isDefault}
+                        onClick={() => onResetPrismSettings()}
+                        title={t("settings.prismReset")}
+                      >
+                        <IconRefresh size={12} />
+                        <span>{t("settings.prismReset")}</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* 1. Background Effect Style (Fluid vs Pure Dynamic Glow) & 2. Appearance Tone (Dark vs Light) */}
+                <div className="cy-prism-studio-modes">
+                  <div className="cy-prism-mode-card">
+                    <div className="cy-prism-mode-meta">
+                      <div className="cy-prism-slider-label">
+                        {t("settings.prismEffectLabel")}
+                      </div>
+                      <div className="cy-prism-slider-hint">
+                        {t("settings.prismEffectDesc")}
+                      </div>
+                    </div>
+                    <div
+                      className="cy-settings-segmented cy-prism-mode-tabs"
+                      role="radiogroup"
+                      aria-label={t("settings.prismEffectLabel")}
+                    >
+                      {(["fluid", "glow"] as const).map((style) => {
+                        const active = effectStyle === style;
+                        return (
+                          <button
+                            key={style}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={cn("cy-settings-seg-btn", active && "is-active")}
+                            onClick={() => {
+                              if (!isPrismActive) onChangeTheme("prism");
+                              onUpdatePrismSettings({ effectStyle: style });
+                            }}
+                          >
+                            {style === "fluid"
+                              ? t("settings.prismEffectFluid")
+                              : t("settings.prismEffectGlow")}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="cy-prism-mode-card">
+                    <div className="cy-prism-mode-meta">
+                      <div className="cy-prism-slider-label">
+                        {t("settings.prismToneLabel")}
+                      </div>
+                      <div className="cy-prism-slider-hint">
+                        {t("settings.prismToneDesc")}
+                      </div>
+                    </div>
+                    <div
+                      className="cy-settings-segmented cy-prism-mode-tabs"
+                      role="radiogroup"
+                      aria-label={t("settings.prismToneLabel")}
+                    >
+                      {(["dark", "light"] as const).map((nextTone) => {
+                        const active = tone === nextTone;
+                        return (
+                          <button
+                            key={nextTone}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={cn("cy-settings-seg-btn", active && "is-active")}
+                            onClick={() => {
+                              if (!isPrismActive) onChangeTheme("prism");
+                              onUpdatePrismSettings({ tone: nextTone });
+                            }}
+                          >
+                            {nextTone === "dark" ? (
+                              <IconMoon size={12} />
+                            ) : (
+                              <IconSun size={12} />
+                            )}
+                            <span>
+                              {nextTone === "dark"
+                                ? t("settings.prismToneDark")
+                                : t("settings.prismToneLight")}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 3. Flow Speed & Mouse Interaction Strength */}
+                <div className="cy-prism-studio-sliders">
+                  <div className="cy-prism-slider-card">
+                    <div className="cy-prism-slider-top">
+                      <div>
+                        <div className="cy-prism-slider-label">
+                          {t("settings.prismFlowSpeed")}
+                        </div>
+                        <div className="cy-prism-slider-hint">
+                          {t("settings.prismFlowSpeedDesc")}
+                        </div>
+                      </div>
+                      <span className="cy-prism-slider-value cy-tabular">
+                        {cfg.flowSpeed === 0
+                          ? t("settings.prismFlowPaused")
+                          : `${cfg.flowSpeed}%`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={cfg.flowSpeed}
+                      className="cy-prism-range"
+                      style={{ "--range-pct": `${cfg.flowSpeed}%` } as React.CSSProperties}
+                      aria-label={t("settings.prismFlowSpeed")}
+                      onChange={(e) =>
+                        onUpdatePrismSettings({
+                          toneConfig: { flowSpeed: Number(e.target.value) },
+                        })
+                      }
+                    />
+                  </div>
+
+                  <div className="cy-prism-slider-card">
+                    <div className="cy-prism-slider-top">
+                      <div>
+                        <div className="cy-prism-slider-label">
+                          {t("settings.prismMouseStrength")}
+                        </div>
+                        <div className="cy-prism-slider-hint">
+                          {t("settings.prismMouseStrengthDesc")}
+                        </div>
+                      </div>
+                      <span className="cy-prism-slider-value cy-tabular">
+                        {cfg.mouseStrength === 0
+                          ? t("settings.prismMouseOff")
+                          : `${cfg.mouseStrength}%`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={cfg.mouseStrength}
+                      className="cy-prism-range"
+                      style={{ "--range-pct": `${cfg.mouseStrength}%` } as React.CSSProperties}
+                      aria-label={t("settings.prismMouseStrength")}
+                      onChange={(e) =>
+                        onUpdatePrismSettings({
+                          toneConfig: { mouseStrength: Number(e.target.value) },
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+
+                {/* 4. Liquid / Glow Colors & Presets */}
+                <div className="cy-prism-colors-block">
+                  <div className="cy-prism-colors-head">
+                    <span className="cy-prism-slider-label">
+                      {effectStyle === "glow"
+                        ? t("settings.prismGlowColorsLabel")
+                        : t("settings.prismColorsLabel")}
+                    </span>
+                    <span className="cy-prism-slider-hint">
+                      {t("settings.prismColorsDesc")}
+                    </span>
+                  </div>
+
+                  <div
+                    className="cy-prism-presets-row"
+                    role="group"
+                    aria-label={
+                      effectStyle === "glow"
+                        ? t("settings.prismGlowColorsLabel")
+                        : t("settings.prismColorsLabel")
+                    }
+                  >
+                    {presets.map((preset) => {
+                      const active = activePresetId === preset.id;
+                      const swatchBg = `linear-gradient(135deg, ${preset.colors[0]} 0%, ${preset.colors[1]} 36%, ${preset.colors[2]} 68%, ${preset.colors[3]} 100%)`;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={cn("cy-prism-preset-btn", active && "is-active")}
+                          aria-pressed={active}
+                          onClick={() =>
+                            onUpdatePrismSettings({
+                              toneConfig: {
+                                colors: [...preset.colors] as [
+                                  string,
+                                  string,
+                                  string,
+                                  string,
+                                ],
+                              },
+                            })
+                          }
+                        >
+                          <span
+                            className="cy-prism-preset-swatch"
+                            style={{ background: swatchBg }}
+                            aria-hidden="true"
+                          />
+                          <span>{t(preset.labelKey)}</span>
+                          {active && <IconCheck size={11} className="cy-prism-preset-check" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="cy-prism-swatches-row">
+                    {cfg.colors.map((hex, idx) => {
+                      const streamLabel = t(
+                        effectStyle === "glow"
+                          ? "settings.prismGlowStream"
+                          : "settings.prismColorStream",
+                        { index: idx + 1 }
+                      );
+                      return (
+                        <label
+                          key={`${tone}-color-${idx}`}
+                          className="cy-prism-swatch-item"
+                        >
+                          <span
+                            className="cy-prism-swatch-well"
+                            style={{ backgroundColor: hex }}
+                          >
+                            <input
+                              type="color"
+                              value={hex}
+                              className="cy-prism-color-input"
+                              aria-label={streamLabel}
+                              onChange={(e) => {
+                                const nextColors = [...cfg.colors] as [
+                                  string,
+                                  string,
+                                  string,
+                                  string,
+                                ];
+                                nextColors[idx] = e.target.value;
+                                onUpdatePrismSettings({
+                                  toneConfig: { colors: nextColors },
+                                });
+                              }}
+                            />
+                          </span>
+                          <span className="cy-prism-swatch-meta">
+                            <span className="cy-prism-swatch-name">
+                              {streamLabel}
+                            </span>
+                            <span className="cy-prism-swatch-hex cy-tabular">
+                              {hex.toUpperCase()}
+                            </span>
+                          </span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="cy-setting-list cy-settings-appearance-rows">
             <div className="cy-setting-row">

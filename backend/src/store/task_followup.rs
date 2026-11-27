@@ -25,7 +25,7 @@ impl Store {
         &self,
         actor: Option<&Run>,
         task_id: &str,
-        mut request: Submission,
+        request: Submission,
     ) -> Result<Run> {
         nonempty(&request.request_id, 160, "request_id")?;
         let key = if actor.is_some() {
@@ -69,6 +69,21 @@ impl Store {
         }
         if let Some(actor) = actor {
             super::effects::assert_active(&mut tx, actor).await?;
+            if actor.chat_id == "top" {
+                let target = require_chat(&mut tx, &task.target_chat_id).await?;
+                if let Some(project) = &target.project_id {
+                    let manager: Option<String> =
+                        sqlx::query_scalar("SELECT manager_chat_id FROM projects WHERE id=?")
+                            .bind(project)
+                            .fetch_one(&mut *tx)
+                            .await?;
+                    if manager.as_deref() != Some(&target.id) {
+                        return Err(Fault::invalid(format!(
+                            "send project follow-ups to its CodeY manager using delegate_task with project_id={project}"
+                        )));
+                    }
+                }
+            }
             if actor.task_id == task.parent_task_id {
                 sqlx::query(
                     "UPDATE tasks SET supervisor_run_id=?
@@ -90,12 +105,8 @@ impl Store {
         let run = require_run(&mut tx, current).await?;
         let user_authored = actor.is_none();
         let selected = if run.terminal() {
-            request.max_steps = request.max_steps.or(Some(run.max_steps));
             continue_task(&mut tx, &task, request, user_authored).await?
         } else {
-            if request.max_steps.is_some() {
-                return Err(Fault::invalid("max_steps applies when starting a new run"));
-            }
             if request.model_id.is_some() || request.effort.is_some() {
                 let model = request.model_id.as_deref().unwrap_or(&run.model_id);
                 set_model(&mut tx, &run, model, request.effort.as_deref()).await?;

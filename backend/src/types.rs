@@ -102,6 +102,7 @@ pub struct Project {
     pub id: String,
     pub title: String,
     pub root: String,
+    pub manager_chat_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

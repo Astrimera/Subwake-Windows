@@ -1,4 +1,5 @@
 mod agents;
+mod computer;
 mod engine;
 mod error;
 mod extensions;
@@ -25,6 +26,10 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub bind: SocketAddr,
     pub workers: usize,
+}
+
+pub fn serve_computer_session(requests: &Path, replies: &Path) -> anyhow::Result<()> {
+    computer::serve_session(requests, replies)
 }
 
 pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {

@@ -1,3 +1,4 @@
+mod agent_memory;
 mod approvals;
 mod chats;
 mod effects;

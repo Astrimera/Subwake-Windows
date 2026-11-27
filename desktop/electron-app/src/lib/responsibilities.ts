@@ -65,12 +65,14 @@ export interface MemoryDraft {
   source_chat_id: string | null;
   source_run_id: string | null;
   expires_at: number | null;
+  scope_chat_id?: string | null;
 }
 
 export interface WorkMemory extends MemoryDraft {
   id: string;
   created_at: number;
   updated_at: number;
+  agent_key?: string | null;
 }
 
 export interface WorkSkillDraft {
@@ -97,7 +99,8 @@ export const workApi = {
     }),
   saveSkill: (id: string, draft: WorkSkillDraft) =>
     v1Call<{ id: string }>("POST", `${responsibility(id)}/skill`, draft),
-  memories: () => v1Call<{ items: WorkMemory[] }>("GET", "/work-memories"),
+  memories: (chatId?: string) => v1Call<{ items: WorkMemory[] }>("GET",
+    chatId ? `/work-memories?chat_id=${encodeURIComponent(chatId)}` : "/work-memories"),
   remember: (requestId: string, memory: MemoryDraft) =>
     v1Call<WorkMemory>("POST", "/work-memories", { request_id: requestId, memory }),
   editMemory: (id: string, draft: MemoryDraft) =>

@@ -105,6 +105,7 @@
 
 .cy-navrail-btn.is-active .cy-navrail-icon {
   color: var(--brand-mint);
+  animation: cy-icon-pop 260ms var(--ease-spring);
 }
 
 /* Crisp Left Mint Active Bar Pill */
@@ -118,10 +119,10 @@
   background: var(--brand-mint);
   box-shadow: var(--shadow-glow-mint);
   opacity: 0;
-  transform: translateY(-50%) scaleY(0.35);
+  transform: translateY(-50%) scaleY(0.28);
   transition:
     opacity var(--dur-base) var(--ease-out-expo),
-    transform var(--dur-base) var(--ease-out-expo);
+    transform var(--dur-base) var(--ease-spring);
   pointer-events: none;
 }
 
@@ -158,6 +159,7 @@
   text-align: center;
   box-shadow: 0 0 0 2px var(--bg-titlebar);
   pointer-events: none;
+  animation: cy-badge-pop 280ms var(--ease-spring);
 }
 
 .cy-navrail-badge.is-warn {

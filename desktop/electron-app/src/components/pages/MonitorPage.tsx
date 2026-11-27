@@ -630,7 +630,7 @@ export function MonitorPage({
 
           <div className="cy-mp-cwd-row">
             <span className="cy-tag cy-tabular">
-              {run.steps} / {run.max_steps}
+              {t("activity.modelStepCount", { count: run.steps })}
             </span>
             <span className="cy-tag" data-tone="mint">
               <IconCpu size={10} />

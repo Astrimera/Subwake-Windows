@@ -346,6 +346,9 @@ export function TaskArchitecture({
     const actionError = actionErrors[task.id];
     const isV1 = isV1TaskLike(task);
     const canReview = effectiveState === "review" && Boolean(effectiveRunId);
+    const canQuickOpenChat = Boolean(
+      onOpenChat && effectiveTargetChat && effectiveTargetChat !== rootThreadId
+    );
 
     return (
       <article
@@ -355,79 +358,94 @@ export function TaskArchitecture({
         data-open={isOpen ? "true" : "false"}
         data-codey-task={task.id}
       >
-        <button
-          type="button"
-          className="cy-task-trigger"
-          aria-expanded={isOpen}
-          aria-controls={detailId}
-          onClick={() => setFocusedId(isOpen ? null : task.id)}
-        >
-          <span className="cy-task-head">
-            <span className="cy-status-dot" data-tone={tone} />
-            <span className="cy-task-title">
-              {task.title || t("inspector.unnamedTask")}
-            </span>
-            <span className="cy-pill" data-tone={tone}>
-              {stateLabel}
-            </span>
-            <IconChevronDown size={14} className="cy-task-chevron" />
-          </span>
-
-          {summaryText && (
-            <span className="cy-task-summary">{summaryText}</span>
-          )}
-
-          <span className="cy-task-meta-row">
-            <span
-              className="cy-task-agent-badge"
-              data-subagent={subagent || subagentModelSummary ? "true" : "false"}
-            >
-              <IconBot size={11} />
-              <span>
-                {delegationEnabled && task.target_kind
-                  ? [t(task.target_kind === "agent" ? "delegation.worker" : "delegation.manager"),
-                      subagentModelSummary].filter(Boolean).join(" · ")
-                  : subagentModelSummary
-                    ? t("inspector.subagentBadge", { model: subagentModelSummary })
-                    : t("inspector.subagentNoModel")}
+        <div className="cy-task-trigger-row">
+          <button
+            type="button"
+            className="cy-task-trigger"
+            aria-expanded={isOpen}
+            aria-controls={detailId}
+            onClick={() => setFocusedId(isOpen ? null : task.id)}
+          >
+            <span className="cy-task-head">
+              <span className="cy-status-dot" data-tone={tone} />
+              <span className="cy-task-title">
+                {task.title || t("inspector.unnamedTask")}
               </span>
+              <span className="cy-pill" data-tone={tone}>
+                {stateLabel}
+              </span>
+              <IconChevronDown size={14} className="cy-task-chevron" />
             </span>
 
-            {!delegationEnabled && effectiveRunState && (
+            {summaryText && (
+              <span className="cy-task-summary">{summaryText}</span>
+            )}
+
+            <span className="cy-task-meta-row">
               <span
-                className="cy-pill"
-                data-tone={resolveTaskTone(effectiveRunState)}
+                className="cy-task-agent-badge"
+                data-subagent={subagent || subagentModelSummary ? "true" : "false"}
               >
-                {translateStatus(effectiveRunState, t)}
-              </span>
-            )}
-
-            {blockedDeps > 0 && (
-              <span className="cy-pill cy-task-blocked-pill" data-tone="warn">
-                <IconAlert size={10} />
-                <span>{t("v1.taskBlockedDeps", { count: blockedDeps })}</span>
-              </span>
-            )}
-
-            {dependencyTitles.length > 0 && (
-              <span className="cy-task-depends-pill">
-                {t("inspector.dependsOn", {
-                  names: dependencyTitles.join(listSeparator),
-                })}
-              </span>
-            )}
-          </span>
-
-          {requiredCaps.length > 0 && (
-            <span className="cy-task-caps-row">
-              {requiredCaps.map((cap) => (
-                <span key={cap} className="cy-task-cap-tag cy-mono">
-                  {cap}
+                <IconBot size={11} />
+                <span>
+                  {delegationEnabled && task.target_kind
+                    ? [t(task.target_kind === "agent" ? "delegation.worker" : "delegation.manager"),
+                        subagentModelSummary].filter(Boolean).join(" · ")
+                    : subagentModelSummary
+                      ? t("inspector.subagentBadge", { model: subagentModelSummary })
+                      : t("inspector.subagentNoModel")}
                 </span>
-              ))}
+              </span>
+
+              {!delegationEnabled && effectiveRunState && (
+                <span
+                  className="cy-pill"
+                  data-tone={resolveTaskTone(effectiveRunState)}
+                >
+                  {translateStatus(effectiveRunState, t)}
+                </span>
+              )}
+
+              {blockedDeps > 0 && (
+                <span className="cy-pill cy-task-blocked-pill" data-tone="warn">
+                  <IconAlert size={10} />
+                  <span>{t("v1.taskBlockedDeps", { count: blockedDeps })}</span>
+                </span>
+              )}
+
+              {dependencyTitles.length > 0 && (
+                <span className="cy-task-depends-pill">
+                  {t("inspector.dependsOn", {
+                    names: dependencyTitles.join(listSeparator),
+                  })}
+                </span>
+              )}
             </span>
-          )}
-        </button>
+
+            {requiredCaps.length > 0 && (
+              <span className="cy-task-caps-row">
+                {requiredCaps.map((cap) => (
+                  <span key={cap} className="cy-task-cap-tag cy-mono">
+                    {cap}
+                  </span>
+                ))}
+              </span>
+            )}
+          </button>
+          {canQuickOpenChat && onOpenChat && effectiveTargetChat ? (
+            <button
+              type="button"
+              className="cy-task-quick-open"
+              title={t("v1.taskOpenChat")}
+              aria-label={t("v1.taskOpenChat")}
+              onClick={() =>
+                onOpenChat(effectiveTargetChat, effectiveResultSeq ?? undefined)
+              }
+            >
+              <IconExternalLink size={13} />
+            </button>
+          ) : null}
+        </div>
 
         <div
           id={detailId}
