@@ -233,6 +233,18 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "permissions",
                 "Change global write, shell or MCP permissions. Body {write?,shell?,mcp?} with ask, allow or deny. The user confirms the change."
             ),
+            a!(
+                "intensity.settings",
+                "GET",
+                "intensity-settings",
+                "Read default prompt-driven model_intensity & task_precision settings and tier prompt catalog."
+            ),
+            a!(
+                "intensity.update",
+                "PUT",
+                "intensity-settings",
+                "Update default model_intensity (ultra_low|low|value|balanced|strong|flagship|max), default_task_precision (rapid|quick|standard|thorough|meticulous|proactive|obsessive), or prompt overrides."
+            ),
             a!("run", "GET", "runs/{id}", "Inspect a run."),
             a!(
                 "run.cancel",

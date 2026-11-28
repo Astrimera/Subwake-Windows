@@ -2,7 +2,7 @@ use super::{
     Store,
     events::{append, run_event},
     inputs::{apply_inputs, preserve_notices},
-    supervision::{Report, ReportKind, report, suspend_if_pending},
+    supervision::{Report, ReportKind, SuspendDecision, report, suspend_if_pending},
 };
 use crate::error::{Fault, Result};
 use crate::types::{Call, Item, Run, id, now};
@@ -224,9 +224,16 @@ impl Store {
             self.commit(tx).await?;
             return Ok(false);
         }
-        if suspend_if_pending(&mut tx, &current).await? {
-            self.commit(tx).await?;
-            return Ok(true);
+        match suspend_if_pending(&mut tx, &current).await? {
+            SuspendDecision::Suspended => {
+                self.commit(tx).await?;
+                return Ok(true);
+            }
+            SuspendDecision::WokeForStall => {
+                self.commit(tx).await?;
+                return Ok(false);
+            }
+            SuspendDecision::Finish => {}
         }
         change_state(&mut tx, run, "succeeded", None).await?;
         super::task_review::settle_task(&mut tx, run, "review").await?;

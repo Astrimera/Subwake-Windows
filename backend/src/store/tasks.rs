@@ -9,9 +9,118 @@ use super::{
 use crate::agents::{DelegationTarget, Tier};
 use crate::error::{Fault, Result};
 use crate::types::{Input, Run, digest, id, nonempty, now};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use sqlx::SqliteConnection;
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TaskCheck {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub command: String,
+}
+
+impl TaskCheck {
+    pub fn from_command(command: String) -> Self {
+        Self {
+            id: String::new(),
+            label: None,
+            command,
+        }
+    }
+
+    pub fn display_summary(&self) -> String {
+        match self.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(label) => format!("[{}] {}: {}", self.id, label, self.command),
+            None if !self.id.is_empty() => format!("[{}] {}", self.id, self.command),
+            None => self.command.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawTaskCheck {
+    Command(String),
+    Structured {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+        command: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for TaskCheck {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        match RawTaskCheck::deserialize(deserializer)? {
+            RawTaskCheck::Command(command) => Ok(Self::from_command(command)),
+            RawTaskCheck::Structured { id, label, command } => Ok(Self {
+                id: id.unwrap_or_default(),
+                label,
+                command,
+            }),
+        }
+    }
+}
+
+pub(crate) fn normalize_command(command: &str) -> String {
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_checks(checks: &mut [TaskCheck]) -> Result<()> {
+    let mut used = HashSet::new();
+    for check in checks.iter_mut() {
+        check.id = check.id.trim().to_owned();
+        check.command = check.command.trim().to_owned();
+        check.label = check
+            .label
+            .take()
+            .map(|l| l.trim().to_owned())
+            .filter(|l| !l.is_empty());
+        if !check.id.is_empty() {
+            validate_check_id(&check.id)?;
+            if !used.insert(check.id.clone()) {
+                return Err(Fault::invalid(format!(
+                    "duplicate check id: {}",
+                    check.id
+                )));
+            }
+        }
+    }
+    let mut next_idx = 1usize;
+    for check in checks.iter_mut() {
+        if check.id.is_empty() {
+            loop {
+                let candidate = format!("check-{next_idx}");
+                next_idx += 1;
+                if used.insert(candidate.clone()) {
+                    check.id = candidate;
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_check_id(value: &str) -> Result<()> {
+    nonempty(value, 64, "check_id")?;
+    if !value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(Fault::invalid(
+            "check_id may only contain ASCII letters, digits, '-', '_' or '.'",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,10 +136,16 @@ pub struct TaskSpec {
     pub target_tier: Option<DelegationTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_intensity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_precision: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub criteria: Vec<String>,
     #[serde(default)]
-    pub checks: Vec<String>,
+    pub checks: Vec<TaskCheck>,
     #[serde(default)]
     pub artifacts: Vec<String>,
     #[serde(default)]
@@ -257,16 +372,59 @@ impl Store {
             .is_some_and(|r| r.model_id.is_some() || r.model_hint.is_some());
         if let Some(role) = role {
             for check in role.completion_checks {
-                if !spec.checks.contains(&check) {
-                    spec.checks.push(check);
+                let norm = normalize_command(&check);
+                if !spec
+                    .checks
+                    .iter()
+                    .any(|existing| normalize_command(&existing.command) == norm)
+                {
+                    spec.checks.push(TaskCheck::from_command(check));
                 }
             }
             validate(&spec)?;
         }
+        normalize_checks(&mut spec.checks)?;
+        validate(&spec)?;
         if target.project_id.is_none() && (!spec.artifacts.is_empty() || !spec.checks.is_empty()) {
             return Err(Fault::invalid(
                 "checks and artifacts require a project workspace",
             ));
+        }
+        let parent_task = match actor.and_then(|a| a.task_id.as_deref()) {
+            Some(parent_id) => Some(require_task(&mut tx, parent_id).await?),
+            None => None,
+        };
+        let global_intensity = crate::intensity::read_global(&mut tx).await?;
+        let inherited_intensity = global_intensity.resolve(
+            parent_task
+                .as_ref()
+                .and_then(|t| t.spec.model_intensity.as_deref()),
+            parent_task
+                .as_ref()
+                .and_then(|t| t.spec.task_precision.as_deref()),
+            &parent.settings,
+        );
+        if spec
+            .model_intensity
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            spec.model_intensity = Some(inherited_intensity.model.as_str().to_owned());
+        } else if let Some(parsed) =
+            crate::intensity::ModelIntensity::parse_optional(spec.model_intensity.as_deref())?
+        {
+            spec.model_intensity = Some(parsed.as_str().to_owned());
+        }
+        if spec
+            .task_precision
+            .as_deref()
+            .is_none_or(|v| v.trim().is_empty())
+        {
+            spec.task_precision = Some(inherited_intensity.precision.as_str().to_owned());
+        } else if let Some(parsed) =
+            crate::intensity::TaskPrecision::parse_optional(spec.task_precision.as_deref())?
+        {
+            spec.task_precision = Some(parsed.as_str().to_owned());
         }
         let identifier = id();
         sqlx::query("INSERT INTO tasks(id,source_chat_id,target_chat_id,parent_task_id,supervisor_run_id,request_key,request_hash,spec,state,
@@ -284,11 +442,27 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
+        let criteria_block = if spec.criteria.is_empty() {
+            String::new()
+        } else {
+            format!("\n\n验收说明\n{}", spec.criteria.join("\n"))
+        };
+        let checks_block = if spec.checks.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\n验收命令（执行时请在 run_command 中传入对应 check_id 以便后端核销）\n{}",
+                spec.checks
+                    .iter()
+                    .map(TaskCheck::display_summary)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        };
         let description = format!(
-            "任务 {identifier}\n{}\n\n{}\n\n验收命令\n{}\n\n交付物\n{}",
+            "任务 {identifier}\n{}\n\n{}{criteria_block}{checks_block}\n\n交付物\n{}",
             spec.title,
             spec.brief,
-            spec.checks.join("\n"),
             spec.artifacts.join("\n")
         );
         // A new child inherits the parent's settings. Its automatic assignment can use
@@ -369,14 +543,40 @@ async fn child_settings(
 
 fn validate(spec: &TaskSpec) -> Result<()> {
     nonempty(&spec.request_id, 160, "request_id")?;
+    crate::intensity::ModelIntensity::parse_optional(spec.model_intensity.as_deref())?;
+    crate::intensity::TaskPrecision::parse_optional(spec.task_precision.as_deref())?;
     crate::provider::capabilities::selection::validate_requirements(&spec.required_capabilities)?;
     nonempty(&spec.title, 256, "task title")?;
     nonempty(&spec.brief, 96 * 1024, "task brief")?;
-    if spec.checks.len() > 16 || spec.artifacts.len() > 16 || spec.depends_on.len() > 24 {
-        return Err(Fault::invalid("too many checks, artifacts or dependencies"));
+    if spec.criteria.len() > 16
+        || spec.checks.len() > 16
+        || spec.artifacts.len() > 16
+        || spec.depends_on.len() > 24
+    {
+        return Err(Fault::invalid(
+            "too many criteria, checks, artifacts or dependencies",
+        ));
     }
+    for criterion in &spec.criteria {
+        nonempty(criterion, 512, "acceptance criterion")?;
+    }
+    let mut seen_ids = HashSet::new();
     for check in &spec.checks {
-        nonempty(check, 1024, "check command")?;
+        if !check.id.trim().is_empty() {
+            validate_check_id(check.id.trim())?;
+            if !seen_ids.insert(check.id.trim().to_owned()) {
+                return Err(Fault::invalid(format!(
+                    "duplicate check id: {}",
+                    check.id.trim()
+                )));
+            }
+        }
+        if let Some(label) = &check.label
+            && !label.trim().is_empty()
+        {
+            nonempty(label, 256, "check label")?;
+        }
+        nonempty(&check.command, 1024, "check command")?;
     }
     Ok(())
 }

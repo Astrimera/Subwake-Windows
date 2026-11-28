@@ -13,6 +13,24 @@ export type TaskIntensity =
   | "very_high"
   | "extreme";
 
+export type ModelIntensity =
+  | "ultra_low"
+  | "low"
+  | "value"
+  | "balanced"
+  | "strong"
+  | "flagship"
+  | "max";
+
+export type TaskPrecision =
+  | "rapid"
+  | "quick"
+  | "standard"
+  | "thorough"
+  | "meticulous"
+  | "proactive"
+  | "obsessive";
+
 export type ReasoningEffort =
   | "none"
   | "minimal"
@@ -46,6 +64,8 @@ export interface SessionSummary {
   created: number;
   options: string; // JSON-encoded string
   task_intensity: TaskIntensity;
+  model_intensity?: ModelIntensity;
+  task_precision?: TaskPrecision;
   pinned: number; // SQLite 0 | 1
   updated: number;
   scope: "project" | "global";
@@ -118,6 +138,7 @@ export interface AgentTask {
   owner: string | null;
   lease: string | null;
   run_id: string | null;
+  criteria?: string[];
   checks: string[];
   outputs: TaskOutputArtifact[];
   result: string | null;
@@ -138,6 +159,8 @@ export interface AgentTask {
   result_excerpt?: string | null;
   blocked_dependencies?: number;
   role_id?: string | null;
+  model_intensity?: ModelIntensity | null;
+  task_precision?: TaskPrecision | null;
   required_capabilities?: string[];
   expected_artifacts?: string[];
 }
@@ -1235,12 +1258,45 @@ export interface V1GlobalPermissions {
   revision: number;
 }
 
+export interface V1GlobalIntensitySettings {
+  default_model_intensity: ModelIntensity;
+  default_task_precision: TaskPrecision;
+  model_prompt_overrides?: Record<string, string>;
+  precision_prompt_overrides?: Record<string, string>;
+  revision: number;
+}
+
+export interface V1IntensitySettingsUpdate {
+  default_model_intensity?: ModelIntensity;
+  default_task_precision?: TaskPrecision;
+  model_prompt_overrides?: Record<string, string>;
+  precision_prompt_overrides?: Record<string, string>;
+}
+
+export interface V1IntensityTierCatalogEntry {
+  id: string;
+  level: number;
+  builtin_prompt: string;
+}
+
+export interface V1IntensityCatalog {
+  model_intensities: V1IntensityTierCatalogEntry[];
+  task_precisions: V1IntensityTierCatalogEntry[];
+}
+
+export interface V1IntensitySettingsResponse {
+  settings: V1GlobalIntensitySettings;
+  catalog: V1IntensityCatalog;
+}
+
 export interface V1ChatSettings {
   role_id?: string | null;
   model_id: string | null;
   effort: string | null;
   service_tier?: string | null;
   task_intensity?: TaskIntensity | null;
+  model_intensity?: ModelIntensity | null;
+  task_precision?: TaskPrecision | null;
   permissions: V1Permissions;
   permission_ceiling?: V1Permissions;
   skills: string[];
@@ -1344,6 +1400,24 @@ export interface V1Run {
   updated_at: number;
 }
 
+export interface V1TaskCheck {
+  id: string;
+  label?: string | null;
+  command: string;
+}
+
+export interface V1TaskCheckResult {
+  id: string;
+  label?: string | null;
+  command: string;
+  status: "passed" | "failed" | "missing";
+  matched_by?: "check_id" | "command";
+  matched_call_id?: string | null;
+  executed_command?: string | null;
+  exit_code?: number | null;
+  error?: string | null;
+}
+
 export interface V1TaskSpec {
   request_id: string;
   title: string;
@@ -1354,8 +1428,11 @@ export interface V1TaskSpec {
   model_id?: string | null;
   effort?: string | null;
   role_id?: string | null;
+  model_intensity?: ModelIntensity | null;
+  task_precision?: TaskPrecision | null;
   required_capabilities?: string[];
-  checks: string[];
+  criteria?: string[];
+  checks: Array<string | V1TaskCheck>;
   artifacts: string[];
   depends_on: string[];
 }
@@ -1384,6 +1461,7 @@ export interface V1Task {
 export interface V1TaskCommandEvidence {
   call_id: string;
   provider_call_id?: string | null;
+  check_id?: string | null;
   command: string;
   exit_code: number | null;
   error?: string | null;
@@ -1409,6 +1487,8 @@ export interface V1TaskArtifactEvidence {
 
 export interface V1TaskEvidence {
   run_id: string;
+  criteria?: string[];
+  check_results?: V1TaskCheckResult[];
   passed_commands: string[];
   command_results: V1TaskCommandEvidence[];
   prerequisites: V1TaskPrerequisiteEvidence[];
@@ -1876,6 +1956,7 @@ export interface V1Snapshot {
   models: V1Model[];
   model_preferences?: (string | null)[];
   global_permissions?: V1GlobalPermissions;
+  intensity_settings?: V1GlobalIntensitySettings;
   summary_settings: V1SummarySettings;
 }
 

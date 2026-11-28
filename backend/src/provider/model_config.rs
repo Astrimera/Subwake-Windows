@@ -131,7 +131,7 @@ pub struct Model {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_id: Option<String>,
     #[serde(skip)]
-    pub(super) key_epoch: String,
+    pub(crate) key_epoch: String,
 }
 
 impl ModelSpec {

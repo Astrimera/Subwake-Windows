@@ -142,6 +142,10 @@ pub struct WorkPlan {
     pub trigger: WorkTrigger,
     pub model_id: Option<String>,
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_intensity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_precision: Option<String>,
 }
 
 impl WorkPlan {
@@ -149,6 +153,8 @@ impl WorkPlan {
         nonempty(&self.title, 180, "responsibility title")?;
         nonempty(&self.objective, 6000, "responsibility objective")?;
         nonempty(&self.deliverable, 2500, "responsibility deliverable")?;
+        crate::intensity::ModelIntensity::parse_optional(self.model_intensity.as_deref())?;
+        crate::intensity::TaskPrecision::parse_optional(self.task_precision.as_deref())?;
         self.trigger.validate()
     }
 
@@ -158,6 +164,12 @@ impl WorkPlan {
         }
         settings.model_id = self.model_id.clone();
         settings.effort = self.effort.clone();
+        if self.model_intensity.is_some() {
+            settings.model_intensity = self.model_intensity.clone();
+        }
+        if self.task_precision.is_some() {
+            settings.task_precision = self.task_precision.clone();
+        }
         settings
     }
 }
@@ -621,6 +633,8 @@ mod tests {
                     deliverable: "Summarize the result.".into(),
                     model_id: None,
                     effort: None,
+                    model_intensity: None,
+                    task_precision: None,
                     trigger: WorkTrigger::Github {
                         owner: "example".into(),
                         repo: "fixture".into(),

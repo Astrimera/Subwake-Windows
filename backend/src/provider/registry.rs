@@ -1,11 +1,13 @@
-use super::{model_config::ModelSpec, secret, services};
+use super::{secret, services};
 use crate::error::{Fault, Result};
 use crate::store::Store;
 use crate::types::{id, nonempty, now};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
-pub use super::model_config::{Model, ModelAuth, ModelInput, Wire, normalize_chatgpt_service_tier};
+pub use super::model_config::{
+    Model, ModelAuth, ModelInput, ModelSpec, Wire, normalize_chatgpt_service_tier,
+};
 
 pub async fn import_model(
     db: &mut SqliteConnection,

@@ -464,6 +464,17 @@ export function TaskArchitecture({
                 </p>
               </div>
 
+              {task.criteria && task.criteria.length > 0 && (
+                <div className="cy-task-field">
+                  <div className="cy-field-label">
+                    {t("inspector.taskCriteria")}
+                  </div>
+                  <p className="cy-field-value">
+                    {task.criteria.join("\n")}
+                  </p>
+                </div>
+              )}
+
               {task.checks && task.checks.length > 0 && (
                 <div className="cy-task-field">
                   <div className="cy-field-label">
@@ -620,6 +631,11 @@ export function TaskArchitecture({
                             >
                               <div className="cy-evidence-cmd-head">
                                 <IconTerminal size={12} />
+                                {cmd.check_id ? (
+                                  <span className="cy-pill cy-mono" data-tone={passed ? "done" : "warn"}>
+                                    {cmd.check_id}
+                                  </span>
+                                ) : null}
                                 <span
                                   className="cy-evidence-cmd-text cy-mono"
                                   title={cmd.command}

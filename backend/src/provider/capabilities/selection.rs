@@ -143,6 +143,7 @@ impl Store {
             .unwrap_or_default();
         validate_requirements(&required)?;
         let mut db = self.pool.acquire().await?;
+        let order = ModelPreferences::read(&mut db).await?;
         let models = ranked_models(&mut db).await?;
         let mut output = vec![];
         for mut model in models {
@@ -154,10 +155,16 @@ impl Store {
                 .spec
                 .efforts
                 .retain(|level| profile.permits_effort(level));
+            let preference_rank = order
+                .preferences
+                .iter()
+                .position(|slot| slot.as_deref() == Some(model.id.as_str()))
+                .map(|idx| idx + 1);
             output.push(
                 json!({"id":model.id,"name":model.spec.name,"model":model.spec.model,
-                "efforts":model.spec.efforts,"context_tokens":model.spec.context_tokens,
-                "input_price":model.spec.input_price,"capabilities":profile}),
+                "auth":model.spec.auth,"efforts":model.spec.efforts,"context_tokens":model.spec.context_tokens,
+                "input_price":model.spec.input_price,"output_price":model.spec.output_price,
+                "preference_rank":preference_rank,"capabilities":profile}),
             );
             if output.len() >= 200 {
                 break;

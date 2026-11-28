@@ -42,7 +42,8 @@ pub use permissions::{GlobalPermissions, PermissionPatch};
 pub use requests::Submission;
 pub(crate) use runs::RunLane;
 pub use summaries::{Summary, SummarySettings};
-pub use tasks::{Task, TaskSpec};
+pub use tasks::{Task, TaskCheck, TaskSpec};
+pub(crate) use tasks::validate_check_id;
 
 pub(crate) async fn emit(
     db: &mut SqliteConnection,

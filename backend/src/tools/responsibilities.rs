@@ -31,6 +31,8 @@ pub async fn propose(store: &Store, run: &Run, call_id: &str, args: Value) -> Re
             .map_err(|error| Fault::invalid(format!("invalid responsibility trigger: {error}")))?,
         model_id: None,
         effort: None,
+        model_intensity: None,
+        task_precision: None,
     };
     plan.validate()?;
 

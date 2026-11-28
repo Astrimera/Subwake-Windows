@@ -25,6 +25,7 @@ import type {
   UiScale,
   V1Capabilities,
   V1ChatgptAuthStatus,
+  V1GlobalIntensitySettings,
   V1Health,
   V1LegacyImportResponse,
   V1Model,
@@ -109,6 +110,7 @@ import {
 import { ChatgptSubscriptionCard } from "../ChatgptSubscriptionCard";
 import { CustomSelect, type CustomSelectOption } from "../CustomSelect";
 import { PermissionMatrix } from "../PermissionMatrix";
+import { IntensitySettingsSection } from "./IntensitySettingsSection";
 import "../../styles/modals.css";
 import "../../styles/settings.css";
 
@@ -143,6 +145,8 @@ export interface SettingsPageProps {
   summarySettings?: V1SummarySettings | null;
   globalPermissions?: V1Permissions | null;
   onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
+  v1IntensitySettings?: V1GlobalIntensitySettings | null;
+  onIntensitySettingsSaved?: (settings: V1GlobalIntensitySettings) => void;
   onModelPreferencesSaved?: (slots: (string | null)[]) => void;
   onV1Refresh?: () => Promise<void> | void;
 }
@@ -150,6 +154,7 @@ export interface SettingsPageProps {
 type SettingsSectionId =
   | "account"
   | "models"
+  | "intensity"
   | "general"
   | "permissions"
   | "projects"
@@ -682,6 +687,8 @@ export function SettingsPage({
   summarySettings = null,
   globalPermissions,
   onChangeGlobalPermissions,
+  v1IntensitySettings = null,
+  onIntensitySettingsSaved,
   onModelPreferencesSaved,
   onV1Refresh,
 }: SettingsPageProps) {
@@ -2625,6 +2632,7 @@ export function SettingsPage({
     icon: React.ReactNode;
   }> = [
     { id: "models", label: t("settings.navModels"), icon: <IconCpu size={15} /> },
+    { id: "intensity", label: t("settings.navIntensity"), icon: <IconGauge size={15} /> },
     { id: "general", label: t("settings.navGeneral"), icon: <IconSliders size={15} /> },
     {
       id: "permissions",
@@ -6861,6 +6869,16 @@ export function SettingsPage({
         <div key={section} className="cy-settings-container">
           {section === "account" && renderAccountSection()}
           {section === "models" && renderModelsSection()}
+          {section === "intensity" && (
+            <IntensitySettingsSection
+              v1Capabilities={effectiveV1Caps}
+              v1Models={v1Models}
+              intensitySettings={v1IntensitySettings}
+              onIntensitySettingsSaved={onIntensitySettingsSaved}
+              onNavigateModels={() => setSection("models")}
+              onNotify={onNotify}
+            />
+          )}
           {section === "general" && renderGeneralSection()}
           {section === "permissions" && renderPermissionsSection()}
           {section === "projects" && renderProjectsSection()}

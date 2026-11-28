@@ -1,3 +1,11 @@
+import {
+  DEFAULT_MODEL_INTENSITY,
+  DEFAULT_TASK_PRECISION,
+  normalizeModelIntensity,
+  normalizeTaskPrecision,
+  pairToLegacyIntensity,
+  resolveChatIntensityPair,
+} from "./intensity";
 import { readWorkProposal } from "./responsibilities";
 import { isDelegationNotice } from "./v1Delegation";
 import { policyPermissions } from "../../electron/permissions.mjs";
@@ -9,17 +17,20 @@ import type {
   CustomModelPublic,
   LocalProject,
   ModelConnections,
+  ModelIntensity,
   NativeModel,
   PendingRequest,
   PermissionSelection,
   SessionSummary,
   TaskIntensity,
+  TaskPrecision,
   V1Approval,
   V1ChatgptAuthStatus,
   V1ChatListRow,
   V1ChatSettings,
   V1Decision,
   V1File,
+  V1GlobalIntensitySettings,
   V1InputReceipt,
   V1Message,
   V1Model,
@@ -30,6 +41,7 @@ import type {
   V1RunState,
   V1SummarySettings,
   V1Task,
+  V1TaskCheck,
 } from "../types/protocol";
 
 export const V1_ACTIVE_RUN_STATES = new Set<V1RunState>([
@@ -82,6 +94,8 @@ export interface DefaultPolicyPrefs {
 
 export interface LocalChatExtras {
   task_intensity?: TaskIntensity | null;
+  model_intensity?: ModelIntensity | null;
+  task_precision?: TaskPrecision | null;
   service_tier?: string | null;
 }
 
@@ -337,19 +351,32 @@ export function upsertTopLevelTomlString(
   return `${prefix}${nextLines.join(eol)}${eol}`;
 }
 
-export function defaultV1ChatSettings(): V1ChatSettings {
+export function defaultV1ChatSettings(
+  globalIntensity?: V1GlobalIntensitySettings | null
+): V1ChatSettings {
   const prefs = loadDefaultPolicyPrefs();
   const permissions = policyPermissions(prefs?.sandbox_mode, prefs?.approval_policy);
   const rawEffort = prefs?.model_reasoning_effort?.trim().toLowerCase() || "";
   const effort = rawEffort && VALID_V1_EFFORTS.has(rawEffort) ? rawEffort : null;
   const serviceTier = normalizeChatgptServiceTier(prefs?.service_tier ?? null);
+  const modelIntensity = globalIntensity
+    ? normalizeModelIntensity(globalIntensity.default_model_intensity, DEFAULT_MODEL_INTENSITY)
+    : null;
+  const taskPrecision = globalIntensity
+    ? normalizeTaskPrecision(globalIntensity.default_task_precision, DEFAULT_TASK_PRECISION)
+    : null;
 
   return {
     role_id: null,
     model_id: null,
     effort,
     service_tier: serviceTier,
-    task_intensity: "standard",
+    task_intensity:
+      modelIntensity && taskPrecision
+        ? pairToLegacyIntensity(modelIntensity, taskPrecision)
+        : null,
+    model_intensity: modelIntensity,
+    task_precision: taskPrecision,
     permissions,
     skills: [],
     mcp_servers: [],
@@ -432,7 +459,8 @@ export function mapV1ChatToSessionSummary(
   chat: V1ChatListRow,
   projectsById: Map<string, V1Project>,
   runsByChatId?: Map<string, V1Run[]>,
-  tasks?: V1Task[]
+  tasks?: V1Task[],
+  globalIntensity?: V1GlobalIntensitySettings | null
 ): SessionSummary {
   const project = chat.project_id ? projectsById.get(chat.project_id) : undefined;
   const chatRuns = runsByChatId?.get(chat.id) || [];
@@ -451,8 +479,18 @@ export function mapV1ChatToSessionSummary(
     : 0;
 
   const localExtras = loadLocalChatExtras(chat.id);
+  const resolvedPair = resolveChatIntensityPair(
+    {
+      model_intensity: chat.settings?.model_intensity ?? localExtras?.model_intensity ?? null,
+      task_precision: chat.settings?.task_precision ?? localExtras?.task_precision ?? null,
+      task_intensity: chat.settings?.task_intensity ?? localExtras?.task_intensity ?? null,
+    },
+    globalIntensity
+  );
   const resolvedIntensity = normalizeTaskIntensity(
-    chat.settings?.task_intensity ?? localExtras?.task_intensity ?? "standard"
+    chat.settings?.task_intensity ??
+      localExtras?.task_intensity ??
+      pairToLegacyIntensity(resolvedPair.modelIntensity, resolvedPair.taskPrecision)
   );
   const resolvedServiceTier = normalizeChatgptServiceTier(
     chat.settings?.service_tier !== undefined
@@ -468,6 +506,8 @@ export function mapV1ChatToSessionSummary(
     effort: activeRun ? activeRun.effort : chat.settings?.effort ?? null,
     scope: chat.kind === "top" ? "global" : "project",
     task_intensity: resolvedIntensity,
+    model_intensity: resolvedPair.modelIntensity,
+    task_precision: resolvedPair.taskPrecision,
     thread_id: chat.id,
     turn_id: latestRun?.id ?? null,
     status: waitingForReports ? "waiting_reports" : mapV1RunStateToSessionStatus(effectiveRunState),
@@ -482,6 +522,8 @@ export function mapV1ChatToSessionSummary(
         ...chat.settings,
         service_tier: resolvedServiceTier,
         task_intensity: resolvedIntensity,
+        model_intensity: resolvedPair.modelIntensity,
+        task_precision: resolvedPair.taskPrecision,
       },
       ...v1PermissionsToLegacy(chat.settings?.permissions),
       serviceTier: resolvedServiceTier,
@@ -740,7 +782,10 @@ export function buildV1ConversationMessages(params: {
     }
   }
 
-  for (const msg of messages) {
+  const orderedMessages = [...messages].sort((a, b) => a.seq - b.seq);
+  let awaitingOpeningReply = false;
+
+  for (const msg of orderedMessages) {
     materializedMessageSeqs.add(msg.seq);
     const item = msg.item;
     if (item.type === "user") {
@@ -748,7 +793,11 @@ export function buildV1ConversationMessages(params: {
       if (receipt?.request_id) {
         seenRequestIds.add(receipt.request_id);
       }
-      if (supervisor && receipt?.user_authored === false) continue;
+      if (supervisor && receipt?.user_authored === false) {
+        awaitingOpeningReply = false;
+        continue;
+      }
+      awaitingOpeningReply = true;
       const attachments =
         Array.isArray(item.files) && item.files.length > 0
           ? buildAttachmentsFromFileIds(item.files, filesById)
@@ -771,14 +820,21 @@ export function buildV1ConversationMessages(params: {
         attachments,
       });
     } else if (item.type === "assistant") {
-      if (supervisor && item.calls?.length) continue;
+      const hasAnyCalls = Array.isArray(item.calls) && item.calls.length > 0;
+      const trimmedText = (item.text || "").trim();
+      const isOpeningReply = awaitingOpeningReply && trimmedText.length > 0;
+      if (supervisor && hasAnyCalls && !isOpeningReply) continue;
       const calls = Array.isArray(item.calls)
         ? item.calls.filter((call) => call.name !== "propose_responsibility")
         : [];
       const hasCalls = calls.length > 0;
       const callSummary = calls.map((c) => `${c.name}()`).join(" · ");
-      const text = item.text || (hasCalls ? callSummary : "");
+      const text = isOpeningReply ? item.text : item.text || (hasCalls ? callSummary : "");
       if (!text.trim() && !hasCalls) continue;
+      const phase = isOpeningReply || !hasCalls ? "final_answer" : "commentary";
+      if (phase === "final_answer") {
+        awaitingOpeningReply = false;
+      }
       out.push({
         id: `msg:${msg.seq}`,
         session_id: chatId,
@@ -787,7 +843,7 @@ export function buildV1ConversationMessages(params: {
         text,
         status: "delivered",
         created: msg.created_at / 1000,
-        phase: hasCalls ? "commentary" : "final_answer",
+        phase,
         updated_revision: msg.seq,
         notification_sequence: msg.seq,
         seq: msg.seq,
@@ -814,7 +870,10 @@ export function buildV1ConversationMessages(params: {
         tool_output: item.output,
       });
     } else if (item.type === "notice") {
-      if (supervisor && isDelegationNotice(item.text)) continue;
+      if (supervisor && isDelegationNotice(item.text)) {
+        awaitingOpeningReply = false;
+        continue;
+      }
       out.push({
         id: `msg:${msg.seq}`,
         session_id: chatId,
@@ -939,6 +998,13 @@ export function buildV1ConversationMessages(params: {
   return out;
 }
 
+export function formatV1TaskCheck(entry: string | V1TaskCheck): string {
+  if (typeof entry === "string") return entry;
+  const label = entry.label?.trim();
+  const idPrefix = entry.id?.trim() ? `[${entry.id.trim()}] ` : "";
+  return label ? `${idPrefix}${label}: ${entry.command}` : `${idPrefix}${entry.command}`;
+}
+
 export function mapV1TaskToAgentTask(
   task: V1Task,
   projectsById: Map<string, V1Project>,
@@ -972,7 +1038,8 @@ export function mapV1TaskToAgentTask(
     owner: task.target_chat_id,
     lease: null,
     run_id: task.active_run_id,
-    checks: task.spec.checks || [],
+    criteria: task.spec.criteria || [],
+    checks: (task.spec.checks || []).map(formatV1TaskCheck),
     outputs: [],
     result: task.result_excerpt || null,
     created_at: task.created_at / 1000,

@@ -61,6 +61,10 @@ fn api_routes() -> Router<Arc<Service>> {
             "/permissions",
             get(global_permissions).patch(update_permissions),
         )
+        .route(
+            "/intensity-settings",
+            get(intensity_settings).put(update_intensity_settings),
+        )
         .route("/events", get(events))
         .route("/admin/shutdown", post(shutdown))
         .merge(chats::routes())
@@ -124,6 +128,7 @@ async fn capabilities() -> Json<Value> {
         "project_skills",
         "agent_roles",
         "global_permissions",
+        "prompt_driven_intensity",
         "three_tier_delegation",
         "delegation_wakeups",
         "legacy_import",
@@ -171,6 +176,21 @@ async fn update_permissions(
     Ok(Json(updated))
 }
 
+async fn intensity_settings(
+    State(service): State<Arc<Service>>,
+) -> Result<Json<crate::intensity::IntensitySettingsResponse>> {
+    Ok(Json(service.store.intensity_settings_view().await?))
+}
+
+async fn update_intensity_settings(
+    State(service): State<Arc<Service>>,
+    Body(update): Body<crate::intensity::IntensitySettingsUpdate>,
+) -> Result<Json<crate::intensity::IntensitySettingsResponse>> {
+    Ok(Json(
+        service.store.update_intensity_settings(update).await?,
+    ))
+}
+
 async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
     let store = &service.store;
     // Read the watermark first. Changes during this snapshot are replayed by SSE.
@@ -190,6 +210,7 @@ async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
         "runs":store.runs(None,None,200).await?,"approvals":store.approvals(true).await?,
         "models":store.models().await?,"model_preferences":store.model_preferences().await?.preferences,
         "global_permissions":store.global_permissions().await?,
+        "intensity_settings":store.intensity_settings().await?,
         "summary_settings":store.summary_settings().await?}),
     ))
 }

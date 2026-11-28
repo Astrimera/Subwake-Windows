@@ -15,6 +15,12 @@ import {
   statusTone,
 } from "../lib/format";
 import { desktopBridge } from "../lib/ipc";
+import {
+  DEFAULT_MODEL_INTENSITY,
+  DEFAULT_TASK_PRECISION,
+  pairToLegacyIntensity,
+  resolveChatIntensityPair,
+} from "../lib/intensity";
 import { loadChatExport } from "../lib/v1Client";
 import { readWorkProposal, type WorkProposal } from "../lib/responsibilities";
 import {
@@ -31,14 +37,17 @@ import type {
   LocalProject,
   MediaPreview,
   ModelConnections,
+  ModelIntensity,
   NewChatTarget,
   PendingRequest,
   PermissionSelection,
   SessionSummary,
   SvgDocumentRef,
   TaskIntensity,
+  TaskPrecision,
   V1ChatSettings,
   V1ExtensionsCatalog,
+  V1GlobalIntensitySettings,
   V1ModelCapabilities,
   V1Permissions,
   V1Role,
@@ -116,6 +125,8 @@ export interface ChatWorkspaceProps {
   v1ChatSettings?: V1ChatSettings | null;
   globalPermissions?: V1Permissions | null;
   onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
+  globalIntensitySettings?: V1GlobalIntensitySettings | null;
+  onOpenIntensitySettings?: () => void;
   v1Roles?: V1Role[];
   v1Extensions?: V1ExtensionsCatalog | null;
   v1CapabilitiesByModel?: Record<string, V1ModelCapabilities>;
@@ -144,6 +155,8 @@ export interface ChatWorkspaceProps {
     model: string;
     effort: string;
     taskIntensity: TaskIntensity;
+    modelIntensity: ModelIntensity;
+    taskPrecision: TaskPrecision;
     permissions: PermissionSelection;
   }) => Promise<void>;
 }
@@ -336,6 +349,8 @@ export function ChatWorkspace({
   v1ChatSettings,
   globalPermissions,
   onChangeGlobalPermissions,
+  globalIntensitySettings,
+  onOpenIntensitySettings,
   v1Roles,
   v1Extensions,
   v1CapabilitiesByModel,
@@ -356,6 +371,28 @@ export function ChatWorkspace({
   const [selectedEffort, setSelectedEffort] = useState<string>(() => session?.effort || "");
   const [taskIntensity, setTaskIntensity] = useState<TaskIntensity>(
     () => session?.task_intensity || "standard"
+  );
+  const [modelIntensity, setModelIntensity] = useState<ModelIntensity>(
+    () =>
+      resolveChatIntensityPair(
+        {
+          model_intensity: session?.model_intensity ?? v1ChatSettings?.model_intensity,
+          task_precision: session?.task_precision ?? v1ChatSettings?.task_precision,
+          task_intensity: session?.task_intensity ?? v1ChatSettings?.task_intensity,
+        },
+        globalIntensitySettings
+      ).modelIntensity
+  );
+  const [taskPrecision, setTaskPrecision] = useState<TaskPrecision>(
+    () =>
+      resolveChatIntensityPair(
+        {
+          model_intensity: session?.model_intensity ?? v1ChatSettings?.model_intensity,
+          task_precision: session?.task_precision ?? v1ChatSettings?.task_precision,
+          task_intensity: session?.task_intensity ?? v1ChatSettings?.task_intensity,
+        },
+        globalIntensitySettings
+      ).taskPrecision
   );
   const [permissions, setPermissions] = useState<PermissionSelection>(() =>
     extractPermissions(session?.options)
@@ -445,7 +482,13 @@ export function ChatWorkspace({
     if (isDraftingNew) {
       setSelectedModel(draftComposerSettings?.model_id ?? "");
       setSelectedEffort(draftComposerSettings?.effort ?? "");
-      setTaskIntensity(draftComposerSettings?.task_intensity ?? "standard");
+      const resolvedDraft = resolveChatIntensityPair(draftComposerSettings, globalIntensitySettings);
+      setModelIntensity(resolvedDraft.modelIntensity);
+      setTaskPrecision(resolvedDraft.taskPrecision);
+      setTaskIntensity(
+        draftComposerSettings?.task_intensity ??
+          pairToLegacyIntensity(resolvedDraft.modelIntensity, resolvedDraft.taskPrecision)
+      );
       setPermissions({
         ...v1PermissionsToLegacy(draftComposerSettings?.permissions),
         serviceTier: draftComposerSettings?.service_tier ?? null,
@@ -455,16 +498,35 @@ export function ChatWorkspace({
     if (!session) return;
     setSelectedModel(session.model || "");
     setSelectedEffort(session.effort || "");
-    setTaskIntensity(session.task_intensity || "standard");
+    const resolvedSession = resolveChatIntensityPair(
+      {
+        model_intensity: session.model_intensity ?? v1ChatSettings?.model_intensity,
+        task_precision: session.task_precision ?? v1ChatSettings?.task_precision,
+        task_intensity: session.task_intensity ?? v1ChatSettings?.task_intensity,
+      },
+      globalIntensitySettings
+    );
+    setModelIntensity(resolvedSession.modelIntensity);
+    setTaskPrecision(resolvedSession.taskPrecision);
+    setTaskIntensity(
+      session.task_intensity ||
+        pairToLegacyIntensity(resolvedSession.modelIntensity, resolvedSession.taskPrecision)
+    );
     setPermissions(extractPermissions(session.options));
   }, [
     draftComposerSettings,
+    globalIntensitySettings,
     isDraftingNew,
     session?.id,
     session?.model,
     session?.effort,
     session?.task_intensity,
+    session?.model_intensity,
+    session?.task_precision,
     session?.options,
+    v1ChatSettings?.model_intensity,
+    v1ChatSettings?.task_precision,
+    v1ChatSettings?.task_intensity,
   ]);
 
   // Live 1-second timer while awaiting reply or actively running
@@ -945,6 +1007,55 @@ export function ChatWorkspace({
     [onChangeSettings]
   );
 
+  const handleChangeModelIntensity = useCallback(
+    (nextModel: ModelIntensity) => {
+      setModelIntensity(nextModel);
+      const nextLegacy = pairToLegacyIntensity(nextModel, taskPrecision);
+      setTaskIntensity(nextLegacy);
+      void onChangeSettings({
+        model_intensity: nextModel,
+        task_precision: taskPrecision,
+        task_intensity: nextLegacy,
+      }).catch((err) => {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      });
+    },
+    [onChangeSettings, taskPrecision]
+  );
+
+  const handleChangeTaskPrecision = useCallback(
+    (nextPrecision: TaskPrecision) => {
+      setTaskPrecision(nextPrecision);
+      const nextLegacy = pairToLegacyIntensity(modelIntensity, nextPrecision);
+      setTaskIntensity(nextLegacy);
+      void onChangeSettings({
+        model_intensity: modelIntensity,
+        task_precision: nextPrecision,
+        task_intensity: nextLegacy,
+      }).catch((err) => {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      });
+    },
+    [modelIntensity, onChangeSettings]
+  );
+
+  const handleChangeIntensityPair = useCallback(
+    (nextModel: ModelIntensity, nextPrecision: TaskPrecision) => {
+      setModelIntensity(nextModel);
+      setTaskPrecision(nextPrecision);
+      const nextLegacy = pairToLegacyIntensity(nextModel, nextPrecision);
+      setTaskIntensity(nextLegacy);
+      void onChangeSettings({
+        model_intensity: nextModel,
+        task_precision: nextPrecision,
+        task_intensity: nextLegacy,
+      }).catch((err) => {
+        setLocalError(err instanceof Error ? err.message : String(err));
+      });
+    },
+    [onChangeSettings]
+  );
+
   const handleChangeServiceTier = useCallback(
     (nextTier: string | null) => {
       setPermissions((prev) => ({ ...prev, serviceTier: nextTier }));
@@ -1051,6 +1162,8 @@ export function ChatWorkspace({
           model: selectedModel,
           effort: selectedEffort,
           taskIntensity,
+          modelIntensity: modelIntensity || DEFAULT_MODEL_INTENSITY,
+          taskPrecision: taskPrecision || DEFAULT_TASK_PRECISION,
           permissions,
         });
       } catch (err) {
@@ -1063,6 +1176,7 @@ export function ChatWorkspace({
     },
     [
       isDraftingNew,
+      modelIntensity,
       newTarget,
       onSendMessage,
       permissions,
@@ -1071,6 +1185,7 @@ export function ChatWorkspace({
       streamKey,
       t,
       taskIntensity,
+      taskPrecision,
       workspacePath,
     ]
   );
@@ -1941,6 +2056,8 @@ export function ChatWorkspace({
             selectedModel={selectedModel}
             selectedEffort={selectedEffort}
             taskIntensity={taskIntensity}
+            modelIntensity={modelIntensity}
+            taskPrecision={taskPrecision}
             showTaskIntensity={showTaskIntensity}
             permissions={permissions}
             newChatTarget={newTarget}
@@ -1970,6 +2087,10 @@ export function ChatWorkspace({
             onChangeEffort={handleChangeEffort}
             onChangeServiceTier={handleChangeServiceTier}
             onChangeIntensity={handleChangeIntensity}
+            onChangeModelIntensity={handleChangeModelIntensity}
+            onChangeTaskPrecision={handleChangeTaskPrecision}
+            onChangeIntensityPair={handleChangeIntensityPair}
+            onOpenIntensitySettings={onOpenIntensitySettings}
             onChangePermissions={handleChangePermissions}
             onOpenModels={onOpenModels}
             onSubmit={handleSubmit}

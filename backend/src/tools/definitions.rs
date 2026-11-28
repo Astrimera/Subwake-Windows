@@ -43,12 +43,36 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     let optional_string = json!({"type":["string","null"]});
     let number = json!({"type":"integer"});
     let names = json!({"type":"array","items":{"type":"string"}});
+    let check_item = json!({
+        "oneOf": [
+            {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "id": {"type": "string", "description": "Short stable check ID (e.g. 'calc-reg'). Auto-assigned if omitted."},
+                    "label": {"type": "string", "description": "Human-readable description of what this command verifies."},
+                    "command": {"type": "string", "description": "Executable shell command to run and verify (exit code 0 required)."}
+                },
+                "required": ["command"]
+            },
+            {
+                "type": "string",
+                "description": "Shorthand executable shell command (never prose)."
+            }
+        ]
+    });
     let task = json!({"title":string,"brief":string,"target_chat_id":optional_string,"project_id":optional_string,
-        "model_id":optional_string,"effort":optional_string,"role_id":optional_string,"required_capabilities":names,"checks":names,"artifacts":names,"depends_on":names});
+        "model_id":optional_string,"effort":optional_string,"role_id":optional_string,
+        "model_intensity":{"type":["string","null"],"enum":["ultra_low","low","value","balanced","strong","flagship","max",null]},
+        "task_precision":{"type":["string","null"],"enum":["rapid","quick","standard","thorough","meticulous","proactive","obsessive",null]},
+        "required_capabilities":names,
+        "criteria":{"type":"array","items":string,"description":"Human-readable acceptance criteria and expected outcomes (NOT shell commands)."},
+        "checks":{"type":"array","items":check_item,"description":"Machine-verifiable shell command checks. Put human-readable prose in criteria or check.label, and put ONLY executable commands in command. Leave empty when no command verification is required."},
+        "artifacts":names,"depends_on":names});
     let mut list = vec![
         def(
             "list_models",
-            "List configured models in saved preference order with tested capabilities. Optionally require capabilities such as vision or tools.",
+            "List configured models in saved preference order with pricing, auth source, efforts, and tested capabilities. Optionally require capabilities such as vision or tools.",
             json!({"requires":names}),
             &[],
         ),
@@ -159,8 +183,8 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
                 json!({"path":string,"start_line":number,"line_count":number}),&["path"]),
             def("write_file","Create a new UTF-8 file or replace an existing file when expected_sha256 matches.",
                 json!({"path":string,"text":string,"expected_sha256":optional_string}),&["path","text"]),
-            def("run_command","Run a command from the project root in PowerShell (Windows) or sh. Use the exact required check command for evidence.",
-                json!({"command":string,"timeout_seconds":number}),&["command"]),
+            def("run_command","Run a command from the project root in PowerShell (Windows) or sh. When verifying a required acceptance check on the current task, pass its check_id so the backend binds this execution and its exit code to that check record.",
+                json!({"command":string,"timeout_seconds":number,"check_id":{"type":["string","null"],"description":"Optional acceptance check ID from the current task (e.g. 'check-1') verified by this command."}}),&["command"]),
             def("publish_artifact","Publish an immutable snapshot of a workspace file as output. Use a relative path.",
                 json!({"path":string}),&["path"]),
         ]);

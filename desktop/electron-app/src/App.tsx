@@ -7,6 +7,7 @@ import type {
   CoordinatorState,
   LocalProject,
   MediaPreview,
+  ModelIntensity,
   V1Skill,
   NewChatTarget,
   PermissionSelection,
@@ -15,6 +16,7 @@ import type {
   SessionSummary,
   SvgDocumentRef,
   TaskIntensity,
+  TaskPrecision,
   ThemePreference,
   UiScale,
   V1Approval,
@@ -25,6 +27,7 @@ import type {
   V1Event,
   V1ExtensionsCatalog,
   V1File,
+  V1GlobalIntensitySettings,
   V1GlobalPermissions,
   V1InputReceipt,
   V1Message,
@@ -47,6 +50,12 @@ import {
   makeRequestId,
 } from "./lib/ipc";
 import { hasV1Feature, v1Api } from "./lib/v1Client";
+import {
+  normalizeModelIntensity,
+  normalizeTaskPrecision,
+  pairToLegacyIntensity,
+  resolveChatIntensityPair,
+} from "./lib/intensity";
 import {
   buildV1ConversationMessages,
   canSteerV1Run,
@@ -253,7 +262,7 @@ export function App() {
     return stored === "compact" || stored === "relaxed" ? stored : "default";
   });
   const [settingsSectionRequest, setSettingsSectionRequest] = useState<{
-    section: "account" | "models" | "general" | "permissions" | "projects" | "memory";
+    section: "account" | "models" | "intensity" | "general" | "permissions" | "projects" | "memory";
     nonce: number;
   } | null>(null);
 
@@ -293,6 +302,11 @@ export function App() {
 
   const handleOpenAppearanceSettings = useCallback(() => {
     setSettingsSectionRequest({ section: "general", nonce: Date.now() });
+    setActivePage("settings");
+  }, []);
+
+  const handleOpenIntensitySettings = useCallback(() => {
+    setSettingsSectionRequest({ section: "intensity", nonce: Date.now() });
     setActivePage("settings");
   }, []);
 
@@ -382,6 +396,13 @@ export function App() {
   const [v1GlobalPermissions, setV1GlobalPermissions] = useState<V1GlobalPermissions | null>(null);
   const applyGlobalPermissions = useCallback((policy: V1GlobalPermissions) => {
     setV1GlobalPermissions((current) => !current || policy.revision >= current.revision ? policy : current);
+  }, []);
+  const [v1IntensitySettings, setV1IntensitySettings] =
+    useState<V1GlobalIntensitySettings | null>(null);
+  const applyIntensitySettings = useCallback((next: V1GlobalIntensitySettings) => {
+    setV1IntensitySettings((current) =>
+      !current || next.revision >= current.revision ? next : current
+    );
   }, []);
   const [v1Models, setV1Models] = useState<V1Model[]>([]);
   const [v1ModelPreferences, setV1ModelPreferences] = useState<(string | null)[]>([]);
@@ -954,6 +975,9 @@ export function App() {
           if (snap.global_permissions) {
             applyGlobalPermissions(snap.global_permissions);
           }
+          if (snap.intensity_settings) {
+            applyIntensitySettings(snap.intensity_settings);
+          }
           setV1Models(snap.models || []);
           setV1SummarySettings(snap.summary_settings || null);
           if (snap.cursor >= modelPreferenceSeqRef.current) {
@@ -998,7 +1022,7 @@ export function App() {
         setSidebarError(msg);
       }
     },
-    [applyGlobalPermissions, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows, syncChatTimeline]
+    [applyGlobalPermissions, applyIntensitySettings, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows, syncChatTimeline]
   );
 
   const bootstrapBackend = useCallback(async () => {
@@ -1447,6 +1471,7 @@ export function App() {
 
         case "task.dispatched":
         case "task.state":
+        case "task.stalled":
         case "task.continued":
         case "task.completed": {
           void v1Api
@@ -1495,6 +1520,32 @@ export function App() {
           ) {
             modelPreferenceSeqRef.current = ev.seq;
             setV1ModelPreferences(slots);
+          }
+          break;
+        }
+
+        case "intensity.settings_changed": {
+          const data = ev.data as Partial<V1GlobalIntensitySettings> | undefined;
+          if (data && typeof data.revision === "number") {
+            applyIntensitySettings({
+              default_model_intensity: normalizeModelIntensity(data.default_model_intensity),
+              default_task_precision: normalizeTaskPrecision(data.default_task_precision),
+              model_prompt_overrides:
+                data.model_prompt_overrides && typeof data.model_prompt_overrides === "object"
+                  ? (data.model_prompt_overrides as Record<string, string>)
+                  : {},
+              precision_prompt_overrides:
+                data.precision_prompt_overrides &&
+                typeof data.precision_prompt_overrides === "object"
+                  ? (data.precision_prompt_overrides as Record<string, string>)
+                  : {},
+              revision: data.revision,
+            });
+          } else {
+            void v1Api
+              .getIntensitySettings()
+              .then((res) => applyIntensitySettings(res.settings))
+              .catch(() => {});
           }
           break;
         }
@@ -1588,7 +1639,7 @@ export function App() {
       offStatus();
       offEvent();
     };
-  }, [applyGlobalPermissions, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId]);
+  }, [applyGlobalPermissions, applyIntensitySettings, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId]);
 
   /* ============================================================================
    * Derived View Models (Projects, Sessions, Connections, Active CoordState)
@@ -1619,8 +1670,10 @@ export function App() {
 
   const allSessions = useMemo<SessionSummary[]>(
     () =>
-      v1Chats.map((c) => mapV1ChatToSessionSummary(c, projectsById, runsByChatId, v1Tasks)),
-    [v1Chats, projectsById, runsByChatId, v1Tasks]
+      v1Chats.map((c) =>
+        mapV1ChatToSessionSummary(c, projectsById, runsByChatId, v1Tasks, v1IntensitySettings)
+      ),
+    [v1Chats, projectsById, runsByChatId, v1Tasks, v1IntensitySettings]
   );
 
   // Workspace chats (mode="workspace" or omitted on 0.2.x backends)
@@ -2413,11 +2466,20 @@ export function App() {
         v1CapabilitiesRef.current,
         "chatgpt_service_tier"
       );
-      if (supportsExtended) {
-        return settings;
+      const supportsPromptIntensity = hasV1Feature(
+        v1CapabilitiesRef.current,
+        "prompt_driven_intensity"
+      );
+      const out: V1ChatSettings = { ...settings };
+      if (!supportsExtended) {
+        delete out.service_tier;
+        delete out.task_intensity;
       }
-      const { service_tier: _tier, task_intensity: _intensity, ...legacySafe } = settings;
-      return legacySafe;
+      if (!supportsPromptIntensity) {
+        delete out.model_intensity;
+        delete out.task_precision;
+      }
+      return out;
     },
     []
   );
@@ -2425,12 +2487,18 @@ export function App() {
   // Persist complete V1ChatSettings object (always preserving role_id!)
   const handleChangeV1Settings = useCallback(
     async (nextSettings: V1ChatSettings) => {
+      const resolvedPair = resolveChatIntensityPair(nextSettings, v1IntensitySettings);
       const normalizedSettings: V1ChatSettings = {
         ...nextSettings,
         model_id:
           resolveV1ModelReference(v1Models, nextSettings.model_id)?.id ?? nextSettings.model_id,
         service_tier: normalizeChatgptServiceTier(nextSettings.service_tier ?? null),
-        task_intensity: normalizeTaskIntensity(nextSettings.task_intensity ?? "standard"),
+        task_intensity: normalizeTaskIntensity(
+          nextSettings.task_intensity ??
+            pairToLegacyIntensity(resolvedPair.modelIntensity, resolvedPair.taskPrecision)
+        ),
+        model_intensity: resolvedPair.modelIntensity,
+        task_precision: resolvedPair.taskPrecision,
       };
       if (!activeChat) {
         if (isQuickView) {
@@ -2443,6 +2511,8 @@ export function App() {
       saveLocalChatExtras(activeChat.id, {
         service_tier: normalizedSettings.service_tier ?? null,
         task_intensity: normalizedSettings.task_intensity ?? "standard",
+        model_intensity: normalizedSettings.model_intensity ?? resolvedPair.modelIntensity,
+        task_precision: normalizedSettings.task_precision ?? resolvedPair.taskPrecision,
       });
       const prevSettings = activeChat.settings;
       setV1Chats((prev) =>
@@ -2453,6 +2523,17 @@ export function App() {
       try {
         const wireSettings = prepareV1SettingsForWire(normalizedSettings);
         const updated = await v1Api.patchChat(activeChat.id, { settings: wireSettings });
+        const mergedPair = resolveChatIntensityPair(
+          {
+            model_intensity:
+              updated.settings.model_intensity ?? normalizedSettings.model_intensity ?? null,
+            task_precision:
+              updated.settings.task_precision ?? normalizedSettings.task_precision ?? null,
+            task_intensity:
+              updated.settings.task_intensity ?? normalizedSettings.task_intensity ?? null,
+          },
+          v1IntensitySettings
+        );
         const mergedSettings: V1ChatSettings = {
           ...updated.settings,
           service_tier:
@@ -2460,8 +2541,12 @@ export function App() {
               ? normalizeChatgptServiceTier(updated.settings.service_tier)
               : normalizedSettings.service_tier ?? null,
           task_intensity: normalizeTaskIntensity(
-            updated.settings.task_intensity ?? normalizedSettings.task_intensity ?? "standard"
+            updated.settings.task_intensity ??
+              normalizedSettings.task_intensity ??
+              pairToLegacyIntensity(mergedPair.modelIntensity, mergedPair.taskPrecision)
           ),
+          model_intensity: mergedPair.modelIntensity,
+          task_precision: mergedPair.taskPrecision,
         };
         setV1Chats((prev) =>
           prev.map((c) => (c.id === activeChat.id ? { ...c, settings: mergedSettings } : c))
@@ -2489,18 +2574,29 @@ export function App() {
         pushToast(msg, "error");
       }
     },
-    [activeChat, activeChatRun, isQuickView, prepareV1SettingsForWire, pushToast, v1Models]
+    [
+      activeChat,
+      activeChatRun,
+      isQuickView,
+      prepareV1SettingsForWire,
+      pushToast,
+      v1IntensitySettings,
+      v1Models,
+    ]
   );
 
   // Backwards-compatible settings bridge from ChatWorkspace (model/effort/intensity/speed/permissions)
   const handleChangeSettings = useCallback(
     async (patch: Record<string, unknown>) => {
       const base = activeChat?.settings || activeDraftSettings;
+      const basePair = resolveChatIntensityPair(base, v1IntensitySettings);
       const next: V1ChatSettings = {
         ...base,
         role_id: base.role_id ?? null,
         service_tier: normalizeChatgptServiceTier(base.service_tier ?? null),
         task_intensity: normalizeTaskIntensity(base.task_intensity ?? "standard"),
+        model_intensity: basePair.modelIntensity,
+        task_precision: basePair.taskPrecision,
         permissions: { ...base.permissions },
         skills: [...(base.skills || [])],
         mcp_servers: [...(base.mcp_servers || [])],
@@ -2517,8 +2613,22 @@ export function App() {
       if ("effort" in patch) {
         next.effort = typeof patch.effort === "string" && patch.effort ? patch.effort : null;
       }
+      if (typeof patch.model_intensity === "string") {
+        next.model_intensity = normalizeModelIntensity(patch.model_intensity);
+      }
+      if (typeof patch.task_precision === "string") {
+        next.task_precision = normalizeTaskPrecision(patch.task_precision);
+      }
       if (typeof patch.task_intensity === "string") {
         next.task_intensity = normalizeTaskIntensity(patch.task_intensity);
+      } else if (
+        typeof patch.model_intensity === "string" ||
+        typeof patch.task_precision === "string"
+      ) {
+        next.task_intensity = pairToLegacyIntensity(
+          next.model_intensity || basePair.modelIntensity,
+          next.task_precision || basePair.taskPrecision
+        );
       }
       if ("serviceTier" in patch || "service_tier" in patch) {
         const rawTier = "serviceTier" in patch ? patch.serviceTier : patch.service_tier;
@@ -2541,7 +2651,7 @@ export function App() {
       }
       await handleChangeV1Settings(next);
     },
-    [activeChat, activeDraftSettings, handleChangeV1Settings, v1Models]
+    [activeChat, activeDraftSettings, handleChangeV1Settings, v1IntensitySettings, v1Models]
   );
 
   const useSkillInChat = useCallback(async (mode: "workspace" | "quick", skill: V1Skill, project?: V1Project) => {
@@ -2554,12 +2664,12 @@ export function App() {
     };
     if (mode === "quick") {
       handleStartNewQuickChat(target);
-      setQuickDraftSettings(withSkill(defaultV1ChatSettings()));
+      setQuickDraftSettings(withSkill(defaultV1ChatSettings(v1IntensitySettings)));
       setQuickPrefill(prompt);
     } else {
       if (project && activeChat?.project_id !== project.id) {
         handleStartNewChat(target);
-        setDraftSettings(defaultV1ChatSettings());
+        setDraftSettings(defaultV1ChatSettings(v1IntensitySettings));
       } else if (!project) {
         await handleChangeV1Settings(withSkill(activeChat?.settings || draftSettings));
       }
@@ -2567,7 +2677,7 @@ export function App() {
       setCodeyPrefill(prompt);
       setActivePage("codey");
     }
-  }, [activeChat, draftSettings, handleChangeV1Settings, handleStartNewChat, handleStartNewQuickChat]);
+  }, [activeChat, draftSettings, handleChangeV1Settings, handleStartNewChat, handleStartNewQuickChat, v1IntensitySettings]);
 
   const resolveSendModel = useCallback(
     async (reference: string | null | undefined) => {
@@ -2606,6 +2716,8 @@ export function App() {
       model: string;
       effort: string;
       taskIntensity: TaskIntensity;
+      modelIntensity: ModelIntensity;
+      taskPrecision: TaskPrecision;
       permissions: PermissionSelection;
     }) => {
       setOperationError("");
@@ -2672,12 +2784,19 @@ export function App() {
                 payload.permissions.serviceTier ?? settingsForDraft.service_tier ?? null
               )
             : null;
+        const resolvedModelIntensity = normalizeModelIntensity(payload.modelIntensity);
+        const resolvedTaskPrecision = normalizeTaskPrecision(payload.taskPrecision);
         const initialSettings: V1ChatSettings = {
           ...settingsForDraft,
           model_id: resolvedModel?.id ?? null,
           effort: resolvedEffort,
           service_tier: resolvedTier,
-          task_intensity: normalizeTaskIntensity(payload.taskIntensity),
+          task_intensity: normalizeTaskIntensity(
+            payload.taskIntensity ??
+              pairToLegacyIntensity(resolvedModelIntensity, resolvedTaskPrecision)
+          ),
+          model_intensity: resolvedModelIntensity,
+          task_precision: resolvedTaskPrecision,
         };
         const settings = prepareV1SettingsForWire(initialSettings);
         const savedChat = await (chatId
@@ -2693,6 +2812,8 @@ export function App() {
         saveLocalChatExtras(chatId, {
           service_tier: resolvedTier,
           task_intensity: normalizeTaskIntensity(payload.taskIntensity),
+          model_intensity: resolvedModelIntensity,
+          task_precision: resolvedTaskPrecision,
         });
         mergeV1ChatRows([
           {
@@ -2703,6 +2824,10 @@ export function App() {
               task_intensity:
                 savedChat.settings.task_intensity ??
                 normalizeTaskIntensity(payload.taskIntensity),
+              model_intensity:
+                savedChat.settings.model_intensity ?? resolvedModelIntensity,
+              task_precision:
+                savedChat.settings.task_precision ?? resolvedTaskPrecision,
             },
             unread: 0,
             run_state: null,
@@ -3234,7 +3359,7 @@ export function App() {
               <ErrorBoundary label="ChatWorkspace">
                 <ChatWorkspace
                   state={coordState}
-                  showTaskIntensity={!unlimitedRunSteps}
+                  showTaskIntensity={true}
                   hierarchyNav={activeHierarchyNav}
                   onOpenChat={handleOpenChatMessage}
                   session={activeSession}
@@ -3254,6 +3379,8 @@ export function App() {
                   v1ChatSettings={activeChat?.settings || draftSettings}
                   globalPermissions={v1GlobalPermissions?.permissions}
                   onChangeGlobalPermissions={handleChangeGlobalPermissions}
+                  globalIntensitySettings={v1IntensitySettings}
+                  onOpenIntensitySettings={handleOpenIntensitySettings}
                   v1Roles={v1Roles}
                   v1Extensions={v1Extensions}
                   v1CapabilitiesByModel={v1CapabilitiesByModel}
@@ -3414,7 +3541,7 @@ export function App() {
                   }}
                   onSelectSession={handleSelectSession}
                   onNewQuickChat={() => {
-                    setQuickDraftSettings(defaultV1ChatSettings());
+                    setQuickDraftSettings(defaultV1ChatSettings(v1IntensitySettings));
                     handleStartNewQuickChat({ kind: "loose" });
                   }}
                   onOpenImportChats={() => handleOpenHarnessImport("chats")}
@@ -3428,7 +3555,7 @@ export function App() {
                 <ErrorBoundary label="QuickChatWorkspace">
                   <ChatWorkspace
                     chatMode="quick"
-                    showTaskIntensity={!unlimitedRunSteps}
+                    showTaskIntensity={true}
                     state={coordState}
                     session={isQuickView ? activeSession : null}
                     selectedSessionId={
@@ -3450,6 +3577,8 @@ export function App() {
                     }
                     globalPermissions={v1GlobalPermissions?.permissions}
                     onChangeGlobalPermissions={handleChangeGlobalPermissions}
+                    globalIntensitySettings={v1IntensitySettings}
+                    onOpenIntensitySettings={handleOpenIntensitySettings}
                     v1Roles={v1Roles}
                     v1Extensions={v1Extensions}
                     v1CapabilitiesByModel={v1CapabilitiesByModel}
@@ -3650,6 +3779,8 @@ export function App() {
                     summarySettings={v1SummarySettings}
                     globalPermissions={v1GlobalPermissions?.permissions}
                     onChangeGlobalPermissions={handleChangeGlobalPermissions}
+                    v1IntensitySettings={v1IntensitySettings}
+                    onIntensitySettingsSaved={applyIntensitySettings}
                     onModelPreferencesSaved={setV1ModelPreferences}
                     onV1Refresh={() => refreshV1Snapshot({ startStream: false })}
                     onOpenHarnessImport={(tab) => handleOpenHarnessImport(tab || "chats")}

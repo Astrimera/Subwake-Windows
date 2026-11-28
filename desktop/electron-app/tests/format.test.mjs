@@ -81,6 +81,111 @@ it("keeps internal delegation reports and tool chatter out of the supervisor tra
   assert.deepEqual(chat.map(({ text }) => text), ["已验收。"]);
 });
 
+it("keeps the opening reply visible alongside tool calls after a human user message while hiding later tool chatter", () => {
+  const messages = [
+    { seq: 1, item: { type: "user", text: "帮我查一下项目构建", files: [] }, created_at: 1000 },
+    {
+      seq: 2,
+      item: {
+        type: "assistant",
+        text: "收到，我先定位项目并安排构建检查。",
+        calls: [{ id: "c1", name: "search_projects", arguments: "{}" }],
+      },
+      created_at: 2000,
+    },
+    { seq: 3, item: { type: "tool", call_id: "c1", name: "search_projects", output: { ok: true } }, created_at: 2500 },
+    {
+      seq: 4,
+      item: {
+        type: "assistant",
+        text: "Calling delegate_task...",
+        calls: [{ id: "c2", name: "delegate_task", arguments: "{}" }],
+      },
+      created_at: 3000,
+    },
+    { seq: 5, item: { type: "assistant", text: "已派发给项目负责人执行，完成后第一时间同步你。", calls: [] }, created_at: 4000 },
+  ];
+  const inputs = [
+    {
+      seq: 1, run_id: "r1", request_id: "req-1", state: "applied", message_seq: 1,
+      user_authored: true, item: messages[0].item, created_at: 1000,
+    },
+  ];
+  const supervisorChat = v1Adapters.buildV1ConversationMessages({
+    chatId: "top", messages, inputs, filesById: new Map(), supervisor: true,
+  });
+  assert.deepEqual(
+    supervisorChat.map(({ role, text, phase }) => ({ role, text, phase })),
+    [
+      { role: "user", text: "帮我查一下项目构建", phase: null },
+      { role: "assistant", text: "收到，我先定位项目并安排构建检查。", phase: "final_answer" },
+      { role: "assistant", text: "已派发给项目负责人执行，完成后第一时间同步你。", phase: "final_answer" },
+    ]
+  );
+
+  // In Quick Chat (non-supervisor), opening reply also stays a top-level message while tool outputs group into process blocks
+  const quickChat = v1Adapters.buildV1ConversationMessages({
+    chatId: "q1", messages, inputs, filesById: new Map(), supervisor: false,
+  });
+  const blocks = formatMod.groupConversationMessages(quickChat);
+  assert.equal(blocks[0].kind, "message");
+  assert.equal(blocks[0].message.role, "user");
+  assert.equal(blocks[1].kind, "message");
+  assert.equal(blocks[1].message.text, "收到，我先定位项目并安排构建检查。");
+  assert.equal(blocks[2].kind, "process");
+  assert.equal(blocks[3].kind, "message");
+  assert.equal(blocks[3].message.text, "已派发给项目负责人执行，完成后第一时间同步你。");
+});
+
+it("formats structured TaskCheck objects and preserves human criteria in mapV1TaskToAgentTask", () => {
+  assert.equal(v1Adapters.formatV1TaskCheck("cargo test"), "cargo test");
+  assert.equal(
+    v1Adapters.formatV1TaskCheck({
+      id: "calc-reg",
+      label: "计算模块回归测试通过",
+      command: "py -m unittest -v test_calculation_regressions",
+    }),
+    "[calc-reg] 计算模块回归测试通过: py -m unittest -v test_calculation_regressions"
+  );
+  const mapped = v1Adapters.mapV1TaskToAgentTask(
+    {
+      id: "t1",
+      source_chat_id: "top",
+      target_chat_id: "w1",
+      parent_task_id: null,
+      spec: {
+        request_id: "r1",
+        title: "Calc fix",
+        brief: "Fix calculation",
+        criteria: ["计算结果准确"],
+        checks: [
+          { id: "calc-reg", label: "回归测试", command: "py -m unittest" },
+          "cargo test --locked",
+        ],
+        artifacts: [],
+        depends_on: [],
+      },
+      state: "review",
+      active_run_id: "run-1",
+      run_state: "succeeded",
+      run_model_id: "m1",
+      run_effort: "low",
+      result_message_seq: 3,
+      result_excerpt: "Done",
+      blocked_dependencies: 0,
+      created_at: 1000,
+      updated_at: 2000,
+    },
+    new Map(),
+    new Map()
+  );
+  assert.deepEqual(mapped.criteria, ["计算结果准确"]);
+  assert.deepEqual(mapped.checks, [
+    "[calc-reg] 回归测试: py -m unittest",
+    "cargo test --locked",
+  ]);
+});
+
 const {
   ACTIVE_AGENT_STATUSES,
   basename,

@@ -929,6 +929,11 @@ export function MonitorPage({
                               <div className="cy-v1-evidence-cmd-head">
                                 <span className="cy-mono cy-v1-evidence-cmd-text">
                                   <IconTerminal size={11} />
+                                  {cmd.check_id ? (
+                                    <span className="cy-tag cy-mono" data-tone={cmdTone}>
+                                      {cmd.check_id}
+                                    </span>
+                                  ) : null}
                                   <span>{cmd.command}</span>
                                 </span>
                                 <span className="cy-tag cy-tabular" data-tone={cmdTone}>

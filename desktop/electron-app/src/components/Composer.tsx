@@ -15,6 +15,16 @@ import {
   normalizePath,
 } from "../lib/format";
 import { desktopBridge, hasDesktopBridge, makeRequestId } from "../lib/ipc";
+import {
+  INTENSITY_PRESETS,
+  MODEL_INTENSITY_LEVELS,
+  TASK_PRECISION_LEVELS,
+  getModelIntensityMeta,
+  getTaskPrecisionMeta,
+  normalizeModelIntensity,
+  normalizeTaskPrecision,
+  pairToLegacyIntensity,
+} from "../lib/intensity";
 import { normalizeChatgptServiceTier } from "../lib/v1Adapters";
 import { CustomSelect } from "./CustomSelect";
 import { PermissionMatrix } from "./PermissionMatrix";
@@ -22,11 +32,13 @@ import type {
   ComposerAttachment,
   LocalProject,
   ModelConnections,
+  ModelIntensity,
   NativeFuzzyFileMatch,
   NativeModel,
   NewChatTarget,
   PermissionSelection,
   TaskIntensity,
+  TaskPrecision,
   V1ChatSettings,
   V1ExtensionsCatalog,
   V1Permissions,
@@ -80,6 +92,8 @@ export interface ComposerProps {
   selectedModel: string;
   selectedEffort: string;
   taskIntensity: TaskIntensity;
+  modelIntensity?: ModelIntensity;
+  taskPrecision?: TaskPrecision;
   showTaskIntensity?: boolean;
   permissions: PermissionSelection;
   newChatTarget?: NewChatTarget | null;
@@ -99,6 +113,10 @@ export interface ComposerProps {
   onChangeEffort: (effort: string) => void;
   onChangeServiceTier?: (tier: string | null) => void;
   onChangeIntensity?: (intensity: TaskIntensity) => void;
+  onChangeModelIntensity?: (intensity: ModelIntensity) => void;
+  onChangeTaskPrecision?: (precision: TaskPrecision) => void;
+  onChangeIntensityPair?: (modelIntensity: ModelIntensity, taskPrecision: TaskPrecision) => void;
+  onOpenIntensitySettings?: () => void;
   onChangePermissions?: (perm: PermissionSelection) => void;
   onOpenModels?: () => void;
   v1ChatSettings?: V1ChatSettings | null;
@@ -189,20 +207,6 @@ const CANONICAL_EFFORTS = [
   "xhigh",
   "max",
   "ultra",
-];
-
-const INTENSITY_LEVELS: Array<{
-  value: TaskIntensity;
-  bars: number;
-  labelKey: string;
-  descKey: string;
-}> = [
-  { value: "light", bars: 1, labelKey: "intensity.light", descKey: "intensity.lightDesc" },
-  { value: "basic", bars: 2, labelKey: "intensity.basic", descKey: "intensity.basicDesc" },
-  { value: "standard", bars: 3, labelKey: "intensity.standard", descKey: "intensity.standardDesc" },
-  { value: "deep", bars: 4, labelKey: "intensity.deep", descKey: "intensity.deepDesc" },
-  { value: "very_high", bars: 5, labelKey: "intensity.very_high", descKey: "intensity.very_highDesc" },
-  { value: "extreme", bars: 6, labelKey: "intensity.extreme", descKey: "intensity.extremeDesc" },
 ];
 
 const SANDBOX_MODES: Array<{
@@ -442,6 +446,8 @@ export function Composer({
   selectedModel,
   selectedEffort,
   taskIntensity,
+  modelIntensity,
+  taskPrecision,
   showTaskIntensity = true,
   permissions,
   newChatTarget,
@@ -461,6 +467,10 @@ export function Composer({
   onChangeEffort,
   onChangeServiceTier,
   onChangeIntensity,
+  onChangeModelIntensity,
+  onChangeTaskPrecision,
+  onChangeIntensityPair,
+  onOpenIntensitySettings,
   onChangePermissions,
   onOpenModels,
   v1ChatSettings,
@@ -963,10 +973,65 @@ export function Composer({
     return ordered;
   }, [activeModelOption, selectedEffort]);
 
-  const activeIntensityMeta = useMemo(
-    () =>
-      INTENSITY_LEVELS.find((lvl) => lvl.value === taskIntensity) || INTENSITY_LEVELS[2],
-    [taskIntensity]
+  const activeModelIntensity = useMemo(
+    () => normalizeModelIntensity(modelIntensity ?? v1ChatSettings?.model_intensity),
+    [modelIntensity, v1ChatSettings?.model_intensity]
+  );
+
+  const activeTaskPrecision = useMemo(
+    () => normalizeTaskPrecision(taskPrecision ?? v1ChatSettings?.task_precision),
+    [taskPrecision, v1ChatSettings?.task_precision]
+  );
+
+  const activeModelIntensityMeta = useMemo(
+    () => getModelIntensityMeta(activeModelIntensity),
+    [activeModelIntensity]
+  );
+
+  const activeTaskPrecisionMeta = useMemo(
+    () => getTaskPrecisionMeta(activeTaskPrecision),
+    [activeTaskPrecision]
+  );
+
+  const handleSelectModelIntensity = useCallback(
+    (next: ModelIntensity) => {
+      if (onChangeModelIntensity) {
+        onChangeModelIntensity(next);
+      } else if (onChangeIntensityPair) {
+        onChangeIntensityPair(next, activeTaskPrecision);
+      } else {
+        onChangeIntensity?.(pairToLegacyIntensity(next, activeTaskPrecision));
+      }
+    },
+    [activeTaskPrecision, onChangeIntensity, onChangeIntensityPair, onChangeModelIntensity]
+  );
+
+  const handleSelectTaskPrecision = useCallback(
+    (next: TaskPrecision) => {
+      if (onChangeTaskPrecision) {
+        onChangeTaskPrecision(next);
+      } else if (onChangeIntensityPair) {
+        onChangeIntensityPair(activeModelIntensity, next);
+      } else {
+        onChangeIntensity?.(pairToLegacyIntensity(activeModelIntensity, next));
+      }
+    },
+    [activeModelIntensity, onChangeIntensity, onChangeIntensityPair, onChangeTaskPrecision]
+  );
+
+  const handleSelectIntensityPreset = useCallback(
+    (nextModel: ModelIntensity, nextPrecision: TaskPrecision) => {
+      if (onChangeIntensityPair) {
+        onChangeIntensityPair(nextModel, nextPrecision);
+      } else {
+        onChangeModelIntensity?.(nextModel);
+        onChangeTaskPrecision?.(nextPrecision);
+        if (!onChangeModelIntensity && !onChangeTaskPrecision) {
+          onChangeIntensity?.(pairToLegacyIntensity(nextModel, nextPrecision));
+        }
+      }
+    },
+    [onChangeIntensity, onChangeIntensityPair, onChangeModelIntensity, onChangeTaskPrecision]
   );
 
   // ChatGPT speed tier selector: shown and active ONLY when a ChatGPT model is selected/active
@@ -1040,6 +1105,8 @@ export function Composer({
         effort: v1ChatSettings.effort ?? null,
         service_tier: v1ChatSettings.service_tier ?? null,
         task_intensity: v1ChatSettings.task_intensity ?? taskIntensity,
+        model_intensity: v1ChatSettings.model_intensity ?? activeModelIntensity,
+        task_precision: v1ChatSettings.task_precision ?? activeTaskPrecision,
         permission_ceiling: v1ChatSettings.permission_ceiling,
         permissions: {
           write: v1ChatSettings.permissions?.write ?? "ask",
@@ -1052,7 +1119,7 @@ export function Composer({
       };
       void onChangeV1Settings(updater(base));
     },
-    [onChangeV1Settings, taskIntensity, v1ChatSettings]
+    [activeModelIntensity, activeTaskPrecision, onChangeV1Settings, taskIntensity, v1ChatSettings]
   );
 
   const handleToggleV1Extension = useCallback(
@@ -2366,69 +2433,197 @@ export function Composer({
             </div>
           ) : null}
 
-          {/* Task intensity selector (coordinator mode) */}
+          {/* Dual-track prompt-driven task intensity selector */}
           {mode === "coordinator" && showTaskIntensity ? (
             <div className="cy-popover-anchor" data-cy-popover="intensity">
               <button
                 type="button"
-                className={cn("cy-composer-trigger", openMenu === "intensity" && "is-open")}
+                className={cn(
+                  "cy-composer-trigger cy-composer-intensity-trigger",
+                  openMenu === "intensity" && "is-open"
+                )}
                 disabled={disabled}
-                aria-haspopup="listbox"
+                aria-haspopup="dialog"
                 aria-expanded={openMenu === "intensity"}
                 onClick={() => toggleMenu("intensity")}
-                title={t("intensity.label")}
+                title={t("intensity.triggerTitle", {
+                  model: t(activeModelIntensityMeta.labelKey),
+                  precision: t(activeTaskPrecisionMeta.labelKey),
+                })}
               >
                 <IconGauge size={13} />
                 <span className="cy-composer-trigger-label">
-                  {t(activeIntensityMeta.labelKey)}
+                  {t(activeModelIntensityMeta.labelKey)} · {t(activeTaskPrecisionMeta.labelKey)}
+                </span>
+                <span className="cy-composer-intensity-dots" aria-hidden="true">
+                  <span
+                    className="cy-intensity-dot is-model"
+                    style={{ opacity: 0.35 + (activeModelIntensityMeta.level / 7) * 0.65 }}
+                  />
+                  <span
+                    className="cy-intensity-dot is-precision"
+                    style={{ opacity: 0.35 + (activeTaskPrecisionMeta.level / 7) * 0.65 }}
+                  />
                 </span>
                 <IconChevronDown size={12} className="cy-composer-trigger-caret" />
               </button>
 
               {openMenu === "intensity" ? (
                 <div
-                  className="cy-popover-menu cy-popover-intensity"
-                  role="listbox"
-                  aria-label={t("intensity.label")}
+                  className="cy-popover-menu cy-popover-intensity cy-popover-intensity-dual"
+                  role="dialog"
+                  aria-label={t("intensity.popoverTitle")}
                 >
-                  <div className="cy-popover-section-label">{t("intensity.label")}</div>
-                  {INTENSITY_LEVELS.map((lvl) => {
-                    const isSelected = taskIntensity === lvl.value;
-                    return (
+                  <div className="cy-intensity-pop-head">
+                    <div className="cy-intensity-pop-title-row">
+                      <span className="cy-intensity-pop-title">{t("intensity.popoverTitle")}</span>
+                      <span className="cy-pill" data-tone="active">
+                        <IconSparkles size={10} />
+                        {t("intensity.promptDrivenBadge")}
+                      </span>
+                    </div>
+                    <p className="cy-intensity-pop-sub">{t("intensity.popoverSubtitle")}</p>
+                  </div>
+
+                  {/* Quick combination presets */}
+                  <div className="cy-intensity-pop-presets" role="group" aria-label={t("intensity.presetsLabel")}>
+                    {INTENSITY_PRESETS.map((preset) => {
+                      const isActive =
+                        activeModelIntensity === preset.modelIntensity &&
+                        activeTaskPrecision === preset.taskPrecision;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={cn("cy-intensity-preset-pill", isActive && "is-selected")}
+                          title={t(preset.descKey)}
+                          onClick={() =>
+                            handleSelectIntensityPreset(preset.modelIntensity, preset.taskPrecision)
+                          }
+                        >
+                          {t(preset.labelKey)}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  {/* Dual 7-tier columns */}
+                  <div className="cy-intensity-pop-columns">
+                    <div className="cy-intensity-pop-col" role="listbox" aria-label={t("intensity.modelSection")}>
+                      <div className="cy-intensity-col-head">
+                        <span className="cy-intensity-col-title">
+                          <IconCpu size={12} />
+                          {t("intensity.modelSection")}
+                        </span>
+                        <span className="cy-intensity-col-hint">{t("intensity.modelScaleHint")}</span>
+                      </div>
+                      {MODEL_INTENSITY_LEVELS.map((lvl) => {
+                        const isSelected = activeModelIntensity === lvl.value;
+                        return (
+                          <button
+                            key={lvl.value}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            className={cn("cy-popover-item cy-intensity-option", isSelected && "is-selected")}
+                            title={t(lvl.descKey)}
+                            onClick={() => handleSelectModelIntensity(lvl.value)}
+                          >
+                            <div className="cy-popover-item-main">
+                              <div className="cy-popover-item-head">
+                                <span className="cy-popover-item-title">
+                                  <span className="cy-intensity-opt-num cy-tabular">{lvl.level}</span>
+                                  {t(lvl.labelKey)}
+                                </span>
+                                <span className="cy-intensity-bars cy-intensity-bars-7 is-model" aria-hidden="true">
+                                  {Array.from({ length: 7 }, (_, i) => (
+                                    <span
+                                      key={i}
+                                      className={cn("cy-intensity-bar", i < lvl.level && "is-filled")}
+                                    />
+                                  ))}
+                                </span>
+                              </div>
+                              <span className="cy-popover-item-desc">{t(lvl.shortDescKey)}</span>
+                            </div>
+                            {isSelected ? (
+                              <IconCheck size={12} className="cy-popover-check" />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="cy-intensity-pop-col" role="listbox" aria-label={t("intensity.precisionSection")}>
+                      <div className="cy-intensity-col-head">
+                        <span className="cy-intensity-col-title">
+                          <IconGauge size={12} />
+                          {t("intensity.precisionSection")}
+                        </span>
+                        <span className="cy-intensity-col-hint">{t("intensity.precisionScaleHint")}</span>
+                      </div>
+                      {TASK_PRECISION_LEVELS.map((lvl) => {
+                        const isSelected = activeTaskPrecision === lvl.value;
+                        return (
+                          <button
+                            key={lvl.value}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            className={cn("cy-popover-item cy-intensity-option", isSelected && "is-selected")}
+                            title={t(lvl.descKey)}
+                            onClick={() => handleSelectTaskPrecision(lvl.value)}
+                          >
+                            <div className="cy-popover-item-main">
+                              <div className="cy-popover-item-head">
+                                <span className="cy-popover-item-title">
+                                  <span className="cy-intensity-opt-num cy-tabular">{lvl.level}</span>
+                                  {t(lvl.labelKey)}
+                                </span>
+                                <span className="cy-intensity-bars cy-intensity-bars-7 is-precision" aria-hidden="true">
+                                  {Array.from({ length: 7 }, (_, i) => (
+                                    <span
+                                      key={i}
+                                      className={cn("cy-intensity-bar", i < lvl.level && "is-filled")}
+                                    />
+                                  ))}
+                                </span>
+                              </div>
+                              <span className="cy-popover-item-desc">{t(lvl.shortDescKey)}</span>
+                            </div>
+                            {isSelected ? (
+                              <IconCheck size={12} className="cy-popover-check" />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Active policy summary + prompt studio link */}
+                  <div className="cy-intensity-pop-footer">
+                    <div className="cy-intensity-pop-summary">
+                      <span className="cy-intensity-pop-summary-line">
+                        <strong>{t(activeModelIntensityMeta.labelKey)}</strong>：{t(activeModelIntensityMeta.descKey)}
+                      </span>
+                      <span className="cy-intensity-pop-summary-line">
+                        <strong>{t(activeTaskPrecisionMeta.labelKey)}</strong>：{t(activeTaskPrecisionMeta.descKey)}
+                      </span>
+                    </div>
+                    {onOpenIntensitySettings ? (
                       <button
-                        key={lvl.value}
                         type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        className={cn("cy-popover-item", isSelected && "is-selected")}
+                        className="cy-btn cy-btn-ghost cy-btn-xs cy-intensity-pop-link"
                         onClick={() => {
-                          onChangeIntensity?.(lvl.value);
                           setOpenMenu(null);
+                          onOpenIntensitySettings();
                         }}
                       >
-                        <div className="cy-popover-item-main">
-                          <div className="cy-popover-item-head">
-                            <span className="cy-popover-item-title">{t(lvl.labelKey)}</span>
-                            <span className="cy-intensity-bars" aria-hidden="true">
-                              {Array.from({ length: 6 }, (_, i) => (
-                                <span
-                                  key={i}
-                                  className={cn(
-                                    "cy-intensity-bar",
-                                    i < lvl.bars && "is-filled"
-                                  )}
-                                />
-                              ))}
-                            </span>
-                          </div>
-                          <span className="cy-popover-item-desc">{t(lvl.descKey)}</span>
-                        </div>
-                        {isSelected ? (
-                          <IconCheck size={13} className="cy-popover-check" />
-                        ) : null}
+                        <IconSparkles size={11} />
+                        <span>{t("intensity.customizePrompts")}</span>
                       </button>
-                    );
-                  })}
+                    ) : null}
+                  </div>
                 </div>
               ) : null}
             </div>

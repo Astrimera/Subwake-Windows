@@ -106,6 +106,7 @@ impl Service {
     async fn dispatch(self: &Arc<Self>, running: &mut JoinSet<Result<()>>) -> Result<()> {
         self.store.deliver_pending_reports().await?;
         self.store.wake_waiters().await?;
+        self.store.reconcile_stalled_supervisors().await?;
         let slots = [
             (RunLane::Coordinator, 1),
             (RunLane::Manager, self.workers.min(4)),

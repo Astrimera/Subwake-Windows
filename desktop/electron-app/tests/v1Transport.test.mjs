@@ -205,6 +205,8 @@ describe("v1 route allowlist validation", () => {
       ["DELETE", "/work-memories/note1"],
       ["GET", "/model-preferences"],
       ["PUT", "/model-preferences"],
+      ["GET", "/intensity-settings"],
+      ["PUT", "/intensity-settings"],
       ["GET", "/summary-settings"],
       ["PUT", "/summary-settings"],
       ["GET", "/extensions"],

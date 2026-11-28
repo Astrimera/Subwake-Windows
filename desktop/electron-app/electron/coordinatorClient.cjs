@@ -41,6 +41,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/capabilities$/, methods: new Set(["GET"]) },
   { pattern: /^\/state$/, methods: new Set(["GET"]) },
   { pattern: /^\/permissions$/, methods: new Set(["GET", "PATCH"]) },
+  { pattern: /^\/intensity-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/events$/, methods: new Set(["GET"]) },
   { pattern: /^\/admin\/shutdown$/, methods: new Set(["POST"]) },
 

@@ -6,6 +6,7 @@ mod extensions;
 mod files;
 mod http;
 mod imports;
+mod intensity;
 mod legacy;
 mod process;
 mod provider;

@@ -71,6 +71,10 @@ pub struct ChatSettings {
     pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_intensity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_intensity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_precision: Option<String>,
     pub permissions: Permissions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_ceiling: Option<Permissions>,

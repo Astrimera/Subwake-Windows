@@ -20,6 +20,8 @@ import type {
   V1HttpMethod,
   V1Input,
   V1InputReceipt,
+  V1IntensitySettingsResponse,
+  V1IntensitySettingsUpdate,
   V1LegacyImportResponse,
   V1McpEntry,
   V1McpImportFormat,
@@ -102,6 +104,10 @@ export const v1Api = {
     v1Call<V1Snapshot>("GET", "/state", undefined, { signal, timeout: 15000 }),
   updatePermissions: (patch: Partial<V1Permissions>) =>
     v1Call<V1GlobalPermissions>("PATCH", "/permissions", patch),
+  getIntensitySettings: () =>
+    v1Call<V1IntensitySettingsResponse>("GET", "/intensity-settings"),
+  updateIntensitySettings: (patch: V1IntensitySettingsUpdate) =>
+    v1Call<V1IntensitySettingsResponse>("PUT", "/intensity-settings", patch),
 
   /* Projects */
   listProjects: () => v1Call<{ projects: V1Project[] }>("GET", "/projects"),

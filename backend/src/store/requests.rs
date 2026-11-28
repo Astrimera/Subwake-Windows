@@ -39,6 +39,8 @@ pub(crate) async fn validate_chat_settings(
             return Err(Fault::invalid("unsupported task_intensity value"));
         }
     }
+    crate::intensity::ModelIntensity::parse_optional(settings.model_intensity.as_deref())?;
+    crate::intensity::TaskPrecision::parse_optional(settings.task_precision.as_deref())?;
     if settings.model_id.is_some() || settings.effort.is_some() {
         let base_model = settings
             .model_id

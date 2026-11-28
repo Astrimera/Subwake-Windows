@@ -1,6 +1,9 @@
 mod delivery;
+mod stall;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use stall::SuspendDecision;
 
 use super::{
     Store,
@@ -145,21 +148,14 @@ pub(super) async fn last_reply(
     .await?)
 }
 
-pub(super) async fn suspend_if_pending(db: &mut SqliteConnection, run: &Run) -> Result<bool> {
-    let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-           SELECT 1 FROM tasks t JOIN runs child ON child.id=t.active_run_id
-           WHERE t.supervisor_run_id=?
-             AND child.state NOT IN ('succeeded','failed','cancelled')
-             AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks p ON p.id=d.prerequisite
-               WHERE d.task_id=t.id AND p.state IN ('failed','cancelled'))
-         )",
-    )
-    .bind(&run.id)
-    .fetch_one(&mut *db)
-    .await?;
-    if !pending {
-        return Ok(false);
+pub(super) async fn suspend_if_pending(
+    db: &mut SqliteConnection,
+    run: &Run,
+) -> Result<SuspendDecision> {
+    match stall::evaluate_before_suspend(db, run).await? {
+        SuspendDecision::Finish => return Ok(SuspendDecision::Finish),
+        SuspendDecision::WokeForStall => return Ok(SuspendDecision::WokeForStall),
+        SuspendDecision::Suspended => {}
     }
     sqlx::query("UPDATE runs SET awaiting_reports=1,answer_ready=0 WHERE id=?")
         .bind(&run.id)
@@ -183,7 +179,7 @@ pub(super) async fn suspend_if_pending(db: &mut SqliteConnection, run: &Run) -> 
         )
         .await?;
     }
-    Ok(true)
+    Ok(SuspendDecision::Suspended)
 }
 
 impl Store {
