@@ -33,6 +33,7 @@ import type {
   V1Message,
   V1Model,
   V1ModelCapabilities,
+  V1OrchestrationSettings,
   V1Permissions,
   V1Project,
   V1Role,
@@ -56,6 +57,7 @@ import {
   pairToLegacyIntensity,
   resolveChatIntensityPair,
 } from "./lib/intensity";
+import { normalizeOrchestrationSettings } from "./lib/orchestration";
 import {
   buildV1ConversationMessages,
   canSteerV1Run,
@@ -262,7 +264,15 @@ export function App() {
     return stored === "compact" || stored === "relaxed" ? stored : "default";
   });
   const [settingsSectionRequest, setSettingsSectionRequest] = useState<{
-    section: "account" | "models" | "intensity" | "general" | "permissions" | "projects" | "memory";
+    section:
+      | "account"
+      | "models"
+      | "intensity"
+      | "orchestration"
+      | "general"
+      | "permissions"
+      | "projects"
+      | "memory";
     nonce: number;
   } | null>(null);
 
@@ -401,6 +411,13 @@ export function App() {
     useState<V1GlobalIntensitySettings | null>(null);
   const applyIntensitySettings = useCallback((next: V1GlobalIntensitySettings) => {
     setV1IntensitySettings((current) =>
+      !current || next.revision >= current.revision ? next : current
+    );
+  }, []);
+  const [v1OrchestrationSettings, setV1OrchestrationSettings] =
+    useState<V1OrchestrationSettings | null>(null);
+  const applyOrchestrationSettings = useCallback((next: V1OrchestrationSettings) => {
+    setV1OrchestrationSettings((current) =>
       !current || next.revision >= current.revision ? next : current
     );
   }, []);
@@ -978,6 +995,11 @@ export function App() {
           if (snap.intensity_settings) {
             applyIntensitySettings(snap.intensity_settings);
           }
+          if (snap.orchestration_settings) {
+            applyOrchestrationSettings(
+              normalizeOrchestrationSettings(snap.orchestration_settings)
+            );
+          }
           setV1Models(snap.models || []);
           setV1SummarySettings(snap.summary_settings || null);
           if (snap.cursor >= modelPreferenceSeqRef.current) {
@@ -1022,7 +1044,7 @@ export function App() {
         setSidebarError(msg);
       }
     },
-    [applyGlobalPermissions, applyIntensitySettings, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows, syncChatTimeline]
+    [applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows, syncChatTimeline]
   );
 
   const bootstrapBackend = useCallback(async () => {
@@ -1472,8 +1494,14 @@ export function App() {
         case "task.dispatched":
         case "task.state":
         case "task.stalled":
+        case "task.review_cap_reached":
         case "task.continued":
         case "task.completed": {
+          if (ev.kind === "task.review_cap_reached") {
+            const title = typeof ev.data?.title === "string" ? ev.data.title : ev.task_id || "";
+            const max = typeof ev.data?.max_rounds === "number" ? ev.data.max_rounds : 2;
+            pushToast(t("orchestration.reviewCapReachedToast", { max, title }), "info");
+          }
           void v1Api
             .listTasks({ limit: 200 })
             .then((r) => setV1Tasks(r.tasks || []))
@@ -1545,6 +1573,19 @@ export function App() {
             void v1Api
               .getIntensitySettings()
               .then((res) => applyIntensitySettings(res.settings))
+              .catch(() => {});
+          }
+          break;
+        }
+
+        case "orchestration.settings_changed": {
+          const data = ev.data as Partial<V1OrchestrationSettings> | undefined;
+          if (data && typeof data.revision === "number") {
+            applyOrchestrationSettings(normalizeOrchestrationSettings(data));
+          } else {
+            void v1Api
+              .getOrchestrationSettings()
+              .then((res) => applyOrchestrationSettings(normalizeOrchestrationSettings(res)))
               .catch(() => {});
           }
           break;
@@ -1639,7 +1680,7 @@ export function App() {
       offStatus();
       offEvent();
     };
-  }, [applyGlobalPermissions, applyIntensitySettings, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId]);
+  }, [applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, pushToast, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId]);
 
   /* ============================================================================
    * Derived View Models (Projects, Sessions, Connections, Active CoordState)
@@ -3781,6 +3822,8 @@ export function App() {
                     onChangeGlobalPermissions={handleChangeGlobalPermissions}
                     v1IntensitySettings={v1IntensitySettings}
                     onIntensitySettingsSaved={applyIntensitySettings}
+                    v1OrchestrationSettings={v1OrchestrationSettings}
+                    onOrchestrationSettingsSaved={applyOrchestrationSettings}
                     onModelPreferencesSaved={setV1ModelPreferences}
                     onV1Refresh={() => refreshV1Snapshot({ startStream: false })}
                     onOpenHarnessImport={(tab) => handleOpenHarnessImport(tab || "chats")}

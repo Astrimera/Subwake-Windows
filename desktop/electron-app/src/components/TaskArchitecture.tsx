@@ -21,6 +21,7 @@ import {
 import type { TaskPlanNode } from "../lib/format";
 import { hasDesktopBridge, makeRequestId } from "../lib/ipc";
 import { isV1RunActive } from "../lib/v1Adapters";
+import { taskKindI18nKey } from "../lib/orchestration";
 import { v1Api } from "../lib/v1Client";
 import { DelegationTree } from "./DelegationTree";
 import { TaskReports } from "./TaskReports";
@@ -403,6 +404,21 @@ export function TaskArchitecture({
                   data-tone={resolveTaskTone(effectiveRunState)}
                 >
                   {translateStatus(effectiveRunState, t)}
+                </span>
+              )}
+
+              {task.task_kind && taskKindI18nKey(task.task_kind) && (
+                <span className="cy-pill" data-tone="active">
+                  {t(taskKindI18nKey(task.task_kind)!)}
+                  {task.task_kind === "code_review" && task.review_round
+                    ? ` · R${task.review_round}`
+                    : ""}
+                </span>
+              )}
+
+              {task.read_only && (
+                <span className="cy-pill" data-tone="idle">
+                  {t("orchestration.readOnlyBadge")}
                 </span>
               )}
 

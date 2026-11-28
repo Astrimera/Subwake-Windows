@@ -220,6 +220,19 @@ impl Store {
     }
 }
 
+pub(super) async fn deliver_without_waking(db: &mut SqliteConnection) -> Result<()> {
+    let reports: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT r.seq,t.source_chat_id,r.detail FROM delegation_reports r
+         JOIN tasks t ON t.id=r.task_id WHERE r.delivered_at IS NULL ORDER BY r.seq",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for (seq, chat, text) in reports {
+        delivery::show_only(db, &chat, seq, text).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn report_failed_dependencies(
     db: &mut SqliteConnection,
     task_id: &str,

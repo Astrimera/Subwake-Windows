@@ -8,6 +8,7 @@ mod http;
 mod imports;
 mod intensity;
 mod legacy;
+mod orchestration;
 mod process;
 mod provider;
 mod store;
@@ -56,12 +57,13 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
     let listener = TcpListener::bind(config.bind).await?;
     let token = format!("{}{}", types::id(), types::id());
     let app = Arc::new(engine::Service::new(
-        store,
+        store.clone(),
         config.workers,
         shutdown.clone(),
         &format!("http://{}", listener.local_addr()?),
     )?);
-    app.store.recover().await?;
+    store.finish_agent_quit().await?;
+    store.recover().await?;
     write_connection(&root, listener.local_addr()?, &token)?;
     let mut scheduler = tokio::spawn(app.clone().schedule());
     tracing::info!(address = %listener.local_addr()?, "CodeY backend ready");
@@ -79,8 +81,10 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
             (server.await, result)
         }
     };
+    let quit_result = store.finish_agent_quit().await;
     let _ = std::fs::remove_file(root.join("connection-v1.json"));
     drop(lock);
+    quit_result?;
     scheduler.context("CodeY scheduler stopped unexpectedly")??;
     result?;
     Ok(())

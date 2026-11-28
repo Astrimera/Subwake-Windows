@@ -245,6 +245,18 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "intensity-settings",
                 "Update default model_intensity (ultra_low|low|value|balanced|strong|flagship|max), default_task_precision (rapid|quick|standard|thorough|meticulous|proactive|obsessive), or prompt overrides."
             ),
+            a!(
+                "orchestration.settings",
+                "GET",
+                "orchestration-settings",
+                "Read multi-model orchestration role bindings (lead/advisor/worker/reviewer/browser_research), two-tier review gate settings, ask-first checklist, and rules."
+            ),
+            a!(
+                "orchestration.update",
+                "PUT",
+                "orchestration-settings",
+                "Update multi-model orchestration settings: enabled, roles, review_gate (max_rounds, default_effort, high_risk_effort, high_risk_patterns, blocking_categories), ask_first_checklist, global_rules, role_rules."
+            ),
             a!("run", "GET", "runs/{id}", "Inspect a run."),
             a!(
                 "run.cancel",

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::agents::Tier;
 use crate::error::{Fault, Result};
+use crate::orchestration::TaskKind;
 use crate::types::{Run, digest, nonempty, now};
 use serde_json::json;
 use sqlx::SqliteConnection;
@@ -27,15 +28,26 @@ impl Store {
         task_id: &str,
         request: Submission,
     ) -> Result<Run> {
+        self.follow_up_task_with_options(actor, task_id, request, false)
+            .await
+    }
+
+    pub async fn follow_up_task_with_options(
+        &self,
+        actor: Option<&Run>,
+        task_id: &str,
+        request: Submission,
+        allow_extra_review_round: bool,
+    ) -> Result<Run> {
         nonempty(&request.request_id, 160, "request_id")?;
         let key = if actor.is_some() {
             format!("agent:{}", request.request_id)
         } else {
             format!("user:{}", request.request_id)
         };
-        let hash = digest(&serde_json::to_vec(&request)?);
+        let hash = digest(&serde_json::to_vec(&(&request, allow_extra_review_round))?);
         let mut tx = self.write().await?;
-        let task = require_task(&mut tx, task_id).await?;
+        let mut task = require_task(&mut tx, task_id).await?;
         if let Some(actor) = actor {
             if task.source_chat_id != actor.chat_id {
                 return Err(Fault::invalid("only the delegating chat can follow up"));
@@ -69,7 +81,7 @@ impl Store {
         }
         if let Some(actor) = actor {
             super::effects::assert_active(&mut tx, actor).await?;
-            if actor.chat_id == "top" {
+            if actor.chat_id == "top" && !task.spec.read_only {
                 let target = require_chat(&mut tx, &task.target_chat_id).await?;
                 if let Some(project) = &target.project_id {
                     let manager: Option<String> =
@@ -104,6 +116,49 @@ impl Store {
             .ok_or_else(|| Fault::conflict("task has no active run"))?;
         let run = require_run(&mut tx, current).await?;
         let user_authored = actor.is_none();
+        if actor.is_some()
+            && run.terminal()
+            && task.spec.task_kind == Some(TaskKind::CodeReview)
+        {
+            let orchestration = crate::orchestration::read_global(&mut tx).await?;
+            if orchestration.enabled && orchestration.review_gate.enabled {
+                let completed_rounds: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE task_id=?")
+                        .bind(task_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                let next_round = completed_rounds + 1;
+                if next_round > i64::from(orchestration.review_gate.max_rounds)
+                    && !allow_extra_review_round
+                {
+                    event(
+                        &mut tx,
+                        "task.review_cap_reached",
+                        Some(&task.source_chat_id),
+                        Some(&run.id),
+                        Some(task_id),
+                        json!({
+                            "title": task.spec.title,
+                            "completed_rounds": completed_rounds,
+                            "max_rounds": orchestration.review_gate.max_rounds,
+                        }),
+                    )
+                    .await?;
+                    self.commit(tx).await?;
+                    return Err(Fault::conflict(format!(
+                        "code review for task {} reached the cap of {} rounds ({} completed). Do NOT start another review round automatically—call ask_user so the user can decide whether to accept/ship as-is or authorize an extra review round (if approved, retry follow_up_task with allow_extra_review_round=true).",
+                        task.id, orchestration.review_gate.max_rounds, completed_rounds
+                    )));
+                }
+                task.spec.review_round = Some(next_round.clamp(1, 20) as u8);
+                sqlx::query("UPDATE tasks SET spec=?,updated_at=? WHERE id=?")
+                    .bind(serde_json::to_string(&task.spec)?)
+                    .bind(now())
+                    .bind(task_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
         let selected = if run.terminal() {
             continue_task(&mut tx, &task, request, user_authored).await?
         } else {

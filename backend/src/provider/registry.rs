@@ -289,6 +289,7 @@ pub(super) async fn delete_model_record(db: &mut SqliteConnection, id: &str) -> 
         return Err(Fault::missing("model"));
     }
     super::preferences::ModelPreferences::remove_model(db, id).await?;
+    crate::orchestration::remove_model(db, id).await?;
     let chats: Vec<String> = sqlx::query_scalar(
         "UPDATE chats SET settings=json_remove(settings,'$.model_id','$.effort','$.service_tier')
          WHERE json_extract(settings,'$.model_id')=? RETURNING id",

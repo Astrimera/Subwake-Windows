@@ -5,6 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
 const { spawn } = require("node:child_process");
+const { requestAgentQuit, waitForBackendExit } = require("./backendQuit.cjs");
 
 const desktopRoot = path.resolve(__dirname, "..", "..");
 const repoRoot = path.resolve(desktopRoot, "..");
@@ -42,6 +43,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/state$/, methods: new Set(["GET"]) },
   { pattern: /^\/permissions$/, methods: new Set(["GET", "PATCH"]) },
   { pattern: /^\/intensity-settings$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/orchestration-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/events$/, methods: new Set(["GET"]) },
   { pattern: /^\/admin\/shutdown$/, methods: new Set(["POST"]) },
 
@@ -1568,7 +1570,6 @@ function scheduleV1AutoRestart() {
 }
 
 async function ensureBackendInternal() {
-  v1ShuttingDown = false;
   clearV1RestartTimer();
   const dataDir = getV1DataDir();
 
@@ -1591,6 +1592,7 @@ async function ensureBackendInternal() {
   }
 
   // 2. Locate codey-backend binary
+  if (v1ShuttingDown) return { ok: false, status: "shutting_down" };
   const backendBin = resolveBackendBinary();
   if (!backendBin) {
     return {
@@ -1785,6 +1787,7 @@ async function ensureBackendInternal() {
 }
 
 function ensureBackend() {
+  if (v1ShuttingDown) return Promise.resolve({ ok: false, status: "shutting_down" });
   if (!inFlightEnsure) {
     inFlightEnsure = ensureBackendInternal().finally(() => {
       inFlightEnsure = null;
@@ -1793,16 +1796,24 @@ function ensureBackend() {
   return inFlightEnsure;
 }
 
-async function shutdownBackend({ preserveResponsibilities = false } = {}) {
+async function shutdownBackend({ preserveResponsibilities = false, cancelAgents = false } = {}) {
   v1ShuttingDown = true;
   clearV1RestartTimer();
-  stopEventStream();
+  if (inFlightEnsure) await inFlightEnsure.catch(() => {});
 
-  // Best-effort POST /admin/shutdown (2s timeout)
+  let quitPid;
   try {
-    const endpoint =
-      cachedV1Endpoint || (await readV1Connection(getV1DataDir()).catch(() => null));
-    if (endpoint) {
+    const dataDir = getV1DataDir();
+    const endpoint = await readV1Connection(dataDir).catch((error) => {
+      if (cancelAgents && error.code !== "ENOENT") throw error;
+      return cachedV1Endpoint;
+    });
+    if (cancelAgents) {
+      await requestAgentQuit(dataDir, endpoint, sendV1HttpJson);
+      quitPid = endpoint?.pid ?? v1Child?.pid;
+      v1StartedReady = false;
+    } else if (endpoint) {
+      stopEventStream();
       if (preserveResponsibilities) {
         const status = await sendV1HttpJson(
           endpoint,
@@ -1825,18 +1836,23 @@ async function shutdownBackend({ preserveResponsibilities = false } = {}) {
         { timeout: 2000 }
       ).catch(() => {});
     }
-  } catch {
-    // ignore shutdown request errors
+  } catch (error) {
+    if (cancelAgents) {
+      v1ShuttingDown = false;
+      throw error;
+    }
   }
+  stopEventStream();
 
-  // Wait up to 4s for spawned child exit
+  // Only force-stop a child this desktop spawned. An explicit quit is durable
+  // even if a blocked transport prevents the normal shutdown from draining.
   if (v1Child && v1ChildExitPromise) {
     const childRef = v1Child;
     let timeoutHandle = null;
     await Promise.race([
       v1ChildExitPromise,
       new Promise((resolve) => {
-        timeoutHandle = setTimeout(resolve, 4000);
+        timeoutHandle = setTimeout(resolve, cancelAgents ? 10000 : 4000);
         if (typeof timeoutHandle.unref === "function") {
           timeoutHandle.unref();
         }
@@ -1855,6 +1871,14 @@ async function shutdownBackend({ preserveResponsibilities = false } = {}) {
     }
   }
 
+  if (quitPid) {
+    try {
+      await waitForBackendExit(quitPid);
+    } catch (error) {
+      v1ShuttingDown = false;
+      throw error;
+    }
+  }
   cachedV1Endpoint = null;
   cachedV1Capabilities = null;
 }

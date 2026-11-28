@@ -3823,3 +3823,91 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* Multi-Model Orchestration Settings */
+.cy-orch-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.cy-orch-role-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.cy-orch-role-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+}
+
+.cy-orch-role-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cy-orch-role-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cy-orch-role-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cy-orch-role-key {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.cy-orch-role-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-muted);
+  line-height: 1.45;
+}
+
+.cy-orch-role-controls {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.cy-orch-control-col,
+.cy-orch-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cy-orch-field {
+  margin-top: 12px;
+}
+
+.cy-orch-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 8px;
+}
+
+@media (max-width: 820px) {
+  .cy-orch-grid-3,
+  .cy-orch-role-controls {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

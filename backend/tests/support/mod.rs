@@ -165,8 +165,12 @@ impl Backend {
         }
     }
 
-    pub async fn stop(mut self) -> Result<()> {
+    pub async fn stop(self) -> Result<()> {
         self.post("/admin/shutdown", json!({})).await?;
+        self.wait_for_exit().await
+    }
+
+    pub async fn wait_for_exit(mut self) -> Result<()> {
         ensure!(
             tokio::time::timeout(Duration::from_secs(6), self.child.wait())
                 .await??

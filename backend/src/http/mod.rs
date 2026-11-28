@@ -65,8 +65,13 @@ fn api_routes() -> Router<Arc<Service>> {
             "/intensity-settings",
             get(intensity_settings).put(update_intensity_settings),
         )
+        .route(
+            "/orchestration-settings",
+            get(orchestration_settings).put(update_orchestration_settings),
+        )
         .route("/events", get(events))
         .route("/admin/shutdown", post(shutdown))
+        .route("/admin/quit", post(quit))
         .merge(chats::routes())
         .merge(work::routes())
         .merge(responsibilities::routes())
@@ -129,6 +134,7 @@ async fn capabilities() -> Json<Value> {
         "agent_roles",
         "global_permissions",
         "prompt_driven_intensity",
+        "multi_model_orchestration",
         "three_tier_delegation",
         "delegation_wakeups",
         "legacy_import",
@@ -157,6 +163,11 @@ async fn capabilities() -> Json<Value> {
 async fn shutdown(State(service): State<Arc<Service>>) -> Json<Value> {
     service.shutdown.cancel();
     Json(json!({"ok":true}))
+}
+
+async fn quit(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
+    service.store.request_agent_quit().await?;
+    Ok(shutdown(State(service)).await)
 }
 
 async fn global_permissions(
@@ -191,6 +202,21 @@ async fn update_intensity_settings(
     ))
 }
 
+async fn orchestration_settings(
+    State(service): State<Arc<Service>>,
+) -> Result<Json<crate::orchestration::OrchestrationSettings>> {
+    Ok(Json(service.store.orchestration_settings().await?))
+}
+
+async fn update_orchestration_settings(
+    State(service): State<Arc<Service>>,
+    Body(update): Body<crate::orchestration::OrchestrationSettingsUpdate>,
+) -> Result<Json<crate::orchestration::OrchestrationSettings>> {
+    Ok(Json(
+        service.store.update_orchestration_settings(update).await?,
+    ))
+}
+
 async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
     let store = &service.store;
     // Read the watermark first. Changes during this snapshot are replayed by SSE.
@@ -211,6 +237,7 @@ async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
         "models":store.models().await?,"model_preferences":store.model_preferences().await?.preferences,
         "global_permissions":store.global_permissions().await?,
         "intensity_settings":store.intensity_settings().await?,
+        "orchestration_settings":store.orchestration_settings().await?,
         "summary_settings":store.summary_settings().await?}),
     ))
 }

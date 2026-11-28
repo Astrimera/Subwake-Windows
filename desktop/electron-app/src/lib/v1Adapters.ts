@@ -1060,6 +1060,10 @@ export function mapV1TaskToAgentTask(
     result_excerpt: task.result_excerpt,
     blocked_dependencies: task.blocked_dependencies,
     role_id: task.spec.role_id ?? null,
+    task_kind: task.spec.task_kind ?? null,
+    read_only: Boolean(task.spec.read_only),
+    review_round: task.spec.review_round ?? null,
+    high_risk_paths: task.spec.high_risk_paths || [],
     required_capabilities: task.spec.required_capabilities || [],
     expected_artifacts: task.spec.artifacts || [],
   };

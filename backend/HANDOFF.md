@@ -26,7 +26,7 @@ cargo test --locked
 - 默认监听 `127.0.0.1:0`，由系统分配端口。`--bind` 只接受回环地址。`--workers` 控制执行代理与快速对话共用的并发额度，默认 6，范围 1–32。总控有独立的 1 个额度，负责人有独立的 `min(--workers, 4)` 个额度。
 - 启动器必须选一个 CodeY 专用的用户目录。`--data-dir` 优先于 `CODEY_DATA_DIR`，Windows 默认 `%LOCALAPPDATA%\CodeY\backend-v1`，Unix 默认 `$XDG_DATA_HOME/CodeY/backend-v1` 或 `~/.local/share/CodeY/backend-v1`。同一目录一次由一个后端进程持锁。
 - 后端打开 SQLite、恢复中断状态后，在数据目录写出 `connection-v1.json`。主进程读出 `api_version`、`base_url`、`token` 和 `pid`，发出带凭据的 `GET /health`，收到 `status: "ready"` 即可加载。上次崩溃可能留下旧连接文件，应以本次进程和健康检查为准。
-- `/api/v1` 下所有 API 请求使用 `Authorization: Bearer <token>`。由 Electron 主进程持有连接凭据，通过 preload 提供受限 IPC 并转发事件。后端拒绝带 `Origin` 的 API 请求，请从主进程发 HTTP 请求。对系统浏览器开放的回调为监听根地址上的 `GET /oauth/mcp/callback`，使用一次性 OAuth state 校验。连接文件随启动轮换，正常退出后移除。主进程应监控子进程退出，并使用带退避的重启。桌面退出时通过 `GET /responsibilities/keep-alive` 查询待处理的派工回报、任务与长期事项是否需要后台服务。返回 `needed:false` 时发 `POST /admin/shutdown`，再等待进程退出。
+- `/api/v1` 下所有 API 请求使用 `Authorization: Bearer <token>`。由 Electron 主进程持有连接凭据，通过 preload 提供受限 IPC 并转发事件。后端拒绝带 `Origin` 的 API 请求，请从主进程发 HTTP 请求。对系统浏览器开放的回调为监听根地址上的 `GET /oauth/mcp/callback`，使用一次性 OAuth state 校验。连接文件随启动轮换，正常退出后移除。主进程应监控子进程退出，并使用带退避的重启。用户从系统托盘选择「退出」时发 `POST /admin/quit`，等待当前后端退出。其余桌面退出路径通过 `GET /responsibilities/keep-alive` 查询是否需要后台服务，返回 `needed:false` 时发 `POST /admin/shutdown`。
 - 数据目录包含 `codey.sqlite3`（含运行时 WAL）、`files/` 和显式导入的 `skills/`。启动前备份上一版 CodeY 专用数据目录。新进程在事务中升级已交付的 schema 2–8，保留会话 ID、类型、历史、任务、审批、事件游标和文件引用。schema 9 在原工作记忆表中加入对话范围与代理维护的条目键。回滚旧程序时需停服并恢复升级前对应版本的备份。全新目录只有新建的顶层会话。CodeY 会话和扩展使用自己的存储，历史导入从用户选定的文件开始。
 - 单用户桌面后端。内置文件工具以登记的项目目录为边界。文件和父路径以实际打开的句柄核验。获准的 shell、已启用的本机 MCP 程序以当前用户身份执行，具备该用户的操作系统权限。内置命令进程保留常用 PATH、Rust 和 MSVC 开发变量，并配置 Windows PowerShell 输出为 UTF-8。以审批卡明确展示实际操作。MCP 的连接和工具发现也会启动已启用的服务器，导入插件时请把服务器命令、参数和环境变量映射展示给用户。
 
@@ -64,6 +64,7 @@ cargo test --locked
 | `GET /state` | `{cursor,top_chat_id,projects,chats,chats_next_cursor,tasks,tasks_next_cursor,runs,approvals,models,global_permissions,summary_settings}`，用于启动视图 |
 | `GET /events?after=seq` | SSE。支持 `Last-Event-ID` |
 | `POST /admin/shutdown` | 返回 `{ok:true}` 后停止接单 |
+| `POST /admin/quit` | 持久化用户的退出请求并返回 `{ok:true}`。进程退出时取消所有未结束轮次和待审批调用，将待回报写入历史。退出被打断时，下次启动先完成取消，再恢复调度 |
 | `GET /projects` | `{projects}`，项目的 `manager_chat_id` 是固定负责人会话 ID，首次启动前为空 |
 | `POST /projects` | `{title,root}`，根目录为已存在、绝对、可解析的项目目录。同一路径更新标题 |
 | `GET /chats` | `{chats,next_cursor}`。可用 `mode=quick` 或 `mode=workspace` 筛选。查询 `project` 接受项目 ID、名称或登记路径，`search` 匹配标题和历史文本。`archived=true` 包含归档。续页使用同样的筛选条件和 `cursor` |

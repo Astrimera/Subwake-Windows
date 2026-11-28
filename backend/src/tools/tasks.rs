@@ -58,8 +58,14 @@ pub async fn follow_up(store: &Store, actor: &Run, call_id: &str, args: &Value) 
         effort: args["effort"].as_str().map(str::to_owned),
         max_steps: None,
     };
+    let allow_extra_review_round = args["allow_extra_review_round"].as_bool().unwrap_or(false);
     let run = store
-        .follow_up_task(Some(actor), super::required(args, "task_id")?, request)
+        .follow_up_task_with_options(
+            Some(actor),
+            super::required(args, "task_id")?,
+            request,
+            allow_extra_review_round,
+        )
         .await?;
     Ok(json!({"ok":true,"run":run}))
 }

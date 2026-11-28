@@ -14,6 +14,7 @@ import type {
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
 import { hasDesktopBridge, makeRequestId } from "../../lib/ipc";
+import { taskKindI18nKey } from "../../lib/orchestration";
 import { v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
 import { CustomSelect } from "../CustomSelect";
@@ -806,6 +807,19 @@ export function MonitorPage({
                 {resolveModelLabel(task.run_model_id)}
                 {task.run_effort ? ` · ${task.run_effort}` : ""}
               </span>
+            </span>
+          ) : null}
+          {task.spec.task_kind && taskKindI18nKey(task.spec.task_kind) ? (
+            <span className="cy-tag" data-tone="accent">
+              {t(taskKindI18nKey(task.spec.task_kind)!)}
+              {task.spec.task_kind === "code_review" && task.spec.review_round
+                ? ` · R${task.spec.review_round}`
+                : ""}
+            </span>
+          ) : null}
+          {task.spec.read_only ? (
+            <span className="cy-tag" data-tone="idle">
+              {t("orchestration.readOnlyBadge")}
             </span>
           ) : null}
           {task.spec.role_id ? (

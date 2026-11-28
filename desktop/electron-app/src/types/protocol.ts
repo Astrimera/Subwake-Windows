@@ -161,6 +161,10 @@ export interface AgentTask {
   role_id?: string | null;
   model_intensity?: ModelIntensity | null;
   task_precision?: TaskPrecision | null;
+  task_kind?: V1TaskKind | null;
+  read_only?: boolean;
+  review_round?: number | null;
+  high_risk_paths?: string[];
   required_capabilities?: string[];
   expected_artifacts?: string[];
 }
@@ -1418,6 +1422,61 @@ export interface V1TaskCheckResult {
   error?: string | null;
 }
 
+export type V1TaskKind =
+  | "implementation"
+  | "advisor_plan"
+  | "advisor_copy"
+  | "code_review"
+  | "browser_research";
+
+export type V1OrchestrationRole =
+  | "lead"
+  | "advisor"
+  | "worker"
+  | "reviewer"
+  | "browser_research";
+
+export interface V1RoleModelBinding {
+  model_id?: string | null;
+  effort?: string | null;
+}
+
+export interface V1RoleModelBindings {
+  lead: V1RoleModelBinding;
+  advisor: V1RoleModelBinding;
+  worker: V1RoleModelBinding;
+  reviewer: V1RoleModelBinding;
+  browser_research: V1RoleModelBinding;
+}
+
+export interface V1ReviewGateConfig {
+  enabled: boolean;
+  max_rounds: number;
+  default_effort: string;
+  high_risk_effort: string;
+  high_risk_patterns: string[];
+  blocking_categories: string[];
+}
+
+export interface V1OrchestrationSettings {
+  enabled: boolean;
+  roles: V1RoleModelBindings;
+  review_gate: V1ReviewGateConfig;
+  ask_first_checklist: string[];
+  global_rules?: string | null;
+  role_rules: Record<string, string>;
+  revision: number;
+}
+
+export interface V1OrchestrationSettingsUpdate {
+  enabled?: boolean;
+  roles?: V1RoleModelBindings;
+  review_gate?: V1ReviewGateConfig;
+  ask_first_checklist?: string[];
+  global_rules?: string;
+  role_rules?: Record<string, string>;
+}
+
 export interface V1TaskSpec {
   request_id: string;
   title: string;
@@ -1430,6 +1489,11 @@ export interface V1TaskSpec {
   role_id?: string | null;
   model_intensity?: ModelIntensity | null;
   task_precision?: TaskPrecision | null;
+  task_kind?: V1TaskKind | null;
+  read_only?: boolean;
+  review_round?: number | null;
+  high_risk_paths?: string[];
+  allow_extra_review_round?: boolean;
   required_capabilities?: string[];
   criteria?: string[];
   checks: Array<string | V1TaskCheck>;
@@ -1957,6 +2021,7 @@ export interface V1Snapshot {
   model_preferences?: (string | null)[];
   global_permissions?: V1GlobalPermissions;
   intensity_settings?: V1GlobalIntensitySettings;
+  orchestration_settings?: V1OrchestrationSettings;
   summary_settings: V1SummarySettings;
 }
 

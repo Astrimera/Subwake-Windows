@@ -31,6 +31,7 @@ import type {
   V1Model,
   V1ModelCapabilities,
   V1ModelService,
+  V1OrchestrationSettings,
   V1Permissions,
   V1Project,
   V1ServiceDiscoverResponse,
@@ -111,6 +112,7 @@ import { ChatgptSubscriptionCard } from "../ChatgptSubscriptionCard";
 import { CustomSelect, type CustomSelectOption } from "../CustomSelect";
 import { PermissionMatrix } from "../PermissionMatrix";
 import { IntensitySettingsSection } from "./IntensitySettingsSection";
+import { OrchestrationSettingsSection } from "./OrchestrationSettingsSection";
 import "../../styles/modals.css";
 import "../../styles/settings.css";
 
@@ -147,6 +149,8 @@ export interface SettingsPageProps {
   onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
   v1IntensitySettings?: V1GlobalIntensitySettings | null;
   onIntensitySettingsSaved?: (settings: V1GlobalIntensitySettings) => void;
+  v1OrchestrationSettings?: V1OrchestrationSettings | null;
+  onOrchestrationSettingsSaved?: (settings: V1OrchestrationSettings) => void;
   onModelPreferencesSaved?: (slots: (string | null)[]) => void;
   onV1Refresh?: () => Promise<void> | void;
 }
@@ -155,6 +159,7 @@ type SettingsSectionId =
   | "account"
   | "models"
   | "intensity"
+  | "orchestration"
   | "general"
   | "permissions"
   | "projects"
@@ -689,6 +694,8 @@ export function SettingsPage({
   onChangeGlobalPermissions,
   v1IntensitySettings = null,
   onIntensitySettingsSaved,
+  v1OrchestrationSettings = null,
+  onOrchestrationSettingsSaved,
   onModelPreferencesSaved,
   onV1Refresh,
 }: SettingsPageProps) {
@@ -2633,6 +2640,11 @@ export function SettingsPage({
   }> = [
     { id: "models", label: t("settings.navModels"), icon: <IconCpu size={15} /> },
     { id: "intensity", label: t("settings.navIntensity"), icon: <IconGauge size={15} /> },
+    {
+      id: "orchestration",
+      label: t("settings.navOrchestration"),
+      icon: <IconUsers size={15} />,
+    },
     { id: "general", label: t("settings.navGeneral"), icon: <IconSliders size={15} /> },
     {
       id: "permissions",
@@ -6875,6 +6887,16 @@ export function SettingsPage({
               v1Models={v1Models}
               intensitySettings={v1IntensitySettings}
               onIntensitySettingsSaved={onIntensitySettingsSaved}
+              onNavigateModels={() => setSection("models")}
+              onNotify={onNotify}
+            />
+          )}
+          {section === "orchestration" && (
+            <OrchestrationSettingsSection
+              v1Capabilities={effectiveV1Caps}
+              v1Models={v1Models}
+              orchestrationSettings={v1OrchestrationSettings}
+              onOrchestrationSettingsSaved={onOrchestrationSettingsSaved}
               onNavigateModels={() => setSection("models")}
               onNotify={onNotify}
             />

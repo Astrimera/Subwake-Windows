@@ -34,6 +34,8 @@ import type {
   V1ModelCapabilities,
   V1ModelInput,
   V1ModelService,
+  V1OrchestrationSettings,
+  V1OrchestrationSettingsUpdate,
   V1Permissions,
   V1Plugin,
   V1PluginPreviewResponse,
@@ -108,6 +110,10 @@ export const v1Api = {
     v1Call<V1IntensitySettingsResponse>("GET", "/intensity-settings"),
   updateIntensitySettings: (patch: V1IntensitySettingsUpdate) =>
     v1Call<V1IntensitySettingsResponse>("PUT", "/intensity-settings", patch),
+  getOrchestrationSettings: () =>
+    v1Call<V1OrchestrationSettings>("GET", "/orchestration-settings"),
+  updateOrchestrationSettings: (patch: V1OrchestrationSettingsUpdate) =>
+    v1Call<V1OrchestrationSettings>("PUT", "/orchestration-settings", patch),
 
   /* Projects */
   listProjects: () => v1Call<{ projects: V1Project[] }>("GET", "/projects"),

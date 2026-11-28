@@ -65,6 +65,11 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         "model_id":optional_string,"effort":optional_string,"role_id":optional_string,
         "model_intensity":{"type":["string","null"],"enum":["ultra_low","low","value","balanced","strong","flagship","max",null]},
         "task_precision":{"type":["string","null"],"enum":["rapid","quick","standard","thorough","meticulous","proactive","obsessive",null]},
+        "task_kind":{"type":["string","null"],"enum":["implementation","advisor_plan","advisor_copy","code_review","browser_research",null],"description":"Specialist role mode. Automatically routes to configured role models and enforces read-only ceilings for advisor_plan, advisor_copy (write+shell denied), and code_review (write denied)."},
+        "read_only":{"type":"boolean","description":"Enforce a read-only permission ceiling on the spawned worker (automatically enabled for advisor_plan, advisor_copy, and code_review)."},
+        "review_round":{"type":["integer","null"],"minimum":1,"maximum":20,"description":"1-based code review round number when task_kind is code_review."},
+        "high_risk_paths":{"type":"array","items":string,"description":"Sensitive files or areas touched by a code_review (e.g. auth, billing, permissions, messaging, migrations) to escalate review effort."},
+        "allow_extra_review_round":{"type":"boolean","description":"Set true ONLY after the user explicitly approves running a code_review round beyond review_gate.max_rounds."},
         "required_capabilities":names,
         "criteria":{"type":"array","items":string,"description":"Human-readable acceptance criteria and expected outcomes (NOT shell commands)."},
         "checks":{"type":"array","items":check_item,"description":"Machine-verifiable shell command checks. Put human-readable prose in criteria or check.label, and put ONLY executable commands in command. Leave empty when no command verification is required."},
@@ -144,8 +149,8 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "follow_up_task",
-            "Add requirements to the active run, or start another run in the same task and target chat.",
-            json!({"task_id":string,"text":string,"model_id":optional_string,"effort":optional_string}),
+            "Add requirements to the active run, or start another run in the same task and target chat. For code_review tasks capped at max_rounds, ask the user via ask_user before passing allow_extra_review_round=true.",
+            json!({"task_id":string,"text":string,"model_id":optional_string,"effort":optional_string,"allow_extra_review_round":{"type":"boolean"}}),
             &["task_id", "text"],
         ),
         def(

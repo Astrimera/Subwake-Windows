@@ -207,6 +207,8 @@ describe("v1 route allowlist validation", () => {
       ["PUT", "/model-preferences"],
       ["GET", "/intensity-settings"],
       ["PUT", "/intensity-settings"],
+      ["GET", "/orchestration-settings"],
+      ["PUT", "/orchestration-settings"],
       ["GET", "/summary-settings"],
       ["PUT", "/summary-settings"],
       ["GET", "/extensions"],
@@ -672,7 +674,9 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
     }
 
     assert.match(mainSource, /stopEventStream\(\)/);
-    assert.match(mainSource, /shutdownBackend\(\{\s*preserveResponsibilities:\s*true\s*\}\)/);
+    assert.match(mainSource, /label: "Quit",[\s\S]{0,90}quitFromTray = true;[\s\S]{0,70}app\.quit\(\)/);
+    assert.match(mainSource, /quitFromTray \? \{ cancelAgents: true \} : \{ preserveResponsibilities: true \}/);
+    assert.match(mainSource, /shutdownBackend\(options\)/);
   });
 
   it("exposes all matching v1 bridge methods in preload.cjs", () => {

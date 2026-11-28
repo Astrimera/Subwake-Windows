@@ -8,7 +8,8 @@ use super::{
 };
 use crate::agents::{DelegationTarget, Tier};
 use crate::error::{Fault, Result};
-use crate::types::{Input, Run, digest, id, nonempty, now};
+use crate::orchestration::TaskKind;
+use crate::types::{Decision, Input, Permissions, Run, digest, id, nonempty, now};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use sqlx::SqliteConnection;
@@ -140,6 +141,16 @@ pub struct TaskSpec {
     pub model_intensity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_precision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_kind: Option<TaskKind>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_round: Option<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub high_risk_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_extra_review_round: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -239,6 +250,12 @@ impl Store {
         mut spec: TaskSpec,
     ) -> Result<Task> {
         validate(&spec)?;
+        if spec.task_kind.is_some_and(TaskKind::enforces_read_only) {
+            spec.read_only = true;
+        }
+        if spec.task_kind == Some(TaskKind::CodeReview) && spec.review_round.is_none() {
+            spec.review_round = Some(1);
+        }
         spec.artifacts = spec
             .artifacts
             .iter()
@@ -298,9 +315,23 @@ impl Store {
         if tier == Tier::Manager && project != parent.project_id {
             return Err(Fault::invalid("send project work to its CodeY manager"));
         }
-        let routes_to_manager = tier == Tier::Coordinator && project.is_some();
+        let orchestration = crate::orchestration::read_global(&mut tx).await?;
+        if spec.task_kind == Some(TaskKind::CodeReview)
+            && orchestration.enabled
+            && orchestration.review_gate.enabled
+            && spec.review_round.unwrap_or(1) > orchestration.review_gate.max_rounds
+            && !spec.allow_extra_review_round
+        {
+            return Err(Fault::conflict(format!(
+                "code review reached the configured cap of {} rounds; pause and call ask_user so the user can decide whether to accept/ship or authorize an extra review round (then retry with allow_extra_review_round=true)",
+                orchestration.review_gate.max_rounds
+            )));
+        }
+        let routes_to_manager = tier == Tier::Coordinator
+            && project.is_some()
+            && !(spec.read_only && spec.target_tier != Some(DelegationTarget::Manager));
         let target = if routes_to_manager {
-            let settings = child_settings(&mut tx, &parent, spec.role_id.as_deref()).await?;
+            let settings = child_settings(&mut tx, &parent, spec.role_id.as_deref(), None).await?;
             spec.project_id = project.clone();
             spec.target_tier = Some(DelegationTarget::Manager);
             let chat = super::projects::project_manager(
@@ -337,7 +368,9 @@ impl Store {
             if tier == Tier::Manager && target_tier != DelegationTarget::Worker {
                 return Err(Fault::invalid("only the coordinator can start a manager"));
             }
-            let settings = child_settings(&mut tx, &parent, spec.role_id.as_deref()).await?;
+            let ceiling = read_only_ceiling(spec.task_kind, spec.read_only);
+            let settings =
+                child_settings(&mut tx, &parent, spec.role_id.as_deref(), ceiling).await?;
             insert_chat(
                 &mut tx,
                 NewChat {
@@ -459,15 +492,52 @@ impl Store {
                     .join("\n")
             )
         };
+        let kind_banner = spec
+            .task_kind
+            .map(|kind| {
+                let ro = if spec.read_only { " · 只读" } else { "" };
+                let round = if kind == TaskKind::CodeReview {
+                    format!(
+                        " · 第 {}/{} 轮",
+                        spec.review_round.unwrap_or(1),
+                        orchestration.review_gate.max_rounds
+                    )
+                } else {
+                    String::new()
+                };
+                format!(" [模式：{}{ro}{round}]", kind.label_zh())
+            })
+            .unwrap_or_default();
         let description = format!(
-            "任务 {identifier}\n{}\n\n{}{criteria_block}{checks_block}\n\n交付物\n{}",
+            "任务 {identifier}{kind_banner}\n{}\n\n{}{criteria_block}{checks_block}\n\n交付物\n{}",
             spec.title,
             spec.brief,
             spec.artifacts.join("\n")
         );
+        // Consult specialist orchestration role bindings when task_kind is set and caller
+        // did not pin an explicit model or role.
+        let models = crate::provider::registry::select_models(&mut tx).await?;
+        let routed = spec.task_kind.map(|kind| {
+            crate::orchestration::resolve_task_route(
+                &orchestration,
+                &models,
+                kind,
+                &spec.high_risk_paths,
+                &spec.brief,
+            )
+        });
+        let routed_model_id = if spec.model_id.is_none()
+            && !role_selects_model
+            && (spec.target_chat_id.is_none() || target.settings.model_id.is_none())
+        {
+            routed.as_ref().and_then(|r| r.model_id.clone())
+        } else {
+            None
+        };
         // A new child inherits the parent's settings. Its automatic assignment can use
         // the ranked catalog, while an explicitly configured target or role keeps its model.
         let ranked = if spec.model_id.is_none()
+            && routed_model_id.is_none()
             && !role_selects_model
             && (spec.target_chat_id.is_none() || target.settings.model_id.is_none())
         {
@@ -480,8 +550,44 @@ impl Store {
         } else {
             None
         };
+        let chosen_model_id = spec.model_id.or(routed_model_id.clone()).or(ranked.clone()).or_else(|| {
+            actor.map(|r| r.model_id.clone()).filter(|_| {
+                target.settings.model_id.is_none()
+                    && target.settings.role_id.is_none()
+                    && spec.required_capabilities.is_empty()
+            })
+        });
+        let review_auto_effort = if spec.effort.is_none()
+            && spec.task_kind == Some(TaskKind::CodeReview)
+        {
+            let is_high_risk = routed
+                .as_ref()
+                .is_some_and(|r| !r.high_risk_matches.is_empty());
+            let effective_model_id = chosen_model_id
+                .as_deref()
+                .or(target.settings.model_id.as_deref());
+            effective_model_id
+                .and_then(|mid| models.iter().find(|m| m.id == mid))
+                .and_then(|m| {
+                    crate::orchestration::select_compatible_review_effort(
+                        &orchestration,
+                        m,
+                        is_high_risk,
+                    )
+                })
+        } else {
+            None
+        };
         let effort = spec
             .effort
+            .or(review_auto_effort)
+            .or_else(|| {
+                if routed_model_id.is_some() {
+                    routed.as_ref().and_then(|r| r.effort.clone())
+                } else {
+                    None
+                }
+            })
             .or_else(|| ranked.as_ref().and(target.settings.effort.clone()));
         let run = insert_submission(
             &mut tx,
@@ -494,13 +600,7 @@ impl Store {
                     text: description,
                     files: vec![],
                 },
-                model_id: spec.model_id.or(ranked).or_else(|| {
-                    actor.map(|r| r.model_id.clone()).filter(|_| {
-                        target.settings.model_id.is_none()
-                            && target.settings.role_id.is_none()
-                            && spec.required_capabilities.is_empty()
-                    })
-                }),
+                model_id: chosen_model_id,
                 effort,
                 max_steps: None,
             },
@@ -518,7 +618,11 @@ impl Store {
             Some(source),
             Some(&run.id),
             Some(&identifier),
-            json!({"target_chat_id":target.id}),
+            json!({
+                "target_chat_id": target.id,
+                "task_kind": spec.task_kind.map(TaskKind::as_str),
+                "read_only": spec.read_only,
+            }),
         )
         .await?;
         self.commit(tx).await?;
@@ -526,10 +630,29 @@ impl Store {
     }
 }
 
+fn read_only_ceiling(kind: Option<TaskKind>, read_only: bool) -> Option<Permissions> {
+    let enforces_ro = read_only || kind.is_some_and(TaskKind::enforces_read_only);
+    if !enforces_ro {
+        return None;
+    }
+    let deny_shell = kind.is_some_and(TaskKind::denies_shell)
+        || (read_only && kind != Some(TaskKind::CodeReview));
+    Some(Permissions {
+        write: Decision::Deny,
+        shell: if deny_shell {
+            Decision::Deny
+        } else {
+            Decision::Allow
+        },
+        mcp: Decision::Allow,
+    })
+}
+
 async fn child_settings(
     db: &mut SqliteConnection,
     parent: &crate::types::Chat,
     role: Option<&str>,
+    extra_ceiling: Option<Permissions>,
 ) -> Result<crate::types::ChatSettings> {
     let mut settings = parent.settings.clone();
     if let Some(role) = role {
@@ -537,6 +660,12 @@ async fn child_settings(
         settings.role_id = Some(role.into());
         settings.model_id = None;
         settings.effort = None;
+    }
+    if let Some(ceiling) = extra_ceiling {
+        settings.permission_ceiling = Some(match settings.permission_ceiling {
+            Some(existing) => existing.restrict(&ceiling),
+            None => ceiling,
+        });
     }
     Ok(settings)
 }
@@ -548,6 +677,22 @@ fn validate(spec: &TaskSpec) -> Result<()> {
     crate::provider::capabilities::selection::validate_requirements(&spec.required_capabilities)?;
     nonempty(&spec.title, 256, "task title")?;
     nonempty(&spec.brief, 96 * 1024, "task brief")?;
+    if let Some(round) = spec.review_round
+        && !(1..=20).contains(&round)
+    {
+        return Err(Fault::invalid("review_round must be in 1..=20"));
+    }
+    if spec.high_risk_paths.len() > 32 {
+        return Err(Fault::invalid("too many high_risk_paths"));
+    }
+    for path in &spec.high_risk_paths {
+        nonempty(path, 256, "high_risk_path")?;
+    }
+    if spec.task_kind.is_some_and(TaskKind::denies_shell) && !spec.checks.is_empty() {
+        return Err(Fault::invalid(
+            "read-only advisor tasks cannot require executable shell checks",
+        ));
+    }
     if spec.criteria.len() > 16
         || spec.checks.len() > 16
         || spec.artifacts.len() > 16

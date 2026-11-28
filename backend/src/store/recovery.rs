@@ -154,7 +154,7 @@ pub(super) async fn finalize_cancel(
     store.commit(tx).await
 }
 
-async fn cancel_records(db: &mut sqlx::SqliteConnection, run: &Run) -> Result<()> {
+pub(super) async fn cancel_records(db: &mut sqlx::SqliteConnection, run: &Run) -> Result<()> {
     close_calls(db, run, "run cancelled").await?;
     preserve_notices(db, run).await?;
     sqlx::query(

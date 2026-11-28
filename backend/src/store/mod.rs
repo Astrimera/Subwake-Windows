@@ -14,6 +14,7 @@ mod regressions;
 mod requests;
 pub(crate) mod responsibilities;
 mod runs;
+mod shutdown;
 mod summaries;
 mod supervision;
 mod task_followup;

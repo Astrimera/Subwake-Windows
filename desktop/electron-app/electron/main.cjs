@@ -252,6 +252,7 @@ let tray = null;
 let ipcRegistered = false;
 let nativeEventsWired = false;
 let isQuitting = false;
+let quitFromTray = false;
 let backendShutdownDone = false;
 let backendShutdownInFlight = false;
 let desktopPreferences = {
@@ -1927,6 +1928,7 @@ function installSystemTray() {
       {
         label: "Quit",
         click: () => {
+          quitFromTray = true;
           isQuitting = true;
           app.quit();
         },
@@ -3163,31 +3165,38 @@ if (!gotSingleInstanceLock) {
 
   app.on("before-quit", (event) => {
     isQuitting = true;
+    if (!backendShutdownDone) {
+      event.preventDefault();
+      if (backendShutdownInFlight) return;
+      backendShutdownInFlight = true;
+      automationsManager?.stop();
+      const options = quitFromTray ? { cancelAgents: true } : { preserveResponsibilities: true };
+      void shutdownBackend(options).then(async () => {
+        // A tray click can arrive while an ordinary window close checks whether
+        // to keep the service running.
+        if (quitFromTray && !options.cancelAgents) await shutdownBackend({ cancelAgents: true });
+        backendShutdownDone = true;
+        app.quit();
+      }).catch((error) => {
+        backendShutdownInFlight = false;
+        isQuitting = false;
+        quitFromTray = false;
+        automationsManager?.start();
+        showMainWindow();
+        dialog.showErrorBox("CodeY", `无法确认 CodeY 后端已退出。\n${error.message}`);
+      });
+      return;
+    }
     stopEventStream();
     abortAllRequests();
     clearLoginExpiryTimer();
     clearLoginPollTimer();
-    if (automationsManager) {
-      automationsManager.stop();
-    }
     if (accountsManager) {
       accountsManager.stopAutoMonitor();
     }
     if (tray && !tray.isDestroyed()) {
       tray.destroy();
       tray = null;
-    }
-    if (!backendShutdownDone) {
-      event.preventDefault();
-      if (!backendShutdownInFlight) {
-        backendShutdownInFlight = true;
-        void shutdownBackend({ preserveResponsibilities: true })
-          .catch(() => {})
-          .finally(() => {
-            backendShutdownDone = true;
-            app.quit();
-          });
-      }
     }
   });
 
