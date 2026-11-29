@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 const PREF_KEY: &str = "intensity_settings";
 const MAX_OVERRIDE_LEN: usize = 4_000;
 const CATALOG_PROMPT_LIMIT: usize = 24;
+const MODEL_ROUTING_REFERENCE: &str = include_str!("model_routing_reference.tsv");
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -353,11 +354,10 @@ fn sanitize_overrides(
 }
 
 pub(crate) async fn read_global(db: &mut SqliteConnection) -> Result<GlobalIntensitySettings> {
-    let raw: Option<String> =
-        sqlx::query_scalar("SELECT value FROM preferences WHERE key=?")
-            .bind(PREF_KEY)
-            .fetch_optional(db)
-            .await?;
+    let raw: Option<String> = sqlx::query_scalar("SELECT value FROM preferences WHERE key=?")
+        .bind(PREF_KEY)
+        .fetch_optional(db)
+        .await?;
     Ok(match raw {
         Some(value) => serde_json::from_str(&value)?,
         None => GlobalIntensitySettings::default(),
@@ -432,7 +432,16 @@ impl Store {
         let mut db = self.pool.acquire().await?;
         let global = read_global(&mut db).await?;
         let effective = global.resolve(task_model, task_precision, chat);
-        let models = select_models(&mut db).await?;
+        let mut models = select_models(&mut db).await?;
+        for model in &mut models {
+            if !model.spec.efforts.is_empty() {
+                let profile = crate::provider::capabilities::read(&mut db, model).await?;
+                model
+                    .spec
+                    .efforts
+                    .retain(|effort| profile.permits_effort(effort));
+            }
+        }
         let prefs = ModelPreferences::read(&mut db).await?;
         Ok(format_intensity_prompt(
             tier,
@@ -461,7 +470,12 @@ pub(crate) fn format_intensity_prompt(
     let catalog_block = if catalog_lines.is_empty() {
         String::new()
     } else {
-        format!("\nConfigured models (cheapest priced first when prices are known):\n{catalog_lines}")
+        format!(
+            "\nConfigured models (known API prices first):\n\
+             Match the task to its two or three most relevant scores. Visual design uses UI/UX and visual/documents; UI implementation uses frontend and browser verification; backend work uses backend API, debugging and test design. Scores are provisional, 1-10, and a missing score means unknown. When candidates are similarly suitable, use the user's ranked preference and compare known cost. Respect configured specialist bindings and explicit user constraints. Pick an unrated model only for a concrete reason such as a required capability or availability. Prices and ratings do not indicate remaining subscription quota.\n\
+             For every tool call that selects a model, use ONLY an effort listed in efforts=[...]. For efforts=route-default, omit effort or send null. Score baselines and reference_standard are informational; reference_standard is shown only if the current route permits that level. Do not use an advisory effort just because it appears in a reference.\n\
+             Score order: algorithms, math, data/statistics, research verification, research design, writing, UI/UX, frontend implementation, browser verification, backend API, databases, architecture, debugging, test design, independent review, ops/delivery, visual/documents, artifact creation, long autonomous work, coordination. A question mark is unverified and a dash indicates unsupported input.\n{catalog_lines}"
+        )
     };
 
     format!(
@@ -491,7 +505,7 @@ fn model_role_guidance(tier: Tier, level: ModelIntensity) -> &'static str {
                 "When delegating with delegate_task, spawn_agent, or start_manager, inspect available models (via the catalog above or list_models) and pass economical model_id and lower effort values; pass a lower model_intensity on routine subtasks when helpful. Switch your own step model with set_model only if needed."
             }
             ModelIntensity::Value | ModelIntensity::Balanced => {
-                "When delegating with delegate_task, spawn_agent, or start_manager, match model_id and effort to each subtask's actual difficulty using the catalog above or list_models—economical models for simple lookups and stronger models for complex engineering."
+                "When delegating, use the catalog above to choose a model for the actual subtask. For a bounded task, choose a suitable mainstream model and use low or medium effort where available. Use a lighter model for mechanical checks. Reserve premium or high effort for a clearly difficult requirement, a concrete capability gap, or a failed attempt that needs stronger reasoning. A transient provider error alone calls for a similarly suitable available model. Do not add review agents merely because a model scores highly."
             }
             ModelIntensity::Strong | ModelIntensity::Flagship | ModelIntensity::Max => {
                 "When delegating with delegate_task, spawn_agent, or start_manager, actively choose strong/top-tier model_id and high reasoning effort from the catalog above or list_models for planning, implementation, and review rather than leaving high-stakes work on a weak entry."
@@ -502,7 +516,7 @@ fn model_role_guidance(tier: Tier, level: ModelIntensity) -> &'static str {
                 "When dispatching subagents via spawn_agent or follow_up_task, pick the most cost-effective capable model_id and low effort from the catalog above or list_models, keeping agent fan-out lean."
             }
             ModelIntensity::Value | ModelIntensity::Balanced => {
-                "When dispatching subagents via spawn_agent or follow_up_task, route simple exploration/cleanup to cheaper models and core coding/debugging to mainstream or strong models with matched effort."
+                "When dispatching subagents, use the catalog above to choose a model for the actual subtask. For a bounded task, choose a suitable mainstream model and use low or medium effort where available. Use a lighter model for mechanical checks. Reserve premium or high effort for a clearly difficult requirement, a concrete capability gap, or a failed attempt that needs stronger reasoning. A transient provider error alone calls for a similarly suitable available model. Do not add review agents merely because a model scores highly."
             }
             ModelIntensity::Strong | ModelIntensity::Flagship | ModelIntensity::Max => {
                 "When dispatching subagents via spawn_agent or follow_up_task, select premium/flagship model_id and high effort for core implementation, debugging, and dedicated verification passes."
@@ -612,33 +626,37 @@ fn format_model_catalog_hint(
             .then_with(|| a.2.id.cmp(&b.2.id)),
         (Some(_), None) => std::cmp::Ordering::Less,
         (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => a
-            .1
-            .unwrap_or(usize::MAX)
-            .cmp(&b.1.unwrap_or(usize::MAX))
-            .then_with(|| a.2.spec.name.cmp(&b.2.spec.name)),
+        (None, None) => {
+            a.1.unwrap_or(usize::MAX)
+                .cmp(&b.1.unwrap_or(usize::MAX))
+                .then_with(|| a.2.spec.name.cmp(&b.2.spec.name))
+        }
     });
 
+    let reference: BTreeMap<_, _> = MODEL_ROUTING_REFERENCE
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .collect();
     let mut lines = Vec::new();
-    for (cost, pref_rank, model) in ranked.into_iter().take(CATALOG_PROMPT_LIMIT) {
-        let price_label = match (model.spec.input_price, model.spec.output_price) {
-            (Some(i), Some(o)) if i == 0.0 && o == 0.0 => "price=free".to_owned(),
-            (Some(i), Some(o)) => format!("price=in:{i}/out:{o}"),
-            (Some(i), None) => format!("price=in:{i}"),
-            (None, Some(o)) => format!("price=out:{o}"),
-            (None, None) => match (cost, model.spec.auth) {
-                (_, ModelAuth::Chatgpt) => "price=subscription".to_owned(),
-                _ => "price=unlisted".to_owned(),
-            },
+    for (_, pref_rank, model) in ranked.into_iter().take(CATALOG_PROMPT_LIMIT) {
+        let price_label = match (
+            model.spec.auth,
+            model.spec.input_price,
+            model.spec.output_price,
+        ) {
+            (ModelAuth::Chatgpt, _, _) => "price=subscription quota=unknown".to_owned(),
+            (_, Some(i), Some(o)) if i == 0.0 && o == 0.0 => "price=free".to_owned(),
+            (_, Some(i), Some(o)) => format!("price=in:{i}/out:{o}"),
+            (_, Some(i), None) => format!("price=in:{i}"),
+            (_, None, Some(o)) => format!("price=out:{o}"),
+            (_, None, None) => "price=unlisted".to_owned(),
         };
         let efforts = if model.spec.efforts.is_empty() {
-            "efforts=default".to_owned()
+            "efforts=route-default".to_owned()
         } else {
             format!("efforts=[{}]", model.spec.efforts.join(","))
         };
-        let rank_tag = pref_rank
-            .map(|r| format!(" pref=#{r}"))
-            .unwrap_or_default();
+        let rank_tag = pref_rank.map(|r| format!(" pref=#{r}")).unwrap_or_default();
         let current_tag = if model.id == current_model_id {
             " [current]"
         } else {
@@ -649,8 +667,27 @@ fn format_model_catalog_hint(
         } else {
             ""
         };
+        let slug = model.spec.model.to_ascii_lowercase();
+        let ratings = reference
+            .get(slug.as_str())
+            .copied()
+            .unwrap_or("scores=unrated");
+        let (ratings, legacy) = ratings
+            .split_once(" legacy_effort=")
+            .unwrap_or((ratings, ""));
+        let ratings = ratings.split(" score_effort=").next().unwrap_or(ratings);
+        let standard = legacy.split('/').nth(2).filter(|level| {
+            model
+                .spec
+                .efforts
+                .iter()
+                .any(|effort| effort.as_str() == *level)
+        });
+        let reference_effort = standard
+            .map(|level| format!(" reference_standard={level}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "- id={} name={:?} model={} ({price_label}, {efforts}{vision_tag}{rank_tag}){current_tag}",
+            "- id={} name={:?} model={} ({price_label}, {efforts}{vision_tag}{rank_tag}){current_tag} {ratings}{reference_effort}",
             model.id, model.spec.name, model.spec.model
         ));
     }
@@ -658,6 +695,9 @@ fn format_model_catalog_hint(
 }
 
 fn combined_price(model: &Model) -> Option<f64> {
+    if model.spec.auth == ModelAuth::Chatgpt {
+        return None;
+    }
     match (model.spec.input_price, model.spec.output_price) {
         (Some(i), Some(o)) => Some(i + o),
         (Some(i), None) => Some(i),
@@ -759,9 +799,30 @@ mod tests {
     fn prompt_contains_cheapest_first_catalog_and_no_cross_tier_markers() {
         let global = GlobalIntensitySettings::default();
         let models = vec![
-            sample_model("m-exp", "Opus Max", "opus-max", Some(15.0), Some(75.0), &["high", "xhigh"]),
-            sample_model("m-cheap", "Mini Fast", "mini-fast", Some(0.15), Some(0.6), &["low"]),
-            sample_model("m-mid", "Main Pro", "main-pro", Some(2.5), Some(10.0), &["medium", "high"]),
+            sample_model(
+                "m-exp",
+                "Opus Max",
+                "opus-max",
+                Some(15.0),
+                Some(75.0),
+                &["high", "xhigh"],
+            ),
+            sample_model(
+                "m-cheap",
+                "Mini Fast",
+                "mini-fast",
+                Some(0.15),
+                Some(0.6),
+                &["low"],
+            ),
+            sample_model(
+                "m-mid",
+                "Main Pro",
+                "main-pro",
+                Some(2.5),
+                Some(10.0),
+                &["medium", "high"],
+            ),
         ];
         let prefs = ModelPreferences {
             preferences: [Some("m-mid".into()), None, None, None, None],
@@ -789,6 +850,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn routing_prompt_distinguishes_reference_scores_and_subscription_cost() {
+        let mut newer = sample_model(
+            "new",
+            "New Sol",
+            "gpt-6.2-sol",
+            Some(0.0),
+            Some(0.0),
+            &["low", "medium"],
+        );
+        newer.spec.auth = ModelAuth::Chatgpt;
+        let sonnet = sample_model("sonnet", "Sonnet", "claude-sonnet-5-5", None, None, &[]);
+        let older = sample_model("old", "Old Sol", "gpt-6-sol", None, None, &["low"]);
+        let prefs = ModelPreferences {
+            preferences: [Some("new".into()), None, None, None, None],
+        };
+        let rendered = format_model_catalog_hint(&[newer, older, sonnet], &prefs, "new");
+        let new_row = rendered.lines().find(|row| row.contains("id=new")).unwrap();
+        let old_row = rendered.lines().find(|row| row.contains("id=old")).unwrap();
+        assert!(new_row.contains("price=subscription quota=unknown"));
+        assert!(new_row.contains("pref=#1"));
+        assert!(new_row.contains("scores=7,7,7,"));
+        assert!(new_row.contains("reference_standard=medium"));
+        let sonnet_row = rendered
+            .lines()
+            .find(|row| row.contains("id=sonnet"))
+            .unwrap();
+        assert!(sonnet_row.contains("efforts=route-default"));
+        assert!(!sonnet_row.contains("reference_standard="));
+        assert!(!rendered.contains("legacy_effort="));
+        assert!(old_row.contains("scores=unrated"));
     }
 
     #[test]

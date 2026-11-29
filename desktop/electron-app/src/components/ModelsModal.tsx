@@ -806,7 +806,7 @@ export function ModelsModal({
   );
 
   const handleRegisterDiscoveredModel = useCallback(
-    async (service: V1ModelService, upstreamId: string) => {
+    async (service: V1ModelService, upstreamId: string, efforts: string[] | null = null) => {
       const key = `${service.id}::${upstreamId}`;
       setRegisteringUpstreamKey(key);
       setError("");
@@ -818,7 +818,7 @@ export function ModelsModal({
             url: service.url,
             wire: discoverWire,
             context_tokens: 64000,
-            efforts: [],
+            efforts: efforts ?? [],
             image_input: false,
             stream: true,
           },
@@ -2135,6 +2135,11 @@ export function ModelsModal({
                                             <span className="cy-mono" title={dm.id}>
                                               {dm.id}
                                             </span>
+                                            {dm.efforts?.length ? (
+                                              <span className="cy-mono" title={dm.efforts.join(", ")}>
+                                                {dm.efforts.join(", ")}
+                                              </span>
+                                            ) : null}
                                             {isRegistered && (
                                               <span className="cy-pill" data-tone="done">
                                                 <IconCheck size={10} />
@@ -2147,7 +2152,7 @@ export function ModelsModal({
                                             className="cy-btn cy-btn-sm"
                                             disabled={isRegistering}
                                             onClick={() =>
-                                              void handleRegisterDiscoveredModel(svc, dm.id)
+                                              void handleRegisterDiscoveredModel(svc, dm.id, dm.efforts)
                                             }
                                           >
                                             {isRegistering ? (

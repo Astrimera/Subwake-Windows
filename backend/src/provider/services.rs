@@ -211,13 +211,49 @@ impl Store {
                 })
                 .map(|entry| entry.id.as_str())
                 .collect();
-            results.push(json!({"id":model,"registered_model_ids":registered}));
+            results.push(json!({
+                "id": model,
+                "registered_model_ids": registered,
+                "efforts": discovered_efforts(item),
+            }));
             if results.len() == 2000 {
                 break;
             }
         }
         Ok(json!({"service_id":service_id,"models":results,"truncated":available.len()>2000}))
     }
+}
+
+// Directory metadata is optional. Keep unknown distinct from an explicit empty list.
+fn discovered_efforts(model: &Value) -> Option<Vec<String>> {
+    for key in [
+        "supported_reasoning_levels",
+        "supported_reasoning_efforts",
+        "reasoning_efforts",
+        "efforts",
+    ] {
+        let Some(levels) = model.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        let mut seen = BTreeSet::new();
+        let efforts: Vec<_> = levels
+            .iter()
+            .filter_map(|level| {
+                level
+                    .as_str()
+                    .or_else(|| level.get("effort").and_then(Value::as_str))
+            })
+            .map(str::trim)
+            .filter(|level| nonempty(level, 32, "reasoning effort").is_ok())
+            .filter(|level| seen.insert(*level))
+            .take(16)
+            .map(str::to_owned)
+            .collect();
+        if levels.is_empty() || !efforts.is_empty() {
+            return Some(efforts);
+        }
+    }
+    None
 }
 
 pub(super) fn environment_or_secret(
@@ -228,5 +264,29 @@ pub(super) fn environment_or_secret(
         (Some(env), _) => Ok(Some(secret::read_env(env)?)),
         (None, Some(bytes)) => Ok(Some(secret::unprotect(&bytes)?)),
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_advertised_efforts_without_guessing_missing_metadata() {
+        let supplied =
+            json!({"supported_reasoning_levels":["low",{"effort":"high"},"low",null," "]});
+        assert_eq!(
+            discovered_efforts(&supplied),
+            Some(vec!["low".into(), "high".into()])
+        );
+        assert_eq!(discovered_efforts(&json!({"id":"no-metadata"})), None);
+        assert_eq!(
+            discovered_efforts(&json!({"supported_reasoning_efforts":[]})),
+            Some(vec![])
+        );
+        assert_eq!(
+            discovered_efforts(&json!({"reasoning_efforts":[{"bad":"low"}]})),
+            None
+        );
     }
 }

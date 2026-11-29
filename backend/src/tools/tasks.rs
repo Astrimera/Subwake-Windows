@@ -11,6 +11,22 @@ pub async fn allowed_task(store: &Store, chat: &Chat, id: &str) -> Result<Task> 
     Ok(task)
 }
 
+// Model-generated delegation may copy an advisory effort from a reference.
+async fn use_default_effort(
+    store: &Store,
+    model_id: Option<&str>,
+    effort: Option<&str>,
+) -> Result<bool> {
+    let (Some(model_id), Some(_)) = (model_id, effort) else {
+        return Ok(false);
+    };
+    Ok(store
+        .models()
+        .await?
+        .iter()
+        .any(|model| model.id == model_id && model.spec.efforts.is_empty()))
+}
+
 pub async fn delegate(
     store: &Store,
     run: &Run,
@@ -29,10 +45,20 @@ pub async fn delegate(
     if tool == "start_manager" {
         object.insert("target_tier".into(), json!("manager"));
     }
-    let spec = serde_json::from_value(args)
+    let mut spec: crate::store::TaskSpec = serde_json::from_value(args)
         .map_err(|e| Fault::invalid(format!("invalid task arguments: {e}")))?;
+    let adjusted =
+        use_default_effort(store, spec.model_id.as_deref(), spec.effort.as_deref()).await?;
+    if adjusted {
+        spec.effort = None;
+    }
     let task = store.delegate(&run.chat_id, Some(run), spec).await?;
-    Ok(json!({"ok":true,"task":task}))
+    let mut output = json!({"ok":true,"task":task});
+    if adjusted {
+        output["effort_note"] =
+            json!("This model route uses its default effort; the requested effort was omitted.");
+    }
+    Ok(output)
 }
 
 pub async fn list(store: &Store, chat: &Chat, args: &Value) -> Result<Value> {
@@ -48,7 +74,7 @@ pub async fn list(store: &Store, chat: &Chat, args: &Value) -> Result<Value> {
 }
 
 pub async fn follow_up(store: &Store, actor: &Run, call_id: &str, args: &Value) -> Result<Value> {
-    let request = Submission {
+    let mut request = Submission {
         request_id: format!("agent-followup:{call_id}"),
         input: Input {
             text: super::required(args, "text")?.into(),
@@ -58,6 +84,15 @@ pub async fn follow_up(store: &Store, actor: &Run, call_id: &str, args: &Value) 
         effort: args["effort"].as_str().map(str::to_owned),
         max_steps: None,
     };
+    let adjusted = use_default_effort(
+        store,
+        request.model_id.as_deref(),
+        request.effort.as_deref(),
+    )
+    .await?;
+    if adjusted {
+        request.effort = None;
+    }
     let allow_extra_review_round = args["allow_extra_review_round"].as_bool().unwrap_or(false);
     let run = store
         .follow_up_task_with_options(
@@ -67,5 +102,10 @@ pub async fn follow_up(store: &Store, actor: &Run, call_id: &str, args: &Value) 
             allow_extra_review_round,
         )
         .await?;
-    Ok(json!({"ok":true,"run":run}))
+    let mut output = json!({"ok":true,"run":run});
+    if adjusted {
+        output["effort_note"] =
+            json!("This model route uses its default effort; the requested effort was omitted.");
+    }
+    Ok(output)
 }

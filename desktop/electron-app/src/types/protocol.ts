@@ -1728,6 +1728,7 @@ export interface V1ServiceInput {
 export interface V1DiscoveredModel {
   id: string;
   registered_model_ids: string[];
+  efforts?: string[] | null;
 }
 
 export interface V1ServiceDiscoverResponse {

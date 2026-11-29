@@ -1,0 +1,38 @@
+# Snapshot from desktop/references/CodeY_Model_Capability_v0.2.xlsx and model-and-reasoning.md.
+claude-fable-5-2	scores=9,10,9,9,10,9,9,9,7,9,9,10,10,9,9,9,7,9,10,9 confidence=medium score_effort=medium legacy_effort=excluded/low/medium/high/xhigh/max
+claude-haiku-5-5	scores=5,3,5,6,3,6,5,5,5,5,3,5,5,5,3,5,5,5,5,3 confidence=medium score_effort=medium legacy_effort=low/low/medium/excluded/excluded/excluded
+claude-opus-5-5	scores=7,7,7,7,9,10,9,7,7,9,7,10,10,9,10,7,7,9,10,9 confidence=medium score_effort=medium legacy_effort=low/low/medium/high/xhigh/max
+claude-sonnet-5-5	scores=7,7,7,7,7,7,10,10,7,7,7,7,7,8,7,7,7,7,7,7 confidence=medium score_effort=medium legacy_effort=low/low/medium/high/xhigh/excluded
+command-a-reasoning-08-2025	scores=5,5,5,8,5,7,5,3,5,5,5,5,5,5,5,5,?,7,8,5 confidence=medium score_effort=2048 tokens legacy_effort=off/512/2048/4096/excluded/excluded
+deepseek-flash	scores=7,7,7,5,5,7,7,8,5,8,5,7,7,7,7,5,8,5,8,5 confidence=medium score_effort=high legacy_effort=none/low/high/high/high/excluded
+deepseek-v4-pro	scores=10,10,7,7,7,7,7,7,7,7,7,7,10,7,7,7,–,7,7,7 confidence=medium score_effort=high legacy_effort=none/low/high/high/high/max
+gemini-3.5-flash-lite	scores=3,3,5,5,3,5,5,5,3,3,3,3,5,3,3,3,6,3,3,3 confidence=low score_effort=medium legacy_effort=minimal/low/medium/excluded/excluded/excluded
+gemini-3.8-flash	scores=5,5,5,5,5,5,7,7,5,5,5,5,5,5,5,5,8,7,5,5 confidence=low score_effort=medium legacy_effort=low/low/medium/high/excluded/excluded
+gemini-4-argon	scores=7,5,7,7,5,7,7,7,7,7,5,7,7,7,5,5,10,7,7,5 confidence=low score_effort=medium legacy_effort=low/low/medium/high/excluded/excluded
+gemini-4-carbon	scores=9,10,7,7,7,7,7,7,7,7,7,7,7,7,7,7,10,7,7,7 confidence=low score_effort=medium legacy_effort=excluded/low/medium/high/xhigh/max
+gemini-4-hydrogen	scores=7,5,8,7,5,7,7,7,7,7,5,7,7,7,5,5,10,7,7,5 confidence=medium score_effort=medium legacy_effort=low/low/medium/high/xhigh/excluded
+gemini-4-neon	scores=10,9,7,7,7,7,9,10,7,9,7,7,9,7,7,7,10,7,8,7 confidence=medium score_effort=medium legacy_effort=excluded/low/medium/high/xhigh/xhigh
+glm-5.2	scores=7,5,5,5,3,5,7,8,5,7,5,7,7,7,5,5,?,5,5,5 confidence=low score_effort=high legacy_effort=none/high/high/high/excluded/excluded
+glm-5.3	scores=7,7,7,5,5,5,9,8,7,8,7,7,8,7,7,7,?,7,8,7 confidence=medium score_effort=high legacy_effort=low/low/high/high/high/max
+glm-5.3-flash	scores=7,5,5,5,3,5,7,8,5,7,5,7,8,7,5,5,?,5,7,5 confidence=medium score_effort=high legacy_effort=low/low/high/high/high/excluded
+gpt-6-astra	scores=10,10,9,7,9,7,7,7,7,9,7,9,9,9,9,7,9,9,10,7 confidence=medium score_effort=medium legacy_effort=excluded/low/medium/high/xhigh/excluded
+gpt-6-luna	scores=5,3,5,5,3,6,5,5,5,5,3,5,5,5,3,5,5,6,5,3 confidence=medium score_effort=medium legacy_effort=none/low/medium/excluded/excluded/excluded
+gpt-6.1-terra	scores=5,5,5,5,5,8,7,7,10,5,5,5,5,5,5,5,10,7,7,5 confidence=medium score_effort=medium legacy_effort=none/low/medium/high/excluded/excluded
+gpt-6.2-astra	scores=9,10,10,9,10,9,9,9,7,9,9,10,9,9,9,9,9,10,9,9 confidence=medium score_effort=medium legacy_effort=excluded/low/medium/high/xhigh/max
+gpt-6.2-sol	scores=7,7,7,7,7,7,7,8,7,8,7,7,8,8,7,7,7,7,8,7 confidence=medium score_effort=medium legacy_effort=low/low/medium/high/xhigh/max
+grok-4.3	scores=8,8,7,5,5,7,7,5,5,7,5,7,7,7,5,5,?,5,5,5 confidence=low score_effort=medium legacy_effort=none/low/medium/high/excluded/excluded
+grok-4.7	scores=10,10,7,7,7,8,7,7,7,8,7,7,7,7,7,7,7,7,7,7 confidence=medium score_effort=medium legacy_effort=low/low/medium/high/xhigh/xhigh
+kimi-k2.7-code	scores=7,5,5,5,3,5,7,8,5,7,5,7,8,7,5,5,?,5,7,5 confidence=low score_effort=enabled legacy_effort=excluded/enabled/enabled/excluded/excluded/excluded
+kimi-k3	scores=8,7,7,7,5,7,7,8,7,7,7,7,7,7,5,7,7,7,7,5 confidence=low score_effort=high legacy_effort=excluded/low/high/high/high/excluded
+kimi-k3.1-pro	scores=7,7,7,8,7,7,9,8,7,7,7,7,7,7,7,7,7,7,10,7 confidence=medium score_effort=high legacy_effort=excluded/low/high/high/high/max
+kimi-k3.1-pro-highspeed	scores=7,7,7,8,7,7,9,8,7,7,7,7,7,7,7,7,7,7,10,7 confidence=low score_effort=high legacy_effort=excluded/low/high/high/high/max
+mimo-v2.6-flash	scores=5,5,5,5,3,5,7,7,5,5,5,5,5,5,5,5,7,5,5,5 confidence=low score_effort=low legacy_effort=none/low/low/excluded/excluded/excluded
+mimo-v2.6-pro	scores=7,7,7,5,5,7,7,7,7,8,7,7,7,7,5,7,7,7,8,5 confidence=low score_effort=low legacy_effort=none/low/low/low/excluded/excluded
+mimo-v2.6-pro-ultraspeed	scores=7,7,7,5,5,7,7,7,7,8,7,7,7,7,5,7,7,7,8,5 confidence=low score_effort=low legacy_effort=none/low/low/low/excluded/excluded
+minimax-m3.1-flash	scores=7,7,7,5,5,7,7,8,8,7,7,7,7,7,7,7,7,7,10,5 confidence=medium score_effort=medium legacy_effort=low/low/medium/high/xhigh/excluded
+mistral-large-4-0	scores=7,7,7,5,5,7,7,7,5,8,7,7,8,7,7,7,7,7,8,5 confidence=medium score_effort=medium legacy_effort=low/low/medium/high/high/excluded
+mistral-small-2603	scores=5,5,5,5,3,5,5,5,5,5,5,5,5,5,3,5,8,5,5,5 confidence=low score_effort=high legacy_effort=none/none/high/excluded/excluded/excluded
+qwen3.7-flash	scores=5,5,5,5,3,5,5,5,5,5,5,5,5,5,3,5,?,5,5,5 confidence=low score_effort=2048 tokens legacy_effort=off/512/2048/excluded/excluded/excluded
+qwen3.8-flash	scores=5,5,5,5,5,5,7,7,5,5,5,5,5,5,5,5,8,5,5,5 confidence=low score_effort=medium legacy_effort=none/low/medium/xhigh/excluded/excluded
+qwen3.8-omni-flash	scores=5,5,5,5,5,5,7,7,7,5,5,5,5,5,5,5,10,5,5,5 confidence=low score_effort=medium legacy_effort=none/low/medium/xhigh/excluded/excluded
+qwen4-max	scores=7,8,8,7,7,7,7,7,7,7,7,7,7,7,7,7,10,7,7,7 confidence=medium score_effort=high legacy_effort=none/low/high/high/xhigh/xhigh
