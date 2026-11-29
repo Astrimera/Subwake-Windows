@@ -91,7 +91,7 @@ async fn github_head(
         .header(header::ACCEPT, "application/vnd.github+json")
         .header(
             header::USER_AGENT,
-            concat!("CodeY/", env!("CARGO_PKG_VERSION")),
+            concat!("Subwake/", env!("CARGO_PKG_VERSION")),
         )
         .header("X-GitHub-Api-Version", "2026-03-10");
     if let Some(token) = token {

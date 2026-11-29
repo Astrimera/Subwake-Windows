@@ -1,0 +1,190 @@
+param(
+    [switch]$SkipBackendBuild,
+    [switch]$SkipFrontendBuild,
+    [string]$OutputDir
+)
+
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $OutputDir) {
+    $OutputDir = Join-Path $repoRoot 'dist-installer'
+}
+
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$wpfDir = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\WPF'
+if (-not (Test-Path $csc)) {
+    throw "Missing .NET Framework 4.x compiler: $csc"
+}
+$refPresFramework = Join-Path $wpfDir 'PresentationFramework.dll'
+$refPresCore = Join-Path $wpfDir 'PresentationCore.dll'
+$refWinBase = Join-Path $wpfDir 'WindowsBase.dll'
+
+$iconPath = Join-Path $repoRoot 'desktop\assets\codey.ico'
+if (-not (Test-Path $iconPath)) {
+    throw "Missing icon file: $iconPath"
+}
+
+Write-Host '[1/6] Checking frontend build...' -ForegroundColor Cyan
+$electronAppDir = Join-Path $repoRoot 'desktop\electron-app'
+if (-not $SkipFrontendBuild) {
+    npm --prefix $electronAppDir run build
+    if ($LASTEXITCODE -ne 0) { throw 'Frontend Vite build failed.' }
+}
+$distIndex = Join-Path $electronAppDir 'dist\index.html'
+if (-not (Test-Path $distIndex)) {
+    throw "Missing built frontend: $distIndex"
+}
+
+Write-Host '[2/6] Checking release Rust backend binary...' -ForegroundColor Cyan
+$backendExe = Join-Path $repoRoot 'backend\target\release\codey-backend.exe'
+if (-not $SkipBackendBuild) {
+    $running = Get-Process -Name 'codey-backend' -ErrorAction SilentlyContinue
+    if ($running) {
+        throw 'codey-backend.exe is currently running. Please exit Subwake first or pass -SkipBackendBuild.'
+    }
+    Push-Location (Join-Path $repoRoot 'backend')
+    try {
+        & F:\cytools\run-cargo.ps1 build --release --locked
+        if ($LASTEXITCODE -ne 0) { throw 'Rust backend release build failed.' }
+    } finally {
+        Pop-Location
+    }
+}
+if (-not (Test-Path $backendExe)) {
+    throw "Missing release backend executable: $backendExe"
+}
+
+Write-Host '[3/6] Building Subwake.exe launcher and Uninstall-Subwake.exe...' -ForegroundColor Cyan
+& powershell -ExecutionPolicy Bypass -File (Join-Path $repoRoot 'desktop\build-launcher.ps1')
+if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed.' }
+
+$launcherExe = Join-Path $repoRoot 'Subwake.exe'
+if (-not (Test-Path $launcherExe)) {
+    throw "Missing built launcher: $launcherExe"
+}
+
+[void](New-Item -ItemType Directory -Path $OutputDir -Force)
+$stagingRoot = Join-Path $OutputDir '_staging'
+if (Test-Path $stagingRoot) {
+    Remove-Item -Path $stagingRoot -Recurse -Force
+}
+[void](New-Item -ItemType Directory -Path $stagingRoot -Force)
+
+$uninstallerSrc = Join-Path $PSScriptRoot 'SubwakeUninstaller.cs'
+$uninstallerExe = Join-Path $stagingRoot 'Uninstall-Subwake.exe'
+& $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ `
+    "/reference:$refPresFramework" `
+    "/reference:$refPresCore" `
+    "/reference:$refWinBase" `
+    /reference:System.Xaml.dll `
+    /reference:System.Web.Extensions.dll `
+    "/win32icon:$iconPath" `
+    "/out:$uninstallerExe" `
+    $uninstallerSrc
+if ($LASTEXITCODE -ne 0) { throw 'Uninstaller compilation failed.' }
+
+Write-Host '[4/6] Staging standalone Electron runtime + app bundle + backend...' -ForegroundColor Cyan
+$electronDist = Join-Path $electronAppDir 'node_modules\electron\dist'
+if (-not (Test-Path (Join-Path $electronDist 'electron.exe'))) {
+    throw "Missing Electron runtime distribution: $electronDist"
+}
+
+$stagedAppDir = Join-Path $stagingRoot 'app'
+Copy-Item -Path $electronDist -Destination $stagedAppDir -Recurse -Force
+
+# Rename electron.exe -> SubwakeApp.exe and remove stock default_app.asar
+Rename-Item -Path (Join-Path $stagedAppDir 'electron.exe') -NewName 'SubwakeApp.exe'
+$defaultAsar = Join-Path $stagedAppDir 'resources\default_app.asar'
+if (Test-Path $defaultAsar) {
+    Remove-Item -Path $defaultAsar -Force
+}
+
+# Populate app/resources/app with package.json, electron/*.cjs, dist/*, and assets/*
+$resourcesAppDir = Join-Path $stagedAppDir 'resources\app'
+[void](New-Item -ItemType Directory -Path $resourcesAppDir -Force)
+Copy-Item -Path (Join-Path $electronAppDir 'package.json') -Destination $resourcesAppDir -Force
+Copy-Item -Path (Join-Path $electronAppDir 'electron') -Destination (Join-Path $resourcesAppDir 'electron') -Recurse -Force
+Copy-Item -Path (Join-Path $electronAppDir 'dist') -Destination (Join-Path $resourcesAppDir 'dist') -Recurse -Force
+
+# Copy desktop assets (icons, tray icons) into both resources/app/assets and root assets/
+$desktopAssets = Join-Path $repoRoot 'desktop\assets'
+$stagedAppAssets = Join-Path $resourcesAppDir 'assets'
+$stagedRootAssets = Join-Path $stagingRoot 'assets'
+[void](New-Item -ItemType Directory -Path $stagedAppAssets -Force)
+[void](New-Item -ItemType Directory -Path $stagedRootAssets -Force)
+Get-ChildItem -Path $desktopAssets -File | ForEach-Object {
+    Copy-Item -Path $_.FullName -Destination $stagedAppAssets -Force
+    Copy-Item -Path $_.FullName -Destination $stagedRootAssets -Force
+}
+
+# Stage backend binary and top-level launcher
+$stagedBackendDir = Join-Path $stagingRoot 'backend'
+[void](New-Item -ItemType Directory -Path $stagedBackendDir -Force)
+Copy-Item -Path $backendExe -Destination (Join-Path $stagedBackendDir 'codey-backend.exe') -Force
+Copy-Item -Path $launcherExe -Destination (Join-Path $stagingRoot 'Subwake.exe') -Force
+
+Write-Host '[5/6] Compressing installer payload...' -ForegroundColor Cyan
+$payloadZip = Join-Path $OutputDir '_payload.zip'
+if (Test-Path $payloadZip) {
+    Remove-Item -Path $payloadZip -Force
+}
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+[System.IO.Compression.ZipFile]::CreateFromDirectory(
+    $stagingRoot,
+    $payloadZip,
+    [System.IO.Compression.CompressionLevel]::Optimal,
+    $false
+)
+
+Write-Host '[6/6] Compiling Subwake-Setup.exe and embedding payload...' -ForegroundColor Cyan
+$setupSrc = Join-Path $PSScriptRoot 'SubwakeSetup.cs'
+$setupStub = Join-Path $OutputDir '_Subwake-Setup-stub.exe'
+$finalSetup = Join-Path $OutputDir 'Subwake-Setup.exe'
+
+& $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ `
+    "/reference:$refPresFramework" `
+    "/reference:$refPresCore" `
+    "/reference:$refWinBase" `
+    /reference:System.Xaml.dll `
+    /reference:System.Drawing.dll `
+    /reference:System.Windows.Forms.dll `
+    /reference:System.Web.Extensions.dll `
+    /reference:System.IO.Compression.dll `
+    /reference:System.IO.Compression.FileSystem.dll `
+    "/win32icon:$iconPath" `
+    "/out:$setupStub" `
+    $setupSrc
+if ($LASTEXITCODE -ne 0) { throw 'SubwakeSetup.cs compilation failed.' }
+
+if (Test-Path $finalSetup) {
+    Remove-Item -Path $finalSetup -Force
+}
+
+$outStream = [System.IO.File]::Create($finalSetup)
+try {
+    $stubStream = [System.IO.File]::OpenRead($setupStub)
+    try { $stubStream.CopyTo($outStream) } finally { $stubStream.Dispose() }
+
+    $payloadInfo = Get-Item $payloadZip
+    [int64]$payloadLen = $payloadInfo.Length
+    $zipStream = [System.IO.File]::OpenRead($payloadZip)
+    try { $zipStream.CopyTo($outStream) } finally { $zipStream.Dispose() }
+
+    $lenBytes = [System.BitConverter]::GetBytes($payloadLen)
+    $magicBytes = [System.Text.Encoding]::ASCII.GetBytes('SUBWAKEP')
+    $outStream.Write($lenBytes, 0, $lenBytes.Length)
+    $outStream.Write($magicBytes, 0, $magicBytes.Length)
+} finally {
+    $outStream.Dispose()
+}
+
+# Clean up temporary build artifacts
+Remove-Item -Path $stagingRoot -Recurse -Force
+Remove-Item -Path $payloadZip -Force
+Remove-Item -Path $setupStub -Force
+
+$finalInfo = Get-Item $finalSetup
+$sizeMb = [Math]::Round($finalInfo.Length / 1MB, 2)
+Write-Host "Built installer successfully: $finalSetup ($sizeMb MB)" -ForegroundColor Green

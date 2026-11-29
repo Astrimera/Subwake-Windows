@@ -25,7 +25,7 @@ import type {
 
 function getBridge(): CodeyDesktopBridge {
   if (!window.codey) {
-    throw new Error("CodeY Electron bridge unavailable");
+    throw new Error("Subwake Electron bridge unavailable");
   }
   return window.codey;
 }
@@ -307,7 +307,7 @@ export const desktopBridge = {
   ): Promise<T> => {
     const fn = getBridge().v1Request;
     if (!fn) {
-      return Promise.reject(new Error("CodeY v1 backend bridge unavailable"));
+      return Promise.reject(new Error("Subwake v1 backend bridge unavailable"));
     }
     return fn<T>(method, path, body, options);
   },
@@ -317,7 +317,7 @@ export const desktopBridge = {
       : Promise.resolve({ api_version: 1, features: [], mcp_versions: [] }),
   v1FileContent: (fileId: string): Promise<V1FileContentResult> => {
     const fn = getBridge().v1FileContent;
-    if (!fn) return Promise.reject(new Error("CodeY v1 file bridge unavailable"));
+    if (!fn) return Promise.reject(new Error("Subwake v1 file bridge unavailable"));
     return fn(fileId);
   },
   v1OpenFile: (opts: {
@@ -326,12 +326,12 @@ export const desktopBridge = {
     workspaceRoot?: string | null;
   }): Promise<{ ok: boolean; revealed?: boolean; opened?: boolean; path?: string }> => {
     const fn = getBridge().v1OpenFile;
-    if (!fn) return Promise.reject(new Error("CodeY v1 file open bridge unavailable"));
+    if (!fn) return Promise.reject(new Error("Subwake v1 file open bridge unavailable"));
     return fn(opts);
   },
   v1UploadLocalFile: (chatId: string, filePath: string): Promise<V1File> => {
     const fn = getBridge().v1UploadLocalFile;
-    if (!fn) return Promise.reject(new Error("CodeY v1 upload bridge unavailable"));
+    if (!fn) return Promise.reject(new Error("Subwake v1 upload bridge unavailable"));
     return fn(chatId, filePath);
   },
   v1StreamStart: (afterSeq?: number): Promise<{ ok: boolean; cursor: number }> =>

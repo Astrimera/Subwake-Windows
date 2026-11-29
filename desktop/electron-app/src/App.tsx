@@ -24,6 +24,7 @@ import type {
   V1ChatgptAuthStatus,
   V1ChatListRow,
   V1ChatSettings,
+  V1CoordinatorProfile,
   V1Event,
   V1ExtensionsCatalog,
   V1File,
@@ -421,6 +422,31 @@ export function App() {
       !current || next.revision >= current.revision ? next : current
     );
   }, []);
+  const [v1CoordinatorProfile, setV1CoordinatorProfile] =
+    useState<V1CoordinatorProfile | null>(null);
+  const applyCoordinatorProfile = useCallback((next: V1CoordinatorProfile) => {
+    setV1CoordinatorProfile((current) =>
+      !current || next.revision >= current.revision ? next : current
+    );
+    const trimmed = next.name?.trim();
+    if (trimmed) {
+      setV1Chats((prev) =>
+        prev.map((c) => (c.kind === "top" ? { ...c, title: trimmed } : c))
+      );
+    }
+  }, []);
+  const coordinatorName = useMemo(() => {
+    const profileName = v1CoordinatorProfile?.name?.trim();
+    if (profileName) return profileName;
+    const topChat = v1Chats.find((c) => c.id === topChatId || c.kind === "top");
+    const topTitle = topChat?.title?.trim();
+    if (topTitle && topTitle !== "Your Subwake" && topTitle !== "Your CodeY") {
+      return topTitle;
+    }
+    return null;
+  }, [topChatId, v1Chats, v1CoordinatorProfile?.name]);
+  const coordinatorNameRef = useRef<string | null>(null);
+  coordinatorNameRef.current = coordinatorName;
   const [v1Models, setV1Models] = useState<V1Model[]>([]);
   const [v1ModelPreferences, setV1ModelPreferences] = useState<(string | null)[]>([]);
   const [v1ChatgptAuth, setV1ChatgptAuth] = useState<V1ChatgptAuthStatus | null>(null);
@@ -1000,6 +1026,15 @@ export function App() {
               normalizeOrchestrationSettings(snap.orchestration_settings)
             );
           }
+          if (snap.coordinator_profile && typeof snap.coordinator_profile.name === "string") {
+            applyCoordinatorProfile(snap.coordinator_profile);
+          } else if (typeof snap.coordinator_name === "string" && snap.coordinator_name.trim()) {
+            applyCoordinatorProfile({
+              name: snap.coordinator_name.trim(),
+              configured_at: 0,
+              revision: 0,
+            });
+          }
           setV1Models(snap.models || []);
           setV1SummarySettings(snap.summary_settings || null);
           if (snap.cursor >= modelPreferenceSeqRef.current) {
@@ -1044,7 +1079,7 @@ export function App() {
         setSidebarError(msg);
       }
     },
-    [applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows, syncChatTimeline]
+    [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows, syncChatTimeline]
   );
 
   const bootstrapBackend = useCallback(async () => {
@@ -1358,12 +1393,18 @@ export function App() {
                   });
                   // Background desktop notifications on completion or failure
                   if (!document.hasFocus() || document.hidden) {
+                    const coordDisplay = coordinatorNameRef.current;
                     if (run.state === "failed" && run.error) {
                       void desktopBridge
                         .sendNotification({
-                          title: t("notifications.errorTitle"),
+                          title: coordDisplay
+                            ? t("notifications.errorTitleNamed", { name: coordDisplay })
+                            : t("notifications.errorTitle"),
                           body: t("notifications.errorBody", {
-                            title: run.chat_id,
+                            title:
+                              run.chat_id === topChatId && coordDisplay
+                                ? coordDisplay
+                                : run.chat_id,
                             error: run.error,
                           }),
                           sessionId: run.chat_id,
@@ -1374,9 +1415,18 @@ export function App() {
                     } else if (run.state === "succeeded" && ev.kind === "run.state" && ev.data.state === "succeeded") {
                       void v1Api.getChat(run.chat_id).then((chat) => {
                         if (chat.kind === "agent") return;
+                        const notifyTitle =
+                          chat.kind === "top" && coordDisplay
+                            ? t("notifications.completedTitleNamed", { name: coordDisplay })
+                            : t("notifications.completedTitle");
                         return desktopBridge.sendNotification({
-                          title: t("notifications.completedTitle"),
-                          body: t("notifications.completedBody", { title: chat.title }),
+                          title: notifyTitle,
+                          body: t("notifications.completedBody", {
+                            title:
+                              chat.kind === "top" && coordDisplay
+                                ? coordDisplay
+                                : chat.title,
+                          }),
                           sessionId: run.chat_id,
                           page: "codey",
                         });
@@ -1430,10 +1480,19 @@ export function App() {
             .then((res) => setV1Approvals(res.approvals || []))
             .catch(() => {});
           if (ev.kind === "approval.requested" && (!document.hasFocus() || document.hidden)) {
+            const coordDisplay = coordinatorNameRef.current;
             void desktopBridge
               .sendNotification({
-                title: t("notifications.approvalTitle"),
-                body: t("notifications.approvalBody", { title: ev.chat_id || "CodeY" }),
+                title: coordDisplay
+                  ? t("notifications.approvalTitleNamed", { name: coordDisplay })
+                  : t("notifications.approvalTitle"),
+                body: t("notifications.approvalBody", {
+                  title:
+                    (ev.chat_id === topChatId && coordDisplay) ||
+                    ev.chat_id ||
+                    coordDisplay ||
+                    "Subwake",
+                }),
                 sessionId: ev.chat_id || undefined,
                 page: "codey",
                 urgent: true,
@@ -1591,6 +1650,27 @@ export function App() {
           break;
         }
 
+        case "coordinator.profile_changed": {
+          const data = ev.data as Partial<V1CoordinatorProfile> | undefined;
+          if (
+            data &&
+            typeof data.name === "string" &&
+            typeof data.revision === "number"
+          ) {
+            applyCoordinatorProfile({
+              name: data.name,
+              configured_at: typeof data.configured_at === "number" ? data.configured_at : 0,
+              revision: data.revision,
+            });
+          } else {
+            void v1Api
+              .getCoordinatorProfile()
+              .then((profile) => applyCoordinatorProfile(profile))
+              .catch(() => {});
+          }
+          break;
+        }
+
         case "summary.settings": {
           void v1Api
             .getSummarySettings()
@@ -1680,7 +1760,7 @@ export function App() {
       offStatus();
       offEvent();
     };
-  }, [applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, pushToast, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId]);
+  }, [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, pushToast, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId]);
 
   /* ============================================================================
    * Derived View Models (Projects, Sessions, Connections, Active CoordState)
@@ -2330,17 +2410,22 @@ export function App() {
     setRenameSaving(true);
     setRenameError("");
     try {
-      const updated = await v1Api.patchChat(sessionId, { title });
-      setV1Chats((prev) =>
-        prev.map((c) => (c.id === sessionId ? { ...c, title: updated.title } : c))
-      );
+      if (sessionId === topChatId) {
+        const profile = await v1Api.updateCoordinatorProfile(title);
+        applyCoordinatorProfile(profile);
+      } else {
+        const updated = await v1Api.patchChat(sessionId, { title });
+        setV1Chats((prev) =>
+          prev.map((c) => (c.id === sessionId ? { ...c, title: updated.title } : c))
+        );
+      }
       setRenameSession(null);
     } catch (error) {
       setRenameError(error instanceof Error ? error.message : String(error));
     } finally {
       setRenameSaving(false);
     }
-  }, []);
+  }, [applyCoordinatorProfile, topChatId]);
 
   const handleOpenSummary = useCallback((session: SessionSummary) => {
     setSummarySessionId(session.id);
@@ -3184,10 +3269,10 @@ export function App() {
     const parentChat = chatsById.get(parentChatId);
     const parentLabel =
       parentChatId === topChatId
-        ? t("sidebar.globalCodey")
+        ? coordinatorName || parentChat?.title || t("sidebar.globalCodey")
         : parentChat?.project_id
           ? projectsById.get(parentChat.project_id)?.title || parentChat.title
-          : parentChat?.title || t("sidebar.globalCodey");
+          : parentChat?.title || coordinatorName || t("sidebar.globalCodey");
     return {
       role,
       parentChatId,
@@ -3198,6 +3283,7 @@ export function App() {
   }, [
     activeChat,
     chatsById,
+    coordinatorName,
     handleSelectSession,
     isNewDraft,
     isQuickView,
@@ -3318,6 +3404,7 @@ export function App() {
         >
           <NavRail
             quickSupported={quickSupported}
+            coordinatorName={coordinatorName}
             activePage={activePage}
             onSelectPage={setActivePage}
             nativeStatus={{
@@ -3351,6 +3438,7 @@ export function App() {
                 newTarget={isNewDraft ? newTarget : null}
                 connections={connections}
                 error={sidebarError}
+                coordinatorName={coordinatorName}
                 singleProjectManager={singleProjectManager}
                 activeParentProjectId={activeParentProjectId}
                 activeParentSessionId={activeParentSessionId}
@@ -3400,6 +3488,7 @@ export function App() {
               <ErrorBoundary label="ChatWorkspace">
                 <ChatWorkspace
                   state={coordState}
+                  coordinatorName={coordinatorName}
                   showTaskIntensity={true}
                   hierarchyNav={activeHierarchyNav}
                   onOpenChat={handleOpenChatMessage}
@@ -3464,7 +3553,8 @@ export function App() {
                     onPlanInChat: proposalsSupported ? planWorkInChat : undefined,
                     renderProposal: (proposal) => {
                       const created = workOverview.items.find((item) => item.request_id === proposal.request_id);
-                      const project = projectsById.get(created?.project_id || proposal.project_id || "");
+                      const projectId = created ? created.project_id : proposal.project_id;
+                      const project = projectId ? projectsById.get(projectId) : undefined;
                       return (
                         <WorkProposalCard proposal={proposal} project={project} created={created}
                           onReview={(draft) => showWorkPanel("work", draft)}
@@ -3480,6 +3570,7 @@ export function App() {
                   <WorkPanel
                     key={openWorkPanel.proposal?.request_id || `${activeSession?.id}-${openWorkPanel.tab}`}
                     tab={openWorkPanel.tab}
+                    coordinatorName={coordinatorName}
                     memoryChat={managerMemory || undefined}
                     proposal={openWorkPanel.proposal}
                     items={workOverview.items}
@@ -3822,6 +3913,8 @@ export function App() {
                     onChangeGlobalPermissions={handleChangeGlobalPermissions}
                     v1IntensitySettings={v1IntensitySettings}
                     onIntensitySettingsSaved={applyIntensitySettings}
+                    v1CoordinatorProfile={v1CoordinatorProfile}
+                    onCoordinatorProfileSaved={applyCoordinatorProfile}
                     v1OrchestrationSettings={v1OrchestrationSettings}
                     onOrchestrationSettingsSaved={applyOrchestrationSettings}
                     onModelPreferencesSaved={setV1ModelPreferences}
@@ -3866,6 +3959,7 @@ export function App() {
       <CommandPalette
         open={commandOpen}
         sessions={allSessions.filter((s) => !s.archived)}
+        coordinatorName={coordinatorName}
         onClose={() => setCommandOpen(false)}
         onSelectSession={handleSelectSession}
         onNavigatePage={setActivePage}

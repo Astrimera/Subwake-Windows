@@ -100,16 +100,12 @@ pub(super) async fn validate(db: &mut SqliteConnection, draft: &mut MemoryDraft)
     }
     if let Some(responsibility) = &draft.responsibility_id {
         let item = responsibilities::require(&mut *db, responsibility).await?;
-        if draft
-            .project_id
-            .as_ref()
-            .is_some_and(|project| project != &item.project_id)
-        {
+        if draft.project_id.is_some() && draft.project_id != item.project_id {
             return Err(Fault::invalid(
                 "memory scope does not match the responsibility",
             ));
         }
-        draft.project_id = Some(item.project_id);
+        draft.project_id = item.project_id;
         if draft
             .source_chat_id
             .as_ref()
@@ -345,7 +341,7 @@ impl Store {
             serde_yaml::to_string(&json!({"name":draft.name,"description":draft.description}))
                 .map_err(Fault::internal)?;
         let contents = format!(
-            "---\n{}---\n\n{}\n\nSource CodeY run: {}\n",
+            "---\n{}---\n\n{}\n\nSource Subwake run: {}\n",
             header,
             draft.instructions.trim(),
             source_run

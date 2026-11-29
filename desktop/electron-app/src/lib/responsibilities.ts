@@ -26,7 +26,7 @@ export interface WorkProposal {
 export interface Responsibility {
   id: string;
   request_id?: string;
-  project_id: string;
+  project_id: string | null;
   chat_id: string;
   plan: WorkPlan;
   paused: boolean;
@@ -85,7 +85,7 @@ export interface WorkSkillDraft {
 const responsibility = (id: string) => `/responsibilities/${encodeURIComponent(id)}`;
 export const workApi = {
   list: () => v1Call<{ items: ResponsibilityView[] }>("GET", "/responsibilities"),
-  create: (requestId: string, projectId: string, plan: WorkPlan) =>
+  create: (requestId: string, projectId: string | null, plan: WorkPlan) =>
     v1Call<Responsibility>("POST", "/responsibilities", { request_id: requestId, project_id: projectId, plan }),
   update: (item: Responsibility, change: { plan?: WorkPlan; paused?: boolean }) =>
     v1Call<Responsibility>("PUT", responsibility(item.id), { revision: item.revision, ...change }),

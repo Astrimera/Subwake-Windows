@@ -136,7 +136,7 @@ impl Connection {
                         let _ = self
                             .notify(
                                 "notifications/cancelled",
-                                json!({"requestId":id,"reason":"CodeY request timed out"}),
+                                json!({"requestId":id,"reason":"Subwake request timed out"}),
                             )
                             .await;
                     }
@@ -215,7 +215,7 @@ fn peer_reply(item: &Value, root_uri: Option<&str>) -> Option<Value> {
         && let Some(uri) = root_uri
     {
         Some(
-            json!({"jsonrpc":"2.0","id":id,"result":{"roots":[{"uri":uri,"name":"CodeY project"}]}}),
+            json!({"jsonrpc":"2.0","id":id,"result":{"roots":[{"uri":uri,"name":"Subwake project"}]}}),
         )
     } else {
         Some(

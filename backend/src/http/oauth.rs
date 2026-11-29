@@ -59,13 +59,13 @@ pub async fn callback(
     let (status, text) = match result {
         Ok(()) => (
             StatusCode::OK,
-            "CodeY connected the MCP server. You can close this tab.",
+            "Subwake connected the MCP server. You can close this tab.",
         ),
         Err(error) => {
             tracing::info!(code = error.code, "MCP OAuth callback did not complete");
             (
                 StatusCode::BAD_REQUEST,
-                "CodeY could not complete MCP authorization. Return to CodeY and try again.",
+                "Subwake could not complete MCP authorization. Return to Subwake and try again.",
             )
         }
     };

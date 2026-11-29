@@ -44,14 +44,16 @@ export function WorkProposalCard({ proposal, project, created, onReview, onCreat
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const plan = created?.plan ?? planWithLocalTime(proposal);
-  const projectName = project?.title || proposal.project_hint;
+  const needsProjectReview = !project && Boolean(proposal.project_id || proposal.project_hint);
+  const canConfirm = !needsProjectReview;
+  const projectName = project?.title || (!created ? proposal.project_hint : null);
 
   async function confirm() {
-    if (!project || created || pending) return;
+    if (!canConfirm || created || pending) return;
     setError("");
     setPending(true);
     try {
-      onCreated(await workApi.create(proposal.request_id, project.id, plan));
+      onCreated(await workApi.create(proposal.request_id, project?.id ?? null, plan));
     } catch (failure) {
       setError((failure instanceof Error ? failure.message : String(failure))
         .replace(/^Error invoking remote method '[^']+': Error: /, ""));
@@ -69,7 +71,7 @@ export function WorkProposalCard({ proposal, project, created, onReview, onCreat
       <h3>{plan.title}</h3>
       <p>{plan.objective}</p>
       <dl>
-        <div><dt>{t("workChat.project")}</dt><dd>{projectName || t("workChat.pickProject")}</dd></div>
+        <div><dt>{t("workChat.project")}</dt><dd>{projectName || t(!created && needsProjectReview ? "workChat.pickProject" : "workChat.noProject")}</dd></div>
         <div><dt>{t("workChat.trigger")}</dt><dd>{scheduleLabel(plan.trigger, locale)}</dd></div>
         <div><dt>{t("workChat.deliverable")}</dt><dd>{plan.deliverable}</dd></div>
       </dl>
@@ -80,11 +82,11 @@ export function WorkProposalCard({ proposal, project, created, onReview, onCreat
           </button>
         ) : (
           <>
-            {project && <button type="button" className="cy-btn cy-btn-primary cy-btn-sm" disabled={pending}
+            {canConfirm && <button type="button" className="cy-btn cy-btn-primary cy-btn-sm" disabled={pending}
               onClick={() => void confirm()}>{t(pending ? "workChat.creating" : "workChat.confirm")}</button>}
-            <button type="button" className={project ? "cy-btn cy-btn-ghost cy-btn-sm" : "cy-btn cy-btn-primary cy-btn-sm"}
+            <button type="button" className={canConfirm ? "cy-btn cy-btn-ghost cy-btn-sm" : "cy-btn cy-btn-primary cy-btn-sm"}
               disabled={pending} onClick={() => onReview(proposal)}>
-              {t(project ? "workChat.editDraft" : "workChat.pickProject")}
+              {t("workChat.editDraft")}
             </button>
           </>
         )}

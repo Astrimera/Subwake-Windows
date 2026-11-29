@@ -15,24 +15,24 @@ const en = {
   throughChat: "Plan in chat", manualCreate: "Create manually",
   plan: "Confirm the responsibility", editPlan: "Edit responsibility", name: "Name",
   objective: "Objective", deliverable: "Expected deliverable", deliverableDefault: "Report the conclusion, supporting evidence, and any decisions I need to make.",
-  project: "Project", pickProject: "Choose folder", selectProject: "Select a project", trigger: "Trigger",
+  project: "Project", pickProject: "Choose folder", noProject: "No project", trigger: "Trigger",
   manual: "Run manually", interval: "Repeat at an interval", calendar: "On selected days", github: "GitHub branch changes",
   minutes: "Minutes between runs", time: "Time", days: "Days", timezone: "UTC offset", owner: "Repository owner", repository: "Repository name",
-  branch: "Branch", poll: "Minutes between checks", githubHelp: "CodeY records the current commit on the first check. A new branch head starts a run.",
+  branch: "Branch", poll: "Minutes between checks", githubHelp: "Subwake records the current commit on the first check. A new branch head starts a run.",
   model: "Model", defaultModel: "Backend default", effort: "Reasoning effort", defaultEffort: "Model default",
   accept: "Create responsibility", save: "Save changes", cancel: "Cancel", dismiss: "Dismiss",
   ongoing: "In progress", waiting: "Needs your attention", delivered: "Delivered", empty: "None",
   paused: "Paused", planned: "Scheduled", ready: "Ready", active: "Running", failed: "Failed", stopped: "Stopped",
   next: "Next check", open: "Open conversation", openResult: "Open result", openSource: "Open source",
   run: "Run once", pause: "Pause triggers", resume: "Resume triggers", edit: "Edit", note: "Update instructions",
-  more: "More", history: "Recent runs", pendingApproval: "Approval requested", pendingQuestion: "Question from CodeY",
+  more: "More", history: "Recent runs", pendingApproval: "Approval requested", pendingQuestion: "Question from Subwake",
   noteTitle: "Update this responsibility", noteHint: "Applies to upcoming model steps and runs for this responsibility.",
   notePlaceholder: "This week, follow backend changes only.", noteExpiry: "Apply until", autoExpiry: "Use the time in the instruction",
   weekExpiry: "End of this week", permanent: "Until I change it", noteSaved: "Instructions saved",
   saveSkill: "Save as Skill", skillTitle: "Save the completed workflow as a Skill",
   skillName: "Skill name", skillDescription: "Description", skillSteps: "Reusable steps and checks", skillSaved: "Skill added to the catalog",
   addMemory: "Add memory", memoryType: "Type", preference: "Preference", decision: "Project decision",
-  procedure: "Verified workflow", adjustment: "Responsibility instruction", memoryText: "What should CodeY remember?",
+  procedure: "Verified workflow", adjustment: "Responsibility instruction", memoryText: "What should Subwake remember?",
   source: "Source", manualSource: "Entered by the user", allProjects: "Global", thisChat: "This conversation",
   expires: "Expires", removeMemory: "Forget", confirmForget: "Forget this memory?", expired: "Expired",
   saved: "Saved", loading: "Loading…",
@@ -45,7 +45,7 @@ const zh: Copy = {
   throughChat: "在对话中安排", manualCreate: "手动新建",
   plan: "确认长期事项", editPlan: "编辑长期事项", name: "名称",
   objective: "目标", deliverable: "交付要求", deliverableDefault: "给出结论、支持证据和需要我决定的事项。",
-  project: "项目", pickProject: "选择文件夹", selectProject: "请选择项目", trigger: "触发方式",
+  project: "项目", pickProject: "选择文件夹", noProject: "不关联项目", trigger: "触发方式",
   manual: "手动运行", interval: "按间隔重复", calendar: "按星期和时间", github: "GitHub 分支更新",
   minutes: "运行间隔（分钟）", time: "时间", days: "每周运行日", timezone: "UTC 偏移", owner: "仓库所有者", repository: "仓库名",
   branch: "分支", poll: "检查间隔（分钟）", githubHelp: "首次检查记录当前提交，分支出现新提交时才开始运行。",
@@ -55,14 +55,14 @@ const zh: Copy = {
   paused: "已暂停", planned: "已安排", ready: "待运行", active: "正在运行", failed: "失败", stopped: "已停止",
   next: "下次检查", open: "打开会话", openResult: "打开结果", openSource: "查看来源",
   run: "运行一次", pause: "暂停后续触发", resume: "恢复触发", edit: "编辑", note: "补充要求",
-  more: "更多", history: "最近的运行", pendingApproval: "需要批准", pendingQuestion: "CodeY 有问题要问",
+  more: "更多", history: "最近的运行", pendingApproval: "需要批准", pendingQuestion: "Subwake 有问题要问",
   noteTitle: "补充这个事项的要求", noteHint: "新要求会用于这个事项接下来的模型步骤和运行。",
   notePlaceholder: "这周只看后端。", noteExpiry: "生效期限", autoExpiry: "按这句话里的期限",
   weekExpiry: "仅本周", permanent: "持续到我修改", noteSaved: "已保存补充要求",
   saveSkill: "存为 Skill", skillTitle: "将完成的流程存为 Skill",
   skillName: "Skill 名称", skillDescription: "描述", skillSteps: "可复用的步骤和检查", skillSaved: "已加入技能目录",
   addMemory: "添加记忆", memoryType: "类型", preference: "个人偏好", decision: "项目决策",
-  procedure: "已验证流程", adjustment: "事项要求", memoryText: "希望 CodeY 记住什么？",
+  procedure: "已验证流程", adjustment: "事项要求", memoryText: "希望 Subwake 记住什么？",
   source: "来源", manualSource: "用户手动录入", allProjects: "全局", thisChat: "当前对话",
   expires: "到期时间", removeMemory: "忘记", confirmForget: "忘记这条记忆？", expired: "已过期",
   saved: "已保存", loading: "正在加载…",
@@ -80,6 +80,7 @@ export type WorkPanelTab = "work" | "memory";
 
 interface Props {
   tab: WorkPanelTab;
+  coordinatorName?: string | null;
   memoryChat?: Pick<V1Chat, "id" | "project_id">;
   proposal?: WorkProposal;
   items: ResponsibilityView[];
@@ -201,12 +202,28 @@ function localDateInput(milliseconds: number | null) {
 }
 
 export function WorkPanel({
-  tab, memoryChat, proposal, items, workLoading, workError, projects, models, approvals, chats,
+  tab, coordinatorName = null, memoryChat, proposal, items, workLoading, workError, projects, models, approvals, chats,
   onPickProject, onOpenChat, onClose, onPlanInChat, onCreated, onRefreshWork,
 }: Props) {
   const { locale } = useI18n();
   const chinese = locale === "zh-CN";
-  const copy = chinese ? zh : en;
+  const displayName = coordinatorName?.trim() || "Subwake";
+  const baseCopy = chinese ? zh : en;
+  const copy: Copy =
+    displayName === "Subwake"
+      ? baseCopy
+      : {
+          ...baseCopy,
+          pendingQuestion: chinese
+            ? `${displayName} 有问题要问`
+            : `Question from ${displayName}`,
+          memoryText: chinese
+            ? `希望 ${displayName} 记住什么？`
+            : `What should ${displayName} remember?`,
+          githubHelp: chinese
+            ? baseCopy.githubHelp
+            : `${displayName} records the current commit on the first check. A new branch head starts a run.`,
+        };
   const [memories, setMemories] = useState<WorkMemory[]>([]);
   const [editor, setEditor] = useState<Editor | null>(() => proposal ? {
     type: "plan", key: proposal.request_id, projectId: proposal.project_id || "", plan: planWithLocalTime(proposal),
@@ -272,7 +289,7 @@ export function WorkPanel({
   function beginManualPlan() {
     setEditor({
       type: "plan", key: makeRequestId(),
-      projectId: projects.length === 1 ? projects[0].id : "",
+      projectId: "",
       plan: { title: "", objective: "", deliverable: copy.deliverableDefault,
         trigger: { kind: "manual" }, model_id: null, effort: null },
     });
@@ -295,7 +312,7 @@ export function WorkPanel({
         case "plan":
           if (form.item) await workApi.update(form.item, { plan: form.plan });
           else {
-            onCreated(await workApi.create(form.key, form.projectId, form.plan));
+            onCreated(await workApi.create(form.key, form.projectId || null, form.plan));
           }
           break;
         case "note": {
@@ -323,7 +340,7 @@ export function WorkPanel({
       type: "skill", itemId: item.id, result: run.result,
       draft: {
         run_id: run.run_id,
-        name: `codey-work-${item.id.slice(0, 8)}`,
+        name: `subwake-work-${item.id.slice(0, 8)}`,
         description: item.plan.title,
         instructions: `# ${item.plan.title}\n\n${item.plan.objective}\n\n## ${copy.deliverable}\n\n${item.plan.deliverable}`,
       },
@@ -347,7 +364,7 @@ export function WorkPanel({
           <h3>{item.plan.title}</h3>
           <span className="cy-work-status">{statusOf(item, copy)}</span>
         </header>
-        <p className="cy-work-muted">{projectTitle(item.project_id)}{item.next_at ? ` · ${copy.next} ${clock.format(item.next_at)}` : ""}</p>
+        <p className="cy-work-muted">{item.project_id ? projectTitle(item.project_id) : copy.noProject}{item.next_at ? ` · ${copy.next} ${clock.format(item.next_at)}` : ""}</p>
         {(item.last_error || latest?.error) && <p className="cy-work-error">{item.last_error || latest?.error}</p>}
         {latest?.result ? <p className="cy-work-result">{latest.result}</p> : <p className="cy-work-result">{item.plan.objective}</p>}
         <div className="cy-work-actions">
@@ -372,7 +389,7 @@ export function WorkPanel({
               {item.paused ? copy.resume : copy.pause}
             </button>
             <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() =>
-              setEditor({ type: "plan", item, key: makeRequestId(), projectId: item.project_id, plan: item.plan })}>{copy.edit}</button>
+              setEditor({ type: "plan", item, key: makeRequestId(), projectId: item.project_id || "", plan: item.plan })}>{copy.edit}</button>
             {successful?.run_id && <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
               onClick={() => startSkill(item, successful)}>{copy.saveSkill}</button>}
           </div>
@@ -438,7 +455,7 @@ export function WorkPanel({
               <Field label={copy.project}><CustomSelect value={editor.projectId} disabled={Boolean(editor.item)}
                 ariaLabel={copy.project}
                 options={[
-                  { value: "", label: copy.selectProject },
+                  { value: "", label: copy.noProject },
                   ...projects.map((project) => ({ value: project.id, label: project.title })),
                 ]}
                 onChange={(val) => setEditor({ ...editor, projectId: val })} /></Field>
@@ -546,7 +563,7 @@ export function WorkPanel({
           </>}
           <div className="cy-work-actions is-wide">
             <button type="submit" className="cy-btn cy-btn-primary" disabled={busy || (editor.type === "plan" &&
-              (!editor.projectId || (editor.plan.trigger.kind === "calendar" && editor.plan.trigger.days.length === 0)))}>
+              editor.plan.trigger.kind === "calendar" && editor.plan.trigger.days.length === 0)}>
               {editor.type === "plan" && !editor.item ? copy.accept : editor.type === "skill" ? copy.saveSkill : copy.save}
             </button>
             <button type="button" className="cy-btn" disabled={busy} onClick={() => {

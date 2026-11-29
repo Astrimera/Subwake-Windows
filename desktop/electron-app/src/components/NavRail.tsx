@@ -18,6 +18,7 @@ import "../styles/codex-page.css";
 export interface NavRailProps {
   activePage: AppPageId;
   quickSupported: boolean;
+  coordinatorName?: string | null;
   onSelectPage: (page: AppPageId) => void;
   nativeStatus: NativeBackendStatus;
   onReconnectNative: () => void;
@@ -93,6 +94,7 @@ function formatBadgeCount(count: number): string {
 export const NavRail = React.memo(function NavRail({
   activePage,
   quickSupported,
+  coordinatorName = null,
   onSelectPage,
   nativeStatus,
   onReconnectNative,
@@ -127,7 +129,10 @@ export const NavRail = React.memo(function NavRail({
       <nav className="cy-navrail-top" aria-label={t("app.name")}>
         {TOP_NAV_ITEMS.map((item) => {
           const isActive = activePage === item.id;
-          const label = t(item.labelKey);
+          const label =
+            item.id === "codey" && coordinatorName?.trim()
+              ? coordinatorName.trim()
+              : t(item.labelKey);
           const showCodeyUnread = item.id === "codey" && unreadCodeyCount > 0;
           const showQuickUnread = item.id === "quick" && unreadQuickCount > 0;
           const unreadForItem = showCodeyUnread

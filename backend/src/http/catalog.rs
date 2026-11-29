@@ -95,7 +95,7 @@ async fn probe(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<
             Prompt {
                 effort: None,
                 service_tier: None,
-                instructions: "CodeY connection test. Respond briefly.",
+                instructions: "Subwake connection test. Respond briefly.",
                 history: &history,
                 files: &HashMap::new(),
                 tools: &[],

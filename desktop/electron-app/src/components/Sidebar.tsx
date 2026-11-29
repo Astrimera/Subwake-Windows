@@ -62,6 +62,7 @@ export interface SidebarProps {
   newTarget: NewChatTarget | null;
   connections: ModelConnections | null;
   error: string;
+  coordinatorName?: string | null;
   singleProjectManager?: boolean;
   activeParentProjectId?: string | null;
   activeParentSessionId?: string | null;
@@ -638,6 +639,7 @@ export function Sidebar({
   newTarget,
   connections,
   error,
+  coordinatorName = null,
   singleProjectManager = false,
   activeParentProjectId = null,
   activeParentSessionId = null,
@@ -1236,7 +1238,9 @@ export function Sidebar({
                 <IconGlobe size={15} />
               </span>
               <span className="cy-sb-global-text">
-                <span className="cy-sb-global-title">{t("sidebar.globalCodey")}</span>
+                <span className="cy-sb-global-title">
+                  {coordinatorName?.trim() || globalSession?.title || t("sidebar.globalCodey")}
+                </span>
                 {globalStatus && globalStatus.visible ? (
                   <span
                     className="cy-sb-global-status"

@@ -57,7 +57,11 @@ const { AccountsManager } = require("./accountsManager.cjs");
 const DEV_ORIGIN = "http://127.0.0.1:5178";
 const DIST_DIR = path.resolve(__dirname, "..", "dist");
 const DIST_INDEX = path.join(DIST_DIR, "index.html");
-const ASSETS_DIR = path.resolve(__dirname, "..", "..", "assets");
+const ASSETS_DIRS = [
+  path.resolve(__dirname, "..", "assets"),
+  path.resolve(__dirname, "..", "..", "assets"),
+  path.resolve(path.dirname(process.execPath || __dirname), "..", "assets"),
+];
 
 const LOGIN_EXPIRY_MS = 10 * 60 * 1000;
 const LOGIN_WATCH_INTERVAL_MS = 2500;
@@ -66,7 +70,17 @@ const MAX_CODEX_CONFIG_BYTES = 1024 * 1024;
 const MAX_CODEX_GLOBAL_STATE_BYTES = 16 * 1024 * 1024;
 const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_UI_LOG_BYTES = 2 * 1024 * 1024;
-const UI_LOG_PATH = path.join(desktopRoot, "logs", "codey-ui.log");
+function resolveUiLogPath() {
+  try {
+    const userData = app.getPath("userData");
+    if (userData && typeof userData === "string") {
+      return path.join(userData, "logs", "subwake-ui.log");
+    }
+  } catch {
+    // fallback below
+  }
+  return path.join(desktopRoot, "logs", "codey-ui.log");
+}
 const UUID_NAMESPACE_DNS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
 
 function computeUuidV5(namespaceUuid, name) {
@@ -266,7 +280,7 @@ let accountsManager = null;
 /** @type {Set<import("electron").Notification>} */
 const activeNotifications = new Set();
 
-let currentTrayTooltip = "CodeY";
+let currentTrayTooltip = "Subwake";
 let uiLogWriteQueue = Promise.resolve();
 
 const chatgptLogin = {
@@ -280,23 +294,24 @@ const chatgptLogin = {
 function appendUiLogLine(text) {
   if (typeof text !== "string" || text.length === 0) return;
   const line = `${new Date().toISOString()} ${text}\n`;
+  const logPath = resolveUiLogPath();
   uiLogWriteQueue = uiLogWriteQueue
     .then(async () => {
-      await fs.promises.mkdir(path.dirname(UI_LOG_PATH), { recursive: true });
+      await fs.promises.mkdir(path.dirname(logPath), { recursive: true });
       try {
-        const stat = await fs.promises.stat(UI_LOG_PATH);
+        const stat = await fs.promises.stat(logPath);
         if (stat.size >= MAX_UI_LOG_BYTES) {
-          const rotatedPath = `${UI_LOG_PATH}.1`;
+          const rotatedPath = `${logPath}.1`;
           try {
-            await fs.promises.rename(UI_LOG_PATH, rotatedPath);
+            await fs.promises.rename(logPath, rotatedPath);
           } catch {
-            await fs.promises.truncate(UI_LOG_PATH, 0).catch(() => {});
+            await fs.promises.truncate(logPath, 0).catch(() => {});
           }
         }
       } catch {
         // file does not exist yet
       }
-      await fs.promises.appendFile(UI_LOG_PATH, line, "utf8");
+      await fs.promises.appendFile(logPath, line, "utf8");
     })
     .catch(() => {
       // Never allow diagnostic logging errors to crash the main process
@@ -365,17 +380,16 @@ function assertTrustedSender(event) {
 }
 
 function resolveAppIcon() {
-  const candidates = [
-    path.join(ASSETS_DIR, "codey.ico"),
-    path.join(ASSETS_DIR, "codey.png"),
-  ];
-  for (const candidate of candidates) {
-    try {
-      if (fs.statSync(candidate).isFile()) {
-        return candidate;
+  for (const dir of ASSETS_DIRS) {
+    for (const fileName of ["codey.ico", "codey.png"]) {
+      const candidate = path.join(dir, fileName);
+      try {
+        if (fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // try next icon
       }
-    } catch {
-      // try next icon
     }
   }
   return undefined;
@@ -386,13 +400,15 @@ function resolveTrayIcon() {
     ? ["codey-tray-dark.ico", "codey-tray-light.ico", "codey.ico", "codey.png"]
     : ["codey-tray-light.ico", "codey-tray-dark.ico", "codey.ico", "codey.png"];
   for (const fileName of preferred) {
-    const candidate = path.join(ASSETS_DIR, fileName);
-    try {
-      if (fs.statSync(candidate).isFile()) {
-        return candidate;
+    for (const dir of ASSETS_DIRS) {
+      const candidate = path.join(dir, fileName);
+      try {
+        if (fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {
+        // try next tray icon
       }
-    } catch {
-      // try next tray icon
     }
   }
   return undefined;
@@ -683,7 +699,7 @@ function showDesktopNotification(payload) {
   const title =
     typeof payload.title === "string" && payload.title.trim().length > 0
       ? payload.title.trim().slice(0, 160)
-      : "CodeY";
+      : "Subwake";
   const body =
     typeof payload.body === "string" ? payload.body.trim().slice(0, 500) : "";
 
@@ -1855,7 +1871,7 @@ function showMainWindow() {
 
 function formatTrayTooltip(info) {
   if (!info || typeof info !== "object") {
-    return "CodeY";
+    return "Subwake";
   }
   const clampCount = (v) =>
     typeof v === "number" && Number.isFinite(v) && v > 0
@@ -1870,7 +1886,7 @@ function formatTrayTooltip(info) {
     parts.push(`${approvals} pending approval${approvals === 1 ? "" : "s"}`);
   }
   if (unread > 0) parts.push(`${unread} unread`);
-  return parts.length > 0 ? `CodeY · ${parts.join(" · ")}` : "CodeY";
+  return parts.length > 0 ? `Subwake · ${parts.join(" · ")}` : "Subwake";
 }
 
 function updateTrayStatus(info) {
@@ -1907,7 +1923,7 @@ function installSystemTray() {
     tray.setToolTip(currentTrayTooltip);
     const contextMenu = Menu.buildFromTemplate([
       {
-        label: "Show CodeY",
+        label: "Show Subwake",
         click: () => showMainWindow(),
       },
       {
@@ -2058,7 +2074,7 @@ function installApplicationMenu() {
       submenu: [
         {
           id: "codey-agents-tasks",
-          label: "CodeY Agents & Tasks",
+          label: "Subwake Agents & Tasks",
           click: () => emitMenuCommand("open-monitor"),
         },
       ],
@@ -3145,8 +3161,8 @@ function createMainWindow() {
   }
 }
 
-app.setAppUserModelId("CodeY.Desktop");
-app.setName("CodeY");
+app.setAppUserModelId("Subwake.Desktop");
+app.setName("Subwake");
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -3183,7 +3199,7 @@ if (!gotSingleInstanceLock) {
         quitFromTray = false;
         automationsManager?.start();
         showMainWindow();
-        dialog.showErrorBox("CodeY", `无法确认 CodeY 后端已退出。\n${error.message}`);
+        dialog.showErrorBox("Subwake", `无法确认 Subwake 后端已退出。\n${error.message}`);
       });
       return;
     }

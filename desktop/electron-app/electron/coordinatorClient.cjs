@@ -42,6 +42,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/capabilities$/, methods: new Set(["GET"]) },
   { pattern: /^\/state$/, methods: new Set(["GET"]) },
   { pattern: /^\/permissions$/, methods: new Set(["GET", "PATCH"]) },
+  { pattern: /^\/coordinator-profile$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/intensity-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/orchestration-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/events$/, methods: new Set(["GET"]) },
@@ -527,25 +528,60 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function readInstallConfig() {
+  const execDir = process.execPath ? path.dirname(process.execPath) : "";
+  const candidates = [];
+  if (execDir) {
+    candidates.push(
+      path.resolve(execDir, "..", "install-config.json"),
+      path.resolve(execDir, "install-config.json")
+    );
+  }
+  candidates.push(
+    path.resolve(__dirname, "..", "..", "..", "install-config.json"),
+    path.resolve(__dirname, "..", "..", "install-config.json")
+  );
+  for (const candidate of candidates) {
+    try {
+      if (!fs.statSync(candidate).isFile()) continue;
+      const parsed = JSON.parse(fs.readFileSync(candidate, "utf8"));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // ignore missing or unreadable install-config.json
+    }
+  }
+  return null;
+}
+
 function getV1DataDir() {
+  const explicit = process.env.SUBWAKE_DATA_DIR || process.env.CODEY_DATA_DIR;
+  if (typeof explicit === "string" && explicit.trim().length > 0) {
+    return path.resolve(explicit.trim());
+  }
+  const installCfg = readInstallConfig();
   if (
-    typeof process.env.CODEY_DATA_DIR === "string" &&
-    process.env.CODEY_DATA_DIR.trim().length > 0
+    installCfg &&
+    typeof installCfg.data_dir === "string" &&
+    installCfg.data_dir.trim().length > 0
   ) {
-    return path.resolve(process.env.CODEY_DATA_DIR.trim());
+    return path.resolve(installCfg.data_dir.trim());
   }
-  if (process.platform === "win32") {
-    const localAppData =
-      process.env.LOCALAPPDATA ||
-      path.join(os.homedir(), "AppData", "Local");
-    return path.join(localAppData, "CodeY", "backend-v1");
+  const baseDir =
+    process.platform === "win32"
+      ? process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local")
+      : typeof process.env.XDG_DATA_HOME === "string" &&
+          process.env.XDG_DATA_HOME.trim().length > 0
+        ? process.env.XDG_DATA_HOME.trim()
+        : path.join(os.homedir(), ".local", "share");
+  const subwakeDir = path.join(baseDir, "Subwake", "backend-v1");
+  const legacyDir = path.join(baseDir, "CodeY", "backend-v1");
+  // Preserve existing local data seamlessly if CodeY/backend-v1 already exists on disk.
+  if (fs.existsSync(subwakeDir) || !fs.existsSync(legacyDir)) {
+    return subwakeDir;
   }
-  const xdgDataHome =
-    typeof process.env.XDG_DATA_HOME === "string" &&
-    process.env.XDG_DATA_HOME.trim().length > 0
-      ? process.env.XDG_DATA_HOME.trim()
-      : path.join(os.homedir(), ".local", "share");
-  return path.join(xdgDataHome, "CodeY", "backend-v1");
+  return legacyDir;
 }
 
 function resolveBackendBinary() {
@@ -555,14 +591,21 @@ function resolveBackendBinary() {
     : ["codey-backend", "codey-backend.exe"];
   const candidates = [];
 
-  if (
-    typeof process.env.CODEY_BACKEND_EXE === "string" &&
-    process.env.CODEY_BACKEND_EXE.trim().length > 0
-  ) {
-    candidates.push(path.resolve(process.env.CODEY_BACKEND_EXE.trim()));
+  for (const envVar of [process.env.SUBWAKE_BACKEND_EXE, process.env.CODEY_BACKEND_EXE]) {
+    if (typeof envVar === "string" && envVar.trim().length > 0) {
+      candidates.push(path.resolve(envVar.trim()));
+    }
   }
 
+  const execDir = process.execPath ? path.dirname(process.execPath) : "";
   for (const binName of binNames) {
+    if (execDir) {
+      candidates.push(
+        path.resolve(execDir, "..", "backend", binName),
+        path.resolve(execDir, "backend", binName),
+        path.resolve(execDir, binName)
+      );
+    }
     candidates.push(
       path.join(repoRoot, "backend", "target", "release", binName),
       path.join(desktopRoot, binName),
@@ -1615,10 +1658,30 @@ async function ensureBackendInternal() {
 
   let logFd = null;
   let child = null;
+  const installCfg = readInstallConfig();
   const spawnEnv = {
     ...process.env,
+    SUBWAKE_DATA_DIR: dataDir,
     CODEY_DATA_DIR: dataDir,
   };
+  if (
+    !spawnEnv.SUBWAKE_COORDINATOR_NAME &&
+    installCfg &&
+    typeof installCfg.coordinator_name === "string" &&
+    installCfg.coordinator_name.trim().length > 0
+  ) {
+    spawnEnv.SUBWAKE_COORDINATOR_NAME = installCfg.coordinator_name.trim();
+  }
+  if (
+    !spawnEnv.SUBWAKE_COORDINATOR_CONFIGURED_AT &&
+    installCfg &&
+    typeof installCfg.configured_at === "number" &&
+    Number.isFinite(installCfg.configured_at)
+  ) {
+    spawnEnv.SUBWAKE_COORDINATOR_CONFIGURED_AT = String(
+      Math.trunc(installCfg.configured_at)
+    );
+  }
   if (
     process.platform === "win32" &&
     !spawnEnv.HTTPS_PROXY &&
@@ -1665,8 +1728,11 @@ async function ensureBackendInternal() {
   }
   try {
     logFd = fs.openSync(logPath, "a");
+    const spawnCwd = fs.existsSync(repoRoot)
+      ? repoRoot
+      : path.dirname(backendBin);
     child = spawn(backendBin, ["--data-dir", dataDir], {
-      cwd: repoRoot,
+      cwd: spawnCwd,
       env: spawnEnv,
       stdio: ["ignore", logFd, logFd],
       detached: true,

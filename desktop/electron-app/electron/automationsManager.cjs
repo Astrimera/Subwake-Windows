@@ -731,7 +731,7 @@ class AutomationsManager {
     try {
       if (this._ensureBackend) {
         const ready = await this._ensureBackend();
-        if (!ready.ok) throw new Error(ready.error || "CodeY backend unavailable");
+        if (!ready.ok) throw new Error(ready.error || "Subwake backend unavailable");
       }
       const { policyPermissions } = await import("./permissions.mjs");
       const root = await fs.promises.realpath(item.cwd);

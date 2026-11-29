@@ -284,7 +284,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
   componentDidCatch(error: Error, info: React.ErrorInfo): void {
     this.setState({ componentStack: info.componentStack || null });
-    console.error("[CodeY ErrorBoundary]", this.props.label || "view", error, info.componentStack);
+    console.error("[Subwake ErrorBoundary]", this.props.label || "view", error, info.componentStack);
     this.props.onError?.(error, info);
   }
 

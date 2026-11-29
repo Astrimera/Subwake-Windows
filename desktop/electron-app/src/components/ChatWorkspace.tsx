@@ -138,6 +138,7 @@ export interface ChatWorkspaceProps {
   ) => Promise<void>;
   onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void>;
   chatMode?: "workspace" | "quick";
+  coordinatorName?: string | null;
   showTaskIntensity?: boolean;
   hierarchyNav?: ChatHierarchyNav | null;
   onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
@@ -234,7 +235,7 @@ function sanitizeExportFilename(title: string): string {
     String(now.getMonth() + 1).padStart(2, "0"),
     String(now.getDate()).padStart(2, "0"),
   ].join("");
-  return `${cleaned || "codey-conversation"}-${stamp}.md`;
+  return `${cleaned || "subwake-conversation"}-${stamp}.md`;
 }
 
 function formatCallArguments(raw: string): string {
@@ -358,6 +359,7 @@ export function ChatWorkspace({
   onResolveRecovery,
   onChangeV1Settings,
   chatMode = "workspace",
+  coordinatorName = null,
   showTaskIntensity,
   hierarchyNav,
   onOpenChat,
@@ -1200,9 +1202,11 @@ export function ChatWorkspace({
       if (newTarget?.kind === "project") return newTarget.label;
       return t("chat.defaultTitle");
     }
-    if (session?.scope === "global") return t("sidebar.globalCodey");
+    if (session?.scope === "global") {
+      return coordinatorName?.trim() || session.title || t("sidebar.globalCodey");
+    }
     return session?.title || t("chat.defaultTitle");
-  }, [isDraftingNew, newTarget, session?.scope, session?.title, t]);
+  }, [coordinatorName, isDraftingNew, newTarget, session?.scope, session?.title, t]);
 
   const headerTone = useMemo(() => {
     if (isDraftingNew || !session) return "idle";
@@ -1476,12 +1480,12 @@ export function ChatWorkspace({
                 className="cy-chat-back-btn"
                 onClick={hierarchyNav.onNavigateParent}
                 title={`${t("delegation.backToParent", {
-                  name: hierarchyNav.parentLabel || t("sidebar.globalCodey"),
+                  name: hierarchyNav.parentLabel || coordinatorName?.trim() || t("sidebar.globalCodey"),
                 })} (Alt+←)`}
               >
                 <IconArrowLeft size={13} />
                 <span className="cy-chat-back-label">
-                  {hierarchyNav.parentLabel || t("sidebar.globalCodey")}
+                  {hierarchyNav.parentLabel || coordinatorName?.trim() || t("sidebar.globalCodey")}
                 </span>
               </button>
               <span className="cy-chat-breadcrumb-sep" aria-hidden="true">
@@ -1758,7 +1762,11 @@ export function ChatWorkspace({
           {isEmptyView ? (
             workConversation ? (
               <section className="cy-coordinator-welcome">
-                <h2>{t("workChat.welcome")}</h2>
+                <h2>
+                  {coordinatorName?.trim()
+                    ? t("chat.emptyTitleNamed", { name: coordinatorName.trim() })
+                    : t("workChat.welcome")}
+                </h2>
                 {workConversation.onPlanInChat && (
                   <button type="button" className="cy-btn cy-btn-sm" onClick={workConversation.onPlanInChat}>
                     <IconCalendar size={14} />{t("workChat.begin")}
@@ -1767,14 +1775,24 @@ export function ChatWorkspace({
               </section>
             ) : <section
               className="cy-empty-state"
-              aria-label={chatMode === "quick" ? t("v1.quickEmptyHeroTitle") : t("chat.emptyTitle")}
+              aria-label={
+                chatMode === "quick"
+                  ? t("v1.quickEmptyHeroTitle")
+                  : session?.scope === "global" && coordinatorName?.trim()
+                    ? t("chat.emptyTitleNamed", { name: coordinatorName.trim() })
+                    : t("chat.emptyTitle")
+              }
             >
               <div className="cy-empty-emblem">
                 <div className="cy-empty-halo" aria-hidden="true" />
                 <CodeYMarkLarge size={74} className="cy-empty-mark" />
               </div>
               <h2 className="cy-empty-title">
-                {chatMode === "quick" ? t("v1.quickEmptyHeroTitle") : t("chat.emptyTitle")}
+                {chatMode === "quick"
+                  ? t("v1.quickEmptyHeroTitle")
+                  : session?.scope === "global" && coordinatorName?.trim()
+                    ? t("chat.emptyTitleNamed", { name: coordinatorName.trim() })
+                    : t("chat.emptyTitle")}
               </h2>
               <p className="cy-empty-subtitle">
                 {chatMode === "quick" ? t("v1.quickEmptyHeroSubtitle") : t("chat.emptySubtitle")}
@@ -1868,6 +1886,9 @@ export function ChatWorkspace({
                           <MessageItem
                             message={block.message}
                             sessionId={session?.id || selectedSessionId || ""}
+                            assistantName={
+                              session?.scope === "global" ? coordinatorName : undefined
+                            }
                             isStreaming={
                               !isV1Terminal && block.message.status === "streaming"
                             }
@@ -2068,6 +2089,11 @@ export function ChatWorkspace({
             workspaceLabel={effectiveWorkspaceLabel}
             workspaceRoot={effectiveWorkspacePath}
             installedPlugins={installedPlugins}
+            placeholderOverride={
+              !isDraftingNew && session?.scope === "global" && coordinatorName?.trim()
+                ? t("chat.composerPlaceholderNamed", { name: coordinatorName.trim() })
+                : undefined
+            }
             isRunning={isSteering}
             onInterrupt={
               isSteering && activeRun && onCancelRun

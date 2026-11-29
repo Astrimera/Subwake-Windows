@@ -45,7 +45,7 @@ pub async fn get(db: &mut SqliteConnection, id: &str) -> Result<Role> {
         .bind(id)
         .fetch_optional(db)
         .await?
-        .ok_or_else(|| Fault::missing("CodeY agent role"))?;
+        .ok_or_else(|| Fault::missing("Subwake agent role"))?;
     Ok(serde_json::from_str(&spec)?)
 }
 
@@ -91,7 +91,7 @@ impl Store {
                 role.model_id = Some(id.clone());
             } else {
                 role.report.push(format!(
-                    "model hint {hint} requires an unambiguous CodeY model mapping"
+                    "model hint {hint} requires an unambiguous Subwake model mapping"
                 ));
             }
         }
@@ -130,7 +130,7 @@ impl Store {
             .rows_affected()
             == 0
         {
-            return Err(Fault::missing("CodeY agent role"));
+            return Err(Fault::missing("Subwake agent role"));
         }
         emit(&mut tx, "roles.changed", json!({"id":id,"removed":true})).await?;
         self.commit(tx).await?;

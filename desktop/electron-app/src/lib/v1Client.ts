@@ -12,6 +12,7 @@ import type {
   V1ChatListRow,
   V1ChatMode,
   V1ChatSettings,
+  V1CoordinatorProfile,
   V1ExtensionsCatalog,
   V1File,
   V1FileContentResult,
@@ -106,6 +107,10 @@ export const v1Api = {
     v1Call<V1Snapshot>("GET", "/state", undefined, { signal, timeout: 15000 }),
   updatePermissions: (patch: Partial<V1Permissions>) =>
     v1Call<V1GlobalPermissions>("PATCH", "/permissions", patch),
+  getCoordinatorProfile: () =>
+    v1Call<V1CoordinatorProfile>("GET", "/coordinator-profile"),
+  updateCoordinatorProfile: (name: string) =>
+    v1Call<V1CoordinatorProfile>("PUT", "/coordinator-profile", { name }),
   getIntensitySettings: () =>
     v1Call<V1IntensitySettingsResponse>("GET", "/intensity-settings"),
   updateIntensitySettings: (patch: V1IntensitySettingsUpdate) =>

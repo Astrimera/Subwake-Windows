@@ -2008,9 +2008,17 @@ export interface V1StreamStatusPayload {
   error?: string;
 }
 
+export interface V1CoordinatorProfile {
+  name: string;
+  configured_at: number;
+  revision: number;
+}
+
 export interface V1Snapshot {
   cursor: number;
   top_chat_id: string;
+  coordinator_name?: string | null;
+  coordinator_profile?: V1CoordinatorProfile;
   projects: V1Project[];
   chats: V1ChatListRow[];
   chats_next_cursor: string | null;

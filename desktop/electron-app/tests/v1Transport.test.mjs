@@ -145,6 +145,8 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/state"],
       ["GET", "/permissions"],
       ["PATCH", "/permissions"],
+      ["GET", "/coordinator-profile"],
+      ["PUT", "/coordinator-profile"],
       ["GET", "/events?after=42"],
       ["POST", "/admin/shutdown"],
       ["GET", "/projects"],

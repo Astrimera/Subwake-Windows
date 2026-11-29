@@ -257,6 +257,18 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "orchestration-settings",
                 "Update multi-model orchestration settings: enabled, roles, review_gate (max_rounds, default_effort, high_risk_effort, high_risk_patterns, blocking_categories), ask_first_checklist, global_rules, role_rules."
             ),
+            a!(
+                "coordinator.profile",
+                "GET",
+                "coordinator-profile",
+                "Read the user's custom Global Coordinator name and revision."
+            ),
+            a!(
+                "coordinator.rename",
+                "PUT",
+                "coordinator-profile",
+                "Update the custom Global Coordinator name. Body {name} (1-32 characters)."
+            ),
             a!("run", "GET", "runs/{id}", "Inspect a run."),
             a!(
                 "run.cancel",

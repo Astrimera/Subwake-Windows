@@ -15,7 +15,7 @@ pub fn metadata(params: &mut Value) {
     }
     params["_meta"][VERSION_KEY] = json!(VERSION);
     params["_meta"]["io.modelcontextprotocol/clientInfo"] =
-        json!({"name":"CodeY","version":env!("CARGO_PKG_VERSION")});
+        json!({"name":"Subwake","version":env!("CARGO_PKG_VERSION")});
     params["_meta"]["io.modelcontextprotocol/clientCapabilities"] = json!({});
 }
 

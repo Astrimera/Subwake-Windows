@@ -69,6 +69,10 @@ fn api_routes() -> Router<Arc<Service>> {
             "/orchestration-settings",
             get(orchestration_settings).put(update_orchestration_settings),
         )
+        .route(
+            "/coordinator-profile",
+            get(coordinator_profile).put(update_coordinator_profile),
+        )
         .route("/events", get(events))
         .route("/admin/shutdown", post(shutdown))
         .route("/admin/quit", post(quit))
@@ -135,6 +139,7 @@ async fn capabilities() -> Json<Value> {
         "global_permissions",
         "prompt_driven_intensity",
         "multi_model_orchestration",
+        "coordinator_profile",
         "three_tier_delegation",
         "delegation_wakeups",
         "legacy_import",
@@ -217,6 +222,21 @@ async fn update_orchestration_settings(
     ))
 }
 
+async fn coordinator_profile(
+    State(service): State<Arc<Service>>,
+) -> Result<Json<crate::coordinator_profile::CoordinatorProfile>> {
+    Ok(Json(service.store.coordinator_profile().await?))
+}
+
+async fn update_coordinator_profile(
+    State(service): State<Arc<Service>>,
+    Body(update): Body<crate::coordinator_profile::CoordinatorProfileUpdate>,
+) -> Result<Json<crate::coordinator_profile::CoordinatorProfile>> {
+    Ok(Json(
+        service.store.update_coordinator_profile(update).await?,
+    ))
+}
+
 async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
     let store = &service.store;
     // Read the watermark first. Changes during this snapshot are replayed by SSE.
@@ -230,8 +250,10 @@ async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
         })
         .await?;
     let tasks = store.tasks(None, None, None, 200).await?;
+    let profile = store.coordinator_profile().await?;
+    let coordinator_name = (!profile.name.trim().is_empty()).then(|| profile.name.clone());
     Ok(Json(
-        json!({"cursor":cursor,"top_chat_id":"top","projects":store.projects().await?,
+        json!({"cursor":cursor,"top_chat_id":"top","coordinator_name":coordinator_name,"coordinator_profile":profile,"projects":store.projects().await?,
         "chats":chats.rows,"chats_next_cursor":chats.next_cursor,"tasks":tasks.rows,"tasks_next_cursor":tasks.next_cursor,
         "runs":store.runs(None,None,200).await?,"approvals":store.approvals(true).await?,
         "models":store.models().await?,"model_preferences":store.model_preferences().await?.preferences,

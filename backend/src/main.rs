@@ -10,6 +10,8 @@ use tokio_util::sync::CancellationToken;
 struct Args {
     #[arg(long, env = "CODEY_DATA_DIR")]
     data_dir: Option<PathBuf>,
+    #[arg(long, env = "SUBWAKE_COORDINATOR_NAME")]
+    coordinator_name: Option<String>,
     #[arg(long, default_value = "127.0.0.1:0")]
     bind: SocketAddr,
     /// Concurrent execution-agent and quick-chat runs. Supervisors have separate capacity.
@@ -40,6 +42,12 @@ async fn main() -> Result<()> {
             signal.cancel();
         }
     });
+    if let Some(name) = args.coordinator_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        // SAFETY: called once on the main thread before spawning worker tasks.
+        unsafe {
+            std::env::set_var("SUBWAKE_COORDINATOR_NAME", name);
+        }
+    }
     let data_dir = match args.data_dir {
         Some(path) => path,
         None => default_data_dir()?,

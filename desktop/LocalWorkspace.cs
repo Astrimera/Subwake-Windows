@@ -45,7 +45,7 @@ internal sealed class LocalWorkspace : Form
         if (address.Scheme != "http" || address.Host != "127.0.0.1" || address.Fragment.Length < 2)
             throw new IOException("本机协调服务地址无效。");
         defaultDirectory = directory = workspace;
-        Text = "CodeY | 本机工作区";
+        Text = "Subwake | 本机工作区";
         ClientSize = new Size(1120, 720);
         MinimumSize = new Size(850, 540);
         StartPosition = FormStartPosition.CenterScreen;
@@ -237,7 +237,7 @@ internal sealed class LocalWorkspace : Form
             foreach (var message in List(over, "messages")) messages[Str(message, "id")] = message;
             var text = string.Join("\n\n", messages.Values.Where(message => new[] { "user", "assistant", "progress" }.Contains(Str(message, "role")))
                 .OrderBy(message => Convert.ToDouble(message["created"])).Select(message =>
-                    (Str(message, "role") == "user" ? "你" : "CodeY") + "\n" + Str(message, "text")));
+                    (Str(message, "role") == "user" ? "你" : "Subwake") + "\n" + Str(message, "text")));
             if (transcript.Text != text)
             {
                 transcript.Text = text;
@@ -254,7 +254,7 @@ internal sealed class LocalWorkspace : Form
             approval.Enabled = requests.Count > 0;
             var error = Str(sessions[selection], "error");
             if (!sending) status.Text = error.Length > 0 ? error :
-                string.IsNullOrEmpty(Str(over, "awaitingReplySince")) ? "就绪" : "CodeY 正在处理…";
+                string.IsNullOrEmpty(Str(over, "awaitingReplySince")) ? "就绪" : "Subwake 正在处理…";
         }
         catch (Exception error) { if (!IsDisposed) status.Text = error.Message; }
         finally { polling = false; }
@@ -396,7 +396,7 @@ internal sealed class LocalWorkspace : Form
         else
         {
             var decision = MessageBox.Show(this, Str(parameters, "command") + "\n" + Str(parameters, "reason"),
-                "CodeY 操作确认", MessageBoxButtons.YesNoCancel);
+                "Subwake 操作确认", MessageBoxButtons.YesNoCancel);
             if (decision == DialogResult.Cancel) return;
             body["decision"] = decision == DialogResult.Yes ? "accept" : "decline";
         }

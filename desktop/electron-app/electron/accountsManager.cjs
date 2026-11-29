@@ -1821,7 +1821,7 @@ class AccountsManager {
           at: nowMs,
         };
         this._notify({
-          title: "CodeY Account Switched",
+          title: "Subwake Account Switched",
           body: `Switched from ${fromLabel} to ${bestChatgpt.label} because quota limit was reached.`,
           page: "settings",
         });
@@ -1855,7 +1855,7 @@ class AccountsManager {
           at: nowMs,
         };
         this._notify({
-          title: "CodeY Account Restored",
+          title: "Subwake Account Restored",
           body: `Restored higher-priority account ${bestChatgpt.label}.`,
           page: "settings",
         });
@@ -1892,7 +1892,7 @@ class AccountsManager {
             at: nowMs,
           };
           this._notify({
-            title: "CodeY Account Fallback",
+            title: "Subwake Account Fallback",
             body: `ChatGPT quota reached on ${activeChatgpt.label}; routing priority to ${topApi.label}.`,
             page: "settings",
           });

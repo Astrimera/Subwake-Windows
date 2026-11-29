@@ -112,8 +112,8 @@ cargo test --locked
 
 | 方法与路径 | 请求及响应 |
 | --- | --- |
-| `GET /responsibilities` | `{items}`。每个事项含项目 ID、专属会话 ID、计划、下次触发时间及最近五次运行。运行条目含状态、结果摘要和可用的外部来源 |
-| `POST /responsibilities` | `{request_id,project_id,plan}`。以请求 ID 去重，创建时登记一个固定会话 |
+| `GET /responsibilities` | `{items}`。每个事项含项目 ID（无项目时为 `null`）、专属会话 ID、计划、下次触发时间及最近五次运行。运行条目含状态、结果摘要和可用的外部来源 |
+| `POST /responsibilities` | `{request_id,project_id?,plan}`。项目 ID 可省略或设为 `null`。以请求 ID 去重，创建时登记一个固定会话 |
 | `PUT /responsibilities/{id}` | `{revision,plan?,paused?}`。编辑计划、暂停或恢复。并发编辑使用版本号校验 |
 | `POST /responsibilities/{id}/runs` | `{request_id}`。立即运行一次。同一事项的自动或手动运行依次使用该事项会话 |
 | `POST /responsibilities/{id}/notes` | `{request_id,text,expires_at?}`。确认并储存只对该事项生效的补充要求 |

@@ -90,7 +90,7 @@ impl Store {
             .map_err(Fault::internal)??;
         if root.starts_with(&self.root) || self.root.starts_with(&root) {
             return Err(Fault::invalid(
-                "project and CodeY storage must be separate directories",
+                "project and Subwake storage must be separate directories",
             ));
         }
         let path = root

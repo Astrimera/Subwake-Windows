@@ -118,7 +118,7 @@ impl HttpPeer {
             let status = response.status().as_u16();
             if status == 401 {
                 return Err(RpcError::Rejected(
-                    "MCP authentication required; authorize the server in CodeY".into(),
+                    "MCP authentication required; authorize the server in Subwake".into(),
                 ));
             }
             if message["method"] == "server/discover"

@@ -6,31 +6,89 @@ using System.Net;
 using System.Threading;
 using System.Web.Script.Serialization;
 
+internal sealed class SubwakeInstallConfig
+{
+    internal string CoordinatorName;
+    internal long ConfiguredAt;
+    internal string DataDir;
+}
+
 internal static class CoordinatorService
 {
-    internal static string ResolveV1DataDir()
+    internal static SubwakeInstallConfig ReadInstallConfig(string root)
     {
-        string configured = Environment.GetEnvironmentVariable("CODEY_DATA_DIR");
+        if (string.IsNullOrEmpty(root)) return null;
+        try
+        {
+            string cfgPath = Path.Combine(root, "install-config.json");
+            if (!File.Exists(cfgPath)) return null;
+            string text = File.ReadAllText(cfgPath, System.Text.Encoding.UTF8);
+            var map = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(text);
+            if (map == null) return null;
+            var cfg = new SubwakeInstallConfig();
+            object rawName;
+            if ((map.TryGetValue("coordinator_name", out rawName) || map.TryGetValue("name", out rawName))
+                && rawName is string)
+            {
+                string trimmed = ((string)rawName).Trim();
+                if (trimmed.Length > 0) cfg.CoordinatorName = trimmed;
+            }
+            object rawTs;
+            if (map.TryGetValue("configured_at", out rawTs) && rawTs != null)
+            {
+                try { cfg.ConfiguredAt = Convert.ToInt64(rawTs); } catch { }
+            }
+            object rawData;
+            if (map.TryGetValue("data_dir", out rawData) && rawData is string)
+            {
+                string trimmed = ((string)rawData).Trim();
+                if (trimmed.Length > 0) cfg.DataDir = trimmed;
+            }
+            return cfg;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    internal static string ResolveV1DataDir(string root = null)
+    {
+        string configured = Environment.GetEnvironmentVariable("SUBWAKE_DATA_DIR")
+            ?? Environment.GetEnvironmentVariable("CODEY_DATA_DIR");
         if (!string.IsNullOrEmpty(configured) && configured.Trim().Length > 0)
         {
             return configured.Trim();
         }
-        return Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "CodeY",
-            "backend-v1");
+        SubwakeInstallConfig installCfg = ReadInstallConfig(root);
+        if (installCfg != null && !string.IsNullOrEmpty(installCfg.DataDir))
+        {
+            return installCfg.DataDir;
+        }
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string modern = Path.Combine(localAppData, "Subwake", "backend-v1");
+        string legacy = Path.Combine(localAppData, "CodeY", "backend-v1");
+        if (Directory.Exists(modern) || !Directory.Exists(legacy))
+        {
+            return modern;
+        }
+        return legacy;
     }
 
     internal static string ResolveV1BackendExe(string root)
     {
-        string envExe = Environment.GetEnvironmentVariable("CODEY_BACKEND_EXE");
         var candidates = new List<string>();
-        if (!string.IsNullOrEmpty(envExe) && envExe.Trim().Length > 0)
+        foreach (string envName in new[] { "SUBWAKE_BACKEND_EXE", "CODEY_BACKEND_EXE" })
         {
-            candidates.Add(envExe.Trim());
+            string envExe = Environment.GetEnvironmentVariable(envName);
+            if (!string.IsNullOrEmpty(envExe) && envExe.Trim().Length > 0)
+            {
+                candidates.Add(envExe.Trim());
+            }
         }
         if (!string.IsNullOrEmpty(root))
         {
+            candidates.Add(Path.Combine(root, "backend", "codey-backend.exe"));
             candidates.Add(Path.Combine(root, "backend", "target", "release", "codey-backend.exe"));
             candidates.Add(Path.Combine(root, "desktop", "codey-backend.exe"));
             candidates.Add(Path.Combine(root, "backend", "target", "debug", "codey-backend.exe"));
@@ -110,7 +168,7 @@ internal static class CoordinatorService
     {
         if (string.IsNullOrEmpty(dataDir) || dataDir.Trim().Length == 0)
         {
-            dataDir = ResolveV1DataDir();
+            dataDir = ResolveV1DataDir(root);
         }
         string healthy = ReadV1Health(dataDir);
         if (healthy != null) return healthy;
@@ -119,17 +177,29 @@ internal static class CoordinatorService
         if (string.IsNullOrEmpty(backendExe))
         {
             throw new FileNotFoundException(
-                "Required CodeY v1 backend executable (codey-backend.exe) is missing.",
-                Path.Combine(root, "backend", "target", "release", "codey-backend.exe"));
+                "Required Subwake v1 backend executable (codey-backend.exe) is missing.",
+                Path.Combine(root, "backend", "codey-backend.exe"));
         }
 
         Directory.CreateDirectory(dataDir);
+        SubwakeInstallConfig installCfg = ReadInstallConfig(root);
         var start = new ProcessStartInfo(backendExe);
         start.UseShellExecute = false;
         start.CreateNoWindow = true;
         start.WorkingDirectory = root;
         start.Arguments = "--data-dir \"" + dataDir + "\"";
+        start.EnvironmentVariables["SUBWAKE_DATA_DIR"] = dataDir;
         start.EnvironmentVariables["CODEY_DATA_DIR"] = dataDir;
+        if (installCfg != null && !string.IsNullOrEmpty(installCfg.CoordinatorName)
+            && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SUBWAKE_COORDINATOR_NAME")))
+        {
+            start.EnvironmentVariables["SUBWAKE_COORDINATOR_NAME"] = installCfg.CoordinatorName;
+        }
+        if (installCfg != null && installCfg.ConfiguredAt > 0
+            && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SUBWAKE_COORDINATOR_CONFIGURED_AT")))
+        {
+            start.EnvironmentVariables["SUBWAKE_COORDINATOR_CONFIGURED_AT"] = installCfg.ConfiguredAt.ToString();
+        }
         ApplyWindowsSystemProxyIfUnset(start);
 
         using (Process process = Process.Start(start))
@@ -149,7 +219,7 @@ internal static class CoordinatorService
                 Thread.Sleep(200);
             }
         }
-        throw new IOException("CodeY v1 backend could not start within 30s. Data directory: " + dataDir);
+        throw new IOException("Subwake v1 backend could not start within 30s. Data directory: " + dataDir);
     }
 
     private static void ApplyWindowsSystemProxyIfUnset(ProcessStartInfo start)
@@ -296,6 +366,6 @@ internal static class CoordinatorService
                 Thread.Sleep(200);
             }
         }
-        throw new IOException("CodeY coordinator could not start. Check " + Path.Combine(runtime, "service.log"));
+        throw new IOException("Subwake coordinator could not start. Check " + Path.Combine(runtime, "service.log"));
     }
 }

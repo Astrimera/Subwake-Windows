@@ -91,7 +91,7 @@ impl Store {
                             .await?;
                     if manager.as_deref() != Some(&target.id) {
                         return Err(Fault::invalid(format!(
-                            "send project follow-ups to its CodeY manager using delegate_task with project_id={project}"
+                            "send project follow-ups to its Subwake manager using delegate_task with project_id={project}"
                         )));
                     }
                 }

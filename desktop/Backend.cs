@@ -80,7 +80,7 @@ internal static class Backend
         }
         catch (Exception error)
         {
-            Console.Error.WriteLine("CodeY backend failed: " + error.Message);
+            Console.Error.WriteLine("Subwake backend failed: " + error.Message);
             return 1;
         }
     }

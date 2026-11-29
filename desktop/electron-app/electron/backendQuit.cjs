@@ -54,7 +54,7 @@ async function requestAgentQuit(dataDir, endpoint, send) {
 async function waitForBackendExit(pid) {
   const until = Date.now() + 10000;
   while (isProcessRunning(pid)) {
-    if (Date.now() >= until) throw new Error("Timed out waiting for the CodeY backend to exit.");
+    if (Date.now() >= until) throw new Error("Timed out waiting for the Subwake backend to exit.");
     await delay(100);
   }
 }

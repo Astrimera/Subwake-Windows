@@ -22,7 +22,7 @@ internal sealed class LocalAccount : Form
     internal LocalAccount(string supervisor)
     {
         this.supervisor = supervisor;
-        Text = "CodeY | 本机账号";
+        Text = "Subwake | 本机账号";
         ClientSize = new Size(462, 250);
         StartPosition = FormStartPosition.CenterScreen;
         FormBorderStyle = FormBorderStyle.FixedDialog;
@@ -36,7 +36,7 @@ internal sealed class LocalAccount : Form
         email.Dock = DockStyle.Top;
         email.MaxLength = 254;
         fields.Controls.Add(email);
-        fields.Controls.Add(new Label { Text = "CodeY 密码", AutoSize = true });
+        fields.Controls.Add(new Label { Text = "Subwake 密码", AutoSize = true });
         password.Dock = DockStyle.Top;
         password.UseSystemPasswordChar = true;
         password.MaxLength = 256;

@@ -46,7 +46,7 @@ fn find(request: FolderSearch, storage: &Path, registered: &[Project]) -> Result
         Some(root) => {
             let path = absolute_directory(&root)?;
             if path.starts_with(storage) {
-                return Err(Fault::invalid("select a folder outside CodeY storage"));
+                return Err(Fault::invalid("select a folder outside Subwake storage"));
             }
             vec![path]
         }

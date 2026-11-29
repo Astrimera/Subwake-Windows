@@ -25,6 +25,7 @@ import type {
   UiScale,
   V1Capabilities,
   V1ChatgptAuthStatus,
+  V1CoordinatorProfile,
   V1GlobalIntensitySettings,
   V1Health,
   V1LegacyImportResponse,
@@ -149,6 +150,8 @@ export interface SettingsPageProps {
   onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
   v1IntensitySettings?: V1GlobalIntensitySettings | null;
   onIntensitySettingsSaved?: (settings: V1GlobalIntensitySettings) => void;
+  v1CoordinatorProfile?: V1CoordinatorProfile | null;
+  onCoordinatorProfileSaved?: (profile: V1CoordinatorProfile) => void;
   v1OrchestrationSettings?: V1OrchestrationSettings | null;
   onOrchestrationSettingsSaved?: (settings: V1OrchestrationSettings) => void;
   onModelPreferencesSaved?: (slots: (string | null)[]) => void;
@@ -694,6 +697,8 @@ export function SettingsPage({
   onChangeGlobalPermissions,
   v1IntensitySettings = null,
   onIntensitySettingsSaved,
+  v1CoordinatorProfile = null,
+  onCoordinatorProfileSaved,
   v1OrchestrationSettings = null,
   onOrchestrationSettingsSaved,
   onModelPreferencesSaved,
@@ -708,6 +713,43 @@ export function SettingsPage({
   const [section, setSection] = useState<SettingsSectionId>("models");
   const lastRequestedSectionNonceRef = useRef<number | null>(null);
   const [prismStudioExpanded, setPrismStudioExpanded] = useState<boolean>(false);
+  const [coordinatorNameDraft, setCoordinatorNameDraft] = useState<string>(
+    () => v1CoordinatorProfile?.name || ""
+  );
+  const [coordinatorNameSaving, setCoordinatorNameSaving] = useState(false);
+  const [coordinatorNameError, setCoordinatorNameError] = useState("");
+
+  useEffect(() => {
+    setCoordinatorNameDraft(v1CoordinatorProfile?.name || "");
+    setCoordinatorNameError("");
+  }, [v1CoordinatorProfile?.name, v1CoordinatorProfile?.revision]);
+
+  const handleSaveCoordinatorName = useCallback(async () => {
+    const trimmed = coordinatorNameDraft.trim();
+    const chars = Array.from(trimmed);
+    const hasControl = chars.some((ch) => {
+      const code = ch.codePointAt(0) ?? 0;
+      return code < 32 || code === 127;
+    });
+    if (chars.length === 0 || chars.length > 32 || hasControl) {
+      setCoordinatorNameError(t("settings.coordinatorNameRequired"));
+      return;
+    }
+    setCoordinatorNameSaving(true);
+    setCoordinatorNameError("");
+    try {
+      const saved = await v1Api.updateCoordinatorProfile(trimmed);
+      setCoordinatorNameDraft(saved.name);
+      onCoordinatorProfileSaved?.(saved);
+      onNotify?.(t("settings.coordinatorNameSaved", { name: saved.name }), "success");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setCoordinatorNameError(msg);
+      onNotify?.(msg, "error");
+    } finally {
+      setCoordinatorNameSaving(false);
+    }
+  }, [coordinatorNameDraft, onCoordinatorProfileSaved, onNotify, t]);
 
   useEffect(() => {
     if (!requestedSection) return;
@@ -5072,6 +5114,81 @@ export function SettingsPage({
           </div>
         </header>
 
+        {/* Global Coordinator Name Card */}
+        <section className="cy-page-card">
+          <div className="cy-page-card-head">
+            <div className="cy-page-card-title-row">
+              <span className="cy-page-card-icon">
+                <IconEdit size={15} />
+              </span>
+              <h2 className="cy-page-card-title">
+                {t("settings.coordinatorNameTitle")}
+              </h2>
+            </div>
+          </div>
+          <p className="cy-page-card-desc" style={{ marginTop: 0, marginBottom: 12 }}>
+            {t("settings.coordinatorNameDesc")}
+          </p>
+          <div
+            style={{
+              display: "flex",
+              gap: 10,
+              alignItems: "center",
+              flexWrap: "wrap",
+            }}
+          >
+            <input
+              type="text"
+              className="cy-input"
+              aria-label={t("settings.coordinatorNameLabel")}
+              value={coordinatorNameDraft}
+              maxLength={32}
+              placeholder={t("settings.coordinatorNamePlaceholder")}
+              onChange={(e) => {
+                setCoordinatorNameDraft(e.target.value);
+                if (coordinatorNameError) setCoordinatorNameError("");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void handleSaveCoordinatorName();
+                }
+              }}
+              style={{ flex: "1 1 240px", maxWidth: 360 }}
+            />
+            <button
+              type="button"
+              className="cy-btn cy-btn-primary cy-btn-sm"
+              disabled={
+                coordinatorNameSaving ||
+                coordinatorNameDraft.trim().length === 0 ||
+                coordinatorNameDraft.trim() === (v1CoordinatorProfile?.name || "").trim()
+              }
+              onClick={() => void handleSaveCoordinatorName()}
+            >
+              <IconSave size={13} />
+              <span>
+                {coordinatorNameSaving
+                  ? t("settings.coordinatorNameSaving")
+                  : t("settings.coordinatorNameSave")}
+              </span>
+            </button>
+          </div>
+          {coordinatorNameError ? (
+            <p
+              role="alert"
+              style={{
+                marginTop: 8,
+                marginBottom: 0,
+                fontSize: 12,
+                color: "var(--cy-danger, #ef4444)",
+              }}
+            >
+              {coordinatorNameError}
+            </p>
+          ) : null}
+        </section>
+
         {/* Visual Theme & Language Card */}
         <section className="cy-page-card">
           <div className="cy-page-card-head">
@@ -6600,8 +6717,8 @@ export function SettingsPage({
                 </h2>
                 <p className="cy-page-card-desc">
                   {bi(
-                    "CodeY Rust 后端协议版本、数据库 Schema 与能力清单",
-                    "CodeY Rust backend protocol version, schema version, and capabilities"
+                    "Subwake Rust 后端协议版本、数据库 Schema 与能力清单",
+                    "Subwake Rust backend protocol version, schema version, and capabilities"
                   )}
                 </p>
               </div>

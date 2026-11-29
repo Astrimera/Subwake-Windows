@@ -178,7 +178,7 @@ impl WorkPlan {
 #[serde(deny_unknown_fields)]
 pub struct NewResponsibility {
     pub request_id: String,
-    pub project_id: String,
+    pub project_id: Option<String>,
     pub plan: WorkPlan,
 }
 
@@ -195,7 +195,7 @@ pub struct Responsibility {
     pub id: String,
     #[sqlx(rename = "create_key")]
     pub request_id: String,
-    pub project_id: String,
+    pub project_id: Option<String>,
     pub chat_id: String,
     #[sqlx(json)]
     pub plan: WorkPlan,
@@ -312,7 +312,7 @@ impl Store {
             &mut tx,
             NewChat {
                 title: Some(input.plan.title.clone()),
-                project_id: Some(input.project_id.clone()),
+                project_id: input.project_id.clone(),
                 settings,
                 ..NewChat::default()
             },
@@ -542,7 +542,7 @@ async fn submit(
     let chat = require_chat(&mut savepoint, &item.chat_id).await?;
     let source = source_url.map_or_else(String::new, |url| format!("\nSource change: {url}"));
     let input = format!(
-        "CodeY ongoing responsibility: {}\n\nObjective:\n{}\n\nExpected deliverable:\n{}{}\n\n\
+        "Subwake ongoing responsibility: {}\n\nObjective:\n{}\n\nExpected deliverable:\n{}{}\n\n\
          Continue from the prior work in this conversation and the current scoped notes. \
          Check the current evidence and state which revision or files you used. \
          Lead with the outcome, link supporting files or checks, and surface any decisions needed from the user. \
@@ -626,7 +626,7 @@ mod tests {
         let work = store
             .create_responsibility(NewResponsibility {
                 request_id: "github-work".into(),
-                project_id: project.id,
+                project_id: Some(project.id),
                 plan: WorkPlan {
                     title: "Watch a fixture branch".into(),
                     objective: "Review the branch update.".into(),

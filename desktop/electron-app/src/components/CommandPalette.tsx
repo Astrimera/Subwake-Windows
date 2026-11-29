@@ -34,6 +34,7 @@ import {
 export interface CommandPaletteProps {
   open: boolean;
   sessions: SessionSummary[];
+  coordinatorName?: string | null;
   onClose: () => void;
   onSelectSession: (id: string) => void;
   onNavigatePage?: (page: AppPageId) => void;
@@ -72,6 +73,7 @@ function matchesQuery(item: PaletteItem, terms: string[]): boolean {
 export function CommandPalette({
   open,
   sessions,
+  coordinatorName = null,
   onClose,
   onSelectSession,
   onNavigatePage,
@@ -123,8 +125,10 @@ export function CommandPalette({
       {
         id: "act:global",
         group: "actions",
-        label: t("command.openGlobal"),
-        keywords: "global top-level codey coordinator 顶层 全局 跨项目",
+        label: coordinatorName?.trim()
+          ? `${t("command.openGlobal")} · ${coordinatorName.trim()}`
+          : t("command.openGlobal"),
+        keywords: `global top-level subwake codey coordinator 顶层 全局 跨项目 总控 ${coordinatorName?.trim() || ""}`,
         icon: <IconGlobe size={15} />,
         run: onOpenGlobal,
       },
@@ -256,7 +260,7 @@ export function CommandPalette({
         s.running || ACTIVE_AGENT_STATUSES.has(s.status)
       );
       const label = isGlobal
-        ? s.title || t("sidebar.globalCodey")
+        ? coordinatorName?.trim() || s.title || t("sidebar.globalCodey")
         : s.title || t("chat.defaultTitle");
       const subtitle = isGlobal
         ? t("sidebar.globalCodeyDesc")
@@ -271,7 +275,7 @@ export function CommandPalette({
         group: "sessions",
         label,
         subtitle,
-        keywords: `${s.title} ${s.cwd} ${isGlobal ? "global top-level 顶层 总控" : isWorker ? "worker agent 执行代理" : isProjectManager ? "project manager 项目 负责人" : ""}`,
+        keywords: `${s.title} ${s.cwd} ${isGlobal ? `global top-level 顶层 总控 ${coordinatorName?.trim() || ""}` : isWorker ? "worker agent 执行代理" : isProjectManager ? "project manager 项目 负责人" : ""}`,
         icon: isGlobal ? (
           <IconGlobe size={15} />
         ) : isWorker ? (
@@ -344,6 +348,7 @@ export function CommandPalette({
 
     return [...actions, ...sessionItems, ...appearance];
   }, [
+    coordinatorName,
     sessions,
     locale,
     t,

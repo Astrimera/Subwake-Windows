@@ -313,7 +313,7 @@ impl Store {
             })
             .or_else(|| parent.project_id.clone());
         if tier == Tier::Manager && project != parent.project_id {
-            return Err(Fault::invalid("send project work to its CodeY manager"));
+            return Err(Fault::invalid("send project work to its Subwake manager"));
         }
         let orchestration = crate::orchestration::read_global(&mut tx).await?;
         if spec.task_kind == Some(TaskKind::CodeReview)

@@ -1,5 +1,6 @@
 mod agents;
 mod computer;
+mod coordinator_profile;
 mod engine;
 mod error;
 mod extensions;
@@ -111,8 +112,12 @@ pub fn default_data_dir() -> Result<PathBuf> {
     let root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
-    Ok(root
-        .context("use --data-dir to select a CodeY data directory")?
-        .join("CodeY")
-        .join("backend-v1"))
+    let base = root.context("use --data-dir to select a Subwake data directory")?;
+    let modern = base.join("Subwake").join("backend-v1");
+    let legacy = base.join("CodeY").join("backend-v1");
+    if modern.exists() || !legacy.exists() {
+        Ok(modern)
+    } else {
+        Ok(legacy)
+    }
 }

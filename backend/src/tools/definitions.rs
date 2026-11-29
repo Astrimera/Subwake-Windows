@@ -13,13 +13,13 @@ pub fn project_registration() -> [Definition; 2] {
     [
         def(
             "find_project_folders",
-            "Find existing folders to register as CodeY projects. Use a folder name or name fragment in query, and an absolute parent path in within to narrow the search. Omitting within searches common local locations and nearby registered projects. Omitting query lists immediate subfolders. Results are bounded and include searched_roots and truncated.",
+            "Find existing folders to register as Subwake projects. Use a folder name or name fragment in query, and an absolute parent path in within to narrow the search. Omitting within searches common local locations and nearby registered projects. Omitting query lists immediate subfolders. Results are bounded and include searched_roots and truncated.",
             json!({"query":{"type":"string"},"within":{"type":"string"}}),
             &[],
         ),
         def(
             "create_project",
-            "Register an existing absolute directory as a CodeY project. Use the folder name by default or specify a title. Returns the project and its ID, reusing any registration for the same folder.",
+            "Register an existing absolute directory as a Subwake project. Use the folder name by default or specify a title. Returns the project and its ID, reusing any registration for the same folder.",
             json!({"root":{"type":"string"},"title":{"type":"string"}}),
             &["root"],
         ),
@@ -95,7 +95,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "search_chats",
-            "Find existing CodeY chats by project, title, or message text. Use search_projects for the project directory itself.",
+            "Find existing Subwake chats by project, title, or message text. Use search_projects for the project directory itself.",
             json!({"project":optional_string,"search":string,"cursor":string,"archived":{"type":"boolean"}}),
             &[],
         ),
@@ -107,7 +107,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "delegate_task",
-            "Assign work asynchronously. For project work, the coordinator sets project_id and CodeY routes it to that project's single manager. A manager can assign its own workers. Reports wake you automatically.",
+            "Assign work asynchronously. For project work, the coordinator sets project_id and Subwake routes it to that project's single manager. A manager can assign its own workers. Reports wake you automatically.",
             task.clone(),
             &["title", "brief"],
         ),
@@ -119,13 +119,13 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "start_manager",
-            "Assign a CodeY manager. Supply project_id to use the project's existing manager or create it on first use. The manager organizes workers and reports back.",
+            "Assign a Subwake manager. Supply project_id to use the project's existing manager or create it on first use. The manager organizes workers and reports back.",
             task,
             &["title", "brief"],
         ),
         def(
             "list_tasks",
-            "List accessible CodeY tasks by state or chat. Continue with next_cursor.",
+            "List accessible Subwake tasks by state or chat. Continue with next_cursor.",
             json!({"chat_id":string,"state":string,"cursor":string}),
             &[],
         ),
@@ -213,7 +213,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
 pub fn responsibility_proposal() -> Definition {
     def(
         "propose_responsibility",
-        "Prepare a draft for recurring work the user requested. A confirmation card lets the user review and create it. Use the exact registered project title or ID when known. For calendar schedules, omit the UTC offset to use the desktop's local offset.",
+        "Prepare a draft for recurring work the user requested. A confirmation card lets the user review and create it. For work that belongs to a project, use the exact registered title or ID when known. For standalone work, leave project unset. For calendar schedules, omit the UTC offset to use the desktop's local offset.",
         json!({
             "title":{"type":"string"},
             "project":{"type":["string","null"]},

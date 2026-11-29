@@ -19,7 +19,7 @@ const RESPONSE_LIMIT: usize = 96 * 1024;
 pub(crate) fn definition() -> Definition {
     Definition {
         name: "codey_app".into(),
-        description: "Operate the local CodeY application as the Global Coordinator. Use action describe, optionally with group extensions, chats, work, models, or files, to discover operations and their arguments. For example extensions lists installed Skills, plugins and MCP servers, and extension.install_skill, extension.install_plugin, and extension.add_mcp install them. Use the regular delegation tools to assign work.".into(),
+        description: "Operate the local Subwake application as the Global Coordinator. Use action describe, optionally with group extensions, chats, work, models, or files, to discover operations and their arguments. For example extensions lists installed Skills, plugins and MCP servers, and extension.install_skill, extension.install_plugin, and extension.add_mcp install them. Use the regular delegation tools to assign work.".into(),
         parameters: json!({"type":"object","additionalProperties":false,"required":["action"],
             "properties":{"action":{"type":"string"},"group":{"type":"string"},"id":{"type":"string"},
              "query":{"type":"object"},"body":{"type":"object"},
@@ -44,7 +44,7 @@ pub(crate) fn access(args: &Value) -> ToolAccess {
             ToolAccess::Confirm
         }
         Some(action) if action.mcp => ToolAccess::Mcp(json!({
-            "tool_name":action.name, "server_id":"codey-app", "server_name":"CodeY",
+            "tool_name":action.name, "server_id":"codey-app", "server_name":"Subwake",
         })),
         Some(action) if action.method != "GET" => ToolAccess::Write,
         _ => ToolAccess::Ordinary,

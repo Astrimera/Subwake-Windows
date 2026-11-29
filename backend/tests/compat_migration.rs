@@ -44,7 +44,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
 
     let backend = Backend::start(&root, &temp.path().join("codex-excluded")).await?;
     let capabilities = backend.get("/capabilities").await?;
-    assert_eq!(capabilities["schema_version"], 9);
+    assert_eq!(capabilities["schema_version"], 10);
     assert_eq!(capabilities["api_version"], 1);
     assert_eq!(
         backend.get("/permissions").await?,
@@ -88,11 +88,83 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(version, 9);
+    assert_eq!(version, 10);
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await?;
     assert_eq!(integrity, "ok");
+    pool.close().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrades_v9_without_losing_bound_responsibilities_notes_or_runs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("data");
+    tokio::fs::create_dir(&root).await?;
+    let options = SqliteConnectOptions::new()
+        .filename(root.join("codey.sqlite3"))
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .connect_with(options.clone())
+        .await?;
+    for schema in [
+        include_str!("../src/store/schema.sql"),
+        include_str!("../src/store/schema_v3.sql"),
+        include_str!("../src/store/schema_v4.sql"),
+        include_str!("../src/store/schema_v5.sql"),
+        include_str!("../src/store/schema_v6.sql"),
+        include_str!("../src/store/schema_v7.sql"),
+        include_str!("../src/store/schema_v8.sql"),
+        include_str!("../src/store/schema_v9.sql"),
+    ] {
+        sqlx::raw_sql(schema).execute(&pool).await?;
+    }
+    sqlx::raw_sql(
+        r#"
+        PRAGMA user_version=9;
+        INSERT INTO projects(id,title,root) VALUES('p','Existing project','fixture-project');
+        INSERT INTO chats(id,kind,title,project_id,settings,created_at,updated_at)
+            VALUES('c','project','Existing responsibility','p','{}',10,10);
+        INSERT INTO responsibilities(id,project_id,chat_id,create_key,create_hash,plan,created_at,updated_at)
+            VALUES('w','p','c','work-request','hash',
+            '{"title":"Existing responsibility","objective":"Review the work","deliverable":"Report","trigger":{"kind":"manual"}}',10,10);
+        INSERT INTO responsibility_runs(seq,responsibility_id,trigger_key,cause,error,created_at)
+            VALUES(12,'w','manual:old','manual','saved historical result',11);
+        UPDATE sqlite_sequence SET seq=45 WHERE name='responsibility_runs';
+        INSERT INTO work_memories(id,request_key,create_hash,kind,text,project_id,responsibility_id,source,source_chat_id,created_at,updated_at)
+            VALUES('m','note-request','hash','adjustment','Saved instructions','p','w','user','c',11,11);
+        "#,
+    )
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+
+    let backend = Backend::start(&root, &temp.path().join("excluded")).await?;
+    let list = backend.get("/responsibilities").await?;
+    let work = &list["items"][0];
+    assert_eq!(work["id"], "w");
+    assert_eq!(work["project_id"], "p");
+    assert_eq!(work["chat_id"], "c");
+    assert_eq!(work["runs"][0]["seq"], 12);
+    let notes = backend.get("/work-memories").await?;
+    assert_eq!(notes["items"][0]["responsibility_id"], "w");
+    assert_eq!(notes["items"][0]["text"], "Saved instructions");
+    backend.stop().await?;
+
+    let pool = SqlitePoolOptions::new().connect_with(options).await?;
+    assert!(
+        sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(&pool)
+            .await?
+            .is_empty()
+    );
+    let seq: i64 =
+        sqlx::query_scalar("SELECT seq FROM sqlite_sequence WHERE name='responsibility_runs'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(seq, 45);
     pool.close().await;
     Ok(())
 }

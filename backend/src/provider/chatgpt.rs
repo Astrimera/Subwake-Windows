@@ -430,7 +430,7 @@ async fn handle_oauth_callback(
                 false,
                 "ChatGPT 登录未完成",
                 &format!(
-                    "授权被取消或拒绝（{}）。请返回 CodeY 重试。",
+                    "授权被取消或拒绝（{}）。请返回 Subwake 重试。",
                     escape_html(&desc)
                 ),
             )),
@@ -444,7 +444,7 @@ async fn handle_oauth_callback(
             Html(callback_html(
                 false,
                 "缺少授权参数",
-                "回调地址缺少 code 或 state，请返回 CodeY 重新发起登录。",
+                "回调地址缺少 code 或 state，请返回 Subwake 重新发起登录。",
             )),
         );
     };
@@ -508,7 +508,7 @@ async fn handle_oauth_callback(
             Html(callback_html(
                 true,
                 "ChatGPT 订阅已连接",
-                "CodeY 已完成登录并同步订阅模型与额度。现在可以关闭此标签页并返回 CodeY。",
+                "Subwake 已完成登录并同步订阅模型与额度。现在可以关闭此标签页并返回 Subwake。",
             )),
         ),
         Err(err) => {
@@ -519,7 +519,7 @@ async fn handle_oauth_callback(
                 Html(callback_html(
                     false,
                     "ChatGPT 令牌交换失败",
-                    &format!("{}。请返回 CodeY 重试。", escape_html(&err.message)),
+                    &format!("{}。请返回 Subwake 重试。", escape_html(&err.message)),
                 )),
             )
         }
@@ -537,7 +537,7 @@ fn callback_html(ok: bool, title: &str, detail: &str) -> String {
     let accent = if ok { "#10b981" } else { "#ef4444" };
     let badge = if ok { "✓" } else { "!" };
     format!(
-        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>{title} · CodeY</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0d1117;color:#e6edf3}}.card{{max-width:440px;padding:32px;border-radius:16px;background:#161b22;border:1px solid #30363d;text-align:center;box-shadow:0 16px 40px rgba(0,0,0,.4)}}.icon{{width:48px;height:48px;border-radius:999px;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;background:{accent}22;color:{accent};border:1px solid {accent}55}}h1{{margin:0 0 10px;font-size:20px}}p{{margin:0;font-size:14px;line-height:1.6;color:#9da7b3}}</style></head><body><div class=\"card\"><div class=\"icon\">{badge}</div><h1>{title}</h1><p>{detail}</p></div></body></html>"
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"/><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"/><title>{title} · Subwake</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0d1117;color:#e6edf3}}.card{{max-width:440px;padding:32px;border-radius:16px;background:#161b22;border:1px solid #30363d;text-align:center;box-shadow:0 16px 40px rgba(0,0,0,.4)}}.icon{{width:48px;height:48px;border-radius:999px;margin:0 auto 16px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700;background:{accent}22;color:{accent};border:1px solid {accent}55}}h1{{margin:0 0 10px;font-size:20px}}p{{margin:0;font-size:14px;line-height:1.6;color:#9da7b3}}</style></head><body><div class=\"card\"><div class=\"icon\">{badge}</div><h1>{title}</h1><p>{detail}</p></div></body></html>"
     )
 }
 

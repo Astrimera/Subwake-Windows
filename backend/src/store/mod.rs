@@ -80,12 +80,16 @@ impl Store {
         migrate::upgrade(&mut tx).await?;
         sqlx::query(
             "INSERT OR IGNORE INTO chats(id,kind,title,settings,created_at,updated_at)
-                     VALUES('top','top','顶层 CodeY','{}',?,?)",
+                     VALUES('top','top','顶层 Subwake','{}',?,?)",
         )
         .bind(now())
         .bind(now())
         .execute(&mut *tx)
         .await?;
+        sqlx::query("UPDATE chats SET title='顶层 Subwake' WHERE id='top' AND title='顶层 CodeY'")
+            .execute(&mut *tx)
+            .await?;
+        crate::coordinator_profile::initialize(&mut tx, &root).await?;
         permissions::initialize(&mut tx).await?;
         tx.commit().await?;
         std::fs::create_dir_all(root.join("files")).map_err(Fault::internal)?;

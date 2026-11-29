@@ -59,6 +59,7 @@ export const TimeDivider = React.memo(function TimeDivider({ timestamp }: TimeDi
 export interface MessageItemProps {
   message: CoordinatorMessage;
   sessionId: string;
+  assistantName?: string | null;
   isStreaming?: boolean;
   enterAnimation?: "send" | "receive" | null;
   workspacePath?: string;
@@ -161,6 +162,7 @@ function MessageActionBar({
 export const MessageItem = React.memo(function MessageItem({
   message,
   sessionId,
+  assistantName = null,
   isStreaming = false,
   enterAnimation = null,
   workspacePath,
@@ -242,7 +244,7 @@ export const MessageItem = React.memo(function MessageItem({
         searchActive && "is-search-active"
       )}
       data-block-id={message.id}
-      aria-label={t("app.name")}
+      aria-label={assistantName?.trim() || t("app.name")}
       title={exactTime || undefined}
     >
       <div className={cn("cy-msg-avatar", streamingActive && "is-streaming")} aria-hidden="true">

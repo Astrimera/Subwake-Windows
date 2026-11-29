@@ -8,6 +8,101 @@ use std::sync::{Arc, Mutex};
 use support::{Answer, Backend, Server, array, call, chat_sse, id, last_chat_tool};
 
 #[tokio::test]
+async fn standalone_responsibility_uses_one_chat_for_manual_and_scheduled_runs() -> Result<()> {
+    let provider = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if body["messages"]
+                .to_string()
+                .contains("Standalone fixture note.")
+            {
+                chat_sse(Answer::Text("Work delivered with the saved note."))
+            } else {
+                chat_sse(Answer::Text("Saved note did not reach the model."))
+            }
+        }),
+    ))
+    .await?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("data");
+    let backend = Backend::start(&root, &temp.path().join("excluded")).await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let model = backend
+        .add_model(&provider.url, "standalone", "chat_completions")
+        .await?;
+    let mut request = json!({
+        "request_id":"standalone-item",
+        "plan":{"title":"Standalone work","objective":"Run the review.","deliverable":"Report",
+            "trigger":{"kind":"manual"},"model_id":model}
+    });
+    let work = backend.post("/responsibilities", request.clone()).await?;
+    request["project_id"] = Value::Null;
+    assert_eq!(
+        backend.post("/responsibilities", request.clone()).await?["id"],
+        work["id"]
+    );
+    assert_eq!(work["project_id"], Value::Null);
+    let chat_id = work["chat_id"].as_str().unwrap();
+    let chat = backend.get(&format!("/chats/{chat_id}")).await?;
+    assert_eq!(chat["project_id"], Value::Null);
+    assert_eq!(chat["kind"], "standalone");
+    let path = format!("/responsibilities/{}", id(&work));
+    let note = backend
+        .post(
+            &format!("{path}/notes"),
+            json!({
+                "request_id":"standalone-note","text":"Standalone fixture note."
+            }),
+        )
+        .await?;
+    assert_eq!(note["project_id"], Value::Null);
+    assert_eq!(note["source_chat_id"], chat_id);
+    let manual = backend
+        .post(&format!("{path}/runs"), json!({"request_id":"manual"}))
+        .await?;
+    let manual_id = manual["run_id"].as_str().unwrap();
+    backend
+        .poll(&format!("/runs/{manual_id}"), |run| {
+            run["state"] == "succeeded"
+        })
+        .await?;
+
+    request["plan"]["trigger"] = json!({"kind":"interval","minutes":1});
+    let updated = backend
+        .put(
+            &path,
+            json!({"revision":work["revision"],"plan":request["plan"]}),
+        )
+        .await?;
+    assert_eq!(updated["chat_id"], chat_id);
+    assert_eq!(updated["project_id"], Value::Null);
+    let pool =
+        SqlitePool::connect_with(SqliteConnectOptions::new().filename(root.join("codey.sqlite3")))
+            .await?;
+    sqlx::query("UPDATE responsibilities SET next_at=1 WHERE id=?")
+        .bind(id(&work))
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let state = backend
+        .poll("/responsibilities", |data| {
+            data["items"][0]["runs"][0]["cause"] == "schedule"
+                && data["items"][0]["runs"][0]["run_state"] == "succeeded"
+        })
+        .await?;
+    let latest = &state["items"][0]["runs"][0];
+    assert_eq!(latest["result"], "Work delivered with the saved note.");
+    let scheduled_id = latest["run_id"].as_str().unwrap();
+    assert_eq!(
+        backend.get(&format!("/runs/{scheduled_id}")).await?["chat_id"],
+        chat_id
+    );
+    backend.stop().await
+}
+
+#[tokio::test]
 async fn work_continues_in_one_chat_with_scoped_memory_and_durable_triggers() -> Result<()> {
     let requests = Arc::new(Mutex::new(Vec::<String>::new()));
     let observations = requests.clone();
