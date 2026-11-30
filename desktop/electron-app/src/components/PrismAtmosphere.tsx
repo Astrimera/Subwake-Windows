@@ -32,6 +32,8 @@ interface ClickRipple {
 
 const TRAIL_COUNT = 16;
 const MAX_RIPPLES = 4;
+const MAX_FLOW_SPEED_SCALE = 0.2;
+const MAX_MOUSE_STRENGTH_SCALE = 0.2;
 
 const PRISM_SURFACE_SELECTOR = [
   ".cy-chat-bubbles .cy-msg-assistant-bubble",
@@ -134,30 +136,30 @@ vec3 computeFluid(vec2 uv, vec2 p, float aspect, float mStr, float lightAmt) {
   float rippleSheen = 0.0;
 
   if (mStr > 0.001) {
-    // 1. Multi-node interactive mouse fluid advection & curl wake
+    // 1. Multi-node interactive mouse fluid advection & tight localized curl wake
     for (int i = 0; i < ${TRAIL_COUNT}; i++) {
       float e = u_trailEnergy[i];
       if (e > 0.002) {
         vec2 tp = (u_trail[i].xy - 0.5) * vec2(aspect, 1.0);
         vec2 d = flowP - tp;
         float dist2 = dot(d, d);
-        float w = exp(-dist2 * 13.5) * e * mStr;
+        float w = exp(-dist2 * 84.0) * e * mStr;
         vec2 vel = u_trail[i].zw;
         float speed = length(vel);
         vec2 perp = vec2(-d.y, d.x);
         flowP -= vel * w * 0.48;
         flowP += perp * (w * (0.24 + speed * 0.85));
         mouseEnergy += w * (0.34 + speed * 1.15);
-        wakeGlow += exp(-dist2 * 26.0) * e * mStr * (0.20 + speed * 0.72);
+        wakeGlow += exp(-dist2 * 155.0) * e * mStr * (0.20 + speed * 0.72);
       }
     }
 
-    // 2. Live damped cursor magnetic fluid lensing & subtle twist
+    // 2. Live damped cursor magnetic fluid lensing & subtle localized twist
     vec2 mp = (u_mouse - 0.5) * vec2(aspect, 1.0);
     vec2 dm = flowP - mp;
     float dm2 = dot(dm, dm);
-    float cursorField = exp(-dm2 * 6.8) * u_cursorAlpha * mStr;
-    float cursorCore = exp(-dm2 * 19.0) * u_cursorAlpha * mStr;
+    float cursorField = exp(-dm2 * 48.0) * u_cursorAlpha * mStr;
+    float cursorCore = exp(-dm2 * 120.0) * u_cursorAlpha * mStr;
     float swirlAngle = cursorField * (0.52 + length(u_mouseVel) * 0.62);
     float ca = cos(swirlAngle);
     float sa = sin(swirlAngle);
@@ -165,7 +167,7 @@ vec3 computeFluid(vec2 uv, vec2 p, float aspect, float mStr, float lightAmt) {
     mouseEnergy += cursorField * 0.58;
     wakeGlow += cursorCore * 0.55;
 
-    // 3. Refractive fluid wavefront shockwaves on click
+    // 3. Compact refractive fluid wavefront ripples on click
     for (int i = 0; i < ${MAX_RIPPLES}; i++) {
       vec4 rip = u_ripples[i];
       if (rip.w > 0.5) {
@@ -174,11 +176,11 @@ vec3 computeFluid(vec2 uv, vec2 p, float aspect, float mStr, float lightAmt) {
         float dist = length(dr) + 0.0001;
         float age = clamp(rip.z, 0.0, 1.0);
         float life = max(1.0 - age, 0.0001);
-        float radius = 0.02 + (1.0 - pow(life, 2.35)) * 0.92;
+        float radius = 0.01 + (1.0 - pow(life, 2.35)) * 0.28;
         float band = dist - radius;
-        float env = exp(-band * band * 135.0) * pow(life, 1.4) * mStr;
+        float env = exp(-band * band * 480.0) * pow(life, 1.4) * mStr;
         float echoBand = dist - radius * 0.76;
-        float echoEnv = exp(-echoBand * echoBand * 180.0) * pow(life, 1.8) * 0.45 * mStr;
+        float echoEnv = exp(-echoBand * echoBand * 620.0) * pow(life, 1.8) * 0.45 * mStr;
         flowP += (dr / dist) * (sin(band * 34.0) * env * 0.075 + sin(echoBand * 28.0) * echoEnv * 0.036);
         rippleSheen += env * 0.92 + echoEnv * 0.48;
       }
@@ -271,7 +273,7 @@ vec3 computePureGlow(vec2 uv, vec2 p, float aspect, float mStr, float lightAmt) 
   float topEdgeGlow = exp(-pow(1.0 - uv.y, 2.0) * 16.0) * 0.22;
   vec3 edgeTint = mix(u_c1, u_c2, 0.5 + 0.5 * sin(uv.x * 3.14 + t * 0.7));
 
-  // Mouse spotlight halo & pure click light rings (no fluid warp)
+  // Compact mouse spotlight halo & pure click light rings (no fluid warp)
   float spotSoft = 0.0;
   float spotCore = 0.0;
   float ringLight = 0.0;
@@ -279,8 +281,8 @@ vec3 computePureGlow(vec2 uv, vec2 p, float aspect, float mStr, float lightAmt) 
     vec2 mp = (u_mouse - 0.5) * vec2(aspect, 1.0);
     vec2 dm = p - mp;
     float dm2 = dot(dm, dm);
-    spotSoft = exp(-dm2 * 4.2) * u_cursorAlpha * mStr;
-    spotCore = exp(-dm2 * 18.0) * u_cursorAlpha * mStr;
+    spotSoft = exp(-dm2 * 36.0) * u_cursorAlpha * mStr;
+    spotCore = exp(-dm2 * 115.0) * u_cursorAlpha * mStr;
 
     for (int i = 0; i < ${MAX_RIPPLES}; i++) {
       vec4 rip = u_ripples[i];
@@ -289,9 +291,9 @@ vec3 computePureGlow(vec2 uv, vec2 p, float aspect, float mStr, float lightAmt) 
         float dist = length(p - rp);
         float age = clamp(rip.z, 0.0, 1.0);
         float life = max(1.0 - age, 0.0001);
-        float radius = 0.02 + (1.0 - pow(life, 2.2)) * 0.78;
+        float radius = 0.01 + (1.0 - pow(life, 2.2)) * 0.24;
         float band = dist - radius;
-        ringLight += exp(-band * band * 240.0) * pow(life, 1.45) * mStr;
+        ringLight += exp(-band * band * 680.0) * pow(life, 1.45) * mStr;
       }
     }
   }
@@ -416,17 +418,21 @@ function applyPrismCssPalette(
   const speedNorm = Math.max(0, Math.min(1, config.flowSpeed / 100));
   if (speedNorm <= 0.001) {
     rootEl.style.setProperty("--prism-flow-play", "paused");
-    rootEl.style.setProperty("--prism-flow-dur", "60s");
-    rootEl.style.setProperty("--prism-flow-dur-fast", "45s");
+    rootEl.style.setProperty("--prism-flow-dur", "240s");
+    rootEl.style.setProperty("--prism-flow-dur-fast", "180s");
   } else {
-    const baseDur = Math.max(5.5, Math.min(48, 9 / Math.max(0.18, speedNorm)));
-    const fastDur = Math.max(4.0, Math.min(36, 6.5 / Math.max(0.18, speedNorm)));
+    // 20% of previous speed = 5x longer animation cycle durations
+    const baseDur = Math.max(28, Math.min(240, 45 / Math.max(0.18, speedNorm)));
+    const fastDur = Math.max(20, Math.min(180, 32.5 / Math.max(0.18, speedNorm)));
     rootEl.style.setProperty("--prism-flow-play", "running");
     rootEl.style.setProperty("--prism-flow-dur", `${baseDur.toFixed(1)}s`);
     rootEl.style.setProperty("--prism-flow-dur-fast", `${fastDur.toFixed(1)}s`);
   }
   const mouseNorm = Math.max(0, Math.min(1, config.mouseStrength / 100));
-  rootEl.style.setProperty("--prism-card-lit-opacity", (mouseNorm * 0.85).toFixed(3));
+  rootEl.style.setProperty(
+    "--prism-card-lit-opacity",
+    (mouseNorm * 0.85 * MAX_MOUSE_STRENGTH_SCALE).toFixed(3)
+  );
 }
 
 /**
@@ -567,6 +573,9 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
 
     let targetX = width * 0.5;
     let targetY = height * 0.45;
+    // Two-pole critically-damped smooth cursor position (target -> smoothMid -> cursor)
+    let smoothMidX = targetX;
+    let smoothMidY = targetY;
     let cursorX = targetX;
     let cursorY = targetY;
     let prevCursorX = cursorX;
@@ -579,7 +588,8 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
     let cursorAlpha = 0;
     let lightBlend = toneRef.current === "light" ? 1 : 0;
     let glowBlend = effectStyleRef.current === "glow" ? 1 : 0;
-    let currentMouseStrength = Math.max(0, Math.min(1, configRef.current.mouseStrength / 100));
+    let currentMouseStrength =
+      Math.max(0, Math.min(1, configRef.current.mouseStrength / 100)) * MAX_MOUSE_STRENGTH_SCALE;
 
     const initialColors = configRef.current.colors.map(hexToRgb01);
     const curColors = new Float32Array([
@@ -595,8 +605,10 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
     let lastVarTilt = -999;
 
     let litSurface: HTMLElement | null = null;
-    let rawClientX = targetX;
-    let rawClientY = targetY;
+    let litSurfaceRect: DOMRect | null = null;
+    let litRectUpdatedAt = 0;
+    let lastLitX = Number.NaN;
+    let lastLitY = Number.NaN;
 
     let rafId = 0;
     let lastTs = performance.now();
@@ -610,6 +622,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
     let reducedMotion = Boolean(reducedMotionMql?.matches);
 
     const resize = () => {
+      litSurfaceRect = null;
       width = Math.max(1, window.innerWidth || canvas.clientWidth || 1280);
       height = Math.max(1, window.innerHeight || canvas.clientHeight || 800);
       if (gl) {
@@ -637,23 +650,41 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
         litSurface.style.removeProperty("--prism-ly");
         litSurface = null;
       }
+      litSurfaceRect = null;
+      litRectUpdatedAt = 0;
+      lastLitX = Number.NaN;
+      lastLitY = Number.NaN;
     };
 
-    const syncSurfaceHighlight = () => {
+    const syncSurfaceHighlight = (nowMs: number) => {
       if (
         !pointerInside ||
         !litSurface ||
         !litSurface.isConnected ||
-        currentMouseStrength <= 0.002
+        currentMouseStrength <= 0.0005
       ) {
-        if (litSurface && (!litSurface.isConnected || currentMouseStrength <= 0.002)) {
+        if (litSurface && (!litSurface.isConnected || currentMouseStrength <= 0.0005)) {
           clearLitSurface();
         }
         return;
       }
-      const rect = litSurface.getBoundingClientRect();
-      litSurface.style.setProperty("--prism-lx", `${(rawClientX - rect.left).toFixed(1)}px`);
-      litSurface.style.setProperty("--prism-ly", `${(rawClientY - rect.top).toFixed(1)}px`);
+      if (!litSurfaceRect || nowMs - litRectUpdatedAt > 140) {
+        litSurfaceRect = litSurface.getBoundingClientRect();
+        litRectUpdatedAt = nowMs;
+      }
+      const lx = cursorX - litSurfaceRect.left;
+      const ly = cursorY - litSurfaceRect.top;
+      if (
+        !Number.isNaN(lastLitX) &&
+        Math.abs(lx - lastLitX) < 0.08 &&
+        Math.abs(ly - lastLitY) < 0.08
+      ) {
+        return;
+      }
+      lastLitX = lx;
+      lastLitY = ly;
+      litSurface.style.setProperty("--prism-lx", `${lx.toFixed(2)}px`);
+      litSurface.style.setProperty("--prism-ly", `${ly.toFixed(2)}px`);
     };
 
     const syncRootCssVars = () => {
@@ -666,19 +697,19 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       const dy = Math.abs(cursorY - lastVarY);
       const da = Math.abs(effectiveAlpha - lastVarAlpha);
       const dtilt = Math.abs(tilt - lastVarTilt);
-      if (dx < 0.35 && dy < 0.35 && da < 0.004 && dtilt < 0.15) return;
+      if (dx < 0.08 && dy < 0.08 && da < 0.001 && dtilt < 0.05) return;
 
       lastVarX = cursorX;
       lastVarY = cursorY;
       lastVarAlpha = effectiveAlpha;
       lastVarTilt = tilt;
 
-      rootEl.style.setProperty("--prism-mx", `${cursorX.toFixed(1)}px`);
-      rootEl.style.setProperty("--prism-my", `${cursorY.toFixed(1)}px`);
+      rootEl.style.setProperty("--prism-mx", `${cursorX.toFixed(2)}px`);
+      rootEl.style.setProperty("--prism-my", `${cursorY.toFixed(2)}px`);
       rootEl.style.setProperty("--prism-mx-pct", `${(nx * 100).toFixed(2)}%`);
       rootEl.style.setProperty("--prism-my-pct", `${(ny * 100).toFixed(2)}%`);
-      rootEl.style.setProperty("--prism-cursor-alpha", effectiveAlpha.toFixed(3));
-      rootEl.style.setProperty("--prism-tilt-angle", `${tilt.toFixed(1)}deg`);
+      rootEl.style.setProperty("--prism-cursor-alpha", effectiveAlpha.toFixed(4));
+      rootEl.style.setProperty("--prism-tilt-angle", `${tilt.toFixed(2)}deg`);
     };
 
     const drawCanvas2DFallback = (t: number) => {
@@ -740,29 +771,33 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
         ctx2d.arc(cx, cy, r, 0, Math.PI * 2);
         ctx2d.fill();
       }
-      if (cursorAlpha * mStr > 0.01) {
-        const g = ctx2d.createRadialGradient(cursorX, cursorY, 0, cursorX, cursorY, 260);
+      if (cursorAlpha * mStr > 0.003) {
+        const g = ctx2d.createRadialGradient(cursorX, cursorY, 0, cursorX, cursorY, 96);
         g.addColorStop(0, rgba(isLight ? 2 : 0, 0.22));
         g.addColorStop(0.5, rgba(3, 0.1));
         g.addColorStop(1, "rgba(0,0,0,0)");
         ctx2d.globalAlpha = cursorAlpha * mStr;
         ctx2d.fillStyle = g;
         ctx2d.beginPath();
-        ctx2d.arc(cursorX, cursorY, 260, 0, Math.PI * 2);
+        ctx2d.arc(cursorX, cursorY, 96, 0, Math.PI * 2);
         ctx2d.fill();
       }
       ctx2d.restore();
     };
 
-    const drawFrame = (dt: number) => {
+    const drawFrame = (dt: number, nowMs: number = performance.now()) => {
       const cfg = configRef.current;
       const safeDt = Math.max(dt, 0.001);
-      const speedFactor = Math.max(0, Math.min(1, cfg.flowSpeed / 100)) * 1.15;
+      // 20% of original max flow speed
+      const speedFactor =
+        Math.max(0, Math.min(1, cfg.flowSpeed / 100)) * 1.15 * MAX_FLOW_SPEED_SCALE;
       flowTime += dt * speedFactor;
 
       const targetLight = toneRef.current === "light" ? 1 : 0;
       const targetGlow = effectStyleRef.current === "glow" ? 1 : 0;
-      const targetMouseStrength = Math.max(0, Math.min(1, cfg.mouseStrength / 100));
+      // 20% of original max mouse interaction strength
+      const targetMouseStrength =
+        Math.max(0, Math.min(1, cfg.mouseStrength / 100)) * MAX_MOUSE_STRENGTH_SCALE;
       const targetColors = cfg.colors.map(hexToRgb01);
 
       if (dt === 0) {
@@ -786,20 +821,24 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
         }
       }
 
-      const followRate = 1 - Math.exp(-13 * safeDt);
-      const alphaTarget = pointerInside && !reducedMotion && targetMouseStrength > 0.001 ? 1 : 0;
-      const alphaRate = 1 - Math.exp(-(pointerInside ? 10 : 4.2) * safeDt);
+      // Two-pole critically-damped cursor smoothing so movement glides without stepping
+      const midRate = 1 - Math.exp(-14.0 * safeDt);
+      const followRate = 1 - Math.exp(-9.5 * safeDt);
+      const alphaTarget = pointerInside && !reducedMotion && targetMouseStrength > 0.0005 ? 1 : 0;
+      const alphaRate = 1 - Math.exp(-(pointerInside ? 7.5 : 4.0) * safeDt);
       prevCursorX = cursorX;
       prevCursorY = cursorY;
-      cursorX += (targetX - cursorX) * followRate;
-      cursorY += (targetY - cursorY) * followRate;
+      smoothMidX += (targetX - smoothMidX) * midRate;
+      smoothMidY += (targetY - smoothMidY) * midRate;
+      cursorX += (smoothMidX - cursorX) * followRate;
+      cursorY += (smoothMidY - cursorY) * followRate;
       cursorAlpha += (alphaTarget - cursorAlpha) * alphaRate;
 
       const invW = 1 / Math.max(1, width);
       const invH = 1 / Math.max(1, height);
       const instVx = dt > 0.0005 ? ((cursorX - prevCursorX) * invW) / safeDt : 0;
       const instVy = dt > 0.0005 ? ((cursorY - prevCursorY) * invH) / safeDt : 0;
-      const velLerp = 1 - Math.exp(-10 * safeDt);
+      const velLerp = 1 - Math.exp(-7.5 * safeDt);
       smoothVx += (Math.max(-2.5, Math.min(2.5, instVx)) - smoothVx) * velLerp;
       smoothVy += (Math.max(-2.5, Math.min(2.5, instVy)) - smoothVy) * velLerp;
 
@@ -808,11 +847,11 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
         !reducedMotion &&
         pointerInside &&
         dt > 0 &&
-        targetMouseStrength > 0.001 &&
+        targetMouseStrength > 0.0005 &&
         effectStyleRef.current === "fluid"
       ) {
         const moved = Math.hypot(cursorX - lastEmitX, cursorY - lastEmitY);
-        if (moved > 11) {
+        if (moved > 5) {
           const slot = trail[trailCursor];
           slot.x = cursorX * invW;
           slot.y = 1 - cursorY * invH;
@@ -888,7 +927,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       }
 
       syncRootCssVars();
-      syncSurfaceHighlight();
+      syncSurfaceHighlight(nowMs);
     };
 
     renderStaticRef.current = () => {
@@ -901,7 +940,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       if (!running) return;
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
-      drawFrame(dt);
+      drawFrame(dt, now);
       rafId = window.requestAnimationFrame(tick);
     };
 
@@ -921,14 +960,19 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      rawClientX = e.clientX;
-      rawClientY = e.clientY;
       targetX = e.clientX;
       targetY = e.clientY;
       if (!pointerInside) {
         pointerInside = true;
-        cursorX = cursorX * 0.3 + targetX * 0.7;
-        cursorY = cursorY * 0.3 + targetY * 0.7;
+        // If invisible, seed smoothed cursor cleanly at entry point so it fades in without jumping
+        if (cursorAlpha < 0.02) {
+          smoothMidX = targetX;
+          smoothMidY = targetY;
+          cursorX = targetX;
+          cursorY = targetY;
+          prevCursorX = targetX;
+          prevCursorY = targetY;
+        }
         lastEmitX = cursorX;
         lastEmitY = cursorY;
       }
@@ -945,10 +989,16 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
         if (nextSurface) {
           litSurface = nextSurface;
           litSurface.setAttribute("data-prism-lit", "true");
+          litSurfaceRect = litSurface.getBoundingClientRect();
+          litRectUpdatedAt = performance.now();
         }
       }
       if (reducedMotion) {
-        syncSurfaceHighlight();
+        smoothMidX = targetX;
+        smoothMidY = targetY;
+        cursorX = targetX;
+        cursorY = targetY;
+        syncSurfaceHighlight(performance.now());
       }
     };
 
@@ -956,8 +1006,6 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       if (reducedMotion) return;
       if (configRef.current.mouseStrength <= 0) return;
       if (e.button !== 0 && e.pointerType === "mouse") return;
-      rawClientX = e.clientX;
-      rawClientY = e.clientY;
       targetX = e.clientX;
       targetY = e.clientY;
       pointerInside = true;
@@ -989,6 +1037,10 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
     const onPointerLeave = () => {
       pointerInside = false;
       clearLitSurface();
+    };
+
+    const onScrollInvalidate = () => {
+      litSurfaceRect = null;
     };
 
     const onVisibilityChange = () => {
@@ -1034,6 +1086,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
     drawFrame(0);
 
     window.addEventListener("resize", resize, { passive: true });
+    window.addEventListener("scroll", onScrollInvalidate, { passive: true, capture: true });
     window.addEventListener("pointermove", onPointerMove, { passive: true });
     window.addEventListener("pointerdown", onPointerDown, { passive: true });
     document.addEventListener("pointerleave", onPointerLeave, { passive: true });
@@ -1052,6 +1105,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       renderStaticRef.current = null;
       clearLitSurface();
       window.removeEventListener("resize", resize);
+      window.removeEventListener("scroll", onScrollInvalidate, true);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("pointerleave", onPointerLeave);

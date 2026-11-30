@@ -98,7 +98,7 @@ export interface SvgAnnotationMessagePayload {
   context: {
     attachments: Array<{ path: string; label: string }>;
     additionalContext: {
-      codey_svg_region: {
+      subwake_svg_region: {
         kind: "application";
         value: string;
       };
@@ -599,7 +599,7 @@ export function formatAnnotationMessage(
     context: {
       attachments: [{ path, label: name }],
       additionalContext: {
-        codey_svg_region: {
+        subwake_svg_region: {
           kind: "application",
           value: JSON.stringify({
             path,

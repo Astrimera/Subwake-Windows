@@ -130,7 +130,7 @@ function pushHistory(history: HistoryFrame[], entry: HistoryFrame): HistoryFrame
 }
 
 function makeNotesStorageKey(sessionId: string, path: string): string {
-  return "codey:svg-notes:" + JSON.stringify([sessionId, path]);
+  return "subwake:svg-notes:" + JSON.stringify([sessionId, path]);
 }
 
 function loadStoredNotes(storageKey: string): SvgNote[] {
@@ -533,7 +533,7 @@ function SvgEditorStudio({
           !resolvedFileIdRef.current &&
           "path" in docRef &&
           hasDesktopBridge() &&
-          Boolean(window.codey?.v1Request)
+          Boolean(window.subwake?.v1Request)
         ) {
           const registered = await v1Api.registerWorkspaceFile(
             docRef.session_id,
@@ -1141,7 +1141,7 @@ function SvgEditorStudio({
         role="dialog"
         aria-modal="true"
         aria-label={t("svg.defaultTitle")}
-        data-codey-svg-editor="true"
+        data-subwake-svg-editor="true"
         className="cy-modal cy-modal-xl cy-svg-modal"
       >
         {/* Studio Header Toolbar */}
@@ -1608,7 +1608,7 @@ function SvgEditorStudio({
                                   ? t("svg.noteSent")
                                   : isSending
                                     ? t("svg.sendingNote")
-                                    : t("svg.sendToCodey")}
+                                    : t("svg.sendToSubwake")}
                               </span>
                             </button>
                           </div>

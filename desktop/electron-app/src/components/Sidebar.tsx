@@ -80,7 +80,7 @@ export interface SidebarProps {
   onOpenSummary: (session: SessionSummary) => void;
 }
 
-const COLLAPSED_STORAGE_KEY = "codey-sidebar-collapsed";
+const COLLAPSED_STORAGE_KEY = "subwake-sidebar-collapsed";
 const PROJECT_CHAT_LIMIT = 5;
 const LOOSE_CHAT_LIMIT = 8;
 
@@ -1239,7 +1239,7 @@ export function Sidebar({
               </span>
               <span className="cy-sb-global-text">
                 <span className="cy-sb-global-title">
-                  {coordinatorName?.trim() || globalSession?.title || t("sidebar.globalCodey")}
+                  {coordinatorName?.trim() || globalSession?.title || t("sidebar.globalSubwake")}
                 </span>
                 {globalStatus && globalStatus.visible ? (
                   <span
@@ -1260,7 +1260,7 @@ export function Sidebar({
                   </span>
                 ) : (
                   <span className="cy-sb-global-desc">
-                    {t("sidebar.globalCodeyDesc")}
+                    {t("sidebar.globalSubwakeDesc")}
                   </span>
                 )}
               </span>

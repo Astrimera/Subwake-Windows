@@ -108,13 +108,13 @@ export function RightInspector({
       const id = model.id || model.model || "";
       if (
         !id ||
-        id === "codey-unconfigured" ||
-        model.model === "codey-unconfigured"
+        id === "subwake-unconfigured" ||
+        model.model === "subwake-unconfigured"
       ) {
         return false;
       }
       if (allowOpenAi) return true;
-      return id.startsWith("codey-custom-") || customIds.has(id);
+      return id.startsWith("subwake-custom-") || customIds.has(id);
     });
   }, [state?.models, connections]);
 

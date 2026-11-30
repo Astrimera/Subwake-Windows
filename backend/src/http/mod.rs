@@ -1,9 +1,11 @@
 pub(crate) mod agent_app;
+mod autoloop;
 mod catalog;
 mod chatgpt_auth;
 mod chats;
 mod compat_models;
 mod compat_projects;
+mod credentials;
 mod files;
 mod oauth;
 mod responsibilities;
@@ -48,6 +50,7 @@ pub fn router(service: Arc<Service>, token: String) -> Router {
     let api = api_routes().layer(from_fn_with_state(Arc::new(token), authenticate));
     Router::new()
         .nest("/api/v1", api)
+        .merge(autoloop::webhook_routes())
         .route("/oauth/mcp/callback", get(oauth::callback))
         .with_state(service)
 }
@@ -75,10 +78,13 @@ fn api_routes() -> Router<Arc<Service>> {
         )
         .route("/events", get(events))
         .route("/admin/shutdown", post(shutdown))
+        .route("/admin/shutdown-for-update", post(shutdown_for_update))
         .route("/admin/quit", post(quit))
         .merge(chats::routes())
         .merge(work::routes())
         .merge(responsibilities::routes())
+        .merge(autoloop::routes())
+        .merge(credentials::routes())
         .merge(files::routes())
         .merge(catalog::routes())
         .merge(chatgpt_auth::routes())
@@ -100,7 +106,7 @@ async fn authenticate(State(token): State<Arc<String>>, request: Request, next: 
         return Fault::new(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
-            "use the local CodeY backend credential",
+            "use the local Subwake backend credential",
         )
         .into_response();
     }
@@ -115,7 +121,7 @@ async fn authenticate(State(token): State<Arc<String>>, request: Request, next: 
 async fn health(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
     sqlx::query("SELECT 1").execute(&service.store.pool).await?;
     Ok(Json(
-        json!({"status":"ready","backend":"codey","api_version":1,"version":env!("CARGO_PKG_VERSION")}),
+        json!({"status":"ready","backend":"subwake","api_version":1,"version":env!("CARGO_PKG_VERSION")}),
     ))
 }
 
@@ -125,6 +131,7 @@ async fn capabilities() -> Json<Value> {
         "model_preferences",
         "responsibilities",
         "agent_long_term_memory",
+        "agent_credentials",
         "coordinator_app_control",
         "responsibility_proposals",
         "model_capabilities",
@@ -150,11 +157,22 @@ async fn capabilities() -> Json<Value> {
         "skill_document",
         "mcp_streamable_http",
         "events_replay",
+        "qq_bridge",
+        "silent_responsibilities",
+        "structured_ask_user",
+        "im_channels",
+        "followup_later",
+        "lane_coalescing",
+        "hop_ttl_audit",
+        "untrusted_data_fence",
+        "review_finding_ledger",
+        "acp_workers",
     ];
     if cfg!(windows) {
         features.push("computer_use_ultra");
         features.push("mcp_oauth");
         features.push("chatgpt_auth");
+        features.push("chatgpt_multi_account");
         features.push("chatgpt_service_tier");
     }
     Json(json!({
@@ -168,6 +186,25 @@ async fn capabilities() -> Json<Value> {
 async fn shutdown(State(service): State<Arc<Service>>) -> Json<Value> {
     service.shutdown.cancel();
     Json(json!({"ok":true}))
+}
+
+async fn shutdown_for_update(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
+    // Holding the write transaction prevents the scheduler from claiming work
+    // between checking for an active model/tool step and requesting shutdown.
+    let mut tx = service.store.write().await?;
+    let running: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE state='running')")
+        .fetch_one(&mut *tx)
+        .await?;
+    if running {
+        return Err(Fault::new(
+            StatusCode::CONFLICT,
+            "update_busy",
+            "Wait for the running agents to finish before updating.",
+        ));
+    }
+    service.shutdown.cancel();
+    tx.rollback().await?;
+    Ok(Json(json!({"ok":true})))
 }
 
 async fn quit(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
@@ -287,7 +324,7 @@ async fn events(
                 Ok(events) if !events.is_empty() => {
                     for event in events {
                         cursor = event.seq;
-                        let encoded = Event::default().event("codey").id(cursor.to_string()).json_data(&event);
+                        let encoded = Event::default().event("subwake").id(cursor.to_string()).json_data(&event);
                         yield encoded;
                     }
                 }
@@ -297,7 +334,7 @@ async fn events(
                     _ = tokio::time::sleep(Duration::from_millis(350)) => {},
                 },
                 Err(_) => {
-                    yield Event::default().event("codey_error").json_data(json!({"error":"event stream unavailable"}));
+                    yield Event::default().event("subwake_error").json_data(json!({"error":"event stream unavailable"}));
                     break;
                 }
             }

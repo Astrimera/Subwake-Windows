@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  CodeyAgentRoleEntry,
+  SubwakeAgentRoleEntry,
   LocalProject,
   StatusTone,
   V1Decision,
@@ -87,7 +87,7 @@ function buildRoleTemplate(roleName: string): string {
     `Keep changes bounded, run verification checks, and report concrete file paths and findings.`,
     `"""`,
     ``,
-    `[codey]`,
+    `[subwake]`,
     `context = "summary"`,
     `isolation = "none"`,
     `memory = "local"`,
@@ -108,7 +108,7 @@ function stemFromFileName(raw: string): string {
   return cleaned.replace(/[^a-zA-Z0-9_-]/g, "_");
 }
 
-function roleScopeTone(scope: CodeyAgentRoleEntry["scope"]): "active" | "mint" | "accent" {
+function roleScopeTone(scope: SubwakeAgentRoleEntry["scope"]): "active" | "mint" | "accent" {
   switch (scope) {
     case "builtin":
       return "active";
@@ -394,7 +394,7 @@ export function AgentsHooksPage({
     [activeWorkspace, projects]
   );
 
-  const [localRoles, setLocalRoles] = useState<CodeyAgentRoleEntry[]>([]);
+  const [localRoles, setLocalRoles] = useState<SubwakeAgentRoleEntry[]>([]);
   const [localLoading, setLocalLoading] = useState(false);
   const [localLoadedOnce, setLocalLoadedOnce] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
@@ -533,7 +533,7 @@ export function AgentsHooksPage({
   );
 
   const roleScopeLabel = useCallback(
-    (scope: CodeyAgentRoleEntry["scope"]): string => {
+    (scope: SubwakeAgentRoleEntry["scope"]): string => {
       switch (scope) {
         case "builtin":
           return t("agentsPage.scopeBuiltin");

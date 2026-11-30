@@ -11,10 +11,12 @@ import type {
   V1Task,
   V1TaskDetail,
   V1TaskState,
+  V1WakeupAudit,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
 import { hasDesktopBridge, makeRequestId } from "../../lib/ipc";
 import { taskKindI18nKey } from "../../lib/orchestration";
+import { workApi } from "../../lib/responsibilities";
 import { v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
 import { CustomSelect } from "../CustomSelect";
@@ -54,7 +56,7 @@ export interface MonitorPageProps {
   onV1Refresh?: () => Promise<void> | void;
 }
 
-type MonitorSectionTab = "agents" | "tasks";
+type MonitorSectionTab = "agents" | "tasks" | "wakeups";
 
 interface RunModelDraft {
   modelId: string;
@@ -146,6 +148,8 @@ export function MonitorPage({
 
   const [tab, setTab] = useState<MonitorSectionTab>("agents");
   const [query, setQuery] = useState("");
+  const [wakeupAudit, setWakeupAudit] = useState<V1WakeupAudit | null>(null);
+  const [wakeupLoading, setWakeupLoading] = useState(false);
 
   // Live run model & effort switcher drafts
   const [runDrafts, setRunDrafts] = useState<Record<string, RunModelDraft>>({});
@@ -198,10 +202,24 @@ export function MonitorPage({
     }
   }, []);
 
+  const fetchWakeups = useCallback(async () => {
+    if (!hasDesktopBridge()) return;
+    setWakeupLoading(true);
+    try {
+      const audit = await workApi.wakeups(120);
+      setWakeupAudit(audit);
+    } catch {
+      // ignore if backend does not support wakeups yet
+    } finally {
+      setWakeupLoading(false);
+    }
+  }, []);
+
   // Load snapshot initially so page works both standalone and alongside App SSE props
   useEffect(() => {
     void fetchSnapshot(false);
-  }, [fetchSnapshot]);
+    void fetchWakeups();
+  }, [fetchSnapshot, fetchWakeups]);
 
   // Prefer live App-provided v1 props when supplied, falling back to self-fetched snapshot
   const runs = useMemo<V1Run[]>(() => {
@@ -288,12 +306,13 @@ export function MonitorPage({
       await Promise.allSettled([
         onV1Refresh ? Promise.resolve(onV1Refresh()) : Promise.resolve(),
         fetchSnapshot(false),
+        fetchWakeups(),
       ]);
       setLastUpdatedMs(Date.now());
     } finally {
       setRefreshing(false);
     }
-  }, [fetchSnapshot, onV1Refresh]);
+  }, [fetchSnapshot, fetchWakeups, onV1Refresh]);
 
   const runStateLabel = useCallback(
     (state: V1RunState): string => {
@@ -602,7 +621,28 @@ export function MonitorPage({
 
   const healthTone: StatusTone = fetchError ? "error" : "done";
   const healthText = fetchError ? t("app.backendOffline") : t("v1.backendReady");
-  const tabIndex = tab === "agents" ? 0 : 1;
+  const tabIndex = tab === "agents" ? 0 : tab === "tasks" ? 1 : 2;
+  const isZh = locale === "zh-CN";
+
+  const filteredWakeups = useMemo(() => {
+    const list = wakeupAudit?.items || [];
+    if (!normalizedQuery) return list;
+    return list.filter((w) => {
+      const hay = [
+        w.run_id,
+        w.chat_id,
+        resolveChatTitle(w.chat_id),
+        w.trigger_rule,
+        w.cause,
+        w.state,
+        w.model_id,
+        w.error || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(normalizedQuery);
+    });
+  }, [wakeupAudit?.items, normalizedQuery, resolveChatTitle]);
 
   const renderRunRow = (run: V1Run) => {
     const tone = runStateTone(run.state);
@@ -1014,6 +1054,62 @@ export function MonitorPage({
                     </div>
                   ) : null}
 
+                  {/* Review Finding Ledger & Verified Commit */}
+                  {((detail.evidence.findings && detail.evidence.findings.length > 0) ||
+                    detail.evidence.verified_commit) ? (
+                    <div className="cy-task-field">
+                      <div className="cy-field-label">
+                        {isZh ? "审查发现台账 (Finding Ledger)" : "Review Finding Ledger"}
+                        {detail.evidence.verified_commit ? (
+                          <code className="cy-tag cy-mono" style={{ marginLeft: 8 }}>
+                            HEAD {detail.evidence.verified_commit.slice(0, 10)}
+                          </code>
+                        ) : null}
+                      </div>
+                      {detail.evidence.findings && detail.evidence.findings.length > 0 ? (
+                        <div className="cy-v1-evidence-list">
+                          {detail.evidence.findings.map((finding) => (
+                            <div key={finding.id} className="cy-v1-prereq-row">
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <span
+                                  className="cy-tag cy-mono"
+                                  data-tone={
+                                    finding.severity === "blocking"
+                                      ? finding.status === "open"
+                                        ? "error"
+                                        : "done"
+                                      : "idle"
+                                  }
+                                  style={{ marginRight: 6 }}
+                                >
+                                  {finding.finding_code} · {finding.severity}
+                                </span>
+                                <span>{finding.summary}</span>
+                                {finding.location ? (
+                                  <span className="cy-mono" style={{ marginLeft: 6, opacity: 0.75 }}>
+                                    ({finding.location})
+                                  </span>
+                                ) : null}
+                                {finding.resolution_note ? (
+                                  <div style={{ fontSize: 11.5, opacity: 0.85, marginTop: 2 }}>
+                                    {isZh ? "处理：" : "Resolution: "}
+                                    {finding.resolution_note}
+                                  </div>
+                                ) : null}
+                              </div>
+                              <span
+                                className="cy-tag"
+                                data-tone={finding.status === "open" ? "warn" : "done"}
+                              >
+                                {finding.status}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+
                   {/* Prerequisites */}
                   {detail.evidence.prerequisites.length > 0 ? (
                     <div className="cy-task-field">
@@ -1298,6 +1394,23 @@ export function MonitorPage({
                 <span>{t("monitor.tabTasks")}</span>
                 <span className="cy-monitor-tab-count cy-tabular">{tasks.length}</span>
               </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "wakeups"}
+                className={cn("cy-monitor-tab", tab === "wakeups" && "is-active")}
+                onClick={() => {
+                  setTab("wakeups");
+                  void fetchWakeups();
+                }}
+              >
+                <IconClock size={13} />
+                <span>{isZh ? "唤醒审计" : "Wakeup Audit"}</span>
+                <span className="cy-monitor-tab-count cy-tabular">
+                  {wakeupAudit?.items.length ?? 0}
+                </span>
+              </button>
             </div>
 
             <div className="cy-monitor-search">
@@ -1353,6 +1466,139 @@ export function MonitorPage({
                 </p>
               </div>
             )
+          ) : null}
+
+          {/* Active Tab View: Wakeup Attribution & Hop TTL Audit */}
+          {tab === "wakeups" ? (
+            <div className="cy-wakeup-audit">
+              {wakeupAudit && wakeupAudit.rollup.length > 0 ? (
+                <section className="cy-wakeup-rollup-card">
+                  <div className="cy-wakeup-rollup-head">
+                    <h3>{isZh ? "唤醒归因汇总（规则 × 原因）" : "Wakeup Attribution Rollup"}</h3>
+                    <span className="cy-tag cy-mono">
+                      {isZh
+                        ? `跳数熔断上限 H${wakeupAudit.max_hop_limit}`
+                        : `Hop TTL Cap H${wakeupAudit.max_hop_limit}`}
+                    </span>
+                  </div>
+                  <div className="cy-wakeup-table-scroll">
+                    <table className="cy-wakeup-table">
+                      <thead>
+                        <tr>
+                          <th>{isZh ? "触发规则" : "Trigger"}</th>
+                          <th>{isZh ? "原因" : "Cause"}</th>
+                          <th>{isZh ? "唤醒数" : "Runs"}</th>
+                          <th>{isZh ? "静默免打扰" : "Silent"}</th>
+                          <th>{isZh ? "失败" : "Failed"}</th>
+                          <th>{isZh ? "最高跳数" : "Max Hop"}</th>
+                          <th>{isZh ? "总步数" : "Steps"}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {wakeupAudit.rollup.map((row) => (
+                          <tr key={`${row.trigger_rule}:${row.cause}`}>
+                            <td className="cy-mono">{row.trigger_rule}</td>
+                            <td className="cy-mono">{row.cause}</td>
+                            <td className="cy-tabular">{row.runs}</td>
+                            <td className="cy-tabular">{row.silent_runs}</td>
+                            <td className="cy-tabular">{row.failed_runs}</td>
+                            <td className="cy-mono">H{row.max_hop}</td>
+                            <td className="cy-tabular">{row.total_steps}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              ) : null}
+
+              {filteredWakeups.length > 0 ? (
+                <div className="cy-mp-table-wrap">
+                  {filteredWakeups.map((item) => {
+                    const tone = runStateTone(item.state as V1RunState);
+                    return (
+                      <div key={item.run_id} className="cy-mp-thread-row" data-tone={tone}>
+                        <div className="cy-mp-thread-identity">
+                          <div className="cy-mp-thread-name-row">
+                            <span className="cy-status-dot" data-tone={tone} />
+                            <span className="cy-mp-thread-name">
+                              {resolveChatTitle(item.chat_id)}
+                            </span>
+                            <span className="cy-tag cy-mono" data-tone="accent">
+                              {item.trigger_rule}:{item.cause}
+                            </span>
+                            <span
+                              className="cy-tag cy-mono"
+                              data-tone={
+                                item.hop_count >= (wakeupAudit?.max_hop_limit ?? 8) - 2
+                                  ? "warn"
+                                  : "idle"
+                              }
+                            >
+                              H{item.hop_count}
+                            </span>
+                            {item.silent ? (
+                              <span className="cy-tag" data-tone="mint">
+                                {isZh ? "静默" : "Silent"}
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="cy-mp-cwd-row">
+                            <span className="cy-tag cy-mono">{item.run_id.slice(0, 8)}</span>
+                            <span className="cy-tag cy-tabular">
+                              {t("activity.modelStepCount", { count: item.steps })}
+                            </span>
+                            <span className="cy-tag" data-tone="mint">
+                              {resolveModelLabel(item.model_id)}
+                            </span>
+                            <span className="cy-tag cy-tabular">
+                              {formatV1Time(item.created_at, locale)}
+                            </span>
+                          </div>
+                          {item.error ? (
+                            <p className="cy-work-error" style={{ marginTop: 4 }}>
+                              {item.error}
+                            </p>
+                          ) : null}
+                        </div>
+                        <div className="cy-mp-thread-telemetry">
+                          <div className="cy-mp-telemetry-pills">
+                            <span className="cy-pill" data-tone={tone}>
+                              {runStateLabel(item.state as V1RunState)}
+                            </span>
+                            {canNavigateChat ? (
+                              <button
+                                type="button"
+                                className="cy-btn cy-btn-sm"
+                                onClick={() => openChatTarget(item.chat_id)}
+                              >
+                                <IconExternalLink size={12} />
+                                <span>{isZh ? "打开会话" : "Open"}</span>
+                              </button>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="cy-monitor-empty">
+                  <div className="cy-inspector-empty-icon">
+                    <IconClock size={20} />
+                  </div>
+                  <p className="cy-inspector-empty-text">
+                    {wakeupLoading
+                      ? isZh
+                        ? "正在加载唤醒审计…"
+                        : "Loading wakeup audit…"
+                      : isZh
+                        ? "暂无唤醒审计记录"
+                        : "No wakeup audit records yet"}
+                  </p>
+                </div>
+              )}
+            </div>
           ) : null}
         </div>
       </div>

@@ -29,6 +29,7 @@ pub struct Service {
     pub(crate) oauth: crate::extensions::oauth::Broker,
     pub(crate) chatgpt: crate::provider::chatgpt::Broker,
     pub(crate) computer: crate::computer::ComputerUse,
+    pub(crate) qq_bridge: crate::qq_bridge::QqBridge,
     active: Mutex<HashMap<String, ActiveRun>>,
     suspended_tools: Mutex<HashMap<String, tool_sessions::LoadedTools>>,
     workers: usize,
@@ -48,6 +49,7 @@ impl Service {
     ) -> anyhow::Result<Self> {
         Ok(Self {
             computer: crate::computer::ComputerUse::new(&store.root),
+            qq_bridge: crate::qq_bridge::QqBridge::new()?,
             store,
             client: provider::client()?,
             shutdown,
@@ -63,12 +65,13 @@ impl Service {
     pub async fn schedule(self: Arc<Self>) -> anyhow::Result<()> {
         let summaries = tokio::spawn(self.clone().summaries());
         let responsibilities = tokio::spawn(self.clone().schedule_responsibilities());
+        let qq_bridge = tokio::spawn(self.qq_bridge.clone().run_loop(self.clone()));
         let mut running = JoinSet::new();
         let mut failed_dispatches = 0;
         let mut failure: anyhow::Result<()> = Ok(());
         while !self.shutdown.is_cancelled() {
             if let Err(error) = self.dispatch(&mut running).await {
-                tracing::error!(%error,"CodeY could not claim work");
+                tracing::error!(%error,"Subwake could not claim work");
                 failed_dispatches += 1;
                 if failed_dispatches >= 3 {
                     failure = Err(error.into());
@@ -98,8 +101,10 @@ impl Service {
         while running.join_next().await.is_some() {}
         self.suspended_tools.lock().await.clear();
         self.computer.shutdown().await;
+        self.qq_bridge.shutdown().await;
         summaries.await?;
         responsibilities.await?;
+        qq_bridge.await?;
         failure
     }
 

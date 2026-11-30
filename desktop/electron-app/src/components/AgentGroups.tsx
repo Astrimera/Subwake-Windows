@@ -157,7 +157,7 @@ export function AgentGroups({
       <article
         key={agent.thread_id}
         className="cy-agent-card"
-        data-codey-agent={agent.thread_id}
+        data-subwake-agent={agent.thread_id}
         data-tone={tone}
         data-open={isOpen ? "true" : "false"}
       >
@@ -215,7 +215,7 @@ export function AgentGroups({
               <div className="cy-agent-telemetry">
                 <div
                   className="cy-agent-model-row"
-                  data-codey-agent-model="true"
+                  data-subwake-agent-model="true"
                   title={agent.model || modelDisplayName}
                 >
                   <IconCpu size={12} className="cy-agent-model-icon" />
@@ -235,7 +235,7 @@ export function AgentGroups({
                 {effortInfo && (
                   <span
                     className="cy-agent-effort-pill"
-                    data-codey-agent-effort="true"
+                    data-subwake-agent-effort="true"
                     data-effort-source={
                       effortInfo.isDefault ? "default" : "recorded"
                     }
@@ -354,7 +354,7 @@ export function AgentGroups({
   return (
     <div className="cy-agent-groups">
       {running.length > 0 && (
-        <section className="cy-agent-group" data-codey-agent-group="running">
+        <section className="cy-agent-group" data-subwake-agent-group="running">
           <div className="cy-agent-group-header">
             <span className="cy-status-dot" data-tone="active" />
             <h3 className="cy-agent-group-title">
@@ -373,7 +373,7 @@ export function AgentGroups({
       {ended.length > 0 && (
         <section
           className="cy-agent-group"
-          data-codey-agent-group="ended"
+          data-subwake-agent-group="ended"
           data-open={endedExpanded ? "true" : "false"}
         >
           <button

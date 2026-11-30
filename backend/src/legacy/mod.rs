@@ -56,7 +56,7 @@ impl Store {
     pub async fn import_legacy(&self, request: ImportRequest) -> Result<Value> {
         if !request.file.is_absolute() {
             return Err(Fault::invalid(
-                "choose an absolute old CodeY configuration file",
+                "choose an absolute old Subwake configuration file",
             ));
         }
         let ImportRequest {
@@ -109,14 +109,14 @@ impl Store {
 
 fn load(file: &Path, kind: Kind) -> Result<(PathBuf, Vec<Value>)> {
     let file =
-        dunce::canonicalize(file).map_err(|_| Fault::missing("old CodeY configuration file"))?;
+        dunce::canonicalize(file).map_err(|_| Fault::missing("old Subwake configuration file"))?;
     let root = file
         .parent()
-        .ok_or_else(|| Fault::invalid("old CodeY configuration has no parent directory"))?;
+        .ok_or_else(|| Fault::invalid("old Subwake configuration has no parent directory"))?;
     let bytes = workspace::read_scoped(root, &file, 4 * 1024 * 1024)?;
     let value: Value =
         serde_json::from_slice(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
-            .map_err(|_| Fault::invalid("invalid old CodeY JSON configuration"))?;
+            .map_err(|_| Fault::invalid("invalid old Subwake JSON configuration"))?;
     let key = match kind {
         Kind::Projects => "projects",
         Kind::Models => "models",
@@ -124,7 +124,7 @@ fn load(file: &Path, kind: Kind) -> Result<(PathBuf, Vec<Value>)> {
     let list = value
         .as_array()
         .or_else(|| value[key].as_array())
-        .ok_or_else(|| Fault::invalid("expected an old CodeY projects or custom-models array"))?;
+        .ok_or_else(|| Fault::invalid("expected an old Subwake projects or custom-models array"))?;
     if list.len() > 500 {
         return Err(Fault::invalid(
             "legacy import is limited to 500 entries per file",

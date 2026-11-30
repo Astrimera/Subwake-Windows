@@ -34,6 +34,43 @@ impl Store {
         if task.state != "review" {
             return Err(Fault::conflict("task is not ready for review"));
         }
+        let workspace_head = task_workspace_git_head(&mut tx, &task).await?;
+        super::findings::apply_resolutions_in_tx(&mut tx, id, note, workspace_head.as_deref())
+            .await?;
+        let open_blocking = super::findings::open_blocking_findings(&mut tx, id).await?;
+        if !open_blocking.is_empty() {
+            let codes: Vec<String> = open_blocking
+                .iter()
+                .map(|f| format!("{} ({})", f.finding_code, f.summary))
+                .collect();
+            return Err(Fault::conflict(format!(
+                "task has unresolved blocking review findings (resolve each with `处理：F-XX <说明>`): {}",
+                codes.join("; ")
+            )));
+        }
+        let prior_verified_commit: Option<String> =
+            sqlx::query_scalar("SELECT verified_commit FROM tasks WHERE id=?")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .flatten();
+        let has_resolved_blocking: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM review_findings
+             WHERE task_id=? AND severity='blocking' AND status='resolved'",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_resolved_blocking > 0
+            && let (Some(current_head), Some(prev_head)) =
+                (workspace_head.as_deref(), prior_verified_commit.as_deref())
+            && current_head == prev_head
+        {
+            return Err(Fault::conflict(format!(
+                "blocking review findings were resolved without a new Git commit (HEAD is still {}); commit the fix or mark false_positive/deferred with justification",
+                &current_head[..current_head.len().min(10)]
+            )));
+        }
         let evidence = evidence(&mut tx, &task, expected_run).await?;
         if evidence["missing_checks"]
             .as_array()
@@ -46,11 +83,14 @@ impl Store {
                 "task is missing evidence: {evidence}"
             )));
         }
-        sqlx::query("UPDATE tasks SET state='completed',updated_at=? WHERE id=?")
-            .bind(now())
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE tasks SET state='completed', verified_commit=COALESCE(?, verified_commit), updated_at=? WHERE id=?",
+        )
+        .bind(workspace_head.as_deref())
+        .bind(now())
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
         event(
             &mut tx,
             "task.completed",
@@ -274,6 +314,18 @@ pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) 
         .iter()
         .filter(|path| !artifacts.iter().any(|file| file.1 == **path))
         .collect();
+    let findings: Vec<super::findings::ReviewFinding> = sqlx::query_as(
+        "SELECT * FROM review_findings WHERE task_id=? ORDER BY finding_code ASC",
+    )
+    .bind(&task.id)
+    .fetch_all(&mut *db)
+    .await?;
+    let verified_commit: Option<String> =
+        sqlx::query_scalar("SELECT verified_commit FROM tasks WHERE id=?")
+            .bind(&task.id)
+            .fetch_optional(&mut *db)
+            .await?
+            .flatten();
     Ok(json!({
         "run_id": run,
         "criteria": task.spec.criteria,
@@ -284,8 +336,22 @@ pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) 
         "accepted_worker_tasks": workers.iter().map(|(id, _)| id).collect::<Vec<_>>(),
         "artifacts": artifacts.iter().map(|(id, path, sha)| json!({"id": id, "path": path, "sha256": sha})).collect::<Vec<_>>(),
         "missing_checks": missing_checks,
-        "missing_artifacts": missing_artifacts
+        "missing_artifacts": missing_artifacts,
+        "findings": findings,
+        "verified_commit": verified_commit
     }))
+}
+
+async fn task_workspace_git_head(db: &mut SqliteConnection, task: &Task) -> Result<Option<String>> {
+    let root: Option<String> = sqlx::query_scalar(
+        "SELECT p.root FROM chats c JOIN projects p ON p.id=c.project_id WHERE c.id=?",
+    )
+    .bind(&task.target_chat_id)
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok(root
+        .as_deref()
+        .and_then(|p| super::findings::workspace_git_head(std::path::Path::new(p))))
 }
 
 pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &str) -> Result<()> {
@@ -302,6 +368,30 @@ pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &st
         None
     };
     let result_seq = reply.as_ref().map(|(seq, _)| *seq);
+    if state == "review"
+        && let Some((_, reply_text)) = reply.as_ref()
+    {
+        let head = task_workspace_git_head(db, &task).await?;
+        if task.spec.task_kind == Some(crate::orchestration::TaskKind::CodeReview) {
+            let round = task.spec.review_round.unwrap_or(1) as i64;
+            let added = super::findings::record_parsed_findings(db, id, round, reply_text).await?;
+            if added > 0
+                && !super::findings::open_blocking_findings(db, id)
+                    .await?
+                    .is_empty()
+                && let Some(sha) = head.as_deref()
+            {
+                // Record the commit SHA on which blocking findings were raised so acceptance
+                // requires a fresh commit if blocking items are marked resolved.
+                sqlx::query("UPDATE tasks SET verified_commit=? WHERE id=?")
+                    .bind(sha)
+                    .bind(id)
+                    .execute(&mut *db)
+                    .await?;
+            }
+        }
+        let _ = super::findings::apply_resolutions_in_tx(db, id, reply_text, head.as_deref()).await?;
+    }
     sqlx::query("UPDATE tasks SET state=?,updated_at=?,result_message_seq=? WHERE id=?")
         .bind(state)
         .bind(now())

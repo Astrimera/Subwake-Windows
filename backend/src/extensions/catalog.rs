@@ -75,12 +75,13 @@ impl Store {
         let servers: Vec<McpEntry> = all(self, "mcp_servers").await?;
         let plugins: Vec<Plugin> = all(self, "plugins").await?;
         let mut plugins = serde_json::to_value(plugins)?;
+        let list = plugins.as_array_mut().expect("plugin list");
+        let mut builtin_idx = 0usize;
         if let Some(builtin) = crate::computer::installed() {
-            plugins
-                .as_array_mut()
-                .expect("plugin list")
-                .insert(0, builtin);
+            list.insert(builtin_idx, builtin);
+            builtin_idx += 1;
         }
+        list.insert(builtin_idx, crate::qq_bridge::installed());
         Ok(json!({"skills":skills,"mcp_servers":servers,"plugins":plugins}))
     }
 
@@ -233,7 +234,8 @@ impl Store {
             }
         }
         for selected in &settings.plugins {
-            if cfg!(windows) && selected == crate::computer::ID {
+            if (cfg!(windows) && selected == crate::computer::ID) || selected == crate::qq_bridge::ID
+            {
                 continue;
             }
             let plugin: Plugin = one(self, "plugins", selected).await?;

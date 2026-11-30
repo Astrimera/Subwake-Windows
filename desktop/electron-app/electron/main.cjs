@@ -16,6 +16,7 @@ const {
   dialog,
   ipcMain,
   nativeTheme,
+  net,
   safeStorage,
   screen,
   shell,
@@ -33,6 +34,7 @@ const {
   abortRequest,
   abortAllRequests,
   ensureBackend,
+  getV1DataDir,
   shutdownBackend,
   v1Request,
   v1RequestBinary,
@@ -40,6 +42,9 @@ const {
   startEventStream,
   stopEventStream,
 } = require("./coordinatorClient.cjs");
+const { DesktopUpdater } = require("./desktopUpdater.cjs");
+const { readInstallation } = require("./updateReleases.cjs");
+const { prepareUpdateInstaller } = require("./updateInstall.cjs");
 const { parseAgentRoleToml } = require("./nativeAppServerClient.cjs");
 const {
   getGitStatus,
@@ -79,7 +84,7 @@ function resolveUiLogPath() {
   } catch {
     // fallback below
   }
-  return path.join(desktopRoot, "logs", "codey-ui.log");
+  return path.join(desktopRoot, "logs", "subwake-ui.log");
 }
 const UUID_NAMESPACE_DNS = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
 
@@ -103,10 +108,10 @@ function computeUuidV5(namespaceUuid, name) {
 }
 
 // Stable Windows Tray GUID matching desktop/apply-branding.py:
-// uuid.uuid5(uuid.NAMESPACE_DNS, "codey.desktop.tray.rainbow")
+// uuid.uuid5(uuid.NAMESPACE_DNS, "subwake.desktop.tray.rainbow")
 const WINDOWS_TRAY_GUID = computeUuidV5(
   UUID_NAMESPACE_DNS,
-  "codey.desktop.tray.rainbow"
+  "subwake.desktop.tray.rainbow"
 );
 
 const ALLOWED_ROUTES = new Set([
@@ -242,7 +247,7 @@ const V1_TEXT_EXTENSIONS = new Set([
 ]);
 const SAFE_AGENT_ROLE_FILENAME_RE = /^[a-zA-Z0-9_-]{1,64}\.toml$/;
 const ALLOWED_NOTIFICATION_PAGES = new Set([
-  "codey",
+  "subwake",
   "codex",
   "skills",
   "plugins",
@@ -267,6 +272,8 @@ let ipcRegistered = false;
 let nativeEventsWired = false;
 let isQuitting = false;
 let quitFromTray = false;
+let pendingDesktopUpdate = null;
+let desktopUpdater = null;
 let backendShutdownDone = false;
 let backendShutdownInFlight = false;
 let desktopPreferences = {
@@ -319,7 +326,7 @@ function appendUiLogLine(text) {
 }
 
 function resolveDevUrl() {
-  const raw = process.env.CODEY_DEV_URL;
+  const raw = process.env.SUBWAKE_DEV_URL;
   if (!raw || typeof raw !== "string") return null;
   try {
     const parsed = new URL(raw);
@@ -327,7 +334,7 @@ function resolveDevUrl() {
       return parsed.href;
     }
   } catch {
-    // ignore invalid CODEY_DEV_URL
+    // ignore invalid SUBWAKE_DEV_URL
   }
   return null;
 }
@@ -354,14 +361,14 @@ function isAllowedAppFileUrl(urlObj) {
 function assertTrustedSender(event) {
   const frame = event.senderFrame;
   if (!frame || frame !== event.sender.mainFrame) {
-    throw new Error("CodeY IPC requires the main application frame");
+    throw new Error("Subwake IPC requires the main application frame");
   }
   if (
     !mainWindow ||
     mainWindow.isDestroyed() ||
     event.sender !== mainWindow.webContents
   ) {
-    throw new Error("CodeY IPC requires the main application window");
+    throw new Error("Subwake IPC requires the main application window");
   }
   let source;
   try {
@@ -381,7 +388,7 @@ function assertTrustedSender(event) {
 
 function resolveAppIcon() {
   for (const dir of ASSETS_DIRS) {
-    for (const fileName of ["codey.ico", "codey.png"]) {
+    for (const fileName of ["subwake.ico", "subwake.png"]) {
       const candidate = path.join(dir, fileName);
       try {
         if (fs.statSync(candidate).isFile()) {
@@ -397,8 +404,8 @@ function resolveAppIcon() {
 
 function resolveTrayIcon() {
   const preferred = nativeTheme.shouldUseDarkColors
-    ? ["codey-tray-dark.ico", "codey-tray-light.ico", "codey.ico", "codey.png"]
-    : ["codey-tray-light.ico", "codey-tray-dark.ico", "codey.ico", "codey.png"];
+    ? ["subwake-tray-dark.ico", "subwake-tray-light.ico", "subwake.ico", "subwake.png"]
+    : ["subwake-tray-light.ico", "subwake-tray-dark.ico", "subwake.ico", "subwake.png"];
   for (const fileName of preferred) {
     for (const dir of ASSETS_DIRS) {
       const candidate = path.join(dir, fileName);
@@ -753,7 +760,7 @@ function showDesktopNotification(payload) {
       releaseNotif();
       showMainWindow();
       if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send("codey:notification-click", clickPayload);
+        mainWindow.webContents.send("subwake:notification-click", clickPayload);
       }
     });
     notif.on("close", () => {
@@ -921,13 +928,13 @@ async function launchWindowsEditor(target, realPath) {
     const comspec = process.env.ComSpec || "cmd.exe";
     return spawnDetached(
       comspec,
-      ["/d", "/c", `"${onPathCmd}" "%CODEY_OPEN_TARGET%"`],
+      ["/d", "/c", `"${onPathCmd}" "%SUBWAKE_OPEN_TARGET%"`],
       {
         windowsHide: true,
         windowsVerbatimArguments: true,
         env: {
           ...process.env,
-          CODEY_OPEN_TARGET: realPath,
+          SUBWAKE_OPEN_TARGET: realPath,
         },
       }
     );
@@ -1067,7 +1074,7 @@ function getAutomationsManager() {
       validateCwd: assertSafeLocalPathString,
       onUpdate: (items) => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
-        mainWindow.webContents.send("codey:automations-updated", items);
+        mainWindow.webContents.send("subwake:automations-updated", items);
       },
       onNotify: (payload) => {
         showDesktopNotification(payload);
@@ -1095,7 +1102,7 @@ function getAccountsManager() {
       openExternal: (u) => shell.openExternal(u),
       onUpdate: (state) => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
-        mainWindow.webContents.send("codey:accounts-updated", state);
+        mainWindow.webContents.send("subwake:accounts-updated", state);
       },
       onNotify: (payload) => {
         showDesktopNotification(payload);
@@ -1446,12 +1453,12 @@ function getBuiltinAgentRolesDir() {
 }
 
 function getUserAgentRolesDir() {
-  return path.join(getCodexHomeDir(), "codey-agents");
+  return path.join(getCodexHomeDir(), "subwake-agents");
 }
 
 function getProjectAgentRolesDir(projectCwd) {
   const safeCwd = assertSafeLocalPathString(projectCwd);
-  return path.join(path.resolve(safeCwd), ".codex", "codey-agents");
+  return path.join(path.resolve(safeCwd), ".codex", "subwake-agents");
 }
 
 async function resolveRealpathOrResolved(targetDir) {
@@ -1581,7 +1588,7 @@ async function saveAgentRole(input) {
     if (!stat.isDirectory()) {
       throw new Error("Project path must be a directory");
     }
-    targetDir = path.join(realProjectCwd, ".codex", "codey-agents");
+    targetDir = path.join(realProjectCwd, ".codex", "subwake-agents");
   }
 
   await fs.promises.mkdir(targetDir, { recursive: true });
@@ -1664,12 +1671,12 @@ async function deleteAgentRole(targetPath) {
     normalizeFsPath(parentDir) === normalizeFsPath(userRealDir);
 
   const isProjectRole =
-    path.basename(parentDir).toLowerCase() === "codey-agents" &&
+    path.basename(parentDir).toLowerCase() === "subwake-agents" &&
     path.basename(path.dirname(parentDir)).toLowerCase() === ".codex";
 
   if (!isUserRole && !isProjectRole) {
     throw new Error(
-      "Agent role deletion is restricted to user or project codey-agents directories"
+      "Agent role deletion is restricted to user or project subwake-agents directories"
     );
   }
 
@@ -1678,11 +1685,11 @@ async function deleteAgentRole(targetPath) {
 }
 
 async function syncNativeClientWithConnections(_state, _options = {}) {
-  // Removed in CodeY v0.3.0: CodeY desktop no longer launches or syncs a Codex app-server.
+  // Removed in Subwake v0.3.0: Subwake desktop no longer launches or syncs a Codex app-server.
 }
 
 function notifyModelConnectionsUpdated(_state) {
-  // Removed in CodeY v0.3.0: model updates arrive via Rust v1 SSE events.
+  // Removed in Subwake v0.3.0: model updates arrive via Rust v1 SSE events.
 }
 
 function watchChatgptLogin(expectedLoginId) {
@@ -1849,12 +1856,12 @@ function getWindowStateInfo() {
 
 function broadcastWindowState() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send("codey:window-state", getWindowStateInfo());
+  mainWindow.webContents.send("subwake:window-state", getWindowStateInfo());
 }
 
 function emitMenuCommand(command) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send("codey:menu-command", command);
+  mainWindow.webContents.send("subwake:menu-command", command);
 }
 
 function showMainWindow() {
@@ -2073,7 +2080,7 @@ function installApplicationMenu() {
       label: "Help",
       submenu: [
         {
-          id: "codey-agents-tasks",
+          id: "subwake-agents-tasks",
           label: "Subwake Agents & Tasks",
           click: () => emitMenuCommand("open-monitor"),
         },
@@ -2088,10 +2095,10 @@ function registerIpcHandlers() {
   if (ipcRegistered) return;
   ipcRegistered = true;
 
-  ipcMain.handle("codey:request", async (event, req) => {
+  ipcMain.handle("subwake:request", async (event, req) => {
     assertTrustedSender(event);
     if (!req || typeof req !== "object" || typeof req.path !== "string") {
-      throw new Error("Invalid CodeY request");
+      throw new Error("Invalid Subwake request");
     }
 
     const rawPath = req.path;
@@ -2102,12 +2109,12 @@ function registerIpcHandlers() {
       rawPathname.startsWith("//") ||
       rawPathname.includes("\\")
     ) {
-      throw new Error("Invalid CodeY request path");
+      throw new Error("Invalid Subwake request path");
     }
 
     const targetUrl = new URL(rawPath, "http://127.0.0.1");
     if (targetUrl.origin !== "http://127.0.0.1") {
-      throw new Error("Invalid CodeY request target");
+      throw new Error("Invalid Subwake request target");
     }
 
     const pathname = targetUrl.pathname;
@@ -2115,10 +2122,10 @@ function registerIpcHandlers() {
       const method =
         req.body && typeof req.body === "object" ? req.body.method : undefined;
       if (typeof method !== "string" || !ALLOWED_RPC_METHODS.has(method)) {
-        throw new Error("Unsupported CodeY RPC method");
+        throw new Error("Unsupported Subwake RPC method");
       }
     } else if (!ALLOWED_ROUTES.has(pathname)) {
-      throw new Error("Unsupported CodeY operation");
+      throw new Error("Unsupported Subwake operation");
     }
 
     const opts = req.options && typeof req.options === "object" ? req.options : {};
@@ -2205,14 +2212,14 @@ function registerIpcHandlers() {
     return result;
   });
 
-  ipcMain.handle("codey:abort", async (event, requestId) => {
+  ipcMain.handle("subwake:abort", async (event, requestId) => {
     assertTrustedSender(event);
     if (typeof requestId === "string" && requestId.length > 0) {
       abortRequest(requestId);
     }
   });
 
-  ipcMain.handle("codey:pick-folder", async (event) => {
+  ipcMain.handle("subwake:pick-folder", async (event) => {
     assertTrustedSender(event);
     const result = await dialog.showOpenDialog(mainWindow, {
       properties: ["openDirectory", "createDirectory"],
@@ -2228,7 +2235,7 @@ function registerIpcHandlers() {
     };
   });
 
-  ipcMain.handle("codey:pick-files", async (event, options) => {
+  ipcMain.handle("subwake:pick-files", async (event, options) => {
     assertTrustedSender(event);
     /** @type {import("electron").OpenDialogOptions} */
     const dialogOptions = {
@@ -2288,22 +2295,22 @@ function registerIpcHandlers() {
     return { canceled: false, files };
   });
 
-  ipcMain.handle("codey:list-projects", async (event) => {
+  ipcMain.handle("subwake:list-projects", async (event) => {
     assertTrustedSender(event);
     return listProjects();
   });
 
-  ipcMain.handle("codey:save-projects", async (event, projects) => {
+  ipcMain.handle("subwake:save-projects", async (event, projects) => {
     assertTrustedSender(event);
     return saveProjects(projects);
   });
 
-  ipcMain.handle("codey:open-path-safe", async (event, targetPath, revealOnly) => {
+  ipcMain.handle("subwake:open-path-safe", async (event, targetPath, revealOnly) => {
     assertTrustedSender(event);
     return safeOpenLocalPath(targetPath, Boolean(revealOnly));
   });
 
-  ipcMain.handle("codey:open-external", async (event, rawUrl) => {
+  ipcMain.handle("subwake:open-external", async (event, rawUrl) => {
     assertTrustedSender(event);
     if (typeof rawUrl !== "string" || rawUrl.length === 0 || rawUrl.length > 4096) {
       throw new Error("Invalid external URL");
@@ -2321,7 +2328,7 @@ function registerIpcHandlers() {
     return { ok: true };
   });
 
-  ipcMain.handle("codey:window-action", async (event, action) => {
+  ipcMain.handle("subwake:window-action", async (event, action) => {
     assertTrustedSender(event);
     if (!mainWindow || mainWindow.isDestroyed()) {
       return { maximized: false, platform: process.platform };
@@ -2349,62 +2356,86 @@ function registerIpcHandlers() {
     }
   });
 
-  ipcMain.handle("codey:ensure-backend", async (event) => {
+  ipcMain.handle("subwake:ensure-backend", async (event) => {
     assertTrustedSender(event);
     return ensureBackend();
   });
 
-  ipcMain.handle("codey:list-agent-roles", async (event, projectCwd) => {
+  ipcMain.handle("subwake:list-agent-roles", async (event, projectCwd) => {
     assertTrustedSender(event);
     return listAgentRoles(projectCwd);
   });
 
-  ipcMain.handle("codey:save-agent-role", async (event, input) => {
+  ipcMain.handle("subwake:save-agent-role", async (event, input) => {
     assertTrustedSender(event);
     return saveAgentRole(input);
   });
 
-  ipcMain.handle("codey:delete-agent-role", async (event, targetPath) => {
+  ipcMain.handle("subwake:delete-agent-role", async (event, targetPath) => {
     assertTrustedSender(event);
     return deleteAgentRole(targetPath);
   });
 
-  ipcMain.handle("codey:get-tray-settings", async (event) => {
+  ipcMain.handle("subwake:get-tray-settings", async (event) => {
     assertTrustedSender(event);
     return loadTraySettings();
   });
 
-  ipcMain.handle("codey:set-tray-settings", async (event, opts) => {
+  ipcMain.handle("subwake:set-tray-settings", async (event, opts) => {
     assertTrustedSender(event);
     return saveTraySettings(opts);
   });
 
-  ipcMain.handle("codey:set-tray-status", async (event, info) => {
+  ipcMain.handle("subwake:set-tray-status", async (event, info) => {
     assertTrustedSender(event);
     return updateTrayStatus(info);
   });
 
-  ipcMain.handle("codey:get-desktop-preferences", async (event) => {
+  ipcMain.handle("subwake:get-desktop-preferences", async (event) => {
     assertTrustedSender(event);
     return loadDesktopPreferences();
   });
 
-  ipcMain.handle("codey:set-desktop-preferences", async (event, patch) => {
+  ipcMain.handle("subwake:set-desktop-preferences", async (event, patch) => {
     assertTrustedSender(event);
     return saveDesktopPreferences(patch);
   });
 
-  ipcMain.handle("codey:notify", async (event, payload) => {
+  ipcMain.handle("subwake:get-update-status", (event) => {
+    assertTrustedSender(event);
+    return desktopUpdater.status();
+  });
+
+  ipcMain.handle("subwake:set-update-preferences", (event, patch) => {
+    assertTrustedSender(event);
+    return desktopUpdater.configure(patch);
+  });
+
+  ipcMain.handle("subwake:install-update", async (event) => {
+    assertTrustedSender(event);
+    if (isQuitting) return;
+    await desktopUpdater.install(async (file, version, installDir) => {
+      const prepared = await prepareUpdateInstaller(file, version, installDir, getV1DataDir());
+      if (isQuitting) {
+        await prepared.cancel();
+        throw new Error("The desktop is already closing");
+      }
+      pendingDesktopUpdate = prepared;
+      app.quit();
+    });
+  });
+
+  ipcMain.handle("subwake:notify", async (event, payload) => {
     assertTrustedSender(event);
     return showDesktopNotification(payload);
   });
 
-  ipcMain.handle("codey:git-status", async (event, cwd) => {
+  ipcMain.handle("subwake:git-status", async (event, cwd) => {
     assertTrustedSender(event);
     return getGitStatus(cwd, assertSafeLocalPathString);
   });
 
-  ipcMain.handle("codey:git-diff", async (event, payload) => {
+  ipcMain.handle("subwake:git-diff", async (event, payload) => {
     assertTrustedSender(event);
     const cwd = payload && typeof payload === "object" ? payload.cwd : undefined;
     const filePath =
@@ -2415,7 +2446,7 @@ function registerIpcHandlers() {
     return getGitDiff(cwd, filePath, staged, assertSafeLocalPathString);
   });
 
-  ipcMain.handle("codey:git-stage", async (event, payload) => {
+  ipcMain.handle("subwake:git-stage", async (event, payload) => {
     assertTrustedSender(event);
     const cwd = payload && typeof payload === "object" ? payload.cwd : undefined;
     const paths =
@@ -2426,7 +2457,7 @@ function registerIpcHandlers() {
     return gitStage(cwd, paths, all, assertSafeLocalPathString);
   });
 
-  ipcMain.handle("codey:git-unstage", async (event, payload) => {
+  ipcMain.handle("subwake:git-unstage", async (event, payload) => {
     assertTrustedSender(event);
     const cwd = payload && typeof payload === "object" ? payload.cwd : undefined;
     const paths =
@@ -2437,7 +2468,7 @@ function registerIpcHandlers() {
     return gitUnstage(cwd, paths, all, assertSafeLocalPathString);
   });
 
-  ipcMain.handle("codey:git-discard", async (event, payload) => {
+  ipcMain.handle("subwake:git-discard", async (event, payload) => {
     assertTrustedSender(event);
     const cwd = payload && typeof payload === "object" ? payload.cwd : undefined;
     const filePath =
@@ -2450,12 +2481,12 @@ function registerIpcHandlers() {
     return gitDiscard(cwd, filePath, untracked, assertSafeLocalPathString);
   });
 
-  ipcMain.handle("codey:git-branches", async (event, cwd) => {
+  ipcMain.handle("subwake:git-branches", async (event, cwd) => {
     assertTrustedSender(event);
     return gitBranches(cwd, assertSafeLocalPathString);
   });
 
-  ipcMain.handle("codey:git-switch-branch", async (event, payload) => {
+  ipcMain.handle("subwake:git-switch-branch", async (event, payload) => {
     assertTrustedSender(event);
     const cwd = payload && typeof payload === "object" ? payload.cwd : undefined;
     const branch =
@@ -2468,7 +2499,7 @@ function registerIpcHandlers() {
     return gitSwitchBranch(cwd, branch, create, assertSafeLocalPathString);
   });
 
-  ipcMain.handle("codey:git-commit", async (event, payload) => {
+  ipcMain.handle("subwake:git-commit", async (event, payload) => {
     assertTrustedSender(event);
     const cwd = payload && typeof payload === "object" ? payload.cwd : undefined;
     const message =
@@ -2478,71 +2509,71 @@ function registerIpcHandlers() {
     return gitCommit(cwd, message, assertSafeLocalPathString);
   });
 
-  ipcMain.handle("codey:read-codex-config", async (event) => {
+  ipcMain.handle("subwake:read-codex-config", async (event) => {
     assertTrustedSender(event);
     return readCodexConfigFile();
   });
 
-  ipcMain.handle("codey:save-codex-config", async (event, content, revision) => {
+  ipcMain.handle("subwake:save-codex-config", async (event, content, revision) => {
     assertTrustedSender(event);
     return saveCodexConfigFile(content, revision);
   });
 
-  ipcMain.handle("codey:open-in-app", async (event, payload) => {
+  ipcMain.handle("subwake:open-in-app", async (event, payload) => {
     assertTrustedSender(event);
     const cwd = payload && typeof payload === "object" ? payload.cwd : undefined;
     const target = payload && typeof payload === "object" ? payload.target : undefined;
     return openWorkspaceInApp(cwd, target);
   });
 
-  ipcMain.handle("codey:save-markdown", async (event, payload) => {
+  ipcMain.handle("subwake:save-markdown", async (event, payload) => {
     assertTrustedSender(event);
     return saveMarkdownFileDialog(payload);
   });
 
-  ipcMain.handle("codey:automations-list", async (event) => {
+  ipcMain.handle("subwake:automations-list", async (event) => {
     assertTrustedSender(event);
     return getAutomationsManager().list();
   });
 
-  ipcMain.handle("codey:automations-save", async (event, item) => {
+  ipcMain.handle("subwake:automations-save", async (event, item) => {
     assertTrustedSender(event);
     return getAutomationsManager().save(item);
   });
 
-  ipcMain.handle("codey:automations-delete", async (event, id) => {
+  ipcMain.handle("subwake:automations-delete", async (event, id) => {
     assertTrustedSender(event);
     return getAutomationsManager().remove(id);
   });
 
-  ipcMain.handle("codey:automations-run", async (event, id) => {
+  ipcMain.handle("subwake:automations-run", async (event, id) => {
     assertTrustedSender(event);
     return getAutomationsManager().runNow(id);
   });
 
-  ipcMain.handle("codey:accounts-list", async (event) => {
+  ipcMain.handle("subwake:accounts-list", async (event) => {
     assertTrustedSender(event);
     return getAccountsManager().list();
   });
 
-  ipcMain.handle("codey:accounts-add-chatgpt", async (event, label) => {
+  ipcMain.handle("subwake:accounts-add-chatgpt", async (event, label) => {
     assertTrustedSender(event);
     return getAccountsManager().addChatgptAccount(
       typeof label === "string" ? label : undefined
     );
   });
 
-  ipcMain.handle("codey:accounts-cancel-chatgpt", async (event) => {
+  ipcMain.handle("subwake:accounts-cancel-chatgpt", async (event) => {
     assertTrustedSender(event);
     return getAccountsManager().cancelChatgptAccountAdd();
   });
 
-  ipcMain.handle("codey:accounts-add-api", async (event, input) => {
+  ipcMain.handle("subwake:accounts-add-api", async (event, input) => {
     assertTrustedSender(event);
     return getAccountsManager().addApiAccount(input);
   });
 
-  ipcMain.handle("codey:accounts-update", async (event, payload) => {
+  ipcMain.handle("subwake:accounts-update", async (event, payload) => {
     assertTrustedSender(event);
     const id = payload && typeof payload === "object" ? payload.id : "";
     const patch =
@@ -2555,7 +2586,7 @@ function registerIpcHandlers() {
     return getAccountsManager().updateAccount(id, patch);
   });
 
-  ipcMain.handle("codey:accounts-remove", async (event, payload) => {
+  ipcMain.handle("subwake:accounts-remove", async (event, payload) => {
     assertTrustedSender(event);
     const id = payload && typeof payload === "object" ? payload.id : "";
     const deleteModels = Boolean(
@@ -2564,26 +2595,26 @@ function registerIpcHandlers() {
     return getAccountsManager().removeAccount(id, deleteModels);
   });
 
-  ipcMain.handle("codey:accounts-reorder", async (event, orderedIds) => {
+  ipcMain.handle("subwake:accounts-reorder", async (event, orderedIds) => {
     assertTrustedSender(event);
     return getAccountsManager().reorderAccounts(orderedIds);
   });
 
-  ipcMain.handle("codey:accounts-activate", async (event, id) => {
+  ipcMain.handle("subwake:accounts-activate", async (event, id) => {
     assertTrustedSender(event);
     return getAccountsManager().activateAccount(
       typeof id === "string" ? id : ""
     );
   });
 
-  ipcMain.handle("codey:accounts-set-auto", async (event, opts) => {
+  ipcMain.handle("subwake:accounts-set-auto", async (event, opts) => {
     assertTrustedSender(event);
     return getAccountsManager().setAutoManage(
       opts && typeof opts === "object" ? opts : {}
     );
   });
 
-  ipcMain.handle("codey:accounts-sync", async (event, opts) => {
+  ipcMain.handle("subwake:accounts-sync", async (event, opts) => {
     assertTrustedSender(event);
     return getAccountsManager().syncFromRuntime(
       opts && typeof opts === "object"
@@ -2592,8 +2623,8 @@ function registerIpcHandlers() {
     );
   });
 
-  // CodeY Rust v1 Backend IPC Handlers
-  ipcMain.handle("codey:v1-request", async (event, req) => {
+  // Subwake Rust v1 Backend IPC Handlers
+  ipcMain.handle("subwake:v1-request", async (event, req) => {
     assertTrustedSender(event);
     if (
       !req ||
@@ -2601,7 +2632,7 @@ function registerIpcHandlers() {
       typeof req.method !== "string" ||
       typeof req.path !== "string"
     ) {
-      throw new Error("Invalid CodeY v1 request");
+      throw new Error("Invalid Subwake v1 request");
     }
     const opts =
       req.options && typeof req.options === "object" ? req.options : {};
@@ -2620,27 +2651,27 @@ function registerIpcHandlers() {
     return v1Request(req.method, req.path, req.body, cleanOptions);
   });
 
-  ipcMain.handle("codey:v1-capabilities", async (event) => {
+  ipcMain.handle("subwake:v1-capabilities", async (event) => {
     assertTrustedSender(event);
     return getBackendCapabilities();
   });
 
-  ipcMain.handle("codey:v1-file-content", async (event, fileId) => {
+  ipcMain.handle("subwake:v1-file-content", async (event, fileId) => {
     assertTrustedSender(event);
     return handleV1FileContent(fileId);
   });
 
-  ipcMain.handle("codey:v1-open-file", async (event, opts) => {
+  ipcMain.handle("subwake:v1-open-file", async (event, opts) => {
     assertTrustedSender(event);
     return handleV1OpenFile(opts);
   });
 
-  ipcMain.handle("codey:v1-upload-local-file", async (event, payload) => {
+  ipcMain.handle("subwake:v1-upload-local-file", async (event, payload) => {
     assertTrustedSender(event);
     return handleV1UploadLocalFile(payload);
   });
 
-  ipcMain.handle("codey:v1-stream-start", async (event, afterSeq) => {
+  ipcMain.handle("subwake:v1-stream-start", async (event, afterSeq) => {
     assertTrustedSender(event);
     const cursor =
       typeof afterSeq === "number" && Number.isFinite(afterSeq) && afterSeq > 0
@@ -2650,32 +2681,32 @@ function registerIpcHandlers() {
       afterSeq: cursor,
       onEvent: (ev) => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
-        mainWindow.webContents.send("codey:v1-event", ev);
+        mainWindow.webContents.send("subwake:v1-event", ev);
       },
       onStatus: (status) => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
-        mainWindow.webContents.send("codey:v1-stream-status", status);
+        mainWindow.webContents.send("subwake:v1-stream-status", status);
       },
     });
   });
 
-  ipcMain.handle("codey:v1-stream-stop", async (event) => {
+  ipcMain.handle("subwake:v1-stream-stop", async (event) => {
     assertTrustedSender(event);
     stopEventStream();
     return { ok: true };
   });
 
-  ipcMain.handle("codey:v1-mcp-oauth-start", async (event, serverId) => {
+  ipcMain.handle("subwake:v1-mcp-oauth-start", async (event, serverId) => {
     assertTrustedSender(event);
     return handleV1McpOAuthStart(serverId);
   });
 
-  ipcMain.handle("codey:v1-chatgpt-login-start", async (event) => {
+  ipcMain.handle("subwake:v1-chatgpt-login-start", async (event) => {
     assertTrustedSender(event);
     return handleV1ChatgptLoginStart();
   });
 
-  ipcMain.handle("codey:pick-single-file", async (event, options) => {
+  ipcMain.handle("subwake:pick-single-file", async (event, options) => {
     assertTrustedSender(event);
     return handlePickSingleFile(options);
   });
@@ -2792,7 +2823,7 @@ async function handleV1OpenFile(opts) {
   }
 
   const { buffer } = await v1RequestBinary(`/files/${encodedId}/content`);
-  const cacheRoot = path.join(os.tmpdir(), "codey-v1-files");
+  const cacheRoot = path.join(os.tmpdir(), "subwake-v1-files");
   const cacheId = sanitizeV1CacheSegment(file?.id || safeId, "file");
   const cacheName = sanitizeSaveFileName(
     path.basename(typeof file?.name === "string" ? file.name : "attachment"),
@@ -3186,24 +3217,33 @@ if (!gotSingleInstanceLock) {
       if (backendShutdownInFlight) return;
       backendShutdownInFlight = true;
       automationsManager?.stop();
-      const options = quitFromTray ? { cancelAgents: true } : { preserveResponsibilities: true };
+      const update = pendingDesktopUpdate;
+      const options = update ? { forUpdate: true }
+        : quitFromTray ? { cancelAgents: true } : { preserveResponsibilities: true };
       void shutdownBackend(options).then(async () => {
         // A tray click can arrive while an ordinary window close checks whether
         // to keep the service running.
-        if (quitFromTray && !options.cancelAgents) await shutdownBackend({ cancelAgents: true });
+        if (quitFromTray && !options.cancelAgents && !update) await shutdownBackend({ cancelAgents: true });
+        update?.installer.unref();
         backendShutdownDone = true;
         app.quit();
-      }).catch((error) => {
+      }).catch(async (error) => {
+        if (update) {
+          await update.cancel();
+          pendingDesktopUpdate = null;
+          desktopUpdater.installFailed(error.code === "update_busy" ? "busy" : "install");
+        }
         backendShutdownInFlight = false;
         isQuitting = false;
         quitFromTray = false;
         automationsManager?.start();
         showMainWindow();
-        dialog.showErrorBox("Subwake", `无法确认 Subwake 后端已退出。\n${error.message}`);
+        if (!update) dialog.showErrorBox("Subwake", `无法确认 Subwake 后端已退出。\n${error.message}`);
       });
       return;
     }
     stopEventStream();
+    desktopUpdater?.stop();
     abortAllRequests();
     clearLoginExpiryTimer();
     clearLoginPollTimer();
@@ -3235,6 +3275,16 @@ if (!gotSingleInstanceLock) {
 
   void app.whenReady().then(async () => {
     await loadDesktopPreferences().catch(() => {});
+    desktopUpdater = new DesktopUpdater({
+      userData: app.getPath("userData"),
+      installation: readInstallation(process.execPath, app.getAppPath()),
+      fetch: (url, options) => net.fetch(url, options),
+      onChange: (state) => {
+        const contents = mainWindow?.webContents;
+        if (contents && !contents.isDestroyed()) contents.send("subwake:update-status", state);
+      },
+    });
+    await desktopUpdater.start();
     installApplicationMenu();
     registerIpcHandlers();
     installSystemTray();

@@ -51,7 +51,7 @@ impl Store {
         let chat = self.chat(&run.chat_id).await?;
         let tier = Tier::of(&chat);
         if !tier.supervises() {
-            return Err(Fault::invalid("long-term memory is for CodeY supervisors"));
+            return Err(Fault::invalid("long-term memory is for Subwake supervisors"));
         }
         match action {
             Action::Recall {
@@ -121,9 +121,9 @@ impl Store {
                     scope_chat_id,
                     responsibility_id: None,
                     source: if tier == Tier::Coordinator {
-                        "CodeY coordinator"
+                        "Subwake coordinator"
                     } else {
-                        "CodeY manager"
+                        "Subwake manager"
                     }
                     .into(),
                     source_chat_id: Some(chat.id),

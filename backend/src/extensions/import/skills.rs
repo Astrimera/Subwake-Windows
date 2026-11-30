@@ -52,7 +52,7 @@ impl Package {
         let storage = data.join("skills");
         std::fs::create_dir_all(&storage).map_err(Fault::internal)?;
         if dunce::canonicalize(&storage).map_err(Fault::internal)? != storage {
-            return Err(Fault::conflict("CodeY skill storage path changed"));
+            return Err(Fault::conflict("Subwake skill storage path changed"));
         }
         let managed = storage.join(&self.skill.id);
         if !managed.exists() {

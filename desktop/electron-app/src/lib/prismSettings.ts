@@ -1,14 +1,19 @@
 export type PrismTone = "dark" | "light";
 export type PrismEffectStyle = "fluid" | "glow";
 export type PrismThemeMode = "prism" | "prism-light";
+export type PrismColorMode = "preset" | "custom";
 
 export interface PrismToneConfig {
-  /** 0..100 motion speed (0 = paused, 100 = vivid). Default is intentionally gentle. */
+  /** 0..100 motion speed (0 = paused, 100 = calm max flow). */
   flowSpeed: number;
-  /** 0..100 mouse interaction strength (0 = off, 100 = vivid). */
+  /** 0..100 mouse interaction strength (0 = off, 100 = subtle max). */
   mouseStrength: number;
-  /** 4 customizable palette colors in #rrggbb hex format. */
+  /** Whether active colors come from a built-in preset or the standalone Custom Colors option. */
+  colorMode: PrismColorMode;
+  /** 4 active palette colors in #rrggbb hex format. */
   colors: [string, string, string, string];
+  /** Remembered 4-channel custom colors used whenever colorMode === "custom". */
+  customColors: [string, string, string, string];
 }
 
 export interface PrismSettings {
@@ -38,23 +43,27 @@ export interface PrismColorPreset {
   colors: [string, string, string, string];
 }
 
-export const PRISM_SETTINGS_STORAGE_KEY = "codey-prism-settings";
+export const PRISM_SETTINGS_STORAGE_KEY = "subwake-prism-settings";
 
 /**
- * Calm, understated defaults (significantly slower & subtler than full 100% intensity).
+ * Calm, refined defaults calibrated for the toned-down 20% motion & mouse ceiling.
  */
 export const DEFAULT_PRISM_SETTINGS: PrismSettings = {
   tone: "dark",
   effectStyle: "fluid",
   dark: {
-    flowSpeed: 22,
-    mouseStrength: 18,
+    flowSpeed: 50,
+    mouseStrength: 50,
+    colorMode: "preset",
     colors: ["#22b89a", "#2f8cd6", "#7454d6", "#cc5d9b"],
+    customColors: ["#22b89a", "#2f8cd6", "#7454d6", "#cc5d9b"],
   },
   light: {
-    flowSpeed: 22,
-    mouseStrength: 18,
+    flowSpeed: 50,
+    mouseStrength: 50,
+    colorMode: "preset",
     colors: ["#6ad6c2", "#78baf0", "#a692ee", "#ec9ec9"],
+    customColors: ["#6ad6c2", "#78baf0", "#a692ee", "#ec9ec9"],
   },
 };
 
@@ -154,7 +163,9 @@ export function cloneDefaultPrismToneConfig(tone: PrismTone): PrismToneConfig {
   return {
     flowSpeed: base.flowSpeed,
     mouseStrength: base.mouseStrength,
+    colorMode: "preset",
     colors: [...base.colors] as [string, string, string, string],
+    customColors: [...base.customColors] as [string, string, string, string],
   };
 }
 
@@ -183,10 +194,25 @@ export function sanitizePrismToneConfig(
     normalizeHexColor(rawColors[2], fallback.colors[2]),
     normalizeHexColor(rawColors[3], fallback.colors[3]),
   ];
+  const rawCustomColors = Array.isArray(rec.customColors) ? rec.customColors : rawColors;
+  const customColors: [string, string, string, string] = [
+    normalizeHexColor(rawCustomColors[0], colors[0]),
+    normalizeHexColor(rawCustomColors[1], colors[1]),
+    normalizeHexColor(rawCustomColors[2], colors[2]),
+    normalizeHexColor(rawCustomColors[3], colors[3]),
+  ];
+  const inferredMode: PrismColorMode =
+    matchingPrismPresetId(colors, tone) === null ? "custom" : "preset";
+  const colorMode: PrismColorMode =
+    rec.colorMode === "custom" || rec.colorMode === "preset"
+      ? (rec.colorMode as PrismColorMode)
+      : inferredMode;
   return {
     flowSpeed: clampPercent(rec.flowSpeed, fallback.flowSpeed),
     mouseStrength: clampPercent(rec.mouseStrength, fallback.mouseStrength),
+    colorMode,
     colors,
+    customColors,
   };
 }
 
@@ -259,6 +285,7 @@ export function isDefaultPrismToneConfig(
   return (
     config.flowSpeed === def.flowSpeed &&
     config.mouseStrength === def.mouseStrength &&
+    config.colorMode === "preset" &&
     config.colors.every((c, idx) => c.toLowerCase() === def.colors[idx].toLowerCase())
   );
 }

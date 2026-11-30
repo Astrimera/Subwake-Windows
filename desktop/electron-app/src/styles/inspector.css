@@ -2434,7 +2434,7 @@ button.cy-git-branch-chip:active {
 .cy-monitor-tabs {
   position: relative;
   display: grid;
-  grid-template-columns: repeat(2, minmax(106px, 1fr));
+  grid-template-columns: repeat(3, minmax(100px, 1fr));
   padding: 3px;
   border-radius: 10px;
   background: var(--bg-surface);
@@ -2447,7 +2447,7 @@ button.cy-git-branch-chip:active {
   top: 3px;
   bottom: 3px;
   left: 3px;
-  width: calc((100% - 6px) / 2);
+  width: calc((100% - 6px) / 3);
   border-radius: 7px;
   background: var(--bg-elevated);
   border: 1px solid var(--border-subtle);
@@ -2455,6 +2455,55 @@ button.cy-git-branch-chip:active {
   transform: translateX(calc(var(--monitor-tab-index) * 100%));
   transition: transform var(--dur-base) var(--ease-out-expo);
   pointer-events: none;
+}
+
+.cy-wakeup-audit {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cy-wakeup-rollup-card {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+}
+
+.cy-wakeup-rollup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.cy-wakeup-rollup-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.cy-wakeup-table-scroll {
+  overflow-x: auto;
+}
+
+.cy-wakeup-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.cy-wakeup-table th,
+.cy-wakeup-table td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.cy-wakeup-table th {
+  font-weight: 600;
+  color: var(--fg-muted);
 }
 
 .cy-monitor-tab {

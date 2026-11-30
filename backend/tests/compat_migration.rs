@@ -11,7 +11,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("data");
     std::fs::create_dir_all(&root)?;
-    let path = root.join("codey.sqlite3");
+    let path = root.join("subwake.sqlite3");
     let options = SqliteConnectOptions::new()
         .filename(&path)
         .create_if_missing(true);
@@ -44,7 +44,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
 
     let backend = Backend::start(&root, &temp.path().join("codex-excluded")).await?;
     let capabilities = backend.get("/capabilities").await?;
-    assert_eq!(capabilities["schema_version"], 10);
+    assert_eq!(capabilities["schema_version"], 13);
     assert_eq!(capabilities["api_version"], 1);
     assert_eq!(
         backend.get("/permissions").await?,
@@ -88,7 +88,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(version, 10);
+    assert_eq!(version, 13);
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await?;
@@ -103,7 +103,7 @@ async fn upgrades_v9_without_losing_bound_responsibilities_notes_or_runs() -> Re
     let root = temp.path().join("data");
     tokio::fs::create_dir(&root).await?;
     let options = SqliteConnectOptions::new()
-        .filename(root.join("codey.sqlite3"))
+        .filename(root.join("subwake.sqlite3"))
         .create_if_missing(true)
         .foreign_keys(true);
     let pool = SqlitePoolOptions::new()

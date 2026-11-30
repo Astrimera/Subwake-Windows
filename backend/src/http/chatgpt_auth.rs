@@ -3,8 +3,8 @@ use crate::error::{Fault, Result};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::State,
-    routing::{get, post},
+    extract::{Path, State},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,6 +29,9 @@ pub fn routes() -> Router<Arc<Service>> {
             "/auth/chatgpt/quota",
             get(refresh_quota).post(refresh_quota),
         )
+        .route("/auth/chatgpt/accounts/{id}/activate", post(activate_account))
+        .route("/auth/chatgpt/accounts/{id}/quota", post(refresh_account_quota))
+        .route("/auth/chatgpt/accounts/{id}", delete(remove_account))
 }
 
 async fn status(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
@@ -77,4 +80,34 @@ async fn disconnect(State(service): State<Arc<Service>>) -> Result<Json<Value>> 
     Ok(Json(
         service.store.disconnect_chatgpt(&service.chatgpt).await?,
     ))
+}
+
+async fn activate_account(
+    State(service): State<Arc<Service>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        service
+            .store
+            .activate_chatgpt_account(&service.client, &id)
+            .await?,
+    ))
+}
+
+async fn refresh_account_quota(
+    State(service): State<Arc<Service>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let quota = service
+        .store
+        .refresh_chatgpt_quota_for(&service.client, Some(&id))
+        .await?;
+    Ok(Json(json!({"quota": quota})))
+}
+
+async fn remove_account(
+    State(service): State<Arc<Service>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(service.store.remove_chatgpt_account(&id).await?))
 }

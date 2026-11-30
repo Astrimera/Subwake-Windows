@@ -30,8 +30,8 @@ function Svg({
   );
 }
 
-/** CodeY K3 twin-droplet emblem (24x24 optical grid). */
-export function CodeYMarkSmall({ size = 20, className }: { size?: number; className?: string }) {
+/** Subwake K3 twin-droplet emblem (24x24 optical grid). */
+export function SubwakeMarkSmall({ size = 20, className }: { size?: number; className?: string }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
       <path
@@ -42,8 +42,8 @@ export function CodeYMarkSmall({ size = 20, className }: { size?: number; classN
   );
 }
 
-/** CodeY K3 twin-droplet hero emblem (1024x1024 high-precision optical grid). */
-export function CodeYMarkLarge({ size = 64, className }: { size?: number; className?: string }) {
+/** Subwake K3 twin-droplet hero emblem (1024x1024 high-precision optical grid). */
+export function SubwakeMarkLarge({ size = 64, className }: { size?: number; className?: string }) {
   return (
     <svg width={size} height={size} viewBox="0 0 1024 1024" fill="none" className={className} aria-hidden="true">
       <path

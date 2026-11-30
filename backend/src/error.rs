@@ -10,6 +10,7 @@ use std::fmt;
 pub struct Fault {
     status: StatusCode,
     transient_transport: bool,
+    retry_after_ms: Option<i64>,
     pub code: &'static str,
     pub message: String,
 }
@@ -21,6 +22,7 @@ impl Fault {
         Self {
             status,
             transient_transport: false,
+            retry_after_ms: None,
             code,
             message: message.into(),
         }
@@ -47,15 +49,30 @@ impl Fault {
             ..Self::upstream(message)
         }
     }
+    pub fn rate_limited(message: impl Into<String>, retry_after_ms: Option<i64>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            transient_transport: false,
+            retry_after_ms,
+            code: "rate_limited",
+            message: message.into(),
+        }
+    }
     pub fn is_transient_transport(&self) -> bool {
         self.transient_transport
     }
+    pub fn is_rate_limited(&self) -> bool {
+        self.code == "rate_limited" || self.status == StatusCode::TOO_MANY_REQUESTS
+    }
+    pub fn retry_after_ms(&self) -> Option<i64> {
+        self.retry_after_ms
+    }
     pub fn internal(error: impl fmt::Display) -> Self {
-        tracing::error!(%error, "CodeY operation failed");
+        tracing::error!(%error, "Subwake operation failed");
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
-            "CodeY operation failed",
+            "Subwake operation failed",
         )
     }
 }

@@ -36,8 +36,9 @@ impl ToolAccess {
             "write_file" => Self::Write,
             "run_command" => Self::Shell,
             "read_skill" => Self::Skill,
-            "codey_app" => crate::http::agent_app::access(arguments),
+            "subwake_app" => crate::http::agent_app::access(arguments),
             crate::computer::TOOL => crate::computer::access(arguments),
+            crate::qq_bridge::TOOL => crate::qq_bridge::access(arguments),
             name if name.starts_with("mcp_") => Self::Mcp(mcp),
             _ => Self::Ordinary,
         }
@@ -159,6 +160,9 @@ impl Store {
     pub async fn finish_call(&self, run: &Run, call: &PendingCall, output: &Value) -> Result<()> {
         let mut tx = self.write().await?;
         record_output(&mut tx, run, &call.id, &call.call, output).await?;
+        if call.call.name == super::credentials::TOOL_NAME {
+            super::credentials::scrub_call_arguments(&mut tx, &run.id, &call.id).await?;
+        }
         self.commit(tx).await
     }
 

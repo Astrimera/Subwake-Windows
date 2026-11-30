@@ -135,7 +135,7 @@ impl Store {
             .map_err(Fault::internal)?
     }
 
-    pub(super) async fn project_root(&self, id: &str) -> Result<PathBuf> {
+    pub(crate) async fn project_root(&self, id: &str) -> Result<PathBuf> {
         let root: String = sqlx::query_scalar("SELECT root FROM projects WHERE id=?")
             .bind(id)
             .fetch_optional(&self.pool)

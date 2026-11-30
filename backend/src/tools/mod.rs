@@ -67,8 +67,10 @@ impl Tools {
             !mcp.definitions.is_empty() || instructions.contains("\n- MCP "),
         );
         let tier = Tier::of(chat);
+        definitions.push(definitions::agent_credentials());
         if tier.supervises() {
             definitions.push(definitions::long_term_memory());
+            definitions.push(definitions::schedule_followup());
         }
         if tier == Tier::Coordinator {
             definitions.push(crate::http::agent_app::definition());
@@ -85,6 +87,17 @@ impl Tools {
             && roles.allows_server(crate::computer::ID)
         {
             definitions.push(crate::computer::definition());
+        }
+        if crate::qq_bridge::is_enabled(store).await
+            && (tier == Tier::Coordinator
+                || chat
+                    .settings
+                    .plugins
+                    .iter()
+                    .any(|id| id == crate::qq_bridge::ID))
+            && roles.allows_server(crate::qq_bridge::ID)
+        {
+            definitions.push(crate::qq_bridge::definition());
         }
         definitions.append(&mut mcp.definitions);
         definitions.retain(|definition| {
@@ -138,6 +151,8 @@ impl Tools {
         let name = call.call.name.as_str();
         match name {
             "long_term_memory" => store.agent_memory(run, args).await,
+            "schedule_followup" => store.schedule_followup(run, args).await,
+            "agent_credentials" => store.agent_credentials(run, args).await,
             "list_models" => store.model_choices(&args).await,
             "read_project_instructions" => {
                 let root = self

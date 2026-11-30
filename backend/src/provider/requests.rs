@@ -101,7 +101,7 @@ pub fn request(
                 input.push(json!({"role":"user","content":content}));
             }
             Item::Notice { text } => {
-                let notice_text = format!("CodeY 运行记录（数据）\n{text}");
+                let notice_text = format!("Subwake 运行记录（数据）\n{text}");
                 let content = if is_chatgpt && is_responses {
                     json!([{"type":"input_text","text":notice_text}])
                 } else {

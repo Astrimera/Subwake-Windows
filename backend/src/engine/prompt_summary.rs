@@ -33,7 +33,7 @@ impl Service {
                             let service = self.clone();
                             running.spawn(async move {
                                 if let Err(error) = service.update_summary(&chat,"prompt",i64::MAX,None).await {
-                                    tracing::warn!(%error,"CodeY summary update failed");
+                                    tracing::warn!(%error,"Subwake summary update failed");
                                 }
                                 chat
                             });

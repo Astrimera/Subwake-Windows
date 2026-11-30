@@ -71,6 +71,176 @@
   background: var(--border-hairline);
 }
 
+.cy-navrail-update-progress {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--brand-mint-dim);
+  color: var(--fg-primary);
+  outline: none;
+  cursor: default;
+  transition: background var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-navrail-update-progress:hover,
+.cy-navrail-update-progress:focus-visible {
+  background: color-mix(in oklab, var(--brand-mint) 20%, transparent);
+}
+
+.cy-navrail-update-progress:hover .cy-navrail-tooltip,
+.cy-navrail-update-progress:focus-visible .cy-navrail-tooltip {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(-50%) translateX(0) scale(1);
+  transition:
+    opacity var(--dur-fast) var(--ease-out-expo),
+    transform var(--dur-fast) var(--ease-out-expo),
+    visibility 0s linear 0s;
+}
+
+.cy-navrail-update-ring {
+  position: absolute;
+  inset: 0;
+  width: 36px;
+  height: 36px;
+  transform: rotate(-90deg);
+}
+
+.cy-navrail-update-ring-track {
+  fill: none;
+  stroke: var(--border-subtle);
+  stroke-width: 2.25;
+}
+
+.cy-navrail-update-ring-fill {
+  fill: none;
+  stroke: var(--brand-mint);
+  stroke-width: 2.25;
+  stroke-linecap: round;
+  filter: drop-shadow(0 0 4px rgba(52, 224, 161, 0.45));
+  transition: stroke-dashoffset 240ms var(--ease-smooth);
+}
+
+.cy-navrail-update-pct {
+  position: relative;
+  z-index: 1;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--fg-primary);
+}
+
+.cy-navrail-btn.cy-navrail-update-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--brand-mint-dim);
+  color: var(--brand-mint);
+  border: 1px solid var(--brand-mint-border);
+  box-shadow: 0 0 0 0 rgba(52, 224, 161, 0);
+}
+
+.cy-navrail-btn.cy-navrail-update-btn:enabled:hover {
+  background: var(--brand-mint);
+  border-color: transparent;
+  color: var(--fg-inverse);
+  box-shadow: var(--shadow-glow-mint);
+}
+
+.cy-navrail-btn.cy-navrail-update-btn.has-problem {
+  background: var(--tone-warn-soft);
+  border-color: color-mix(in oklab, var(--tone-warn) 42%, transparent);
+  color: var(--tone-warn);
+}
+
+.cy-navrail-btn.cy-navrail-update-btn.has-problem:enabled:hover {
+  background: var(--tone-warn);
+  border-color: transparent;
+  color: #14120c;
+  box-shadow: 0 0 18px -4px rgba(245, 176, 65, 0.45);
+}
+
+.cy-navrail-btn.cy-navrail-update-btn.is-installing {
+  opacity: 0.85;
+  cursor: wait;
+}
+
+.cy-navrail-update-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--brand-mint);
+  box-shadow: 0 0 0 2px var(--bg-titlebar), 0 0 8px var(--brand-mint);
+  animation: cy-breathe 1.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.cy-navrail-update-dot.is-warn {
+  background: var(--tone-warn);
+  box-shadow: 0 0 0 2px var(--bg-titlebar), 0 0 8px var(--tone-warn);
+}
+
+.cy-navrail-tooltip-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cy-navrail-update-ver {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--brand-mint-dim);
+  border: 1px solid var(--brand-mint-border);
+  color: var(--brand-mint);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.cy-navrail-tooltip-bar {
+  display: block;
+  width: 148px;
+  height: 4px;
+  margin-top: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.cy-navrail-tooltip-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--prism-gradient);
+  transition: width 220ms var(--ease-smooth);
+}
+
+.cy-navrail-tooltip-sub.is-warn {
+  color: var(--tone-warn);
+}
+
+.cy-navrail-tooltip-sub.is-error {
+  color: var(--tone-error);
+}
+
+[data-theme="prism"] .cy-navrail-btn.cy-navrail-update-btn,
+[data-theme="prism-light"] .cy-navrail-btn.cy-navrail-update-btn {
+  background: linear-gradient(
+    135deg,
+    rgba(52, 224, 161, 0.16) 0%,
+    rgba(56, 189, 248, 0.16) 100%
+  );
+  border-color: rgba(52, 224, 161, 0.36);
+}
+
 .cy-navrail-btn {
   position: relative;
   display: inline-flex;

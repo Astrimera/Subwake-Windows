@@ -34,7 +34,7 @@ const {
 const {
   ALLOWED_NATIVE_RPC_METHODS,
   UNCONFIGURED_MODEL_ID,
-  CODEY_LOCAL_PROVIDER_OVERRIDE,
+  SUBWAKE_LOCAL_PROVIDER_OVERRIDE,
   buildApiOnlyLaunchArgs,
   NativeAppServerClient,
 } = nativeClientMod;
@@ -194,16 +194,16 @@ describe("electron/nativeAppServerClient.cjs — expanded RPC allowlist & API-on
     const openaiCfg = buildApiOnlyLaunchArgs({
       openai: true,
       chatgpt: false,
-      models: [{ id: "codey-custom-0123456789abcdef0123456789abcdef" }],
+      models: [{ id: "subwake-custom-0123456789abcdef0123456789abcdef" }],
     });
     assert.equal(openaiCfg.apiOnly, false);
     assert.equal(openaiCfg.unconfigured, false);
     assert.equal(openaiCfg.entryModel, "native");
     assert.deepEqual(openaiCfg.args, []);
     assert.deepEqual(openaiCfg.env, {
-      CODEY_API_ONLY: "0",
-      CODEY_UNCONFIGURED: "0",
-      CODEY_ENTRY_MODEL: "native",
+      SUBWAKE_API_ONLY: "0",
+      SUBWAKE_UNCONFIGURED: "0",
+      SUBWAKE_ENTRY_MODEL: "native",
     });
 
     const chatgptCfg = buildApiOnlyLaunchArgs({
@@ -217,8 +217,8 @@ describe("electron/nativeAppServerClient.cjs — expanded RPC allowlist & API-on
   });
 
   it("buildApiOnlyLaunchArgs selects preferred custom model and emits startup-login.js parity flags & env", () => {
-    const modelA = "codey-custom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    const modelB = "codey-custom-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const modelA = "subwake-custom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const modelB = "subwake-custom-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
     const byModelPreferences = buildApiOnlyLaunchArgs({
       openai: false,
@@ -236,16 +236,16 @@ describe("electron/nativeAppServerClient.cjs — expanded RPC allowlist & API-on
     assert.equal(byModelPreferences.entryModel, modelB);
     assert.deepEqual(byModelPreferences.args, [
       "-c",
-      "model_provider=codey_local",
+      "model_provider=subwake_local",
       "-c",
-      CODEY_LOCAL_PROVIDER_OVERRIDE,
+      SUBWAKE_LOCAL_PROVIDER_OVERRIDE,
       "-c",
       `model=${JSON.stringify(modelB)}`,
     ]);
     assert.deepEqual(byModelPreferences.env, {
-      CODEY_API_ONLY: "1",
-      CODEY_UNCONFIGURED: "0",
-      CODEY_ENTRY_MODEL: modelB,
+      SUBWAKE_API_ONLY: "1",
+      SUBWAKE_UNCONFIGURED: "0",
+      SUBWAKE_ENTRY_MODEL: modelB,
     });
 
     const byPreferenceModels = buildApiOnlyLaunchArgs({
@@ -267,7 +267,7 @@ describe("electron/nativeAppServerClient.cjs — expanded RPC allowlist & API-on
     assert.equal(fallbackFirst.entryModel, modelA);
   });
 
-  it("buildApiOnlyLaunchArgs sets CODEY_UNCONFIGURED=1 when API-only with 0 custom models", () => {
+  it("buildApiOnlyLaunchArgs sets SUBWAKE_UNCONFIGURED=1 when API-only with 0 custom models", () => {
     const unconfigured = buildApiOnlyLaunchArgs({
       openai: false,
       chatgpt: false,
@@ -280,21 +280,21 @@ describe("electron/nativeAppServerClient.cjs — expanded RPC allowlist & API-on
     assert.equal(unconfigured.entryModel, UNCONFIGURED_MODEL_ID);
     assert.deepEqual(unconfigured.args, [
       "-c",
-      "model_provider=codey_local",
+      "model_provider=subwake_local",
       "-c",
-      CODEY_LOCAL_PROVIDER_OVERRIDE,
+      SUBWAKE_LOCAL_PROVIDER_OVERRIDE,
       "-c",
       `model=${JSON.stringify(UNCONFIGURED_MODEL_ID)}`,
     ]);
     assert.deepEqual(unconfigured.env, {
-      CODEY_API_ONLY: "1",
-      CODEY_UNCONFIGURED: "1",
-      CODEY_ENTRY_MODEL: UNCONFIGURED_MODEL_ID,
+      SUBWAKE_API_ONLY: "1",
+      SUBWAKE_UNCONFIGURED: "1",
+      SUBWAKE_ENTRY_MODEL: UNCONFIGURED_MODEL_ID,
     });
   });
 
   it("NativeAppServerClient automatically fetches connections before spawn and applies updated auth on restart", async () => {
-    const customId = "codey-custom-11111111111111111111111111111111";
+    const customId = "subwake-custom-11111111111111111111111111111111";
     const spawns = [];
 
     const client = new NativeAppServerClient({
@@ -336,15 +336,15 @@ describe("electron/nativeAppServerClient.cjs — expanded RPC allowlist & API-on
     assert.deepEqual(spawns[0].args, [
       "app-server",
       "-c",
-      "model_provider=codey_local",
+      "model_provider=subwake_local",
       "-c",
-      CODEY_LOCAL_PROVIDER_OVERRIDE,
+      SUBWAKE_LOCAL_PROVIDER_OVERRIDE,
       "-c",
       `model=${JSON.stringify(customId)}`,
     ]);
-    assert.equal(spawns[0].env.CODEY_API_ONLY, "1");
-    assert.equal(spawns[0].env.CODEY_UNCONFIGURED, "0");
-    assert.equal(spawns[0].env.CODEY_ENTRY_MODEL, customId);
+    assert.equal(spawns[0].env.SUBWAKE_API_ONLY, "1");
+    assert.equal(spawns[0].env.SUBWAKE_UNCONFIGURED, "0");
+    assert.equal(spawns[0].env.SUBWAKE_ENTRY_MODEL, customId);
     assert.deepEqual(client.getActiveLaunchConfig(), {
       apiOnly: true,
       unconfigured: false,
@@ -360,8 +360,8 @@ describe("electron/nativeAppServerClient.cjs — expanded RPC allowlist & API-on
     await client.restart();
     assert.equal(spawns.length, 2);
     assert.deepEqual(spawns[1].args, ["app-server"]);
-    assert.equal(spawns[1].env.CODEY_API_ONLY, "0");
-    assert.equal(spawns[1].env.CODEY_ENTRY_MODEL, "native");
+    assert.equal(spawns[1].env.SUBWAKE_API_ONLY, "0");
+    assert.equal(spawns[1].env.SUBWAKE_ENTRY_MODEL, "native");
     assert.deepEqual(client.getActiveLaunchConfig(), {
       apiOnly: false,
       unconfigured: false,
@@ -374,7 +374,7 @@ describe("electron/nativeAppServerClient.cjs — expanded RPC allowlist & API-on
 
 describe("electron/gitWorkspace.cjs — interactive stage, unstage, discard, branches, switch & commit", () => {
   it("performs full interactive Git workflow in a temporary repository (or mocked fallback)", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-git-interactive-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-git-interactive-"));
     try {
       if (!isGitAvailable()) {
         // Fallback mocked runner verification if git is absent from PATH
@@ -405,12 +405,12 @@ describe("electron/gitWorkspace.cjs — interactive stage, unstage, discard, bra
 
       runSync(["init", "-b", "main"]);
       runSync(["config", "core.autocrlf", "false"]);
-      runSync(["config", "user.email", "codey-test@example.com"]);
-      runSync(["config", "user.name", "CodeY Test"]);
+      runSync(["config", "user.email", "subwake-test@example.com"]);
+      runSync(["config", "user.name", "Subwake Test"]);
 
       // 1) Unborn HEAD: stage a file and verify gitUnstage falls back cleanly without commits
       const readmePath = path.join(tmp, "README.md");
-      fs.writeFileSync(readmePath, "# Hello CodeY\n", "utf8");
+      fs.writeFileSync(readmePath, "# Hello Subwake\n", "utf8");
 
       const stage1 = await gitStage(tmp, ["README.md"], false);
       assert.equal(stage1.ok, true);
@@ -458,7 +458,7 @@ describe("electron/gitWorkspace.cjs — interactive stage, unstage, discard, bra
       assert.equal((await gitDiscard(tmp, "README.md", false)).ok, true);
       assert.equal(
         fs.readFileSync(readmePath, "utf8").replace(/\r\n/g, "\n"),
-        "# Hello CodeY\n"
+        "# Hello Subwake\n"
       );
 
       // 4) Untracked file discard + security rejections
@@ -506,18 +506,18 @@ describe("electron/gitWorkspace.cjs — interactive stage, unstage, discard, bra
 });
 
 describe("electron/main.cjs & preload.cjs parity + Git + Config IPC contract check", () => {
-  it("computes deterministic UUIDv5 Windows Tray GUID matching apply-branding.py", () => {
+  it("computes deterministic UUIDv5 Windows Tray GUID for Subwake", () => {
     const mainSource = fs.readFileSync(
       path.join(appRoot, "electron", "main.cjs"),
       "utf8"
     );
 
-    // Independently verify UUIDv5(NAMESPACE_DNS, "codey.desktop.tray.rainbow")
+    // Independently verify UUIDv5(NAMESPACE_DNS, "subwake.desktop.tray.rainbow")
     const nsBytes = Buffer.from("6ba7b8109dad11d180b400c04fd430c8", "hex");
     const hash = crypto
       .createHash("sha1")
       .update(nsBytes)
-      .update("codey.desktop.tray.rainbow", "utf8")
+      .update("subwake.desktop.tray.rainbow", "utf8")
       .digest();
     hash[6] = (hash[6] & 0x0f) | 0x50;
     hash[8] = (hash[8] & 0x3f) | 0x80;
@@ -529,9 +529,9 @@ describe("electron/main.cjs & preload.cjs parity + Git + Config IPC contract che
       hex.slice(16, 20),
       hex.slice(20, 32),
     ].join("-");
-    assert.equal(expectedGuid, "6d00689c-f2ad-5c52-8c98-7015391d7de2");
+    assert.equal(expectedGuid, "ac4a661c-5c75-58e5-9159-572fe2f6c3ed");
 
-    assert.match(mainSource, /codey\.desktop\.tray\.rainbow/);
+    assert.match(mainSource, /subwake\.desktop\.tray\.rainbow/);
     assert.match(mainSource, /WINDOWS_TRAY_GUID/);
     assert.match(mainSource, /new Tray\(iconPath,\s*WINDOWS_TRAY_GUID\)/);
   });
@@ -543,15 +543,15 @@ describe("electron/main.cjs & preload.cjs parity + Git + Config IPC contract che
     );
 
     for (const channel of [
-      "codey:set-tray-status",
-      "codey:git-stage",
-      "codey:git-unstage",
-      "codey:git-discard",
-      "codey:git-branches",
-      "codey:git-switch-branch",
-      "codey:git-commit",
-      "codey:read-codex-config",
-      "codey:save-codex-config",
+      "subwake:set-tray-status",
+      "subwake:git-stage",
+      "subwake:git-unstage",
+      "subwake:git-discard",
+      "subwake:git-branches",
+      "subwake:git-switch-branch",
+      "subwake:git-commit",
+      "subwake:read-codex-config",
+      "subwake:save-codex-config",
     ]) {
       assert.ok(
         mainSource.includes(`"${channel}"`),
@@ -560,7 +560,7 @@ describe("electron/main.cjs & preload.cjs parity + Git + Config IPC contract che
     }
 
     assert.match(mainSource, /console-message/);
-    assert.match(mainSource, /codey-ui\.log/);
+    assert.match(mainSource, /subwake-ui\.log/);
     assert.match(mainSource, /MAX_UI_LOG_BYTES/);
     assert.match(mainSource, /watchChatgptLogin/);
     assert.match(mainSource, /MAX_CODEX_CONFIG_BYTES/);
@@ -568,7 +568,7 @@ describe("electron/main.cjs & preload.cjs parity + Git + Config IPC contract che
     assert.doesNotMatch(mainSource, /nativeAppServerClient\.start/);
   });
 
-  it("exposes all 9 new frozen bridge methods on window.codey in preload.cjs", () => {
+  it("exposes all 9 new frozen bridge methods on window.subwake in preload.cjs", () => {
     const preloadSource = fs.readFileSync(
       path.join(appRoot, "electron", "preload.cjs"),
       "utf8"

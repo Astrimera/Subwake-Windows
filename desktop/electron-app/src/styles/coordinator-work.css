@@ -937,6 +937,258 @@
   font-weight: 600;
 }
 
+/* Agent Credentials Vault & Bound Credential Chips */
+.cy-work-cred-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 12px;
+  padding: 9px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--brand-mint-border);
+  background: var(--brand-mint-dim);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.cy-work-cred-banner svg {
+  color: var(--brand-mint);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.cy-work-cred-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cy-work-cred-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--brand-mint-border);
+  background: var(--brand-mint-dim);
+  color: var(--brand-mint);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cy-work-cred-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cy-work-cred-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.cy-work-cred-fields {
+  display: grid;
+  gap: 4px;
+}
+
+.cy-work-cred-line {
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.cy-work-cred-secret-row {
+  margin: 2px 0 0;
+}
+
+.cy-work-cred-secret-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+  color: var(--fg-muted);
+  font-size: 11px;
+  font-weight: 550;
+}
+
+.cy-work-cred-secret-badge.is-protected {
+  border-color: var(--brand-mint-border);
+  background: var(--brand-mint-dim);
+  color: var(--brand-mint);
+}
+
+.cy-work-secret-input {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cy-work-secret-input input {
+  flex: 1;
+  min-width: 0;
+}
+
+.cy-work-clear-secret {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--fg-secondary);
+  cursor: pointer;
+}
+
+.cy-work-cred-picker {
+  display: grid;
+  gap: 8px;
+}
+
+.cy-work-cred-picker-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cy-work-cred-picker-list label {
+  gap: 5px;
+}
+
+.cy-work-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 4px 0 6px;
+}
+
+.cy-work-mini-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.cy-work-mini-badge.is-accent {
+  color: var(--accent);
+  border-color: color-mix(in oklab, var(--accent) 40%, var(--border-hairline));
+}
+
+.cy-work-mini-badge.is-mint {
+  color: var(--brand-mint);
+  border-color: color-mix(in oklab, var(--brand-mint) 40%, var(--border-hairline));
+}
+
+.cy-work-mini-badge.is-warn {
+  color: var(--warn, #e5a50a);
+  border-color: color-mix(in oklab, var(--warn, #e5a50a) 45%, var(--border-hairline));
+}
+
+.cy-work-recipes {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.cy-work-recipe-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  display: grid;
+  gap: 6px;
+}
+
+.cy-work-recipe-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.cy-work-im-section {
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  display: grid;
+  gap: 10px;
+}
+
+.cy-work-im-list {
+  display: grid;
+  gap: 8px;
+}
+
+.cy-work-im-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.cy-work-im-form {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cy-work-secret-box {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--accent);
+  background: var(--bg-surface);
+  display: grid;
+  gap: 4px;
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+.cy-work-history-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cy-work-inline-btn {
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.cy-work-inline-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cy-work-followups {
+  margin-top: 8px;
+}
+
+.cy-work-notice {
+  border-left: 3px solid var(--accent);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cy-work-panel,
   .cy-work-details > summary::before,

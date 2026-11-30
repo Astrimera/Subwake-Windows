@@ -10,7 +10,6 @@ node_modules
 # build
 dist/
 /dist-installer/
-/CodeY.exe
 /Subwake.exe
 /desktop/app/
 /desktop/profile/
@@ -20,7 +19,6 @@ dist/
 /desktop/branding-backup/
 /desktop/runtime/
 /desktop/coordinator-runtime/
-/desktop/CodeYBackend.exe
 bazel-*
 user.bazelrc
 build/
@@ -107,5 +105,5 @@ CHANGELOG.ignore.md
 __pycache__/
 *.pyc
 
-# CodeY local runtime data
+# Subwake local runtime data
 /desktop/runtime-connections/

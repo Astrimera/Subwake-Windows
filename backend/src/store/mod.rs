@@ -1,8 +1,10 @@
 mod agent_memory;
 mod approvals;
 mod chats;
+pub(crate) mod credentials;
 mod effects;
 mod events;
+pub(crate) mod findings;
 mod inputs;
 mod migrate;
 pub(crate) mod paging;
@@ -11,6 +13,8 @@ mod projects;
 mod recovery;
 #[cfg(test)]
 mod regressions;
+#[cfg(test)]
+mod simulation;
 mod requests;
 pub(crate) mod responsibilities;
 mod runs;
@@ -66,7 +70,7 @@ pub struct Store {
 impl Store {
     pub async fn open(root: PathBuf) -> Result<Self> {
         let options = SqliteConnectOptions::new()
-            .filename(root.join("codey.sqlite3"))
+            .filename(root.join("subwake.sqlite3"))
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -86,9 +90,6 @@ impl Store {
         .bind(now())
         .execute(&mut *tx)
         .await?;
-        sqlx::query("UPDATE chats SET title='顶层 Subwake' WHERE id='top' AND title='顶层 CodeY'")
-            .execute(&mut *tx)
-            .await?;
         crate::coordinator_profile::initialize(&mut tx, &root).await?;
         permissions::initialize(&mut tx).await?;
         tx.commit().await?;

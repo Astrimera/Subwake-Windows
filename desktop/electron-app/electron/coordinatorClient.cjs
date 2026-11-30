@@ -18,7 +18,7 @@ const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30000;
 const RUNTIME_HEALTH_CACHE_MS = 2500;
 
-// CodeY Rust v1 backend limits & timing
+// Subwake Rust v1 backend limits & timing
 const V1_LARGE_BODY_LIMIT = 24 * 1024 * 1024;
 const V1_DEFAULT_BODY_LIMIT = 2 * 1024 * 1024;
 const V1_BINARY_LIMIT = 20 * 1024 * 1024;
@@ -72,6 +72,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/tasks\/[^/]+\/continue$/, methods: new Set(["POST"]) },
   { pattern: /^\/tasks\/[^/]+\/follow-up$/, methods: new Set(["POST"]) },
   { pattern: /^\/tasks\/[^/]+\/review$/, methods: new Set(["POST"]) },
+  { pattern: /^\/tasks\/[^/]+\/findings$/, methods: new Set(["GET"]) },
 
   { pattern: /^\/approvals$/, methods: new Set(["GET"]) },
   { pattern: /^\/approvals\/[^/]+\/resolve$/, methods: new Set(["POST"]) },
@@ -101,16 +102,33 @@ const V1_ROUTE_RULES = [
 
   { pattern: /^\/model-preferences$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/responsibilities$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/responsibilities\/keep-alive$/, methods: new Set(["GET"]) },
   { pattern: /^\/responsibilities\/[^/]+$/, methods: new Set(["PUT"]) },
-  { pattern: /^\/responsibilities\/[^/]+\/(?:runs|notes|skill)$/, methods: new Set(["POST"]) },
+  { pattern: /^\/responsibilities\/[^/]+\/(?:runs|trial|webhook-secret|notes|skill)$/, methods: new Set(["POST"]) },
+  { pattern: /^\/responsibilities\/[^/]+\/runs\/[^/]+\/replay$/, methods: new Set(["POST"]) },
+  { pattern: /^\/wakeups$/, methods: new Set(["GET"]) },
+  { pattern: /^\/notices$/, methods: new Set(["GET"]) },
+  { pattern: /^\/notices\/[^/]+\/ack$/, methods: new Set(["POST"]) },
+  { pattern: /^\/im-channels$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/im-channels\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
+  { pattern: /^\/im-channels\/[^/]+\/test$/, methods: new Set(["POST"]) },
+  { pattern: /^\/acp-workers$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/acp-workers\/[^/]+$/, methods: new Set(["DELETE"]) },
+  { pattern: /^\/acp-workers\/[^/]+\/run$/, methods: new Set(["POST"]) },
   { pattern: /^\/work-memories$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/work-memories\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
+  { pattern: /^\/credentials$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/credentials\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
   { pattern: /^\/summary-settings$/, methods: new Set(["GET", "PUT"]) },
 
   { pattern: /^\/extensions$/, methods: new Set(["GET"]) },
   { pattern: /^\/extensions\/computer-use-ultra\/session$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/extensions\/computer-use-ultra\/windows$/, methods: new Set(["GET"]) },
   { pattern: /^\/extensions\/computer-use-ultra\/preview$/, methods: new Set(["POST"]) },
+  { pattern: /^\/extensions\/qq-bridge\/status$/, methods: new Set(["GET"]) },
+  { pattern: /^\/extensions\/qq-bridge\/config$/, methods: new Set(["PUT"]) },
+  { pattern: /^\/extensions\/qq-bridge\/control$/, methods: new Set(["POST"]) },
+  { pattern: /^\/extensions\/qq-bridge\/import$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/skills$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/skills\/import$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/skills\/[^/]+\/document$/, methods: new Set(["GET"]) },
@@ -147,6 +165,9 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/auth\/chatgpt\/import-codex$/, methods: new Set(["POST"]) },
   { pattern: /^\/auth\/chatgpt\/models\/sync$/, methods: new Set(["POST"]) },
   { pattern: /^\/auth\/chatgpt\/quota$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/auth\/chatgpt\/accounts\/[^/]+\/activate$/, methods: new Set(["POST"]) },
+  { pattern: /^\/auth\/chatgpt\/accounts\/[^/]+\/quota$/, methods: new Set(["POST"]) },
+  { pattern: /^\/auth\/chatgpt\/accounts\/[^/]+$/, methods: new Set(["DELETE"]) },
 
   { pattern: /^\/files\/[^/]+$/, methods: new Set(["GET"]) },
   { pattern: /^\/files\/[^/]+\/content$/, methods: new Set(["GET"]) },
@@ -200,13 +221,13 @@ let activeSseSession = null;
 
 function getCoordinatorDir() {
   return (
-    process.env.CODEY_COORDINATOR_DIR ||
+    process.env.SUBWAKE_COORDINATOR_DIR ||
     path.join(desktopRoot, "coordinator-runtime")
   );
 }
 
 function getRuntimeDir() {
-  return process.env.CODEY_RUNTIME_DIR || path.join(desktopRoot, "runtime");
+  return process.env.SUBWAKE_RUNTIME_DIR || path.join(desktopRoot, "runtime");
 }
 
 function getBodyLimit(pathname) {
@@ -230,7 +251,7 @@ function createAbortError() {
 
 function validateRoutePath(routePath) {
   if (typeof routePath !== "string" || routePath.length === 0) {
-    throw new Error("Invalid CodeY route path");
+    throw new Error("Invalid Subwake route path");
   }
   const qIdx = routePath.indexOf("?");
   const rawPathname = qIdx === -1 ? routePath : routePath.slice(0, qIdx);
@@ -239,11 +260,11 @@ function validateRoutePath(routePath) {
     rawPathname.startsWith("//") ||
     rawPathname.includes("\\")
   ) {
-    throw new Error("Invalid CodeY route path");
+    throw new Error("Invalid Subwake route path");
   }
   const parsed = new URL(routePath, "http://127.0.0.1");
   if (parsed.origin !== "http://127.0.0.1") {
-    throw new Error("Invalid CodeY route target");
+    throw new Error("Invalid Subwake route target");
   }
   return parsed;
 }
@@ -253,13 +274,13 @@ async function readConnection(directory) {
   const raw = await fs.promises.readFile(connectionPath, "utf8");
   const connection = JSON.parse(raw);
   if (!connection || typeof connection !== "object") {
-    throw new Error("Invalid CodeY connection file");
+    throw new Error("Invalid Subwake connection file");
   }
   if (connection.runtimeKind !== "rust") {
-    throw new Error("Unsupported CodeY runtime kind");
+    throw new Error("Unsupported Subwake runtime kind");
   }
   if (typeof connection.url !== "string" || connection.url.length === 0) {
-    throw new Error("Missing CodeY connection URL");
+    throw new Error("Missing Subwake connection URL");
   }
 
   const address = new URL(connection.url);
@@ -274,7 +295,7 @@ async function readConnection(directory) {
     address.username !== "" ||
     address.password !== ""
   ) {
-    throw new Error("Invalid CodeY coordinator address");
+    throw new Error("Invalid Subwake coordinator address");
   }
 
   return {
@@ -334,7 +355,7 @@ function sendHttpJson(endpoint, parsedRoute, body, options = {}) {
         response.on("data", (chunk) => {
           totalSize += chunk.length;
           if (totalSize > MAX_RESPONSE_BYTES) {
-            req.destroy(new Error("CodeY response is too large"));
+            req.destroy(new Error("Subwake response is too large"));
             return;
           }
           chunks.push(chunk);
@@ -364,7 +385,7 @@ function sendHttpJson(endpoint, parsedRoute, body, options = {}) {
                   : typeof parsed.error?.message === "string"
                     ? parsed.error.message
                     : null)) ||
-              `CodeY request failed (${statusCode})`;
+              `Subwake request failed (${statusCode})`;
             const err = new Error(message);
             err.statusCode = statusCode;
             if (parsed && typeof parsed === "object") {
@@ -389,7 +410,7 @@ function sendHttpJson(endpoint, parsedRoute, body, options = {}) {
     }
 
     req.on("timeout", () => {
-      req.destroy(new Error("CodeY coordinator timed out"));
+      req.destroy(new Error("Subwake coordinator timed out"));
     });
 
     req.on("error", (err) => {
@@ -454,7 +475,7 @@ async function requestBackend(routePath, payload, options = {}) {
   const body = payload === undefined ? undefined : JSON.stringify(payload);
   const limit = getBodyLimit(parsedRoute.pathname);
   if (body !== undefined && Buffer.byteLength(body, "utf8") > limit) {
-    throw new Error("CodeY request is too large");
+    throw new Error("Subwake request is too large");
   }
 
   if (requestId && pendingAborts.has(requestId)) {
@@ -521,7 +542,7 @@ function abortAllRequests() {
 }
 
 /* ============================================================================
- * CodeY Rust v1 Backend Transport, Process Lifecycle & SSE Client
+ * Subwake Rust v1 Backend Transport, Process Lifecycle & SSE Client
  * ========================================================================== */
 
 function delay(ms) {
@@ -556,7 +577,7 @@ function readInstallConfig() {
 }
 
 function getV1DataDir() {
-  const explicit = process.env.SUBWAKE_DATA_DIR || process.env.CODEY_DATA_DIR;
+  const explicit = process.env.SUBWAKE_DATA_DIR;
   if (typeof explicit === "string" && explicit.trim().length > 0) {
     return path.resolve(explicit.trim());
   }
@@ -575,26 +596,21 @@ function getV1DataDir() {
           process.env.XDG_DATA_HOME.trim().length > 0
         ? process.env.XDG_DATA_HOME.trim()
         : path.join(os.homedir(), ".local", "share");
-  const subwakeDir = path.join(baseDir, "Subwake", "backend-v1");
-  const legacyDir = path.join(baseDir, "CodeY", "backend-v1");
-  // Preserve existing local data seamlessly if CodeY/backend-v1 already exists on disk.
-  if (fs.existsSync(subwakeDir) || !fs.existsSync(legacyDir)) {
-    return subwakeDir;
-  }
-  return legacyDir;
+  return path.join(baseDir, "Subwake", "backend-v1");
 }
 
 function resolveBackendBinary() {
   const isWin = process.platform === "win32";
   const binNames = isWin
-    ? ["codey-backend.exe"]
-    : ["codey-backend", "codey-backend.exe"];
+    ? ["subwake-backend.exe"]
+    : ["subwake-backend", "subwake-backend.exe"];
   const candidates = [];
 
-  for (const envVar of [process.env.SUBWAKE_BACKEND_EXE, process.env.CODEY_BACKEND_EXE]) {
-    if (typeof envVar === "string" && envVar.trim().length > 0) {
-      candidates.push(path.resolve(envVar.trim()));
-    }
+  if (
+    typeof process.env.SUBWAKE_BACKEND_EXE === "string" &&
+    process.env.SUBWAKE_BACKEND_EXE.trim().length > 0
+  ) {
+    candidates.push(path.resolve(process.env.SUBWAKE_BACKEND_EXE.trim()));
   }
 
   const execDir = process.execPath ? path.dirname(process.execPath) : "";
@@ -632,20 +648,20 @@ async function readV1Connection(dataDir) {
   const connection = JSON.parse(raw);
 
   if (!connection || typeof connection !== "object" || Array.isArray(connection)) {
-    throw new Error("Invalid CodeY v1 connection file");
+    throw new Error("Invalid Subwake v1 connection file");
   }
   if (connection.api_version !== 1) {
-    throw new Error("Unsupported CodeY backend API version");
+    throw new Error("Unsupported Subwake backend API version");
   }
   if (typeof connection.base_url !== "string" || connection.base_url.length === 0) {
-    throw new Error("Missing CodeY v1 base_url");
+    throw new Error("Missing Subwake v1 base_url");
   }
 
   let parsed;
   try {
     parsed = new URL(connection.base_url);
   } catch {
-    throw new Error("Invalid CodeY v1 base_url");
+    throw new Error("Invalid Subwake v1 base_url");
   }
 
   const port = Number(parsed.port);
@@ -662,14 +678,14 @@ async function readV1Connection(dataDir) {
     parsed.hash !== "" ||
     basePath !== "/api/v1"
   ) {
-    throw new Error("Invalid CodeY v1 backend address");
+    throw new Error("Invalid Subwake v1 backend address");
   }
 
   if (typeof connection.token !== "string" || connection.token.trim().length === 0) {
-    throw new Error("Missing CodeY v1 bearer token");
+    throw new Error("Missing Subwake v1 bearer token");
   }
   if (!Number.isInteger(connection.pid) || connection.pid <= 0) {
-    throw new Error("Invalid CodeY v1 backend pid");
+    throw new Error("Invalid Subwake v1 backend pid");
   }
 
   return {
@@ -687,7 +703,7 @@ function validateV1Route(method, routePath) {
   const normalizedMethod =
     typeof method === "string" ? method.trim().toUpperCase() : "";
   if (!ALLOWED_V1_METHODS.has(normalizedMethod)) {
-    throw new Error(`Unsupported CodeY v1 HTTP method: ${method}`);
+    throw new Error(`Unsupported Subwake v1 HTTP method: ${method}`);
   }
   if (
     typeof routePath !== "string" ||
@@ -695,7 +711,7 @@ function validateV1Route(method, routePath) {
     routePath.includes("\0") ||
     /[\r\n]/.test(routePath)
   ) {
-    throw new Error("Invalid CodeY v1 route path");
+    throw new Error("Invalid Subwake v1 route path");
   }
 
   const qIdx = routePath.indexOf("?");
@@ -706,19 +722,19 @@ function validateV1Route(method, routePath) {
     rawPathname.includes("\\") ||
     rawPathname.includes("#")
   ) {
-    throw new Error("Invalid CodeY v1 route path");
+    throw new Error("Invalid Subwake v1 route path");
   }
 
   const rawSegments = rawPathname.split("/").slice(1);
   for (const segment of rawSegments) {
     if (segment === "." || segment === "..") {
-      throw new Error("Path traversal is not allowed in CodeY v1 routes");
+      throw new Error("Path traversal is not allowed in Subwake v1 routes");
     }
     let decoded;
     try {
       decoded = decodeURIComponent(segment);
     } catch {
-      throw new Error("Malformed percent-encoding in CodeY v1 route");
+      throw new Error("Malformed percent-encoding in Subwake v1 route");
     }
     if (
       decoded === "." ||
@@ -727,7 +743,7 @@ function validateV1Route(method, routePath) {
       decoded.includes("\\") ||
       decoded.includes("\0")
     ) {
-      throw new Error("Path traversal is not allowed in CodeY v1 routes");
+      throw new Error("Path traversal is not allowed in Subwake v1 routes");
     }
   }
 
@@ -735,20 +751,20 @@ function validateV1Route(method, routePath) {
   try {
     parsed = new URL(routePath, "http://127.0.0.1");
   } catch {
-    throw new Error("Invalid CodeY v1 route URL");
+    throw new Error("Invalid Subwake v1 route URL");
   }
   if (parsed.origin !== "http://127.0.0.1" || parsed.hash !== "") {
-    throw new Error("Invalid CodeY v1 route target");
+    throw new Error("Invalid Subwake v1 route target");
   }
 
   const pathname = parsed.pathname;
   const matchedRule = V1_ROUTE_RULES.find((rule) => rule.pattern.test(pathname));
   if (!matchedRule) {
-    throw new Error(`Unsupported CodeY v1 route: ${pathname}`);
+    throw new Error(`Unsupported Subwake v1 route: ${pathname}`);
   }
   if (!matchedRule.methods.has(normalizedMethod)) {
     throw new Error(
-      `Method ${normalizedMethod} is not allowed on CodeY v1 route ${pathname}`
+      `Method ${normalizedMethod} is not allowed on Subwake v1 route ${pathname}`
     );
   }
 
@@ -787,7 +803,7 @@ function extractV1Error(statusCode, rawText) {
     (errorObj && typeof errorObj.message === "string" && errorObj.message) ||
     (parsed && typeof parsed === "object" && typeof parsed.error === "string" && parsed.error) ||
     http.STATUS_CODES[statusCode] ||
-    `CodeY v1 request failed (${statusCode})`;
+    `Subwake v1 request failed (${statusCode})`;
   const code =
     (errorObj && typeof errorObj.code === "string" && errorObj.code) ||
     (parsed && typeof parsed === "object" && typeof parsed.code === "string" && parsed.code) ||
@@ -837,7 +853,7 @@ function sendV1HttpJson(endpoint, method, fullPath, body, options = {}) {
       fn(value);
     };
 
-    // CRITICAL: NEVER include an Origin header! codey-backend rejects requests with Origin.
+    // CRITICAL: NEVER include an Origin header! subwake-backend rejects requests with Origin.
     const headers = {
       Authorization: "Bearer " + endpoint.token,
       Accept: "application/json",
@@ -863,7 +879,7 @@ function sendV1HttpJson(endpoint, method, fullPath, body, options = {}) {
         response.on("data", (chunk) => {
           totalSize += chunk.length;
           if (totalSize > MAX_RESPONSE_BYTES) {
-            req.destroy(new Error("CodeY v1 response is too large"));
+            req.destroy(new Error("Subwake v1 response is too large"));
             return;
           }
           chunks.push(chunk);
@@ -902,7 +918,7 @@ function sendV1HttpJson(endpoint, method, fullPath, body, options = {}) {
     }
 
     req.on("timeout", () => {
-      req.destroy(new Error("CodeY v1 backend request timed out"));
+      req.destroy(new Error("Subwake v1 backend request timed out"));
     });
 
     req.on("error", (err) => {
@@ -927,7 +943,7 @@ async function v1Request(method, routePath, payload, options = {}) {
   const body = payload === undefined ? undefined : JSON.stringify(payload);
   const limit = getV1BodyLimit(pathname);
   if (body !== undefined && Buffer.byteLength(body, "utf8") > limit) {
-    throw new Error("CodeY v1 request body exceeds maximum allowed size");
+    throw new Error("Subwake v1 request body exceeds maximum allowed size");
   }
 
   const endpoint = await resolveV1Endpoint(options);
@@ -1026,7 +1042,7 @@ function sendV1HttpBinary(endpoint, fullPath, options = {}) {
         response.on("data", (chunk) => {
           totalSize += chunk.length;
           if (totalSize > V1_BINARY_LIMIT) {
-            req.destroy(new Error("CodeY v1 binary file exceeds 20 MiB limit"));
+            req.destroy(new Error("Subwake v1 binary file exceeds 20 MiB limit"));
             return;
           }
           chunks.push(chunk);
@@ -1061,7 +1077,7 @@ function sendV1HttpBinary(endpoint, fullPath, options = {}) {
     }
 
     req.on("timeout", () => {
-      req.destroy(new Error("CodeY v1 binary request timed out"));
+      req.destroy(new Error("Subwake v1 binary request timed out"));
     });
 
     req.on("error", (err) => {
@@ -1126,7 +1142,7 @@ async function checkV1Health(endpoint, timeout = 1500) {
     health.status !== "ready" ||
     health.api_version !== 1
   ) {
-    throw new Error("CodeY v1 backend is not ready");
+    throw new Error("Subwake v1 backend is not ready");
   }
   return health;
 }
@@ -1407,7 +1423,7 @@ async function connectSseSession(session) {
     }, timeoutMs);
     deadline.unref();
   };
-  const watchIdle = () => watch(V1_SSE_IDLE_TIMEOUT_MS, "CodeY event stream idle timeout");
+  const watchIdle = () => watch(V1_SSE_IDLE_TIMEOUT_MS, "Subwake event stream idle timeout");
 
   const req = http.request(
     {
@@ -1445,7 +1461,7 @@ async function connectSseSession(session) {
         watchIdle();
         const items = parseSseChunk(parserState, chunk);
         for (const item of items) {
-          if (item.event === "codey") {
+          if (item.event === "subwake") {
             let parsed;
             try {
               parsed = JSON.parse(item.data);
@@ -1473,8 +1489,8 @@ async function connectSseSession(session) {
                 }
               }
             }
-          } else if (item.event === "codey_error") {
-            let errMsg = "CodeY event stream error";
+          } else if (item.event === "subwake_error") {
+            let errMsg = "Subwake event stream error";
             try {
               const errObj = JSON.parse(item.data);
               if (errObj && typeof errObj.error === "string") {
@@ -1497,7 +1513,7 @@ async function connectSseSession(session) {
   session.req = req;
   req.on("error", (err) => finishRequest(err.message));
   req.on("close", () => finishRequest());
-  watch(V1_SSE_HEADERS_TIMEOUT_MS, "CodeY event stream timed out waiting for response headers");
+  watch(V1_SSE_HEADERS_TIMEOUT_MS, "Subwake event stream timed out waiting for response headers");
   req.end();
 }
 
@@ -1634,7 +1650,7 @@ async function ensureBackendInternal() {
     cachedV1Capabilities = null;
   }
 
-  // 2. Locate codey-backend binary
+  // 2. Locate subwake-backend binary
   if (v1ShuttingDown) return { ok: false, status: "shutting_down" };
   const backendBin = resolveBackendBinary();
   if (!backendBin) {
@@ -1642,7 +1658,7 @@ async function ensureBackendInternal() {
       ok: false,
       status: "missing_binary",
       error:
-        "Cannot locate codey-backend executable (checked CODEY_BACKEND_EXE, backend/target/release, desktop/, backend/target/debug).",
+        "Cannot locate subwake-backend executable (checked SUBWAKE_BACKEND_EXE, backend/target/release, desktop/, backend/target/debug).",
     };
   }
 
@@ -1662,7 +1678,6 @@ async function ensureBackendInternal() {
   const spawnEnv = {
     ...process.env,
     SUBWAKE_DATA_DIR: dataDir,
-    CODEY_DATA_DIR: dataDir,
   };
   if (
     !spawnEnv.SUBWAKE_COORDINATOR_NAME &&
@@ -1742,7 +1757,7 @@ async function ensureBackendInternal() {
     return {
       ok: false,
       status: "spawn_error",
-      error: `Failed to spawn codey-backend: ${err instanceof Error ? err.message : String(err)}`,
+      error: `Failed to spawn subwake-backend: ${err instanceof Error ? err.message : String(err)}`,
     };
   } finally {
     if (logFd !== null) {
@@ -1772,7 +1787,7 @@ async function ensureBackendInternal() {
           emitSseStatus(activeSseSession, {
             state: "reconnecting",
             cursor: activeSseSession.cursor,
-            error: "CodeY backend exited unexpectedly; restarting",
+            error: "Subwake backend exited unexpectedly; restarting",
           });
         }
         scheduleV1AutoRestart();
@@ -1791,7 +1806,7 @@ async function ensureBackendInternal() {
       return {
         ok: false,
         status: "spawn_error",
-        error: `Failed to spawn codey-backend: ${childState.spawnError.message}`,
+        error: `Failed to spawn subwake-backend: ${childState.spawnError.message}`,
       };
     }
 
@@ -1837,7 +1852,7 @@ async function ensureBackendInternal() {
         return {
           ok: false,
           status: "exited",
-          error: `CodeY v1 backend terminated early (${detail}). Check ${logPath}`,
+          error: `Subwake v1 backend terminated early (${detail}). Check ${logPath}`,
         };
       }
     }
@@ -1848,7 +1863,7 @@ async function ensureBackendInternal() {
   return {
     ok: false,
     status: "timeout",
-    error: `CodeY v1 backend did not become healthy within 25s. Check ${logPath}`,
+    error: `Subwake v1 backend did not become healthy within 25s. Check ${logPath}`,
   };
 }
 
@@ -1862,7 +1877,7 @@ function ensureBackend() {
   return inFlightEnsure;
 }
 
-async function shutdownBackend({ preserveResponsibilities = false, cancelAgents = false } = {}) {
+async function shutdownBackend({ preserveResponsibilities = false, cancelAgents = false, forUpdate = false } = {}) {
   v1ShuttingDown = true;
   clearV1RestartTimer();
   if (inFlightEnsure) await inFlightEnsure.catch(() => {});
@@ -1871,9 +1886,27 @@ async function shutdownBackend({ preserveResponsibilities = false, cancelAgents 
   try {
     const dataDir = getV1DataDir();
     const endpoint = await readV1Connection(dataDir).catch((error) => {
-      if (cancelAgents && error.code !== "ENOENT") throw error;
+      if ((cancelAgents || forUpdate) && error.code !== "ENOENT") throw error;
       return cachedV1Endpoint;
     });
+    if (forUpdate) {
+      if (endpoint) {
+        try {
+          await sendV1HttpJson(endpoint, "POST", endpoint.basePath + "/admin/shutdown-for-update", undefined, { timeout: 10000 });
+        } catch (error) {
+          // A disconnected service cannot be assumed exited until its PID has gone.
+          if (!["ECONNREFUSED", "ECONNRESET"].includes(error.code)) throw error;
+        }
+        await waitForBackendExit(endpoint.pid);
+      } else if (v1Child?.pid) {
+        throw new Error("Subwake backend connection is not ready for updating");
+      }
+      v1StartedReady = false;
+      cachedV1Endpoint = null;
+      cachedV1Capabilities = null;
+      stopEventStream();
+      return;
+    }
     if (cancelAgents) {
       await requestAgentQuit(dataDir, endpoint, sendV1HttpJson);
       quitPid = endpoint?.pid ?? v1Child?.pid;
@@ -1903,7 +1936,7 @@ async function shutdownBackend({ preserveResponsibilities = false, cancelAgents 
       ).catch(() => {});
     }
   } catch (error) {
-    if (cancelAgents) {
+    if (cancelAgents || forUpdate) {
       v1ShuttingDown = false;
       throw error;
     }

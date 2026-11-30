@@ -14,15 +14,14 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Markup;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
-using System.Windows.Shapes;
 using Microsoft.Win32;
 using WinForms = System.Windows.Forms;
 
 internal sealed class InstallOptions
 {
     public string CoordinatorName;
+    public string Language;
     public string InstallDir;
     public string DataDir;
     public bool CreateDesktopShortcut;
@@ -33,12 +32,15 @@ internal sealed class InstallOptions
     public string ExternalPayloadPath;
     public string LogFilePath;
     public string PreviewSnapshotDir;
+    public int UpdateDesktopPid;
+    public string UpdateVersion;
+    public string UpdateReadyPath;
 }
 
 internal static class SubwakeSetupProgram
 {
     internal const string AppName = "Subwake";
-    internal const string AppVersion = "0.4.0";
+    internal static readonly string AppVersion = ReadReleaseVersion();
     internal const string PayloadMagic = "SUBWAKEP";
     internal const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Subwake";
     internal const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -48,9 +50,20 @@ internal static class SubwakeSetupProgram
         get { return Assembly.GetExecutingAssembly().Location; }
     }
 
+    private static string ReadReleaseVersion()
+    {
+        using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("Subwake.ReleaseVersion"))
+        {
+            if (stream == null) return "0.4.0";
+            using (var reader = new StreamReader(stream)) return reader.ReadToEnd().Trim();
+        }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
+        SubwakeI18n.SetLanguage(SubwakeI18n.DetectSystemLanguage());
+
         InstallOptions cli;
         string parseError;
         if (!TryParseArgs(args, out cli, out parseError))
@@ -58,9 +71,20 @@ internal static class SubwakeSetupProgram
             WriteError(cli, parseError);
             if (cli == null || !cli.Silent)
             {
-                MessageBox.Show(parseError, "Subwake 安装程序", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(parseError, SubwakeI18n.T("WindowTitle"), MessageBoxButton.OK, MessageBoxImage.Error);
             }
             return 2;
+        }
+
+        SubwakeI18n.SetLanguage(cli.Language);
+        cli.Language = SubwakeI18n.CurrentCode;
+
+        if (cli.UpdateDesktopPid > 0)
+        {
+            return SubwakeUpdate.Apply(cli, delegate(int pct, string msg)
+            {
+                AppendLog(cli.LogFilePath, string.Format("[{0,3}%] {1}", pct, msg));
+            });
         }
 
         if (cli.Silent)
@@ -69,7 +93,7 @@ internal static class SubwakeSetupProgram
             string nameErr;
             if (!ValidateCoordinatorName(cli.CoordinatorName, out cleanedName, out nameErr))
             {
-                string msg = "静默安装必须通过 --coordinator-name 指定有效的总控自定义名称：" + nameErr;
+                string msg = SubwakeI18n.F("ErrSilentNeedNameFmt", nameErr);
                 WriteError(cli, msg);
                 return 2;
             }
@@ -88,7 +112,7 @@ internal static class SubwakeSetupProgram
             }
             catch (Exception ex)
             {
-                WriteError(cli, "安装失败: " + ex.Message);
+                WriteError(cli, SubwakeI18n.F("ErrInstallFailedLogFmt", ex.Message));
                 return 1;
             }
         }
@@ -117,15 +141,8 @@ internal static class SubwakeSetupProgram
     internal static string DefaultDataDir(out bool detectedLegacyData)
     {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string modern = System.IO.Path.Combine(local, "Subwake", "backend-v1");
-        string legacy = System.IO.Path.Combine(local, "CodeY", "backend-v1");
-        if (!Directory.Exists(modern) && Directory.Exists(legacy))
-        {
-            detectedLegacyData = true;
-            return legacy;
-        }
         detectedLegacyData = false;
-        return modern;
+        return System.IO.Path.Combine(local, "Subwake", "backend-v1");
     }
 
     internal static int CountCodePoints(string text)
@@ -148,12 +165,12 @@ internal static class SubwakeSetupProgram
         cleaned = raw == null ? "" : raw.Trim();
         if (cleaned.Length == 0)
         {
-            error = "请输入总控自定义名称（必填）";
+            error = SubwakeI18n.T("ErrNameEmpty");
             return false;
         }
         if (CountCodePoints(cleaned) > 32)
         {
-            error = "总控名称不能超过 32 个字符";
+            error = SubwakeI18n.T("ErrNameTooLong");
             return false;
         }
         for (int i = 0; i < cleaned.Length; i++)
@@ -161,7 +178,7 @@ internal static class SubwakeSetupProgram
             char c = cleaned[i];
             if (c < 32 || c == 127 || char.IsControl(c))
             {
-                error = "总控名称不能包含换行符或控制字符";
+                error = SubwakeI18n.T("ErrNameControlChar");
                 return false;
             }
         }
@@ -181,6 +198,7 @@ internal static class SubwakeSetupProgram
         opts = new InstallOptions
         {
             CoordinatorName = "",
+            Language = SubwakeI18n.DetectSystemLanguage(),
             InstallDir = DefaultInstallDir(),
             DataDir = DefaultDataDir(out unusedLegacy),
             CreateDesktopShortcut = true,
@@ -195,6 +213,32 @@ internal static class SubwakeSetupProgram
         error = "";
         if (args == null) return true;
 
+        // Pre-scan explicit --lang so parse errors also match the requested locale.
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i] ?? "";
+            string lower = a.ToLowerInvariant();
+            string langCandidate = null;
+            if ((lower == "--lang" || lower == "--language") && i + 1 < args.Length)
+            {
+                langCandidate = args[i + 1];
+            }
+            else if (lower.StartsWith("--lang="))
+            {
+                langCandidate = a.Substring("--lang=".Length);
+            }
+            else if (lower.StartsWith("--language="))
+            {
+                langCandidate = a.Substring("--language=".Length);
+            }
+            string normalized;
+            if (langCandidate != null && SubwakeI18n.TryNormalizeLanguage(langCandidate, out normalized))
+            {
+                SubwakeI18n.SetLanguage(normalized);
+                opts.Language = normalized;
+            }
+        }
+
         for (int i = 0; i < args.Length; i++)
         {
             string a = args[i] ?? "";
@@ -202,6 +246,48 @@ internal static class SubwakeSetupProgram
             if (lower == "--silent" || lower == "/s" || lower == "-s")
             {
                 opts.Silent = true;
+            }
+            else if (lower == "--apply-update")
+            {
+                if (i + 1 >= args.Length || !int.TryParse(args[++i], out opts.UpdateDesktopPid)
+                    || opts.UpdateDesktopPid <= 0)
+                {
+                    error = SubwakeI18n.T("ErrArgMissingPid");
+                    return false;
+                }
+            }
+            else if (lower == "--update-version" || lower == "--update-ready")
+            {
+                if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", a); return false; }
+                if (lower == "--update-version") opts.UpdateVersion = args[++i];
+                else opts.UpdateReadyPath = args[++i];
+            }
+            else if (lower == "--lang" || lower == "--language")
+            {
+                if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", a); return false; }
+                string rawLang = args[++i];
+                string normalized;
+                if (!SubwakeI18n.TryNormalizeLanguage(rawLang, out normalized))
+                {
+                    error = SubwakeI18n.F("ErrArgInvalidLangFmt", rawLang);
+                    return false;
+                }
+                opts.Language = normalized;
+                SubwakeI18n.SetLanguage(normalized);
+            }
+            else if (lower.StartsWith("--lang=") || lower.StartsWith("--language="))
+            {
+                string rawLang = lower.StartsWith("--lang=")
+                    ? a.Substring("--lang=".Length)
+                    : a.Substring("--language=".Length);
+                string normalized;
+                if (!SubwakeI18n.TryNormalizeLanguage(rawLang, out normalized))
+                {
+                    error = SubwakeI18n.F("ErrArgInvalidLangFmt", rawLang);
+                    return false;
+                }
+                opts.Language = normalized;
+                SubwakeI18n.SetLanguage(normalized);
             }
             else if (lower == "--no-shortcuts")
             {
@@ -226,7 +312,7 @@ internal static class SubwakeSetupProgram
             }
             else if (lower == "--coordinator-name" || lower == "--name")
             {
-                if (i + 1 >= args.Length) { error = "缺少 --coordinator-name 参数值"; return false; }
+                if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", "--coordinator-name"); return false; }
                 opts.CoordinatorName = args[++i];
             }
             else if (lower.StartsWith("--coordinator-name="))
@@ -235,7 +321,7 @@ internal static class SubwakeSetupProgram
             }
             else if (lower == "--install-dir" || lower == "--dir")
             {
-                if (i + 1 >= args.Length) { error = "缺少 --install-dir 参数值"; return false; }
+                if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", "--install-dir"); return false; }
                 opts.InstallDir = args[++i];
             }
             else if (lower.StartsWith("--install-dir="))
@@ -244,7 +330,7 @@ internal static class SubwakeSetupProgram
             }
             else if (lower == "--data-dir")
             {
-                if (i + 1 >= args.Length) { error = "缺少 --data-dir 参数值"; return false; }
+                if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", "--data-dir"); return false; }
                 opts.DataDir = args[++i];
             }
             else if (lower.StartsWith("--data-dir="))
@@ -253,22 +339,34 @@ internal static class SubwakeSetupProgram
             }
             else if (lower == "--payload")
             {
-                if (i + 1 >= args.Length) { error = "缺少 --payload 参数值"; return false; }
+                if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", "--payload"); return false; }
                 opts.ExternalPayloadPath = args[++i];
+            }
+            else if (lower.StartsWith("--payload="))
+            {
+                opts.ExternalPayloadPath = a.Substring("--payload=".Length);
             }
             else if (lower == "--log")
             {
-                if (i + 1 >= args.Length) { error = "缺少 --log 参数值"; return false; }
+                if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", "--log"); return false; }
                 opts.LogFilePath = args[++i];
+            }
+            else if (lower.StartsWith("--log="))
+            {
+                opts.LogFilePath = a.Substring("--log=".Length);
             }
             else if (lower == "--preview-snapshots")
             {
-                if (i + 1 >= args.Length) { error = "缺少 --preview-snapshots 参数值"; return false; }
+                if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", "--preview-snapshots"); return false; }
                 opts.PreviewSnapshotDir = args[++i];
+            }
+            else if (lower.StartsWith("--preview-snapshots="))
+            {
+                opts.PreviewSnapshotDir = a.Substring("--preview-snapshots=".Length);
             }
             else
             {
-                error = "未知参数: " + a;
+                error = SubwakeI18n.F("ErrArgUnknownFmt", a);
                 return false;
             }
         }
@@ -303,6 +401,12 @@ internal static class InstallEngine
     {
         if (progress == null) progress = delegate { };
 
+        if (!string.IsNullOrWhiteSpace(opts.Language))
+        {
+            SubwakeI18n.SetLanguage(opts.Language);
+        }
+        opts.Language = SubwakeI18n.CurrentCode;
+
         string cleanedName;
         string nameErr;
         if (!SubwakeSetupProgram.ValidateCoordinatorName(opts.CoordinatorName, out cleanedName, out nameErr))
@@ -313,11 +417,11 @@ internal static class InstallEngine
 
         if (string.IsNullOrWhiteSpace(opts.InstallDir))
         {
-            throw new InvalidOperationException("安装目录不能为空。");
+            throw new InvalidOperationException(SubwakeI18n.T("ErrInstallDirEmpty"));
         }
         if (string.IsNullOrWhiteSpace(opts.DataDir))
         {
-            throw new InvalidOperationException("数据目录不能为空。");
+            throw new InvalidOperationException(SubwakeI18n.T("ErrDataDirEmpty"));
         }
 
         string installDir = System.IO.Path.GetFullPath(opts.InstallDir.Trim());
@@ -325,7 +429,7 @@ internal static class InstallEngine
         opts.InstallDir = installDir;
         opts.DataDir = dataDir;
 
-        progress(3, "校验总控名称「" + cleanedName + "」与目标路径");
+        progress(4, SubwakeI18n.T("StagePrepareEnv"));
         StopProcessesInInstallDir(installDir, dataDir, progress);
 
         Directory.CreateDirectory(installDir);
@@ -338,28 +442,28 @@ internal static class InstallEngine
             if (!string.IsNullOrEmpty(opts.ExternalPayloadPath) && File.Exists(opts.ExternalPayloadPath))
             {
                 tempZipPath = opts.ExternalPayloadPath;
-                progress(12, "读取外部安装包载荷");
+                progress(12, SubwakeI18n.T("StageReadPayload"));
             }
             else
             {
-                progress(6, "解析内嵌安装载荷");
+                progress(8, SubwakeI18n.T("StageVerifyPayload"));
                 tempZipPath = ExtractEmbeddedPayloadToTemp(SubwakeSetupProgram.ExecutablePath, progress);
                 deleteTempZip = true;
             }
 
             long totalExtractedBytes = ExtractZipSafely(tempZipPath, installDir, progress);
 
-            progress(90, "写入总控身份配置与本地目录映射");
+            progress(90, SubwakeI18n.F("StageWriteConfigFmt", cleanedName));
             long configuredAt = SubwakeSetupProgram.CurrentUnixMilliseconds();
-            WriteInstallAndCoordinatorConfigs(installDir, dataDir, cleanedName, configuredAt);
+            WriteInstallAndCoordinatorConfigs(installDir, dataDir, cleanedName, opts.Language, configuredAt);
             TrySyncRunningBackendProfile(dataDir, cleanedName);
 
-            progress(95, "配置桌面快捷方式与系统卸载项");
+            progress(96, SubwakeI18n.T("StageCreateShortcuts"));
             CreateShortcuts(opts, installDir, cleanedName);
             ApplyStartupPreference(opts, installDir);
             RegisterWindowsUninstaller(installDir, cleanedName, totalExtractedBytes);
 
-            progress(100, "安装完成，全局总控已命名为「" + cleanedName + "」");
+            progress(100, SubwakeI18n.T("StageComplete"));
         }
         finally
         {
@@ -370,13 +474,13 @@ internal static class InstallEngine
         }
     }
 
-    private static string ExtractEmbeddedPayloadToTemp(string exePath, Action<int, string> progress)
+    internal static string ExtractEmbeddedPayloadToTemp(string exePath, Action<int, string> progress)
     {
         using (FileStream fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             if (fs.Length < 16)
             {
-                throw new InvalidDataException("安装包文件不完整（缺少载荷尾标）。");
+                throw new InvalidDataException(SubwakeI18n.T("ErrPayloadTruncated"));
             }
             fs.Seek(-16, SeekOrigin.End);
             byte[] trailer = new byte[16];
@@ -384,12 +488,12 @@ internal static class InstallEngine
             string magic = Encoding.ASCII.GetString(trailer, 8, 8);
             if (magic != SubwakeSetupProgram.PayloadMagic)
             {
-                throw new InvalidDataException("安装包载荷校验失败（未找到有效的 SUBWAKEP 打包数据）。请通过 build-installer.ps1 重新构建。");
+                throw new InvalidDataException(SubwakeI18n.T("ErrPayloadInvalidMagic"));
             }
             long payloadLength = BitConverter.ToInt64(trailer, 0);
             if (payloadLength <= 0 || payloadLength > fs.Length - 16)
             {
-                throw new InvalidDataException("安装包载荷长度异常，文件可能已损坏。");
+                throw new InvalidDataException(SubwakeI18n.T("ErrPayloadInvalidLength"));
             }
 
             long payloadStart = fs.Length - 16 - payloadLength;
@@ -405,12 +509,12 @@ internal static class InstallEngine
                 {
                     int toRead = (int)Math.Min(buffer.Length, remaining);
                     int n = fs.Read(buffer, 0, toRead);
-                    if (n <= 0) throw new EndOfStreamException("读取内嵌载荷时提前到达文件末尾。");
+                    if (n <= 0) throw new EndOfStreamException(SubwakeI18n.T("ErrPayloadEof"));
                     outStream.Write(buffer, 0, n);
                     remaining -= n;
                     copied += n;
-                    int pct = 6 + (int)((copied * 12) / Math.Max(1, payloadLength));
-                    progress(Math.Min(18, pct), "准备运行环境安装包...");
+                    int pct = 8 + (int)((copied * 12) / Math.Max(1, payloadLength));
+                    progress(Math.Min(20, pct), SubwakeI18n.T("StagePrepareComponents"));
                 }
             }
             return tempZip;
@@ -423,12 +527,12 @@ internal static class InstallEngine
         while (total < count)
         {
             int n = stream.Read(buffer, offset + total, count - total);
-            if (n <= 0) throw new EndOfStreamException("无法读取完整的安装包尾标。");
+            if (n <= 0) throw new EndOfStreamException(SubwakeI18n.T("ErrPayloadTrailerEof"));
             total += n;
         }
     }
 
-    private static long ExtractZipSafely(string zipPath, string installDir, Action<int, string> progress)
+    internal static long ExtractZipSafely(string zipPath, string installDir, Action<int, string> progress)
     {
         string normalizedRoot = System.IO.Path.GetFullPath(installDir);
         if (!normalizedRoot.EndsWith(System.IO.Path.DirectorySeparatorChar.ToString()))
@@ -454,7 +558,7 @@ internal static class InstallEngine
                 string destPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(normalizedRoot, relative));
                 if (!destPath.StartsWith(normalizedRoot, StringComparison.OrdinalIgnoreCase))
                 {
-                    throw new InvalidDataException("检测到非法压缩包路径: " + entry.FullName);
+                    throw new InvalidDataException(SubwakeI18n.F("ErrZipPathTraversalFmt", entry.FullName));
                 }
 
                 if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\") || string.IsNullOrEmpty(entry.Name))
@@ -475,8 +579,11 @@ internal static class InstallEngine
 
                 if (index == totalEntries || index % 6 == 0)
                 {
-                    int pct = 18 + (int)((index * 70L) / totalEntries);
-                    progress(Math.Min(88, pct), "释放文件: " + entry.FullName);
+                    int pct = 20 + (int)((index * 68L) / totalEntries);
+                    string stageText = pct < 55
+                        ? SubwakeI18n.T("StageExtractRuntime")
+                        : SubwakeI18n.T("StageConfigureCore");
+                    progress(Math.Min(88, pct), stageText);
                 }
             }
         }
@@ -487,6 +594,7 @@ internal static class InstallEngine
         string installDir,
         string dataDir,
         string coordinatorName,
+        string languageCode,
         long configuredAt)
     {
         var serializer = new JavaScriptSerializer();
@@ -496,6 +604,7 @@ internal static class InstallEngine
         {
             { "app", SubwakeSetupProgram.AppName },
             { "version", SubwakeSetupProgram.AppVersion },
+            { "language", languageCode },
             { "coordinator_name", coordinatorName },
             { "name", coordinatorName },
             { "configured_at", configuredAt },
@@ -584,7 +693,7 @@ internal static class InstallEngine
                     string token = map.ContainsKey("token") ? map["token"] as string : null;
                     if (pid > 0 && IsProcessInsideDir(pid, normalized) && !string.IsNullOrEmpty(baseUrl) && !string.IsNullOrEmpty(token))
                     {
-                        progress(4, "优雅关闭当前运行中的 Subwake 后台");
+                        progress(5, SubwakeI18n.T("StageStopOld"));
                         var req = (HttpWebRequest)WebRequest.Create(baseUrl.TrimEnd('/') + "/admin/shutdown");
                         req.Method = "POST";
                         req.Proxy = null;
@@ -600,7 +709,7 @@ internal static class InstallEngine
         catch { }
 
         int myPid = Process.GetCurrentProcess().Id;
-        foreach (string procName in new[] { "SubwakeApp", "Subwake", "codey-backend" })
+        foreach (string procName in new[] { "SubwakeApp", "Subwake", "subwake-backend" })
         {
             try
             {
@@ -642,7 +751,7 @@ internal static class InstallEngine
     {
         string launcherExe = System.IO.Path.Combine(installDir, "Subwake.exe");
         string uninstallerExe = System.IO.Path.Combine(installDir, "Uninstall-Subwake.exe");
-        string desc = "Subwake · 总控：" + coordinatorName;
+        string desc = SubwakeI18n.F("ShortcutDescFmt", coordinatorName);
 
         if (opts.CreateDesktopShortcut)
         {
@@ -669,11 +778,11 @@ internal static class InstallEngine
             if (File.Exists(uninstallerExe))
             {
                 CreateShortcutFile(
-                    System.IO.Path.Combine(folder, "卸载 Subwake.lnk"),
+                    System.IO.Path.Combine(folder, SubwakeI18n.T("UninstallShortcutName")),
                     uninstallerExe,
                     installDir,
                     uninstallerExe + ",0",
-                    "卸载 Subwake");
+                    SubwakeI18n.T("UninstallShortcutDesc"));
             }
         }
     }
@@ -743,7 +852,7 @@ internal static class InstallEngine
             key.SetValue("EstimatedSize", (int)Math.Max(1024, extractedBytes / 1024), RegistryValueKind.DWord);
             key.SetValue("NoModify", 1, RegistryValueKind.DWord);
             key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
-            key.SetValue("Comments", "总控自定义名称：" + coordinatorName, RegistryValueKind.String);
+            key.SetValue("Comments", SubwakeI18n.F("RegCommentFmt", coordinatorName), RegistryValueKind.String);
         }
     }
 
@@ -761,70 +870,80 @@ internal static class InstallEngine
 
 internal sealed class SetupWizardWindow
 {
+    private const double CompactHeight = 456;
+    private const double ExpandedHeight = 640;
+
     private const string SubwakeMarkPathData =
         "M457.48 523.56C456.81 522.68 454.79 520.11 453.46 518.3C452.14 516.49 450.84 514.62 449.56 512.69C448.28 510.76 447.02 508.78 445.79 506.73C444.55 504.69 443.34 502.59 442.16 500.43C440.98 498.28 439.82 496.06 438.7 493.8C437.58 491.54 436.49 489.22 435.43 486.85C434.38 484.48 433.36 482.06 432.38 479.6C431.39 477.13 430.45 474.61 429.55 472.05C428.64 469.49 427.78 466.88 426.96 464.23C426.15 461.57 425.37 458.87 424.64 456.13C423.92 453.39 423.24 450.6 422.61 447.78C421.98 444.95 421.4 442.08 420.87 439.17C420.35 436.27 419.87 433.32 419.45 430.33C419.04 427.34 418.67 424.32 418.37 421.26C418.07 418.2 417.83 415.1 417.65 411.96C417.47 408.83 417.35 405.66 417.3 402.45C417.25 399.25 417.26 396.01 417.35 392.74C417.43 389.47 417.58 386.16 417.81 382.83C418.04 379.49 418.34 376.12 418.72 372.73C419.1 369.34 419.55 365.91 420.09 362.46C420.63 359.01 421.25 355.53 421.96 352.02C422.66 348.52 423.45 344.99 424.34 341.44C425.22 337.89 426.19 334.32 427.26 330.73C428.32 327.14 429.48 323.53 430.75 319.91C432.01 316.29 433.36 312.65 434.83 309C436.29 305.36 437.86 301.7 439.54 298.04C441.21 294.38 442.99 290.71 444.89 287.04C446.78 283.38 448.79 279.71 450.91 276.05C453.03 272.4 455.27 268.74 457.63 265.1C459.99 261.47 462.46 257.84 465.06 254.24C467.66 250.64 470.38 247.06 473.22 243.51C476.07 239.97 479.04 236.44 482.13 232.96C485.23 229.49 488.45 226.04 491.8 222.65C495.15 219.26 498.63 215.91 502.23 212.62C505.84 209.34 509.57 206.11 513.43 202.95C517.29 199.79 521.28 196.7 525.39 193.69C529.51 190.68 533.75 187.74 538.11 184.91C542.48 182.07 546.97 179.32 551.58 176.67C556.18 174.03 560.92 171.48 565.76 169.05C570.6 166.63 575.57 164.3 580.64 162.12C585.71 159.93 590.9 157.86 596.18 155.94C601.46 154.02 606.86 152.22 612.34 150.59C617.82 148.95 623.41 147.45 629.07 146.13C634.74 144.8 643.45 143.22 646.32 142.64A29.28 29.28 0 0 0 650.36 85.9C646.95 84.91 636.81 81.75 629.9 79.95C623 78.14 615.99 76.52 608.91 75.09C601.84 73.66 594.67 72.41 587.46 71.37C580.24 70.32 572.95 69.47 565.61 68.82C558.28 68.18 550.88 67.73 543.46 67.49C536.03 67.25 528.55 67.21 521.07 67.38C513.58 67.56 506.05 67.94 498.53 68.54C491 69.13 483.45 69.94 475.92 70.96C468.38 71.99 460.84 73.22 453.32 74.67C445.81 76.12 438.3 77.79 430.83 79.67C423.36 81.55 415.91 83.65 408.52 85.95C401.13 88.26 393.77 90.79 386.48 93.52C379.19 96.25 371.95 99.2 364.79 102.35C357.63 105.5 350.54 108.87 343.54 112.43C336.54 116 329.62 119.77 322.81 123.74C316 127.71 309.27 131.89 302.68 136.25C296.08 140.61 289.58 145.18 283.22 149.92C276.87 154.66 270.62 159.6 264.53 164.71C258.43 169.82 252.46 175.12 246.66 180.58C240.85 186.05 235.18 191.69 229.68 197.49C224.19 203.28 218.84 209.25 213.67 215.36C208.51 221.48 203.51 227.75 198.7 234.16C193.88 240.57 189.24 247.13 184.8 253.81C180.36 260.49 176.11 267.32 172.06 274.25C168.01 281.18 164.15 288.25 160.5 295.41C156.86 302.57 153.41 309.86 150.19 317.22C146.96 324.59 143.95 332.06 141.16 339.6C138.37 347.15 135.79 354.79 133.44 362.49C131.1 370.18 128.97 377.96 127.08 385.78C125.19 393.61 123.53 401.5 122.1 409.42C120.68 417.34 119.48 425.32 118.52 433.31C117.57 441.3 116.85 449.34 116.37 457.37C115.89 465.41 115.64 473.47 115.64 481.52C115.64 489.57 115.88 497.64 116.36 505.68C116.84 513.71 117.56 521.75 118.52 529.75C119.49 537.74 120.69 545.72 122.13 553.65C123.58 561.58 125.26 569.47 127.18 577.3C129.11 585.13 131.27 592.91 133.67 600.61C136.06 608.31 138.7 615.95 141.56 623.49C144.43 631.04 147.53 638.51 150.86 645.87C154.19 653.22 157.75 660.5 161.53 667.64C165.31 674.79 169.33 681.84 173.55 688.74C177.78 695.64 182.23 702.44 186.89 709.07C191.54 715.7 199.05 725.29 201.49 728.53A163.97 163.97 0 1 0 457.48 523.56Z M566.52 500.44C567.19 501.32 569.21 503.89 570.54 505.7C571.86 507.51 573.16 509.38 574.44 511.31C575.72 513.24 576.98 515.22 578.21 517.27C579.45 519.31 580.66 521.41 581.84 523.57C583.02 525.72 584.18 527.94 585.3 530.2C586.42 532.46 587.51 534.78 588.57 537.15C589.62 539.52 590.64 541.94 591.62 544.4C592.61 546.87 593.55 549.39 594.45 551.95C595.36 554.51 596.22 557.12 597.04 559.77C597.85 562.43 598.63 565.13 599.36 567.87C600.08 570.61 600.76 573.4 601.39 576.22C602.02 579.05 602.6 581.92 603.13 584.83C603.65 587.73 604.13 590.68 604.55 593.67C604.96 596.66 605.33 599.68 605.63 602.74C605.93 605.8 606.17 608.9 606.35 612.04C606.53 615.17 606.65 618.34 606.7 621.55C606.75 624.75 606.74 627.99 606.65 631.26C606.57 634.53 606.42 637.84 606.19 641.17C605.96 644.51 605.66 647.88 605.28 651.27C604.9 654.66 604.45 658.09 603.91 661.54C603.37 664.99 602.75 668.47 602.04 671.98C601.34 675.48 600.55 679.01 599.66 682.56C598.78 686.11 597.81 689.68 596.74 693.27C595.68 696.86 594.52 700.47 593.25 704.09C591.99 707.71 590.64 711.35 589.17 715C587.71 718.64 586.14 722.3 584.46 725.96C582.79 729.62 581.01 733.29 579.11 736.96C577.22 740.62 575.21 744.29 573.09 747.95C570.97 751.6 568.73 755.26 566.37 758.9C564.01 762.53 561.54 766.16 558.94 769.76C556.34 773.36 553.62 776.94 550.78 780.49C547.93 784.03 544.96 787.56 541.87 791.04C538.77 794.51 535.55 797.96 532.2 801.35C528.85 804.74 525.37 808.09 521.77 811.38C518.16 814.66 514.43 817.89 510.57 821.05C506.71 824.21 502.72 827.3 498.61 830.31C494.49 833.32 490.25 836.26 485.89 839.09C481.52 841.93 477.03 844.68 472.42 847.33C467.82 849.97 463.08 852.52 458.24 854.95C453.4 857.37 448.43 859.7 443.36 861.88C438.29 864.07 433.1 866.14 427.82 868.06C422.54 869.98 417.14 871.78 411.66 873.41C406.18 875.05 400.59 876.55 394.93 877.87C389.26 879.2 380.55 880.78 377.68 881.36A29.28 29.28 0 0 0 373.64 938.1C377.05 939.09 387.19 942.25 394.1 944.05C401 945.86 408.01 947.48 415.09 948.91C422.16 950.34 429.33 951.59 436.54 952.63C443.76 953.68 451.05 954.53 458.39 955.18C465.72 955.82 473.12 956.27 480.54 956.51C487.97 956.75 495.45 956.79 502.93 956.62C510.42 956.44 517.95 956.06 525.47 955.46C533 954.87 540.55 954.06 548.08 953.04C555.62 952.01 563.16 950.78 570.68 949.33C578.19 947.88 585.7 946.21 593.17 944.33C600.64 942.45 608.09 940.35 615.48 938.05C622.87 935.74 630.23 933.21 637.52 930.48C644.81 927.75 652.05 924.8 659.21 921.65C666.37 918.5 673.46 915.13 680.46 911.57C687.46 908 694.38 904.23 701.19 900.26C708 896.29 714.73 892.11 721.32 887.75C727.92 883.39 734.42 878.82 740.78 874.08C747.13 869.34 753.38 864.4 759.47 859.29C765.57 854.18 771.54 848.88 777.34 843.42C783.15 837.95 788.82 832.31 794.32 826.51C799.81 820.72 805.16 814.75 810.33 808.64C815.49 802.52 820.49 796.25 825.3 789.84C830.12 783.43 834.76 776.87 839.2 770.19C843.64 763.51 847.89 756.68 851.94 749.75C855.99 742.82 859.85 735.75 863.5 728.59C867.14 721.43 870.59 714.14 873.81 706.78C877.04 699.41 880.05 691.94 882.84 684.4C885.63 676.85 888.21 669.21 890.56 661.51C892.9 653.82 895.03 646.04 896.92 638.22C898.81 630.39 900.47 622.5 901.9 614.58C903.32 606.66 904.52 598.68 905.48 590.69C906.43 582.7 907.15 574.66 907.63 566.63C908.11 558.59 908.36 550.53 908.36 542.48C908.36 534.43 908.12 526.36 907.64 518.32C907.16 510.29 906.44 502.25 905.48 494.25C904.51 486.26 903.31 478.28 901.87 470.35C900.42 462.42 898.74 454.53 896.82 446.7C894.89 438.87 892.73 431.09 890.33 423.39C887.94 415.69 885.3 408.05 882.44 400.51C879.57 392.96 876.47 385.49 873.14 378.13C869.81 370.78 866.25 363.5 862.47 356.36C858.69 349.21 854.67 342.16 850.45 335.26C846.22 328.36 841.77 321.56 837.11 314.93C832.46 308.3 824.95 298.71 822.51 295.47A163.97 163.97 0 1 0 566.52 500.44Z";
 
     private readonly InstallOptions _options;
     private readonly bool _detectedLegacyData;
     private bool _installing;
+    private bool _advancedOpen;
+    private bool _langMenuOpen;
 
     public Window Window { get; private set; }
     public bool InstallSucceeded { get; private set; }
 
-    // Left rail indicators & live preview
-    private Border _stepDot1, _stepDot2, _stepDot3;
-    private Rectangle _stepLine1, _stepLine2;
-    private TextBlock _stepNum1, _stepNum2, _stepNum3;
-    private TextBlock _stepLabel1, _stepLabel2, _stepLabel3;
-    private Ellipse _previewPulseDot;
-    private TextBlock _previewCoordName;
-    private TextBlock _previewCoordSub;
-    private Border _previewCard;
-
-    // Pages
-    private UIElement _pageConfig;
-    private UIElement _pageProgress;
+    private Grid _shellGrid;
+    private UIElement _pageWelcome;
+    private UIElement _pageInstalling;
     private UIElement _pageDone;
 
-    // Page 1 controls
-    private Border _coordInputShell;
+    // Top bar & language switcher controls
+    private UIElement _langArea;
+    private Button _btnLanguage;
+    private TextBlock _txtLanguageLabel;
+    private System.Windows.Shapes.Path _langChevron;
+    private Grid _langOverlay;
+    private Border _langBackdrop;
+    private StackPanel _langMenuItems;
+    private Button _btnMinimize;
+    private Button _btnClose;
+
+    // Welcome controls
+    private TextBlock _txtWelcomeSubtitle;
+    private Border _inputBoxBorder;
     private TextBox _txtCoordName;
-    private TextBlock _txtCoordPlaceholder;
-    private TextBlock _txtCharCount;
-    private TextBlock _txtCoordStatus;
-    private Ellipse _coordStatusDot;
+    private TextBlock _txtPlaceholder;
+    private TextBlock _txtInlineFeedback;
+    private Button _btnInstall;
+    private Button _btnToggleAdvanced;
+    private TextBlock _txtAdvancedToggleLabel;
+    private System.Windows.Shapes.Path _advancedChevron;
+    private UIElement _advancedDrawer;
+    private TextBlock _lblInstallDir;
     private TextBlock _txtInstallDir;
+    private Button _btnBrowseInstall;
+    private TextBlock _lblDataDir;
     private TextBlock _txtDataDir;
+    private Button _btnBrowseData;
     private Border _badgeLegacyData;
+    private TextBlock _txtBadgeLegacyData;
     private CheckBox _chkDesktop;
     private CheckBox _chkStartMenu;
     private CheckBox _chkStartup;
-    private CheckBox _chkLaunch;
 
-    // Page 2 controls
-    private TextBlock _txtProgressPct;
+    // Installing controls
+    private TextBlock _txtInstallingTitle;
+    private TextBlock _txtInstallSubtitle;
     private TextBlock _txtProgressStage;
-    private TextBlock _txtProgressFile;
+    private TextBlock _txtProgressPct;
     private Border _progressTrack;
     private Border _progressFill;
-    private TextBox _txtInstallLog;
 
-    // Page 3 controls
+    // Done controls
     private TextBlock _txtDoneTitle;
-    private TextBlock _txtDoneCoordName;
-    private TextBlock _txtDoneInstallDir;
-    private TextBlock _txtDoneDataDir;
-    private TextBlock _txtDoneShortcuts;
-    private CheckBox _chkLaunchFinal;
-
-    // Footer controls
-    private TextBlock _txtFooterHint;
-    private Button _btnCancel;
-    private Button _btnPrimary;
+    private TextBlock _txtDoneSubtitle;
+    private Button _btnLaunchNow;
+    private Button _btnFinishLater;
 
     public SetupWizardWindow(InstallOptions initialOptions)
     {
         _options = initialOptions;
+        SubwakeI18n.SetLanguage(_options.Language);
+        _options.Language = SubwakeI18n.CurrentCode;
+
         bool legacy;
         string defaultData = SubwakeSetupProgram.DefaultDataDir(out legacy);
         _detectedLegacyData = legacy && string.Equals(
@@ -832,134 +951,138 @@ internal sealed class SetupWizardWindow
             System.IO.Path.GetFullPath(defaultData),
             StringComparison.OrdinalIgnoreCase);
 
-        string xaml = BuildWindowXaml();
-        Window = (Window)XamlReader.Parse(xaml);
-
+        Window = (Window)XamlReader.Parse(BuildWindowXaml());
         BindControls();
         WireEvents();
         PopulateInitialValues();
-        ShowStep(1);
+        ApplyLocalization();
+        ShowScreen(1);
         UpdateValidationState();
     }
 
     private void BindControls()
     {
-        _stepDot1 = (Border)Window.FindName("StepDot1");
-        _stepDot2 = (Border)Window.FindName("StepDot2");
-        _stepDot3 = (Border)Window.FindName("StepDot3");
-        _stepLine1 = (Rectangle)Window.FindName("StepLine1");
-        _stepLine2 = (Rectangle)Window.FindName("StepLine2");
-        _stepNum1 = (TextBlock)Window.FindName("StepNum1");
-        _stepNum2 = (TextBlock)Window.FindName("StepNum2");
-        _stepNum3 = (TextBlock)Window.FindName("StepNum3");
-        _stepLabel1 = (TextBlock)Window.FindName("StepLabel1");
-        _stepLabel2 = (TextBlock)Window.FindName("StepLabel2");
-        _stepLabel3 = (TextBlock)Window.FindName("StepLabel3");
-
-        _previewCard = (Border)Window.FindName("PreviewCard");
-        _previewPulseDot = (Ellipse)Window.FindName("PreviewPulseDot");
-        _previewCoordName = (TextBlock)Window.FindName("PreviewCoordName");
-        _previewCoordSub = (TextBlock)Window.FindName("PreviewCoordSub");
-
-        _pageConfig = (UIElement)Window.FindName("PageConfig");
-        _pageProgress = (UIElement)Window.FindName("PageProgress");
+        _shellGrid = (Grid)Window.FindName("ShellGrid");
+        _pageWelcome = (UIElement)Window.FindName("PageWelcome");
+        _pageInstalling = (UIElement)Window.FindName("PageInstalling");
         _pageDone = (UIElement)Window.FindName("PageDone");
 
-        _coordInputShell = (Border)Window.FindName("CoordInputShell");
+        _langArea = (UIElement)Window.FindName("LangArea");
+        _btnLanguage = (Button)Window.FindName("BtnLanguage");
+        _txtLanguageLabel = (TextBlock)Window.FindName("TxtLanguageLabel");
+        _langChevron = (System.Windows.Shapes.Path)Window.FindName("LangChevron");
+        _langOverlay = (Grid)Window.FindName("LangOverlay");
+        _langBackdrop = (Border)Window.FindName("LangBackdrop");
+        _langMenuItems = (StackPanel)Window.FindName("LangMenuItems");
+        _btnMinimize = (Button)Window.FindName("BtnMinimize");
+        _btnClose = (Button)Window.FindName("BtnClose");
+
+        _txtWelcomeSubtitle = (TextBlock)Window.FindName("TxtWelcomeSubtitle");
+        _inputBoxBorder = (Border)Window.FindName("InputBoxBorder");
         _txtCoordName = (TextBox)Window.FindName("TxtCoordName");
-        _txtCoordPlaceholder = (TextBlock)Window.FindName("TxtCoordPlaceholder");
-        _txtCharCount = (TextBlock)Window.FindName("TxtCharCount");
-        _txtCoordStatus = (TextBlock)Window.FindName("TxtCoordStatus");
-        _coordStatusDot = (Ellipse)Window.FindName("CoordStatusDot");
+        _txtPlaceholder = (TextBlock)Window.FindName("TxtPlaceholder");
+        _txtInlineFeedback = (TextBlock)Window.FindName("TxtInlineFeedback");
+        _btnInstall = (Button)Window.FindName("BtnInstall");
+        _btnToggleAdvanced = (Button)Window.FindName("BtnToggleAdvanced");
+        _txtAdvancedToggleLabel = (TextBlock)Window.FindName("TxtAdvancedToggleLabel");
+        _advancedChevron = (System.Windows.Shapes.Path)Window.FindName("AdvancedChevron");
+        _advancedDrawer = (UIElement)Window.FindName("AdvancedDrawer");
+        _lblInstallDir = (TextBlock)Window.FindName("LblInstallDir");
         _txtInstallDir = (TextBlock)Window.FindName("TxtInstallDir");
+        _btnBrowseInstall = (Button)Window.FindName("BtnBrowseInstall");
+        _lblDataDir = (TextBlock)Window.FindName("LblDataDir");
         _txtDataDir = (TextBlock)Window.FindName("TxtDataDir");
+        _btnBrowseData = (Button)Window.FindName("BtnBrowseData");
         _badgeLegacyData = (Border)Window.FindName("BadgeLegacyData");
+        _txtBadgeLegacyData = (TextBlock)Window.FindName("TxtBadgeLegacyData");
         _chkDesktop = (CheckBox)Window.FindName("ChkDesktop");
         _chkStartMenu = (CheckBox)Window.FindName("ChkStartMenu");
         _chkStartup = (CheckBox)Window.FindName("ChkStartup");
-        _chkLaunch = (CheckBox)Window.FindName("ChkLaunch");
 
-        _txtProgressPct = (TextBlock)Window.FindName("TxtProgressPct");
+        _txtInstallingTitle = (TextBlock)Window.FindName("TxtInstallingTitle");
+        _txtInstallSubtitle = (TextBlock)Window.FindName("TxtInstallSubtitle");
         _txtProgressStage = (TextBlock)Window.FindName("TxtProgressStage");
-        _txtProgressFile = (TextBlock)Window.FindName("TxtProgressFile");
+        _txtProgressPct = (TextBlock)Window.FindName("TxtProgressPct");
         _progressTrack = (Border)Window.FindName("ProgressTrack");
         _progressFill = (Border)Window.FindName("ProgressFill");
-        _txtInstallLog = (TextBox)Window.FindName("TxtInstallLog");
 
         _txtDoneTitle = (TextBlock)Window.FindName("TxtDoneTitle");
-        _txtDoneCoordName = (TextBlock)Window.FindName("TxtDoneCoordName");
-        _txtDoneInstallDir = (TextBlock)Window.FindName("TxtDoneInstallDir");
-        _txtDoneDataDir = (TextBlock)Window.FindName("TxtDoneDataDir");
-        _txtDoneShortcuts = (TextBlock)Window.FindName("TxtDoneShortcuts");
-        _chkLaunchFinal = (CheckBox)Window.FindName("ChkLaunchFinal");
-
-        _txtFooterHint = (TextBlock)Window.FindName("TxtFooterHint");
-        _btnCancel = (Button)Window.FindName("BtnCancel");
-        _btnPrimary = (Button)Window.FindName("BtnPrimary");
+        _txtDoneSubtitle = (TextBlock)Window.FindName("TxtDoneSubtitle");
+        _btnLaunchNow = (Button)Window.FindName("BtnLaunchNow");
+        _btnFinishLater = (Button)Window.FindName("BtnFinishLater");
     }
 
     private void WireEvents()
     {
-        var dragLeft = (UIElement)Window.FindName("LeftRail");
-        var dragTop = (UIElement)Window.FindName("TopBar");
-        MouseButtonEventHandler onDrag = delegate(object s, MouseButtonEventArgs e)
+        _shellGrid.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
         {
-            if (e.LeftButton == MouseButtonState.Pressed)
+            if (_langMenuOpen) return;
+            if (e.LeftButton == MouseButtonState.Pressed && !_txtCoordName.IsMouseOver && !_btnLanguage.IsMouseOver)
             {
                 try { Window.DragMove(); } catch { }
             }
         };
-        if (dragLeft != null) dragLeft.MouseLeftButtonDown += onDrag;
-        if (dragTop != null) dragTop.MouseLeftButtonDown += onDrag;
 
-        var btnMin = (Button)Window.FindName("BtnMinimize");
-        var btnClose = (Button)Window.FindName("BtnClose");
-        if (btnMin != null) btnMin.Click += delegate { Window.WindowState = WindowState.Minimized; };
-        if (btnClose != null) btnClose.Click += delegate { TryClose(); };
+        _shellGrid.SizeChanged += delegate { ApplyRoundedClip(); };
+        Window.Loaded += delegate
+        {
+            ApplyRoundedClip();
+            _txtCoordName.Focus();
+            Keyboard.Focus(_txtCoordName);
+        };
+        Window.PreviewKeyDown += delegate(object s, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape && _langMenuOpen)
+            {
+                SetLanguageMenuOpen(false);
+                e.Handled = true;
+            }
+        };
+        Window.Deactivated += delegate
+        {
+            if (_langMenuOpen) SetLanguageMenuOpen(false);
+        };
 
-        var btnBrowseInstall = (Button)Window.FindName("BtnBrowseInstall");
-        var btnBrowseData = (Button)Window.FindName("BtnBrowseData");
-        if (btnBrowseInstall != null) btnBrowseInstall.Click += delegate { PickInstallDirectory(); };
-        if (btnBrowseData != null) btnBrowseData.Click += delegate { PickDataDirectory(); };
+        if (_btnLanguage != null) _btnLanguage.Click += delegate { SetLanguageMenuOpen(!_langMenuOpen); };
+        if (_langBackdrop != null)
+        {
+            _langBackdrop.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                SetLanguageMenuOpen(false);
+                e.Handled = true;
+            };
+        }
 
-        _btnCancel.Click += delegate { TryClose(); };
-        _btnPrimary.Click += OnPrimaryClick;
+        if (_btnMinimize != null) _btnMinimize.Click += delegate { SetLanguageMenuOpen(false); Window.WindowState = WindowState.Minimized; };
+        if (_btnClose != null) _btnClose.Click += delegate { TryClose(); };
+
+        if (_btnBrowseInstall != null) _btnBrowseInstall.Click += delegate { PickInstallDirectory(); };
+        if (_btnBrowseData != null) _btnBrowseData.Click += delegate { PickDataDirectory(); };
+
+        _btnToggleAdvanced.Click += delegate { SetAdvancedOpen(!_advancedOpen); };
+        _btnInstall.Click += OnInstallClick;
+
+        _btnLaunchNow.Click += delegate
+        {
+            try { InstallEngine.LaunchInstalledApp(_options.InstallDir); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(SubwakeI18n.F("ErrLaunchFailedFmt", ex.Message), SubwakeSetupProgram.AppName, MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            Window.Close();
+        };
+        _btnFinishLater.Click += delegate { Window.Close(); };
 
         _txtCoordName.TextChanged += delegate { UpdateValidationState(); };
         _txtCoordName.GotKeyboardFocus += delegate { UpdateValidationState(); };
         _txtCoordName.LostKeyboardFocus += delegate { UpdateValidationState(); };
         _txtCoordName.KeyDown += delegate(object s, KeyEventArgs e)
         {
-            if (e.Key == Key.Enter && _btnPrimary.IsEnabled && !_installing && !InstallSucceeded)
+            if (e.Key == Key.Enter && _btnInstall.IsEnabled && !_installing && !InstallSucceeded)
             {
                 e.Handled = true;
-                OnPrimaryClick(s, new RoutedEventArgs());
+                OnInstallClick(s, new RoutedEventArgs());
             }
-        };
-
-        var mainShellGrid = (Grid)Window.FindName("MainShellGrid");
-        if (mainShellGrid != null)
-        {
-            mainShellGrid.SizeChanged += delegate
-            {
-                mainShellGrid.Clip = new RectangleGeometry(
-                    new Rect(0, 0, mainShellGrid.ActualWidth, mainShellGrid.ActualHeight),
-                    17.5,
-                    17.5);
-            };
-        }
-
-        Window.Loaded += delegate
-        {
-            if (mainShellGrid != null && mainShellGrid.ActualWidth > 0)
-            {
-                mainShellGrid.Clip = new RectangleGeometry(
-                    new Rect(0, 0, mainShellGrid.ActualWidth, mainShellGrid.ActualHeight),
-                    17.5,
-                    17.5);
-            }
-            _txtCoordName.Focus();
-            Keyboard.Focus(_txtCoordName);
         };
 
         Window.Closing += delegate(object s, System.ComponentModel.CancelEventArgs e)
@@ -967,9 +1090,174 @@ internal sealed class SetupWizardWindow
             if (_installing)
             {
                 e.Cancel = true;
-                MessageBox.Show("Subwake 正在安装中，请等待当前步骤完成。", "Subwake 安装程序", MessageBoxButton.OK, MessageBoxImage.Information);
             }
         };
+    }
+
+    private void SetLanguageMenuOpen(bool open)
+    {
+        if (_installing) open = false;
+        _langMenuOpen = open;
+        if (_langOverlay != null)
+        {
+            _langOverlay.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        }
+        if (_langChevron != null)
+        {
+            _langChevron.RenderTransform = new RotateTransform(open ? 180 : 0, 3.5, 2.25);
+        }
+        if (open)
+        {
+            BuildLanguageMenu();
+        }
+    }
+
+    private void BuildLanguageMenu()
+    {
+        if (_langMenuItems == null) return;
+        _langMenuItems.Children.Clear();
+        Style itemStyle = (Style)Window.Resources["LangMenuItemBtn"];
+        string current = SubwakeI18n.CurrentCode;
+        InstallerLanguageOption[] langs = SubwakeI18n.Languages;
+
+        for (int i = 0; i < langs.Length; i++)
+        {
+            InstallerLanguageOption lang = langs[i];
+            bool selected = string.Equals(lang.Code, current, StringComparison.OrdinalIgnoreCase);
+
+            var rowGrid = new Grid();
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var label = new TextBlock
+            {
+                Text = lang.NativeName,
+                FontFamily = new FontFamily(lang.FontFamily),
+                FontSize = 12.2,
+                FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal,
+                Foreground = BrushFromHex(selected ? "#0F172A" : "#334155"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            Grid.SetColumn(label, 0);
+            rowGrid.Children.Add(label);
+
+            if (selected)
+            {
+                var check = new System.Windows.Shapes.Path
+                {
+                    Data = Geometry.Parse("M1,4.8 L3.6,7.4 L8.8,1.8"),
+                    Stroke = BrushFromHex("#111318"),
+                    StrokeThickness = 1.65,
+                    StrokeStartLineCap = PenLineCap.Round,
+                    StrokeEndLineCap = PenLineCap.Round,
+                    StrokeLineJoin = PenLineJoin.Round,
+                    Width = 10,
+                    Height = 9,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(8, 0, 0, 0)
+                };
+                Grid.SetColumn(check, 1);
+                rowGrid.Children.Add(check);
+            }
+
+            var btn = new Button
+            {
+                Style = itemStyle,
+                Content = rowGrid,
+                Tag = lang.Code,
+                Background = selected ? BrushFromHex("#F1F5F9") : Brushes.Transparent
+            };
+            string codeCopy = lang.Code;
+            btn.Click += delegate
+            {
+                SelectLanguage(codeCopy);
+            };
+            _langMenuItems.Children.Add(btn);
+        }
+    }
+
+    private void SelectLanguage(string code)
+    {
+        SubwakeI18n.SetLanguage(code);
+        _options.Language = SubwakeI18n.CurrentCode;
+        SetLanguageMenuOpen(false);
+        ApplyLocalization();
+    }
+
+    private void ApplyLocalization()
+    {
+        InstallerLanguageOption lang = SubwakeI18n.CurrentLanguage;
+        Window.Title = SubwakeI18n.T("WindowTitle");
+        Window.FontFamily = new FontFamily(lang.FontFamily);
+
+        if (_txtLanguageLabel != null) _txtLanguageLabel.Text = lang.NativeName;
+        if (_btnLanguage != null) _btnLanguage.ToolTip = SubwakeI18n.T("TooltipLanguage");
+        if (_btnMinimize != null) _btnMinimize.ToolTip = SubwakeI18n.T("TooltipMinimize");
+        if (_btnClose != null) _btnClose.ToolTip = SubwakeI18n.T("TooltipClose");
+
+        _txtWelcomeSubtitle.Text = SubwakeI18n.T("WelcomeSubtitle");
+        _txtPlaceholder.Text = SubwakeI18n.T("NamePlaceholder");
+        _btnInstall.Content = SubwakeI18n.T("BtnInstall");
+        _txtAdvancedToggleLabel.Text = _advancedOpen
+            ? SubwakeI18n.T("ToggleAdvancedClose")
+            : SubwakeI18n.T("ToggleAdvancedOpen");
+
+        _lblInstallDir.Text = SubwakeI18n.T("LabelInstallDir");
+        _lblDataDir.Text = SubwakeI18n.T("LabelDataDir");
+        _txtBadgeLegacyData.Text = SubwakeI18n.T("BadgeKeepData");
+        _btnBrowseInstall.Content = SubwakeI18n.T("BtnChange");
+        _btnBrowseData.Content = SubwakeI18n.T("BtnChange");
+        _chkDesktop.Content = SubwakeI18n.T("ChkDesktop");
+        _chkStartMenu.Content = SubwakeI18n.T("ChkStartMenu");
+        _chkStartup.Content = SubwakeI18n.T("ChkStartup");
+
+        _txtInstallingTitle.Text = SubwakeI18n.T("InstallingTitle");
+        string coordName = string.IsNullOrWhiteSpace(_options.CoordinatorName)
+            ? (_txtCoordName.Text ?? "").Trim()
+            : _options.CoordinatorName;
+        _txtInstallSubtitle.Text = string.IsNullOrEmpty(coordName)
+            ? SubwakeI18n.T("InstallingSubtitleDefault")
+            : SubwakeI18n.F("InstallingSubtitleFmt", coordName);
+        if (!_installing)
+        {
+            _txtProgressStage.Text = SubwakeI18n.T("StagePrepare");
+        }
+
+        _txtDoneTitle.Text = SubwakeI18n.T("DoneTitle");
+        _txtDoneSubtitle.Text = string.IsNullOrEmpty(coordName)
+            ? SubwakeI18n.T("DoneSubtitleDefault")
+            : SubwakeI18n.F("DoneSubtitleFmt", coordName);
+        _btnLaunchNow.Content = SubwakeI18n.T("BtnLaunchNow");
+        _btnFinishLater.Content = SubwakeI18n.T("BtnFinishLater");
+
+        UpdateValidationState();
+        BuildLanguageMenu();
+    }
+
+    private void ApplyRoundedClip()
+    {
+        if (_shellGrid != null && _shellGrid.ActualWidth > 0 && _shellGrid.ActualHeight > 0)
+        {
+            _shellGrid.Clip = new RectangleGeometry(
+                new Rect(0, 0, _shellGrid.ActualWidth, _shellGrid.ActualHeight),
+                17.5,
+                17.5);
+        }
+    }
+
+    private void SetAdvancedOpen(bool open)
+    {
+        _advancedOpen = open;
+        _advancedDrawer.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        _txtAdvancedToggleLabel.Text = open
+            ? SubwakeI18n.T("ToggleAdvancedClose")
+            : SubwakeI18n.T("ToggleAdvancedOpen");
+        if (_advancedChevron != null)
+        {
+            _advancedChevron.RenderTransform = new RotateTransform(open ? 180 : 0, 4.5, 2.75);
+        }
+        Window.Height = open ? ExpandedHeight : CompactHeight;
+        ApplyRoundedClip();
     }
 
     private void PopulateInitialValues()
@@ -983,16 +1271,12 @@ internal sealed class SetupWizardWindow
         _chkDesktop.IsChecked = _options.CreateDesktopShortcut;
         _chkStartMenu.IsChecked = _options.CreateStartMenuShortcut;
         _chkStartup.IsChecked = _options.LaunchAtStartup;
-        _chkLaunch.IsChecked = _options.LaunchAfterInstall;
     }
 
     private void TryClose()
     {
-        if (_installing)
-        {
-            MessageBox.Show("Subwake 正在安装中，请等待当前步骤完成。", "Subwake 安装程序", MessageBoxButton.OK, MessageBoxImage.Information);
-            return;
-        }
+        if (_installing) return;
+        SetLanguageMenuOpen(false);
         Window.Close();
     }
 
@@ -1000,7 +1284,7 @@ internal sealed class SetupWizardWindow
     {
         using (var dlg = new WinForms.FolderBrowserDialog())
         {
-            dlg.Description = "选择 Subwake 安装目录";
+            dlg.Description = SubwakeI18n.T("BrowseInstallDir");
             dlg.SelectedPath = _options.InstallDir;
             if (dlg.ShowDialog() == WinForms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
             {
@@ -1021,7 +1305,7 @@ internal sealed class SetupWizardWindow
     {
         using (var dlg = new WinForms.FolderBrowserDialog())
         {
-            dlg.Description = "选择 Subwake 数据目录";
+            dlg.Description = SubwakeI18n.T("BrowseDataDir");
             dlg.SelectedPath = _options.DataDir;
             if (dlg.ShowDialog() == WinForms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
             {
@@ -1044,10 +1328,7 @@ internal sealed class SetupWizardWindow
         if (_installing || InstallSucceeded) return;
 
         string raw = _txtCoordName.Text ?? "";
-        _txtCoordPlaceholder.Visibility = raw.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-
-        int charCount = SubwakeSetupProgram.CountCodePoints(raw.Trim());
-        _txtCharCount.Text = charCount + " / 32";
+        _txtPlaceholder.Visibility = raw.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
 
         string cleaned;
         string err;
@@ -1057,204 +1338,100 @@ internal sealed class SetupWizardWindow
 
         if (nameOk)
         {
-            _coordInputShell.BorderBrush = BrushFromHex("#34E0A1");
-            _coordStatusDot.Fill = BrushFromHex("#34E0A1");
-            _txtCoordStatus.Foreground = BrushFromHex("#34E0A1");
-            _txtCoordStatus.Text = "总控将命名为「" + cleaned + "」，安装后全局生效";
-
-            _previewCard.BorderBrush = BrushFromHex("#4434E0A1");
-            _previewPulseDot.Fill = BrushFromHex("#34E0A1");
-            _previewCoordName.Foreground = BrushFromHex("#F2F4F8");
-            _previewCoordName.Text = cleaned;
-            _previewCoordSub.Text = "全局总控 · 跨项目调度中枢";
+            _inputBoxBorder.Background = BrushFromHex("#FFFFFF");
+            _inputBoxBorder.BorderBrush = focused ? BrushFromHex("#334155") : BrushFromHex("#CBD5E1");
+            _txtInlineFeedback.Foreground = BrushFromHex("#64748B");
+            _txtInlineFeedback.Text = SubwakeI18n.F("HintPreviewFmt", cleaned);
         }
         else if (raw.Trim().Length == 0)
         {
-            _coordInputShell.BorderBrush = focused ? BrushFromHex("#6375FF") : BrushFromHex("#2E3446");
-            _coordStatusDot.Fill = BrushFromHex("#F5B041");
-            _txtCoordStatus.Foreground = BrushFromHex("#F5B041");
-            _txtCoordStatus.Text = "必填 · 请输入 1–32 个字符的自定义名称后方可安装";
-
-            _previewCard.BorderBrush = BrushFromHex("#1AFFFFFF");
-            _previewPulseDot.Fill = BrushFromHex("#6C7386");
-            _previewCoordName.Foreground = BrushFromHex("#6C7386");
-            _previewCoordName.Text = "等待为总控命名…";
-            _previewCoordSub.Text = "在右侧输入后将实时预览";
+            _inputBoxBorder.Background = focused ? BrushFromHex("#FFFFFF") : BrushFromHex("#F8FAFC");
+            _inputBoxBorder.BorderBrush = focused ? BrushFromHex("#334155") : BrushFromHex("#E2E8F0");
+            _txtInlineFeedback.Foreground = BrushFromHex("#94A3B8");
+            _txtInlineFeedback.Text = SubwakeI18n.T("HintRequired");
         }
         else
         {
-            _coordInputShell.BorderBrush = BrushFromHex("#F87171");
-            _coordStatusDot.Fill = BrushFromHex("#F87171");
-            _txtCoordStatus.Foreground = BrushFromHex("#F87171");
-            _txtCoordStatus.Text = err;
-
-            _previewCard.BorderBrush = BrushFromHex("#44F87171");
-            _previewPulseDot.Fill = BrushFromHex("#F87171");
-            _previewCoordName.Foreground = BrushFromHex("#F87171");
-            _previewCoordName.Text = "名称格式无效";
-            _previewCoordSub.Text = err;
+            _inputBoxBorder.Background = BrushFromHex("#FFFFFF");
+            _inputBoxBorder.BorderBrush = BrushFromHex("#EF4444");
+            _txtInlineFeedback.Foreground = BrushFromHex("#DC2626");
+            _txtInlineFeedback.Text = err;
         }
 
-        bool canInstall = nameOk && dirOk;
-        _btnPrimary.IsEnabled = canInstall;
-        _txtFooterHint.Text = canInstall
-            ? "准备就绪 · 总控将以「" + cleaned + "」身份运行"
-            : "请先完成总控自定义命名";
+        _btnInstall.IsEnabled = nameOk && dirOk;
     }
 
-    private void ShowStep(int step)
+    private void ShowScreen(int screen)
     {
-        _pageConfig.Visibility = step == 1 ? Visibility.Visible : Visibility.Collapsed;
-        _pageProgress.Visibility = step == 2 ? Visibility.Visible : Visibility.Collapsed;
-        _pageDone.Visibility = step == 3 ? Visibility.Visible : Visibility.Collapsed;
-
-        ApplyStepRailVisual(_stepDot1, _stepNum1, _stepLabel1, step == 1 ? 1 : (step > 1 ? 2 : 0), "01");
-        ApplyStepRailVisual(_stepDot2, _stepNum2, _stepLabel2, step == 2 ? 1 : (step > 2 ? 2 : 0), "02");
-        ApplyStepRailVisual(_stepDot3, _stepNum3, _stepLabel3, step == 3 ? 2 : 0, "03");
-        if (_stepLine1 != null) _stepLine1.Fill = BrushFromHex(step > 1 ? "#6634E0A1" : "#1F2433");
-        if (_stepLine2 != null) _stepLine2.Fill = BrushFromHex(step > 2 ? "#6634E0A1" : "#1F2433");
-
-        if (step == 1)
+        SetLanguageMenuOpen(false);
+        _pageWelcome.Visibility = screen == 1 ? Visibility.Visible : Visibility.Collapsed;
+        _pageInstalling.Visibility = screen == 2 ? Visibility.Visible : Visibility.Collapsed;
+        _pageDone.Visibility = screen == 3 ? Visibility.Visible : Visibility.Collapsed;
+        if (_langArea != null)
         {
-            _btnCancel.Visibility = Visibility.Visible;
-            _btnCancel.IsEnabled = true;
-            _btnPrimary.Content = "开始安装";
-            UpdateValidationState();
+            _langArea.Visibility = screen == 2 ? Visibility.Collapsed : Visibility.Visible;
         }
-        else if (step == 2)
+
+        if (screen != 1)
         {
-            _btnCancel.Visibility = Visibility.Collapsed;
-            _btnPrimary.IsEnabled = false;
-            _btnPrimary.Content = "正在安装…";
-            _txtFooterHint.Text = "正在写入独立运行环境，请勿关闭窗口";
+            Window.Height = CompactHeight;
+            ApplyRoundedClip();
         }
         else
         {
-            _btnCancel.Visibility = Visibility.Collapsed;
-            _btnPrimary.IsEnabled = true;
-            _btnPrimary.Content = "完成并启动";
-            _txtFooterHint.Text = "后续可随时在「设置 → 常规与外观」中修改总控名";
+            Window.Height = _advancedOpen ? ExpandedHeight : CompactHeight;
+            ApplyRoundedClip();
         }
     }
 
-    // state: 0 = upcoming, 1 = active, 2 = done
-    private static void ApplyStepRailVisual(Border dot, TextBlock num, TextBlock label, int state, string indexText)
+    private void OnInstallClick(object sender, RoutedEventArgs e)
     {
-        if (state == 2)
-        {
-            dot.Background = BrushFromHex("#2434E0A1");
-            dot.BorderBrush = BrushFromHex("#34E0A1");
-            num.Foreground = BrushFromHex("#34E0A1");
-            num.Text = "✓";
-            label.Foreground = BrushFromHex("#DCE2EE");
-            label.FontWeight = FontWeights.Medium;
-        }
-        else if (state == 1)
-        {
-            dot.Background = BrushFromHex("#2A6375FF");
-            dot.BorderBrush = BrushFromHex("#6375FF");
-            num.Foreground = BrushFromHex("#F2F4F8");
-            num.Text = indexText;
-            label.Foreground = BrushFromHex("#F2F4F8");
-            label.FontWeight = FontWeights.SemiBold;
-        }
-        else
-        {
-            dot.Background = BrushFromHex("#141720");
-            dot.BorderBrush = BrushFromHex("#242938");
-            num.Foreground = BrushFromHex("#6C7386");
-            num.Text = indexText;
-            label.Foreground = BrushFromHex("#6C7386");
-            label.FontWeight = FontWeights.Normal;
-        }
-    }
-
-    private void OnPrimaryClick(object sender, RoutedEventArgs e)
-    {
-        if (InstallSucceeded)
-        {
-            if (_chkLaunchFinal.IsChecked == true)
-            {
-                try
-                {
-                    InstallEngine.LaunchInstalledApp(_options.InstallDir);
-                }
-                catch (Exception ex)
-                {
-                    MessageBox.Show("无法启动 Subwake: " + ex.Message, "Subwake", MessageBoxButton.OK, MessageBoxImage.Warning);
-                }
-            }
-            Window.Close();
-            return;
-        }
+        SetLanguageMenuOpen(false);
 
         string cleaned;
         string err;
         if (!SubwakeSetupProgram.ValidateCoordinatorName(_txtCoordName.Text, out cleaned, out err))
         {
-            MessageBox.Show(err, "请先输入总控名称", MessageBoxButton.OK, MessageBoxImage.Warning);
             _txtCoordName.Focus();
             return;
         }
 
         _options.CoordinatorName = cleaned;
+        _options.Language = SubwakeI18n.CurrentCode;
         _options.CreateDesktopShortcut = _chkDesktop.IsChecked == true;
         _options.CreateStartMenuShortcut = _chkStartMenu.IsChecked == true;
         _options.LaunchAtStartup = _chkStartup.IsChecked == true;
-        _options.LaunchAfterInstall = _chkLaunch.IsChecked == true;
 
         _installing = true;
-        _txtInstallLog.Clear();
-        UpdateProgressVisual(0, "正在初始化安装任务…", "");
-        ShowStep(2);
+        _txtInstallSubtitle.Text = SubwakeI18n.F("InstallingSubtitleFmt", cleaned);
+        UpdateProgressVisual(0, SubwakeI18n.T("StagePrepare"));
+        ShowScreen(2);
 
         Thread worker = new Thread(RunInstallWorker);
         worker.IsBackground = true;
         worker.Start();
     }
 
-    private void UpdateProgressVisual(int pct, string stageText, string detailText)
+    private void UpdateProgressVisual(int pct, string stageText)
     {
         int clamped = Math.Max(0, Math.Min(100, pct));
         _txtProgressPct.Text = clamped + "%";
         _txtProgressStage.Text = stageText;
-        _txtProgressFile.Text = detailText;
 
         double trackWidth = _progressTrack.ActualWidth;
-        if (trackWidth <= 10) trackWidth = 480;
-        double targetWidth = Math.Max(clamped > 0 ? 10 : 0, (trackWidth * clamped) / 100.0);
-        _progressFill.Width = targetWidth;
+        if (trackWidth <= 10) trackWidth = 396;
+        _progressFill.Width = (trackWidth * clamped) / 100.0;
     }
 
     private void RunInstallWorker()
     {
-        string lastLogged = null;
         try
         {
             InstallEngine.Execute(_options, delegate(int pct, string message)
             {
-                string stage;
-                string detail = "";
-                if (message.StartsWith("释放文件: "))
-                {
-                    stage = "正在释放独立运行环境与核心组件…";
-                    detail = message.Substring("释放文件: ".Length);
-                }
-                else
-                {
-                    stage = message;
-                }
-                bool logLine = (message != lastLogged) && (!message.StartsWith("释放文件: ") || pct % 15 == 0 || pct >= 86);
-                if (logLine) lastLogged = message;
-
                 Window.Dispatcher.BeginInvoke((Action)delegate
                 {
-                    UpdateProgressVisual(pct, stage, detail);
-                    if (logLine)
-                    {
-                        _txtInstallLog.AppendText(string.Format("[{0,3}%]  {1}{2}", pct, message, Environment.NewLine));
-                        _txtInstallLog.ScrollToEnd();
-                    }
+                    UpdateProgressVisual(pct, message);
                 });
             });
 
@@ -1262,8 +1439,8 @@ internal sealed class SetupWizardWindow
             {
                 _installing = false;
                 InstallSucceeded = true;
-                PopulateDonePage();
-                ShowStep(3);
+                _txtDoneSubtitle.Text = SubwakeI18n.F("DoneSubtitleFmt", _options.CoordinatorName);
+                ShowScreen(3);
             });
         }
         catch (Exception ex)
@@ -1271,31 +1448,12 @@ internal sealed class SetupWizardWindow
             Window.Dispatcher.BeginInvoke((Action)delegate
             {
                 _installing = false;
-                _txtInstallLog.AppendText("ERROR: " + ex.Message + Environment.NewLine);
-                MessageBox.Show("安装过程中发生错误：" + Environment.NewLine + ex.Message,
-                    "Subwake 安装失败", MessageBoxButton.OK, MessageBoxImage.Error);
-                ShowStep(1);
+                MessageBox.Show(SubwakeI18n.F("ErrInstallFailedFmt", ex.Message),
+                    SubwakeI18n.T("ErrInstallFailedTitle"), MessageBoxButton.OK, MessageBoxImage.Error);
+                ShowScreen(1);
+                UpdateValidationState();
             });
         }
-    }
-
-    private void PopulateDonePage()
-    {
-        _txtDoneTitle.Text = "总控「" + _options.CoordinatorName + "」已准备就绪";
-        _txtDoneCoordName.Text = _options.CoordinatorName;
-        _txtDoneInstallDir.Text = _options.InstallDir;
-        _txtDoneDataDir.Text = _options.DataDir;
-
-        var shortcuts = new List<string>();
-        if (_options.CreateDesktopShortcut) shortcuts.Add("桌面快捷方式");
-        if (_options.CreateStartMenuShortcut) shortcuts.Add("开始菜单");
-        if (_options.LaunchAtStartup) shortcuts.Add("开机自启");
-        _txtDoneShortcuts.Text = shortcuts.Count > 0 ? string.Join(" · ", shortcuts.ToArray()) : "仅保留安装目录启动";
-
-        _chkLaunchFinal.IsChecked = _options.LaunchAfterInstall;
-        _chkLaunchFinal.Checked += delegate { _btnPrimary.Content = "完成并启动"; };
-        _chkLaunchFinal.Unchecked += delegate { _btnPrimary.Content = "完成"; };
-        _btnPrimary.Content = _options.LaunchAfterInstall ? "完成并启动" : "完成";
     }
 
     internal void RunPreviewSnapshotExport(string outputDir)
@@ -1307,33 +1465,41 @@ internal sealed class SetupWizardWindow
         Window.ShowActivated = false;
         Window.Show();
 
-        // Snapshot 1: Step 1 empty (required state)
+        string sampleName = SubwakeI18n.T("SampleAssistantName");
+
+        // 1. Clean default empty welcome
+        SetAdvancedOpen(false);
         _txtCoordName.Text = "";
-        ShowStep(1);
-        SaveWindowPng(System.IO.Path.Combine(outputDir, "step1-empty.png"));
-
-        // Snapshot 2: Step 1 filled with custom coordinator name
-        _txtCoordName.Text = "阿醒";
+        ShowScreen(1);
         UpdateValidationState();
-        SaveWindowPng(System.IO.Path.Combine(outputDir, "step1-filled.png"));
+        SaveWindowPng(System.IO.Path.Combine(outputDir, "v2-step1-empty.png"));
 
-        // Snapshot 3: Step 2 installing
-        _options.CoordinatorName = "阿醒";
-        ShowStep(2);
-        UpdateProgressVisual(68, "正在释放独立运行环境与核心组件…", "app/resources/app/dist/assets/index.js");
-        _txtInstallLog.Text =
-            "[  3%]  校验总控名称「阿醒」与目标路径\r\n" +
-            "[  6%]  解析内嵌安装载荷\r\n" +
-            "[ 18%]  准备运行环境安装包...\r\n" +
-            "[ 45%]  释放文件: app/SubwakeApp.exe\r\n" +
-            "[ 68%]  释放文件: backend/codey-backend.exe\r\n";
-        SaveWindowPng(System.IO.Path.Combine(outputDir, "step2-progress.png"));
+        // 2. Language dropdown open
+        SetLanguageMenuOpen(true);
+        SaveWindowPng(System.IO.Path.Combine(outputDir, "v2-step1-langmenu.png"));
+        SetLanguageMenuOpen(false);
 
-        // Snapshot 4: Step 3 completed
+        // 3. Clean welcome with name entered
+        _txtCoordName.Text = sampleName;
+        UpdateValidationState();
+        SaveWindowPng(System.IO.Path.Combine(outputDir, "v2-step1-filled.png"));
+
+        // 4. Expanded custom options drawer
+        SetAdvancedOpen(true);
+        SaveWindowPng(System.IO.Path.Combine(outputDir, "v2-step1-expanded.png"));
+
+        // 5. Serene installing state
+        _options.CoordinatorName = sampleName;
+        _txtInstallSubtitle.Text = SubwakeI18n.F("InstallingSubtitleFmt", sampleName);
+        ShowScreen(2);
+        UpdateProgressVisual(68, SubwakeI18n.T("StageConfigureCore"));
+        SaveWindowPng(System.IO.Path.Combine(outputDir, "v2-step2-progress.png"));
+
+        // 6. Crisp done state
         InstallSucceeded = true;
-        PopulateDonePage();
-        ShowStep(3);
-        SaveWindowPng(System.IO.Path.Combine(outputDir, "step3-done.png"));
+        _txtDoneSubtitle.Text = SubwakeI18n.F("DoneSubtitleFmt", sampleName);
+        ShowScreen(3);
+        SaveWindowPng(System.IO.Path.Combine(outputDir, "v2-step3-done.png"));
 
         Window.Close();
     }
@@ -1341,10 +1507,12 @@ internal sealed class SetupWizardWindow
     private void SaveWindowPng(string filePath)
     {
         Window.UpdateLayout();
+        ApplyRoundedClip();
         var root = (FrameworkElement)Window.Content;
         root.Measure(new Size(Window.Width, Window.Height));
         root.Arrange(new Rect(0, 0, Window.Width, Window.Height));
         root.UpdateLayout();
+        ApplyRoundedClip();
 
         int w = (int)Math.Ceiling(Window.Width);
         int h = (int)Math.Ceiling(Window.Height);
@@ -1363,8 +1531,8 @@ internal sealed class SetupWizardWindow
     {
         return @"<Window xmlns=""http://schemas.microsoft.com/winfx/2006/xaml/presentation""
         xmlns:x=""http://schemas.microsoft.com/winfx/2006/xaml""
-        Title=""Subwake 安装向导""
-        Width=""880"" Height=""596""
+        Title=""Subwake Setup""
+        Width=""540"" Height=""456""
         WindowStartupLocation=""CenterScreen""
         WindowStyle=""None""
         AllowsTransparency=""True""
@@ -1377,24 +1545,12 @@ internal sealed class SetupWizardWindow
         FontFamily=""Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI"">
 
   <Window.Resources>
-    <LinearGradientBrush x:Key=""PrismBrush"" StartPoint=""0,0"" EndPoint=""1,1"">
-      <GradientStop Color=""#34E0A1"" Offset=""0.0""/>
-      <GradientStop Color=""#38BDF8"" Offset=""0.52""/>
-      <GradientStop Color=""#6375FF"" Offset=""1.0""/>
-    </LinearGradientBrush>
-
-    <LinearGradientBrush x:Key=""PrismBrushHover"" StartPoint=""0,0"" EndPoint=""1,1"">
-      <GradientStop Color=""#4EEBB1"" Offset=""0.0""/>
-      <GradientStop Color=""#56CAF9"" Offset=""0.52""/>
-      <GradientStop Color=""#7989FF"" Offset=""1.0""/>
-    </LinearGradientBrush>
-
-    <!-- Titlebar icon button -->
+    <!-- Subtle window control buttons -->
     <Style x:Key=""WinCtrlBtn"" TargetType=""Button"">
       <Setter Property=""Width"" Value=""30""/>
       <Setter Property=""Height"" Value=""28""/>
       <Setter Property=""Background"" Value=""Transparent""/>
-      <Setter Property=""Foreground"" Value=""#8E95A8""/>
+      <Setter Property=""Foreground"" Value=""#94A3B8""/>
       <Setter Property=""FontSize"" Value=""12""/>
       <Setter Property=""BorderThickness"" Value=""0""/>
       <Setter Property=""Cursor"" Value=""Hand""/>
@@ -1406,8 +1562,8 @@ internal sealed class SetupWizardWindow
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property=""IsMouseOver"" Value=""True"">
-                <Setter TargetName=""bd"" Property=""Background"" Value=""#1F2433""/>
-                <Setter Property=""Foreground"" Value=""#F2F4F8""/>
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#F1F5F9""/>
+                <Setter Property=""Foreground"" Value=""#0F172A""/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -1424,8 +1580,8 @@ internal sealed class SetupWizardWindow
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property=""IsMouseOver"" Value=""True"">
-                <Setter TargetName=""bd"" Property=""Background"" Value=""#3A1D24""/>
-                <Setter Property=""Foreground"" Value=""#FB7185""/>
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#FEE2E2""/>
+                <Setter Property=""Foreground"" Value=""#DC2626""/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -1433,55 +1589,24 @@ internal sealed class SetupWizardWindow
       </Setter>
     </Style>
 
-    <!-- Secondary pill button -->
-    <Style x:Key=""GhostBtn"" TargetType=""Button"">
-      <Setter Property=""Height"" Value=""36""/>
-      <Setter Property=""Padding"" Value=""16,0""/>
-      <Setter Property=""Background"" Value=""#191D28""/>
-      <Setter Property=""Foreground"" Value=""#C5CBD9""/>
-      <Setter Property=""BorderBrush"" Value=""#262C3D""/>
-      <Setter Property=""BorderThickness"" Value=""1""/>
-      <Setter Property=""FontSize"" Value=""13""/>
-      <Setter Property=""Cursor"" Value=""Hand""/>
-      <Setter Property=""Template"">
-        <Setter.Value>
-          <ControlTemplate TargetType=""Button"">
-            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""{TemplateBinding BorderThickness}"" CornerRadius=""10"" Padding=""{TemplateBinding Padding}"">
-              <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property=""IsMouseOver"" Value=""True"">
-                <Setter TargetName=""bd"" Property=""Background"" Value=""#232838""/>
-                <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#363E54""/>
-                <Setter Property=""Foreground"" Value=""#F2F4F8""/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
-    </Style>
-
-    <!-- Small inline browse button -->
-    <Style x:Key=""PathBtn"" TargetType=""Button"">
+    <!-- Quiet Language Switcher Pill -->
+    <Style x:Key=""LangPillBtn"" TargetType=""Button"">
       <Setter Property=""Height"" Value=""26""/>
-      <Setter Property=""Padding"" Value=""11,0""/>
-      <Setter Property=""Background"" Value=""#202534""/>
-      <Setter Property=""Foreground"" Value=""#CBD2E0""/>
-      <Setter Property=""BorderBrush"" Value=""#2C3347""/>
-      <Setter Property=""BorderThickness"" Value=""1""/>
-      <Setter Property=""FontSize"" Value=""11.5""/>
+      <Setter Property=""Padding"" Value=""8,0,7,0""/>
+      <Setter Property=""Background"" Value=""Transparent""/>
+      <Setter Property=""Foreground"" Value=""#64748B""/>
+      <Setter Property=""BorderThickness"" Value=""0""/>
       <Setter Property=""Cursor"" Value=""Hand""/>
       <Setter Property=""Template"">
         <Setter.Value>
           <ControlTemplate TargetType=""Button"">
-            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""1"" CornerRadius=""7"" Padding=""{TemplateBinding Padding}"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" CornerRadius=""7"" Padding=""{TemplateBinding Padding}"">
               <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property=""IsMouseOver"" Value=""True"">
-                <Setter TargetName=""bd"" Property=""Background"" Value=""#2A3145""/>
-                <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#424C69""/>
-                <Setter Property=""Foreground"" Value=""#FFFFFF""/>
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#F1F5F9""/>
+                <Setter Property=""Foreground"" Value=""#0F172A""/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -1489,32 +1614,55 @@ internal sealed class SetupWizardWindow
       </Setter>
     </Style>
 
-    <!-- Signature Prism Primary CTA -->
-    <Style x:Key=""PrimaryBtn"" TargetType=""Button"">
-      <Setter Property=""Height"" Value=""38""/>
-      <Setter Property=""MinWidth"" Value=""130""/>
-      <Setter Property=""Padding"" Value=""22,0""/>
-      <Setter Property=""Foreground"" Value=""#080B10""/>
-      <Setter Property=""FontSize"" Value=""13.5""/>
-      <Setter Property=""FontWeight"" Value=""Bold""/>
+    <!-- Language Dropdown Row Button -->
+    <Style x:Key=""LangMenuItemBtn"" TargetType=""Button"">
+      <Setter Property=""Height"" Value=""30""/>
+      <Setter Property=""Padding"" Value=""10,0""/>
+      <Setter Property=""Background"" Value=""Transparent""/>
+      <Setter Property=""Foreground"" Value=""#334155""/>
+      <Setter Property=""HorizontalContentAlignment"" Value=""Stretch""/>
+      <Setter Property=""BorderThickness"" Value=""0""/>
       <Setter Property=""Cursor"" Value=""Hand""/>
       <Setter Property=""Template"">
         <Setter.Value>
           <ControlTemplate TargetType=""Button"">
-            <Border x:Name=""bd"" Background=""{StaticResource PrismBrush}"" CornerRadius=""10"" Padding=""{TemplateBinding Padding}"">
-              <Border.Effect>
-                <DropShadowEffect x:Name=""glow"" Color=""#34E0A1"" BlurRadius=""18"" ShadowDepth=""0"" Opacity=""0.32""/>
-              </Border.Effect>
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" CornerRadius=""7"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter HorizontalAlignment=""Stretch"" VerticalAlignment=""Center""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#F1F5F9""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- Primary Matte Obsidian CTA -->
+    <Style x:Key=""PrimaryCtaBtn"" TargetType=""Button"">
+      <Setter Property=""Height"" Value=""44""/>
+      <Setter Property=""Background"" Value=""#111318""/>
+      <Setter Property=""Foreground"" Value=""#FFFFFF""/>
+      <Setter Property=""FontSize"" Value=""14""/>
+      <Setter Property=""FontWeight"" Value=""SemiBold""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Button"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" CornerRadius=""11"">
               <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property=""IsMouseOver"" Value=""True"">
-                <Setter TargetName=""bd"" Property=""Background"" Value=""{StaticResource PrismBrushHover}""/>
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#232732""/>
+              </Trigger>
+              <Trigger Property=""IsPressed"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#090A0D""/>
               </Trigger>
               <Trigger Property=""IsEnabled"" Value=""False"">
-                <Setter TargetName=""bd"" Property=""Background"" Value=""#202431""/>
-                <Setter TargetName=""bd"" Property=""Effect"" Value=""{x:Null}""/>
-                <Setter Property=""Foreground"" Value=""#5E6578""/>
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#ECEFF3""/>
+                <Setter Property=""Foreground"" Value=""#9CA3AF""/>
                 <Setter Property=""Cursor"" Value=""Arrow""/>
               </Trigger>
             </ControlTemplate.Triggers>
@@ -1523,37 +1671,81 @@ internal sealed class SetupWizardWindow
       </Setter>
     </Style>
 
-    <!-- Sleek Toggle Pill CheckBox -->
-    <Style x:Key=""TogglePillCheck"" TargetType=""CheckBox"">
+    <!-- Quiet text link button -->
+    <Style x:Key=""LinkBtn"" TargetType=""Button"">
+      <Setter Property=""Background"" Value=""Transparent""/>
+      <Setter Property=""Foreground"" Value=""#64748B""/>
+      <Setter Property=""FontSize"" Value=""12.2""/>
+      <Setter Property=""BorderThickness"" Value=""0""/>
       <Setter Property=""Cursor"" Value=""Hand""/>
-      <Setter Property=""Foreground"" Value=""#B7BECE""/>
-      <Setter Property=""FontSize"" Value=""12.5""/>
+      <Setter Property=""Padding"" Value=""8,4""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Button"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" CornerRadius=""6"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#F1F5F9""/>
+                <Setter Property=""Foreground"" Value=""#0F172A""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- Inline Change Path Button -->
+    <Style x:Key=""InlineBtn"" TargetType=""Button"">
+      <Setter Property=""Height"" Value=""26""/>
+      <Setter Property=""Padding"" Value=""10,0""/>
+      <Setter Property=""Background"" Value=""#FFFFFF""/>
+      <Setter Property=""Foreground"" Value=""#334155""/>
+      <Setter Property=""BorderBrush"" Value=""#DCE2EB""/>
+      <Setter Property=""FontSize"" Value=""11.5""/>
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Template"">
+        <Setter.Value>
+          <ControlTemplate TargetType=""Button"">
+            <Border x:Name=""bd"" Background=""{TemplateBinding Background}"" BorderBrush=""{TemplateBinding BorderBrush}"" BorderThickness=""1"" CornerRadius=""6"" Padding=""{TemplateBinding Padding}"">
+              <ContentPresenter HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property=""IsMouseOver"" Value=""True"">
+                <Setter TargetName=""bd"" Property=""Background"" Value=""#F1F5F9""/>
+                <Setter TargetName=""bd"" Property=""BorderBrush"" Value=""#CBD5E1""/>
+                <Setter Property=""Foreground"" Value=""#0F172A""/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- Clean Minimal Light Checkbox -->
+    <Style x:Key=""CleanCheck"" TargetType=""CheckBox"">
+      <Setter Property=""Cursor"" Value=""Hand""/>
+      <Setter Property=""Foreground"" Value=""#475569""/>
+      <Setter Property=""FontSize"" Value=""11.8""/>
       <Setter Property=""Template"">
         <Setter.Value>
           <ControlTemplate TargetType=""CheckBox"">
-            <Border x:Name=""pill"" Background=""#161922"" BorderBrush=""#242938"" BorderThickness=""1"" CornerRadius=""10"" Padding=""12,9"">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width=""Auto""/>
-                  <ColumnDefinition Width=""*""/>
-                </Grid.ColumnDefinitions>
-                <Border x:Name=""box"" Width=""17"" Height=""17"" CornerRadius=""5"" Background=""#0E1017"" BorderBrush=""#363E54"" BorderThickness=""1.2"" VerticalAlignment=""Center"" Margin=""0,0,10,0"">
-                  <Path x:Name=""chk"" Data=""M1,5.2 L4.1,8.3 L9.8,2.1"" Stroke=""#090C11"" StrokeThickness=""2.0"" StrokeStartLineCap=""Round"" StrokeEndLineCap=""Round"" StrokeLineJoin=""Round"" HorizontalAlignment=""Center"" VerticalAlignment=""Center"" Visibility=""Collapsed""/>
-                </Border>
-                <ContentPresenter Grid.Column=""1"" VerticalAlignment=""Center""/>
-              </Grid>
-            </Border>
+            <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+              <Border x:Name=""box"" Width=""15"" Height=""15"" CornerRadius=""4"" Background=""#FFFFFF"" BorderBrush=""#CBD5E1"" BorderThickness=""1.2"" VerticalAlignment=""Center"" Margin=""0,0,6,0"">
+                <Path x:Name=""chk"" Data=""M1,4.6 L3.6,7.2 L8.6,1.8"" Stroke=""#FFFFFF"" StrokeThickness=""1.8"" StrokeStartLineCap=""Round"" StrokeEndLineCap=""Round"" StrokeLineJoin=""Round"" HorizontalAlignment=""Center"" VerticalAlignment=""Center"" Visibility=""Collapsed""/>
+              </Border>
+              <ContentPresenter VerticalAlignment=""Center""/>
+            </StackPanel>
             <ControlTemplate.Triggers>
               <Trigger Property=""IsChecked"" Value=""True"">
-                <Setter TargetName=""pill"" Property=""Background"" Value=""#142422""/>
-                <Setter TargetName=""pill"" Property=""BorderBrush"" Value=""#4D34E0A1""/>
-                <Setter TargetName=""box"" Property=""Background"" Value=""#34E0A1""/>
-                <Setter TargetName=""box"" Property=""BorderBrush"" Value=""#34E0A1""/>
+                <Setter TargetName=""box"" Property=""Background"" Value=""#111318""/>
+                <Setter TargetName=""box"" Property=""BorderBrush"" Value=""#111318""/>
                 <Setter TargetName=""chk"" Property=""Visibility"" Value=""Visible""/>
-                <Setter Property=""Foreground"" Value=""#EEF3F9""/>
+                <Setter Property=""Foreground"" Value=""#0F172A""/>
               </Trigger>
               <Trigger Property=""IsMouseOver"" Value=""True"">
-                <Setter TargetName=""pill"" Property=""BorderBrush"" Value=""#4B5675""/>
+                <Setter TargetName=""box"" Property=""BorderBrush"" Value=""#64748B""/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -1562,354 +1754,205 @@ internal sealed class SetupWizardWindow
     </Style>
   </Window.Resources>
 
-  <!-- Outer Shadow Padding -->
-  <Grid Margin=""18"">
-    <Border CornerRadius=""18"" Background=""#13151C"" BorderBrush=""#232836"" BorderThickness=""1"" ClipToBounds=""True"">
+  <!-- Soft Floating Card Outer Shadow Margin -->
+  <Grid Margin=""20"">
+    <Border CornerRadius=""18"" BorderBrush=""#E5E7EB"" BorderThickness=""1"">
+      <Border.Background>
+        <LinearGradientBrush StartPoint=""0,0"" EndPoint=""0,1"">
+          <GradientStop Color=""#F9FBFD"" Offset=""0.0""/>
+          <GradientStop Color=""#FFFFFF"" Offset=""0.38""/>
+          <GradientStop Color=""#FFFFFF"" Offset=""1.0""/>
+        </LinearGradientBrush>
+      </Border.Background>
       <Border.Effect>
-        <DropShadowEffect Color=""#000000"" BlurRadius=""28"" ShadowDepth=""8"" Opacity=""0.68""/>
+        <DropShadowEffect Color=""#0F172A"" BlurRadius=""26"" ShadowDepth=""6"" Opacity=""0.18""/>
       </Border.Effect>
 
-      <Grid x:Name=""MainShellGrid"">
-        <Grid.ColumnDefinitions>
-          <ColumnDefinition Width=""292""/>
-          <ColumnDefinition Width=""*""/>
-        </Grid.ColumnDefinitions>
+      <Grid x:Name=""ShellGrid"">
+        <Grid.RowDefinitions>
+          <RowDefinition Height=""42""/>
+          <RowDefinition Height=""*""/>
+        </Grid.RowDefinitions>
 
-        <!-- LEFT BRAND RAIL -->
-        <Grid x:Name=""LeftRail"" Grid.Column=""0"" Background=""#0B0C10"" ClipToBounds=""True"">
-          <!-- Ambient Aurora Glows -->
-          <Ellipse Width=""320"" Height=""320"" HorizontalAlignment=""Left"" VerticalAlignment=""Top"" Margin=""-130,-110,0,0"" IsHitTestVisible=""False"">
-            <Ellipse.Fill>
-              <RadialGradientBrush>
-                <GradientStop Color=""#2634E0A1"" Offset=""0""/>
-                <GradientStop Color=""#0034E0A1"" Offset=""1""/>
-              </RadialGradientBrush>
-            </Ellipse.Fill>
-          </Ellipse>
-          <Ellipse Width=""300"" Height=""300"" HorizontalAlignment=""Right"" VerticalAlignment=""Bottom"" Margin=""0,0,-120,-100"" IsHitTestVisible=""False"">
-            <Ellipse.Fill>
-              <RadialGradientBrush>
-                <GradientStop Color=""#286375FF"" Offset=""0""/>
-                <GradientStop Color=""#006375FF"" Offset=""1""/>
-              </RadialGradientBrush>
-            </Ellipse.Fill>
-          </Ellipse>
-
-          <!-- Hairline Right Separator -->
-          <Border HorizontalAlignment=""Right"" Width=""1"" Background=""#1AFFFFFF""/>
-
-          <Grid Margin=""28,30,26,26"">
-            <Grid.RowDefinitions>
-              <RowDefinition Height=""Auto""/>
-              <RowDefinition Height=""*""/>
-              <RowDefinition Height=""Auto""/>
-            </Grid.RowDefinitions>
-
-            <!-- Brand Identity -->
-            <StackPanel Grid.Row=""0"">
-              <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
-                <Border Width=""46"" Height=""46"" CornerRadius=""13"" Background=""#131824"" BorderBrush=""#2834E0A1"" BorderThickness=""1"">
-                  <Border.Effect>
-                    <DropShadowEffect Color=""#34E0A1"" BlurRadius=""20"" ShadowDepth=""0"" Opacity=""0.28""/>
-                  </Border.Effect>
-                  <Viewbox Width=""28"" Height=""28"">
-                    <Canvas Width=""1024"" Height=""1024"">
-                      <Path Data=""" + SubwakeMarkPathData + @""" Fill=""{StaticResource PrismBrush}""/>
+        <!-- Minimal Draggable Top Bar -->
+        <Grid x:Name=""TopBar"" Grid.Row=""0"" Background=""Transparent"">
+          <TextBlock Text=""Subwake " + SubwakeSetupProgram.AppVersion + @""" FontSize=""11.5"" Foreground=""#CBD5E1"" VerticalAlignment=""Center"" Margin=""20,0,0,0""/>
+          <StackPanel Orientation=""Horizontal"" HorizontalAlignment=""Right"" VerticalAlignment=""Center"" Margin=""0,0,10,0"">
+            <StackPanel x:Name=""LangArea"" Orientation=""Horizontal"" VerticalAlignment=""Center"">
+              <Button x:Name=""BtnLanguage"" Style=""{StaticResource LangPillBtn}"">
+                <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+                  <Viewbox Width=""13"" Height=""13"" VerticalAlignment=""Center"">
+                    <Canvas Width=""16"" Height=""16"">
+                      <Ellipse Canvas.Left=""1.5"" Canvas.Top=""1.5"" Width=""13"" Height=""13"" Stroke=""#64748B"" StrokeThickness=""1.3""/>
+                      <Path Data=""M1.8,8 L14.2,8 M8,1.5 C5.4,4 5.4,12 8,14.5 M8,1.5 C10.6,4 10.6,12 8,14.5"" Stroke=""#64748B"" StrokeThickness=""1.15""/>
                     </Canvas>
                   </Viewbox>
-                </Border>
-                <StackPanel Margin=""13,1,0,0"" VerticalAlignment=""Center"">
-                  <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
-                    <TextBlock Text=""Subwake"" FontSize=""21"" FontWeight=""Bold"" Foreground=""#F4F6FB""/>
-                    <Border Background=""#1C2434"" BorderBrush=""#2D384F"" BorderThickness=""1"" CornerRadius=""6"" Padding=""6,1.5"" Margin=""8,2,0,0"" VerticalAlignment=""Center"">
-                      <TextBlock Text=""v" + SubwakeSetupProgram.AppVersion + @""" FontSize=""10.5"" FontWeight=""SemiBold"" Foreground=""#34E0A1""/>
-                    </Border>
-                  </StackPanel>
-                  <TextBlock Text=""多模型协同桌面工作区"" FontSize=""12"" Foreground=""#8890A4"" Margin=""0,2,0,0""/>
+                  <TextBlock x:Name=""TxtLanguageLabel"" Text=""简体中文"" FontSize=""11.5"" FontWeight=""Medium"" VerticalAlignment=""Center"" Margin=""5,0,4,0""/>
+                  <Path x:Name=""LangChevron"" Data=""M1,1.2 L3.5,3.8 L6,1.2"" Stroke=""#94A3B8"" StrokeThickness=""1.3"" StrokeStartLineCap=""Round"" StrokeEndLineCap=""Round"" StrokeLineJoin=""Round"" Width=""7"" Height=""4.5"" VerticalAlignment=""Center"" Margin=""0,1,0,0""/>
                 </StackPanel>
+              </Button>
+              <Border Width=""1"" Height=""13"" Background=""#E2E8F0"" VerticalAlignment=""Center"" Margin=""4,0,6,0""/>
+            </StackPanel>
+            <Button x:Name=""BtnMinimize"" Style=""{StaticResource WinCtrlBtn}"" Content=""─"" Margin=""0,0,2,0""/>
+            <Button x:Name=""BtnClose"" Style=""{StaticResource WinCloseBtn}"" Content=""✕""/>
+          </StackPanel>
+        </Grid>
+
+        <!-- ==================== SCREEN 1: WELCOME & NAMING ==================== -->
+        <Grid x:Name=""PageWelcome"" Grid.Row=""1"">
+          <StackPanel HorizontalAlignment=""Center"" VerticalAlignment=""Top"" Width=""396"" Margin=""0,10,0,20"">
+
+            <!-- Authentic Subwake Squircle App Icon -->
+            <Border Width=""68"" Height=""68"" CornerRadius=""18"" Background=""#0E0F12"" HorizontalAlignment=""Center"">
+              <Border.Effect>
+                <DropShadowEffect Color=""#0F172A"" BlurRadius=""18"" ShadowDepth=""5"" Opacity=""0.22""/>
+              </Border.Effect>
+              <Viewbox Width=""46"" Height=""46"">
+                <Canvas Width=""1024"" Height=""1024"">
+                  <Path Data=""" + SubwakeMarkPathData + @""" Fill=""#FFFFFF""/>
+                </Canvas>
+              </Viewbox>
+            </Border>
+
+            <TextBlock Text=""Subwake"" FontSize=""23"" FontWeight=""Bold"" Foreground=""#0F172A"" HorizontalAlignment=""Center"" Margin=""0,16,0,0""/>
+            <TextBlock x:Name=""TxtWelcomeSubtitle"" FontSize=""13"" Foreground=""#64748B"" HorizontalAlignment=""Center"" TextAlignment=""Center"" TextWrapping=""Wrap"" Margin=""0,6,0,24""/>
+
+            <!-- Clean Single Focus Input -->
+            <Border x:Name=""InputBoxBorder"" Height=""44"" Background=""#F8FAFC"" BorderBrush=""#E2E8F0"" BorderThickness=""1.3"" CornerRadius=""11"" Padding=""14,0"">
+              <Grid VerticalAlignment=""Center"">
+                <TextBlock x:Name=""TxtPlaceholder"" FontSize=""13.2"" Foreground=""#94A3B8"" VerticalAlignment=""Center"" IsHitTestVisible=""False"" Margin=""2,0,0,0"" TextTrimming=""CharacterEllipsis""/>
+                <TextBox x:Name=""TxtCoordName"" Background=""Transparent"" BorderThickness=""0"" Foreground=""#0F172A"" CaretBrush=""#0F172A"" SelectionBrush=""#220F172A"" FontSize=""14.5"" FontWeight=""Medium"" MaxLength=""32"" VerticalContentAlignment=""Center""/>
+              </Grid>
+            </Border>
+
+            <TextBlock x:Name=""TxtInlineFeedback"" FontSize=""11.5"" Foreground=""#94A3B8"" HorizontalAlignment=""Center"" TextAlignment=""Center"" TextWrapping=""Wrap"" MinHeight=""17"" Margin=""0,8,0,16""/>
+
+            <!-- Single Confident Primary Action -->
+            <Button x:Name=""BtnInstall"" Style=""{StaticResource PrimaryCtaBtn}""/>
+
+            <!-- Quiet Custom Options Toggle -->
+            <Button x:Name=""BtnToggleAdvanced"" Style=""{StaticResource LinkBtn}"" HorizontalAlignment=""Center"" Margin=""0,16,0,0"">
+              <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
+                <TextBlock x:Name=""TxtAdvancedToggleLabel"" VerticalAlignment=""Center""/>
+                <Path x:Name=""AdvancedChevron"" Data=""M1,1.2 L4.5,4.7 L8,1.2"" Stroke=""#64748B"" StrokeThickness=""1.4"" StrokeStartLineCap=""Round"" StrokeEndLineCap=""Round"" StrokeLineJoin=""Round"" Width=""9"" Height=""5.5"" Margin=""5,1,0,0"" VerticalAlignment=""Center""/>
               </StackPanel>
+            </Button>
 
-              <!-- Step Journey -->
-              <StackPanel Margin=""2,34,0,0"">
-                <TextBlock Text=""安装流程"" FontSize=""11"" FontWeight=""SemiBold"" Foreground=""#5C6376"" Margin=""0,0,0,14""/>
-
-                <Grid Margin=""0,0,0,4"">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width=""28""/>
-                    <ColumnDefinition Width=""*""/>
-                  </Grid.ColumnDefinitions>
-                  <Border x:Name=""StepDot1"" Width=""26"" Height=""26"" CornerRadius=""13"" BorderThickness=""1.2"">
-                    <TextBlock x:Name=""StepNum1"" Text=""01"" FontSize=""10.5"" FontWeight=""Bold"" HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
-                  </Border>
-                  <StackPanel Grid.Column=""1"" Margin=""12,0,0,0"" VerticalAlignment=""Center"">
-                    <TextBlock x:Name=""StepLabel1"" Text=""命名总控与配置"" FontSize=""13""/>
-                  </StackPanel>
-                </Grid>
-
-                <Rectangle x:Name=""StepLine1"" Width=""1.5"" Height=""22"" Fill=""#1F2433"" HorizontalAlignment=""Left"" Margin=""12.5,2,0,2""/>
-
-                <Grid Margin=""0,0,0,4"">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width=""28""/>
-                    <ColumnDefinition Width=""*""/>
-                  </Grid.ColumnDefinitions>
-                  <Border x:Name=""StepDot2"" Width=""26"" Height=""26"" CornerRadius=""13"" BorderThickness=""1.2"">
-                    <TextBlock x:Name=""StepNum2"" Text=""02"" FontSize=""10.5"" FontWeight=""Bold"" HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
-                  </Border>
-                  <StackPanel Grid.Column=""1"" Margin=""12,0,0,0"" VerticalAlignment=""Center"">
-                    <TextBlock x:Name=""StepLabel2"" Text=""释放独立运行环境"" FontSize=""13""/>
-                  </StackPanel>
-                </Grid>
-
-                <Rectangle x:Name=""StepLine2"" Width=""1.5"" Height=""22"" Fill=""#1F2433"" HorizontalAlignment=""Left"" Margin=""12.5,2,0,2""/>
-
+            <!-- Collapsible Clean Drawer (Hidden by Default) -->
+            <Border x:Name=""AdvancedDrawer"" Visibility=""Collapsed"" Background=""#F8FAFC"" BorderBrush=""#E6EBF2"" BorderThickness=""1"" CornerRadius=""12"" Padding=""14,12"" Margin=""0,10,0,0"">
+              <StackPanel>
+                <!-- Install Path -->
                 <Grid>
                   <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width=""28""/>
                     <ColumnDefinition Width=""*""/>
+                    <ColumnDefinition Width=""Auto""/>
                   </Grid.ColumnDefinitions>
-                  <Border x:Name=""StepDot3"" Width=""26"" Height=""26"" CornerRadius=""13"" BorderThickness=""1.2"">
-                    <TextBlock x:Name=""StepNum3"" Text=""03"" FontSize=""10.5"" FontWeight=""Bold"" HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
-                  </Border>
-                  <StackPanel Grid.Column=""1"" Margin=""12,0,0,0"" VerticalAlignment=""Center"">
-                    <TextBlock x:Name=""StepLabel3"" Text=""就绪并启动"" FontSize=""13""/>
+                  <StackPanel Margin=""0,0,10,0"" VerticalAlignment=""Center"">
+                    <TextBlock x:Name=""LblInstallDir"" FontSize=""11"" FontWeight=""SemiBold"" Foreground=""#64748B""/>
+                    <TextBlock x:Name=""TxtInstallDir"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""11.2"" Foreground=""#334155"" Margin=""0,2,0,0"" TextTrimming=""CharacterEllipsis""/>
                   </StackPanel>
+                  <Button x:Name=""BtnBrowseInstall"" Grid.Column=""1"" Style=""{StaticResource InlineBtn}"" VerticalAlignment=""Center""/>
                 </Grid>
-              </StackPanel>
-            </StackPanel>
 
-            <!-- Live Coordinator Preview Card -->
-            <Border x:Name=""PreviewCard"" Grid.Row=""2"" Background=""#12151E"" BorderBrush=""#1AFFFFFF"" BorderThickness=""1"" CornerRadius=""14"" Padding=""14,13"">
-              <StackPanel>
-                <TextBlock Text=""总控身份预览"" FontSize=""10.5"" FontWeight=""SemiBold"" Foreground=""#646C82"" Margin=""0,0,0,10""/>
+                <Border Height=""1"" Background=""#EAEFF5"" Margin=""0,10""/>
+
+                <!-- Data Path -->
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width=""*""/>
+                    <ColumnDefinition Width=""Auto""/>
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Margin=""0,0,10,0"" VerticalAlignment=""Center"">
+                    <StackPanel Orientation=""Horizontal"">
+                      <TextBlock x:Name=""LblDataDir"" FontSize=""11"" FontWeight=""SemiBold"" Foreground=""#64748B""/>
+                      <Border x:Name=""BadgeLegacyData"" Background=""#ECFDF5"" BorderBrush=""#A7F3D0"" BorderThickness=""1"" CornerRadius=""4"" Padding=""5,0.5"" Margin=""6,0,0,0"" Visibility=""Collapsed"">
+                        <TextBlock x:Name=""TxtBadgeLegacyData"" FontSize=""9.5"" FontWeight=""SemiBold"" Foreground=""#059669""/>
+                      </Border>
+                    </StackPanel>
+                    <TextBlock x:Name=""TxtDataDir"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""11.2"" Foreground=""#334155"" Margin=""0,2,0,0"" TextTrimming=""CharacterEllipsis""/>
+                  </StackPanel>
+                  <Button x:Name=""BtnBrowseData"" Grid.Column=""1"" Style=""{StaticResource InlineBtn}"" VerticalAlignment=""Center""/>
+                </Grid>
+
+                <Border Height=""1"" Background=""#EAEFF5"" Margin=""0,10""/>
+
+                <!-- Minimal Inline Checkboxes (auto-sized with fluid gaps for all locales) -->
                 <Grid>
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width=""Auto""/>
                     <ColumnDefinition Width=""*""/>
+                    <ColumnDefinition Width=""Auto""/>
+                    <ColumnDefinition Width=""*""/>
+                    <ColumnDefinition Width=""Auto""/>
                   </Grid.ColumnDefinitions>
-                  <Border Width=""34"" Height=""34"" CornerRadius=""10"" Background=""#1A2030"" BorderBrush=""#283249"" BorderThickness=""1"">
-                    <Grid>
-                      <Viewbox Width=""18"" Height=""18"">
-                        <Canvas Width=""1024"" Height=""1024"">
-                          <Path Data=""" + SubwakeMarkPathData + @""" Fill=""{StaticResource PrismBrush}""/>
-                        </Canvas>
-                      </Viewbox>
-                      <Ellipse x:Name=""PreviewPulseDot"" Width=""8"" Height=""8"" Fill=""#6C7386"" Stroke=""#12151E"" StrokeThickness=""1.5"" HorizontalAlignment=""Right"" VerticalAlignment=""Bottom"" Margin=""0,0,-2,-2""/>
-                    </Grid>
-                  </Border>
-                  <StackPanel Grid.Column=""1"" Margin=""11,0,0,0"" VerticalAlignment=""Center"">
-                    <TextBlock x:Name=""PreviewCoordName"" Text=""等待为总控命名…"" FontSize=""13.5"" FontWeight=""SemiBold"" Foreground=""#6C7386"" TextTrimming=""CharacterEllipsis""/>
-                    <TextBlock x:Name=""PreviewCoordSub"" Text=""在右侧输入后将实时预览"" FontSize=""11"" Foreground=""#687085"" Margin=""0,2,0,0"" TextTrimming=""CharacterEllipsis""/>
-                  </StackPanel>
+                  <CheckBox x:Name=""ChkDesktop"" Grid.Column=""0"" Style=""{StaticResource CleanCheck}""/>
+                  <CheckBox x:Name=""ChkStartMenu"" Grid.Column=""2"" Style=""{StaticResource CleanCheck}""/>
+                  <CheckBox x:Name=""ChkStartup"" Grid.Column=""4"" Style=""{StaticResource CleanCheck}""/>
                 </Grid>
               </StackPanel>
             </Border>
-          </Grid>
+          </StackPanel>
         </Grid>
 
-        <!-- RIGHT CONTENT STAGE -->
-        <Grid Grid.Column=""1"" Background=""#13151C"">
-          <Grid.RowDefinitions>
-            <RowDefinition Height=""44""/>
-            <RowDefinition Height=""*""/>
-            <RowDefinition Height=""68""/>
-          </Grid.RowDefinitions>
-
-          <!-- Custom Top Drag Bar + Window Controls -->
-          <Grid x:Name=""TopBar"" Grid.Row=""0"" Background=""Transparent"">
-            <StackPanel Orientation=""Horizontal"" HorizontalAlignment=""Right"" VerticalAlignment=""Center"" Margin=""0,0,14,0"">
-              <Button x:Name=""BtnMinimize"" Style=""{StaticResource WinCtrlBtn}"" Content=""─"" ToolTip=""最小化"" Margin=""0,0,4,0""/>
-              <Button x:Name=""BtnClose"" Style=""{StaticResource WinCloseBtn}"" Content=""✕"" ToolTip=""关闭""/>
-            </StackPanel>
-          </Grid>
-
-          <!-- STEP 1: CONFIGURATION -->
-          <Grid x:Name=""PageConfig"" Grid.Row=""1"" Margin=""34,4,34,12"">
-            <StackPanel>
-              <TextBlock Text=""为你的总控起个名字"" FontSize=""22"" FontWeight=""Bold"" Foreground=""#F4F6FB""/>
-              <TextBlock Text=""安装完成后，全局总控将在侧边栏、对话标题、通知与提示词身份中统一使用此名称。"" FontSize=""12.5"" Foreground=""#8E95A8"" Margin=""0,6,0,20"" TextWrapping=""Wrap""/>
-
-              <!-- Hero Required Coordinator Name Input -->
-              <StackPanel Margin=""0,0,0,18"">
-                <Grid Margin=""0,0,0,8"">
-                  <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"">
-                    <TextBlock Text=""总控自定义名称"" FontSize=""13"" FontWeight=""SemiBold"" Foreground=""#E4E8F2""/>
-                    <Border Background=""#2E1A22"" BorderBrush=""#55F87171"" BorderThickness=""1"" CornerRadius=""5"" Padding=""6,1"" Margin=""8,0,0,0"" VerticalAlignment=""Center"">
-                      <TextBlock Text=""必填"" FontSize=""10.5"" FontWeight=""Bold"" Foreground=""#FCA5A5""/>
-                    </Border>
-                  </StackPanel>
-                  <TextBlock x:Name=""TxtCharCount"" Text=""0 / 32"" FontSize=""11.5"" Foreground=""#687085"" HorizontalAlignment=""Right"" VerticalAlignment=""Center""/>
-                </Grid>
-
-                <Border x:Name=""CoordInputShell"" Background=""#0E1017"" BorderBrush=""#2E3446"" BorderThickness=""1.5"" CornerRadius=""12"" Height=""48"" Padding=""14,0"">
-                  <Grid VerticalAlignment=""Center"">
-                    <TextBlock x:Name=""TxtCoordPlaceholder"" Text=""输入自定义总控名，例如：阿醒、小舟、Jarvis、Nova…"" FontSize=""14.5"" Foreground=""#52596E"" VerticalAlignment=""Center"" IsHitTestVisible=""False"" Margin=""2,0,0,0""/>
-                    <TextBox x:Name=""TxtCoordName"" Background=""Transparent"" BorderThickness=""0"" Foreground=""#F4F6FB"" CaretBrush=""#34E0A1"" SelectionBrush=""#4434E0A1"" FontSize=""15"" FontWeight=""Medium"" MaxLength=""32"" VerticalContentAlignment=""Center""/>
-                  </Grid>
-                </Border>
-
-                <StackPanel Orientation=""Horizontal"" Margin=""2,8,0,0"" VerticalAlignment=""Center"">
-                  <Ellipse x:Name=""CoordStatusDot"" Width=""6.5"" Height=""6.5"" Fill=""#F5B041"" VerticalAlignment=""Center"" Margin=""0,0,7,0""/>
-                  <TextBlock x:Name=""TxtCoordStatus"" Text=""必填 · 请输入 1–32 个字符的自定义名称后方可安装"" FontSize=""11.8"" Foreground=""#F5B041""/>
-                </StackPanel>
-              </StackPanel>
-
-              <!-- Unified Directory Card -->
-              <Border Background=""#171A24"" BorderBrush=""#222736"" BorderThickness=""1"" CornerRadius=""13"" Padding=""16,12"" Margin=""0,0,0,16"">
-                <StackPanel>
-                  <!-- Install Dir Row -->
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width=""*""/>
-                      <ColumnDefinition Width=""Auto""/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel VerticalAlignment=""Center"" Margin=""0,0,12,0"">
-                      <TextBlock Text=""安装位置"" FontSize=""11.5"" FontWeight=""SemiBold"" Foreground=""#9AA2B6""/>
-                      <TextBlock x:Name=""TxtInstallDir"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""11.8"" Foreground=""#DCE2EE"" Margin=""0,3,0,0"" TextTrimming=""CharacterEllipsis""/>
-                    </StackPanel>
-                    <Button x:Name=""BtnBrowseInstall"" Grid.Column=""1"" Style=""{StaticResource PathBtn}"" Content=""更改"" VerticalAlignment=""Center""/>
-                  </Grid>
-
-                  <Border Height=""1"" Background=""#17FFFFFF"" Margin=""0,11""/>
-
-                  <!-- Data Dir Row -->
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width=""*""/>
-                      <ColumnDefinition Width=""Auto""/>
-                    </Grid.ColumnDefinitions>
-                    <StackPanel VerticalAlignment=""Center"" Margin=""0,0,12,0"">
-                      <StackPanel Orientation=""Horizontal"">
-                        <TextBlock Text=""数据目录"" FontSize=""11.5"" FontWeight=""SemiBold"" Foreground=""#9AA2B6""/>
-                        <Border x:Name=""BadgeLegacyData"" Background=""#162D27"" BorderBrush=""#4434E0A1"" BorderThickness=""1"" CornerRadius=""5"" Padding=""6,0.5"" Margin=""8,0,0,0"" Visibility=""Collapsed"">
-                          <TextBlock Text=""检测到已有数据 · 无缝保留"" FontSize=""10"" FontWeight=""SemiBold"" Foreground=""#34E0A1""/>
-                        </Border>
-                      </StackPanel>
-                      <TextBlock x:Name=""TxtDataDir"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""11.8"" Foreground=""#DCE2EE"" Margin=""0,3,0,0"" TextTrimming=""CharacterEllipsis""/>
-                    </StackPanel>
-                    <Button x:Name=""BtnBrowseData"" Grid.Column=""1"" Style=""{StaticResource PathBtn}"" Content=""更改"" VerticalAlignment=""Center""/>
-                  </Grid>
-                </StackPanel>
-              </Border>
-
-              <!-- 2x2 Pill Options -->
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width=""*""/>
-                  <ColumnDefinition Width=""10""/>
-                  <ColumnDefinition Width=""*""/>
-                </Grid.ColumnDefinitions>
-                <Grid.RowDefinitions>
-                  <RowDefinition Height=""Auto""/>
-                  <RowDefinition Height=""10""/>
-                  <RowDefinition Height=""Auto""/>
-                </Grid.RowDefinitions>
-
-                <CheckBox x:Name=""ChkDesktop"" Grid.Row=""0"" Grid.Column=""0"" Style=""{StaticResource TogglePillCheck}"" Content=""创建桌面快捷方式""/>
-                <CheckBox x:Name=""ChkStartMenu"" Grid.Row=""0"" Grid.Column=""2"" Style=""{StaticResource TogglePillCheck}"" Content=""创建开始菜单入口""/>
-                <CheckBox x:Name=""ChkStartup"" Grid.Row=""2"" Grid.Column=""0"" Style=""{StaticResource TogglePillCheck}"" Content=""开机自动启动""/>
-                <CheckBox x:Name=""ChkLaunch"" Grid.Row=""2"" Grid.Column=""2"" Style=""{StaticResource TogglePillCheck}"" Content=""安装完成后立即启动""/>
-              </Grid>
-            </StackPanel>
-          </Grid>
-
-          <!-- STEP 2: INSTALLING -->
-          <Grid x:Name=""PageProgress"" Grid.Row=""1"" Margin=""34,12,34,12"" Visibility=""Collapsed"">
-            <Grid.RowDefinitions>
-              <RowDefinition Height=""Auto""/>
-              <RowDefinition Height=""Auto""/>
-              <RowDefinition Height=""*""/>
-            </Grid.RowDefinitions>
-
-            <Grid Grid.Row=""0"" Margin=""0,4,0,18"">
-              <StackPanel>
-                <TextBlock Text=""正在安装 Subwake"" FontSize=""22"" FontWeight=""Bold"" Foreground=""#F4F6FB""/>
-                <TextBlock x:Name=""TxtProgressStage"" Text=""正在初始化安装任务…"" FontSize=""13"" Foreground=""#A1A7B8"" Margin=""0,6,0,0""/>
-              </StackPanel>
-              <TextBlock x:Name=""TxtProgressPct"" Text=""0%"" FontSize=""30"" FontWeight=""Bold"" Foreground=""#34E0A1"" HorizontalAlignment=""Right"" VerticalAlignment=""Center""/>
-            </Grid>
-
-            <!-- Custom Glowing Progress Bar -->
-            <StackPanel Grid.Row=""1"" Margin=""0,0,0,18"">
-              <Border x:Name=""ProgressTrack"" Height=""9"" Background=""#1D2130"" CornerRadius=""4.5"" ClipToBounds=""True"">
-                <Border x:Name=""ProgressFill"" HorizontalAlignment=""Left"" Width=""0"" Height=""9"" CornerRadius=""4.5"" Background=""{StaticResource PrismBrush}""/>
-              </Border>
-              <TextBlock x:Name=""TxtProgressFile"" Text="""" FontFamily=""Consolas"" FontSize=""11"" Foreground=""#687085"" Margin=""2,8,0,0"" TextTrimming=""CharacterEllipsis""/>
-            </StackPanel>
-
-            <!-- Terminal Milestone Feed -->
-            <Border Grid.Row=""2"" Background=""#0E1016"" BorderBrush=""#1E2332"" BorderThickness=""1"" CornerRadius=""12"" Padding=""14,12"">
-              <TextBox x:Name=""TxtInstallLog"" Background=""Transparent"" BorderThickness=""0"" Foreground=""#95A0B8"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""11.5"" IsReadOnly=""True"" AcceptsReturn=""True"" TextWrapping=""Wrap"" VerticalScrollBarVisibility=""Auto""/>
+        <!-- ==================== SCREEN 2: SERENE INSTALLING ==================== -->
+        <Grid x:Name=""PageInstalling"" Grid.Row=""1"" Visibility=""Collapsed"">
+          <StackPanel HorizontalAlignment=""Center"" VerticalAlignment=""Center"" Width=""396"" Margin=""0,-20,0,0"">
+            <Border Width=""68"" Height=""68"" CornerRadius=""18"" Background=""#0E0F12"" HorizontalAlignment=""Center"">
+              <Border.Effect>
+                <DropShadowEffect Color=""#0F172A"" BlurRadius=""18"" ShadowDepth=""5"" Opacity=""0.22""/>
+              </Border.Effect>
+              <Viewbox Width=""46"" Height=""46"">
+                <Canvas Width=""1024"" Height=""1024"">
+                  <Path Data=""" + SubwakeMarkPathData + @""" Fill=""#FFFFFF""/>
+                </Canvas>
+              </Viewbox>
             </Border>
-          </Grid>
 
-          <!-- STEP 3: DONE -->
-          <Grid x:Name=""PageDone"" Grid.Row=""1"" Margin=""34,8,34,12"" Visibility=""Collapsed"">
-            <StackPanel>
-              <StackPanel Orientation=""Horizontal"" VerticalAlignment=""Center"" Margin=""0,6,0,18"">
-                <Border Width=""50"" Height=""50"" CornerRadius=""25"" Background=""#1E34E0A1"" BorderBrush=""#5534E0A1"" BorderThickness=""1.4"">
-                  <Border.Effect>
-                    <DropShadowEffect Color=""#34E0A1"" BlurRadius=""18"" ShadowDepth=""0"" Opacity=""0.38""/>
-                  </Border.Effect>
-                  <Path Data=""M2,10.5 L8.5,17 L21.5,3"" Stroke=""#34E0A1"" StrokeThickness=""3"" StrokeStartLineCap=""Round"" StrokeEndLineCap=""Round"" StrokeLineJoin=""Round"" HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
-                </Border>
-                <StackPanel Margin=""16,0,0,0"" VerticalAlignment=""Center"">
-                  <TextBlock x:Name=""TxtDoneTitle"" Text=""Subwake 安装完成"" FontSize=""21"" FontWeight=""Bold"" Foreground=""#F4F6FB""/>
-                  <TextBlock Text=""独立运行环境、Rust 本地后端与总控身份配置均已就绪。"" FontSize=""12.5"" Foreground=""#8E95A8"" Margin=""0,4,0,0""/>
-                </StackPanel>
-              </StackPanel>
+            <TextBlock x:Name=""TxtInstallingTitle"" FontSize=""21"" FontWeight=""Bold"" Foreground=""#0F172A"" HorizontalAlignment=""Center"" Margin=""0,20,0,0""/>
+            <TextBlock x:Name=""TxtInstallSubtitle"" FontSize=""13"" Foreground=""#64748B"" HorizontalAlignment=""Center"" TextAlignment=""Center"" TextWrapping=""Wrap"" Margin=""0,6,0,34""/>
 
-              <Border Background=""#171A24"" BorderBrush=""#222736"" BorderThickness=""1"" CornerRadius=""14"" Padding=""18,16"" Margin=""0,0,0,18"">
-                <StackPanel>
-                  <Grid Margin=""0,0,0,11"">
-                    <TextBlock Text=""全局总控名称"" FontSize=""12"" Foreground=""#7C849A""/>
-                    <TextBlock x:Name=""TxtDoneCoordName"" FontSize=""13"" FontWeight=""Bold"" Foreground=""#34E0A1"" HorizontalAlignment=""Right""/>
-                  </Grid>
-                  <Border Height=""1"" Background=""#14FFFFFF"" Margin=""0,0,0,11""/>
-                  <Grid Margin=""0,0,0,11"">
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width=""96""/>
-                      <ColumnDefinition Width=""*""/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text=""安装目录"" FontSize=""12"" Foreground=""#7C849A""/>
-                    <TextBlock x:Name=""TxtDoneInstallDir"" Grid.Column=""1"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""11.8"" Foreground=""#DCE2EE"" TextAlignment=""Right"" TextTrimming=""CharacterEllipsis""/>
-                  </Grid>
-                  <Border Height=""1"" Background=""#14FFFFFF"" Margin=""0,0,0,11""/>
-                  <Grid Margin=""0,0,0,11"">
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width=""96""/>
-                      <ColumnDefinition Width=""*""/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text=""数据目录"" FontSize=""12"" Foreground=""#7C849A""/>
-                    <TextBlock x:Name=""TxtDoneDataDir"" Grid.Column=""1"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""11.8"" Foreground=""#DCE2EE"" TextAlignment=""Right"" TextTrimming=""CharacterEllipsis""/>
-                  </Grid>
-                  <Border Height=""1"" Background=""#14FFFFFF"" Margin=""0,0,0,11""/>
-                  <Grid>
-                    <Grid.ColumnDefinitions>
-                      <ColumnDefinition Width=""96""/>
-                      <ColumnDefinition Width=""*""/>
-                    </Grid.ColumnDefinitions>
-                    <TextBlock Text=""快捷方式"" FontSize=""12"" Foreground=""#7C849A""/>
-                    <TextBlock x:Name=""TxtDoneShortcuts"" Grid.Column=""1"" FontSize=""12"" Foreground=""#C5CBD9"" TextAlignment=""Right"" TextTrimming=""CharacterEllipsis""/>
-                  </Grid>
-                </StackPanel>
-              </Border>
+            <!-- Whisper-thin Modern Progress Track -->
+            <Border x:Name=""ProgressTrack"" Height=""5"" Background=""#ECEFF4"" CornerRadius=""2.5"" ClipToBounds=""True"">
+              <Border x:Name=""ProgressFill"" HorizontalAlignment=""Left"" Width=""0"" Height=""5"" CornerRadius=""2.5"" Background=""#111318""/>
+            </Border>
 
-              <CheckBox x:Name=""ChkLaunchFinal"" Style=""{StaticResource TogglePillCheck}"" Content=""关闭安装向导并立即启动 Subwake""/>
-            </StackPanel>
-          </Grid>
-
-          <!-- FOOTER BAR -->
-          <Border Grid.Row=""2"" Background=""#101219"" BorderBrush=""#18FFFFFF"" BorderThickness=""0,1,0,0"" Padding=""34,0"">
-            <Grid>
-              <TextBlock x:Name=""TxtFooterHint"" Text=""请先完成总控自定义命名"" FontSize=""12"" Foreground=""#767E94"" VerticalAlignment=""Center"" HorizontalAlignment=""Left"" MaxWidth=""270"" TextTrimming=""CharacterEllipsis""/>
-              <StackPanel Orientation=""Horizontal"" HorizontalAlignment=""Right"" VerticalAlignment=""Center"">
-                <Button x:Name=""BtnCancel"" Style=""{StaticResource GhostBtn}"" Content=""取消"" Margin=""0,0,10,0""/>
-                <Button x:Name=""BtnPrimary"" Style=""{StaticResource PrimaryBtn}"" Content=""开始安装""/>
-              </StackPanel>
+            <Grid Margin=""0,10,0,0"">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width=""*""/>
+                <ColumnDefinition Width=""Auto""/>
+              </Grid.ColumnDefinitions>
+              <TextBlock x:Name=""TxtProgressStage"" Grid.Column=""0"" FontSize=""12"" Foreground=""#64748B"" TextTrimming=""CharacterEllipsis"" Margin=""0,0,12,0""/>
+              <TextBlock x:Name=""TxtProgressPct"" Grid.Column=""1"" Text=""0%"" FontSize=""12"" FontWeight=""SemiBold"" Foreground=""#0F172A""/>
             </Grid>
+          </StackPanel>
+        </Grid>
+
+        <!-- ==================== SCREEN 3: CRISP COMPLETE ==================== -->
+        <Grid x:Name=""PageDone"" Grid.Row=""1"" Visibility=""Collapsed"">
+          <StackPanel HorizontalAlignment=""Center"" VerticalAlignment=""Center"" Width=""396"" Margin=""0,-12,0,0"">
+            <Border Width=""64"" Height=""64"" CornerRadius=""32"" Background=""#ECFDF5"" BorderBrush=""#D1FAE5"" BorderThickness=""1"" HorizontalAlignment=""Center"">
+              <Path Data=""M2,11.5 L9,18.5 L23,4"" Stroke=""#10B981"" StrokeThickness=""3"" StrokeStartLineCap=""Round"" StrokeEndLineCap=""Round"" StrokeLineJoin=""Round"" HorizontalAlignment=""Center"" VerticalAlignment=""Center""/>
+            </Border>
+
+            <TextBlock x:Name=""TxtDoneTitle"" FontSize=""22"" FontWeight=""Bold"" Foreground=""#0F172A"" HorizontalAlignment=""Center"" Margin=""0,18,0,0""/>
+            <TextBlock x:Name=""TxtDoneSubtitle"" FontSize=""13.5"" Foreground=""#64748B"" HorizontalAlignment=""Center"" TextAlignment=""Center"" TextWrapping=""Wrap"" Margin=""0,6,0,32""/>
+
+            <Button x:Name=""BtnLaunchNow"" Style=""{StaticResource PrimaryCtaBtn}""/>
+            <Button x:Name=""BtnFinishLater"" Style=""{StaticResource LinkBtn}"" HorizontalAlignment=""Center"" Margin=""0,12,0,0""/>
+          </StackPanel>
+        </Grid>
+
+        <!-- ==================== FLOATING LANGUAGE DROPDOWN OVERLAY ==================== -->
+        <Grid x:Name=""LangOverlay"" Grid.RowSpan=""2"" Panel.ZIndex=""50"" Visibility=""Collapsed"">
+          <Border x:Name=""LangBackdrop"" Background=""#01000000""/>
+          <Border HorizontalAlignment=""Right"" VerticalAlignment=""Top"" Margin=""0,38,83,0"" Width=""156"" Background=""#FFFFFF"" BorderBrush=""#E2E8F0"" BorderThickness=""1"" CornerRadius=""12"" Padding=""5"">
+            <Border.Effect>
+              <DropShadowEffect Color=""#0F172A"" BlurRadius=""20"" ShadowDepth=""5"" Opacity=""0.14""/>
+            </Border.Effect>
+            <StackPanel x:Name=""LangMenuItems""/>
           </Border>
         </Grid>
+
       </Grid>
     </Border>
   </Grid>

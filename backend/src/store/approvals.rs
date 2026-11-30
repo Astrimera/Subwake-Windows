@@ -11,11 +11,12 @@ use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
 
 impl Store {
-    pub async fn ask(&self, run: &Run, call: &PendingCall, detail: Value) -> Result<()> {
+    pub async fn ask(&self, run: &Run, call: &PendingCall, detail: Value) -> Result<String> {
         let mut tx = self.write().await?;
         assert_active(&mut tx, run).await?;
-        record_request(&mut tx, run, call, detail).await?;
-        self.commit(tx).await
+        let approval_id = record_request(&mut tx, run, call, detail).await?;
+        self.commit(tx).await?;
+        Ok(approval_id)
     }
 
     pub async fn approvals(&self, pending_only: bool) -> Result<Vec<Value>> {
@@ -123,7 +124,7 @@ pub(super) async fn record_request(
     run: &Run,
     call: &PendingCall,
     detail: Value,
-) -> Result<()> {
+) -> Result<String> {
     let changed = sqlx::query(
         "UPDATE calls SET state='approval' WHERE id=? AND run_id=? AND state='pending'",
     )
@@ -148,6 +149,7 @@ pub(super) async fn record_request(
     .await?;
     let blocker = detail["question"]
         .as_str()
+        .or_else(|| detail["text"].as_str())
         .unwrap_or("执行已暂停，需要批准工具调用。");
     report(
         db,
@@ -161,7 +163,7 @@ pub(super) async fn record_request(
         },
     )
     .await?;
-    Ok(())
+    Ok(approval)
 }
 
 pub(super) async fn resolve_for_policy(

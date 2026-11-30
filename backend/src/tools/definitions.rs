@@ -38,6 +38,30 @@ pub fn long_term_memory() -> Definition {
     )
 }
 
+pub fn agent_credentials() -> Definition {
+    def(
+        "agent_credentials",
+        "Manage encrypted login credentials, API tokens, cookies, or environment secrets maintained by the agent in Subwake's Windows DPAPI-encrypted credential vault. Use action='save' with a stable lowercase key (e.g. 'canvas-school') to store or update a credential without writing plaintext passwords into responsibilities or memory. Use action='list' to inspect metadata, action='get' to retrieve a secret only when actively authenticating, and action='delete' to remove an entry. Never echo raw secrets back to the user in chat replies.",
+        json!({
+            "action": {"enum": ["save", "list", "get", "delete"]},
+            "key": {"type": "string", "description": "Stable lowercase slug key (a-z0-9._-), e.g. 'canvas-school'. Reuse the same key to update."},
+            "label": {"type": "string", "description": "Human-readable display name, e.g. 'University Canvas Account'."},
+            "kind": {"enum": ["login", "api_token", "cookie", "env", "other"]},
+            "service_url": {"type": "string", "description": "Optional login URL or service endpoint."},
+            "username": {"type": "string", "description": "Optional username, email, or account ID."},
+            "secret": {"type": "string", "description": "Password, API token, or cookie secret (encrypted via Windows DPAPI at rest; omitted from save/list outputs and scrubbed from history)."},
+            "clear_secret": {"type": "boolean", "description": "Set true on save to clear an existing stored secret."},
+            "notes": {"type": "string", "description": "Non-secret usage notes (e.g. SSO steps, login flow, 2FA hint)."},
+            "scope": {"enum": ["global", "project", "chat"]},
+            "project_id": {"type": "string"},
+            "id": {"type": "string", "description": "Optional credential record ID for get/delete."},
+            "query": {"type": "string", "description": "Optional keyword filter for list."},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+        }),
+        &["action"],
+    )
+}
+
 pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     let string = json!({"type":"string"});
     let optional_string = json!({"type":["string","null"]});
@@ -161,9 +185,18 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "ask_user",
-            "Pause and ask the user a question that affects execution.",
-            json!({"question":string}),
-            &["question"],
+            "Ask the user to decide (mode='ask', pauses), send an important alert (mode='notice', non-blocking), or upsert a quiet status update (mode='fyi', supports dedupe_key).",
+            json!({
+                "question":optional_string,
+                "mode":{"type":"string","enum":["ask","notice","fyi"]},
+                "title":optional_string,
+                "text":optional_string,
+                "options":names,
+                "recommend":optional_string,
+                "about":optional_string,
+                "dedupe_key":optional_string
+            }),
+            &[],
         ),
         def(
             "read_task_artifact",
@@ -210,29 +243,47 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     list
 }
 
+pub fn schedule_followup() -> Definition {
+    def(
+        "schedule_followup",
+        "Book a one-shot future follow-up wakeup (delay_minutes or run_at_ms) with a reason, then end your turn cleanly instead of sleeping.",
+        json!({
+            "delay_minutes":{"type":"integer","minimum":1,"maximum":10080},
+            "run_at_ms":{"type":"integer"},
+            "reason":{"type":"string"},
+            "responsibility_id":{"type":["string","null"]}
+        }),
+        &["reason"],
+    )
+}
+
 pub fn responsibility_proposal() -> Definition {
     def(
         "propose_responsibility",
-        "Prepare a draft for recurring work the user requested. A confirmation card lets the user review and create it. For work that belongs to a project, use the exact registered title or ID when known. For standalone work, leave project unset. For calendar schedules, omit the UTC offset to use the desktop's local offset.",
+        "Prepare a draft for recurring work the user requested. Scheduled work notifies the Coordinator directly and stays silent when nothing important changed. Bind saved agent_credentials keys in credential_keys (never plaintext secrets).",
         json!({
             "title":{"type":"string"},
             "project":{"type":["string","null"]},
             "objective":{"type":"string"},
             "deliverable":{"type":"string"},
+            "credential_keys":{"type":"array","items":{"type":"string"}},
+            "silent_when_idle":{"type":"boolean"},
             "trigger":{
                 "type":"object",
                 "additionalProperties":false,
-                "description":"Provide only fields for the chosen kind. manual needs no others. interval needs minutes. calendar needs days, hour, minute, and optionally offset_minutes. github needs owner, repo, branch, and minutes (at least 5).",
                 "properties":{
-                    "kind":{"type":"string","enum":["manual","interval","calendar","github"]},
+                    "kind":{"type":"string","enum":["manual","interval","calendar","github","webhook","http_probe","command_probe"]},
                     "minutes":{"type":"integer","minimum":1,"maximum":1440},
-                    "days":{"type":"array","items":{"type":"integer","minimum":0,"maximum":6},"description":"Selected days with Sunday as 0"},
+                    "days":{"type":"array","items":{"type":"integer","minimum":0,"maximum":6}},
                     "hour":{"type":"integer","minimum":0,"maximum":23},
                     "minute":{"type":"integer","minimum":0,"maximum":59},
                     "offset_minutes":{"type":["integer","null"],"minimum":-840,"maximum":840},
                     "owner":{"type":"string"},
                     "repo":{"type":"string"},
-                    "branch":{"type":"string"}
+                    "branch":{"type":"string"},
+                    "description":{"type":["string","null"]},
+                    "url":{"type":"string"},
+                    "command":{"type":"string"}
                 },
                 "required":["kind"]
             }

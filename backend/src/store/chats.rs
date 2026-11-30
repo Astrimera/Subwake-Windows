@@ -148,7 +148,7 @@ impl Store {
             chat.settings = settings;
         }
         if change.archived == Some(true) && chat.kind == "top" {
-            return Err(Fault::invalid("the top CodeY chat is always available"));
+            return Err(Fault::invalid("the top Subwake chat is always available"));
         }
         if let Some(through) = change.read_through {
             let last: i64 =
@@ -187,7 +187,9 @@ impl Store {
         let mode = mode.map(ChatMode::as_str);
         let rows: Vec<ChatListRow> = sqlx::query_as(
             "SELECT c.*, (4*(c.kind='top')+2*COALESCE(p.manager_chat_id=c.id,0)+c.pinned) AS priority,
-             (SELECT COUNT(*) FROM messages m WHERE m.chat_id=c.id AND m.seq>c.read_seq
+             (SELECT COUNT(*) FROM messages m LEFT JOIN runs r ON r.id=m.run_id
+               WHERE m.chat_id=c.id AND m.seq>c.read_seq
+               AND COALESCE(r.silent, 0)=0
                AND json_extract(m.item,'$.type') IN ('assistant','notice')
                AND COALESCE(json_extract(m.item,'$.text'),'') <> '') AS unread,
              (SELECT r.state FROM runs r WHERE r.chat_id=c.id ORDER BY

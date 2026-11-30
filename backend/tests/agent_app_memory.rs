@@ -110,8 +110,8 @@ async fn coordinator_installs_extensions_and_other_tiers_cannot_call_application
         "---\nname: useful\ndescription: Test skill\n---\nFixture workflow",
     )?;
     std::fs::write(
-        plugin.join("codey-plugin.json"),
-        r#"{"manifest_version":1,"name":"CodeY routine","skills":["useful"]}"#,
+        plugin.join("subwake-plugin.json"),
+        r#"{"manifest_version":1,"name":"Subwake routine","skills":["useful"]}"#,
     )?;
     let mock = Server::start(Router::new().route("/v1/chat/completions", post({
         let plugin = plugin.clone();
@@ -119,22 +119,22 @@ async fn coordinator_installs_extensions_and_other_tiers_cannot_call_application
             let plugin = plugin.clone();
             async move {
                 let tools = array(&body["tools"]);
-                let exposed = tools.iter().any(|tool| tool["function"]["name"] == "codey_app");
+                let exposed = tools.iter().any(|tool| tool["function"]["name"] == "subwake_app");
                 let last = last_chat_tool(&body);
                 let answer = if latest_input(&body) == "manager app request" {
                     if last.is_some() { Answer::Text("Done.") } else {
-                        call("manager","codey_app",json!({"action":if exposed { "extensions" } else { "describe" }}))
+                        call("manager","subwake_app",json!({"action":if exposed { "extensions" } else { "describe" }}))
                     }
                 } else {
                     assert!(exposed);
                     match last.as_ref().map(|(id,_)| *id) {
-                        Some("skill") => call("plugin","codey_app",json!({"action":"extension.install_plugin","body":{"directory":plugin}})),
-                        Some("plugin") => call("mcp","codey_app",json!({"action":"extension.add_mcp","body":{
+                        Some("skill") => call("plugin","subwake_app",json!({"action":"extension.install_plugin","body":{"directory":plugin}})),
+                        Some("plugin") => call("mcp","subwake_app",json!({"action":"extension.add_mcp","body":{
                             "name":"Fixture","transport":{"type":"stdio","command":"fixture-only","env":{"SECRET":"FIXTURE_SECRET_ENV"}}}})),
-                        Some("mcp") => call("list","codey_app",json!({"action":"extensions"})),
-                        Some("list") => call("approve","codey_app",json!({"action":"approval.resolve","id":"other"})),
+                        Some("mcp") => call("list","subwake_app",json!({"action":"extensions"})),
+                        Some("list") => call("approve","subwake_app",json!({"action":"approval.resolve","id":"other"})),
                         Some("approve") => Answer::Text("Done."),
-                        _ => call("skill","codey_app",json!({"action":"extension.install_skill","body":{"directory":plugin.join("useful")}})),
+                        _ => call("skill","subwake_app",json!({"action":"extension.install_skill","body":{"directory":plugin.join("useful")}})),
                     }
                 };
                 chat_sse(answer)
@@ -157,7 +157,7 @@ async fn coordinator_installs_extensions_and_other_tiers_cannot_call_application
     assert!(
         array(&catalog["plugins"])
             .iter()
-            .any(|plugin| plugin["name"] == "CodeY routine")
+            .any(|plugin| plugin["name"] == "Subwake routine")
     );
     assert_eq!(catalog["mcp_servers"][0]["spec"]["name"], "Fixture");
     if cfg!(windows) {
@@ -188,7 +188,7 @@ async fn coordinator_installs_extensions_and_other_tiers_cannot_call_application
     let chat = id(&manager);
     let manager_run = run(&back, chat, "manager app request").await?;
     assert_eq!(
-        tool_result(&back, chat, &manager_run, "codey_app").await?["error"],
+        tool_result(&back, chat, &manager_run, "subwake_app").await?["error"],
         "tool is not enabled for this chat"
     );
     back.stop().await?;

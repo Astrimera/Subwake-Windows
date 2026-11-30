@@ -11,6 +11,7 @@ import type {
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
 import { ComputerUseSession } from "./ComputerUseSession";
+import { QqBridgePanel } from "./QqBridgePanel";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
@@ -916,7 +917,11 @@ export function PluginsPage({
             </div>
 
             <div className="cy-plugin-detail-body">
-              {selectedPlugin.id === "computer-use-ultra" ? <ComputerUseSession /> : <>
+              {selectedPlugin.id === "computer-use-ultra" ? (
+                <ComputerUseSession />
+              ) : selectedPlugin.id === "qq-bridge" ? (
+                <QqBridgePanel onNotify={onNotify} />
+              ) : <>
               {selectedPlugin.description ? (
                 <p className="cy-plugin-detail-desc">{selectedPlugin.description}</p>
               ) : null}

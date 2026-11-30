@@ -15,7 +15,7 @@ import { cn, modelEfforts } from "../lib/format";
 import { isV1RunActive, mapV1ApprovalToPendingRequest } from "../lib/v1Adapters";
 import { v1Api } from "../lib/v1Client";
 import {
-  CodeYMarkSmall,
+  SubwakeMarkSmall,
   IconAlert,
   IconArrowLeft,
   IconCheck,
@@ -193,7 +193,7 @@ export function HistoryModal({
 
   // Load projects list once when opening modal
   useEffect(() => {
-    if (!open || !hasDesktopBridge() || !window.codey?.v1Request) return;
+    if (!open || !hasDesktopBridge() || !window.subwake?.v1Request) return;
     let active = true;
     void v1Api
       .listProjects()
@@ -895,7 +895,7 @@ export function HistoryModal({
                       ) : (
                         <div className="cy-msg-assistant">
                           <div className="cy-msg-avatar" aria-hidden="true">
-                            <CodeYMarkSmall size={17} />
+                            <SubwakeMarkSmall size={17} />
                           </div>
                           <div className="cy-msg-assistant-col">
                             <MarkdownContent content={msg.text} className="cy-msg-markdown" />
@@ -955,7 +955,7 @@ export function HistoryModal({
               <Composer
                 key={target.id}
                 mode="history"
-                draftKey={`codey-history:${target.id}`}
+                draftKey={`subwake-history:${target.id}`}
                 disabled={sending}
                 sending={sending}
                 connections={connections}

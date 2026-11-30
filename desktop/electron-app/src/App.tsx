@@ -9,6 +9,7 @@ import type {
   MediaPreview,
   ModelIntensity,
   V1Skill,
+  DesktopUpdateStatus,
   NewChatTarget,
   PermissionSelection,
   ResolvedTheme,
@@ -121,7 +122,7 @@ import {
   type PrismToneConfig,
 } from "./lib/prismSettings";
 import { ErrorBoundary, ToastStack, type ToastItem, type ToastTone } from "./components/ErrorBoundary";
-import { CodeYMarkLarge, IconAlert, IconCalendar, IconDatabase, IconRefresh } from "./components/Icons";
+import { SubwakeMarkLarge, IconAlert, IconCalendar, IconDatabase, IconKey, IconRefresh } from "./components/Icons";
 
 const SkillsPage = React.lazy(() =>
   import("./components/pages/SkillsPage").then((m) => ({ default: m.SkillsPage }))
@@ -147,23 +148,23 @@ const SettingsPage = React.lazy(() =>
 
 type AsideMode = "collapsed" | "normal" | "expanded";
 
-const LS_SESSION = "codey-dot-session";
-const LS_QUICK_SESSION = "codey-quick-session";
-const LS_TARGET = "codey-dot-target";
-const LS_ASIDE = "codey-aside-mode";
-const LS_THEME = "codey-theme";
-const LS_SIDEBAR = "codey-sidebar-open";
-const LS_PAGE = "codey-active-page";
-const LS_SIDEBAR_W = "codey-sidebar-w";
-const LS_INSPECTOR_W = "codey-inspector-w";
-const LS_UI_SCALE = "codey-ui-scale";
-const LS_CHAT_DENSITY = "codey-chat-density";
+const LS_SESSION = "subwake-dot-session";
+const LS_QUICK_SESSION = "subwake-quick-session";
+const LS_TARGET = "subwake-dot-target";
+const LS_ASIDE = "subwake-aside-mode";
+const LS_THEME = "subwake-theme";
+const LS_SIDEBAR = "subwake-sidebar-open";
+const LS_PAGE = "subwake-active-page";
+const LS_SIDEBAR_W = "subwake-sidebar-w";
+const LS_INSPECTOR_W = "subwake-inspector-w";
+const LS_UI_SCALE = "subwake-ui-scale";
+const LS_CHAT_DENSITY = "subwake-chat-density";
 
 const DEFAULT_SIDEBAR_W = 268;
 const DEFAULT_INSPECTOR_W = 356;
 
 const VALID_PAGES = new Set<AppPageId>([
-  "codey",
+  "subwake",
   "quick",
   "skills",
   "plugins",
@@ -175,7 +176,7 @@ const VALID_PAGES = new Set<AppPageId>([
 ]);
 
 const NUMBER_SHORTCUT_PAGES: AppPageId[] = [
-  "codey",
+  "subwake",
   "quick",
   "skills",
   "plugins",
@@ -232,6 +233,23 @@ function formatEventText(ev: V1Event): string {
 }
 
 export function App() {
+  const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus | null>(null);
+  useEffect(() => {
+    if (!hasDesktopBridge()) return;
+    let active = true;
+    let receivedEvent = false;
+    const unsubscribe = desktopBridge.onUpdateStatus((status) => {
+      receivedEvent = true;
+      if (active) setDesktopUpdate(status);
+    });
+    void desktopBridge.getUpdateStatus().then((status) => {
+      if (active && !receivedEvent) setDesktopUpdate(status);
+    }).catch(() => {});
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
   const { t } = useI18n();
   const bridgeAvailable = hasDesktopBridge();
 
@@ -323,12 +341,12 @@ export function App() {
 
   // Layout & Navigation state
   const [activePage, setActivePage] = useState<AppPageId>(() => {
-    const raw = readStringStorage(LS_PAGE, "codey");
+    const raw = readStringStorage(LS_PAGE, "subwake");
     const migrated = (raw === "codex" ? "quick" : raw) as AppPageId;
-    return VALID_PAGES.has(migrated) ? migrated : "codey";
+    return VALID_PAGES.has(migrated) ? migrated : "subwake";
   });
   const [mountedPages, setMountedPages] = useState<Set<AppPageId>>(
-    () => new Set<AppPageId>(["codey", activePage])
+    () => new Set<AppPageId>(["subwake", activePage])
   );
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const n = Number(readStringStorage(LS_SIDEBAR_W, String(DEFAULT_SIDEBAR_W)));
@@ -352,7 +370,7 @@ export function App() {
   });
 
   const [runningAutomationsCount, setRunningAutomationsCount] = useState<number>(0);
-  const [codeyPrefill, setCodeyPrefill] = useState<{ text: string; nonce: number } | null>(null);
+  const [subwakePrefill, setSubwakePrefill] = useState<{ text: string; nonce: number } | null>(null);
   const [quickPrefill, setQuickPrefill] = useState<{ text: string; nonce: number } | null>(null);
 
   // Quick Chat state (mode="quick")
@@ -391,6 +409,7 @@ export function App() {
   const quickSupported = hasV1Feature(v1Capabilities, "quick_chat");
   const responsibilitiesSupported = hasV1Feature(v1Capabilities, "responsibilities");
   const longTermMemorySupported = hasV1Feature(v1Capabilities, "agent_long_term_memory");
+  const credentialsSupported = hasV1Feature(v1Capabilities, "agent_credentials");
   const proposalsSupported = hasV1Feature(v1Capabilities, "responsibility_proposals");
   const delegationSupported = hasV1Feature(v1Capabilities, "three_tier_delegation");
   const singleProjectManager = hasV1Feature(v1Capabilities, "project_manager_chat");
@@ -440,7 +459,7 @@ export function App() {
     if (profileName) return profileName;
     const topChat = v1Chats.find((c) => c.id === topChatId || c.kind === "top");
     const topTitle = topChat?.title?.trim();
-    if (topTitle && topTitle !== "Your Subwake" && topTitle !== "Your CodeY") {
+    if (topTitle && topTitle !== "Your Subwake") {
       return topTitle;
     }
     return null;
@@ -787,10 +806,10 @@ export function App() {
           return next;
         });
       } else if (cmd === "new-project") {
-        setActivePage("codey");
+        setActivePage("subwake");
         void createProjectRef.current?.();
       } else if (cmd === "new-chat") {
-        setActivePage("codey");
+        setActivePage("subwake");
         setIsNewDraft(true);
         setSelectedSessionId(null);
         setNewTarget({ kind: "loose" });
@@ -1182,7 +1201,7 @@ export function App() {
     }
   }, [isNewQuickDraft, selectedQuickChatId]);
 
-  // Derived active chat & workspace (mode-aware for Your CodeY vs Quick Chat)
+  // Derived active chat & workspace (mode-aware for Your Subwake vs Quick Chat)
   const isQuickView = activePage === "quick";
   const activeChat = useMemo(() => {
     if (isQuickView) {
@@ -1322,6 +1341,21 @@ export function App() {
           break;
         }
 
+        case "run.silent": {
+          if (ev.run_id) {
+            setStreamingDeltasByRun((prev) => {
+              if (!prev[ev.run_id!]) return prev;
+              const next = { ...prev };
+              delete next[ev.run_id!];
+              return next;
+            });
+          }
+          if (ev.chat_id && ev.chat_id === activeId) {
+            void syncChatTimeline(ev.chat_id);
+          }
+          break;
+        }
+
         case "model.completed":
         case "message.appended": {
           if (ev.run_id) {
@@ -1408,11 +1442,16 @@ export function App() {
                             error: run.error,
                           }),
                           sessionId: run.chat_id,
-                          page: "codey",
+                          page: "subwake",
                           urgent: true,
                         })
                         .catch(() => {});
-                    } else if (run.state === "succeeded" && ev.kind === "run.state" && ev.data.state === "succeeded") {
+                    } else if (
+                      run.state === "succeeded" &&
+                      !run.silent &&
+                      ev.kind === "run.state" &&
+                      ev.data.state === "succeeded"
+                    ) {
                       void v1Api.getChat(run.chat_id).then((chat) => {
                         if (chat.kind === "agent") return;
                         const notifyTitle =
@@ -1428,7 +1467,7 @@ export function App() {
                                 : chat.title,
                           }),
                           sessionId: run.chat_id,
-                          page: "codey",
+                          page: "subwake",
                         });
                       })
                         .catch(() => {});
@@ -1494,7 +1533,7 @@ export function App() {
                     "Subwake",
                 }),
                 sessionId: ev.chat_id || undefined,
-                page: "codey",
+                page: "subwake",
                 urgent: true,
               })
               .catch(() => {});
@@ -1684,7 +1723,15 @@ export function App() {
             .getChatgptAuth()
             .then((auth) => setV1ChatgptAuth(auth))
             .catch(() => {});
-          void refreshModelCatalog().catch(() => {});
+          const quotaOnly =
+            ev.data?.quota_updated_at != null &&
+            ev.data?.model_count == null &&
+            ev.data?.account_id == null &&
+            ev.data?.active_account_id == null &&
+            ev.data?.status !== "disconnected";
+          if (!quotaOnly) {
+            void refreshModelCatalog().catch(() => {});
+          }
           break;
         }
 
@@ -1821,12 +1868,15 @@ export function App() {
     return allSessions.find((s) => s.id === activeChat.id) || null;
   }, [isQuickView, isNewQuickDraft, isNewDraft, activeChat, allSessions]);
 
-  const globalChatActive = activePage === "codey" && activeSession?.id === topChatId;
+  const globalChatActive = activePage === "subwake" && activeSession?.id === topChatId;
   const isCoordinatorChat = responsibilitiesSupported && globalChatActive;
-  const managerMemory = longTermMemorySupported && activePage === "codey" && !globalChatActive &&
+  const managerMemory = (longTermMemorySupported || credentialsSupported) && activePage === "subwake" && !globalChatActive &&
     activeSession && activeChat && activeChat.mode !== "quick" && activeChat.kind !== "agent"
     ? activeChat : null;
-  const openWorkPanel = isCoordinatorChat || (managerMemory && workPanel?.tab === "memory") ? workPanel : null;
+  const openWorkPanel =
+    isCoordinatorChat || (managerMemory && (workPanel?.tab === "memory" || workPanel?.tab === "credentials"))
+      ? workPanel
+      : null;
   const workOverview = useResponsibilities(isCoordinatorChat);
   const activeAsideMode = openWorkPanel ? "collapsed" : globalChatActive ? coordinatorAsideMode : asideMode;
 
@@ -1868,9 +1918,19 @@ export function App() {
     </button>
   );
 
+  const credentialsButton = credentialsSupported ? (
+    <button type="button" className={cn("cy-btn cy-btn-ghost cy-btn-sm", openWorkPanel?.tab === "credentials" && "is-active")}
+      aria-label={t("workChat.credentials")} title={t("workChat.credentials")}
+      aria-expanded={openWorkPanel?.tab === "credentials"}
+      aria-controls={openWorkPanel?.tab === "credentials" ? "cy-coordinator-work-panel" : undefined}
+      onClick={() => showWorkPanel("credentials")}>
+      <IconKey size={15} /><span>{t("workChat.credentials")}</span>
+    </button>
+  ) : null;
+
   function planWorkInChat() {
     setWorkPanel(null);
-    setCodeyPrefill({ text: t("workChat.beginPrompt"), nonce: Date.now() });
+    setSubwakePrefill({ text: t("workChat.beginPrompt"), nonce: Date.now() });
   }
 
   const activeChatRun = useMemo<V1Run | null>(() => {
@@ -2077,7 +2137,7 @@ export function App() {
 
     if (
       !backendReady ||
-      (activePage !== "codey" && activePage !== "quick") ||
+      (activePage !== "subwake" && activePage !== "quick") ||
       !activeChat ||
       hasBlockingModal
     ) {
@@ -2169,7 +2229,7 @@ export function App() {
         const tag = (document.activeElement as HTMLElement | null)?.tagName;
         if (tag !== "INPUT" && tag !== "TEXTAREA") {
           e.preventDefault();
-          setActivePage("codey");
+          setActivePage("subwake");
           setIsNewDraft(true);
           setSelectedSessionId(null);
           setNewTarget({ kind: "loose" });
@@ -2211,7 +2271,7 @@ export function App() {
         } else {
           setIsNewDraft(false);
           setSelectedSessionId(id);
-          setActivePage("codey");
+          setActivePage("subwake");
         }
         return;
       }
@@ -2227,14 +2287,14 @@ export function App() {
           } else {
             setIsNewDraft(false);
             setSelectedSessionId(chat.id);
-            setActivePage("codey");
+            setActivePage("subwake");
           }
           void loadChatDetails(chat.id);
         })
         .catch(() => {
           setIsNewDraft(false);
           setSelectedSessionId(id);
-          setActivePage("codey");
+          setActivePage("subwake");
         });
     },
     [chatsById, loadChatDetails, mergeV1ChatRows]
@@ -2301,7 +2361,7 @@ export function App() {
       if (mode === "work") return saved;
       if (mode === "quick") handleStartNewQuickChat(target);
       else {
-        setActivePage("codey");
+        setActivePage("subwake");
         handleStartNewChat(target);
       }
     } catch (error) {
@@ -2313,8 +2373,8 @@ export function App() {
 
   const handleReviewGitChanges = useCallback((prompt: string) => {
     setWorkPanel(null);
-    setCodeyPrefill({ text: prompt, nonce: Date.now() });
-    setActivePage("codey");
+    setSubwakePrefill({ text: prompt, nonce: Date.now() });
+    setActivePage("subwake");
   }, []);
 
   const handleQuickPin = useCallback(
@@ -2800,14 +2860,14 @@ export function App() {
         await handleChangeV1Settings(withSkill(activeChat?.settings || draftSettings));
       }
       setWorkPanel(null);
-      setCodeyPrefill(prompt);
-      setActivePage("codey");
+      setSubwakePrefill(prompt);
+      setActivePage("subwake");
     }
   }, [activeChat, draftSettings, handleChangeV1Settings, handleStartNewChat, handleStartNewQuickChat, v1IntensitySettings]);
 
   const resolveSendModel = useCallback(
     async (reference: string | null | undefined) => {
-      const selected = reference === "codey-unconfigured" ? null : reference;
+      const selected = reference === "subwake-unconfigured" ? null : reference;
       // Check the current catalog before translating an older slug or rejecting a missing ID.
       const catalog =
         !v1Models.length || (selected && !v1Models.some((model) => model.id === selected))
@@ -2873,7 +2933,7 @@ export function App() {
 
       const handleModelRejection = (error: unknown): never => {
         // Electron forwards the backend error message, but drops the HTTP status.
-        if (!(error instanceof Error) || !error.message.endsWith("choose a configured CodeY model")) {
+        if (!(error instanceof Error) || !error.message.endsWith("choose a configured Subwake model")) {
           throw error;
         }
         if (pending) pending.modelRejected = true;
@@ -3161,7 +3221,7 @@ export function App() {
   );
 
   // Sync dynamic tray tooltip with active runs, unread messages & pending approvals
-  const unreadCodeyCount = useMemo(
+  const unreadSubwakeCount = useMemo(
     () => sessions.reduce((sum, s) => sum + (s.unread_count || 0), 0),
     [sessions]
   );
@@ -3186,7 +3246,7 @@ export function App() {
     void desktopBridge
       .setTrayStatus({
         running: activeAgentsCount + runningAutomationsCount,
-        unread: unreadCodeyCount + unreadQuickCount,
+        unread: unreadSubwakeCount + unreadQuickCount,
         approvals: totalPendingApprovals,
       })
       .catch(() => {});
@@ -3194,7 +3254,7 @@ export function App() {
     bridgeAvailable,
     activeAgentsCount,
     runningAutomationsCount,
-    unreadCodeyCount,
+    unreadSubwakeCount,
     unreadQuickCount,
     totalPendingApprovals,
   ]);
@@ -3269,10 +3329,10 @@ export function App() {
     const parentChat = chatsById.get(parentChatId);
     const parentLabel =
       parentChatId === topChatId
-        ? coordinatorName || parentChat?.title || t("sidebar.globalCodey")
+        ? coordinatorName || parentChat?.title || t("sidebar.globalSubwake")
         : parentChat?.project_id
           ? projectsById.get(parentChat.project_id)?.title || parentChat.title
-          : parentChat?.title || coordinatorName || t("sidebar.globalCodey");
+          : parentChat?.title || coordinatorName || t("sidebar.globalSubwake");
     return {
       role,
       parentChatId,
@@ -3323,10 +3383,10 @@ export function App() {
         />
       ) : null}
       <TitleBar
-        sidebarOpen={activePage === "codey" ? sidebarOpen : false}
+        sidebarOpen={activePage === "subwake" ? sidebarOpen : false}
         onToggleSidebar={() => {
-          if (activePage !== "codey") {
-            setActivePage("codey");
+          if (activePage !== "subwake") {
+            setActivePage("subwake");
             if (!sidebarOpen) handleToggleSidebar();
           } else {
             handleToggleSidebar();
@@ -3334,7 +3394,7 @@ export function App() {
         }}
         onOpenCommandPalette={() => setCommandOpen(true)}
         onOpenMonitor={() =>
-          setActivePage((prev) => (prev === "monitor" ? "codey" : "monitor"))
+          setActivePage((prev) => (prev === "monitor" ? "subwake" : "monitor"))
         }
         onOpenModels={() => {
           setModelsInitialAdding(false);
@@ -3358,7 +3418,7 @@ export function App() {
         <main className="cy-boot-screen">
           <div className="cy-boot-card">
             <div className="cy-boot-logo-wrap">
-              <CodeYMarkLarge size={56} />
+              <SubwakeMarkLarge size={56} />
             </div>
             <h1 className="cy-boot-title">{t("app.name")}</h1>
             <p className="cy-boot-sub">
@@ -3403,6 +3463,7 @@ export function App() {
           }
         >
           <NavRail
+            desktopUpdate={desktopUpdate}
             quickSupported={quickSupported}
             coordinatorName={coordinatorName}
             activePage={activePage}
@@ -3422,12 +3483,12 @@ export function App() {
             activeAgentsCount={activeAgentsCount}
             pendingApprovalsCount={totalPendingApprovals}
             runningAutomationsCount={runningAutomationsCount}
-            unreadCodeyCount={unreadCodeyCount}
+            unreadSubwakeCount={unreadSubwakeCount}
             unreadQuickCount={unreadQuickCount}
           />
 
-          {/* Keep-Alive: Your CodeY Rust v1 workspace */}
-          <div className={cn("cy-keepalive-pane", activePage !== "codey" && "is-hidden")}>
+          {/* Keep-Alive: Your Subwake Rust v1 workspace */}
+          <div className={cn("cy-keepalive-pane", activePage !== "subwake" && "is-hidden")}>
             <ErrorBoundary label="Sidebar">
               <Sidebar
                 open={sidebarOpen}
@@ -3502,7 +3563,7 @@ export function App() {
                   asideMode={activeAsideMode}
                   pollError={pollError}
                   operationError={operationError}
-                  prefill={codeyPrefill}
+                  prefill={subwakePrefill}
                   activeRun={activeChatRun}
                   messageJump={messageJump}
                   recoveryCalls={activeRecoveryCalls}
@@ -3517,7 +3578,7 @@ export function App() {
                   onCancelRun={handleCancelRun}
                   onResolveRecovery={handleResolveRecovery}
                   onChangeV1Settings={handleChangeV1Settings}
-                  onConsumePrefill={() => setCodeyPrefill(null)}
+                  onConsumePrefill={() => setSubwakePrefill(null)}
                   onToast={pushToast}
                   onClearError={() => setOperationError("")}
                   onShowAside={() => changeActiveAside("normal")}
@@ -3536,7 +3597,12 @@ export function App() {
                   }}
                   onReplyRequest={handleReplyRequest}
                   onChangeSettings={handleChangeSettings}
-                  headerActions={managerMemory ? <div className="cy-coordinator-tools">{memoryButton}</div> : undefined}
+                  headerActions={managerMemory ? (
+                    <div className="cy-coordinator-tools">
+                      {longTermMemorySupported && memoryButton}
+                      {credentialsButton}
+                    </div>
+                  ) : undefined}
                   workConversation={isCoordinatorChat ? {
                     actions: (
                       <div className="cy-coordinator-tools">
@@ -3548,6 +3614,7 @@ export function App() {
                           <IconCalendar size={15} /><span>{t("workChat.work")}</span>
                         </button>
                         {memoryButton}
+                        {credentialsButton}
                       </div>
                     ),
                     onPlanInChat: proposalsSupported ? planWorkInChat : undefined,
@@ -3747,7 +3814,7 @@ export function App() {
           {/* Keep-Alive Secondary Pages */}
           <Suspense
             fallback={
-              activePage !== "codey" && activePage !== "quick" ? (
+              activePage !== "subwake" && activePage !== "quick" ? (
                 <div className="cy-page-stage">
                   <div className="cy-boot-screen">
                     <div className="cy-waiting-dots" aria-label={t("app.loading")}>
@@ -3773,7 +3840,7 @@ export function App() {
                     activeWorkspace={effectiveWorkspacePath}
                     v1Capabilities={v1Capabilities}
                     v1RefreshNonce={extensionsRefreshNonce}
-                    onUseSkillInCodey={(skill, project) => void useSkillInChat("workspace", skill, project)}
+                    onUseSkillInSubwake={(skill, project) => void useSkillInChat("workspace", skill, project)}
                     onUseSkillInQuick={(skill, project) => void useSkillInChat("quick", skill, project)}
                     onOpenSkillImport={() => handleOpenHarnessImport("skills")}
                     onNotify={handlePageNotify}
@@ -3888,6 +3955,7 @@ export function App() {
               >
                 <ErrorBoundary label="SettingsPage">
                   <SettingsPage
+                    desktopUpdate={desktopUpdate}
                     themePref={themePref}
                     onChangeTheme={setThemePref}
                     prismSettings={prismSettings}
@@ -3964,7 +4032,7 @@ export function App() {
         onSelectSession={handleSelectSession}
         onNavigatePage={setActivePage}
         onNewChat={() => {
-          setActivePage("codey");
+          setActivePage("subwake");
           handleStartNewChat({ kind: "loose" });
         }}
         onNewProject={() => void handleCreateProject()}

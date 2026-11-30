@@ -143,7 +143,7 @@ pub(crate) async fn initialize(db: &mut SqliteConnection, data_dir: &Path) -> Re
     }
     if !current.name.trim().is_empty() {
         sqlx::query(
-            "UPDATE chats SET title=? WHERE id='top' AND title IN ('顶层 CodeY','顶层 Subwake')",
+            "UPDATE chats SET title=? WHERE id='top' AND title = '顶层 Subwake'",
         )
         .bind(&current.name)
         .execute(&mut *db)

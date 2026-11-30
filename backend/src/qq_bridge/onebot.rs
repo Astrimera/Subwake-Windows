@@ -1,0 +1,370 @@
+use super::media::{path_to_file_uri, safe_filename};
+use crate::error::{Fault, Result};
+use futures::StreamExt;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::Duration;
+
+#[derive(Clone)]
+pub(crate) struct OneBotClient {
+    local: reqwest::Client,
+    media: reqwest::Client,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ProbeSnapshot {
+    pub checked_at: i64,
+    pub reachable: bool,
+    pub online: bool,
+    pub good: bool,
+    pub login_user_id: Option<String>,
+    pub login_nickname: Option<String>,
+    pub error: Option<String>,
+}
+
+impl OneBotClient {
+    pub(crate) fn new() -> Result<Self> {
+        // Dedicated no_proxy client so system proxies (e.g. Clash/v2ray) never intercept 127.0.0.1!
+        let local = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(25))
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .map_err(Fault::internal)?;
+        let media = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(8))
+            .build()
+            .map_err(Fault::internal)?;
+        Ok(Self { local, media })
+    }
+
+    pub(crate) async fn call_action(
+        &self,
+        base_url: &str,
+        token: &str,
+        action: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let endpoint = format!("{}/{}", base_url.trim_end_matches('/'), action);
+        let mut req = self.local.post(&endpoint).json(&params);
+        if !token.trim().is_empty() {
+            req = req.header("Authorization", format!("Bearer {}", token.trim()));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| Fault::upstream(format!("OneBot {action} 请求失败: {e}")))?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| Fault::upstream(format!("读取 OneBot {action} 响应失败: {e}")))?;
+        if !status.is_success() {
+            return Err(Fault::upstream(format!(
+                "OneBot {action} 返回 HTTP {}: {}",
+                status.as_u16(),
+                body.chars().take(240).collect::<String>()
+            )));
+        }
+        let parsed: Value = serde_json::from_str(&body)
+            .map_err(|e| Fault::upstream(format!("OneBot {action} 返回非法 JSON: {e}")))?;
+        let retcode = parsed.get("retcode").and_then(Value::as_i64).unwrap_or(-1);
+        let ob_status = parsed.get("status").and_then(Value::as_str).unwrap_or("");
+        if retcode != 0 && !matches!(ob_status, "ok" | "async") {
+            let msg = parsed
+                .get("wording")
+                .or_else(|| parsed.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown OneBot error");
+            return Err(Fault::upstream(format!(
+                "OneBot {action} 失败 (retcode={retcode}): {msg}"
+            )));
+        }
+        Ok(parsed.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    pub(crate) async fn probe(&self, base_url: &str, token: &str) -> ProbeSnapshot {
+        let checked_at = crate::types::now();
+        let login = self
+            .call_action(base_url, token, "get_login_info", json!({}))
+            .await;
+        match login {
+            Ok(login_data) => {
+                let login_user_id = login_data.get("user_id").and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                });
+                let login_nickname = login_data
+                    .get("nickname")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let (online, good) = match self
+                    .call_action(base_url, token, "get_status", json!({}))
+                    .await
+                {
+                    Ok(st) => (
+                        st.get("online").and_then(Value::as_bool).unwrap_or(true),
+                        st.get("good").and_then(Value::as_bool).unwrap_or(true),
+                    ),
+                    Err(_) => (true, true),
+                };
+                ProbeSnapshot {
+                    checked_at,
+                    reachable: true,
+                    online,
+                    good,
+                    login_user_id,
+                    login_nickname,
+                    error: None,
+                }
+            }
+            Err(err) => ProbeSnapshot {
+                checked_at,
+                reachable: false,
+                online: false,
+                good: false,
+                login_user_id: None,
+                login_nickname: None,
+                error: Some(err.message),
+            },
+        }
+    }
+
+    pub(crate) async fn get_friend_msg_history(
+        &self,
+        base_url: &str,
+        token: &str,
+        user_id: &str,
+        count: i64,
+    ) -> Result<Vec<Value>> {
+        let uid: i64 = user_id
+            .parse()
+            .map_err(|_| Fault::invalid("invalid QQ user_id"))?;
+        let data = self
+            .call_action(
+                base_url,
+                token,
+                "get_friend_msg_history",
+                json!({ "user_id": uid, "count": count.clamp(1, 100) }),
+            )
+            .await?;
+        Ok(data
+            .get("messages")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub(crate) async fn get_image_file(
+        &self,
+        base_url: &str,
+        token: &str,
+        file: &str,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let data = self
+            .call_action(base_url, token, "get_image", json!({ "file": file }))
+            .await?;
+        let local = data
+            .get("file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let url = data
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok((local, url))
+    }
+
+    pub(crate) async fn get_file_path(
+        &self,
+        base_url: &str,
+        token: &str,
+        file: &str,
+    ) -> Result<(Option<String>, Option<String>, Option<String>)> {
+        let data = self
+            .call_action(
+                base_url,
+                token,
+                "get_file",
+                json!({ "file_id": file, "file": file }),
+            )
+            .await?;
+        let local = data
+            .get("file")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let url = data
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let name = data
+            .get("file_name")
+            .or_else(|| data.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok((local, url, name))
+    }
+
+    pub(crate) async fn send_private_text(
+        &self,
+        base_url: &str,
+        token: &str,
+        user_id: &str,
+        text: &str,
+    ) -> Result<Option<String>> {
+        let uid: i64 = user_id
+            .parse()
+            .map_err(|_| Fault::invalid("invalid QQ user_id"))?;
+        let data = self
+            .call_action(
+                base_url,
+                token,
+                "send_private_msg",
+                json!({
+                    "user_id": uid,
+                    "message": [
+                        { "type": "text", "data": { "text": text } }
+                    ]
+                }),
+            )
+            .await?;
+        Ok(extract_message_id(&data))
+    }
+
+    pub(crate) async fn send_private_image(
+        &self,
+        base_url: &str,
+        token: &str,
+        user_id: &str,
+        path: &Path,
+    ) -> Result<Option<String>> {
+        let uid: i64 = user_id
+            .parse()
+            .map_err(|_| Fault::invalid("invalid QQ user_id"))?;
+        let uri = path_to_file_uri(path);
+        let data = self
+            .call_action(
+                base_url,
+                token,
+                "send_private_msg",
+                json!({
+                    "user_id": uid,
+                    "message": [
+                        { "type": "image", "data": { "file": uri } }
+                    ]
+                }),
+            )
+            .await?;
+        Ok(extract_message_id(&data))
+    }
+
+    pub(crate) async fn upload_private_file(
+        &self,
+        base_url: &str,
+        token: &str,
+        user_id: &str,
+        path: &Path,
+        display_name: &str,
+    ) -> Result<Option<String>> {
+        let uid: i64 = user_id
+            .parse()
+            .map_err(|_| Fault::invalid("invalid QQ user_id"))?;
+        let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let name = safe_filename(display_name, "attachment");
+        let data = self
+            .call_action(
+                base_url,
+                token,
+                "upload_private_file",
+                json!({
+                    "user_id": uid,
+                    "file": resolved.to_string_lossy(),
+                    "name": name
+                }),
+            )
+            .await?;
+        Ok(extract_message_id(&data))
+    }
+
+    pub(crate) async fn download_media_bounded(
+        &self,
+        raw_url: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let url = Url::parse(raw_url)
+            .map_err(|_| Fault::invalid("QQ 附件下载链接格式无效"))?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(Fault::invalid("仅允许从 http/https 下载 QQ 附件"));
+        }
+        let client = if matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1")) {
+            &self.local
+        } else {
+            &self.media
+        };
+        let resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| Fault::upstream(format!("下载 QQ 附件失败: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(Fault::upstream(format!(
+                "下载 QQ 附件返回 HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        if let Some(len) = resp.content_length()
+            && len > max_bytes as u64
+        {
+            return Err(Fault::invalid("QQ 附件体积超过上限"));
+        }
+        let mut out = Vec::new();
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| Fault::upstream(format!("读取 QQ 附件流失败: {e}")))?;
+            if out.len() + chunk.len() > max_bytes {
+                return Err(Fault::invalid("QQ 附件体积超过上限"));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+}
+
+pub(crate) async fn is_onebot_port_listening(onebot_url: &str) -> bool {
+    let Ok(url) = Url::parse(onebot_url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or("127.0.0.1");
+    let port = url.port_or_known_default().unwrap_or(13001);
+    let addr = format!("{host}:{port}");
+    matches!(
+        tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(&addr))
+            .await,
+        Ok(Ok(_))
+    )
+}
+
+fn extract_message_id(data: &Value) -> Option<String> {
+    data.get("message_id")
+        .or_else(|| data.get("file_id"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+}

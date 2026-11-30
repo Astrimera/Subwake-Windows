@@ -195,6 +195,12 @@ pub struct Run {
     pub answer_ready: bool,
     pub error: Option<String>,
     pub cancel_requested: bool,
+    #[serde(default)]
+    pub hop_count: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wakeup_cause: Option<String>,
+    #[serde(default)]
+    pub silent: bool,
     pub started_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,

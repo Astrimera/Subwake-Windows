@@ -1,14 +1,17 @@
 import React from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
-import type { AppPageId, NativeBackendStatus } from "../types/protocol";
+import { desktopBridge } from "../lib/ipc";
+import type { AppPageId, DesktopUpdateStatus, NativeBackendStatus } from "../types/protocol";
 import {
-  CodeYMarkSmall,
+  SubwakeMarkSmall,
   IconActivity,
+  IconArrowUp,
   IconBook,
   IconCalendar,
   IconPlug,
   IconPuzzle,
+  IconRefresh,
   IconSettings,
   IconUsers,
   IconZap,
@@ -24,9 +27,10 @@ export interface NavRailProps {
   onReconnectNative: () => void;
   activeAgentsCount?: number;
   pendingApprovalsCount?: number;
-  unreadCodeyCount?: number;
+  unreadSubwakeCount?: number;
   unreadQuickCount?: number;
   runningAutomationsCount?: number;
+  desktopUpdate?: DesktopUpdateStatus | null;
 }
 
 interface TopNavItem {
@@ -38,10 +42,10 @@ interface TopNavItem {
 
 const TOP_NAV_ITEMS: TopNavItem[] = [
   {
-    id: "codey",
-    labelKey: "nav.codey",
+    id: "subwake",
+    labelKey: "nav.subwake",
     shortcut: "Ctrl+1",
-    renderIcon: () => <CodeYMarkSmall size={19} />,
+    renderIcon: () => <SubwakeMarkSmall size={19} />,
   },
   {
     id: "quick",
@@ -100,9 +104,10 @@ export const NavRail = React.memo(function NavRail({
   onReconnectNative,
   activeAgentsCount = 0,
   pendingApprovalsCount = 0,
-  unreadCodeyCount = 0,
+  unreadSubwakeCount = 0,
   unreadQuickCount = 0,
   runningAutomationsCount = 0,
+  desktopUpdate,
 }: NavRailProps) {
   const { t } = useI18n();
 
@@ -130,13 +135,13 @@ export const NavRail = React.memo(function NavRail({
         {TOP_NAV_ITEMS.map((item) => {
           const isActive = activePage === item.id;
           const label =
-            item.id === "codey" && coordinatorName?.trim()
+            item.id === "subwake" && coordinatorName?.trim()
               ? coordinatorName.trim()
               : t(item.labelKey);
-          const showCodeyUnread = item.id === "codey" && unreadCodeyCount > 0;
+          const showSubwakeUnread = item.id === "subwake" && unreadSubwakeCount > 0;
           const showQuickUnread = item.id === "quick" && unreadQuickCount > 0;
-          const unreadForItem = showCodeyUnread
-            ? unreadCodeyCount
+          const unreadForItem = showSubwakeUnread
+            ? unreadSubwakeCount
             : showQuickUnread
               ? unreadQuickCount
               : 0;
@@ -198,6 +203,136 @@ export const NavRail = React.memo(function NavRail({
 
       <div className="cy-navrail-bottom">
         <div className="cy-navrail-divider" aria-hidden="true" />
+        {desktopUpdate?.phase === "downloading" && (() => {
+          const pct = Math.max(0, Math.min(100, Math.round(desktopUpdate.progress || 0)));
+          const circumference = 2 * Math.PI * 14.5;
+          const dashOffset = circumference * (1 - pct / 100);
+          const versionLabel = desktopUpdate.version
+            ? desktopUpdate.version.startsWith("v")
+              ? desktopUpdate.version
+              : `v${desktopUpdate.version}`
+            : "";
+          return (
+            <div
+              className="cy-navrail-update-progress cy-tabular"
+              role="progressbar"
+              tabIndex={0}
+              aria-label={t("updates.downloading", { version: versionLabel })}
+              aria-valuenow={pct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <svg
+                className="cy-navrail-update-ring"
+                viewBox="0 0 36 36"
+                aria-hidden="true"
+              >
+                <circle
+                  className="cy-navrail-update-ring-track"
+                  cx="18"
+                  cy="18"
+                  r="14.5"
+                />
+                <circle
+                  className="cy-navrail-update-ring-fill"
+                  cx="18"
+                  cy="18"
+                  r="14.5"
+                  strokeDasharray={circumference}
+                  strokeDashoffset={dashOffset}
+                />
+              </svg>
+              <span className="cy-navrail-update-pct" aria-hidden="true">
+                {pct}%
+              </span>
+              <span className="cy-navrail-tooltip" role="tooltip">
+                <span className="cy-navrail-tooltip-stack">
+                  <span className="cy-navrail-tooltip-row">
+                    <span>{t("updates.downloading", { version: versionLabel })}</span>
+                    <span className="cy-navrail-tooltip-count cy-tabular">{pct}%</span>
+                  </span>
+                  <span className="cy-navrail-tooltip-bar" aria-hidden="true">
+                    <span
+                      className="cy-navrail-tooltip-bar-fill"
+                      style={{ width: `${pct}%` }}
+                    />
+                  </span>
+                </span>
+              </span>
+            </div>
+          );
+        })()}
+        {(desktopUpdate?.phase === "ready" || desktopUpdate?.phase === "installing") && (() => {
+          const installing = desktopUpdate.phase === "installing";
+          const hasProblem =
+            desktopUpdate.problem === "busy" || desktopUpdate.problem === "install";
+          const versionLabel = desktopUpdate.version
+            ? desktopUpdate.version.startsWith("v")
+              ? desktopUpdate.version
+              : `v${desktopUpdate.version}`
+            : "";
+          return (
+            <button
+              type="button"
+              className={cn(
+                "cy-navrail-btn cy-navrail-update-btn",
+                installing && "is-installing",
+                hasProblem && "has-problem"
+              )}
+              disabled={installing}
+              onClick={() => void desktopBridge.installUpdate()?.catch(() => {})}
+              aria-label={t("updates.installVersion", { version: versionLabel })}
+            >
+              <span className="cy-navrail-icon" aria-hidden="true">
+                {installing ? (
+                  <IconRefresh size={15} className="cy-spin" />
+                ) : (
+                  <IconArrowUp size={16} />
+                )}
+              </span>
+              {!installing && (
+                <span
+                  className={cn(
+                    "cy-navrail-update-dot",
+                    hasProblem && "is-warn"
+                  )}
+                  aria-hidden="true"
+                />
+              )}
+              <span className="cy-navrail-tooltip" role="tooltip">
+                <span className="cy-navrail-tooltip-stack">
+                  <span className="cy-navrail-tooltip-row">
+                    <span>
+                      {installing
+                        ? t("updates.installingNow")
+                        : t("updates.readyBadge", { version: versionLabel })}
+                    </span>
+                    {!installing && versionLabel ? (
+                      <span className="cy-navrail-update-ver cy-mono">
+                        {versionLabel}
+                      </span>
+                    ) : null}
+                  </span>
+                  <span
+                    className={cn(
+                      "cy-navrail-tooltip-sub",
+                      desktopUpdate.problem === "busy" && "is-warn",
+                      desktopUpdate.problem === "install" && "is-error"
+                    )}
+                  >
+                    {desktopUpdate.problem === "busy"
+                      ? t("updates.busy")
+                      : desktopUpdate.problem === "install"
+                        ? t("updates.installFailed")
+                        : installing
+                          ? t("updates.installingShort")
+                          : t("updates.clickToInstall")}
+                  </span>
+                </span>
+              </span>
+            </button>
+          );
+        })()}
 
         <button
           type="button"

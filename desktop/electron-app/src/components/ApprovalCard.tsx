@@ -156,9 +156,9 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
     }
   };
 
-  const handleV1SubmitAnswer = async (event?: React.FormEvent) => {
+  const handleV1SubmitAnswer = async (event?: React.FormEvent, directAnswer?: string) => {
     event?.preventDefault();
-    const trimmed = v1Answer.trim();
+    const trimmed = (directAnswer ?? v1Answer).trim();
     if (isDisabled || !trimmed) return;
     setSubmitting(true);
     setError("");
@@ -225,8 +225,26 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
     [isLegacyQuestionMode, isV1, request.params]
   );
 
+  const v1QuestionTitle = useMemo(() => {
+    if (!isV1Question || !v1Detail) return "";
+    return typeof v1Detail.title === "string" ? v1Detail.title.trim() : "";
+  }, [isV1Question, v1Detail]);
+
+  const v1QuestionAbout = useMemo(() => {
+    if (!isV1Question || !v1Detail) return "";
+    return typeof v1Detail.about === "string" ? v1Detail.about.trim() : "";
+  }, [isV1Question, v1Detail]);
+
+  const v1QuestionRecommend = useMemo(() => {
+    if (!isV1Question || !v1Detail) return "";
+    return typeof v1Detail.recommend === "string" ? v1Detail.recommend.trim() : "";
+  }, [isV1Question, v1Detail]);
+
   const v1QuestionPrompt = useMemo(() => {
     if (!isV1Question || !v1Detail) return "";
+    if (typeof v1Detail.text === "string" && v1Detail.text.trim()) {
+      return v1Detail.text.trim();
+    }
     if (typeof v1Detail.question === "string" && v1Detail.question.trim()) {
       return v1Detail.question.trim();
     }
@@ -245,20 +263,20 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
   }, [isV1Question, v1Detail]);
 
   const headerMethodBadge = isV1
-    ? v1Detail?.tool || v1Detail?.action || ""
+    ? v1QuestionAbout || v1Detail?.tool || v1Detail?.action || ""
     : request.method || "";
 
   return (
     <section
       className={cn("cy-approval-card", isQuestionMode && "is-question")}
-      aria-label={isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm")}
+      aria-label={v1QuestionTitle || (isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm"))}
     >
       <div className="cy-approval-header">
         <span className="cy-approval-icon" aria-hidden="true">
           {isQuestionMode ? <IconAlert size={15} /> : <IconShield size={15} />}
         </span>
         <span className="cy-approval-title">
-          {isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm")}
+          {v1QuestionTitle || (isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm"))}
         </span>
         {v1Perm?.mcpLabel ? (
           <span className="cy-approval-mcp-badge cy-mono" title={v1Perm.mcpLabel}>
@@ -330,15 +348,6 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
                   {v1QuestionPrompt}
                 </label>
               ) : null}
-              <input
-                id={`cy-v1-q-${approvalId}`}
-                type="text"
-                className="cy-input"
-                value={v1Answer}
-                disabled={isDisabled}
-                placeholder={t("approval.answerPlaceholder")}
-                onChange={(e) => setV1Answer(e.target.value)}
-              />
               {v1QuestionOptions.length > 0 ? (
                 <div
                   className="cy-approval-options"
@@ -347,21 +356,48 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
                 >
                   {v1QuestionOptions.map((opt) => {
                     const selected = v1Answer.trim() === opt.trim();
+                    const isRecommended =
+                      Boolean(v1QuestionRecommend) &&
+                      v1QuestionRecommend.toLowerCase() === opt.trim().toLowerCase();
                     return (
                       <button
                         key={opt}
                         type="button"
-                        className={cn("cy-approval-chip", selected && "is-selected")}
+                        className={cn(
+                          "cy-approval-chip",
+                          selected && "is-selected",
+                          isRecommended && "is-recommended"
+                        )}
                         disabled={isDisabled}
                         title={opt}
-                        onClick={() => setV1Answer(opt)}
+                        onClick={() => void handleV1SubmitAnswer(undefined, opt)}
                       >
                         <span className="cy-approval-chip-label">{opt}</span>
+                        {isRecommended ? (
+                          <span className="cy-approval-chip-rec">
+                            {locale === "zh-CN" ? "推荐" : "Recommended"}
+                          </span>
+                        ) : null}
                       </button>
                     );
                   })}
                 </div>
               ) : null}
+              <input
+                id={`cy-v1-q-${approvalId}`}
+                type="text"
+                className="cy-input"
+                value={v1Answer}
+                disabled={isDisabled}
+                placeholder={
+                  v1QuestionOptions.length > 0
+                    ? locale === "zh-CN"
+                      ? "或输入自定义回复…"
+                      : "Or type a custom answer…"
+                    : t("approval.answerPlaceholder")
+                }
+                onChange={(e) => setV1Answer(e.target.value)}
+              />
             </div>
           </div>
           {error ? (

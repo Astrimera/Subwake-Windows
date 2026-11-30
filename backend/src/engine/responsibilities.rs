@@ -1,13 +1,16 @@
 use super::Service;
 use crate::error::{Fault, Result};
-use crate::store::responsibilities::WorkTrigger;
-use crate::types::now;
+use crate::store::responsibilities::{ProbeObservation, WorkTrigger};
+use crate::types::{digest, now};
 use futures::{StreamExt, stream};
 use reqwest::{Client, Url, header};
 use serde::Deserialize;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::MissedTickBehavior;
+
+const MAX_PROBE_BODY_BYTES: usize = 512 * 1024;
 
 impl Service {
     pub(super) async fn schedule_responsibilities(self: Arc<Self>) {
@@ -21,14 +24,30 @@ impl Service {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
                 result = self.poll_responsibilities() => if let Err(error) = result {
-                    tracing::warn!(%error, "could not poll CodeY responsibilities");
+                    tracing::warn!(%error, "could not poll Subwake responsibilities");
                 }
             }
         }
     }
 
     async fn poll_responsibilities(&self) -> Result<()> {
-        let due = self.store.due_responsibilities(now()).await?;
+        let ts = now();
+
+        // 1. Drain any lane-coalesced events whose active run has now finished.
+        if let Err(err) = self.store.drain_coalesced_responsibilities(ts).await {
+            tracing::warn!(%err, "could not drain coalesced responsibility events");
+        }
+
+        // 2. Fire due one-shot `schedule_followup` (`later`) re-checks.
+        let followups = self.store.due_followups(ts).await?;
+        for fu in followups {
+            if let Err(err) = self.store.fire_followup(fu, now()).await {
+                tracing::warn!(%err, "could not fire scheduled followup");
+            }
+        }
+
+        // 3. Evaluate due responsibilities (with low-cost external probes before waking LLM).
+        let due = self.store.due_responsibilities(ts).await?;
         stream::iter(due)
             .for_each_concurrent(4, |item| async move {
                 let observation = match &item.plan.trigger {
@@ -38,8 +57,8 @@ impl Service {
                         branch,
                         ..
                     } => {
-                        let token = std::env::var("CODEY_GITHUB_TOKEN").ok();
-                        Some(
+                        let token = std::env::var("SUBWAKE_GITHUB_TOKEN").ok();
+                        Some(ProbeObservation::GithubHead(
                             github_head(
                                 &self.client,
                                 "https://api.github.com",
@@ -49,12 +68,44 @@ impl Service {
                                 token.as_deref().filter(|value| !value.is_empty()),
                             )
                             .await,
-                        )
+                        ))
+                    }
+                    WorkTrigger::HttpProbe { url, .. } => {
+                        match http_probe(&self.client, url).await {
+                            Ok((fp, body)) => Some(ProbeObservation::Fingerprint {
+                                fingerprint: fp,
+                                source_url: Some(url.clone()),
+                                raw_body: body,
+                                label: format!("http_probe:{url}"),
+                            }),
+                            Err(err) => Some(ProbeObservation::ProbeError(err)),
+                        }
+                    }
+                    WorkTrigger::CommandProbe { command, .. } => {
+                        let project_root = if let Some(pid) = item.project_id.as_deref() {
+                            self.store.project_root(pid).await.ok()
+                        } else {
+                            None
+                        };
+                        match project_root {
+                            Some(root) => match command_probe(&root, command).await {
+                                Ok((fp, output)) => Some(ProbeObservation::Fingerprint {
+                                    fingerprint: fp,
+                                    source_url: None,
+                                    raw_body: output,
+                                    label: format!("command_probe:{}", item.plan.title),
+                                }),
+                                Err(err) => Some(ProbeObservation::ProbeError(err)),
+                            },
+                            None => Some(ProbeObservation::ProbeError(Fault::invalid(
+                                "command_probe requires a valid linked project workspace",
+                            ))),
+                        }
                     }
                     _ => None,
                 };
                 if let Err(error) = self.store.complete_due(item, observation, now()).await {
-                    tracing::warn!(%error, "could not advance a CodeY responsibility");
+                    tracing::warn!(%error, "could not advance a Subwake responsibility");
                 }
             })
             .await;
@@ -115,6 +166,88 @@ async fn github_head(
         return Err(Fault::upstream("invalid GitHub commit fingerprint"));
     }
     Ok(branch.commit.sha.to_ascii_lowercase())
+}
+
+async fn http_probe(client: &Client, raw_url: &str) -> Result<(String, Vec<u8>)> {
+    let parsed = Url::parse(raw_url.trim()).map_err(|_| Fault::invalid("invalid http_probe url"))?;
+    match parsed.scheme() {
+        "https" => {}
+        "http"
+            if matches!(
+                parsed.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            ) => {}
+        _ => {
+            return Err(Fault::invalid(
+                "http_probe url must use https (or loopback http)",
+            ));
+        }
+    }
+    let resp = client
+        .get(parsed)
+        .timeout(Duration::from_secs(12))
+        .header(
+            header::USER_AGENT,
+            concat!("Subwake/", env!("CARGO_PKG_VERSION")),
+        )
+        .send()
+        .await
+        .map_err(|e| Fault::upstream(format!("HTTP probe failed: {e}")))?;
+    let status_code = resp.status().as_u16();
+    // Include HTTP status in the hashed snapshot so 200 -> 500/503/404 transitions change
+    // the fingerprint and immediately wake Coordinator to report the outage.
+    let mut bytes = format!("http_status={status_code}\n").into_bytes();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| Fault::upstream(format!("HTTP probe stream failed: {e}")))?;
+        let remaining = MAX_PROBE_BODY_BYTES.saturating_sub(bytes.len());
+        if remaining == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+    let fp = digest(&bytes);
+    Ok((fp, bytes))
+}
+
+async fn command_probe(workspace: &Path, command: &str) -> Result<(String, Vec<u8>)> {
+    let mut cmd = if cfg!(windows) {
+        let mut c = tokio::process::Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        c
+    } else {
+        let mut c = tokio::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(workspace)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+        .await
+        .map_err(|_| Fault::upstream("command_probe timed out (15s limit)"))?
+        .map_err(|e| Fault::upstream(format!("command_probe failed to start: {e}")))?;
+
+    let mut combined = Vec::new();
+    combined.extend_from_slice(format!("exit_code={}\n", output.status.code().unwrap_or(-1)).as_bytes());
+    combined.extend_from_slice(&output.stdout);
+    if !output.stderr.is_empty() {
+        combined.extend_from_slice(b"\n--- stderr ---\n");
+        combined.extend_from_slice(&output.stderr);
+    }
+    if combined.len() > MAX_PROBE_BODY_BYTES {
+        combined.truncate(MAX_PROBE_BODY_BYTES);
+    }
+    let fp = digest(&combined);
+    Ok((fp, combined))
 }
 
 #[cfg(test)]

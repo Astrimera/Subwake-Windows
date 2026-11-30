@@ -18,7 +18,7 @@ const RESPONSE_LIMIT: usize = 96 * 1024;
 
 pub(crate) fn definition() -> Definition {
     Definition {
-        name: "codey_app".into(),
+        name: "subwake_app".into(),
         description: "Operate the local Subwake application as the Global Coordinator. Use action describe, optionally with group extensions, chats, work, models, or files, to discover operations and their arguments. For example extensions lists installed Skills, plugins and MCP servers, and extension.install_skill, extension.install_plugin, and extension.add_mcp install them. Use the regular delegation tools to assign work.".into(),
         parameters: json!({"type":"object","additionalProperties":false,"required":["action"],
             "properties":{"action":{"type":"string"},"group":{"type":"string"},"id":{"type":"string"},
@@ -44,7 +44,7 @@ pub(crate) fn access(args: &Value) -> ToolAccess {
             ToolAccess::Confirm
         }
         Some(action) if action.mcp => ToolAccess::Mcp(json!({
-            "tool_name":action.name, "server_id":"codey-app", "server_name":"Subwake",
+            "tool_name":action.name, "server_id":"subwake-app", "server_name":"Subwake",
         })),
         Some(action) if action.method != "GET" => ToolAccess::Write,
         _ => ToolAccess::Ordinary,
@@ -58,13 +58,13 @@ pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value) -> 
         ));
     }
     let args: AppRequest = serde_json::from_value(args)
-        .map_err(|error| Fault::invalid(format!("invalid CodeY app request: {error}")))?;
+        .map_err(|error| Fault::invalid(format!("invalid Subwake app request: {error}")))?;
     if args.action == "describe" {
         return Ok(actions::describe(args.group.as_deref()));
     }
     let action = actions::get(&args.action)
         .ok_or_else(|| Fault::invalid("unknown application action; use describe"))?;
-    let mut url = Url::parse("http://codey.local/").expect("static internal URL");
+    let mut url = Url::parse("http://subwake.local/").expect("static internal URL");
     {
         let mut path = url.path_segments_mut().expect("static internal URL");
         for part in action.path.split('/') {
@@ -78,7 +78,7 @@ pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value) -> 
                             && !matches!(*id, "." | "..")
                             && !id.contains(['/', '\\', '\0'])
                     })
-                    .ok_or_else(|| Fault::invalid("supply a CodeY entity id"))?;
+                    .ok_or_else(|| Fault::invalid("supply a Subwake entity id"))?;
                 path.push(id);
             } else {
                 path.push(part);
@@ -114,7 +114,7 @@ pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value) -> 
     }
     let uri = url
         .as_str()
-        .strip_prefix("http://codey.local")
+        .strip_prefix("http://subwake.local")
         .expect("static internal origin");
     let request = Request::builder()
         .method(action.method)

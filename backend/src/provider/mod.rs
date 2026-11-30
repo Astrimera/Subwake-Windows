@@ -129,11 +129,12 @@ where
         prompt.tools,
     );
     if serde_json::to_vec(&request)?.len() > 28 * 1024 * 1024 {
-        return Err(Fault::invalid("model input exceeds CodeY transport limit"));
+        return Err(Fault::invalid("model input exceeds Subwake transport limit"));
     }
     tokio::time::timeout(MODEL_TIME_LIMIT, async {
         let mut active_chatgpt = selected.chatgpt.clone();
         let mut refreshed_on_401 = false;
+        let mut failed_over_on_429 = false;
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -185,12 +186,59 @@ where
                         );
                         continue;
                     }
-                    let error =
-                        Fault::upstream(format!("model service returned HTTP {}", status.as_u16()));
-                    if !status.is_server_error() && status != StatusCode::TOO_MANY_REQUESTS {
-                        return Err(error);
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        let retry_after_ms = parse_retry_after_ms(response.headers());
+                        if is_chatgpt
+                            && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
+                        {
+                            store
+                                .record_chatgpt_header_quota(&access.row_id, response.headers())
+                                .await;
+                            if !failed_over_on_429
+                                && let Ok(Some(switched)) =
+                                    store.try_failover_chatgpt_account(&access.row_id).await
+                            {
+                                failed_over_on_429 = true;
+                                tracing::warn!(
+                                    from = %access.row_id,
+                                    to = %switched.id,
+                                    "ChatGPT account hit HTTP 429; automatically switched to backup account"
+                                );
+                                if let Ok(next_access) =
+                                    store.chatgpt_access_token(client, None).await
+                                {
+                                    active_chatgpt = Some(next_access);
+                                    attempt = attempt.saturating_sub(1);
+                                    continue;
+                                }
+                            }
+                        }
+                        let body_retry = response
+                            .text()
+                            .await
+                            .ok()
+                            .and_then(|body| parse_retry_after_from_body(&body));
+                        let effective_retry = retry_after_ms.or(body_retry);
+                        let error = Fault::rate_limited(
+                            "model service returned HTTP 429 (rate limited)",
+                            effective_retry,
+                        );
+                        // If upstream asked for a long cooldown (> 15s), surface rate limit immediately
+                        // so scheduled responsibilities can suspend cleanly until limitedUntil.
+                        if effective_retry.is_some_and(|ms| ms > 15_000) {
+                            return Err(error);
+                        }
+                        error
+                    } else {
+                        let error = Fault::upstream(format!(
+                            "model service returned HTTP {}",
+                            status.as_u16()
+                        ));
+                        if !status.is_server_error() {
+                            return Err(error);
+                        }
+                        error
                     }
-                    error
                 }
                 Err(error) => Fault::upstream(if error.is_timeout() {
                     "model request timed out waiting for HTTP response headers"
@@ -304,4 +352,85 @@ fn validate_reply(reply: &Reply) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<i64> {
+    if let Some(raw) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = raw.trim();
+        if let Ok(secs) = trimmed.parse::<i64>()
+            && secs > 0
+        {
+            return Some((secs.min(86_400)) * 1000);
+        }
+    }
+    if let Some(raw) = headers
+        .get("x-ratelimit-reset-requests")
+        .or_else(|| headers.get("x-ratelimit-reset-tokens"))
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(ms) = parse_duration_hint_ms(raw.trim()) {
+            return Some(ms);
+        }
+    }
+    if let Some(raw) = headers
+        .get("x-codex-primary-reset-after-seconds")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        && raw > 0
+    {
+        return Some((raw.min(86_400)) * 1000);
+    }
+    None
+}
+
+fn parse_duration_hint_ms(raw: &str) -> Option<i64> {
+    let lower = raw.to_ascii_lowercase();
+    if let Some(ms) = lower.strip_suffix("ms").and_then(|s| s.parse::<f64>().ok())
+        && ms > 0.0
+    {
+        return Some((ms as i64).clamp(1_000, 86_400_000));
+    }
+    if let Some(secs) = lower.strip_suffix('s').and_then(|s| s.parse::<f64>().ok())
+        && secs > 0.0
+    {
+        return Some(((secs * 1000.0) as i64).clamp(1_000, 86_400_000));
+    }
+    if let Some(mins) = lower.strip_suffix('m').and_then(|s| s.parse::<f64>().ok())
+        && mins > 0.0
+    {
+        return Some(((mins * 60_000.0) as i64).clamp(1_000, 86_400_000));
+    }
+    None
+}
+
+fn parse_retry_after_from_body(body: &str) -> Option<i64> {
+    let parsed: Value = serde_json::from_str(body).ok()?;
+    let now_secs = crate::types::now() / 1000;
+    for ptr in [
+        "/error/resets_at",
+        "/resets_at",
+        "/rate_limit/resets_at",
+    ] {
+        if let Some(ts) = parsed.pointer(ptr).and_then(Value::as_i64)
+            && ts > now_secs
+        {
+            let delta = (ts - now_secs).min(86_400);
+            return Some(delta * 1000);
+        }
+    }
+    for ptr in [
+        "/error/retry_after_seconds",
+        "/error/retry_after",
+        "/retry_after",
+    ] {
+        if let Some(secs) = parsed.pointer(ptr).and_then(Value::as_i64)
+            && secs > 0
+        {
+            return Some((secs.min(86_400)) * 1000);
+        }
+    }
+    None
 }

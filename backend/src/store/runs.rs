@@ -52,6 +52,9 @@ pub(crate) async fn change_state(
         .bind(&run.id)
         .fetch_one(&mut *db)
         .await?;
+    if matches!(state, "succeeded" | "failed" | "cancelled") {
+        super::credentials::scrub_run_secrets(db, &run.id).await?;
+    }
     run_event(
         db,
         run,
@@ -183,6 +186,47 @@ impl Store {
             return Err(Fault::conflict(
                 "run stopped while the model was responding",
             ));
+        }
+        let silent_note = if calls.is_empty()
+            && super::responsibilities::is_scheduled_wakeup_cause(current.wakeup_cause.as_deref())
+            && let Item::Assistant { text, .. } = item
+            && super::responsibilities::is_silent_reply(text)
+        {
+            Some(super::responsibilities::silent_summary_note(text))
+        } else {
+            None
+        };
+        if let Some(summary) = silent_note {
+            sqlx::query(
+                "UPDATE runs SET steps=steps+1,answer_ready=1,silent=1,updated_at=? WHERE id=?",
+            )
+            .bind(now())
+            .bind(&run.id)
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE responsibility_runs SET silent=1,payload_summary=COALESCE(NULLIF(?,''),payload_summary) WHERE run_id=?",
+            )
+            .bind(&summary)
+            .bind(&run.id)
+            .execute(&mut *tx)
+            .await?;
+            run_event(
+                &mut tx,
+                run,
+                "run.silent",
+                json!({"step": run.steps + 1, "summary": summary}),
+            )
+            .await?;
+            run_event(
+                &mut tx,
+                run,
+                "model.completed",
+                json!({"message_seq": Value::Null, "silent": true, "step": run.steps + 1,
+                "model_id": run.model_id, "effort": run.effort, "usage": usage}),
+            )
+            .await?;
+            return self.commit(tx).await;
         }
         let seq = append(&mut tx, &run.chat_id, Some(run), item).await?;
         for call in calls {

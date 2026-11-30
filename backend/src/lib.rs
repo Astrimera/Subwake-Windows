@@ -1,3 +1,4 @@
+mod acp;
 mod agents;
 mod computer;
 mod coordinator_profile;
@@ -6,15 +7,18 @@ mod error;
 mod extensions;
 mod files;
 mod http;
+mod im_channels;
 mod imports;
 mod intensity;
 mod legacy;
 mod orchestration;
 mod process;
 mod provider;
+mod qq_bridge;
 mod store;
 mod tools;
 mod types;
+mod untrusted;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -38,7 +42,7 @@ pub fn serve_computer_session(requests: &Path, replies: &Path) -> anyhow::Result
 pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
     ensure!(
         config.bind.ip().is_loopback(),
-        "CodeY binds only to loopback addresses"
+        "Subwake binds only to loopback addresses"
     );
     ensure!(
         (1..=32).contains(&config.workers),
@@ -53,7 +57,7 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
         .truncate(false)
         .open(root.join("backend.lock"))?;
     lock.try_lock()
-        .context("a CodeY backend already owns this data directory")?;
+        .context("a Subwake backend already owns this data directory")?;
     let store = store::Store::open(root.clone()).await?;
     let listener = TcpListener::bind(config.bind).await?;
     let token = format!("{}{}", types::id(), types::id());
@@ -67,7 +71,7 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
     store.recover().await?;
     write_connection(&root, listener.local_addr()?, &token)?;
     let mut scheduler = tokio::spawn(app.clone().schedule());
-    tracing::info!(address = %listener.local_addr()?, "CodeY backend ready");
+    tracing::info!(address = %listener.local_addr()?, "Subwake backend ready");
     let server = axum::serve(listener, http::router(app, token))
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
         .into_future();
@@ -86,7 +90,7 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
     let _ = std::fs::remove_file(root.join("connection-v1.json"));
     drop(lock);
     quit_result?;
-    scheduler.context("CodeY scheduler stopped unexpectedly")??;
+    scheduler.context("Subwake scheduler stopped unexpectedly")??;
     result?;
     Ok(())
 }
@@ -113,11 +117,5 @@ pub fn default_data_dir() -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     let base = root.context("use --data-dir to select a Subwake data directory")?;
-    let modern = base.join("Subwake").join("backend-v1");
-    let legacy = base.join("CodeY").join("backend-v1");
-    if modern.exists() || !legacy.exists() {
-        Ok(modern)
-    } else {
-        Ok(legacy)
-    }
+    Ok(base.join("Subwake").join("backend-v1"))
 }

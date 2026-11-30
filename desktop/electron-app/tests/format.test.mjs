@@ -223,7 +223,7 @@ function makeSession(overrides = {}) {
   return {
     id: overrides.id ?? "sess-1",
     title: overrides.title ?? "Untitled session",
-    cwd: overrides.cwd ?? "F:\\codey",
+    cwd: overrides.cwd ?? "F:\\subwake",
     thread_id: overrides.thread_id ?? null,
     model: overrides.model ?? null,
     effort: overrides.effort ?? null,
@@ -299,7 +299,7 @@ function makeTask(overrides = {}) {
     result: overrides.result ?? null,
     created_at: overrides.created_at ?? 100,
     updated_at: overrides.updated_at ?? 100,
-    cwd: overrides.cwd ?? "F:\\codey",
+    cwd: overrides.cwd ?? "F:\\subwake",
   };
 }
 
@@ -307,7 +307,7 @@ function makeNativeThread(overrides = {}) {
   return {
     id: overrides.id ?? "thr-1",
     preview: overrides.preview ?? "Thread preview",
-    cwd: overrides.cwd ?? "F:\\codey",
+    cwd: overrides.cwd ?? "F:\\subwake",
     createdAt: overrides.createdAt ?? 1000,
     updatedAt: overrides.updatedAt ?? overrides.createdAt ?? 1000,
     status: overrides.status ?? { type: "idle" },
@@ -407,16 +407,16 @@ describe("i18n parity (zh-CN.ts <-> en-US.ts)", () => {
 
 describe("groupSessions", () => {
   const registeredProjects = [
-    { id: "p-root", cwd: "F:\\codey", label: "CodeY Root", createdAt: 10 },
-    { id: "p-electron", cwd: "F:\\codey\\desktop\\electron-app", label: "Electron UI", createdAt: 20 },
+    { id: "p-root", cwd: "F:\\subwake", label: "Subwake Root", createdAt: 10 },
+    { id: "p-electron", cwd: "F:\\subwake\\desktop\\electron-app", label: "Electron UI", createdAt: 20 },
     { id: "p-empty", cwd: "D:\\sandbox\\empty-repo", label: "Empty Repo", createdAt: 30 },
   ];
-  const looseRoots = ["C:\\Users\\Dev\\CodeY-Loose", "F:\\scratch\\"];
+  const looseRoots = ["C:\\Users\\Dev\\Subwake-Loose", "F:\\scratch\\"];
 
   it("separates global session and never places it in pinned, projects, or loose", () => {
     const sessions = [
-      makeSession({ id: "global-1", scope: "global", pinned: 1, cwd: "C:\\Users\\Dev\\CodeY-Loose", title: "Top CodeY" }),
-      makeSession({ id: "regular-1", scope: "project", cwd: "F:\\codey", title: "Work" }),
+      makeSession({ id: "global-1", scope: "global", pinned: 1, cwd: "C:\\Users\\Dev\\Subwake-Loose", title: "Top Subwake" }),
+      makeSession({ id: "regular-1", scope: "project", cwd: "F:\\subwake", title: "Work" }),
     ];
 
     const groups = groupSessions(sessions, registeredProjects, looseRoots, "");
@@ -429,9 +429,9 @@ describe("groupSessions", () => {
 
   it("deduplicates pinned sessions out of projects and loose workspaces", () => {
     const sessions = [
-      makeSession({ id: "pin-proj", cwd: "F:\\codey\\desktop\\electron-app", pinned: 1, updated: 500 }),
-      makeSession({ id: "pin-loose", cwd: "C:\\Users\\Dev\\CodeY-Loose", pinned: 1, updated: 800 }),
-      makeSession({ id: "normal-proj", cwd: "F:\\codey\\desktop\\electron-app", pinned: 0, updated: 400 }),
+      makeSession({ id: "pin-proj", cwd: "F:\\subwake\\desktop\\electron-app", pinned: 1, updated: 500 }),
+      makeSession({ id: "pin-loose", cwd: "C:\\Users\\Dev\\Subwake-Loose", pinned: 1, updated: 800 }),
+      makeSession({ id: "normal-proj", cwd: "F:\\subwake\\desktop\\electron-app", pinned: 0, updated: 400 }),
       makeSession({ id: "normal-loose", cwd: "f:/scratch", pinned: 0, updated: 300 }),
     ];
 
@@ -453,9 +453,9 @@ describe("groupSessions", () => {
 
   it("matches projects by longest normalized prefix and enforces path boundaries", () => {
     const sessions = [
-      makeSession({ id: "in-nested-sub", cwd: "f:/codey/desktop/electron-app/src/components", updated: 900 }),
-      makeSession({ id: "in-parent-sub", cwd: "\\\\?\\F:\\CodeY\\codex-rs\\core\\", updated: 700 }),
-      makeSession({ id: "sibling-prefix-trap", cwd: "F:\\codey-other\\app", updated: 600 }),
+      makeSession({ id: "in-nested-sub", cwd: "f:/subwake/desktop/electron-app/src/components", updated: 900 }),
+      makeSession({ id: "in-parent-sub", cwd: "\\\\?\\F:\\Subwake\\codex-rs\\core\\", updated: 700 }),
+      makeSession({ id: "sibling-prefix-trap", cwd: "F:\\subwake-other\\app", updated: 600 }),
       makeSession({ id: "unreg-1", cwd: "E:\\external\\repo", updated: 500 }),
       makeSession({ id: "unreg-2", cwd: "e:/external/repo/", updated: 550 }),
     ];
@@ -463,7 +463,7 @@ describe("groupSessions", () => {
     const groups = groupSessions(sessions, registeredProjects, looseRoots, "");
     const electronGroup = groups.projects.find((g) => g.projectId === "p-electron");
     const rootGroup = groups.projects.find((g) => g.projectId === "p-root");
-    const trapGroup = groups.projects.find((g) => g.key === "f:/codey-other/app");
+    const trapGroup = groups.projects.find((g) => g.key === "f:/subwake-other/app");
     const externalGroup = groups.projects.find((g) => g.key === "e:/external/repo");
 
     assert.deepEqual(electronGroup.sessions.map((s) => s.id), ["in-nested-sub"]);
@@ -479,7 +479,7 @@ describe("groupSessions", () => {
       [
         "project:p-electron",
         "project:p-root",
-        "dir:f:/codey-other/app",
+        "dir:f:/subwake-other/app",
         "dir:e:/external/repo",
         "project:p-empty",
       ]
@@ -488,8 +488,8 @@ describe("groupSessions", () => {
 
   it("filters sessions and registered projects case-insensitively by title, label, or cwd", () => {
     const sessions = [
-      makeSession({ id: "s1", title: "Refactor SVG Canvas", cwd: "F:\\codey\\desktop\\electron-app", updated: 300 }),
-      makeSession({ id: "s2", title: "Rust Runtime Pool", cwd: "F:\\codey\\codex-rs", updated: 200 }),
+      makeSession({ id: "s1", title: "Refactor SVG Canvas", cwd: "F:\\subwake\\desktop\\electron-app", updated: 300 }),
+      makeSession({ id: "s2", title: "Rust Runtime Pool", cwd: "F:\\subwake\\codex-rs", updated: 200 }),
       makeSession({ id: "s3", title: "Quick Scratchpad", cwd: "F:\\scratch", updated: 100 }),
     ];
 
@@ -681,11 +681,11 @@ describe("groupConversationMessages", () => {
 /* -------------------------------------------------------------------------- */
 
 describe("messageDisplayText", () => {
-  it("strips codey/qq directive lines and collapses extra blank lines", () => {
+  it("strips subwake/qq directive lines and collapses extra blank lines", () => {
     const raw = [
       "Intro paragraph",
-      "[[codey-file:F:\\codey\\report.pdf]]",
-      "   [[codey-image:F:\\codey\\chart.svg]]   ",
+      "[[subwake-file:F:\\subwake\\report.pdf]]",
+      "   [[subwake-image:F:\\subwake\\chart.svg]]   ",
       "[[qq-image:/tmp/pic.png]]",
       "[[qq-file:C:\\Users\\a\\doc.txt]]",
       "",
@@ -700,7 +700,7 @@ describe("messageDisplayText", () => {
   it("strips local Markdown images across Windows, POSIX, UNC, file:, and angle-bracket targets", () => {
     const raw = [
       "Preview:",
-      "![win](F:\\codey\\out\\arch.png)",
+      "![win](F:\\subwake\\out\\arch.png)",
       "![unix](/var/tmp/plot.svg)",
       "![unc](\\\\server\\share\\snap.jpg)",
       "![uri](file:///C:/tmp/a.png)",
@@ -713,10 +713,10 @@ describe("messageDisplayText", () => {
 
   it("keeps link labels for local Markdown file links while preserving external https:// links & images", () => {
     const raw = [
-      "See [format.ts](F:\\codey\\desktop\\electron-app\\src\\lib\\format.ts)",
+      "See [format.ts](F:\\subwake\\desktop\\electron-app\\src\\lib\\format.ts)",
       "and [spec v2](/tmp/docs/spec (v2).md)",
       "and [design doc](<C:\\Users\\Dev\\Design Doc.pdf>).",
-      "External link: [CodeY Docs](https://example.com/docs/guide?v=1)",
+      "External link: [Subwake Docs](https://example.com/docs/guide?v=1)",
       "External image: ![Badge](https://img.example.com/build.svg)",
       "Anchor link: [Jump](#summary)",
     ].join("\n");
@@ -727,7 +727,7 @@ describe("messageDisplayText", () => {
         "See format.ts",
         "and spec v2",
         "and design doc.",
-        "External link: [CodeY Docs](https://example.com/docs/guide?v=1)",
+        "External link: [Subwake Docs](https://example.com/docs/guide?v=1)",
         "External image: ![Badge](https://img.example.com/build.svg)",
         "Anchor link: [Jump](#summary)",
       ].join("\n")
@@ -1051,8 +1051,8 @@ describe("highlightCode", () => {
 
 describe("supporting format utilities", () => {
   it("normalizes Windows extended paths, basenames, SVG paths, and class names", () => {
-    assert.equal(normalizePath("\\\\?\\F:\\CodeY\\Desktop\\"), "f:/codey/desktop");
-    assert.equal(basename("F:\\codey\\desktop\\electron-app\\"), "electron-app");
+    assert.equal(normalizePath("\\\\?\\F:\\Subwake\\Desktop\\"), "f:/subwake/desktop");
+    assert.equal(basename("F:\\subwake\\desktop\\electron-app\\"), "electron-app");
     assert.equal(isSvgPath("assets/hero.SVG "), true);
     assert.equal(isSvgPath("assets/hero.png"), false);
     assert.equal(cn("a", false, null, undefined, "b"), "a b");
@@ -1148,16 +1148,16 @@ describe("groupCodexThreads", () => {
   const registeredProjects = [
     {
       id: "proj-root",
-      label: "CodeY Root",
-      cwd: "F:\\codey",
+      label: "Subwake Root",
+      cwd: "F:\\subwake",
       registered: true,
       position: 0,
     },
     {
       id: "proj-electron",
       label: "Electron App",
-      cwd: "F:\\codey\\desktop\\electron-app",
-      roots: ["F:\\codey\\desktop\\shared-ui"],
+      cwd: "F:\\subwake\\desktop\\electron-app",
+      roots: ["F:\\subwake\\desktop\\shared-ui"],
       registered: true,
       position: 1,
     },
@@ -1176,7 +1176,7 @@ describe("groupCodexThreads", () => {
     const threads = [
       makeNativeThread({
         id: "pin-legacy",
-        cwd: "F:\\codey\\desktop\\electron-app",
+        cwd: "F:\\subwake\\desktop\\electron-app",
         updatedAt: 500,
       }),
       makeNativeThread({
@@ -1188,7 +1188,7 @@ describe("groupCodexThreads", () => {
       }),
       makeNativeThread({
         id: "override-unpin-native",
-        cwd: "F:\\codey",
+        cwd: "F:\\subwake",
         section: { id: "sec-1", name: "Pinned" },
         updatedAt: 700,
       }),
@@ -1199,7 +1199,7 @@ describe("groupCodexThreads", () => {
       }),
       makeNativeThread({
         id: "other-section",
-        cwd: "F:\\codey",
+        cwd: "F:\\subwake",
         section: { id: "sec-2", name: "Archive" },
         updatedAt: 300,
       }),
@@ -1273,7 +1273,7 @@ describe("groupCodexThreads", () => {
       }),
       makeNativeThread({
         id: "chat-explicit-id",
-        cwd: "F:\\codey\\desktop\\electron-app",
+        cwd: "F:\\subwake\\desktop\\electron-app",
         updatedAt: 800,
       }),
       makeNativeThread({
@@ -1288,7 +1288,7 @@ describe("groupCodexThreads", () => {
       }),
       makeNativeThread({
         id: "real-proj-chat",
-        cwd: "F:\\codey\\desktop\\electron-app",
+        cwd: "F:\\subwake\\desktop\\electron-app",
         updatedAt: 650,
       }),
     ];
@@ -1370,22 +1370,22 @@ describe("groupCodexThreads", () => {
       }),
       makeNativeThread({
         id: "via-longest-prefix",
-        cwd: "\\\\?\\F:\\CodeY\\Desktop\\electron-app\\src\\pages\\",
+        cwd: "\\\\?\\F:\\Subwake\\Desktop\\electron-app\\src\\pages\\",
         updatedAt: 900,
       }),
       makeNativeThread({
         id: "via-secondary-root",
-        cwd: "f:/codey/desktop/shared-ui/icons",
+        cwd: "f:/subwake/desktop/shared-ui/icons",
         updatedAt: 850,
       }),
       makeNativeThread({
         id: "via-parent-prefix",
-        cwd: "F:\\codey\\codex-rs\\core",
+        cwd: "F:\\subwake\\codex-rs\\core",
         updatedAt: 800,
       }),
       makeNativeThread({
         id: "sibling-prefix-trap",
-        cwd: "F:\\codey-other\\service",
+        cwd: "F:\\subwake-other\\service",
         updatedAt: 750,
       }),
       makeNativeThread({
@@ -1411,7 +1411,7 @@ describe("groupCodexThreads", () => {
     const emptyGroup = grouped.projects.find((g) => g.projectId === "proj-empty");
     const electronGroup = grouped.projects.find((g) => g.projectId === "proj-electron");
     const rootGroup = grouped.projects.find((g) => g.projectId === "proj-root");
-    const trapGroup = grouped.projects.find((g) => g.key === "f:/codey-other/service");
+    const trapGroup = grouped.projects.find((g) => g.key === "f:/subwake-other/service");
     const discoveredGroup = grouped.projects.find((g) => g.key === "e:/external/alpha-repo");
 
     assert.deepEqual(emptyGroup.threads.map((t) => t.id), ["via-project-id"]);
@@ -1441,7 +1441,7 @@ describe("groupCodexThreads", () => {
     const threads = [
       makeNativeThread({
         id: "t-created-only",
-        cwd: "F:\\codey",
+        cwd: "F:\\subwake",
         createdAt: 500,
         updatedAt: 0,
       }),
@@ -1454,7 +1454,7 @@ describe("groupCodexThreads", () => {
       }),
       makeNativeThread({
         id: "t-updated-middle",
-        cwd: "F:\\codey\\desktop\\electron-app",
+        cwd: "F:\\subwake\\desktop\\electron-app",
         createdAt: 100,
         updatedAt: 750,
       }),
@@ -1466,7 +1466,7 @@ describe("groupCodexThreads", () => {
       }),
       makeNativeThread({
         id: "t-pinned-excluded",
-        cwd: "F:\\codey",
+        cwd: "F:\\subwake",
         recencyAt: 5000,
       }),
     ];
@@ -1504,7 +1504,7 @@ describe("groupCodexThreads", () => {
       isProjectless: false,
       isPinned: false,
       projectGroupId: "project:proj-root",
-      projectLabel: "CodeY Root",
+      projectLabel: "Subwake Root",
     });
 
     // Empty registered project sorts after active projects
@@ -1517,7 +1517,7 @@ describe("groupCodexThreads", () => {
         id: "thr-sidebar",
         name: "Sidebar Polish",
         preview: "Refactor thread grouping",
-        cwd: "F:\\codey\\desktop\\electron-app",
+        cwd: "F:\\subwake\\desktop\\electron-app",
         gitInfo: { sha: "abc", branch: "feat/sidebar-ux", originUrl: null },
         updatedAt: 400,
       }),
@@ -1525,7 +1525,7 @@ describe("groupCodexThreads", () => {
         id: "thr-rust",
         name: "Runtime Pool",
         preview: "Fix websocket retry",
-        cwd: "F:\\codey\\codex-rs",
+        cwd: "F:\\subwake\\codex-rs",
         gitInfo: { sha: "def", branch: "fix/retry", originUrl: null },
         updatedAt: 300,
       }),
@@ -1695,21 +1695,23 @@ describe("sent message visibility & monotonic timeline sync", () => {
 });
 
 describe("prism background customization settings", () => {
-  it("uses unified Prism defaults with fluid style, dark tone, and gentle low motion/interaction values", () => {
+  it("uses unified Prism defaults with fluid style, dark tone, preset color mode, and balanced defaults", () => {
     const defaults = prismSettingsMod.DEFAULT_PRISM_SETTINGS;
     assert.equal(defaults.tone, "dark");
     assert.equal(defaults.effectStyle, "fluid");
     for (const tone of ["dark", "light"]) {
       const cfg = defaults[tone];
-      assert.ok(cfg.flowSpeed > 0 && cfg.flowSpeed <= 30, `${tone} flowSpeed should default low`);
-      assert.ok(cfg.mouseStrength > 0 && cfg.mouseStrength <= 25, `${tone} mouseStrength should default low`);
+      assert.ok(cfg.flowSpeed > 0 && cfg.flowSpeed <= 60, `${tone} flowSpeed should default balanced`);
+      assert.ok(cfg.mouseStrength > 0 && cfg.mouseStrength <= 60, `${tone} mouseStrength should default balanced`);
+      assert.equal(cfg.colorMode, "preset");
       assert.equal(cfg.colors.length, 4);
+      assert.equal(cfg.customColors.length, 4);
       assert.ok(prismSettingsMod.isDefaultPrismToneConfig(cfg, tone));
       assert.ok(prismSettingsMod.matchingPrismPresetId(cfg.colors, tone));
     }
   });
 
-  it("sanitizes out-of-range values, malformed colors, and migrates legacy prism-light storage cleanly", () => {
+  it("sanitizes out-of-range values, malformed colors, standalone custom colorMode, and migrates legacy storage cleanly", () => {
     const cleaned = prismSettingsMod.sanitizePrismSettings(
       {
         effectStyle: "glow",
@@ -1721,7 +1723,9 @@ describe("prism background customization settings", () => {
         "prism-light": {
           flowSpeed: "bad",
           mouseStrength: 45.6,
+          colorMode: "custom",
           colors: ["#ff00aa"],
+          customColors: ["#123456", "#654321", "#abcdef", "#fedcba"],
         },
       },
       "prism-light"
@@ -1730,13 +1734,17 @@ describe("prism background customization settings", () => {
     assert.equal(cleaned.effectStyle, "glow");
     assert.equal(cleaned.dark.flowSpeed, 100);
     assert.equal(cleaned.dark.mouseStrength, 0);
+    assert.equal(cleaned.dark.colorMode, "custom");
     assert.equal(cleaned.dark.colors[0], "#aabbcc");
     assert.equal(cleaned.dark.colors[1], prismSettingsMod.DEFAULT_PRISM_SETTINGS.dark.colors[1]);
     assert.equal(cleaned.dark.colors[2], "#112233");
     assert.equal(cleaned.light.flowSpeed, prismSettingsMod.DEFAULT_PRISM_SETTINGS.light.flowSpeed);
     assert.equal(cleaned.light.mouseStrength, 46);
+    assert.equal(cleaned.light.colorMode, "custom");
     assert.equal(cleaned.light.colors[0], "#ff00aa");
+    assert.deepEqual(cleaned.light.customColors, ["#123456", "#654321", "#abcdef", "#fedcba"]);
     assert.deepEqual(prismSettingsMod.hexToRgb255("#ff00aa"), [255, 0, 170]);
     assert.equal(prismSettingsMod.getActivePrismToneConfig(cleaned), cleaned.light);
+    assert.equal(prismSettingsMod.isDefaultPrismToneConfig(cleaned.light, "light"), false);
   });
 });

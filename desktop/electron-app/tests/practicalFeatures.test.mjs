@@ -163,7 +163,7 @@ describe("electron/gitWorkspace.cjs — path safety, status & diff", () => {
   });
 
   it("returns isRepo: false when git reports not a git repository or git is missing", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-git-nonrepo-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-git-nonrepo-"));
     try {
       const notRepoMock = (_cmd, _args, _opts, cb) => {
         const err = new Error("Command failed");
@@ -190,7 +190,7 @@ describe("electron/gitWorkspace.cjs — path safety, status & diff", () => {
   });
 
   it("formats untracked text, binary, and oversized files safely and truncates huge git diffs", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-git-diff-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-git-diff-"));
     try {
       fs.writeFileSync(path.join(tmp, "hello.txt"), "line one\nline two\n", "utf8");
       fs.writeFileSync(path.join(tmp, "image.bin"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
@@ -420,7 +420,7 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
   }
 
   it("persists automations atomically, preserves runs history up to 20, and recovers across reloads", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-auto-persist-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-auto-persist-"));
     const storagePath = path.join(tmp, "automations.json");
     const mockClient = createMockNativeClient();
     const updates = [];
@@ -499,7 +499,7 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
   });
 
   it("executes runNow via thread/start & turn/start, tracks turn/completed, notifies, and handles failures", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-auto-run-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-auto-run-"));
     const storagePath = path.join(tmp, "automations.json");
     const mockClient = createMockNativeClient();
     const notifications = [];
@@ -632,7 +632,7 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
   });
 
   it("handles RPC launch errors, safety timeouts, and stale running-state recovery on reload", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-auto-edge-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-auto-edge-"));
     const storagePath = path.join(tmp, "automations.json");
     const mockClient = createMockNativeClient();
     const notifications = [];
@@ -716,19 +716,19 @@ describe("electron/main.cjs & preload.cjs practical power-user IPC contract chec
     );
 
     for (const channel of [
-      "codey:get-desktop-preferences",
-      "codey:set-desktop-preferences",
-      "codey:notify",
-      "codey:notification-click",
-      "codey:git-status",
-      "codey:git-diff",
-      "codey:open-in-app",
-      "codey:save-markdown",
-      "codey:automations-list",
-      "codey:automations-save",
-      "codey:automations-delete",
-      "codey:automations-run",
-      "codey:automations-updated",
+      "subwake:get-desktop-preferences",
+      "subwake:set-desktop-preferences",
+      "subwake:notify",
+      "subwake:notification-click",
+      "subwake:git-status",
+      "subwake:git-diff",
+      "subwake:open-in-app",
+      "subwake:save-markdown",
+      "subwake:automations-list",
+      "subwake:automations-save",
+      "subwake:automations-delete",
+      "subwake:automations-run",
+      "subwake:automations-updated",
     ]) {
       assert.ok(
         mainSource.includes(`"${channel}"`),

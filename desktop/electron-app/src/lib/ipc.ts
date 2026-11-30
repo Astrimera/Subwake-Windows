@@ -5,11 +5,13 @@ import type {
   AutomationRunRecord,
   AutomationSchedule,
   CodexRawConfigFile,
-  CodeyAgentRoleEntry,
-  CodeyDesktopBridge,
+  SubwakeAgentRoleEntry,
+  SubwakeDesktopBridge,
   DesktopNotificationClickPayload,
   DesktopNotificationPayload,
   DesktopPreferences,
+  DesktopUpdatePreferences,
+  DesktopUpdateStatus,
   GitActionResult,
   GitBranchInfo,
   GitDiffResponse,
@@ -23,15 +25,15 @@ import type {
   V1StreamStatusPayload,
 } from "../types/protocol";
 
-function getBridge(): CodeyDesktopBridge {
-  if (!window.codey) {
+function getBridge(): SubwakeDesktopBridge {
+  if (!window.subwake) {
     throw new Error("Subwake Electron bridge unavailable");
   }
-  return window.codey;
+  return window.subwake;
 }
 
 export function hasDesktopBridge(): boolean {
-  return typeof window !== "undefined" && Boolean(window.codey);
+  return typeof window !== "undefined" && Boolean(window.subwake);
 }
 
 export function makeRequestId(): string {
@@ -88,26 +90,26 @@ export const desktopBridge = {
     filters?: Array<{ name: string; extensions: string[] }>;
   }) => getBridge().pickFiles(options),
   listProjects: () => getBridge().listProjects(),
-  saveProjects: (projects: Parameters<CodeyDesktopBridge["saveProjects"]>[0]) =>
+  saveProjects: (projects: Parameters<SubwakeDesktopBridge["saveProjects"]>[0]) =>
     getBridge().saveProjects(projects),
   openPathSafe: (targetPath: string, revealOnly = false) =>
     getBridge().openPathSafe(targetPath, revealOnly),
   openExternal: (url: string) => getBridge().openExternal(url),
   windowAction: (action: "minimize" | "maximize" | "close" | "getState") =>
     getBridge().windowAction(action),
-  onWindowState: (listener: Parameters<CodeyDesktopBridge["onWindowState"]>[0]) =>
+  onWindowState: (listener: Parameters<SubwakeDesktopBridge["onWindowState"]>[0]) =>
     getBridge().onWindowState(listener),
-  onMenuCommand: (listener: Parameters<CodeyDesktopBridge["onMenuCommand"]>[0]) =>
+  onMenuCommand: (listener: Parameters<SubwakeDesktopBridge["onMenuCommand"]>[0]) =>
     getBridge().onMenuCommand(listener),
   ensureBackend: () => getBridge().ensureBackend(),
-  listAgentRoles: (projectCwd?: string | null): Promise<CodeyAgentRoleEntry[]> =>
+  listAgentRoles: (projectCwd?: string | null): Promise<SubwakeAgentRoleEntry[]> =>
     getBridge().listAgentRoles(projectCwd),
   saveAgentRole: (input: {
     scope: "user" | "project";
     fileName: string;
     content: string;
     projectCwd?: string | null;
-  }): Promise<CodeyAgentRoleEntry> => getBridge().saveAgentRole(input),
+  }): Promise<SubwakeAgentRoleEntry> => getBridge().saveAgentRole(input),
   deleteAgentRole: (targetPath: string): Promise<{ ok: boolean }> =>
     getBridge().deleteAgentRole(targetPath),
   setTraySettings: (opts: { closeToTray?: boolean }) =>
@@ -118,6 +120,12 @@ export const desktopBridge = {
     getBridge().getTraySettings
       ? getBridge().getTraySettings!()
       : Promise.resolve({ closeToTray: true }),
+  getUpdateStatus: () => getBridge().getUpdateStatus?.() ?? Promise.resolve(null),
+  setUpdatePreferences: (patch: Partial<DesktopUpdatePreferences>) =>
+    getBridge().setUpdatePreferences?.(patch),
+  installUpdate: () => getBridge().installUpdate?.(),
+  onUpdateStatus: (listener: (status: DesktopUpdateStatus) => void) =>
+    getBridge().onUpdateStatus?.(listener) ?? (() => {}),
   getDesktopPreferences: (): Promise<DesktopPreferences> =>
     getBridge().getDesktopPreferences
       ? getBridge().getDesktopPreferences!()
@@ -298,7 +306,7 @@ export const desktopBridge = {
     getBridge().onAccountsUpdated
       ? getBridge().onAccountsUpdated!(listener)
       : () => {},
-  // CodeY Rust Backend v1 IPC
+  // Subwake Rust Backend v1 IPC
   v1Request: <T = unknown>(
     method: V1HttpMethod,
     path: string,

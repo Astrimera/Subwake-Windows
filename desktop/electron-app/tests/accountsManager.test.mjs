@@ -113,17 +113,17 @@ describe("electron/main.cjs — closeToTray default & Accounts IPC contract", ()
     );
 
     const channels = [
-      "codey:accounts-list",
-      "codey:accounts-add-chatgpt",
-      "codey:accounts-cancel-chatgpt",
-      "codey:accounts-add-api",
-      "codey:accounts-update",
-      "codey:accounts-remove",
-      "codey:accounts-reorder",
-      "codey:accounts-activate",
-      "codey:accounts-set-auto",
-      "codey:accounts-sync",
-      "codey:accounts-updated",
+      "subwake:accounts-list",
+      "subwake:accounts-add-chatgpt",
+      "subwake:accounts-cancel-chatgpt",
+      "subwake:accounts-add-api",
+      "subwake:accounts-update",
+      "subwake:accounts-remove",
+      "subwake:accounts-reorder",
+      "subwake:accounts-activate",
+      "subwake:accounts-set-auto",
+      "subwake:accounts-sync",
+      "subwake:accounts-updated",
     ];
 
     for (const ch of channels) {
@@ -138,7 +138,7 @@ describe("electron/main.cjs — closeToTray default & Accounts IPC contract", ()
     }
 
     // Verify every accounts ipcMain.handle invokes assertTrustedSender(event)
-    for (const ch of channels.filter((c) => c !== "codey:accounts-updated")) {
+    for (const ch of channels.filter((c) => c !== "subwake:accounts-updated")) {
       const idx = mainSource.indexOf(`ipcMain.handle("${ch}"`);
       assert.ok(idx !== -1, `Expected handler for ${ch}`);
       const snippet = mainSource.slice(idx, idx + 180);
@@ -543,7 +543,7 @@ describe("electron/accountsManager.cjs — isQuotaExhausted & selectFailoverChat
 
 describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle", () => {
   it("syncs ChatGPT + API accounts, strips secrets, reorders, fails over on quota limit, and recovers after reset", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-accounts-e2e-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-accounts-e2e-"));
     const storagePath = path.join(tmp, "accounts.json");
     const authFilePath = path.join(tmp, "auth.json");
     const mockSafeStorage = createMockSafeStorage();
@@ -569,7 +569,7 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
 
     let customModels = [
       {
-        id: "codey-custom-aws-1",
+        id: "subwake-custom-aws-1",
         model: "claude-opus-4-6",
         name: "AWS Quick Opus",
         url: "https://quick.aws-proxy.internal/v1",
@@ -617,7 +617,7 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
       }
       if (routePath === "/api/custom-models/connect") {
         const added = {
-          id: "codey-custom-ds-1",
+          id: "subwake-custom-ds-1",
           model: body.model || "deepseek-reasoner",
           name: body.name || "DeepSeek Reasoner",
           url: body.url,
@@ -685,7 +685,7 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
       assert.equal(alice.quota?.primaryUsedPercent, 25);
       assert.equal(aws.provider, "aws");
       assert.equal(aws.label, "AWS Quick");
-      assert.deepEqual(aws.modelIds, ["codey-custom-aws-1"]);
+      assert.deepEqual(aws.modelIds, ["subwake-custom-aws-1"]);
 
       // Verify getPublicState() NEVER leaks encryptedAuthBlob or authFingerprint
       for (const acct of state1.accounts) {
@@ -730,7 +730,7 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
       assert.equal(apiRes.ok, true);
       assert.equal(apiRes.account.provider, "deepseek");
       assert.equal(apiRes.account.label, "DeepSeek Prod");
-      assert.deepEqual(apiRes.account.modelIds, ["codey-custom-ds-1"]);
+      assert.deepEqual(apiRes.account.modelIds, ["subwake-custom-ds-1"]);
 
       // 4) Reorder accounts so priority is: [Alice, Bob, DeepSeek, AWS]
       const reordered = await mgr.reorderAccounts([
@@ -753,8 +753,8 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
       assert.deepEqual(savedPreferences, [
         "gpt-5.4",
         "gpt-5.3-codex",
-        "codey-custom-ds-1",
-        "codey-custom-aws-1",
+        "subwake-custom-ds-1",
+        "subwake-custom-aws-1",
         null,
       ]);
 
@@ -838,7 +838,7 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
         false
       );
       assert.equal(
-        customModels.some((m) => m.id === "codey-custom-ds-1"),
+        customModels.some((m) => m.id === "subwake-custom-ds-1"),
         false
       );
 
@@ -871,7 +871,7 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
   });
 
   it("rejects untrusted ChatGPT OAuth URLs and cancels cleanly without disturbing auth.json", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-accounts-sec-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-accounts-sec-"));
     const storagePath = path.join(tmp, "accounts.json");
     const authFilePath = path.join(tmp, "auth.json");
     const authAlice = makeAuthJson({
@@ -931,7 +931,7 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
   });
 
   it("handles array connect returns, activateAccount (API & ChatGPT), updateAccount, setAutoManage, and secure vault requirements", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-accounts-extra-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-accounts-extra-"));
     const storagePath = path.join(tmp, "accounts.json");
     const authFilePath = path.join(tmp, "auth.json");
     const authA = makeAuthJson({ email: "a@example.com", accountId: "acct_a" });
@@ -966,14 +966,14 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
         // Return an array of auto-discovered models
         const discovered = [
           {
-            id: "codey-custom-or-1",
+            id: "subwake-custom-or-1",
             model: "anthropic/claude-sonnet-4",
             name: "Claude Sonnet 4",
             url: body.url,
             protocol: "chat_completions",
           },
           {
-            id: "codey-custom-or-2",
+            id: "subwake-custom-or-2",
             model: "google/gemini-2.5-pro",
             name: "Gemini 2.5 Pro",
             url: body.url,
@@ -1025,14 +1025,14 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
       });
       assert.equal(apiRes.ok, true);
       assert.deepEqual(apiRes.account.modelIds, [
-        "codey-custom-or-1",
-        "codey-custom-or-2",
+        "subwake-custom-or-1",
+        "subwake-custom-or-2",
       ]);
 
       // Activate API account -> moves to priority #1 & updates /api/model-preferences
       const s4 = await mgr.activateAccount(apiRes.account.id);
       assert.equal(s4.accounts[0].id, apiRes.account.id);
-      assert.equal(savedPreferences[0], "codey-custom-or-1");
+      assert.equal(savedPreferences[0], "subwake-custom-or-1");
 
       // updateAccount: rename & disable active ChatGPT Account A -> auto-switches ChatGPT to Account B
       const s5 = await mgr.updateAccount(acctA.id, {

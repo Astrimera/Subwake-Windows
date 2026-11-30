@@ -22,7 +22,7 @@ pub(super) async fn apply(
         .map_err(|_| Fault::invalid("old project directory is unavailable"))?;
     if !root.is_dir() || root.starts_with(data) || data.starts_with(&root) {
         return Err(Fault::invalid(
-            "project and CodeY storage must be separate directories",
+            "project and Subwake storage must be separate directories",
         ));
     }
     let name = item["label"]

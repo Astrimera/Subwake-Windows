@@ -14,10 +14,10 @@ const MODEL_CONNECTIONS_FETCH_TIMEOUT_MS = 2_000;
 const MAX_LINE_BUFFER_BYTES = 64 * 1024 * 1024;
 const MAX_STDERR_TAIL_CHARS = 4096;
 
-const UNCONFIGURED_MODEL_ID = "codey-unconfigured";
-const CUSTOM_MODEL_ID_RE = /^codey-custom-[0-9a-f]{32}$/;
-const CODEY_LOCAL_PROVIDER_OVERRIDE =
-  'model_providers.codey_local={name="CodeY local models",wire_api="responses",base_url="http://127.0.0.1:1/v1",requires_openai_auth=false}';
+const UNCONFIGURED_MODEL_ID = "subwake-unconfigured";
+const CUSTOM_MODEL_ID_RE = /^subwake-custom-[0-9a-f]{32}$/;
+const SUBWAKE_LOCAL_PROVIDER_OVERRIDE =
+  'model_providers.subwake_local={name="Subwake local models",wire_api="responses",base_url="http://127.0.0.1:1/v1",requires_openai_auth=false}';
 
 const APP_SERVER_FEATURE_ARGS = Object.freeze([
   "-c",
@@ -206,7 +206,7 @@ function parseJsonRpcLine(rawLine) {
 }
 
 /* -------------------------------------------------------------------------- */
-/* Minimal Spec-Compliant TOML Scanner for CodeY Agent Role Files             */
+/* Minimal Spec-Compliant TOML Scanner for Subwake Agent Role Files             */
 /* -------------------------------------------------------------------------- */
 
 function createTomlScanner(input) {
@@ -598,7 +598,7 @@ function asOptionalStringArray(value) {
 }
 
 /**
- * Parse a CodeY agent role `.toml` file into a CodeyAgentRoleEntry shape.
+ * Parse a Subwake agent role `.toml` file into a SubwakeAgentRoleEntry shape.
  *
  * @param {string} rawContent
  * @param {{ scope?: "builtin" | "user" | "project"; path?: string; readOnly?: boolean; id?: string }} [meta]
@@ -606,7 +606,7 @@ function asOptionalStringArray(value) {
 function parseAgentRoleToml(rawContent, meta = {}) {
   const content = typeof rawContent === "string" ? rawContent : "";
   const { root, tables } = createTomlScanner(content).parseDocument();
-  const codey = isPlainObject(tables.codey) ? tables.codey : {};
+  const subwake = isPlainObject(tables.subwake) ? tables.subwake : {};
 
   const filePath = typeof meta.path === "string" ? meta.path : "";
   const fileStem = filePath ? path.basename(filePath, path.extname(filePath)) : "";
@@ -628,21 +628,21 @@ function parseAgentRoleToml(rawContent, meta = {}) {
       ? meta.id
       : `${scope}:${fileStem || name}`;
 
-  const model = asOptionalString(root.model) || asOptionalString(codey.model);
+  const model = asOptionalString(root.model) || asOptionalString(subwake.model);
   const effort =
     asOptionalString(root.model_reasoning_effort) ||
     asOptionalString(root.effort) ||
-    asOptionalString(codey.model_reasoning_effort) ||
-    asOptionalString(codey.effort);
-  const context = asOptionalString(codey.context);
-  const isolation = asOptionalString(codey.isolation);
-  const memory = asOptionalString(codey.memory);
-  const tools = asOptionalStringArray(codey.tools);
+    asOptionalString(subwake.model_reasoning_effort) ||
+    asOptionalString(subwake.effort);
+  const context = asOptionalString(subwake.context);
+  const isolation = asOptionalString(subwake.isolation);
+  const memory = asOptionalString(subwake.memory);
+  const tools = asOptionalStringArray(subwake.tools);
   const disallowedTools = asOptionalStringArray(
-    codey.disallowed_tools !== undefined ? codey.disallowed_tools : codey.disallowedTools
+    subwake.disallowed_tools !== undefined ? subwake.disallowed_tools : subwake.disallowedTools
   );
-  const skills = asOptionalStringArray(codey.skills);
-  const checks = asOptionalStringArray(codey.checks);
+  const skills = asOptionalStringArray(subwake.skills);
+  const checks = asOptionalStringArray(subwake.checks);
 
   const entry = {
     id,
@@ -682,8 +682,8 @@ function resolveBinaryFromCandidates(candidates, fileExists) {
 
 /**
  * Resolve native app-server binary and arguments in strict priority order:
- * 1) desktop/CodeYBackend.exe ["app-server"] (on win32)
- * 2) codey-runtime wrapping codex app-server with multi_agent_v2 & step_model_switching
+ * 1) desktop/SubwakeBackend.exe ["app-server"] (on win32)
+ * 2) subwake-runtime wrapping codex app-server with multi_agent_v2 & step_model_switching
  * 3) direct codex app-server with multi_agent_v2 & step_model_switching
  */
 function resolveNativeLaunchSpec(options = {}) {
@@ -694,29 +694,29 @@ function resolveNativeLaunchSpec(options = {}) {
   const fileExists = options.fileExists || isFileSync;
   const ext = platform === "win32" ? ".exe" : "";
 
-  const runtimeDir = env.CODEY_RUNTIME_DIR || path.join(resolvedDesktopRoot, "runtime");
-  const agentDir = env.CODEY_AGENT_DIR || path.join(resolvedDesktopRoot, "agents");
+  const runtimeDir = env.SUBWAKE_RUNTIME_DIR || path.join(resolvedDesktopRoot, "runtime");
+  const agentDir = env.SUBWAKE_AGENT_DIR || path.join(resolvedDesktopRoot, "agents");
 
   const codexCandidates = [
-    env.CODEY_NATIVE_CLI ? path.resolve(env.CODEY_NATIVE_CLI) : null,
+    env.SUBWAKE_NATIVE_CLI ? path.resolve(env.SUBWAKE_NATIVE_CLI) : null,
     path.join(resolvedRepoRoot, "codex-rs", "target", "release", "codex" + ext),
     path.join(resolvedRepoRoot, "codex-rs", "target", "debug", "codex" + ext),
   ];
   const runtimeCandidates = [
-    env.CODEY_RUNTIME_BIN ? path.resolve(env.CODEY_RUNTIME_BIN) : null,
-    path.join(resolvedRepoRoot, "codex-rs", "target", "release", "codey-runtime" + ext),
-    path.join(resolvedRepoRoot, "codex-rs", "target", "debug", "codey-runtime" + ext),
+    env.SUBWAKE_RUNTIME_BIN ? path.resolve(env.SUBWAKE_RUNTIME_BIN) : null,
+    path.join(resolvedRepoRoot, "codex-rs", "target", "release", "subwake-runtime" + ext),
+    path.join(resolvedRepoRoot, "codex-rs", "target", "debug", "subwake-runtime" + ext),
   ];
 
   const codexPath = resolveBinaryFromCandidates(codexCandidates, fileExists);
   const runtimePath = resolveBinaryFromCandidates(runtimeCandidates, fileExists);
 
-  // 1) Preferred on Windows: CodeYBackend.exe
+  // 1) Preferred on Windows: SubwakeBackend.exe
   if (platform === "win32") {
-    const backendExe = path.join(resolvedDesktopRoot, "CodeYBackend.exe");
+    const backendExe = path.join(resolvedDesktopRoot, "SubwakeBackend.exe");
     if (fileExists(backendExe)) {
       return {
-        kind: "codey-backend",
+        kind: "subwake-backend",
         command: backendExe,
         args: ["app-server"],
         runtimeDir,
@@ -727,10 +727,10 @@ function resolveNativeLaunchSpec(options = {}) {
     }
   }
 
-  // 2) Fallback: codey-runtime wrapping codex
+  // 2) Fallback: subwake-runtime wrapping codex
   if (runtimePath && codexPath) {
     return {
-      kind: "codey-runtime",
+      kind: "subwake-runtime",
       command: runtimePath,
       args: [
         "--native",
@@ -762,7 +762,7 @@ function resolveNativeLaunchSpec(options = {}) {
   }
 
   throw new Error(
-    "Cannot locate native Codex app-server binary (checked CodeYBackend.exe, codey-runtime, and codex in codex-rs/target/release and codex-rs/target/debug)."
+    "Cannot locate native Codex app-server binary (checked SubwakeBackend.exe, subwake-runtime, and codex in codex-rs/target/release and codex-rs/target/debug)."
   );
 }
 
@@ -771,9 +771,9 @@ function resolveNativeLaunchSpec(options = {}) {
  *
  * When neither OpenAI API key nor ChatGPT OAuth is connected:
  * - Picks the first preferred custom model (or first configured custom model), or falls back to
- *   `codey-unconfigured` when zero custom models exist.
- * - Emits `-c model_provider=codey_local`, `-c model_providers.codey_local=...`, and `-c model="..."`
- *   along with `CODEY_API_ONLY`, `CODEY_ENTRY_MODEL`, and `CODEY_UNCONFIGURED`.
+ *   `subwake-unconfigured` when zero custom models exist.
+ * - Emits `-c model_provider=subwake_local`, `-c model_providers.subwake_local=...`, and `-c model="..."`
+ *   along with `SUBWAKE_API_ONLY`, `SUBWAKE_ENTRY_MODEL`, and `SUBWAKE_UNCONFIGURED`.
  *
  * @param {{
  *   openai?: boolean;
@@ -809,9 +809,9 @@ function buildApiOnlyLaunchArgs(connections) {
       entryModel: "native",
       args: [],
       env: {
-        CODEY_API_ONLY: "0",
-        CODEY_UNCONFIGURED: "0",
-        CODEY_ENTRY_MODEL: "native",
+        SUBWAKE_API_ONLY: "0",
+        SUBWAKE_UNCONFIGURED: "0",
+        SUBWAKE_ENTRY_MODEL: "native",
       },
     };
   }
@@ -866,8 +866,8 @@ function buildApiOnlyLaunchArgs(connections) {
 
   const unconfigured = entryModel === UNCONFIGURED_MODEL_ID;
   const overrides = [
-    "model_provider=codey_local",
-    CODEY_LOCAL_PROVIDER_OVERRIDE,
+    "model_provider=subwake_local",
+    SUBWAKE_LOCAL_PROVIDER_OVERRIDE,
     `model=${JSON.stringify(entryModel)}`,
   ];
 
@@ -877,9 +877,9 @@ function buildApiOnlyLaunchArgs(connections) {
     entryModel,
     args: overrides.flatMap((entry) => ["-c", entry]),
     env: {
-      CODEY_API_ONLY: "1",
-      CODEY_UNCONFIGURED: unconfigured ? "1" : "0",
-      CODEY_ENTRY_MODEL: entryModel,
+      SUBWAKE_API_ONLY: "1",
+      SUBWAKE_UNCONFIGURED: unconfigured ? "1" : "0",
+      SUBWAKE_ENTRY_MODEL: entryModel,
     },
   };
 }
@@ -1236,8 +1236,8 @@ class NativeAppServerClient {
     const env = {
       ...process.env,
       ...apiLaunch.env,
-      CODEY_RUNTIME_DIR: spec.runtimeDir,
-      CODEY_AGENT_DIR: spec.agentDir,
+      SUBWAKE_RUNTIME_DIR: spec.runtimeDir,
+      SUBWAKE_AGENT_DIR: spec.agentDir,
     };
     if (spec.extraPathDir) {
       const combinedPath = spec.extraPathDir + path.delimiter + existingPath;
@@ -1404,8 +1404,8 @@ class NativeAppServerClient {
         "initialize",
         {
           clientInfo: {
-            name: "codey-desktop",
-            title: "CodeY Desktop",
+            name: "subwake-desktop",
+            title: "Subwake Desktop",
             version: "1.0.0",
           },
           capabilities: {
@@ -1555,7 +1555,7 @@ module.exports = {
   MAX_LINE_BUFFER_BYTES,
   UNCONFIGURED_MODEL_ID,
   CUSTOM_MODEL_ID_RE,
-  CODEY_LOCAL_PROVIDER_OVERRIDE,
+  SUBWAKE_LOCAL_PROVIDER_OVERRIDE,
   ALLOWED_NATIVE_RPC_METHODS,
   parseJsonRpcLine,
   parseAgentRoleToml,

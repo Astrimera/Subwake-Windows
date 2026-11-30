@@ -236,8 +236,8 @@ describe("ALLOWED_NATIVE_RPC_METHODS", () => {
 });
 
 describe("parseAgentRoleToml", () => {
-  it("parses built-in codey_worker.toml and codey_reviewer.toml accurately", () => {
-    const workerPath = path.join(desktopRoot, "agents", "codey_worker.toml");
+  it("parses built-in subwake_worker.toml and subwake_reviewer.toml accurately", () => {
+    const workerPath = path.join(desktopRoot, "agents", "subwake_worker.toml");
     const workerRaw = fs.readFileSync(workerPath, "utf8");
     const worker = parseAgentRoleToml(workerRaw, {
       scope: "builtin",
@@ -245,8 +245,8 @@ describe("parseAgentRoleToml", () => {
       readOnly: true,
     });
 
-    assert.equal(worker.id, "builtin:codey_worker");
-    assert.equal(worker.name, "codey_worker");
+    assert.equal(worker.id, "builtin:subwake_worker");
+    assert.equal(worker.name, "subwake_worker");
     assert.match(worker.description, /isolated Git worktree/);
     assert.equal(worker.scope, "builtin");
     assert.equal(worker.readOnly, true);
@@ -256,7 +256,7 @@ describe("parseAgentRoleToml", () => {
     assert.equal(worker.memory, "local");
     assert.equal(worker.content, workerRaw);
 
-    const reviewerPath = path.join(desktopRoot, "agents", "codey_reviewer.toml");
+    const reviewerPath = path.join(desktopRoot, "agents", "subwake_reviewer.toml");
     const reviewerRaw = fs.readFileSync(reviewerPath, "utf8");
     const reviewer = parseAgentRoleToml(reviewerRaw, {
       scope: "builtin",
@@ -264,8 +264,8 @@ describe("parseAgentRoleToml", () => {
       readOnly: true,
     });
 
-    assert.equal(reviewer.id, "builtin:codey_reviewer");
-    assert.equal(reviewer.name, "codey_reviewer");
+    assert.equal(reviewer.id, "builtin:subwake_reviewer");
+    assert.equal(reviewer.name, "subwake_reviewer");
     assert.equal(reviewer.context, "summary");
     assert.equal(reviewer.memory, "local");
     assert.deepEqual(reviewer.disallowedTools, [
@@ -289,9 +289,9 @@ Never ignore "quoted" text or # hashes inside multiline strings.
 
 [other_section]
 name = "should_not_override_root_name"
-context = "should_not_override_codey"
+context = "should_not_override_subwake"
 
-[codey]
+[subwake]
 context = 'full'
 isolation = "worktree"
 memory = "project"
@@ -308,7 +308,7 @@ checks = [
 `;
     const entry = parseAgentRoleToml(sample, {
       scope: "project",
-      path: "C:\\repo\\.codex\\codey-agents\\security_auditor.toml",
+      path: "C:\\repo\\.codex\\subwake-agents\\security_auditor.toml",
       readOnly: false,
     });
 
@@ -333,8 +333,8 @@ checks = [
 name = "fast_helper"
 description = "Quick helper"
 effort = "low"
-codey.context = "summary"
-codey.isolation = "none"
+subwake.context = "summary"
+subwake.isolation = "none"
 `;
     const entry = parseAgentRoleToml(sample, { scope: "user" });
     assert.equal(entry.name, "fast_helper");
@@ -348,8 +348,8 @@ describe("resolveNativeLaunchSpec", () => {
   const fakeRepo = "F:\\fake-repo";
   const fakeDesktop = "F:\\fake-repo\\desktop";
 
-  it("prefers CodeYBackend.exe on win32", () => {
-    const backendPath = path.join(fakeDesktop, "CodeYBackend.exe");
+  it("prefers SubwakeBackend.exe on win32", () => {
+    const backendPath = path.join(fakeDesktop, "SubwakeBackend.exe");
     const spec = resolveNativeLaunchSpec({
       platform: "win32",
       repoRoot: fakeRepo,
@@ -358,13 +358,13 @@ describe("resolveNativeLaunchSpec", () => {
       fileExists: (p) => p === backendPath,
     });
 
-    assert.equal(spec.kind, "codey-backend");
+    assert.equal(spec.kind, "subwake-backend");
     assert.equal(spec.command, backendPath);
     assert.deepEqual(spec.args, ["app-server"]);
   });
 
-  it("falls back to codey-runtime wrapping codex when CodeYBackend.exe is absent", () => {
-    const runtimePath = path.join(fakeRepo, "codex-rs", "target", "release", "codey-runtime.exe");
+  it("falls back to subwake-runtime wrapping codex when SubwakeBackend.exe is absent", () => {
+    const runtimePath = path.join(fakeRepo, "codex-rs", "target", "release", "subwake-runtime.exe");
     const codexPath = path.join(fakeRepo, "codex-rs", "target", "debug", "codex.exe");
     const spec = resolveNativeLaunchSpec({
       platform: "win32",
@@ -374,7 +374,7 @@ describe("resolveNativeLaunchSpec", () => {
       fileExists: (p) => p === runtimePath || p === codexPath,
     });
 
-    assert.equal(spec.kind, "codey-runtime");
+    assert.equal(spec.kind, "subwake-runtime");
     assert.equal(spec.command, runtimePath);
     assert.deepEqual(spec.args, [
       "--native",
@@ -390,7 +390,7 @@ describe("resolveNativeLaunchSpec", () => {
     ]);
   });
 
-  it("falls back to direct codex when neither CodeYBackend.exe nor codey-runtime exists", () => {
+  it("falls back to direct codex when neither SubwakeBackend.exe nor subwake-runtime exists", () => {
     const codexPath = path.join(fakeRepo, "codex-rs", "target", "debug", "codex.exe");
     const spec = resolveNativeLaunchSpec({
       platform: "win32",
@@ -528,7 +528,7 @@ describe("NativeAppServerClient (mock stdio JSON-RPC 2.0)", () => {
 
     // Verify handshake messages
     assert.equal(receivedFromClient[0].method, "initialize");
-    assert.equal(receivedFromClient[0].params.clientInfo.name, "codey-desktop");
+    assert.equal(receivedFromClient[0].params.clientInfo.name, "subwake-desktop");
     assert.equal(receivedFromClient[0].params.capabilities.experimentalApi, true);
     assert.equal(receivedFromClient[1].method, "initialized");
 
@@ -690,11 +690,11 @@ describe("electron/main.cjs & preload.cjs v0.3.0 bridge contract check", () => {
       "utf8"
     );
     for (const channel of [
-      "codey:list-agent-roles",
-      "codey:save-agent-role",
-      "codey:delete-agent-role",
-      "codey:get-tray-settings",
-      "codey:set-tray-settings",
+      "subwake:list-agent-roles",
+      "subwake:save-agent-role",
+      "subwake:delete-agent-role",
+      "subwake:get-tray-settings",
+      "subwake:set-tray-settings",
     ]) {
       assert.ok(
         mainSource.includes(`"${channel}"`),
@@ -704,12 +704,12 @@ describe("electron/main.cjs & preload.cjs v0.3.0 bridge contract check", () => {
 
     // Per HANDOFF.md v0.3.0: legacy Codex app-server IPCs and sidebar state read must be removed
     for (const removedChannel of [
-      "codey:native-rpc",
-      "codey:native-respond",
-      "codey:native-status",
-      "codey:native-restart",
-      "codey:native-event",
-      "codey:read-codex-sidebar-state",
+      "subwake:native-rpc",
+      "subwake:native-respond",
+      "subwake:native-status",
+      "subwake:native-restart",
+      "subwake:native-event",
+      "subwake:read-codex-sidebar-state",
     ]) {
       assert.ok(
         !mainSource.includes(`"${removedChannel}"`),

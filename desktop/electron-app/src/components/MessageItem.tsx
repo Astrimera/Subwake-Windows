@@ -3,7 +3,7 @@ import { useI18n } from "../i18n";
 import { cn, formatTimeDivider, formatTimeShort, messageDisplayText } from "../lib/format";
 import type { CoordinatorMessage, SvgDocumentRef } from "../types/protocol";
 import {
-  CodeYMarkSmall,
+  SubwakeMarkSmall,
   IconActivity,
   IconAlert,
   IconCheck,
@@ -248,7 +248,7 @@ export const MessageItem = React.memo(function MessageItem({
       title={exactTime || undefined}
     >
       <div className={cn("cy-msg-avatar", streamingActive && "is-streaming")} aria-hidden="true">
-        <CodeYMarkSmall size={17} />
+        <SubwakeMarkSmall size={17} />
       </div>
       <div className="cy-msg-assistant-col">
         {displayText || hasAttachments || streamingActive ? (
@@ -438,7 +438,7 @@ export function WaitingBubble({ label }: WaitingBubbleProps) {
       aria-label={label}
     >
       <div className="cy-msg-avatar is-streaming" aria-hidden="true">
-        <CodeYMarkSmall size={17} />
+        <SubwakeMarkSmall size={17} />
       </div>
       <div className="cy-msg-assistant-col">
         <div className="cy-waiting-pill">

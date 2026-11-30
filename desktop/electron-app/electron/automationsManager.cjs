@@ -837,7 +837,7 @@ class AutomationsManager {
     await this._persist();
     this._emitUpdate();
     this._emitNotify({ title: item.name, body: summary || error || status,
-      sessionId: record.threadId, page: "codey", urgent: status === "failed" });
+      sessionId: record.threadId, page: "subwake", urgent: status === "failed" });
   }
 
   async _executeItem(item, { scheduled }) {

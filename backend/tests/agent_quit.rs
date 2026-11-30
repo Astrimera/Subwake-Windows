@@ -4,7 +4,63 @@ use anyhow::Result;
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
 use std::future::pending;
+use std::sync::Arc;
 use support::{Answer, Backend, Server, array, call, chat_sse, id, last_chat_tool};
+use tokio::sync::Notify;
+
+#[tokio::test]
+async fn update_waits_for_running_agents_and_keeps_their_results() -> Result<()> {
+    let release = Arc::new(Notify::new());
+    let gate = release.clone();
+    let model = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            gate.notified().await;
+            chat_sse(Answer::Text("Result before updating"))
+        }),
+    ))
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("excluded");
+    let backend = Backend::start(&data, &home).await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let model_id = backend
+        .add_model(&model.url, "update", "chat_completions")
+        .await?;
+    let run = backend
+        .post(
+            "/chats/top/runs",
+            json!({
+                "request_id":"finish-before-update","input":{"text":"Wait."},"model_id":model_id
+            }),
+        )
+        .await?;
+    let run_path = format!("/runs/{}", id(&run));
+    backend.poll(&run_path, |r| r["state"] == "running").await?;
+    let denied = backend
+        .client
+        .post(format!("{}/admin/shutdown-for-update", backend.url))
+        .bearer_auth(&backend.token)
+        .send()
+        .await?;
+    assert_eq!(denied.status(), 409);
+    assert_eq!(denied.json::<Value>().await?["error"]["code"], "update_busy");
+    release.notify_one();
+    backend
+        .poll(&run_path, |r| r["state"] == "succeeded")
+        .await?;
+    backend
+        .post("/admin/shutdown-for-update", json!({}))
+        .await?;
+    backend.wait_for_exit().await?;
+
+    let reopened = Backend::start(&data, &home).await?;
+    assert_eq!(reopened.get(&run_path).await?["state"], "succeeded");
+    reopened.stop().await
+}
 
 #[tokio::test]
 async fn tray_quit_cancels_workers_supervisors_queues_and_approvals() -> Result<()> {

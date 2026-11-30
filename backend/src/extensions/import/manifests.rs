@@ -5,23 +5,23 @@ use std::path::Path;
 
 pub(super) fn read(root: &Path) -> Result<(String, String, &'static str, Components)> {
     let mut parts = Components::default();
-    let (manifest, format) = if root.join("codey-plugin.json").exists() {
-        (read_json(root, "codey-plugin.json")?, "codey")
+    let (manifest, format) = if root.join("subwake-plugin.json").exists() {
+        (read_json(root, "subwake-plugin.json")?, "subwake")
     } else if root.join("plugin.json").exists() {
         (read_json(root, "plugin.json")?, "portable")
     } else if root.join(".codex-plugin/plugin.json").exists() {
         (read_json(root, ".codex-plugin/plugin.json")?, "codex")
     } else {
-        return Err(Fault::missing("CodeY, portable or Codex plugin manifest"));
+        return Err(Fault::missing("Subwake, portable or Codex plugin manifest"));
     };
     let name = manifest["name"]
         .as_str()
         .ok_or_else(|| Fault::invalid("plugin name is required"))?;
     let description = manifest["description"].as_str().unwrap_or_default();
     match format {
-        "codey" => {
+        "subwake" => {
             if manifest["manifest_version"] != 1 {
-                return Err(Fault::invalid("unsupported CodeY plugin version"));
+                return Err(Fault::invalid("unsupported Subwake plugin version"));
             }
             for item in items(&manifest["skills"])? {
                 skill_root(root, item, &mut parts)?;
@@ -29,7 +29,7 @@ pub(super) fn read(root: &Path) -> Result<(String, String, &'static str, Compone
             if let Some(servers) = manifest["mcp_servers"].as_array() {
                 for item in servers {
                     let spec = serde_json::from_value(item.clone())
-                        .map_err(|_| Fault::invalid("invalid CodeY MCP definition"))?;
+                        .map_err(|_| Fault::invalid("invalid Subwake MCP definition"))?;
                     parts.server(root, spec)?;
                 }
             }
@@ -99,12 +99,12 @@ fn host_components(manifest: &Value, parts: &mut Components) {
         (
             "apps",
             "connector",
-            "requires an independent service endpoint and CodeY authorization",
+            "requires an independent service endpoint and Subwake authorization",
         ),
         (
             "hooks",
             "hooks",
-            "requires a CodeY lifecycle hook implementation",
+            "requires a Subwake lifecycle hook implementation",
         ),
         (
             "onboardingSkill",

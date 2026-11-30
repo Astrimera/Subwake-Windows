@@ -69,7 +69,7 @@ impl Components {
             return Err(Fault::invalid("plugin has duplicate MCP names"));
         }
         let (status, detail) = if spec.transport.has_oauth() {
-            ("authorization_required", "authorize this endpoint in CodeY")
+            ("authorization_required", "authorize this endpoint in Subwake")
         } else {
             (
                 "available",

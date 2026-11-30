@@ -68,7 +68,9 @@ pub(crate) async fn validate_chat_settings(
             ));
         }
         for id in selected {
-            if cfg!(windows) && query.contains("FROM plugins") && id == crate::computer::ID {
+            if query.contains("FROM plugins")
+                && ((cfg!(windows) && id == crate::computer::ID) || id == crate::qq_bridge::ID)
+            {
                 continue;
             }
             let exists: i64 = sqlx::query_scalar(query)
@@ -157,7 +159,7 @@ async fn insert_run(
     let model = request.model_id.as_deref().or(chosen_default);
     if model.is_none() && role.as_ref().is_some_and(|role| role.model_hint.is_some()) {
         return Err(Fault::invalid(
-            "map this role's model hint or select a CodeY model explicitly",
+            "map this role's model hint or select a Subwake model explicitly",
         ));
     }
     let effort = request.effort.as_deref().or_else(|| {

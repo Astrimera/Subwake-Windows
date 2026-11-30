@@ -34,7 +34,7 @@ async fn interrupted_command_keeps_same_run_and_requires_resolution() -> Result<
     .await?;
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("project");
-    let data = tmp.path().join("codey");
+    let data = tmp.path().join("subwake");
     tokio::fs::create_dir(&root).await?;
     let old = tmp.path().join("unused");
     let backend = Backend::start(&data, &old).await?;

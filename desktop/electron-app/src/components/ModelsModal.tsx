@@ -301,6 +301,12 @@ export function ModelsModal({
   refreshConnectionsRef.current = onRefreshConnections;
   const onV1UpdatedRef = useRef(onV1Updated);
   onV1UpdatedRef.current = onV1Updated;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const v1ModelsRef = useRef(v1Models);
+  v1ModelsRef.current = v1Models;
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const trimmedEditId = initialEditModelId?.trim() || "";
   const isFocusedAdd = Boolean(initialAdding) && !trimmedEditId;
@@ -390,6 +396,9 @@ export function ModelsModal({
     }
   }, [v1Capabilities]);
 
+  const fetchCatalogRef = useRef(fetchCatalog);
+  fetchCatalogRef.current = fetchCatalog;
+
   const beginEditModel = useCallback((model: V1Model) => {
     setDraft(modelToDraft(model));
     setEditingId(model.id);
@@ -405,7 +414,11 @@ export function ModelsModal({
     setError("");
   }, []);
 
-  // Reset transient UI state & load catalog whenever modal opens
+  const beginEditModelRef = useRef(beginEditModel);
+  beginEditModelRef.current = beginEditModel;
+
+  // Reset transient UI state & load catalog ONLY when modal opens or explicit target props change
+  // (never on background v1Models / SSE updates while the user is editing).
   useEffect(() => {
     if (!open) {
       loadSeqRef.current += 1;
@@ -437,17 +450,17 @@ export function ModelsModal({
     setSummarySaved(false);
     setError("");
 
-    void fetchCatalog().then((loaded) => {
+    void fetchCatalogRef.current().then((loaded) => {
       if (!targetEditId) return;
-      const list = loaded || v1Models || [];
+      const list = loaded || v1ModelsRef.current || [];
       const found = list.find((m) => m.id === targetEditId);
       if (found) {
-        beginEditModel(found);
+        beginEditModelRef.current(found);
       } else {
-        setError(t("models.unavailableModel", { id: targetEditId }));
+        setError(tRef.current("models.unavailableModel", { id: targetEditId }));
       }
     });
-  }, [open, initialAdding, initialEditModelId, fetchCatalog, beginEditModel, v1Models, t]);
+  }, [open, initialAdding, initialEditModelId]);
 
   // Live SSE updates while modal is open
   useEffect(() => {
@@ -490,12 +503,21 @@ export function ModelsModal({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.isComposing) {
         event.preventDefault();
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
+  }, [open]);
+
+  const handleChatgptCardUpdated = useCallback(async () => {
+    await fetchCatalogRef.current();
+    if (onV1UpdatedRef.current) {
+      await onV1UpdatedRef.current();
+    } else {
+      await refreshConnectionsRef.current();
+    }
+  }, []);
 
   const updateDraft = useCallback(
     <K extends keyof ModelDraft>(key: K, value: ModelDraft[K]) => {
@@ -1749,11 +1771,7 @@ export function ModelsModal({
               {/* 0. Native ChatGPT Subscription (OAuth Login, One-Click Codex Import & Live Quota) */}
               <ChatgptSubscriptionCard
                 initialStatus={v1ChatgptAuth}
-                onUpdated={async () => {
-                  await fetchCatalog();
-                  await onV1UpdatedRef.current?.();
-                  await refreshConnectionsRef.current();
-                }}
+                onUpdated={handleChatgptCardUpdated}
                 onNotify={(msg, tone) =>
                   onToast(msg, tone === "success" ? "done" : tone === "error" ? "error" : "info")
                 }
@@ -1766,13 +1784,13 @@ export function ModelsModal({
                     <div>
                       <h3 className="cy-models-section-title">
                         {bi(
-                          "从旧版 CodeY 导入自定义 API 模型",
-                          "Import Legacy CodeY Custom API Models"
+                          "从旧版 Subwake 导入自定义 API 模型",
+                          "Import Legacy Subwake Custom API Models"
                         )}
                       </h3>
                       <p className="cy-models-section-desc">
                         {bi(
-                          "导入旧版 CodeY 的 custom-models.json 模型配置。",
+                          "导入旧版 Subwake 的 custom-models.json 模型配置。",
                           "Import custom API models from a legacy custom-models.json file."
                         )}
                       </p>

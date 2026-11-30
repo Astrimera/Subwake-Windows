@@ -290,7 +290,7 @@ export function groupConversationMessages(
   return blocks;
 }
 
-const DIRECTIVE_RE = /^\s*\[\[(?:qq|codey)-(?:image|file):.+?\]\]\s*$/gm;
+const DIRECTIVE_RE = /^\s*\[\[(?:qq|subwake)-(?:image|file):.+?\]\]\s*$/gm;
 const LOCAL_LINK_RE = /(!?)\[([^\]\n]*)\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\)/g;
 const IS_LOCAL_TARGET = /^(?:[a-zA-Z]:[\\/]|\/|\\\\|file:)/i;
 

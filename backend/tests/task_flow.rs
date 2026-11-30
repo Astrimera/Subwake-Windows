@@ -11,9 +11,9 @@ use support::{Backend, Server, array, chat_sse, id, last_chat_tool};
 use tokio::sync::Notify;
 
 #[cfg(windows)]
-const CHECK: &str = "if ((Get-Content -Raw -LiteralPath 'result.txt') -cne 'standalone CodeY') { exit 1 }; Write-Output '验收通过'";
+const CHECK: &str = "if ((Get-Content -Raw -LiteralPath 'result.txt') -cne 'standalone Subwake') { exit 1 }; Write-Output '验收通过'";
 #[cfg(unix)]
-const CHECK: &str = "test \"$(cat result.txt)\" = 'standalone CodeY' && printf '验收通过'";
+const CHECK: &str = "test \"$(cat result.txt)\" = 'standalone Subwake' && printf '验收通过'";
 const APPROVAL_NOTE: &str = "执行已暂停，需要批准工具调用。";
 const WORKER_UPDATE: &str = "文件已写入，接下来跑验收。";
 const WORKER_RESULT: &str = "结果交付";
@@ -49,7 +49,7 @@ async fn global_approval_and_results_wake_the_full_chain_after_restart() -> Resu
     .await?;
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path().join("project");
-    let state = tmp.path().join("codey-data");
+    let state = tmp.path().join("subwake-data");
     let legacy = tmp.path().join("other-harness");
     for dir in [&workspace, &legacy] {
         tokio::fs::create_dir(dir).await?;
@@ -218,7 +218,7 @@ async fn global_approval_and_results_wake_the_full_chain_after_restart() -> Resu
         .error_for_status()?
         .bytes()
         .await?;
-    assert_eq!(bytes.as_ref(), b"standalone CodeY");
+    assert_eq!(bytes.as_ref(), b"standalone Subwake");
     let notes = backend.get("/chats/top/messages").await?;
     assert!(contains_text(&notes, "assistant", TOP_RESULT));
     let final_receipts = backend.get("/chats/top/inputs").await?;

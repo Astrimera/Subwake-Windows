@@ -3,7 +3,7 @@ import type { LocalePreference, ResolvedLocale } from "../types/protocol";
 import { zhCN } from "./zh-CN";
 import { enUS } from "./en-US";
 
-const STORAGE_KEY = "codey-locale";
+const STORAGE_KEY = "subwake-locale";
 
 type Dict = Record<string, unknown>;
 const DICTIONARIES: Record<ResolvedLocale, Dict> = {

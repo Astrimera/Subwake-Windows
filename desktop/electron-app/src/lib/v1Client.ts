@@ -84,8 +84,8 @@ export async function v1Call<T>(
     throw new DOMException("Aborted", "AbortError");
   }
   const onAbort = () => {
-    if (requestId && window.codey?.abort) {
-      void window.codey.abort(requestId).catch(() => {});
+    if (requestId && window.subwake?.abort) {
+      void window.subwake.abort(requestId).catch(() => {});
     }
   };
   options?.signal?.addEventListener("abort", onAbort, { once: true });
@@ -421,7 +421,7 @@ export const v1Api = {
   listRoles: () => v1Call<{ roles: V1Role[] }>("GET", "/roles"),
   importRole: (body: {
     file: string;
-    format?: "codey_toml" | "claude";
+    format?: "subwake_toml" | "claude";
     model_aliases?: Record<string, string>;
     preview?: boolean;
   }) => v1Call<V1Role>("POST", "/roles/import", body),
@@ -460,6 +460,30 @@ export const v1Api = {
       "/auth/chatgpt/quota",
       {},
       { timeout: 25000 }
+    ),
+  activateChatgptAccount: (accountRowId: string) =>
+    v1Call<{
+      ok: boolean;
+      active_account_id: string;
+      models_synced?: number;
+      quota?: V1ChatgptQuota | null;
+    }>(
+      "POST",
+      `/auth/chatgpt/accounts/${enc(accountRowId)}/activate`,
+      {},
+      { timeout: 30000 }
+    ),
+  refreshChatgptAccountQuota: (accountRowId: string) =>
+    v1Call<{ quota: V1ChatgptQuota }>(
+      "POST",
+      `/auth/chatgpt/accounts/${enc(accountRowId)}/quota`,
+      {},
+      { timeout: 25000 }
+    ),
+  removeChatgptAccount: (accountRowId: string) =>
+    v1Call<{ ok: boolean; connected: boolean; active_account_id: string | null }>(
+      "DELETE",
+      `/auth/chatgpt/accounts/${enc(accountRowId)}`
     ),
   disconnectChatgpt: () =>
     v1Call<{ ok: boolean }>("DELETE", "/auth/chatgpt"),

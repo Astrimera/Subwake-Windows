@@ -328,17 +328,18 @@ async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh()
         &data_dir,
         &codex_home,
         &[
-            ("CODEY_TEST_CHATGPT_ISSUER", &mock_server.url),
-            ("CODEY_TEST_CHATGPT_API_BASE", &mock_server.url),
-            ("CODEY_TEST_CHATGPT_CALLBACK_PORT", "0"),
+            ("SUBWAKE_TEST_CHATGPT_ISSUER", &mock_server.url),
+            ("SUBWAKE_TEST_CHATGPT_API_BASE", &mock_server.url),
+            ("SUBWAKE_TEST_CHATGPT_CALLBACK_PORT", "0"),
         ],
     )
     .await?;
 
     // The subscription features remain available after the supervisor migration.
     let caps = backend.get("/capabilities").await?;
-    assert_eq!(caps["schema_version"], 10);
+    assert_eq!(caps["schema_version"], 13);
     assert!(array(&caps["features"]).contains(&json!("chatgpt_auth")));
+    assert!(array(&caps["features"]).contains(&json!("chatgpt_multi_account")));
     assert!(array(&caps["features"]).contains(&json!("chatgpt_service_tier")));
 
     // 2. Initial disconnected status detects Codex auth.json available
@@ -501,7 +502,7 @@ async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh()
         model_list[0]["spec"]["service_tiers"]
     );
     let db = sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new().filename(data_dir.join("codey.sqlite3")),
+        sqlx::sqlite::SqliteConnectOptions::new().filename(data_dir.join("subwake.sqlite3")),
     )
     .await?;
     let epoch = || {
@@ -559,6 +560,99 @@ async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh()
     assert_eq!(imported["models_synced"], 1);
     assert_eq!(imported["quota"]["primary"]["used_percent"], 12.0);
     assert_eq!(std::fs::read_to_string(&codex_auth_path)?, codex_auth_raw);
+
+    // 8. Importing a second custom auth.json ADDS a second account instead of overwriting the first
+    let second_access = fake_jwt(json!({
+        "iss": "https://auth.openai.com",
+        "sub": "user-456",
+        "exp": now_secs + 3600,
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct-plus-002",
+            "chatgpt_plan_type": "plus",
+            "chatgpt_user_id": "user-456"
+        },
+        "https://api.openai.com/profile": {
+            "email": "plus@example.test"
+        }
+    }));
+    let second_id_token = fake_jwt(json!({
+        "iss": "https://auth.openai.com",
+        "sub": "user-456",
+        "email": "plus@example.test",
+        "https://api.openai.com/auth": {
+            "chatgpt_account_id": "acct-plus-002",
+            "chatgpt_plan_type": "plus",
+            "chatgpt_user_id": "user-456"
+        }
+    }));
+    let second_auth_path = temp.path().join("second-auth.json");
+    std::fs::write(
+        &second_auth_path,
+        serde_json::to_string_pretty(&json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "id_token": second_id_token,
+                "access_token": second_access,
+                "refresh_token": "rt_second_002",
+                "account_id": "acct-plus-002",
+                "oauth_provenance": {
+                    "issuer": mock_server.url,
+                    "client_id": "app_EMoamEEZ73f0CkXaXp7hrann"
+                }
+            }
+        }))?,
+    )?;
+    let imported2 = backend
+        .post(
+            "/auth/chatgpt/import-codex",
+            json!({"path": second_auth_path, "sync_models": false}),
+        )
+        .await?;
+    assert_eq!(imported2["account"]["email"], "plus@example.test");
+    assert_eq!(imported2["updated_existing"], false);
+    assert_eq!(imported2["account_count"], 2);
+
+    let multi = backend.get("/auth/chatgpt").await?;
+    assert_eq!(multi["connected"], true);
+    assert_eq!(multi["account"]["email"], "plus@example.test");
+    let acc_list = array(&multi["accounts"]);
+    assert_eq!(acc_list.len(), 2);
+    let first_row_id = acc_list
+        .iter()
+        .find(|a| a["email"] == "pro@example.test")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let second_row_id = acc_list
+        .iter()
+        .find(|a| a["email"] == "plus@example.test")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Switch back to the first account
+    let activated = backend
+        .post(
+            &format!("/auth/chatgpt/accounts/{first_row_id}/activate"),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(activated["active_account_id"], first_row_id);
+    let after_switch = backend.get("/auth/chatgpt").await?;
+    assert_eq!(after_switch["account"]["email"], "pro@example.test");
+    assert_eq!(array(&after_switch["accounts"]).len(), 2);
+
+    // Removing the active account automatically promotes the remaining second account
+    let removed = backend
+        .delete(&format!("/auth/chatgpt/accounts/{first_row_id}"))
+        .await?;
+    assert_eq!(removed["connected"], true);
+    assert_eq!(removed["active_account_id"], second_row_id);
+    let after_remove = backend.get("/auth/chatgpt").await?;
+    assert_eq!(after_remove["account"]["email"], "plus@example.test");
+    assert_eq!(array(&after_remove["accounts"]).len(), 1);
 
     backend.stop().await?;
     Ok(())

@@ -57,7 +57,7 @@ impl Backend {
         extra_env: &[(&str, &str)],
         workers: usize,
     ) -> Result<Self> {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_codey-backend"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_subwake-backend"));
         cmd.env_clear()
             .kill_on_drop(true)
             .env("CODEX_HOME", excluded_home)
@@ -200,7 +200,7 @@ impl Backend {
 }
 
 pub fn id(value: &Value) -> &str {
-    value["id"].as_str().expect("expected CodeY ID")
+    value["id"].as_str().expect("expected Subwake ID")
 }
 pub fn array(value: &Value) -> &[Value] {
     value.as_array().map(Vec::as_slice).unwrap_or_default()

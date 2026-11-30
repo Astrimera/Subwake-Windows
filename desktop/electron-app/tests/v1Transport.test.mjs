@@ -34,7 +34,7 @@ function startLoopbackServer(handler) {
 
 describe("v1 connection-v1.json validation", () => {
   it("parses valid connection-v1.json and rejects invalid/unsafe entries", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-v1-conn-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-v1-conn-"));
     try {
       const write = (obj) =>
         fs.writeFileSync(
@@ -179,6 +179,7 @@ describe("v1 route allowlist validation", () => {
       ["POST", "/tasks/task_1/continue"],
       ["POST", "/tasks/task_1/follow-up"],
       ["POST", "/tasks/task_1/review"],
+      ["GET", "/tasks/task_1/findings"],
       ["GET", "/approvals?pending_only=true"],
       ["POST", "/approvals/app_1/resolve"],
       ["GET", "/models"],
@@ -196,11 +197,27 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/model-services/svc_1/discover"],
       ["POST", "/model-services/svc_1/models"],
       ["GET", "/responsibilities"],
+      ["GET", "/responsibilities/keep-alive"],
       ["POST", "/responsibilities"],
       ["PUT", "/responsibilities/resp1"],
       ["POST", "/responsibilities/resp1/runs"],
+      ["POST", "/responsibilities/resp1/trial"],
+      ["POST", "/responsibilities/resp1/webhook-secret"],
+      ["POST", "/responsibilities/resp1/runs/1/replay"],
       ["POST", "/responsibilities/resp1/notes"],
       ["POST", "/responsibilities/resp1/skill"],
+      ["GET", "/wakeups?limit=120"],
+      ["GET", "/notices?unread_only=true"],
+      ["POST", "/notices/n1/ack"],
+      ["GET", "/im-channels"],
+      ["POST", "/im-channels"],
+      ["PUT", "/im-channels/ch1"],
+      ["DELETE", "/im-channels/ch1"],
+      ["POST", "/im-channels/ch1/test"],
+      ["GET", "/acp-workers"],
+      ["POST", "/acp-workers"],
+      ["DELETE", "/acp-workers/w1"],
+      ["POST", "/acp-workers/w1/run"],
       ["GET", "/work-memories"],
       ["POST", "/work-memories"],
       ["PUT", "/work-memories/note1"],
@@ -218,6 +235,10 @@ describe("v1 route allowlist validation", () => {
       ["POST", "/extensions/computer-use-ultra/session"],
       ["GET", "/extensions/computer-use-ultra/windows"],
       ["POST", "/extensions/computer-use-ultra/preview"],
+      ["GET", "/extensions/qq-bridge/status"],
+      ["PUT", "/extensions/qq-bridge/config"],
+      ["POST", "/extensions/qq-bridge/control"],
+      ["POST", "/extensions/qq-bridge/import"],
       ["POST", "/extensions/skills"],
       ["POST", "/extensions/skills/import"],
       ["POST", "/extensions/plugins"],
@@ -294,22 +315,22 @@ describe("v1 SSE parser", () => {
 
     events = client.parseSseChunk(
       state,
-      '\nevent: codey\r\ndata: {"seq":42,"kind":"model.delta",\r\ndata: "text":"hi"}\r\n\r\n'
+      '\nevent: subwake\r\ndata: {"seq":42,"kind":"model.delta",\r\ndata: "text":"hi"}\r\n\r\n'
     );
     assert.equal(events.length, 1);
     assert.equal(events[0].id, "42");
-    assert.equal(events[0].event, "codey");
+    assert.equal(events[0].event, "subwake");
     assert.equal(
       events[0].data,
       '{"seq":42,"kind":"model.delta",\n"text":"hi"}'
     );
 
-    // Split in the middle of a codey_error event
-    events = client.parseSseChunk(state, "event: codey_error\ndata: {\"err");
+    // Split in the middle of a subwake_error event
+    events = client.parseSseChunk(state, "event: subwake_error\ndata: {\"err");
     assert.equal(events.length, 0);
     events = client.parseSseChunk(state, 'or":"stream lost"}\n\n');
     assert.equal(events.length, 1);
-    assert.equal(events[0].event, "codey_error");
+    assert.equal(events[0].event, "subwake_error");
     assert.equal(events[0].data, '{"error":"stream lost"}');
   });
 });
@@ -319,7 +340,7 @@ it("reconnects v1 events when headers or stream data stall and resumes from the 
   const srv = await startLoopbackServer((req, res) => {
     observed.emit("request", req, res);
   });
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-v1-sse-"));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-v1-sse-"));
   const stopWaiting = new AbortController();
   const watchdog = setTimeout(() => stopWaiting.abort(), 5000);
   const next = (event) => once(observed, event, { signal: stopWaiting.signal });
@@ -344,7 +365,7 @@ it("reconnects v1 events when headers or stream data stall and resumes from the 
         statuses.push(status.state);
         observed.emit(status.state, status);
       },
-      onEvent: (event) => observed.emit("codey-event", event),
+      onEvent: (event) => observed.emit("subwake-event", event),
     });
     const [firstRequest] = await first;
     assert.equal(firstRequest.url, "/api/v1/events?after=5");
@@ -363,8 +384,8 @@ it("reconnects v1 events when headers or stream data stall and resumes from the 
     await connected;
 
     t.mock.timers.tick(30000);
-    const event = next("codey-event");
-    secondResponse.write(':keepalive\n\nid: 7\nevent: codey\ndata: {"seq":7}\n\n');
+    const event = next("subwake-event");
+    secondResponse.write(':keepalive\n\nid: 7\nevent: subwake\ndata: {"seq":7}\n\n');
     assert.equal((await event)[0].seq, 7);
     t.mock.timers.tick(20000);
     assert.equal(statuses.filter((state) => state === "reconnecting").length, 1);
@@ -414,7 +435,7 @@ describe("v1 HTTP transport against mock loopback server", () => {
         res.end(
           JSON.stringify({
             status: "ready",
-            backend: "codey",
+            backend: "subwake",
             api_version: 1,
             version: "0.2.0",
           })
@@ -455,7 +476,7 @@ describe("v1 HTTP transport against mock loopback server", () => {
         });
         res.write(": keepalive\n\n");
         res.write(
-          'id: 7\nevent: codey\ndata: {"seq":7,"kind":"chat.updated","chat_id":"top","run_id":null,"task_id":null,"data":{},"created_at":1730000000000}\n\n'
+          'id: 7\nevent: subwake\ndata: {"seq":7,"kind":"chat.updated","chat_id":"top","run_id":null,"task_id":null,"data":{},"created_at":1730000000000}\n\n'
         );
         return;
       }
@@ -464,7 +485,7 @@ describe("v1 HTTP transport against mock loopback server", () => {
       res.end(JSON.stringify({ error: { code: "not_found", message: "Missing" } }));
     });
 
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-v1-srv-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-v1-srv-"));
     try {
       fs.writeFileSync(
         path.join(tmp, "connection-v1.json"),
@@ -517,7 +538,7 @@ describe("v1 HTTP transport against mock loopback server", () => {
       assert.equal(bin.contentType, "image/png");
       assert.deepEqual(bin.buffer, binaryPayload);
 
-      // 5. SSE stream receives codey event & never sends Origin
+      // 5. SSE stream receives subwake event & never sends Origin
       const receivedEvents = [];
       const statuses = [];
       await new Promise((resolve, reject) => {
@@ -596,7 +617,7 @@ describe("v1 HTTP transport against mock loopback server", () => {
       res.end(JSON.stringify({ error: { code: "not_found", message: "Missing" } }));
     });
 
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-v1-caps-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-v1-caps-"));
     try {
       fs.writeFileSync(
         path.join(tmp, "connection-v1.json"),
@@ -644,23 +665,23 @@ describe("v1 HTTP transport against mock loopback server", () => {
 });
 
 describe("main.cjs and preload.cjs v1 IPC contract", () => {
-  it("registers all required codey:v1-* IPC handlers guarded by assertTrustedSender", () => {
+  it("registers all required subwake:v1-* IPC handlers guarded by assertTrustedSender", () => {
     const mainSource = fs.readFileSync(
       path.join(appRoot, "electron", "main.cjs"),
       "utf8"
     );
 
     const requiredChannels = [
-      "codey:v1-request",
-      "codey:v1-capabilities",
-      "codey:v1-file-content",
-      "codey:v1-open-file",
-      "codey:v1-upload-local-file",
-      "codey:v1-stream-start",
-      "codey:v1-stream-stop",
-      "codey:v1-mcp-oauth-start",
-      "codey:v1-chatgpt-login-start",
-      "codey:pick-single-file",
+      "subwake:v1-request",
+      "subwake:v1-capabilities",
+      "subwake:v1-file-content",
+      "subwake:v1-open-file",
+      "subwake:v1-upload-local-file",
+      "subwake:v1-stream-start",
+      "subwake:v1-stream-stop",
+      "subwake:v1-mcp-oauth-start",
+      "subwake:v1-chatgpt-login-start",
+      "subwake:pick-single-file",
     ];
 
     for (const channel of requiredChannels) {
@@ -708,5 +729,49 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
         `preload.cjs missing bridge method ${methodSig}`
       );
     }
+  });
+
+  it("allows credentials and multi-account ChatGPT v1 routes", () => {
+    const allowed = [
+      ["GET", "/credentials"],
+      ["POST", "/credentials"],
+      ["PUT", "/credentials/cred-1"],
+      ["DELETE", "/credentials/cred-1"],
+      ["POST", "/auth/chatgpt/accounts/acc-1/activate"],
+      ["POST", "/auth/chatgpt/accounts/acc-1/quota"],
+      ["DELETE", "/auth/chatgpt/accounts/acc-1"],
+    ];
+    for (const [method, routePath] of allowed) {
+      const parsed = client.validateV1Route(method, routePath);
+      assert.equal(parsed.pathname, routePath);
+    }
+  });
+
+  it("does not reset ModelsModal form state on background v1Models updates or quota-only SSE events", () => {
+    const modalSource = fs.readFileSync(
+      path.join(appRoot, "src", "components", "ModelsModal.tsx"),
+      "utf8"
+    );
+    const resetBlock = modalSource.match(
+      /setAdding\(Boolean\(initialAdding\) && !targetEditId\);[\s\S]{0,1600}\},\s*\[([^\]]+)\]\);/
+    );
+    assert.ok(resetBlock, "Expected ModelsModal open/reset effect");
+    assert.ok(
+      !resetBlock[1].includes("v1Models"),
+      `ModelsModal reset effect must not depend on v1Models: [${resetBlock[1]}]`
+    );
+
+    const cardSource = fs.readFileSync(
+      path.join(appRoot, "src", "components", "ChatgptSubscriptionCard.tsx"),
+      "utf8"
+    );
+    const sseBlock = cardSource.match(
+      /if \(evt\.kind === "auth\.chatgpt_changed"\) \{([\s\S]{0,180})\}/
+    );
+    assert.ok(sseBlock, "Expected ChatgptSubscriptionCard auth.chatgpt_changed handler");
+    assert.ok(
+      !sseBlock[1].includes("onUpdated"),
+      "Passive auth.chatgpt_changed SSE updates must not call parent onUpdated()"
+    );
   });
 });

@@ -23,6 +23,12 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/responsibilities/keep-alive", get(keep_alive))
         .route("/responsibilities/{id}", put(update))
         .route("/responsibilities/{id}/runs", post(run_now))
+        .route("/responsibilities/{id}/trial", post(run_trial))
+        .route("/responsibilities/{id}/runs/{seq}/replay", post(replay_run))
+        .route(
+            "/responsibilities/{id}/webhook-secret",
+            post(rotate_webhook_secret),
+        )
         .route("/responsibilities/{id}/notes", post(note))
         .route("/responsibilities/{id}/skill", post(skill))
         .route("/work-memories", get(memories).post(remember))
@@ -75,6 +81,43 @@ async fn run_now(
     Ok(Json(
         s.store.run_responsibility(&id, &input.request_id).await?,
     ))
+}
+
+async fn run_trial(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(input): Body<RequestId>,
+) -> Result<Json<WorkRun>> {
+    Ok(Json(
+        s.store
+            .run_responsibility_with_cause(&id, &input.request_id, "trial")
+            .await?,
+    ))
+}
+
+async fn replay_run(
+    State(s): State<Arc<Service>>,
+    Path((id, seq)): Path<(String, i64)>,
+    Body(input): Body<RequestId>,
+) -> Result<Json<WorkRun>> {
+    Ok(Json(
+        s.store
+            .replay_responsibility_run(&id, seq, &input.request_id)
+            .await?,
+    ))
+}
+
+async fn rotate_webhook_secret(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let secret = s.store.rotate_responsibility_webhook_secret(&id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "responsibility_id": id,
+        "secret": secret,
+        "webhook_path": format!("/webhooks/responsibilities/{id}")
+    })))
 }
 
 async fn note(

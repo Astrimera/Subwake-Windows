@@ -20,7 +20,7 @@ import {
   type PrismToneConfig,
 } from "../lib/prismSettings";
 import {
-  CodeYMarkSmall,
+  SubwakeMarkSmall,
   IconActivity,
   IconCheck,
   IconCpu,
@@ -205,7 +205,7 @@ export function TitleBar({
 
   return (
     <header className="cy-titlebar" role="banner">
-      {/* Left: Sidebar toggle + CodeY mark & live backend status */}
+      {/* Left: Sidebar toggle + Subwake mark & live backend status */}
       <div className="cy-tb-left">
         <button
           type="button"
@@ -219,7 +219,7 @@ export function TitleBar({
         </button>
 
         <div className="cy-tb-brand">
-          <CodeYMarkSmall size={17} className="cy-tb-brand-mark" />
+          <SubwakeMarkSmall size={17} className="cy-tb-brand-mark" />
           <span className="cy-tb-wordmark">{t("app.name")}</span>
           <span
             className="cy-tb-backend-dot"
@@ -383,7 +383,10 @@ export function TitleBar({
                     const effectStyle = prismSettings.effectStyle;
                     const cfg = getActivePrismToneConfig(prismSettings);
                     const presets = PRISM_COLOR_PRESETS[tone];
-                    const activePreset = matchingPrismPresetId(cfg.colors, tone);
+                    const isCustomColorMode = cfg.colorMode === "custom";
+                    const activePreset = isCustomColorMode
+                      ? null
+                      : matchingPrismPresetId(cfg.colors, tone);
                     const isDefault = isDefaultPrismToneConfig(cfg, tone);
                     return (
                       <div
@@ -497,7 +500,7 @@ export function TitleBar({
 
                         <div
                           className="cy-tb-prism-presets"
-                          role="group"
+                          role="radiogroup"
                           aria-label={
                             effectStyle === "glow"
                               ? t("settings.prismGlowColorsLabel")
@@ -505,20 +508,22 @@ export function TitleBar({
                           }
                         >
                           {presets.map((preset) => {
-                            const active = activePreset === preset.id;
+                            const active = !isCustomColorMode && activePreset === preset.id;
                             const bg = `linear-gradient(135deg, ${preset.colors[0]}, ${preset.colors[1]}, ${preset.colors[2]}, ${preset.colors[3]})`;
                             return (
                               <button
                                 key={preset.id}
                                 type="button"
+                                role="radio"
                                 className={cn("cy-tb-prism-dot", active && "is-active")}
                                 style={{ background: bg }}
                                 title={t(preset.labelKey)}
                                 aria-label={t(preset.labelKey)}
-                                aria-pressed={active}
+                                aria-checked={active}
                                 onClick={() =>
                                   onUpdatePrismSettings({
                                     toneConfig: {
+                                      colorMode: "preset",
                                       colors: [...preset.colors] as [
                                         string,
                                         string,
@@ -531,7 +536,85 @@ export function TitleBar({
                               />
                             );
                           })}
+                          <button
+                            type="button"
+                            role="radio"
+                            className={cn(
+                              "cy-tb-prism-dot cy-tb-prism-dot-custom",
+                              isCustomColorMode && "is-active"
+                            )}
+                            style={{
+                              background: `conic-gradient(from 0deg, ${cfg.customColors[0]}, ${cfg.customColors[1]}, ${cfg.customColors[2]}, ${cfg.customColors[3]}, ${cfg.customColors[0]})`,
+                            }}
+                            title={t("settings.prismPresetCustom")}
+                            aria-label={t("settings.prismPresetCustom")}
+                            aria-checked={isCustomColorMode}
+                            onClick={() => {
+                              const targetCustom = [...cfg.customColors] as [
+                                string,
+                                string,
+                                string,
+                                string,
+                              ];
+                              onUpdatePrismSettings({
+                                toneConfig: {
+                                  colorMode: "custom",
+                                  colors: targetCustom,
+                                  customColors: targetCustom,
+                                },
+                              });
+                            }}
+                          />
                         </div>
+
+                        {isCustomColorMode && (
+                          <div className="cy-tb-prism-custom-row">
+                            {cfg.colors.map((hex, idx) => {
+                              const streamLabel = t(
+                                effectStyle === "glow"
+                                  ? "settings.prismGlowStream"
+                                  : "settings.prismColorStream",
+                                { index: idx + 1 }
+                              );
+                              return (
+                                <label
+                                  key={`${tone}-tb-color-${idx}`}
+                                  className="cy-tb-prism-swatch"
+                                  style={{ backgroundColor: hex }}
+                                  title={`${streamLabel} (${hex.toUpperCase()})`}
+                                >
+                                  <input
+                                    type="color"
+                                    value={hex}
+                                    className="cy-prism-color-input"
+                                    aria-label={streamLabel}
+                                    onChange={(e) => {
+                                      const nextColors = [...cfg.colors] as [
+                                        string,
+                                        string,
+                                        string,
+                                        string,
+                                      ];
+                                      nextColors[idx] = e.target.value;
+                                      onUpdatePrismSettings({
+                                        toneConfig: {
+                                          colorMode: "custom",
+                                          colors: nextColors,
+                                          customColors: [...nextColors] as [
+                                            string,
+                                            string,
+                                            string,
+                                            string,
+                                          ],
+                                        },
+                                      });
+                                    }}
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
 
                         <div className="cy-tb-prism-foot">
                           {onResetPrismSettings && !isDefault ? (

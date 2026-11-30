@@ -44,14 +44,14 @@ pub(super) async fn apply(
             name,
             "already_imported",
             existing,
-            "preserved current CodeY entry",
+            "preserved current Subwake entry",
         ));
     }
     let encrypted = item["credential"].as_str().filter(|text| !text.is_empty());
     let mut detail = "registered without probing the upstream".to_owned();
     let selected = if let Some(encoded) = encrypted {
         if !include_credentials {
-            detail = "enter the upstream API key in CodeY after import".into();
+            detail = "enter the upstream API key in Subwake after import".into();
             None
         } else if preview {
             detail =
@@ -66,7 +66,7 @@ pub(super) async fn apply(
             }
             let plaintext = secret::unprotect(&bytes)?;
             nonempty(&plaintext, 8192, "legacy API key")?;
-            detail = "copied encrypted API key to CodeY storage".into();
+            detail = "copied encrypted API key to Subwake storage".into();
             Some(secret::protect(&plaintext)?)
         }
     } else {

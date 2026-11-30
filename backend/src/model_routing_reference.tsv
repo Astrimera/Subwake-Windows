@@ -1,4 +1,4 @@
-# Snapshot from desktop/references/CodeY_Model_Capability_v0.2.xlsx and model-and-reasoning.md.
+# Snapshot from desktop/references/Subwake_Model_Capability_v0.2.xlsx and model-and-reasoning.md.
 claude-fable-5-2	scores=9,10,9,9,10,9,9,9,7,9,9,10,10,9,9,9,7,9,10,9 confidence=medium score_effort=medium legacy_effort=excluded/low/medium/high/xhigh/max
 claude-haiku-5-5	scores=5,3,5,6,3,6,5,5,5,5,3,5,5,5,3,5,5,5,5,3 confidence=medium score_effort=medium legacy_effort=low/low/medium/excluded/excluded/excluded
 claude-opus-5-5	scores=7,7,7,7,9,10,9,7,7,9,7,10,10,9,10,7,7,9,10,9 confidence=medium score_effort=medium legacy_effort=low/low/medium/high/xhigh/max

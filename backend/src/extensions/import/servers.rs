@@ -181,7 +181,7 @@ fn parse_env(name: &str, value: &Value, bare: bool) -> Result<String> {
         text
     } else {
         env_reference(text)
-            .ok_or_else(|| Fault::invalid(format!("bind {name} to a CodeY environment variable")))?
+            .ok_or_else(|| Fault::invalid(format!("bind {name} to a Subwake environment variable")))?
     };
     crate::provider::secret::validate_env(env)?;
     Ok(env.into())

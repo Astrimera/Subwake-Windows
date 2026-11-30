@@ -781,3 +781,97 @@
   font-size: 12px;
   color: var(--fg-muted);
 }
+
+.cy-cgpt-accounts {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+}
+
+.cy-cgpt-accounts-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cy-cgpt-accounts-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cy-cgpt-accounts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cy-cgpt-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.cy-cgpt-account-row.is-active {
+  border-color: var(--brand-mint-border);
+  background: color-mix(in srgb, var(--brand-mint-dim) 40%, var(--bg-surface));
+}
+
+.cy-cgpt-account-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.cy-cgpt-account-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cy-cgpt-account-name-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cy-cgpt-account-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  word-break: break-all;
+}
+
+.cy-cgpt-account-source {
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+
+.cy-cgpt-account-quota {
+  font-size: 11px;
+  color: var(--fg-secondary);
+}
+
+.cy-cgpt-account-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}

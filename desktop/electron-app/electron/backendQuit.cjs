@@ -18,7 +18,7 @@ function isProcessRunning(pid) {
 // bundled backend consumes this marker before it can schedule any of them.
 async function rememberQuit(dataDir) {
   try {
-    await fs.access(path.join(dataDir, "codey.sqlite3"));
+    await fs.access(path.join(dataDir, "subwake.sqlite3"));
   } catch (error) {
     if (error.code === "ENOENT") return;
     throw error;

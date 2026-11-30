@@ -1,10 +1,22 @@
 import { v1Call } from "./v1Client";
+import type {
+  V1AcpWorker,
+  V1AgentNotice,
+  V1DetectedCliAgent,
+  V1ImChannelSummary,
+  V1ImChannelUpsert,
+  V1ReviewFinding,
+  V1WakeupAudit,
+} from "../types/protocol";
 
 export type WorkTrigger =
   | { kind: "manual" }
   | { kind: "interval"; minutes: number }
   | { kind: "calendar"; days: number[]; hour: number; minute: number; offset_minutes: number }
-  | { kind: "github"; owner: string; repo: string; branch: string; minutes: number };
+  | { kind: "github"; owner: string; repo: string; branch: string; minutes: number }
+  | { kind: "webhook"; description?: string | null }
+  | { kind: "http_probe"; url: string; minutes: number }
+  | { kind: "command_probe"; command: string; minutes: number };
 
 export interface WorkPlan {
   title: string;
@@ -13,6 +25,8 @@ export interface WorkPlan {
   trigger: WorkTrigger;
   model_id: string | null;
   effort: string | null;
+  credential_keys?: string[];
+  silent_when_idle?: boolean;
 }
 
 export interface WorkProposal {
@@ -33,6 +47,8 @@ export interface Responsibility {
   revision: number;
   next_at: number | null;
   github_head: string | null;
+  probe_fingerprint?: string | null;
+  limited_until?: number | null;
   last_error: string | null;
   created_at: number;
   updated_at: number;
@@ -41,18 +57,37 @@ export interface Responsibility {
 export interface WorkRun {
   seq: number;
   responsibility_id: string;
-  cause: "manual" | "schedule" | "github";
+  cause: string;
   source_url: string | null;
   run_id: string | null;
   run_state: string | null;
   error: string | null;
   result: string | null;
   result_seq: number | null;
+  hop_count?: number;
+  silent?: boolean;
+  payload_summary?: string | null;
+  created_at: number;
+}
+
+export interface ResponsibilityFollowup {
+  id: string;
+  responsibility_id: string | null;
+  created_run_id: string | null;
+  due_at: number;
+  reason: string;
+  hop_count: number;
+  status: "pending" | "fired" | "cancelled" | "blocked" | "failed" | string;
+  fired_run_id: string | null;
+  error?: string | null;
   created_at: number;
 }
 
 export interface ResponsibilityView extends Responsibility {
+  has_webhook_secret?: boolean;
+  pending_event_count?: number;
   runs: WorkRun[];
+  followups?: ResponsibilityFollowup[];
 }
 
 export type MemoryKind = "preference" | "decision" | "procedure" | "adjustment";
@@ -82,7 +117,56 @@ export interface WorkSkillDraft {
   instructions: string;
 }
 
+export type CredentialKind = "login" | "api_token" | "cookie" | "env" | "other";
+
+export interface AgentCredential {
+  id: string;
+  cred_key: string;
+  label: string;
+  kind: CredentialKind;
+  service_url: string | null;
+  username: string | null;
+  has_secret: boolean;
+  notes: string;
+  project_id: string | null;
+  scope_chat_id: string | null;
+  source: string;
+  source_chat_id: string | null;
+  source_run_id: string | null;
+  created_at: number;
+  updated_at: number;
+  last_used_at: number | null;
+}
+
+export interface CredentialUpsertInput {
+  key: string;
+  label?: string;
+  kind?: CredentialKind;
+  service_url?: string | null;
+  username?: string | null;
+  secret?: string | null;
+  clear_secret?: boolean;
+  notes?: string;
+  project_id?: string | null;
+  scope_chat_id?: string | null;
+  source?: string;
+}
+
+export interface CredentialPatchInput {
+  key?: string;
+  label?: string;
+  kind?: CredentialKind;
+  service_url?: string | null;
+  username?: string | null;
+  secret?: string | null;
+  clear_secret?: boolean;
+  notes?: string;
+  project_id?: string | null;
+  scope_chat_id?: string | null;
+}
+
 const responsibility = (id: string) => `/responsibilities/${encodeURIComponent(id)}`;
+
 export const workApi = {
   list: () => v1Call<{ items: ResponsibilityView[] }>("GET", "/responsibilities"),
   create: (requestId: string, projectId: string | null, plan: WorkPlan) =>
@@ -91,6 +175,18 @@ export const workApi = {
     v1Call<Responsibility>("PUT", responsibility(item.id), { revision: item.revision, ...change }),
   run: (id: string, requestId: string) =>
     v1Call<WorkRun>("POST", `${responsibility(id)}/runs`, { request_id: requestId }),
+  trial: (id: string, requestId: string) =>
+    v1Call<WorkRun>("POST", `${responsibility(id)}/trial`, { request_id: requestId }),
+  replayRun: (id: string, seq: number, requestId: string) =>
+    v1Call<WorkRun>("POST", `${responsibility(id)}/runs/${encodeURIComponent(String(seq))}/replay`, {
+      request_id: requestId,
+    }),
+  rotateWebhookSecret: (id: string) =>
+    v1Call<{ ok: boolean; responsibility_id: string; secret: string; webhook_path: string }>(
+      "POST",
+      `${responsibility(id)}/webhook-secret`,
+      {}
+    ),
   note: (id: string, requestId: string, text: string, expiresAt: number | null) =>
     v1Call<WorkMemory>("POST", `${responsibility(id)}/notes`, {
       request_id: requestId,
@@ -99,13 +195,58 @@ export const workApi = {
     }),
   saveSkill: (id: string, draft: WorkSkillDraft) =>
     v1Call<{ id: string }>("POST", `${responsibility(id)}/skill`, draft),
-  memories: (chatId?: string) => v1Call<{ items: WorkMemory[] }>("GET",
-    chatId ? `/work-memories?chat_id=${encodeURIComponent(chatId)}` : "/work-memories"),
+  memories: (chatId?: string) =>
+    v1Call<{ items: WorkMemory[] }>(
+      "GET",
+      chatId ? `/work-memories?chat_id=${encodeURIComponent(chatId)}` : "/work-memories"
+    ),
   remember: (requestId: string, memory: MemoryDraft) =>
     v1Call<WorkMemory>("POST", "/work-memories", { request_id: requestId, memory }),
   editMemory: (id: string, draft: MemoryDraft) =>
     v1Call<WorkMemory>("PUT", `/work-memories/${encodeURIComponent(id)}`, draft),
   forget: (id: string) => v1Call<{ ok: boolean }>("DELETE", `/work-memories/${encodeURIComponent(id)}`),
+  credentials: (chatId?: string) =>
+    v1Call<{ items: AgentCredential[] }>(
+      "GET",
+      chatId ? `/credentials?chat_id=${encodeURIComponent(chatId)}` : "/credentials"
+    ),
+  upsertCredential: (input: CredentialUpsertInput) =>
+    v1Call<AgentCredential>("POST", "/credentials", input),
+  updateCredential: (id: string, patch: CredentialPatchInput) =>
+    v1Call<AgentCredential>("PUT", `/credentials/${encodeURIComponent(id)}`, patch),
+  deleteCredential: (id: string) =>
+    v1Call<{ ok: boolean }>("DELETE", `/credentials/${encodeURIComponent(id)}`),
+  notices: (unreadOnly = false) =>
+    v1Call<{ items: V1AgentNotice[] }>(
+      "GET",
+      unreadOnly ? "/notices?unread_only=true&limit=60" : "/notices?limit=60"
+    ),
+  ackNotice: (id: string) =>
+    v1Call<V1AgentNotice>("POST", `/notices/${encodeURIComponent(id)}/ack`, {}),
+  imChannels: () => v1Call<{ items: V1ImChannelSummary[] }>("GET", "/im-channels"),
+  createImChannel: (input: V1ImChannelUpsert) =>
+    v1Call<V1ImChannelSummary>("POST", "/im-channels", input),
+  updateImChannel: (id: string, input: V1ImChannelUpsert) =>
+    v1Call<V1ImChannelSummary>("PUT", `/im-channels/${encodeURIComponent(id)}`, input),
+  deleteImChannel: (id: string) =>
+    v1Call<{ ok: boolean }>("DELETE", `/im-channels/${encodeURIComponent(id)}`),
+  testImChannel: (id: string) =>
+    v1Call<{ ok: boolean; channel_id: string }>("POST", `/im-channels/${encodeURIComponent(id)}/test`, {}),
+  wakeups: (limit = 120) =>
+    v1Call<V1WakeupAudit>("GET", `/wakeups?limit=${encodeURIComponent(String(limit))}`),
+  acpWorkers: () =>
+    v1Call<{ items: V1AcpWorker[]; detected: V1DetectedCliAgent[] }>("GET", "/acp-workers"),
+  createAcpWorker: (input: {
+    name: string;
+    kind: string;
+    command: string;
+    args?: string[];
+    enabled?: boolean;
+  }) => v1Call<V1AcpWorker>("POST", "/acp-workers", input),
+  deleteAcpWorker: (id: string) =>
+    v1Call<{ ok: boolean }>("DELETE", `/acp-workers/${encodeURIComponent(id)}`),
+  taskFindings: (taskId: string) =>
+    v1Call<{ items: V1ReviewFinding[] }>("GET", `/tasks/${encodeURIComponent(taskId)}/findings`),
 };
 
 export const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
@@ -113,12 +254,26 @@ export const WORK_DAYS = [1, 2, 3, 4, 5];
 
 export function initialWorkTrigger(kind: WorkTrigger["kind"]): WorkTrigger {
   switch (kind) {
-    case "manual": return { kind };
-    case "interval": return { kind, minutes: 60 };
+    case "manual":
+      return { kind };
+    case "interval":
+      return { kind, minutes: 60 };
     case "calendar":
-      return { kind, days: [...WORK_DAYS], hour: 9, minute: 0, offset_minutes: -new Date().getTimezoneOffset() };
+      return {
+        kind,
+        days: [...WORK_DAYS],
+        hour: 9,
+        minute: 0,
+        offset_minutes: -new Date().getTimezoneOffset(),
+      };
     case "github":
       return { kind, owner: "", repo: "", branch: "main", minutes: 15 };
+    case "webhook":
+      return { kind, description: "" };
+    case "http_probe":
+      return { kind, url: "https://", minutes: 30 };
+    case "command_probe":
+      return { kind, command: "", minutes: 30 };
   }
 }
 
@@ -134,7 +289,14 @@ export function readWorkProposal(output: unknown): WorkProposal | null {
 
 export function planWithLocalTime(draft: WorkProposal): WorkPlan {
   const { plan } = draft;
-  return draft.local_time && plan.trigger.kind === "calendar"
-    ? { ...plan, trigger: { ...plan.trigger, offset_minutes: -new Date().getTimezoneOffset() } }
-    : plan;
+  const normalized: WorkPlan = {
+    ...plan,
+    silent_when_idle: plan.silent_when_idle ?? true,
+  };
+  return draft.local_time && normalized.trigger.kind === "calendar"
+    ? {
+        ...normalized,
+        trigger: { ...normalized.trigger, offset_minutes: -new Date().getTimezoneOffset() },
+      }
+    : normalized;
 }

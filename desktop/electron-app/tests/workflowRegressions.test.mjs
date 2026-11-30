@@ -27,7 +27,7 @@ async function waitForStatus(manager, status) {
 }
 
 test("scheduled v1 tasks persist failures and reconcile a lost run acknowledgment", async (t) => {
-  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "codey-v1-schedule-")));
+  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "subwake-v1-schedule-")));
   const storagePath = path.join(root, "tasks.json");
   let now = Date.now();
   let online = false;
@@ -95,7 +95,7 @@ test("scheduled v1 tasks persist failures and reconcile a lost run acknowledgmen
 });
 
 test("old reversible account backups migrate only when secure storage works", async (t) => {
-  const root = await mkdtemp(path.join(os.tmpdir(), "codey-vault-migration-"));
+  const root = await mkdtemp(path.join(os.tmpdir(), "subwake-vault-migration-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const storagePath = path.join(root, "accounts.json");
   const authFilePath = path.join(root, "unused.json");

@@ -10,7 +10,7 @@ use support::{Answer, Backend, Server, array, chat_sse, id};
 async fn quick_chat_and_explicit_transcript_import_work_without_a_codex_installation() -> Result<()>
 {
     let temp = tempfile::tempdir()?;
-    let data = temp.path().join("codey");
+    let data = temp.path().join("subwake");
     let external = temp.path().join("foreign-home");
     let sessions = external.join("sessions");
     std::fs::create_dir_all(&sessions)?;
@@ -32,7 +32,7 @@ async fn quick_chat_and_explicit_transcript_import_work_without_a_codex_installa
     assert_eq!(array(&b.get("/chats").await?["chats"]).len(), 1);
     assert!(array(&b.get("/chats?mode=quick").await?["chats"]).is_empty());
     let caps = b.get("/capabilities").await?;
-    assert_eq!(caps["schema_version"], 10);
+    assert_eq!(caps["schema_version"], 13);
     assert!(array(&caps["features"]).contains(&json!("harness_chat_import")));
     let quick = b
         .post("/chats", json!({"mode":"quick","title":"Quick draft"}))

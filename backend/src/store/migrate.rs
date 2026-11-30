@@ -1,7 +1,7 @@
 use crate::error::{Fault, Result};
 use sqlx::SqliteConnection;
 
-pub const VERSION: i64 = 10;
+pub const VERSION: i64 = 13;
 
 pub(super) async fn upgrade(db: &mut SqliteConnection) -> Result<()> {
     let mut version: i64 = sqlx::query_scalar("PRAGMA user_version")
@@ -86,9 +86,36 @@ pub(super) async fn upgrade(db: &mut SqliteConnection) -> Result<()> {
             .await?;
         version = 10;
     }
+    if version == 10 {
+        sqlx::raw_sql(include_str!("schema_v11.sql"))
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("PRAGMA user_version=11")
+            .execute(&mut *db)
+            .await?;
+        version = 11;
+    }
+    if version == 11 {
+        sqlx::raw_sql(include_str!("schema_v12.sql"))
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("PRAGMA user_version=12")
+            .execute(&mut *db)
+            .await?;
+        version = 12;
+    }
+    if version == 12 {
+        sqlx::raw_sql(include_str!("schema_v13.sql"))
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("PRAGMA user_version=13")
+            .execute(&mut *db)
+            .await?;
+        version = 13;
+    }
     if version != VERSION {
         return Err(Fault::conflict(
-            "database requires a different CodeY backend version",
+            "database requires a different Subwake backend version",
         ));
     }
     Ok(())

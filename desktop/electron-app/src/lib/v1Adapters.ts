@@ -82,8 +82,8 @@ export function selectV1ChatRun(runs: V1Run[]): V1Run | null {
     current == null || preferRun(candidate, current) ? candidate : current, null);
 }
 
-export const CODEY_DEFAULT_POLICY_STORAGE_KEY = "codey-default-policy";
-const CODEY_CHAT_EXTRAS_STORAGE_KEY = "codey-chat-extras";
+export const SUBWAKE_DEFAULT_POLICY_STORAGE_KEY = "subwake-default-policy";
+const SUBWAKE_CHAT_EXTRAS_STORAGE_KEY = "subwake-chat-extras";
 
 export interface DefaultPolicyPrefs {
   approval_policy?: string | null;
@@ -148,7 +148,7 @@ export function intensityToMaxSteps(intensity?: TaskIntensity | null): number {
 export function loadLocalChatExtras(chatId: string): LocalChatExtras | null {
   if (typeof localStorage === "undefined" || !chatId) return null;
   try {
-    const raw = localStorage.getItem(CODEY_CHAT_EXTRAS_STORAGE_KEY);
+    const raw = localStorage.getItem(SUBWAKE_CHAT_EXTRAS_STORAGE_KEY);
     if (!raw) return null;
     const map = JSON.parse(raw);
     if (!map || typeof map !== "object") return null;
@@ -163,7 +163,7 @@ export function saveLocalChatExtras(chatId: string, patch: LocalChatExtras): voi
   if (typeof localStorage === "undefined" || !chatId) return;
   try {
     let map: Record<string, LocalChatExtras> = {};
-    const raw = localStorage.getItem(CODEY_CHAT_EXTRAS_STORAGE_KEY);
+    const raw = localStorage.getItem(SUBWAKE_CHAT_EXTRAS_STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
@@ -181,7 +181,7 @@ export function saveLocalChatExtras(chatId: string, patch: LocalChatExtras): voi
         delete map[oldKey];
       }
     }
-    localStorage.setItem(CODEY_CHAT_EXTRAS_STORAGE_KEY, JSON.stringify(map));
+    localStorage.setItem(SUBWAKE_CHAT_EXTRAS_STORAGE_KEY, JSON.stringify(map));
   } catch {
     // Ignore restricted storage
   }
@@ -200,7 +200,7 @@ export function saveDefaultPolicyPrefs(cfg: Record<string, unknown> | null | und
           ? normalizeChatgptServiceTier(cfg.service_tier)
           : null,
     };
-    localStorage.setItem(CODEY_DEFAULT_POLICY_STORAGE_KEY, JSON.stringify(payload));
+    localStorage.setItem(SUBWAKE_DEFAULT_POLICY_STORAGE_KEY, JSON.stringify(payload));
   } catch {
     // Ignore restricted storage
   }
@@ -209,7 +209,7 @@ export function saveDefaultPolicyPrefs(cfg: Record<string, unknown> | null | und
 export function loadDefaultPolicyPrefs(): DefaultPolicyPrefs | null {
   if (typeof localStorage === "undefined") return null;
   try {
-    const raw = localStorage.getItem(CODEY_DEFAULT_POLICY_STORAGE_KEY);
+    const raw = localStorage.getItem(SUBWAKE_DEFAULT_POLICY_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? (parsed as DefaultPolicyPrefs) : null;
@@ -646,6 +646,24 @@ function buildAttachmentsFromFileIds(
 }
 
 function formatToolOutputBrief(name: string, output: unknown): string {
+  if (name === "agent_credentials" && output && typeof output === "object") {
+    const rec = output as Record<string, unknown>;
+    if (typeof rec.error === "string" && rec.error) {
+      return `${name} · ${rec.error.slice(0, 220)}`;
+    }
+    const action = typeof rec.action === "string" ? rec.action : "";
+    const cred = rec.credential && typeof rec.credential === "object"
+      ? (rec.credential as Record<string, unknown>)
+      : null;
+    const key = typeof cred?.cred_key === "string"
+      ? cred.cred_key
+      : typeof rec.deleted_key === "string"
+        ? rec.deleted_key
+        : "";
+    if (action && key) return `${name} · ${action} (${key})`;
+    if (action) return `${name} · ${action}`;
+    return `${name} · ok`;
+  }
   if (typeof output === "string") return `${name}: ${output.slice(0, 260)}`;
   if (output && typeof output === "object") {
     const rec = output as Record<string, unknown>;

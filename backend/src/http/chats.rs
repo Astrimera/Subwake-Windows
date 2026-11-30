@@ -113,6 +113,7 @@ async fn messages(
         if let crate::types::Item::Assistant { provider_items, .. } = &mut message.item {
             provider_items.clear();
         }
+        crate::store::credentials::redact_item_secrets(&mut message.item);
     }
     Ok(Json(json!({"messages":messages})))
 }

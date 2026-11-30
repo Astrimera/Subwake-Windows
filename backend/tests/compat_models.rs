@@ -235,7 +235,7 @@ async fn switches_and_compacts_with_selected_provider_after_old_provider_disappe
             if messages[0]["content"]
                 .as_str()
                 .unwrap()
-                .contains("Summarize the earlier CodeY conversation")
+                .contains("Summarize the earlier Subwake conversation")
             {
                 chat_sse(Answer::Text(
                     "Retain historical-nonce-X39 for the user's follow-up.",
@@ -338,11 +338,11 @@ fn model_reply(body: &Value) -> axum::response::Response {
         json!({"content":tool["token"]})
     } else if let Some(prompt) = last["content"]
         .as_str()
-        .filter(|text| text.contains("Call codey_echo_probe once"))
+        .filter(|text| text.contains("Call subwake_echo_probe once"))
     {
         let value = prompt.split('\'').nth(1).unwrap();
         json!({"content":null,"tool_calls":[{"id":"call_probe","type":"function","function":{
-            "name":"codey_echo_probe","arguments":json!({"value":value}).to_string()
+            "name":"subwake_echo_probe","arguments":json!({"value":value}).to_string()
         }}]})
     } else if last["content"].is_array() {
         let names: Vec<_> = array(&last["content"])

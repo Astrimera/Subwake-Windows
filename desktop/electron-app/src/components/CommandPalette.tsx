@@ -128,7 +128,7 @@ export function CommandPalette({
         label: coordinatorName?.trim()
           ? `${t("command.openGlobal")} · ${coordinatorName.trim()}`
           : t("command.openGlobal"),
-        keywords: `global top-level subwake codey coordinator 顶层 全局 跨项目 总控 ${coordinatorName?.trim() || ""}`,
+        keywords: `global top-level subwake coordinator 顶层 全局 跨项目 总控 ${coordinatorName?.trim() || ""}`,
         icon: <IconGlobe size={15} />,
         run: onOpenGlobal,
       },
@@ -260,10 +260,10 @@ export function CommandPalette({
         s.running || ACTIVE_AGENT_STATUSES.has(s.status)
       );
       const label = isGlobal
-        ? coordinatorName?.trim() || s.title || t("sidebar.globalCodey")
+        ? coordinatorName?.trim() || s.title || t("sidebar.globalSubwake")
         : s.title || t("chat.defaultTitle");
       const subtitle = isGlobal
-        ? t("sidebar.globalCodeyDesc")
+        ? t("sidebar.globalSubwakeDesc")
         : isWorker
           ? [t("delegation.roleWorker"), s.cwd].filter(Boolean).join(" · ")
           : isProjectManager

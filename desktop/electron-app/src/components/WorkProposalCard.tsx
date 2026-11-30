@@ -2,7 +2,7 @@ import { useState } from "react";
 import { useI18n } from "../i18n";
 import { ALL_DAYS, WORK_DAYS, planWithLocalTime, workApi, type Responsibility, type WorkProposal, type WorkTrigger } from "../lib/responsibilities";
 import type { V1Project } from "../types/protocol";
-import { IconCalendar, IconCheck } from "./Icons";
+import { IconCalendar, IconCheck, IconKey } from "./Icons";
 
 function scheduleLabel(trigger: WorkTrigger, locale: string) {
   const chinese = locale === "zh-CN";
@@ -13,6 +13,20 @@ function scheduleLabel(trigger: WorkTrigger, locale: string) {
       return chinese ? `每隔 ${trigger.minutes} 分钟` : `Every ${trigger.minutes} min`;
     case "github":
       return `GitHub · ${trigger.owner}/${trigger.repo} · ${trigger.branch}`;
+    case "webhook":
+      return trigger.description
+        ? `Webhook · ${trigger.description}`
+        : chinese
+          ? "Webhook 回调触发"
+          : "Inbound Webhook";
+    case "http_probe":
+      return chinese
+        ? `HTTP 探针 · 每 ${trigger.minutes} 分钟 · ${trigger.url}`
+        : `HTTP Probe · every ${trigger.minutes}m · ${trigger.url}`;
+    case "command_probe":
+      return chinese
+        ? `命令探针 · 每 ${trigger.minutes} 分钟 · ${trigger.command}`
+        : `Command Probe · every ${trigger.minutes}m · ${trigger.command}`;
     case "calendar": {
       const days = new Set(trigger.days);
       const labels = chinese
@@ -74,6 +88,19 @@ export function WorkProposalCard({ proposal, project, created, onReview, onCreat
         <div><dt>{t("workChat.project")}</dt><dd>{projectName || t(!created && needsProjectReview ? "workChat.pickProject" : "workChat.noProject")}</dd></div>
         <div><dt>{t("workChat.trigger")}</dt><dd>{scheduleLabel(plan.trigger, locale)}</dd></div>
         <div><dt>{t("workChat.deliverable")}</dt><dd>{plan.deliverable}</dd></div>
+        {plan.credential_keys && plan.credential_keys.length > 0 && (
+          <div>
+            <dt>{t("workChat.boundCredentials")}</dt>
+            <dd className="cy-work-cred-chips">
+              {plan.credential_keys.map((key) => (
+                <span key={key} className="cy-work-cred-chip cy-mono">
+                  <IconKey size={11} />
+                  <span>{key}</span>
+                </span>
+              ))}
+            </dd>
+          </div>
+        )}
       </dl>
       <div className="cy-work-actions">
         {created ? (

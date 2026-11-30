@@ -51,7 +51,7 @@ export function SummaryModal({
   const activeChatId = chatId || session?.id || null;
   const isOpen = Boolean(activeChatId);
   const hasV1Bridge =
-    hasDesktopBridge() && typeof window.codey?.v1Request === "function";
+    hasDesktopBridge() && typeof window.subwake?.v1Request === "function";
 
   const loadV1Summary = useCallback(
     async (targetId: string, silent = false) => {

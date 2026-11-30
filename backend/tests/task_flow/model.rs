@@ -103,7 +103,7 @@ fn worker(body: &Value) -> Answer {
         None => call(
             "write",
             "write_file",
-            json!({"path":"result.txt","text":"standalone CodeY"}),
+            json!({"path":"result.txt","text":"standalone Subwake"}),
         ),
         Some(("write", out)) => {
             assert_eq!(out["ok"], true, "{out}");

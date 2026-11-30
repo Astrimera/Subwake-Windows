@@ -143,6 +143,8 @@ async fn orchestration_roles_readonly_guards_and_review_round_cap() -> Result<()
 
                 // 3) Project Manager (Lead) orchestrating advisor + 2-round capped code review + round-3 override
                 let mut st = state.lock().unwrap();
+                let mut saw_spawn_review = false;
+                let mut saw_followup_round2 = false;
                 while let Some((call_id, out)) = next_unseen_tool(&body, &mut st.manager_tools_seen) {
                     if call_id == "spawn-advisor" {
                         st.advisor_task_id = Some(
@@ -169,13 +171,11 @@ async fn orchestration_roles_readonly_guards_and_review_round_cap() -> Result<()
                                 .unwrap_or_else(|| panic!("spawn-review failed: {out}"))
                                 .to_owned(),
                         );
-                        return chat_sse(Answer::Text(
-                            "Dispatched independent read-only advisor and high-risk code review.",
-                        ));
+                        saw_spawn_review = true;
                     }
                     if call_id == "followup-round2" {
                         assert_eq!(out["ok"], true, "round 2 follow_up_task should succeed: {out}");
-                        return chat_sse(Answer::Text("Sent round 2 review follow-up."));
+                        saw_followup_round2 = true;
                     }
                     if call_id == "followup-round3-blocked" {
                         assert_eq!(
@@ -249,6 +249,15 @@ async fn orchestration_roles_readonly_guards_and_review_round_cap() -> Result<()
                             "text": "Fixed refund path; attempt round 3 automatically."
                         }),
                     ));
+                }
+
+                if saw_spawn_review {
+                    return chat_sse(Answer::Text(
+                        "Dispatched independent read-only advisor and high-risk code review.",
+                    ));
+                }
+                if saw_followup_round2 {
+                    return chat_sse(Answer::Text("Sent round 2 review follow-up."));
                 }
 
                 chat_sse(Answer::Text("All specialist orchestration passes complete."))

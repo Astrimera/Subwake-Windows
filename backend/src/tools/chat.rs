@@ -42,7 +42,8 @@ impl Tools {
             return Err(Fault::missing("accessible chat"));
         }
         if let Some(seq) = args["message_seq"].as_i64() {
-            let message = store.message(&target.id, seq).await?;
+            let mut message = store.message(&target.id, seq).await?;
+            crate::store::credentials::redact_item_secrets(&mut message.item);
             let (role, text) = match message.item {
                 crate::types::Item::User { text, .. } => ("user", text),
                 crate::types::Item::Assistant { text, .. } => ("assistant", text),

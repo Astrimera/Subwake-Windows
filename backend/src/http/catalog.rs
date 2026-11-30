@@ -46,6 +46,10 @@ pub fn routes() -> Router<Arc<Service>> {
             "/extensions/computer-use-ultra/preview",
             post(computer_preview),
         )
+        .route("/extensions/qq-bridge/status", get(qq_bridge_status))
+        .route("/extensions/qq-bridge/config", put(qq_bridge_config))
+        .route("/extensions/qq-bridge/control", post(qq_bridge_control))
+        .route("/extensions/qq-bridge/import", post(qq_bridge_import))
         .route("/extensions/{kind}/{id}", delete(remove_extension))
 }
 
@@ -193,6 +197,31 @@ async fn computer_preview(
     Body(input): Body<DesktopPreview>,
 ) -> Result<Json<Value>> {
     Ok(Json(s.computer.preview_host_window(input.window_id).await?))
+}
+
+async fn qq_bridge_status(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
+    Ok(Json(s.qq_bridge.status(&s.store).await?))
+}
+
+async fn qq_bridge_config(
+    State(s): State<Arc<Service>>,
+    Body(input): Body<crate::qq_bridge::QqBridgeConfigPatch>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.qq_bridge.update_config(s.clone(), input).await?))
+}
+
+async fn qq_bridge_control(
+    State(s): State<Arc<Service>>,
+    Body(input): Body<crate::qq_bridge::ControlRequest>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.qq_bridge.control(s.clone(), input).await?))
+}
+
+async fn qq_bridge_import(
+    State(s): State<Arc<Service>>,
+    Body(input): Body<crate::qq_bridge::ImportRequest>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.qq_bridge.import_config(s.clone(), input).await?))
 }
 #[derive(serde::Deserialize)]
 struct SkillQuery {

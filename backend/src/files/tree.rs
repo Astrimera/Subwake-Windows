@@ -64,7 +64,7 @@ impl Tree {
 
     pub fn key(&self) -> String {
         let mut hasher = Sha256::new();
-        hasher.update(b"codey-managed-skill-v1\0");
+        hasher.update(b"subwake-managed-skill-v1\0");
         for (path, bytes) in &self.files {
             let name = path.to_string_lossy().replace('\\', "/");
             hasher.update((name.len() as u64).to_le_bytes());

@@ -28,7 +28,7 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
     let role = source.join("reviewer.toml");
     std::fs::write(
         &role,
-        "name = 'reviewer'\nmodel = 'legacy-alias'\nmodel_reasoning_effort = 'high'\ntools = ['Read']\ndeveloper_instructions = 'PROFILE_MARKER'\n[codey]\ncompletion_checks = ['cargo test --locked']\n",
+        "name = 'reviewer'\nmodel = 'legacy-alias'\nmodel_reasoning_effort = 'high'\ntools = ['Read']\ndeveloper_instructions = 'PROFILE_MARKER'\n[subwake]\ncompletion_checks = ['cargo test --locked']\n",
     )?;
     let claude = source.join("claude.md");
     std::fs::write(
@@ -46,8 +46,8 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
         json!({"name":"codex","skills":"./skills","mcpServers":"./.mcp.json"}).to_string(),
     )?;
     std::fs::write(codex.join(".mcp.json"),json!({"mcpServers":{
-        "test-stdio":{"command":"example-executable","args":["--stdio"],"env":{"TOKEN":"${CODEY_TEST_TOKEN}"}},
-        "with-token":{"url":"https://example.invalid/token-mcp","headers":{"Authorization":"Bearer ${CODEY_MCP_TOKEN}"}}
+        "test-stdio":{"command":"example-executable","args":["--stdio"],"env":{"TOKEN":"${SUBWAKE_TEST_TOKEN}"}},
+        "with-token":{"url":"https://example.invalid/token-mcp","headers":{"Authorization":"Bearer ${SUBWAKE_MCP_TOKEN}"}}
     }}).to_string())?;
     let back = Backend::start(&temp.path().join("data"), &source).await?;
     let state = back.get("/state").await?;
@@ -180,7 +180,7 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
         .unwrap();
     assert_eq!(
         with_token["spec"]["transport"]["bearer_env"],
-        "CODEY_MCP_TOKEN"
+        "SUBWAKE_MCP_TOKEN"
     );
     back.stop().await?;
     Ok(())

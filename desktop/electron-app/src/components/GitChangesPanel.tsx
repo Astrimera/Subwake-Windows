@@ -907,7 +907,7 @@ export function GitChangesPanel({
             onClick={handleReviewClick}
           >
             <IconSparkles size={13} />
-            <span>{t("inspector.gitReviewWithCodey")}</span>
+            <span>{t("inspector.gitReviewWithSubwake")}</span>
           </button>
         )}
       </div>

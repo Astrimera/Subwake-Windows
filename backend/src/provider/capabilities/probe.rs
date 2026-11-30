@@ -111,7 +111,7 @@ async fn run(
         fixtures::vision(client, &selected).await?;
         return Ok("identified both colors from synthetic images");
     }
-    let nonce = format!("CODEY-{}", &id()[..10]);
+    let nonce = format!("SUBWAKE-{}", &id()[..10]);
     let input = [user(
         format!("Output exactly this text and nothing else: {nonce}"),
         vec![],
@@ -136,7 +136,7 @@ async fn run(
 }
 
 async fn tool_roundtrip(client: &reqwest::Client, selected: &RegistryReply) -> Result<()> {
-    const TOOL: &str = "codey_echo_probe";
+    const TOOL: &str = "subwake_echo_probe";
     let nonce = format!("CALL-{}", &id()[..10]);
     let receipt = format!("RESULT-{}", &id()[..10]);
     let tools = [Definition {
@@ -208,6 +208,6 @@ async fn ask(
     effort: Option<&str>,
 ) -> Result<Reply> {
     provider::generate(client,selected,Prompt{
-        effort,service_tier:None,instructions:"This is an isolated CodeY compatibility probe. Follow the request precisely.",history,files,tools,
+        effort,service_tier:None,instructions:"This is an isolated Subwake compatibility probe. Follow the request precisely.",history,files,tools,
     },|_|async{Ok(())}).await
 }

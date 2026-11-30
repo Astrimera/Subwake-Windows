@@ -66,7 +66,8 @@ impl Service {
         let mut offset = summary.through_offset as usize;
         let mut attempted = through;
         for (seq, json) in rows {
-            let item = serde_json::from_str::<Item>(&json)?;
+            let mut item = serde_json::from_str::<Item>(&json)?;
+            crate::store::credentials::redact_item_secrets(&mut item);
             let (label, content) = match item {
                 Item::User { text, .. } => ("user", text),
                 Item::Assistant { text, .. } => ("assistant", text),

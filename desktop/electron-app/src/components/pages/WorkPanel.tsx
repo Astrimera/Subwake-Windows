@@ -3,20 +3,42 @@ import { useI18n } from "../../i18n";
 import { desktopBridge, makeRequestId } from "../../lib/ipc";
 import {
   initialWorkTrigger, planWithLocalTime, workApi,
-  type MemoryDraft, type MemoryKind, type Responsibility, type ResponsibilityView,
-  type WorkMemory, type WorkPlan, type WorkProposal, type WorkRun, type WorkSkillDraft, type WorkTrigger,
+  type AgentCredential, type CredentialKind, type MemoryDraft, type MemoryKind, type Responsibility,
+  type ResponsibilityView, type WorkMemory, type WorkPlan, type WorkProposal, type WorkRun,
+  type WorkSkillDraft, type WorkTrigger,
 } from "../../lib/responsibilities";
-import type { V1Approval, V1Chat, V1Model, V1Project } from "../../types/protocol";
+import { WORK_RECIPES, type WorkRecipe } from "../../lib/workRecipes";
+import type {
+  V1AgentNotice,
+  V1Approval,
+  V1Chat,
+  V1ImChannelSummary,
+  V1Model,
+  V1Project,
+} from "../../types/protocol";
 import { CustomSelect } from "../CustomSelect";
-import { IconChat, IconPlus, IconX } from "../Icons";
+import { IconChat, IconEye, IconEyeOff, IconKey, IconPlus, IconShield, IconX } from "../Icons";
 
 const en = {
-  work: "Responsibilities", memory: "Long-term memory",
+  work: "Responsibilities", memory: "Long-term memory", credentials: "Credentials",
   throughChat: "Plan in chat", manualCreate: "Create manually",
   plan: "Confirm the responsibility", editPlan: "Edit responsibility", name: "Name",
   objective: "Objective", deliverable: "Expected deliverable", deliverableDefault: "Report the conclusion, supporting evidence, and any decisions I need to make.",
   project: "Project", pickProject: "Choose folder", noProject: "No project", trigger: "Trigger",
   manual: "Run manually", interval: "Repeat at an interval", calendar: "On selected days", github: "GitHub branch changes",
+  webhook: "Inbound Webhook", httpProbe: "HTTP endpoint probe", commandProbe: "Workspace command probe",
+  webhookDesc: "Webhook description", webhookHelp: "Authenticate via X-Subwake-Signature (HMAC-SHA256) or Bearer secret. Payloads are staged in read-only untrusted files.",
+  probeUrl: "Endpoint URL", probeUrlHelp: "Zero-token fingerprint polling; wakes Coordinator only when response changes.",
+  probeCommand: "Command", probeCommandHelp: "Runs in the linked project workspace; wakes Coordinator only when stdout/exit code changes.",
+  silentWhenIdle: "Stay silent when nothing important changed (no clutter in Coordinator or IM)",
+  silentBadge: "Silent when idle", directTopBadge: "Direct to Coordinator", silentRun: "Silent",
+  trialRun: "30s Trial", replayRun: "Replay", rotateWebhook: "Rotate webhook secret",
+  limitedUntil: "Rate-limited until", coalescedEvents: "Coalesced events", followupsTitle: "Scheduled follow-ups",
+  recipesTitle: "Starter recipes", recipesHide: "Hide recipes", useRecipe: "Use template",
+  imChannelsTitle: "IM notification channels", imAdd: "Add channel", imTest: "Test", imDelete: "Delete",
+  imName: "Channel name", imKind: "Platform", imEndpoint: "Webhook URL", imSecret: "Signing secret (optional)",
+  imEmpty: "No external IM channels configured yet (Feishu, DingTalk, WeCom, Slack, Discord, Webhook).",
+  ackNotice: "Acknowledge", noticesTitle: "Agent alerts & updates",
   minutes: "Minutes between runs", time: "Time", days: "Days", timezone: "UTC offset", owner: "Repository owner", repository: "Repository name",
   branch: "Branch", poll: "Minutes between checks", githubHelp: "Subwake records the current commit on the first check. A new branch head starts a run.",
   model: "Model", defaultModel: "Backend default", effort: "Reasoning effort", defaultEffort: "Model default",
@@ -38,15 +60,43 @@ const en = {
   saved: "Saved", loading: "Loading…",
   sourceConversation: "Source conversation", noSourceConversation: "No conversation linked",
   completedResult: "Completed run",
+  addCredential: "Add credential", editCredential: "Edit credential",
+  credBanner: "Maintained by you and the agent. Secrets are encrypted at rest with Windows DPAPI and referenced only by key inside responsibilities.",
+  credKey: "Credential key", credKeyPlaceholder: "e.g. canvas-school",
+  credLabel: "Display name", credLabelPlaceholder: "e.g. University Canvas",
+  credKind: "Type", credKindLogin: "Login", credKindApiToken: "API Token", credKindCookie: "Cookie", credKindEnv: "Env Var", credKindOther: "Other",
+  credUrl: "Login / service URL", credUsername: "Username / email",
+  credSecret: "Password / token", credSecretPlaceholder: "Encrypted via Windows DPAPI",
+  credSecretKeepPlaceholder: "Leave blank to keep existing encrypted secret",
+  credClearSecret: "Clear stored secret", credNotes: "Usage notes (non-secret)",
+  credNotesPlaceholder: "e.g. SSO login page, 2FA hint",
+  credEncrypted: "Secret encrypted", credNoSecret: "No secret stored",
+  credLastUsed: "Last used", credRemove: "Delete", confirmDeleteCred: "Delete this credential?",
+  boundCredentials: "Bound credentials (optional)",
+  boundCredentialsHint: "Select stored credentials or enter extra keys separated by commas. Only keys are saved on the task.",
+  extraCredKeysPlaceholder: "Optional extra keys, e.g. canvas-school, github-bot",
 };
 type Copy = typeof en;
 const zh: Copy = {
-  work: "长期事项", memory: "长期记忆",
+  work: "长期事项", memory: "长期记忆", credentials: "凭据",
   throughChat: "在对话中安排", manualCreate: "手动新建",
   plan: "确认长期事项", editPlan: "编辑长期事项", name: "名称",
   objective: "目标", deliverable: "交付要求", deliverableDefault: "给出结论、支持证据和需要我决定的事项。",
   project: "项目", pickProject: "选择文件夹", noProject: "不关联项目", trigger: "触发方式",
   manual: "手动运行", interval: "按间隔重复", calendar: "按星期和时间", github: "GitHub 分支更新",
+  webhook: "Webhook 回调触发", httpProbe: "HTTP 接口指纹探针", commandProbe: "项目命令输出探针",
+  webhookDesc: "Webhook 用途说明", webhookHelp: "通过 X-Subwake-Signature (HMAC-SHA256) 或 Bearer 密钥鉴权，载荷自动隔离为只读文件。",
+  probeUrl: "监测地址 (URL)", probeUrlHelp: "零 Token 轮询响应指纹，仅在内容变化时唤醒主控。",
+  probeCommand: "巡检命令", probeCommandHelp: "在关联项目目录中执行轻量命令，仅在输出或退出码变化时唤醒主控。",
+  silentWhenIdle: "无重要变化时保持静默（不打扰主控对话、QQ 与外部通知渠道）",
+  silentBadge: "无事静默", directTopBadge: "直达主控", silentRun: "静默",
+  trialRun: "30秒试跑", replayRun: "精准补跑", rotateWebhook: "轮换 Webhook 密钥",
+  limitedUntil: "限流暂停至", coalescedEvents: "待合并事件", followupsTitle: "动态延后复查",
+  recipesTitle: "精选配方模板", recipesHide: "收起模板", useRecipe: "套用此模板",
+  imChannelsTitle: "外部通知渠道 (IM)", imAdd: "添加渠道", imTest: "测试", imDelete: "删除",
+  imName: "渠道名称", imKind: "平台类型", imEndpoint: "Webhook 地址", imSecret: "签名密钥（可选）",
+  imEmpty: "尚未配置外部通知渠道（支持飞书、钉钉、企业微信、Slack、Discord、通用 Webhook）。",
+  ackNotice: "确认已读", noticesTitle: "助手提醒与状态更新",
   minutes: "运行间隔（分钟）", time: "时间", days: "每周运行日", timezone: "UTC 偏移", owner: "仓库所有者", repository: "仓库名",
   branch: "分支", poll: "检查间隔（分钟）", githubHelp: "首次检查记录当前提交，分支出现新提交时才开始运行。",
   model: "模型", defaultModel: "后端默认模型", effort: "思考等级", defaultEffort: "模型默认",
@@ -68,15 +118,45 @@ const zh: Copy = {
   saved: "已保存", loading: "正在加载…",
   sourceConversation: "来源会话", noSourceConversation: "未关联会话",
   completedResult: "已完成的运行",
+  addCredential: "添加凭据", editCredential: "编辑凭据",
+  credBanner: "由你与 AI 助手共同维护。密码与令牌通过 Windows DPAPI 加密落盘，长期事项仅引用凭据键名，不存明文。",
+  credKey: "凭据键名", credKeyPlaceholder: "例如 canvas-school",
+  credLabel: "显示名称", credLabelPlaceholder: "例如 学校 Canvas 账号",
+  credKind: "类型", credKindLogin: "账号密码", credKindApiToken: "API 令牌", credKindCookie: "Cookie", credKindEnv: "环境变量", credKindOther: "其他",
+  credUrl: "登录或服务网址", credUsername: "账号 / 邮箱",
+  credSecret: "密码 / 密钥", credSecretPlaceholder: "将通过 Windows DPAPI 加密保存",
+  credSecretKeepPlaceholder: "留空则保留原加密密钥不变",
+  credClearSecret: "清除已保存的密钥", credNotes: "非敏感使用备注",
+  credNotesPlaceholder: "例如 统一身份认证入口、登录方式说明",
+  credEncrypted: "密钥已加密", credNoSecret: "未保存密钥",
+  credLastUsed: "最近使用", credRemove: "删除", confirmDeleteCred: "确定删除这条凭据？",
+  boundCredentials: "绑定凭据（可选）",
+  boundCredentialsHint: "勾选已存凭据或输入额外键名（逗号分隔）。任务配置仅保存键名，不保存明文密码。",
+  extraCredKeysPlaceholder: "额外键名，如 canvas-school, github-bot",
 };
 
+interface CredentialFormDraft {
+  key: string;
+  label: string;
+  kind: CredentialKind;
+  service_url: string;
+  username: string;
+  secret: string;
+  clear_secret: boolean;
+  has_existing_secret: boolean;
+  notes: string;
+  project_id: string | null;
+  scope_chat_id: string | null;
+}
+
 type Editor =
-  | { type: "plan"; item?: ResponsibilityView; key: string; projectId: string; plan: WorkPlan }
+  | { type: "plan"; item?: ResponsibilityView; key: string; projectId: string; plan: WorkPlan; extraKeysText: string }
   | { type: "note"; item: ResponsibilityView; key: string; text: string; expiry: "auto" | "week" | "ongoing" }
   | { type: "skill"; itemId: string; result: string | null; draft: WorkSkillDraft }
-  | { type: "memory"; id?: string; key: string; draft: MemoryDraft };
+  | { type: "memory"; id?: string; key: string; draft: MemoryDraft }
+  | { type: "credential"; id?: string; draft: CredentialFormDraft };
 
-export type WorkPanelTab = "work" | "memory";
+export type WorkPanelTab = "work" | "memory" | "credentials";
 
 interface Props {
   tab: WorkPanelTab;
@@ -108,8 +188,14 @@ function TriggerEditor({ value, change, copy, chinese }: {
   copy: Copy;
   chinese: boolean;
 }) {
-  const display = {
-    manual: copy.manual, interval: copy.interval, calendar: copy.calendar, github: copy.github,
+  const display: Record<WorkTrigger["kind"], string> = {
+    manual: copy.manual,
+    interval: copy.interval,
+    calendar: copy.calendar,
+    github: copy.github,
+    webhook: copy.webhook,
+    http_probe: copy.httpProbe,
+    command_probe: copy.commandProbe,
   };
   return (
     <>
@@ -161,6 +247,41 @@ function TriggerEditor({ value, change, copy, chinese }: {
           <Field label={copy.poll}><input required type="number" min={5} max={1440} value={value.minutes}
             onChange={(e) => change({ ...value, minutes: Number(e.target.value) })} /></Field>
           <p className="cy-work-muted is-wide">{copy.githubHelp}</p>
+        </>
+      )}
+      {value.kind === "webhook" && (
+        <>
+          <Field label={copy.webhookDesc} wide>
+            <input value={value.description || ""} maxLength={240}
+              onChange={(e) => change({ ...value, description: e.target.value })} />
+          </Field>
+          <p className="cy-work-muted is-wide">{copy.webhookHelp}</p>
+        </>
+      )}
+      {value.kind === "http_probe" && (
+        <>
+          <Field label={copy.probeUrl} wide>
+            <input required type="url" placeholder="https://example.com/health" value={value.url}
+              onChange={(e) => change({ ...value, url: e.target.value.trim() })} />
+          </Field>
+          <Field label={copy.poll}>
+            <input required type="number" min={5} max={1440} value={value.minutes}
+              onChange={(e) => change({ ...value, minutes: Number(e.target.value) })} />
+          </Field>
+          <p className="cy-work-muted is-wide">{copy.probeUrlHelp}</p>
+        </>
+      )}
+      {value.kind === "command_probe" && (
+        <>
+          <Field label={copy.probeCommand} wide>
+            <input required placeholder="git status --short" maxLength={512} value={value.command}
+              onChange={(e) => change({ ...value, command: e.target.value })} />
+          </Field>
+          <Field label={copy.poll}>
+            <input required type="number" min={5} max={1440} value={value.minutes}
+              onChange={(e) => change({ ...value, minutes: Number(e.target.value) })} />
+          </Field>
+          <p className="cy-work-muted is-wide">{copy.probeCommandHelp}</p>
         </>
       )}
     </>
@@ -225,14 +346,28 @@ export function WorkPanel({
             : `${displayName} records the current commit on the first check. A new branch head starts a run.`,
         };
   const [memories, setMemories] = useState<WorkMemory[]>([]);
+  const [credentials, setCredentials] = useState<AgentCredential[]>([]);
+  const [notices, setNotices] = useState<V1AgentNotice[]>([]);
+  const [imChannels, setImChannels] = useState<V1ImChannelSummary[]>([]);
+  const [showRecipes, setShowRecipes] = useState(false);
+  const [showImChannels, setShowImChannels] = useState(false);
+  const [imDraft, setImDraft] = useState({ kind: "feishu", name: "", endpoint_url: "", secret: "" });
+  const [rotatedSecretInfo, setRotatedSecretInfo] = useState<{
+    responsibilityId: string;
+    secret: string;
+    webhookPath: string;
+  } | null>(null);
+  const [showSecretInput, setShowSecretInput] = useState(false);
   const [editor, setEditor] = useState<Editor | null>(() => proposal ? {
-    type: "plan", key: proposal.request_id, projectId: proposal.project_id || "", plan: planWithLocalTime(proposal),
+    type: "plan", key: proposal.request_id, projectId: proposal.project_id || "", plan: planWithLocalTime(proposal), extraKeysText: "",
   } : null);
   const [busy, setBusy] = useState(false);
   const [memoryLoading, setMemoryLoading] = useState(tab === "memory");
+  const [credLoading, setCredLoading] = useState(tab === "credentials");
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
   const requestSeq = useRef(0);
+  const credRequestSeq = useRef(0);
   const editorRef = useRef<HTMLFormElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const activeEditor = editor?.type;
@@ -253,18 +388,57 @@ export function WorkPanel({
     }
   }, [memoryChatId]);
 
+  const refreshCredentials = useCallback(async () => {
+    const seq = ++credRequestSeq.current;
+    try {
+      const res = await workApi.credentials(memoryChatId);
+      if (seq === credRequestSeq.current) setCredentials(res.items);
+    } catch (failure) {
+      if (seq === credRequestSeq.current && tab === "credentials") setError(displayError(failure));
+    } finally {
+      if (seq === credRequestSeq.current) setCredLoading(false);
+    }
+  }, [memoryChatId, tab]);
+
+  const refreshWorkExtras = useCallback(async () => {
+    try {
+      const [noticeRes, imRes] = await Promise.allSettled([
+        workApi.notices(true),
+        workApi.imChannels(),
+      ]);
+      if (noticeRes.status === "fulfilled") setNotices(noticeRes.value.items || []);
+      if (imRes.status === "fulfilled") setImChannels(imRes.value.items || []);
+    } catch {
+      // ignore optional extras errors
+    }
+  }, []);
+
   useEffect(() => {
     headingRef.current?.focus();
-    if (tab !== "memory") return;
-    void refreshMemory();
+    if (tab === "memory") {
+      void refreshMemory();
+    } else {
+      void refreshCredentials();
+      if (tab === "work") void refreshWorkExtras();
+    }
     const off = desktopBridge.onV1Event((event) => {
-      if (event.kind === "work.memory_changed") void refreshMemory();
+      if (event.kind === "work.memory_changed" && tab === "memory") void refreshMemory();
+      if (event.kind === "credentials.changed" && (tab === "credentials" || tab === "work")) {
+        void refreshCredentials();
+      }
+      if (
+        (event.kind === "notice.updated" || event.kind === "im_channels.changed") &&
+        tab === "work"
+      ) {
+        void refreshWorkExtras();
+      }
     });
     return () => {
       requestSeq.current += 1;
+      credRequestSeq.current += 1;
       off();
     };
-  }, [refreshMemory, tab]);
+  }, [refreshCredentials, refreshMemory, refreshWorkExtras, tab]);
 
   useEffect(() => {
     if (activeEditor) editorRef.current?.scrollIntoView({ block: "nearest" });
@@ -282,16 +456,33 @@ export function WorkPanel({
     } finally {
       setBusy(false);
       if (tab === "memory") void refreshMemory();
-      else onRefreshWork();
+      else if (tab === "credentials") void refreshCredentials();
+      else {
+        onRefreshWork();
+        void refreshCredentials();
+      }
     }
   }
 
   function beginManualPlan() {
+    setShowRecipes(false);
     setEditor({
       type: "plan", key: makeRequestId(),
       projectId: "",
       plan: { title: "", objective: "", deliverable: copy.deliverableDefault,
-        trigger: { kind: "manual" }, model_id: null, effort: null },
+        trigger: { kind: "manual" }, model_id: null, effort: null, credential_keys: [], silent_when_idle: true },
+      extraKeysText: "",
+    });
+  }
+
+  function applyRecipe(recipe: WorkRecipe) {
+    setShowRecipes(false);
+    setEditor({
+      type: "plan",
+      key: makeRequestId(),
+      projectId: recipe.needsProject && projects[0] ? projects[0].id : "",
+      plan: recipe.buildPlan(chinese),
+      extraKeysText: "",
     });
   }
 
@@ -304,17 +495,78 @@ export function WorkPanel({
     });
   }
 
+  function addCredential() {
+    setShowSecretInput(false);
+    setEditor({
+      type: "credential",
+      draft: {
+        key: "",
+        label: "",
+        kind: "login",
+        service_url: "",
+        username: "",
+        secret: "",
+        clear_secret: false,
+        has_existing_secret: false,
+        notes: "",
+        project_id: memoryChat?.project_id || null,
+        scope_chat_id: memoryChat?.project_id ? null : memoryChatId || null,
+      },
+    });
+  }
+
+  function editCredential(entry: AgentCredential) {
+    setShowSecretInput(false);
+    setEditor({
+      type: "credential",
+      id: entry.id,
+      draft: {
+        key: entry.cred_key,
+        label: entry.label,
+        kind: entry.kind,
+        service_url: entry.service_url || "",
+        username: entry.username || "",
+        secret: "",
+        clear_secret: false,
+        has_existing_secret: entry.has_secret,
+        notes: entry.notes || "",
+        project_id: entry.project_id,
+        scope_chat_id: entry.scope_chat_id,
+      },
+    });
+  }
+
+  function credKindLabel(kind: CredentialKind): string {
+    switch (kind) {
+      case "login": return copy.credKindLogin;
+      case "api_token": return copy.credKindApiToken;
+      case "cookie": return copy.credKindCookie;
+      case "env": return copy.credKindEnv;
+      default: return copy.credKindOther;
+    }
+  }
+
   async function saveEditor() {
     if (!editor) return;
     const form = editor;
     await perform(async () => {
       switch (form.type) {
-        case "plan":
-          if (form.item) await workApi.update(form.item, { plan: form.plan });
+        case "plan": {
+          const extra = form.extraKeysText
+            .split(/[,\s]+/)
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+          const mergedKeys = Array.from(new Set([...(form.plan.credential_keys || []), ...extra]));
+          const planToSave: WorkPlan = {
+            ...form.plan,
+            ...(mergedKeys.length > 0 ? { credential_keys: mergedKeys } : { credential_keys: [] }),
+          };
+          if (form.item) await workApi.update(form.item, { plan: planToSave });
           else {
-            onCreated(await workApi.create(form.key, form.projectId || null, form.plan));
+            onCreated(await workApi.create(form.key, form.projectId || null, planToSave));
           }
           break;
+        }
         case "note": {
           const isWeek = form.expiry === "week" ||
             (form.expiry === "auto" && /本周|这周|this week/i.test(form.text));
@@ -328,6 +580,37 @@ export function WorkPanel({
           if (form.id) await workApi.editMemory(form.id, form.draft);
           else await workApi.remember(form.key, form.draft);
           break;
+        case "credential": {
+          const d = form.draft;
+          if (form.id) {
+            await workApi.updateCredential(form.id, {
+              key: d.key.trim().toLowerCase(),
+              label: d.label.trim() || d.key.trim().toLowerCase(),
+              kind: d.kind,
+              service_url: d.service_url.trim(),
+              username: d.username.trim(),
+              ...(d.secret ? { secret: d.secret } : {}),
+              clear_secret: d.clear_secret,
+              notes: d.notes.trim(),
+              project_id: d.project_id ?? "",
+              scope_chat_id: d.scope_chat_id ?? "",
+            });
+          } else {
+            await workApi.upsertCredential({
+              key: d.key.trim().toLowerCase(),
+              label: d.label.trim() || d.key.trim().toLowerCase(),
+              kind: d.kind,
+              service_url: d.service_url.trim() || null,
+              username: d.username.trim() || null,
+              ...(d.secret ? { secret: d.secret } : {}),
+              notes: d.notes.trim(),
+              project_id: d.project_id,
+              scope_chat_id: d.scope_chat_id,
+              source: copy.manualSource,
+            });
+          }
+          break;
+        }
       }
       setEditor(null);
       headingRef.current?.focus();
@@ -358,29 +641,81 @@ export function WorkPanel({
   function card(item: ResponsibilityView) {
     const latest = item.runs[0];
     const successful = item.runs.find((entry) => entry.run_state === "succeeded" && entry.run_id);
+    const isLimited = Boolean(item.limited_until && item.limited_until > Date.now());
+    const pendingFollowups = (item.followups || []).filter((f) => f.status === "pending");
+    const isSilentMode = item.plan.silent_when_idle !== false;
+    const isRunning = Boolean(latest?.run_state && liveStates.has(latest.run_state));
     return (
       <article className="cy-work-card" key={item.id}>
         <header>
           <h3>{item.plan.title}</h3>
           <span className="cy-work-status">{statusOf(item, copy)}</span>
         </header>
-        <p className="cy-work-muted">{item.project_id ? projectTitle(item.project_id) : copy.noProject}{item.next_at ? ` · ${copy.next} ${clock.format(item.next_at)}` : ""}</p>
+        <p className="cy-work-muted">
+          {item.project_id ? projectTitle(item.project_id) : copy.noProject}
+          {item.next_at ? ` · ${copy.next} ${clock.format(item.next_at)}` : ""}
+        </p>
+        <div className="cy-work-badges-row">
+          {item.chat_id === "top" && <span className="cy-work-mini-badge is-accent">{copy.directTopBadge}</span>}
+          {isSilentMode && <span className="cy-work-mini-badge is-mint">{copy.silentBadge}</span>}
+          {isLimited && item.limited_until && (
+            <span className="cy-work-mini-badge is-warn">
+              {copy.limitedUntil} {clock.format(item.limited_until)}
+            </span>
+          )}
+          {(item.pending_event_count ?? 0) > 0 && (
+            <span className="cy-work-mini-badge is-warn">
+              {copy.coalescedEvents}: {item.pending_event_count}
+            </span>
+          )}
+        </div>
         {(item.last_error || latest?.error) && <p className="cy-work-error">{item.last_error || latest?.error}</p>}
-        {latest?.result ? <p className="cy-work-result">{latest.result}</p> : <p className="cy-work-result">{item.plan.objective}</p>}
+        {latest?.silent ? (
+          <p className="cy-work-result cy-work-muted">
+            [{copy.silentRun}] {latest.payload_summary || (chinese ? "最近一次巡检无重要变动，已静默完成。" : "No material changes; completed silently.")}
+          </p>
+        ) : latest?.result ? (
+          <p className="cy-work-result">{latest.result}</p>
+        ) : (
+          <p className="cy-work-result">{item.plan.objective}</p>
+        )}
+        {item.plan.credential_keys && item.plan.credential_keys.length > 0 && (
+          <div className="cy-work-cred-chips" aria-label={copy.credentials}>
+            {item.plan.credential_keys.map((key) => (
+              <span key={key} className="cy-work-cred-chip cy-mono">
+                <IconKey size={11} />
+                <span>{key}</span>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="cy-work-actions">
           <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(item.chat_id)}>
             {latest?.result ? copy.openResult : copy.open}
           </button>
-          <button type="button" className="cy-btn cy-btn-sm" disabled={busy || Boolean(latest?.run_state && liveStates.has(latest.run_state))}
+          <button type="button" className="cy-btn cy-btn-sm" disabled={busy || isRunning}
             onClick={() => void perform(async () => {
               const key = manualKeys.current.get(item.id) || makeRequestId();
               manualKeys.current.set(item.id, key);
               await workApi.run(item.id, key);
               manualKeys.current.delete(item.id);
             })}>{copy.run}</button>
+          <button type="button" className="cy-btn cy-btn-sm" disabled={busy || isRunning}
+            onClick={() => void perform(async () => {
+              await workApi.trial(item.id, makeRequestId());
+            }, chinese ? "已发起 30 秒演练试跑" : "Trial run started")}>{copy.trialRun}</button>
           <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() =>
             setEditor({ type: "note", item, key: makeRequestId(), text: "", expiry: "auto" })}>{copy.note}</button>
         </div>
+        {rotatedSecretInfo?.responsibilityId === item.id && (
+          <div className="cy-work-secret-box">
+            <p className="cy-work-muted">
+              {chinese ? "新 Webhook 密钥（仅本次展示，请妥善保存）：" : "New webhook secret (shown once):"}
+            </p>
+            <code className="cy-mono">{rotatedSecretInfo.webhookPath}</code>
+            <code className="cy-mono">{rotatedSecretInfo.secret}</code>
+          </div>
+        )}
         <details className="cy-work-details">
           <summary>{copy.more}</summary>
           <div className="cy-work-actions">
@@ -389,18 +724,58 @@ export function WorkPanel({
               {item.paused ? copy.resume : copy.pause}
             </button>
             <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() =>
-              setEditor({ type: "plan", item, key: makeRequestId(), projectId: item.project_id || "", plan: item.plan })}>{copy.edit}</button>
+              setEditor({ type: "plan", item, key: makeRequestId(), projectId: item.project_id || "", plan: item.plan, extraKeysText: "" })}>{copy.edit}</button>
+            {item.plan.trigger.kind === "webhook" && (
+              <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => void perform(async () => {
+                const res = await workApi.rotateWebhookSecret(item.id);
+                setRotatedSecretInfo({
+                  responsibilityId: item.id,
+                  secret: res.secret,
+                  webhookPath: res.webhook_path,
+                });
+              }, chinese ? "已轮换 Webhook 密钥" : "Webhook secret rotated")}>
+                {copy.rotateWebhook}
+              </button>
+            )}
             {successful?.run_id && <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
               onClick={() => startSkill(item, successful)}>{copy.saveSkill}</button>}
           </div>
+          {pendingFollowups.length > 0 && (
+            <div className="cy-work-followups">
+              <p className="cy-work-muted">{copy.followupsTitle}</p>
+              <ul className="cy-work-history">
+                {pendingFollowups.map((fu) => (
+                  <li key={fu.id}>
+                    <span>{clock.format(fu.due_at)} · H{fu.hop_count} · {fu.reason}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {item.runs.length > 0 && <ul className="cy-work-history" aria-label={copy.history}>
             {item.runs.map((entry) => <li key={entry.seq}>
-              <span>{clock.format(entry.created_at)} · {entry.run_state === "succeeded" ? copy.delivered
-                : entry.error ? copy.failed : entry.run_state === "cancelled" ? copy.stopped : copy.active}</span>
-              {entry.source_url && <a href={entry.source_url} onClick={(event) => {
-                event.preventDefault();
-                void desktopBridge.openExternal(entry.source_url!).catch((failure) => setError(displayError(failure)));
-              }}>{copy.openSource}</a>}
+              <span>
+                {clock.format(entry.created_at)} · {entry.silent ? copy.silentRun
+                  : entry.run_state === "succeeded" ? copy.delivered
+                    : entry.error ? copy.failed : entry.run_state === "cancelled" ? copy.stopped : copy.active}
+                {entry.cause ? ` (${entry.cause})` : ""}
+              </span>
+              <span className="cy-work-history-links">
+                <button
+                  type="button"
+                  className="cy-work-inline-btn"
+                  disabled={busy || isRunning}
+                  onClick={() => void perform(async () => {
+                    await workApi.replayRun(item.id, entry.seq, makeRequestId());
+                  }, chinese ? "已发起精准补跑" : "Replay started")}
+                >
+                  {copy.replayRun}
+                </button>
+                {entry.source_url && <a href={entry.source_url} onClick={(event) => {
+                  event.preventDefault();
+                  void desktopBridge.openExternal(entry.source_url!).catch((failure) => setError(displayError(failure)));
+                }}>{copy.openSource}</a>}
+              </span>
             </li>)}
           </ul>}
         </details>
@@ -429,25 +804,147 @@ export function WorkPanel({
           {error && <button type="button" className="cy-btn cy-btn-sm" onClick={() => setError("")}>{copy.dismiss}</button>}
         </div>}
         {feedback && <p className="cy-work-feedback" role="status">{feedback}</p>}
-        {(tab === "work" ? workLoading : memoryLoading) && <p role="status" className="cy-work-muted">{copy.loading}</p>}
+        {(tab === "work" ? workLoading : tab === "memory" ? memoryLoading : credLoading) && <p role="status" className="cy-work-muted">{copy.loading}</p>}
 
-        {tab === "work" && !editor && <div className="cy-work-actions cy-work-panel-actions">
-          {onPlanInChat && <button type="button" className="cy-btn cy-btn-primary cy-btn-sm" onClick={onPlanInChat}>
-            <IconChat size={14} />{copy.throughChat}
-          </button>}
-          <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={beginManualPlan}>
-            <IconPlus size={14} />{copy.manualCreate}
-          </button>
-        </div>}
+        {tab === "work" && !editor && <>
+          <div className="cy-work-actions cy-work-panel-actions">
+            {onPlanInChat && <button type="button" className="cy-btn cy-btn-primary cy-btn-sm" onClick={onPlanInChat}>
+              <IconChat size={14} />{copy.throughChat}
+            </button>}
+            <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={beginManualPlan}>
+              <IconPlus size={14} />{copy.manualCreate}
+            </button>
+            <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
+              onClick={() => setShowRecipes((v) => !v)}>
+              {showRecipes ? copy.recipesHide : copy.recipesTitle}
+            </button>
+            <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
+              onClick={() => setShowImChannels((v) => !v)}>
+              {copy.imChannelsTitle} ({imChannels.length})
+            </button>
+          </div>
+          {showRecipes && (
+            <section className="cy-work-recipes" aria-label={copy.recipesTitle}>
+              {WORK_RECIPES.map((recipe) => (
+                <article key={recipe.id} className="cy-work-recipe-card">
+                  <div className="cy-work-recipe-head">
+                    <strong>{chinese ? recipe.titleZh : recipe.titleEn}</strong>
+                    <span className="cy-work-mini-badge is-accent">
+                      {chinese ? recipe.tagZh : recipe.tagEn}
+                    </span>
+                  </div>
+                  <p className="cy-work-muted">{chinese ? recipe.summaryZh : recipe.summaryEn}</p>
+                  <button type="button" className="cy-btn cy-btn-sm" onClick={() => applyRecipe(recipe)}>
+                    {copy.useRecipe}
+                  </button>
+                </article>
+              ))}
+            </section>
+          )}
+          {showImChannels && (
+            <section className="cy-work-im-section" aria-label={copy.imChannelsTitle}>
+              <div className="cy-work-im-list">
+                {imChannels.length === 0 && <p className="cy-work-muted">{copy.imEmpty}</p>}
+                {imChannels.map((ch) => (
+                  <div key={ch.id} className="cy-work-im-row">
+                    <div>
+                      <strong>{ch.name}</strong>{" "}
+                      <span className="cy-work-mini-badge">{ch.kind}</span>
+                      {ch.has_secret && <span className="cy-work-mini-badge is-mint">HMAC</span>}
+                      <p className="cy-work-muted cy-mono">{ch.endpoint_url}</p>
+                    </div>
+                    <div className="cy-work-actions">
+                      <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
+                        onClick={() => void perform(async () => {
+                          await workApi.testImChannel(ch.id);
+                        }, chinese ? "测试消息已发送" : "Test card sent")}>
+                        {copy.imTest}
+                      </button>
+                      <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
+                        onClick={() => void perform(async () => {
+                          await workApi.deleteImChannel(ch.id);
+                          await refreshWorkExtras();
+                        })}>
+                        {copy.imDelete}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <form className="cy-work-im-form" onSubmit={(e) => {
+                e.preventDefault();
+                if (!imDraft.name.trim() || !imDraft.endpoint_url.trim()) return;
+                void perform(async () => {
+                  await workApi.createImChannel({
+                    kind: imDraft.kind,
+                    name: imDraft.name.trim(),
+                    endpoint_url: imDraft.endpoint_url.trim(),
+                    secret: imDraft.secret.trim() || null,
+                    notify_kinds: ["ask", "notice"],
+                  });
+                  setImDraft({ kind: "feishu", name: "", endpoint_url: "", secret: "" });
+                  await refreshWorkExtras();
+                }, copy.saved);
+              }}>
+                <Field label={copy.imKind}>
+                  <CustomSelect
+                    value={imDraft.kind}
+                    ariaLabel={copy.imKind}
+                    options={[
+                      { value: "feishu", label: chinese ? "飞书 (Feishu/Lark)" : "Feishu / Lark" },
+                      { value: "dingtalk", label: chinese ? "钉钉 (DingTalk)" : "DingTalk" },
+                      { value: "wecom", label: chinese ? "企业微信 (WeCom)" : "WeCom" },
+                      { value: "slack", label: "Slack" },
+                      { value: "discord", label: "Discord" },
+                      { value: "webhook", label: chinese ? "通用 Webhook" : "Generic Webhook" },
+                    ]}
+                    onChange={(val) => setImDraft((prev) => ({ ...prev, kind: val }))}
+                  />
+                </Field>
+                <Field label={copy.imName}>
+                  <input required maxLength={120} value={imDraft.name}
+                    onChange={(e) => setImDraft((prev) => ({ ...prev, name: e.target.value }))} />
+                </Field>
+                <Field label={copy.imEndpoint} wide>
+                  <input required type="url" placeholder="https://..." value={imDraft.endpoint_url}
+                    onChange={(e) => setImDraft((prev) => ({ ...prev, endpoint_url: e.target.value }))} />
+                </Field>
+                <Field label={copy.imSecret} wide>
+                  <input type="password" value={imDraft.secret}
+                    onChange={(e) => setImDraft((prev) => ({ ...prev, secret: e.target.value }))} />
+                </Field>
+                <div className="cy-work-actions is-wide">
+                  <button type="submit" className="cy-btn cy-btn-primary cy-btn-sm" disabled={busy}>
+                    <IconPlus size={13} />{copy.imAdd}
+                  </button>
+                </div>
+              </form>
+            </section>
+          )}
+        </>}
         {tab === "memory" && !editor && <div className="cy-work-actions cy-work-panel-actions">
           <button type="button" className="cy-btn cy-btn-primary cy-btn-sm" disabled={busy} onClick={addMemory}>
             <IconPlus size={14} />{copy.addMemory}
           </button>
         </div>}
+        {tab === "credentials" && !editor && <>
+          <div className="cy-work-cred-banner">
+            <IconShield size={14} />
+            <span>{copy.credBanner}</span>
+          </div>
+          <div className="cy-work-actions cy-work-panel-actions">
+            <button type="button" className="cy-btn cy-btn-primary cy-btn-sm" disabled={busy} onClick={addCredential}>
+              <IconPlus size={14} />{copy.addCredential}
+            </button>
+          </div>
+        </>}
 
         {editor && <form ref={editorRef} className="cy-work-editor" onSubmit={(e) => { e.preventDefault(); void saveEditor(); }}>
           <h2>{editor.type === "plan" ? (editor.item ? copy.editPlan : copy.plan)
-            : editor.type === "note" ? copy.noteTitle : editor.type === "skill" ? copy.skillTitle : copy.memory}</h2>
+            : editor.type === "note" ? copy.noteTitle
+              : editor.type === "skill" ? copy.skillTitle
+                : editor.type === "credential" ? (editor.id ? copy.editCredential : copy.addCredential)
+                  : copy.memory}</h2>
           {editor.type === "plan" && <>
             <Field label={copy.name}><input required maxLength={180} value={editor.plan.title}
               onChange={(e) => setEditor({ ...editor, plan: { ...editor.plan, title: e.target.value } })} /></Field>
@@ -471,6 +968,19 @@ export function WorkPanel({
               onChange={(e) => setEditor({ ...editor, plan: { ...editor.plan, deliverable: e.target.value } })} /></Field>
             <TriggerEditor value={editor.plan.trigger} copy={copy} chinese={chinese}
               change={(trigger) => setEditor({ ...editor, plan: { ...editor.plan, trigger } })} />
+            <label className="cy-work-clear-secret is-wide">
+              <input
+                type="checkbox"
+                checked={editor.plan.silent_when_idle !== false}
+                onChange={(e) =>
+                  setEditor({
+                    ...editor,
+                    plan: { ...editor.plan, silent_when_idle: e.target.checked },
+                  })
+                }
+              />
+              <span>{copy.silentWhenIdle}</span>
+            </label>
             <Field label={copy.model}><CustomSelect value={editor.plan.model_id || ""}
               ariaLabel={copy.model}
               options={[
@@ -485,6 +995,40 @@ export function WorkPanel({
                 ...(models.find((model) => model.id === editor.plan.model_id)?.spec.efforts.map((effort) => ({ value: effort, label: effort })) ?? []),
               ]}
               onChange={(val) => setEditor({ ...editor, plan: { ...editor.plan, effort: val || null } })} /></Field>}
+            <fieldset className="cy-work-days cy-work-cred-picker is-wide">
+              <legend>{copy.boundCredentials}</legend>
+              <p className="cy-work-muted is-wide">{copy.boundCredentialsHint}</p>
+              {credentials.length > 0 && (
+                <div className="cy-work-cred-picker-list">
+                  {credentials.map((cred) => {
+                    const selectedKeys = editor.plan.credential_keys || [];
+                    const checked = selectedKeys.includes(cred.cred_key);
+                    return (
+                      <label key={cred.id} title={cred.label}>
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                              ? Array.from(new Set([...selectedKeys, cred.cred_key]))
+                              : selectedKeys.filter((k) => k !== cred.cred_key);
+                            setEditor({ ...editor, plan: { ...editor.plan, credential_keys: next } });
+                          }}
+                        />
+                        <IconKey size={11} />
+                        <span className="cy-mono">{cred.cred_key}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
+              <input
+                type="text"
+                placeholder={copy.extraCredKeysPlaceholder}
+                value={editor.extraKeysText}
+                onChange={(e) => setEditor({ ...editor, extraKeysText: e.target.value })}
+              />
+            </fieldset>
           </>}
           {editor.type === "note" && <>
             <p className="cy-work-muted is-wide">{editor.item.plan.title} · {copy.noteHint}</p>
@@ -561,6 +1105,122 @@ export function WorkPanel({
                 } })} />
             </Field>
           </>}
+          {editor.type === "credential" && <>
+            <Field label={copy.credKey}>
+              <input
+                required
+                maxLength={80}
+                pattern="[a-zA-Z0-9._-]+"
+                placeholder={copy.credKeyPlaceholder}
+                value={editor.draft.key}
+                onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, key: e.target.value } })}
+              />
+            </Field>
+            <Field label={copy.credKind}>
+              <CustomSelect
+                value={editor.draft.kind}
+                ariaLabel={copy.credKind}
+                options={(["login", "api_token", "cookie", "env", "other"] as CredentialKind[]).map((kind) => ({
+                  value: kind,
+                  label: credKindLabel(kind),
+                }))}
+                onChange={(val) => setEditor({ ...editor, draft: { ...editor.draft, kind: val as CredentialKind } })}
+              />
+            </Field>
+            <Field label={copy.credLabel}>
+              <input
+                maxLength={160}
+                placeholder={copy.credLabelPlaceholder}
+                value={editor.draft.label}
+                onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, label: e.target.value } })}
+              />
+            </Field>
+            <Field label={copy.project}>
+              <CustomSelect
+                value={editor.draft.scope_chat_id ? "@chat" : editor.draft.project_id || ""}
+                ariaLabel={copy.project}
+                options={[
+                  ...(!memoryChat || (!editor.draft.project_id && !editor.draft.scope_chat_id)
+                    ? [{ value: "", label: copy.allProjects }] : []),
+                  ...(memoryChat || editor.draft.scope_chat_id ? [{ value: "@chat", label: copy.thisChat }] : []),
+                  ...projects.filter((project) => !memoryChat || project.id === memoryChat.project_id)
+                    .map((project) => ({ value: project.id, label: project.title })),
+                ]}
+                onChange={(val) => setEditor({
+                  ...editor,
+                  draft: {
+                    ...editor.draft,
+                    project_id: val === "@chat" ? memoryChat?.project_id || null : val || null,
+                    scope_chat_id: val === "@chat" ? memoryChatId || null : null,
+                  },
+                })}
+              />
+            </Field>
+            <Field label={copy.credUrl} wide>
+              <input
+                type="text"
+                maxLength={512}
+                placeholder="https://..."
+                value={editor.draft.service_url}
+                onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, service_url: e.target.value } })}
+              />
+            </Field>
+            <Field label={copy.credUsername}>
+              <input
+                type="text"
+                maxLength={256}
+                autoComplete="off"
+                value={editor.draft.username}
+                onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, username: e.target.value } })}
+              />
+            </Field>
+            <Field label={copy.credSecret}>
+              <div className="cy-work-secret-input">
+                <input
+                  type={showSecretInput ? "text" : "password"}
+                  autoComplete="new-password"
+                  disabled={editor.draft.clear_secret}
+                  placeholder={editor.id && editor.draft.has_existing_secret ? copy.credSecretKeepPlaceholder : copy.credSecretPlaceholder}
+                  value={editor.draft.secret}
+                  onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, secret: e.target.value } })}
+                />
+                <button
+                  type="button"
+                  className="cy-icon-btn"
+                  aria-label={showSecretInput ? "Hide secret" : "Show secret"}
+                  onClick={() => setShowSecretInput((v) => !v)}
+                >
+                  {showSecretInput ? <IconEyeOff size={14} /> : <IconEye size={14} />}
+                </button>
+              </div>
+            </Field>
+            {editor.id && editor.draft.has_existing_secret && (
+              <label className="cy-work-clear-secret is-wide">
+                <input
+                  type="checkbox"
+                  checked={editor.draft.clear_secret}
+                  onChange={(e) => setEditor({
+                    ...editor,
+                    draft: {
+                      ...editor.draft,
+                      clear_secret: e.target.checked,
+                      ...(e.target.checked ? { secret: "" } : {}),
+                    },
+                  })}
+                />
+                <span>{copy.credClearSecret}</span>
+              </label>
+            )}
+            <Field label={copy.credNotes} wide>
+              <textarea
+                rows={2}
+                maxLength={1200}
+                placeholder={copy.credNotesPlaceholder}
+                value={editor.draft.notes}
+                onChange={(e) => setEditor({ ...editor, draft: { ...editor.draft, notes: e.target.value } })}
+              />
+            </Field>
+          </>}
           <div className="cy-work-actions is-wide">
             <button type="submit" className="cy-btn cy-btn-primary" disabled={busy || (editor.type === "plan" &&
               editor.plan.trigger.kind === "calendar" && editor.plan.trigger.days.length === 0)}>
@@ -580,16 +1240,38 @@ export function WorkPanel({
                 <h2>{copy[group]}</h2>
                 {group === "waiting" && approvals.filter((approval) => approval.state === "pending").map((approval) =>
                   <article className="cy-work-card cy-work-approval" key={approval.id}>
-                    <h3>{approval.detail?.kind === "question" ? copy.pendingQuestion : copy.pendingApproval}</h3>
+                    <h3>{approval.detail?.title || (approval.detail?.kind === "question" ? copy.pendingQuestion : copy.pendingApproval)}</h3>
                     <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(approval.chat_id)}>{copy.open}</button>
                   </article>)}
+                {group === "waiting" && notices.map((notice) =>
+                  <article className="cy-work-card cy-work-notice" key={notice.id}>
+                    <header>
+                      <h3>{notice.title}</h3>
+                      <span className="cy-work-mini-badge is-accent">{notice.kind}</span>
+                    </header>
+                    <p className="cy-work-result">{notice.text}</p>
+                    <div className="cy-work-actions">
+                      {notice.chat_id && (
+                        <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(notice.chat_id!)}>
+                          {copy.open}
+                        </button>
+                      )}
+                      <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
+                        onClick={() => void perform(async () => {
+                          await workApi.ackNotice(notice.id);
+                          await refreshWorkExtras();
+                        })}>
+                        {copy.ackNotice}
+                      </button>
+                    </div>
+                  </article>)}
                 {grouped[group].map(card)}
-                {grouped[group].length === 0 && !(group === "waiting" && approvals.some((a) => a.state === "pending"))
+                {grouped[group].length === 0 && !(group === "waiting" && (approvals.some((a) => a.state === "pending") || notices.length > 0))
                   && <p className="cy-work-empty">{copy.empty}</p>}
               </section>
             ))}
           </div>
-        ) : <div className="cy-work-memory-list">
+        ) : tab === "memory" ? <div className="cy-work-memory-list">
           {memories.length === 0 && <p className="cy-work-empty">{copy.empty}</p>}
           {memories.map((memory) => {
             const scopeTone = memory.responsibility_id
@@ -633,6 +1315,76 @@ export function WorkPanel({
                 <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
                   if (window.confirm(copy.confirmForget)) void perform(async () => { await workApi.forget(memory.id); });
                 }}>{copy.removeMemory}</button>
+              </div>
+            </article>;
+          })}
+        </div> : <div className="cy-work-memory-list">
+          {credentials.length === 0 && <p className="cy-work-empty">{copy.empty}</p>}
+          {credentials.map((cred) => {
+            const scopeTone = cred.scope_chat_id
+              ? "chat"
+              : cred.project_id
+                ? "project"
+                : "global";
+            const scopeLabel = cred.scope_chat_id
+              ? chats.find((chat) => chat.id === cred.scope_chat_id)?.title || copy.thisChat
+              : projectTitle(cred.project_id);
+            return <article key={cred.id} className="cy-work-card is-credential">
+              <header className="cy-work-memory-head">
+                <div className="cy-work-cred-title">
+                  <h3>{cred.label}</h3>
+                  <span className="cy-work-cred-chip cy-mono">
+                    <IconKey size={11} />
+                    <span>{cred.cred_key}</span>
+                  </span>
+                </div>
+                <div className="cy-work-cred-badges">
+                  <span className="cy-work-scope-pill" data-scope={scopeTone} title={scopeLabel}>
+                    {scopeLabel}
+                  </span>
+                  <span className="cy-work-expiry-pill">{credKindLabel(cred.kind)}</span>
+                </div>
+              </header>
+              <div className="cy-work-cred-fields">
+                {cred.service_url && (
+                  <p className="cy-work-muted cy-work-cred-line">
+                    <span>{copy.credUrl} · </span>
+                    <span className="cy-mono">{cred.service_url}</span>
+                  </p>
+                )}
+                {cred.username && (
+                  <p className="cy-work-muted cy-work-cred-line">
+                    <span>{copy.credUsername} · </span>
+                    <span className="cy-mono">{cred.username}</span>
+                  </p>
+                )}
+                <p className="cy-work-cred-secret-row">
+                  <span className={cred.has_secret ? "cy-work-cred-secret-badge is-protected" : "cy-work-cred-secret-badge"}>
+                    <IconShield size={11} />
+                    <span>{cred.has_secret ? `${copy.credEncrypted} · ••••••••` : copy.credNoSecret}</span>
+                  </span>
+                </p>
+                {cred.notes && <p className="cy-work-result">{cred.notes}</p>}
+              </div>
+              <p className="cy-work-muted cy-work-memory-meta">
+                <span>{copy.source} · {cred.source}</span>
+                {cred.last_used_at && (
+                  <span className="cy-work-expiry-pill">
+                    {copy.credLastUsed} {clock.format(cred.last_used_at)}
+                  </span>
+                )}
+              </p>
+              <div className="cy-work-actions">
+                {cred.source_chat_id && <button type="button" className="cy-btn cy-btn-sm"
+                  onClick={() => onOpenChat(cred.source_chat_id!)}>{copy.sourceConversation}</button>}
+                <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => editCredential(cred)}>
+                  {copy.edit}
+                </button>
+                <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
+                  if (window.confirm(copy.confirmDeleteCred)) {
+                    void perform(async () => { await workApi.deleteCredential(cred.id); });
+                  }
+                }}>{copy.credRemove}</button>
               </div>
             </article>;
           })}

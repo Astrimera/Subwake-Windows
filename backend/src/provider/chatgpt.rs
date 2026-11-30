@@ -60,11 +60,11 @@ fn loopback_override(env_name: &str) -> Option<String> {
 }
 
 pub fn issuer_base() -> String {
-    loopback_override("CODEY_TEST_CHATGPT_ISSUER").unwrap_or_else(|| DEFAULT_ISSUER.to_owned())
+    loopback_override("SUBWAKE_TEST_CHATGPT_ISSUER").unwrap_or_else(|| DEFAULT_ISSUER.to_owned())
 }
 
 pub fn api_base() -> String {
-    loopback_override("CODEY_TEST_CHATGPT_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.to_owned())
+    loopback_override("SUBWAKE_TEST_CHATGPT_API_BASE").unwrap_or_else(|| DEFAULT_API_BASE.to_owned())
 }
 
 pub fn codex_responses_base() -> String {
@@ -108,6 +108,7 @@ pub struct ChatgptAccountSummary {
     pub source: String,
     pub expires_at: i64,
     pub updated_at: i64,
+    pub is_active: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -360,7 +361,7 @@ impl Broker {
 }
 
 async fn bind_callback_listener() -> Result<TcpListener> {
-    if let Ok(raw) = std::env::var("CODEY_TEST_CHATGPT_CALLBACK_PORT")
+    if let Ok(raw) = std::env::var("SUBWAKE_TEST_CHATGPT_CALLBACK_PORT")
         && let Ok(port) = raw.trim().parse::<u16>()
     {
         return TcpListener::bind(("127.0.0.1", port))
@@ -745,7 +746,7 @@ fn parse_codex_auth_file(path: &Path) -> Result<StoredTokens> {
     let issuer = non_empty_str(provenance.and_then(|p| p.get("issuer")))
         .filter(|s| {
             s.eq_ignore_ascii_case(DEFAULT_ISSUER)
-                || loopback_override("CODEY_TEST_CHATGPT_ISSUER").as_deref() == Some(s.as_str())
+                || loopback_override("SUBWAKE_TEST_CHATGPT_ISSUER").as_deref() == Some(s.as_str())
         })
         .unwrap_or_else(issuer_base);
     let client_id = non_empty_str(provenance.and_then(|p| p.get("client_id")))
@@ -1130,21 +1131,43 @@ type AccountRow = (
     Option<String>,
     Option<i64>,
     i64,
+    bool,
 );
 
 impl Store {
     async fn load_chatgpt_row(&self) -> Result<Option<AccountRow>> {
         let row: Option<AccountRow> = sqlx::query_as(
-            "SELECT id,account_id,email,plan_type,user_id,source,tokens,expires_at,quota,quota_updated_at,updated_at
-             FROM chatgpt_accounts ORDER BY updated_at DESC LIMIT 1",
+            "SELECT id,account_id,email,plan_type,user_id,source,tokens,expires_at,quota,quota_updated_at,updated_at,is_active
+             FROM chatgpt_accounts ORDER BY is_active DESC, updated_at DESC, id DESC LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
     }
 
+    async fn load_chatgpt_row_by_id(&self, row_id: &str) -> Result<Option<AccountRow>> {
+        let row: Option<AccountRow> = sqlx::query_as(
+            "SELECT id,account_id,email,plan_type,user_id,source,tokens,expires_at,quota,quota_updated_at,updated_at,is_active
+             FROM chatgpt_accounts WHERE id=?",
+        )
+        .bind(row_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    async fn load_all_chatgpt_rows(&self) -> Result<Vec<AccountRow>> {
+        let rows: Vec<AccountRow> = sqlx::query_as(
+            "SELECT id,account_id,email,plan_type,user_id,source,tokens,expires_at,quota,quota_updated_at,updated_at,is_active
+             FROM chatgpt_accounts ORDER BY is_active DESC, updated_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn chatgpt_status(&self, broker: &Broker) -> Result<Value> {
-        let row = self.load_chatgpt_row().await?;
+        let rows = self.load_all_chatgpt_rows().await?;
         let pending_expires_at = broker.pending_expires_at().await;
         let (codex_import_available, codex_auth_path) = probe_codex_auth_available();
         let model_count: i64 = sqlx::query_scalar(
@@ -1153,38 +1176,64 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
 
-        if let Some((
-            row_id,
-            account_id,
-            email,
-            plan_type,
-            _user_id,
-            source,
-            _tokens,
-            expires_at,
-            quota_json,
-            _quota_updated_at,
-            updated_at,
-        )) = row
-        {
-            let quota: Option<ChatgptQuota> = quota_json
-                .as_deref()
-                .and_then(|raw| serde_json::from_str(raw).ok());
-            let account = ChatgptAccountSummary {
-                id: row_id,
-                account_id,
-                email,
-                plan_type,
-                source,
-                expires_at,
-                updated_at,
-            };
+        if !rows.is_empty() {
+            let mut accounts_json = Vec::with_capacity(rows.len());
+            let mut active_account = None;
+            let mut active_quota = None;
+            for (idx, row) in rows.into_iter().enumerate() {
+                let (
+                    row_id,
+                    account_id,
+                    email,
+                    plan_type,
+                    _user_id,
+                    source,
+                    _tokens,
+                    expires_at,
+                    quota_json,
+                    _quota_updated_at,
+                    updated_at,
+                    row_is_active,
+                ) = row;
+                let is_active = idx == 0 || row_is_active;
+                let quota: Option<ChatgptQuota> = quota_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str(raw).ok());
+                let summary = ChatgptAccountSummary {
+                    id: row_id,
+                    account_id,
+                    email,
+                    plan_type,
+                    source,
+                    expires_at,
+                    updated_at,
+                    is_active: idx == 0,
+                };
+                if idx == 0 {
+                    active_account = Some(summary.clone());
+                    active_quota = quota.clone();
+                }
+                accounts_json.push(json!({
+                    "id": summary.id,
+                    "account_id": summary.account_id,
+                    "email": summary.email,
+                    "plan_type": summary.plan_type,
+                    "source": summary.source,
+                    "expires_at": summary.expires_at,
+                    "updated_at": summary.updated_at,
+                    "is_active": is_active && idx == 0,
+                    "quota": quota,
+                }));
+            }
+            let active_id = active_account.as_ref().map(|a| a.id.clone());
             Ok(json!({
                 "connected": true,
                 "status": "connected",
-                "account": account,
+                "account": active_account,
+                "active_account_id": active_id,
+                "accounts": accounts_json,
                 "pending_login": pending_expires_at.map(|exp| json!({"expires_at": exp})),
-                "quota": quota,
+                "quota": active_quota,
                 "codex_import_available": codex_import_available,
                 "codex_auth_path": codex_auth_path,
                 "model_count": model_count,
@@ -1199,6 +1248,8 @@ impl Store {
                 "connected": false,
                 "status": status,
                 "account": null,
+                "active_account_id": null,
+                "accounts": [],
                 "pending_login": pending_expires_at.map(|exp| json!({"expires_at": exp})),
                 "quota": null,
                 "codex_import_available": codex_import_available,
@@ -1208,18 +1259,19 @@ impl Store {
         }
     }
 
-    pub async fn save_chatgpt_tokens(
+    async fn save_chatgpt_tokens_inner(
         &self,
         tokens: StoredTokens,
         source: &str,
-    ) -> Result<ChatgptAccountSummary> {
+    ) -> Result<(ChatgptAccountSummary, bool, usize)> {
         let encrypted = secret::protect(&serde_json::to_string(&tokens)?)?;
         let ts = now();
         let mut tx = self.write().await?;
-        let prior_account: Option<String> =
-            sqlx::query_scalar("SELECT account_id FROM chatgpt_accounts LIMIT 1")
-                .fetch_optional(&mut *tx)
-                .await?;
+        let prior_account: Option<String> = sqlx::query_scalar(
+            "SELECT account_id FROM chatgpt_accounts ORDER BY is_active DESC, updated_at DESC, id DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
         if prior_account.as_deref() != Some(&tokens.account_id) {
             sqlx::query(
                 "UPDATE models SET key_epoch=? WHERE json_extract(spec,'$.auth')='chatgpt'",
@@ -1228,15 +1280,39 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         }
-        // A new login gets its own generation, even when reconnecting the same account.
-        let row_id = id();
-        sqlx::query("DELETE FROM chatgpt_accounts")
+        // Upsert by account identity so additional ChatGPT accounts coexist instead of wiping prior ones.
+        let existing_rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, email FROM chatgpt_accounts WHERE account_id=?")
+                .bind(&tokens.account_id)
+                .fetch_all(&mut *tx)
+                .await?;
+        let matching_ids: Vec<String> = existing_rows
+            .into_iter()
+            .filter(|(_, existing_email)| match (existing_email.as_deref(), tokens.email.as_deref()) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                (None, None) => true,
+                _ => tokens.account_id != "default",
+            })
+            .map(|(rid, _)| rid)
+            .collect();
+        let updated_existing = !matching_ids.is_empty();
+        for old_id in &matching_ids {
+            sqlx::query("DELETE FROM chatgpt_accounts WHERE id=?")
+                .bind(old_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        sqlx::query("UPDATE chatgpt_accounts SET is_active=0")
             .execute(&mut *tx)
             .await?;
+
+        // A new login/import gets its own generation row_id, even when refreshing the same account.
+        let row_id = id();
         sqlx::query(
             "INSERT INTO chatgpt_accounts
-            (id,account_id,email,plan_type,user_id,source,tokens,expires_at,created_at,updated_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (id,account_id,email,plan_type,user_id,source,tokens,expires_at,created_at,updated_at,is_active)
+            VALUES(?,?,?,?,?,?,?,?,?,?,1)",
         )
         .bind(&row_id)
         .bind(&tokens.account_id)
@@ -1251,29 +1327,49 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
+        let total_accounts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chatgpt_accounts")
+            .fetch_one(&mut *tx)
+            .await?;
+
         emit(
             &mut tx,
             "auth.chatgpt_changed",
             json!({
                 "status": "connected",
+                "active_account_id": row_id,
                 "account_id": tokens.account_id,
                 "email": tokens.email,
                 "plan_type": tokens.plan_type,
                 "source": source,
+                "account_count": total_accounts,
             }),
         )
         .await?;
         self.commit(tx).await?;
 
-        Ok(ChatgptAccountSummary {
-            id: row_id,
-            account_id: tokens.account_id,
-            email: tokens.email,
-            plan_type: tokens.plan_type,
-            source: source.to_owned(),
-            expires_at: tokens.expires_at,
-            updated_at: ts,
-        })
+        Ok((
+            ChatgptAccountSummary {
+                id: row_id,
+                account_id: tokens.account_id,
+                email: tokens.email,
+                plan_type: tokens.plan_type,
+                source: source.to_owned(),
+                expires_at: tokens.expires_at,
+                updated_at: ts,
+                is_active: true,
+            },
+            updated_existing,
+            total_accounts as usize,
+        ))
+    }
+
+    pub async fn save_chatgpt_tokens(
+        &self,
+        tokens: StoredTokens,
+        source: &str,
+    ) -> Result<ChatgptAccountSummary> {
+        let (summary, _, _) = self.save_chatgpt_tokens_inner(tokens, source).await?;
+        Ok(summary)
     }
 
     pub async fn chatgpt_access_token(
@@ -1281,15 +1377,108 @@ impl Store {
         client: &Client,
         rejected: Option<&ChatgptAccess>,
     ) -> Result<ChatgptAccess> {
-        let lock = self.oauth_lock("chatgpt").await;
+        self.chatgpt_access_token_for(client, None, rejected).await
+    }
+
+    /// Switches active ChatGPT account to another connected account when the current account
+    /// hits HTTP 429 rate-limit / quota exhaustion. Returns `Ok(Some(summary))` if switched.
+    pub async fn try_failover_chatgpt_account(
+        &self,
+        failed_row_id: &str,
+    ) -> Result<Option<ChatgptAccountSummary>> {
+        let mut tx = self.write().await?;
+        let candidate: Option<AccountRow> = sqlx::query_as(
+            "SELECT id,account_id,email,plan_type,user_id,source,tokens,expires_at,quota,quota_updated_at,updated_at,is_active
+             FROM chatgpt_accounts
+             WHERE id <> ?
+             ORDER BY COALESCE(json_extract(quota, '$.limit_reached'), 0) ASC, updated_at DESC, id DESC
+             LIMIT 1",
+        )
+        .bind(failed_row_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((
+            row_id,
+            account_id,
+            email,
+            plan_type,
+            _user_id,
+            source,
+            _tokens,
+            expires_at,
+            _quota,
+            _quota_updated_at,
+            _updated_at,
+            _is_active,
+        )) = candidate
+        else {
+            return Ok(None);
+        };
+        let ts = now();
+        sqlx::query("UPDATE chatgpt_accounts SET is_active=0")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE chatgpt_accounts SET is_active=1, updated_at=? WHERE id=?")
+            .bind(ts)
+            .bind(&row_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE models SET key_epoch=? WHERE json_extract(spec,'$.auth')='chatgpt'")
+            .bind(id())
+            .execute(&mut *tx)
+            .await?;
+        emit(
+            &mut tx,
+            "auth.chatgpt_changed",
+            json!({
+                "status": "connected",
+                "active_account_id": row_id,
+                "account_id": account_id,
+                "email": email,
+                "plan_type": plan_type,
+                "failover_from": failed_row_id,
+            }),
+        )
+        .await?;
+        self.commit(tx).await?;
+        Ok(Some(ChatgptAccountSummary {
+            id: row_id,
+            account_id,
+            email,
+            plan_type,
+            source,
+            expires_at,
+            updated_at: ts,
+            is_active: true,
+        }))
+    }
+
+    async fn chatgpt_access_token_for(
+        &self,
+        client: &Client,
+        target_row_id: Option<&str>,
+        rejected: Option<&ChatgptAccess>,
+    ) -> Result<ChatgptAccess> {
+        let lock_key = target_row_id
+            .map(|rid| format!("chatgpt:{rid}"))
+            .unwrap_or_else(|| "chatgpt".to_owned());
+        let lock = self.oauth_lock(&lock_key).await;
         let _serial = lock.lock().await;
 
-        let Some((row_id, _account_id, _email, _plan, _uid, _source, blob, _exp, _q, _qu, _upd)) =
-            self.load_chatgpt_row().await?
+        let loaded = match target_row_id {
+            Some(rid) => self.load_chatgpt_row_by_id(rid).await?,
+            None => self.load_chatgpt_row().await?,
+        };
+        let Some((row_id, _account_id, _email, _plan, _uid, _source, blob, _exp, _q, _qu, _upd, _act)) =
+            loaded
         else {
-            return Err(Fault::invalid(
-                "ChatGPT subscription is not connected; sign in or import from Codex first",
-            ));
+            return Err(if target_row_id.is_some() {
+                Fault::missing("ChatGPT account")
+            } else {
+                Fault::invalid(
+                    "ChatGPT subscription is not connected; sign in or import from Codex first",
+                )
+            });
         };
 
         if rejected.is_some_and(|prior| prior.row_id != row_id) {
@@ -1424,12 +1613,13 @@ impl Store {
         let tokens = tokio::task::spawn_blocking(move || parse_codex_auth_file(&path_for_read))
             .await
             .map_err(Fault::internal)??;
-        let account = {
+        let (account, updated_existing, account_count) = {
             let mut slot = broker.pending.lock().await;
             if let Some(active) = slot.take() {
                 active.cancel.cancel();
             }
-            self.save_chatgpt_tokens(tokens, "codex_import").await?
+            self.save_chatgpt_tokens_inner(tokens, "codex_import")
+                .await?
         };
 
         let models_synced = if sync_models {
@@ -1454,10 +1644,141 @@ impl Store {
 
         Ok(json!({
             "account": account,
+            "updated_existing": updated_existing,
+            "account_count": account_count,
             "source_path": target_path.to_string_lossy(),
             "models_synced": models_synced,
             "quota": quota,
         }))
+    }
+
+    pub async fn activate_chatgpt_account(
+        &self,
+        client: &Client,
+        row_id: &str,
+    ) -> Result<Value> {
+        let mut tx = self.write().await?;
+        let target: Option<(String, Option<String>, bool)> = sqlx::query_as(
+            "SELECT account_id, email, is_active FROM chatgpt_accounts WHERE id=?",
+        )
+        .bind(row_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((account_id, email, was_active)) = target else {
+            return Err(Fault::missing("ChatGPT account"));
+        };
+        let ts = now();
+        sqlx::query(
+            "UPDATE chatgpt_accounts
+             SET is_active = CASE WHEN id=? THEN 1 ELSE 0 END,
+                 updated_at = CASE WHEN id=? THEN ? ELSE updated_at END",
+        )
+        .bind(row_id)
+        .bind(row_id)
+        .bind(ts)
+        .execute(&mut *tx)
+        .await?;
+        if !was_active {
+            sqlx::query(
+                "UPDATE models SET key_epoch=? WHERE json_extract(spec,'$.auth')='chatgpt'",
+            )
+            .bind(id())
+            .execute(&mut *tx)
+            .await?;
+        }
+        emit(
+            &mut tx,
+            "auth.chatgpt_changed",
+            json!({
+                "status": "connected",
+                "active_account_id": row_id,
+                "account_id": account_id,
+                "email": email,
+            }),
+        )
+        .await?;
+        self.commit(tx).await?;
+
+        let models_synced = self
+            .sync_chatgpt_models(client)
+            .await
+            .ok()
+            .and_then(|res| res["synced_count"].as_u64())
+            .unwrap_or(0);
+        let quota = self.refresh_chatgpt_quota_for(client, Some(row_id)).await.ok();
+
+        Ok(json!({
+            "ok": true,
+            "active_account_id": row_id,
+            "account_id": account_id,
+            "email": email,
+            "models_synced": models_synced,
+            "quota": quota,
+        }))
+    }
+
+    pub async fn remove_chatgpt_account(&self, row_id: &str) -> Result<Value> {
+        let mut tx = self.write().await?;
+        let target: Option<bool> =
+            sqlx::query_scalar("SELECT is_active FROM chatgpt_accounts WHERE id=?")
+                .bind(row_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(was_active) = target else {
+            return Err(Fault::missing("ChatGPT account"));
+        };
+        sqlx::query("DELETE FROM chatgpt_accounts WHERE id=?")
+            .bind(row_id)
+            .execute(&mut *tx)
+            .await?;
+
+        let next_active: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM chatgpt_accounts ORDER BY is_active DESC, updated_at DESC, id DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(next_id) = next_active {
+            sqlx::query(
+                "UPDATE chatgpt_accounts SET is_active = CASE WHEN id=? THEN 1 ELSE 0 END",
+            )
+            .bind(&next_id)
+            .execute(&mut *tx)
+            .await?;
+            if was_active {
+                sqlx::query(
+                    "UPDATE models SET key_epoch=? WHERE json_extract(spec,'$.auth')='chatgpt'",
+                )
+                .bind(id())
+                .execute(&mut *tx)
+                .await?;
+            }
+            emit(
+                &mut tx,
+                "auth.chatgpt_changed",
+                json!({"status":"connected","active_account_id":next_id}),
+            )
+            .await?;
+            self.commit(tx).await?;
+            Ok(json!({"ok":true,"connected":true,"active_account_id":next_id}))
+        } else {
+            let chatgpt_model_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT id FROM models WHERE json_extract(spec,'$.auth')='chatgpt'",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+            for mid in chatgpt_model_ids {
+                delete_model_record(&mut tx, &mid).await?;
+            }
+            emit(
+                &mut tx,
+                "auth.chatgpt_changed",
+                json!({"status":"disconnected"}),
+            )
+            .await?;
+            self.commit(tx).await?;
+            Ok(json!({"ok":true,"connected":false,"active_account_id":null}))
+        }
     }
 
     pub async fn sync_chatgpt_models(&self, client: &Client) -> Result<Value> {
@@ -1599,8 +1920,18 @@ impl Store {
     }
 
     pub async fn refresh_chatgpt_quota(&self, client: &Client) -> Result<ChatgptQuota> {
+        self.refresh_chatgpt_quota_for(client, None).await
+    }
+
+    pub async fn refresh_chatgpt_quota_for(
+        &self,
+        client: &Client,
+        target_row_id: Option<&str>,
+    ) -> Result<ChatgptQuota> {
         let usage_url = format!("{}/wham/usage", api_base().trim_end_matches('/'));
-        let mut access = self.chatgpt_access_token(client, None).await?;
+        let mut access = self
+            .chatgpt_access_token_for(client, target_row_id, None)
+            .await?;
         let mut response = apply_chatgpt_headers(
             client.get(&usage_url).timeout(Duration::from_secs(20)),
             &access,
@@ -1611,7 +1942,9 @@ impl Store {
         .map_err(|_| Fault::upstream("ChatGPT usage endpoint is unreachable"))?;
 
         if response.status().as_u16() == 401 {
-            access = self.chatgpt_access_token(client, Some(&access)).await?;
+            access = self
+                .chatgpt_access_token_for(client, target_row_id, Some(&access))
+                .await?;
             response = apply_chatgpt_headers(
                 client.get(&usage_url).timeout(Duration::from_secs(20)),
                 &access,

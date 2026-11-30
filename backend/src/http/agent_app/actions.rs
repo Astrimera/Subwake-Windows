@@ -274,7 +274,7 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "run.cancel",
                 "POST",
                 "runs/{id}/cancel",
-                "Cancel another CodeY run."
+                "Cancel another Subwake run."
             ),
             a!(
                 "run.model",
@@ -358,7 +358,7 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "memory.remove",
                 "DELETE",
                 "work-memories/{id}",
-                "Remove the specified memory from CodeY."
+                "Remove the specified memory from Subwake."
             ),
         ],
     ),

@@ -19,14 +19,12 @@ import {
   getTaskPrecisionMeta,
 } from "../../lib/intensity";
 import { cn } from "../../lib/format";
+import { IntensitySliders } from "../IntensitySliders";
 import {
   IconCheck,
-  IconCpu,
-  IconGauge,
   IconRefresh,
   IconSave,
   IconSliders,
-  IconSparkles,
 } from "../Icons";
 
 export interface IntensitySettingsSectionProps {
@@ -100,7 +98,7 @@ export function IntensitySettingsSection({
   }, []);
 
   useEffect(() => {
-    if (intensitySettings && intensitySettings.revision >= settings.revision) {
+    if (intensitySettings && intensitySettings.revision > settings.revision) {
       syncFromSettings(intensitySettings);
     }
   }, [intensitySettings, settings.revision, syncFromSettings]);
@@ -336,10 +334,6 @@ export function IntensitySettingsSection({
             <h2 className="cy-page-card-title">{t("intensity.studio.defaultsTitle")}</h2>
             <p className="cy-page-card-desc">{t("intensity.studio.defaultsDesc")}</p>
           </div>
-          <span className="cy-pill" data-tone="active">
-            <IconSparkles size={11} />
-            {t("intensity.promptDrivenBadge")}
-          </span>
         </div>
 
         {/* Quick Presets */}
@@ -365,96 +359,19 @@ export function IntensitySettingsSection({
           })}
         </div>
 
-        {/* Two independent 7-tier ladders */}
-        <div className="cy-intensity-studio-ladders">
-          <div className="cy-intensity-ladder">
-            <div className="cy-intensity-ladder-head">
-              <span className="cy-intensity-ladder-title">
-                <IconCpu size={14} />
-                {t("intensity.modelSection")}
-              </span>
-              <span className="cy-intensity-ladder-hint">{t("intensity.modelScaleHint")}</span>
-            </div>
-            <div className="cy-intensity-ladder-list" role="radiogroup" aria-label={t("intensity.modelSection")}>
-              {MODEL_INTENSITY_LEVELS.map((lvl) => {
-                const selected = draftModel === lvl.value;
-                return (
-                  <button
-                    key={lvl.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={cn("cy-intensity-ladder-item", selected && "is-selected")}
-                    onClick={() => {
-                      setDraftModel(lvl.value);
-                      setDefaultsSaved(false);
-                    }}
-                  >
-                    <div className="cy-intensity-ladder-item-top">
-                      <span className="cy-intensity-ladder-name">
-                        <span className="cy-intensity-tier-num cy-tabular">{lvl.level}</span>
-                        {t(lvl.labelKey)}
-                      </span>
-                      <span className="cy-intensity-bars cy-intensity-bars-7 is-model" aria-hidden="true">
-                        {Array.from({ length: 7 }, (_, i) => (
-                          <span
-                            key={i}
-                            className={cn("cy-intensity-bar", i < lvl.level && "is-filled")}
-                          />
-                        ))}
-                      </span>
-                    </div>
-                    <span className="cy-intensity-ladder-desc">{t(lvl.descKey)}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="cy-intensity-ladder">
-            <div className="cy-intensity-ladder-head">
-              <span className="cy-intensity-ladder-title">
-                <IconGauge size={14} />
-                {t("intensity.precisionSection")}
-              </span>
-              <span className="cy-intensity-ladder-hint">{t("intensity.precisionScaleHint")}</span>
-            </div>
-            <div className="cy-intensity-ladder-list" role="radiogroup" aria-label={t("intensity.precisionSection")}>
-              {TASK_PRECISION_LEVELS.map((lvl) => {
-                const selected = draftPrecision === lvl.value;
-                return (
-                  <button
-                    key={lvl.value}
-                    type="button"
-                    role="radio"
-                    aria-checked={selected}
-                    className={cn("cy-intensity-ladder-item", selected && "is-selected")}
-                    onClick={() => {
-                      setDraftPrecision(lvl.value);
-                      setDefaultsSaved(false);
-                    }}
-                  >
-                    <div className="cy-intensity-ladder-item-top">
-                      <span className="cy-intensity-ladder-name">
-                        <span className="cy-intensity-tier-num cy-tabular">{lvl.level}</span>
-                        {t(lvl.labelKey)}
-                      </span>
-                      <span className="cy-intensity-bars cy-intensity-bars-7 is-precision" aria-hidden="true">
-                        {Array.from({ length: 7 }, (_, i) => (
-                          <span
-                            key={i}
-                            className={cn("cy-intensity-bar", i < lvl.level && "is-filled")}
-                          />
-                        ))}
-                      </span>
-                    </div>
-                    <span className="cy-intensity-ladder-desc">{t(lvl.descKey)}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
+        {/* Two clean 7-step sliders */}
+        <IntensitySliders
+          modelIntensity={draftModel}
+          taskPrecision={draftPrecision}
+          onChangeModelIntensity={(next) => {
+            setDraftModel(next);
+            setDefaultsSaved(false);
+          }}
+          onChangeTaskPrecision={(next) => {
+            setDraftPrecision(next);
+            setDefaultsSaved(false);
+          }}
+        />
 
         <div className="cy-models-card-footer">
           {defaultsSaved && (

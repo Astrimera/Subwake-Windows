@@ -143,7 +143,7 @@ export function TaskArchitecture({
   const listSeparator = locale === "zh-CN" ? "、" : ", ";
 
   const fetchTaskDetail = useCallback(async (taskId: string) => {
-    if (!hasDesktopBridge() || !window.codey?.v1Request) return;
+    if (!hasDesktopBridge() || !window.subwake?.v1Request) return;
     const requestId = (detailRequestIds.current.get(taskId) ?? 0) + 1;
     detailRequestIds.current.set(taskId, requestId);
     const isCurrent = () => detailRequestIds.current.get(taskId) === requestId;
@@ -357,7 +357,7 @@ export function TaskArchitecture({
         className="cy-task-card"
         data-tone={tone}
         data-open={isOpen ? "true" : "false"}
-        data-codey-task={task.id}
+        data-subwake-task={task.id}
       >
         <div className="cy-task-trigger-row">
           <button
@@ -938,7 +938,7 @@ export function TaskArchitecture({
           <section
             key={plan.id}
             className="cy-plan"
-            data-codey-plan={plan.id}
+            data-subwake-plan={plan.id}
           >
             <div className="cy-plan-header">
               <div className="cy-plan-title-row">
@@ -999,7 +999,7 @@ export function TaskArchitecture({
                   <div
                     key={stepGroup.step}
                     className="cy-dag-step"
-                    data-codey-step={stepGroup.step}
+                    data-subwake-step={stepGroup.step}
                     data-tone={stepTone}
                     data-last={isLast ? "true" : "false"}
                   >

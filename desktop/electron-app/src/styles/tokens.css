@@ -1,4 +1,4 @@
-/* CodeY "Obsidian Mint / Alabaster Mint" Design System Tokens */
+/* Subwake "Obsidian Mint / Alabaster Mint" Design System Tokens */
 
 :root {
   /* Typography */
@@ -33,7 +33,7 @@
   --dur-base: 220ms;
   --dur-slow: 340ms;
 
-  /* Brand Accent Spectrum (derived from CodeY geometric mark #34E0A1) */
+  /* Brand Accent Spectrum (derived from Subwake geometric mark #34E0A1) */
   --brand-mint: #34e0a1;
   --brand-mint-dim: rgba(52, 224, 161, 0.14);
   --brand-mint-border: rgba(52, 224, 161, 0.32);

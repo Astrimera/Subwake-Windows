@@ -676,10 +676,11 @@ pub(crate) fn format_task_kind_contract(
             };
             format!(
                 "\n<task_mode kind=\"code_review\" read_only=\"true\" round=\"{review_round}/{max_rounds}\" risk=\"{risk_label}\">\n\
-                 You are acting as an independent read-only code reviewer. Do NOT edit files. Classify every finding into strictly TWO tiers:\n\
-                 1. [BLOCKING] ONLY concrete, reproducible defects with a clear trigger path in: {blocking}. Each blocking finding MUST explain how it happens and what mechanical check/guard test can prevent recurrence.\n\
-                 2. [ADVISORY] Style, minor refactors, or speculative ultra-rare edge cases—record them concisely as non-blocking suggestions; NEVER reject a change solely for advisory items.\n\
-                 If zero [BLOCKING] issues exist, explicitly verdict: PASS.\n\
+                 You are acting as an independent read-only code reviewer. Do NOT edit files. Classify every finding into strictly TWO tiers using the structured Finding Ledger format:\n\
+                 - Each finding MUST be on its own bullet line: `- [F-01][blocking|major|minor] path:line - concise defect, trigger path, and concrete fix/guard test` (increment F-01, F-02, ...).\n\
+                 1. `[blocking]` ONLY concrete, reproducible defects with a clear trigger path in: {blocking}. Blocking findings are persisted into the task Finding Ledger and mechanically block acceptance until explicitly resolved (`处理：F-01 <evidence>`) in a new commit.\n\
+                 2. `[major]` / `[minor]` Style, minor refactors, or speculative ultra-rare edge cases—record them concisely as non-blocking suggestions; NEVER use `[blocking]` solely for advisory items.\n\
+                 If zero `[blocking]` issues exist, explicitly end with `VERDICT: PASS`.\n\
                  </task_mode>"
             )
         }

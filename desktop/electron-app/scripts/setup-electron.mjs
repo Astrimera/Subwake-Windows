@@ -75,15 +75,15 @@ function extractZip(zipPath, destination) {
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      "Expand-Archive -LiteralPath $env:CODEY_ELECTRON_ZIP -DestinationPath $env:CODEY_ELECTRON_DEST -Force",
+      "Expand-Archive -LiteralPath $env:SUBWAKE_ELECTRON_ZIP -DestinationPath $env:SUBWAKE_ELECTRON_DEST -Force",
     ],
     {
       stdio: "inherit",
       windowsHide: true,
       env: {
         ...process.env,
-        CODEY_ELECTRON_ZIP: zipPath,
-        CODEY_ELECTRON_DEST: destination,
+        SUBWAKE_ELECTRON_ZIP: zipPath,
+        SUBWAKE_ELECTRON_DEST: destination,
       },
     }
   );

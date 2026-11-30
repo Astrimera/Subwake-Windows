@@ -3424,6 +3424,18 @@
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
 }
 
+.cy-prism-preset-swatch.is-custom {
+  position: relative;
+}
+
+.cy-prism-preset-swatch.is-custom::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  background: var(--bg-surface);
+}
+
 .cy-prism-preset-check {
   color: var(--brand-mint);
 }
@@ -3910,4 +3922,246 @@
   .cy-orch-role-controls {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* ============================================================================
+   Desktop Auto-Update Settings Card
+   ============================================================================ */
+
+.cy-update-version-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-main);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 550;
+  letter-spacing: 0.01em;
+}
+
+.cy-update-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  font-weight: 560;
+  white-space: nowrap;
+}
+
+.cy-update-status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cy-update-status-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: var(--tone-idle);
+  flex-shrink: 0;
+}
+
+.cy-update-status-dot.is-breathing {
+  animation: cy-breathe 1.6s ease-in-out infinite;
+}
+
+.cy-update-status-pill[data-tone="done"],
+.cy-update-status-pill[data-tone="mint"] {
+  border-color: var(--brand-mint-border);
+  background: var(--brand-mint-dim);
+  color: var(--brand-mint);
+}
+
+.cy-update-status-pill[data-tone="done"] .cy-update-status-dot,
+.cy-update-status-pill[data-tone="mint"] .cy-update-status-dot {
+  background: var(--brand-mint);
+  box-shadow: 0 0 6px var(--brand-mint);
+}
+
+.cy-update-status-pill[data-tone="active"] {
+  border-color: color-mix(in oklab, var(--tone-active) 34%, transparent);
+  background: var(--tone-active-soft);
+  color: var(--tone-active);
+}
+
+.cy-update-status-pill[data-tone="active"] .cy-update-status-dot {
+  background: var(--tone-active);
+}
+
+.cy-update-status-pill[data-tone="error"] {
+  border-color: color-mix(in oklab, var(--tone-error) 36%, transparent);
+  background: var(--tone-error-soft);
+  color: var(--tone-error);
+}
+
+.cy-update-status-pill[data-tone="error"] .cy-update-status-dot {
+  background: var(--tone-error);
+}
+
+.cy-update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--brand-mint-border);
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--brand-mint) 10%, var(--bg-main)) 0%,
+    color-mix(in oklab, var(--accent) 6%, var(--bg-main)) 100%
+  );
+}
+
+.cy-update-banner.is-ready {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.cy-update-banner-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cy-update-banner-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+  flex: 1 1 260px;
+}
+
+.cy-update-banner-emblem {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--brand-mint-border);
+  background: var(--brand-mint-dim);
+  color: var(--brand-mint);
+  flex-shrink: 0;
+}
+
+.cy-update-banner-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.cy-update-banner-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+
+.cy-update-banner-inline-icon {
+  color: var(--brand-mint);
+  flex-shrink: 0;
+}
+
+.cy-update-banner-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-secondary);
+}
+
+.cy-update-banner-pct {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--brand-mint);
+}
+
+.cy-update-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.cy-update-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--prism-gradient);
+  transition: width 240ms var(--ease-smooth);
+}
+
+.cy-update-install-cta {
+  flex-shrink: 0;
+}
+
+.cy-settings-segmented.is-disabled {
+  opacity: 0.52;
+  pointer-events: none;
+}
+
+.cy-update-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 10px 13px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-main);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.cy-update-callout-icon {
+  flex-shrink: 0;
+  margin-top: 1px;
+  color: var(--fg-muted);
+}
+
+.cy-update-callout[data-tone="warn"] {
+  border-color: color-mix(in oklab, var(--tone-warn) 34%, transparent);
+  background: var(--tone-warn-soft);
+  color: var(--fg-primary);
+}
+
+.cy-update-callout[data-tone="warn"] .cy-update-callout-icon {
+  color: var(--tone-warn);
+}
+
+.cy-update-callout[data-tone="error"] {
+  border-color: color-mix(in oklab, var(--tone-error) 34%, transparent);
+  background: var(--tone-error-soft);
+  color: var(--fg-primary);
+}
+
+.cy-update-callout[data-tone="error"] .cy-update-callout-icon {
+  color: var(--tone-error);
+}
+
+.cy-coord-name-form {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cy-coord-name-input {
+  flex: 1 1 240px;
+  max-width: 360px;
 }

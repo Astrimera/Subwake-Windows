@@ -24,7 +24,7 @@ if (rootEl) {
   ReactDOM.createRoot(rootEl).render(
     <React.StrictMode>
       <I18nProvider>
-        <ErrorBoundary label="CodeY">
+        <ErrorBoundary label="Subwake">
           <App />
         </ErrorBoundary>
       </I18nProvider>

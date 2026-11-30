@@ -2,7 +2,7 @@
 
 const { contextBridge, ipcRenderer } = require("electron");
 
-const codeyBridge = Object.freeze({
+const subwakeBridge = Object.freeze({
   request(routePath, body, options) {
     const cleanOptions =
       options && typeof options === "object"
@@ -20,7 +20,7 @@ const codeyBridge = Object.freeze({
           }
         : undefined;
 
-    return ipcRenderer.invoke("codey:request", {
+    return ipcRenderer.invoke("subwake:request", {
       path: routePath,
       body,
       options: cleanOptions,
@@ -31,11 +31,11 @@ const codeyBridge = Object.freeze({
     if (typeof requestId !== "string" || requestId.length === 0) {
       return Promise.resolve();
     }
-    return ipcRenderer.invoke("codey:abort", requestId);
+    return ipcRenderer.invoke("subwake:abort", requestId);
   },
 
   pickFolder() {
-    return ipcRenderer.invoke("codey:pick-folder");
+    return ipcRenderer.invoke("subwake:pick-folder");
   },
 
   pickFiles(options) {
@@ -56,31 +56,31 @@ const codeyBridge = Object.freeze({
               : undefined,
           }
         : undefined;
-    return ipcRenderer.invoke("codey:pick-files", cleanOptions);
+    return ipcRenderer.invoke("subwake:pick-files", cleanOptions);
   },
 
   listProjects() {
-    return ipcRenderer.invoke("codey:list-projects");
+    return ipcRenderer.invoke("subwake:list-projects");
   },
 
   saveProjects(projects) {
-    return ipcRenderer.invoke("codey:save-projects", projects);
+    return ipcRenderer.invoke("subwake:save-projects", projects);
   },
 
   openPathSafe(targetPath, revealOnly = false) {
     return ipcRenderer.invoke(
-      "codey:open-path-safe",
+      "subwake:open-path-safe",
       targetPath,
       Boolean(revealOnly)
     );
   },
 
   openExternal(url) {
-    return ipcRenderer.invoke("codey:open-external", url);
+    return ipcRenderer.invoke("subwake:open-external", url);
   },
 
   windowAction(action) {
-    return ipcRenderer.invoke("codey:window-action", action);
+    return ipcRenderer.invoke("subwake:window-action", action);
   },
 
   onWindowState(listener) {
@@ -96,9 +96,9 @@ const codeyBridge = Object.freeze({
         });
       }
     };
-    ipcRenderer.on("codey:window-state", handler);
+    ipcRenderer.on("subwake:window-state", handler);
     return () => {
-      ipcRenderer.removeListener("codey:window-state", handler);
+      ipcRenderer.removeListener("subwake:window-state", handler);
     };
   },
 
@@ -111,19 +111,19 @@ const codeyBridge = Object.freeze({
         listener(command);
       }
     };
-    ipcRenderer.on("codey:menu-command", handler);
+    ipcRenderer.on("subwake:menu-command", handler);
     return () => {
-      ipcRenderer.removeListener("codey:menu-command", handler);
+      ipcRenderer.removeListener("subwake:menu-command", handler);
     };
   },
 
   ensureBackend() {
-    return ipcRenderer.invoke("codey:ensure-backend");
+    return ipcRenderer.invoke("subwake:ensure-backend");
   },
 
   listAgentRoles(projectCwd) {
     return ipcRenderer.invoke(
-      "codey:list-agent-roles",
+      "subwake:list-agent-roles",
       typeof projectCwd === "string" ? projectCwd : null
     );
   },
@@ -132,7 +132,7 @@ const codeyBridge = Object.freeze({
     if (!input || typeof input !== "object") {
       return Promise.reject(new Error("Invalid agent role payload"));
     }
-    return ipcRenderer.invoke("codey:save-agent-role", {
+    return ipcRenderer.invoke("subwake:save-agent-role", {
       scope: input.scope,
       fileName: input.fileName,
       content: input.content,
@@ -142,11 +142,11 @@ const codeyBridge = Object.freeze({
   },
 
   deleteAgentRole(targetPath) {
-    return ipcRenderer.invoke("codey:delete-agent-role", targetPath);
+    return ipcRenderer.invoke("subwake:delete-agent-role", targetPath);
   },
 
   getTraySettings() {
-    return ipcRenderer.invoke("codey:get-tray-settings");
+    return ipcRenderer.invoke("subwake:get-tray-settings");
   },
 
   setTraySettings(opts) {
@@ -154,7 +154,7 @@ const codeyBridge = Object.freeze({
       opts && typeof opts === "object" && opts.closeToTray !== undefined
         ? Boolean(opts.closeToTray)
         : undefined;
-    return ipcRenderer.invoke("codey:set-tray-settings", { closeToTray });
+    return ipcRenderer.invoke("subwake:set-tray-settings", { closeToTray });
   },
 
   setTrayStatus(info) {
@@ -176,11 +176,32 @@ const codeyBridge = Object.freeze({
                 : 0,
           }
         : { running: 0, unread: 0, approvals: 0 };
-    return ipcRenderer.invoke("codey:set-tray-status", cleanInfo);
+    return ipcRenderer.invoke("subwake:set-tray-status", cleanInfo);
+  },
+
+  getUpdateStatus() {
+    return ipcRenderer.invoke("subwake:get-update-status");
+  },
+
+  setUpdatePreferences(patch) {
+    const settings = {};
+    if (typeof patch?.enabled === "boolean") settings.enabled = patch.enabled;
+    if (patch?.channel === "stable" || patch?.channel === "beta") settings.channel = patch.channel;
+    return ipcRenderer.invoke("subwake:set-update-preferences", settings);
+  },
+
+  installUpdate() {
+    return ipcRenderer.invoke("subwake:install-update");
+  },
+
+  onUpdateStatus(listener) {
+    const handle = (_event, status) => listener(status);
+    ipcRenderer.on("subwake:update-status", handle);
+    return () => ipcRenderer.removeListener("subwake:update-status", handle);
   },
 
   getDesktopPreferences() {
-    return ipcRenderer.invoke("codey:get-desktop-preferences");
+    return ipcRenderer.invoke("subwake:get-desktop-preferences");
   },
 
   setDesktopPreferences(patch) {
@@ -193,7 +214,7 @@ const codeyBridge = Object.freeze({
         cleanPatch.notificationsEnabled = Boolean(patch.notificationsEnabled);
       }
     }
-    return ipcRenderer.invoke("codey:set-desktop-preferences", cleanPatch);
+    return ipcRenderer.invoke("subwake:set-desktop-preferences", cleanPatch);
   },
 
   sendNotification(payload) {
@@ -211,7 +232,7 @@ const codeyBridge = Object.freeze({
       page: typeof payload.page === "string" ? payload.page : undefined,
       urgent: Boolean(payload.urgent),
     };
-    return ipcRenderer.invoke("codey:notify", cleanPayload);
+    return ipcRenderer.invoke("subwake:notify", cleanPayload);
   },
 
   onNotificationClick(listener) {
@@ -231,21 +252,21 @@ const codeyBridge = Object.freeze({
         });
       }
     };
-    ipcRenderer.on("codey:notification-click", handler);
+    ipcRenderer.on("subwake:notification-click", handler);
     return () => {
-      ipcRenderer.removeListener("codey:notification-click", handler);
+      ipcRenderer.removeListener("subwake:notification-click", handler);
     };
   },
 
   gitStatus(cwd) {
     return ipcRenderer.invoke(
-      "codey:git-status",
+      "subwake:git-status",
       typeof cwd === "string" ? cwd : ""
     );
   },
 
   gitDiff(cwd, filePath = null, staged = false) {
-    return ipcRenderer.invoke("codey:git-diff", {
+    return ipcRenderer.invoke("subwake:git-diff", {
       cwd: typeof cwd === "string" ? cwd : "",
       filePath: typeof filePath === "string" ? filePath : null,
       staged: Boolean(staged),
@@ -253,7 +274,7 @@ const codeyBridge = Object.freeze({
   },
 
   gitStage(cwd, paths = [], all = false) {
-    return ipcRenderer.invoke("codey:git-stage", {
+    return ipcRenderer.invoke("subwake:git-stage", {
       cwd: typeof cwd === "string" ? cwd : "",
       paths: Array.isArray(paths)
         ? paths.filter((p) => typeof p === "string")
@@ -263,7 +284,7 @@ const codeyBridge = Object.freeze({
   },
 
   gitUnstage(cwd, paths = [], all = false) {
-    return ipcRenderer.invoke("codey:git-unstage", {
+    return ipcRenderer.invoke("subwake:git-unstage", {
       cwd: typeof cwd === "string" ? cwd : "",
       paths: Array.isArray(paths)
         ? paths.filter((p) => typeof p === "string")
@@ -273,7 +294,7 @@ const codeyBridge = Object.freeze({
   },
 
   gitDiscard(cwd, filePath, untracked = false) {
-    return ipcRenderer.invoke("codey:git-discard", {
+    return ipcRenderer.invoke("subwake:git-discard", {
       cwd: typeof cwd === "string" ? cwd : "",
       filePath: typeof filePath === "string" ? filePath : "",
       untracked: Boolean(untracked),
@@ -282,13 +303,13 @@ const codeyBridge = Object.freeze({
 
   gitBranches(cwd) {
     return ipcRenderer.invoke(
-      "codey:git-branches",
+      "subwake:git-branches",
       typeof cwd === "string" ? cwd : ""
     );
   },
 
   gitSwitchBranch(cwd, branch, create = false) {
-    return ipcRenderer.invoke("codey:git-switch-branch", {
+    return ipcRenderer.invoke("subwake:git-switch-branch", {
       cwd: typeof cwd === "string" ? cwd : "",
       branch: typeof branch === "string" ? branch : "",
       create: Boolean(create),
@@ -296,29 +317,29 @@ const codeyBridge = Object.freeze({
   },
 
   gitCommit(cwd, message) {
-    return ipcRenderer.invoke("codey:git-commit", {
+    return ipcRenderer.invoke("subwake:git-commit", {
       cwd: typeof cwd === "string" ? cwd : "",
       message: typeof message === "string" ? message : "",
     });
   },
 
   readCodexConfig() {
-    return ipcRenderer.invoke("codey:read-codex-config");
+    return ipcRenderer.invoke("subwake:read-codex-config");
   },
 
   saveCodexConfig(content, revision) {
-    return ipcRenderer.invoke("codey:save-codex-config", content, revision);
+    return ipcRenderer.invoke("subwake:save-codex-config", content, revision);
   },
 
   openInApp(cwd, target) {
-    return ipcRenderer.invoke("codey:open-in-app", {
+    return ipcRenderer.invoke("subwake:open-in-app", {
       cwd: typeof cwd === "string" ? cwd : "",
       target: typeof target === "string" ? target : "",
     });
   },
 
   saveMarkdownFile(defaultName, content) {
-    return ipcRenderer.invoke("codey:save-markdown", {
+    return ipcRenderer.invoke("subwake:save-markdown", {
       defaultName:
         typeof defaultName === "string" && defaultName.trim().length > 0
           ? defaultName
@@ -328,26 +349,26 @@ const codeyBridge = Object.freeze({
   },
 
   listAutomations() {
-    return ipcRenderer.invoke("codey:automations-list");
+    return ipcRenderer.invoke("subwake:automations-list");
   },
 
   saveAutomation(item) {
     if (!item || typeof item !== "object") {
       return Promise.reject(new Error("Invalid automation payload"));
     }
-    return ipcRenderer.invoke("codey:automations-save", item);
+    return ipcRenderer.invoke("subwake:automations-save", item);
   },
 
   deleteAutomation(id) {
     return ipcRenderer.invoke(
-      "codey:automations-delete",
+      "subwake:automations-delete",
       typeof id === "string" ? id : ""
     );
   },
 
   runAutomationNow(id) {
     return ipcRenderer.invoke(
-      "codey:automations-run",
+      "subwake:automations-run",
       typeof id === "string" ? id : ""
     );
   },
@@ -361,25 +382,25 @@ const codeyBridge = Object.freeze({
         listener(items);
       }
     };
-    ipcRenderer.on("codey:automations-updated", handler);
+    ipcRenderer.on("subwake:automations-updated", handler);
     return () => {
-      ipcRenderer.removeListener("codey:automations-updated", handler);
+      ipcRenderer.removeListener("subwake:automations-updated", handler);
     };
   },
 
   listAccounts() {
-    return ipcRenderer.invoke("codey:accounts-list");
+    return ipcRenderer.invoke("subwake:accounts-list");
   },
 
   addChatgptAccount(label) {
     return ipcRenderer.invoke(
-      "codey:accounts-add-chatgpt",
+      "subwake:accounts-add-chatgpt",
       typeof label === "string" ? label : undefined
     );
   },
 
   cancelChatgptAccountAdd() {
-    return ipcRenderer.invoke("codey:accounts-cancel-chatgpt");
+    return ipcRenderer.invoke("subwake:accounts-cancel-chatgpt");
   },
 
   addApiAccount(input) {
@@ -423,7 +444,7 @@ const codeyBridge = Object.freeze({
         : undefined,
       vision: typeof input.vision === "boolean" ? input.vision : undefined,
     };
-    return ipcRenderer.invoke("codey:accounts-add-api", cleanInput);
+    return ipcRenderer.invoke("subwake:accounts-add-api", cleanInput);
   },
 
   updateAccount(id, patch) {
@@ -436,14 +457,14 @@ const codeyBridge = Object.freeze({
         cleanPatch.enabled = patch.enabled;
       }
     }
-    return ipcRenderer.invoke("codey:accounts-update", {
+    return ipcRenderer.invoke("subwake:accounts-update", {
       id: typeof id === "string" ? id : "",
       patch: cleanPatch,
     });
   },
 
   removeAccount(id, deleteModels = false) {
-    return ipcRenderer.invoke("codey:accounts-remove", {
+    return ipcRenderer.invoke("subwake:accounts-remove", {
       id: typeof id === "string" ? id : "",
       deleteModels: Boolean(deleteModels),
     });
@@ -451,7 +472,7 @@ const codeyBridge = Object.freeze({
 
   reorderAccounts(orderedIds) {
     return ipcRenderer.invoke(
-      "codey:accounts-reorder",
+      "subwake:accounts-reorder",
       Array.isArray(orderedIds)
         ? orderedIds.filter((item) => typeof item === "string")
         : []
@@ -460,7 +481,7 @@ const codeyBridge = Object.freeze({
 
   activateAccount(id) {
     return ipcRenderer.invoke(
-      "codey:accounts-activate",
+      "subwake:accounts-activate",
       typeof id === "string" ? id : ""
     );
   },
@@ -478,7 +499,7 @@ const codeyBridge = Object.freeze({
         cleanOpts.failoverThresholdPct = opts.failoverThresholdPct;
       }
     }
-    return ipcRenderer.invoke("codey:accounts-set-auto", cleanOpts);
+    return ipcRenderer.invoke("subwake:accounts-set-auto", cleanOpts);
   },
 
   syncAccounts(opts) {
@@ -486,7 +507,7 @@ const codeyBridge = Object.freeze({
       opts && typeof opts === "object"
         ? { checkFailover: Boolean(opts.checkFailover) }
         : { checkFailover: false };
-    return ipcRenderer.invoke("codey:accounts-sync", cleanOpts);
+    return ipcRenderer.invoke("subwake:accounts-sync", cleanOpts);
   },
 
   onAccountsUpdated(listener) {
@@ -498,13 +519,13 @@ const codeyBridge = Object.freeze({
         listener(state);
       }
     };
-    ipcRenderer.on("codey:accounts-updated", handler);
+    ipcRenderer.on("subwake:accounts-updated", handler);
     return () => {
-      ipcRenderer.removeListener("codey:accounts-updated", handler);
+      ipcRenderer.removeListener("subwake:accounts-updated", handler);
     };
   },
 
-  // CodeY Rust Backend v1 IPC
+  // Subwake Rust Backend v1 IPC
   v1Request(method, routePath, body, options) {
     const cleanOptions =
       options && typeof options === "object"
@@ -520,7 +541,7 @@ const codeyBridge = Object.freeze({
                 : undefined,
           }
         : undefined;
-    return ipcRenderer.invoke("codey:v1-request", {
+    return ipcRenderer.invoke("subwake:v1-request", {
       method: typeof method === "string" ? method : "",
       path: typeof routePath === "string" ? routePath : "",
       body,
@@ -529,12 +550,12 @@ const codeyBridge = Object.freeze({
   },
 
   v1Capabilities() {
-    return ipcRenderer.invoke("codey:v1-capabilities");
+    return ipcRenderer.invoke("subwake:v1-capabilities");
   },
 
   v1FileContent(fileId) {
     return ipcRenderer.invoke(
-      "codey:v1-file-content",
+      "subwake:v1-file-content",
       typeof fileId === "string" ? fileId : ""
     );
   },
@@ -551,11 +572,11 @@ const codeyBridge = Object.freeze({
                 : null,
           }
         : { fileId: "", reveal: false, workspaceRoot: null };
-    return ipcRenderer.invoke("codey:v1-open-file", cleanOpts);
+    return ipcRenderer.invoke("subwake:v1-open-file", cleanOpts);
   },
 
   v1UploadLocalFile(chatId, filePath) {
-    return ipcRenderer.invoke("codey:v1-upload-local-file", {
+    return ipcRenderer.invoke("subwake:v1-upload-local-file", {
       chatId: typeof chatId === "string" ? chatId : "",
       filePath: typeof filePath === "string" ? filePath : "",
     });
@@ -563,13 +584,13 @@ const codeyBridge = Object.freeze({
 
   v1StreamStart(afterSeq) {
     return ipcRenderer.invoke(
-      "codey:v1-stream-start",
+      "subwake:v1-stream-start",
       typeof afterSeq === "number" && Number.isFinite(afterSeq) ? afterSeq : 0
     );
   },
 
   v1StreamStop() {
-    return ipcRenderer.invoke("codey:v1-stream-stop");
+    return ipcRenderer.invoke("subwake:v1-stream-stop");
   },
 
   onV1Event(listener) {
@@ -581,9 +602,9 @@ const codeyBridge = Object.freeze({
         listener(payload);
       }
     };
-    ipcRenderer.on("codey:v1-event", handler);
+    ipcRenderer.on("subwake:v1-event", handler);
     return () => {
-      ipcRenderer.removeListener("codey:v1-event", handler);
+      ipcRenderer.removeListener("subwake:v1-event", handler);
     };
   },
 
@@ -596,21 +617,21 @@ const codeyBridge = Object.freeze({
         listener(status);
       }
     };
-    ipcRenderer.on("codey:v1-stream-status", handler);
+    ipcRenderer.on("subwake:v1-stream-status", handler);
     return () => {
-      ipcRenderer.removeListener("codey:v1-stream-status", handler);
+      ipcRenderer.removeListener("subwake:v1-stream-status", handler);
     };
   },
 
   v1StartMcpOAuth(serverId) {
     return ipcRenderer.invoke(
-      "codey:v1-mcp-oauth-start",
+      "subwake:v1-mcp-oauth-start",
       typeof serverId === "string" ? serverId : ""
     );
   },
 
   v1StartChatgptLogin() {
-    return ipcRenderer.invoke("codey:v1-chatgpt-login-start");
+    return ipcRenderer.invoke("subwake:v1-chatgpt-login-start");
   },
 
   pickSingleFile(options) {
@@ -631,8 +652,8 @@ const codeyBridge = Object.freeze({
               : undefined,
           }
         : undefined;
-    return ipcRenderer.invoke("codey:pick-single-file", cleanOptions);
+    return ipcRenderer.invoke("subwake:pick-single-file", cleanOptions);
   },
 });
 
-contextBridge.exposeInMainWorld("codey", codeyBridge);
+contextBridge.exposeInMainWorld("subwake", subwakeBridge);

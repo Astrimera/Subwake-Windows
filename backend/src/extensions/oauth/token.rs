@@ -209,7 +209,7 @@ impl Store {
         let refresh = token
             .refresh
             .clone()
-            .ok_or_else(|| Fault::conflict("MCP authorization expired; reconnect in CodeY"))?;
+            .ok_or_else(|| Fault::conflict("MCP authorization expired; reconnect in Subwake"))?;
         let exchange = token
             .exchange(
                 client,

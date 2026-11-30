@@ -21,21 +21,21 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<Role> {
             .extension()
             .is_some_and(|value| value.eq_ignore_ascii_case("toml"))
         {
-            "codey_toml"
+            "subwake_toml"
         } else {
             "claude"
         }
     });
     let (fields, body) = match format {
-        "codey_toml" => {
+        "subwake_toml" => {
             let fields: toml::Value =
-                toml::from_str(raw).map_err(|_| Fault::invalid("invalid CodeY role TOML"))?;
+                toml::from_str(raw).map_err(|_| Fault::invalid("invalid Subwake role TOML"))?;
             (serde_json::to_value(fields)?, String::new())
         }
         "claude" => frontmatter(raw)?,
-        _ => return Err(Fault::invalid("use codey_toml or claude role format")),
+        _ => return Err(Fault::invalid("use subwake_toml or claude role format")),
     };
-    let codey = &fields["codey"];
+    let subwake = &fields["subwake"];
     let name = fields["name"].as_str().unwrap_or_else(|| {
         file.file_stem()
             .and_then(|name| name.to_str())
@@ -53,7 +53,7 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<Role> {
     if instructions.len() > 64 * 1024 {
         return Err(Fault::invalid("role instructions exceed 64 KiB"));
     }
-    let hinted = codey["model_hint"]
+    let hinted = subwake["model_hint"]
         .as_str()
         .or_else(|| fields["model"].as_str())
         .filter(|value| !matches!(*value, "" | "inherit"));
@@ -66,31 +66,31 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<Role> {
     let mut report = vec![];
     for (value, field) in [
         (&fields["hooks"], "hooks"),
-        (&codey["isolation"], "isolation"),
+        (&subwake["isolation"], "isolation"),
         (&fields["isolation"], "isolation"),
-        (&codey["memory"], "memory"),
+        (&subwake["memory"], "memory"),
         (&fields["memory"], "memory"),
-        (&codey["context"], "context"),
+        (&subwake["context"], "context"),
         (&fields["background"], "background"),
     ] {
         if !value.is_null() {
-            report.push(format!("{field} needs a CodeY adapter"))
+            report.push(format!("{field} needs a Subwake adapter"))
         }
     }
-    let tools = optional_list(fields.get("tools").or_else(|| codey.get("tools")))?;
+    let tools = optional_list(fields.get("tools").or_else(|| subwake.get("tools")))?;
     let denied = list(
         fields
             .get("disallowedTools")
             .or_else(|| fields.get("disallowed_tools"))
-            .or_else(|| codey.get("disallowed_tools")),
+            .or_else(|| subwake.get("disallowed_tools")),
     )?;
-    let raw_mcp = codey
+    let raw_mcp = subwake
         .get("mcp_servers")
         .or_else(|| fields.get("mcpServers"));
     let mcp_servers = mcp_references(raw_mcp, &mut report)?;
-    let skills = list(codey.get("skills").or_else(|| fields.get("skills")))?;
+    let skills = list(subwake.get("skills").or_else(|| fields.get("skills")))?;
     let completion_checks = list(
-        codey
+        subwake
             .get("completion_checks")
             .or_else(|| fields.get("completion_checks")),
     )?;
@@ -112,11 +112,11 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<Role> {
         permissions.mcp = Decision::Deny;
     } else if !fields["permissionMode"].is_null() && fields["permissionMode"] != "default" {
         report.push(
-            "permissionMode approval shortcuts require explicit CodeY permission settings".into(),
+            "permissionMode approval shortcuts require explicit Subwake permission settings".into(),
         );
     }
-    if !codey["permissions"].is_null() {
-        let declared: Permissions = serde_json::from_value(codey["permissions"].clone())
+    if !subwake["permissions"].is_null() {
+        let declared: Permissions = serde_json::from_value(subwake["permissions"].clone())
             .map_err(|_| Fault::invalid("invalid role permission settings"))?;
         permissions = permissions.restrict(&declared);
     }
@@ -196,7 +196,7 @@ fn mcp_references(value: Option<&Value>, report: &mut Vec<String>) -> Result<Opt
     if let Some(items) = value.and_then(Value::as_array)
         && items.iter().any(Value::is_object)
     {
-        report.push("inline MCP definitions require explicit registration in CodeY".into());
+        report.push("inline MCP definitions require explicit registration in Subwake".into());
         return Ok(Some(
             items
                 .iter()

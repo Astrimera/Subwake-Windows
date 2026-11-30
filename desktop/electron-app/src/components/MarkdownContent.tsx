@@ -100,7 +100,7 @@ function extractLocalFilePath(rawText: string): string | null {
   const stripped = trimmed.replace(LINE_SUFFIX_RE, "");
   if (!stripped || stripped.length < 2) return null;
 
-  // 1. Windows absolute path: e.g. F:\codey\src\App.tsx or C:/proj/file.ts
+  // 1. Windows absolute path: e.g. F:\subwake\src\App.tsx or C:/proj/file.ts
   if (/^[A-Za-z]:[\\/][^\s<>"|?*:]+$/.test(stripped)) {
     return trimmed;
   }

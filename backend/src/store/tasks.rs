@@ -589,6 +589,36 @@ impl Store {
                 }
             })
             .or_else(|| ranked.as_ref().and(target.settings.effort.clone()));
+        let parent_hop = actor.map_or(0, |a| a.hop_count);
+        let child_hop = if actor.is_some() { parent_hop + 1 } else { 0 };
+        if child_hop > super::responsibilities::MAX_WAKEUP_HOPS {
+            let notice_text = format!(
+                "任务委派「{}」触发自激熔断：当前连续唤醒跳数达到 {}（上限 {}），已阻止继续嵌套委派。",
+                spec.title,
+                child_hop,
+                super::responsibilities::MAX_WAKEUP_HOPS
+            );
+            sqlx::query(
+                "INSERT INTO agent_notices(id,dedupe_key,kind,title,text,about,chat_id,run_id,acknowledged,created_at,updated_at)
+                 VALUES(?,?, 'notice', '连续委派跳数触发熔断', ?, ?, ?, ?, 0, ?, ?)
+                 ON CONFLICT(dedupe_key) DO UPDATE SET text=excluded.text, acknowledged=0, updated_at=excluded.updated_at",
+            )
+            .bind(id())
+            .bind(format!("hop_breaker:delegate:{source}"))
+            .bind(&notice_text)
+            .bind(&spec.title)
+            .bind(source)
+            .bind(actor.map(|a| a.id.as_str()))
+            .bind(now())
+            .bind(now())
+            .execute(&mut *tx)
+            .await?;
+            self.commit(tx).await?;
+            return Err(Fault::conflict(format!(
+                "delegation hop limit exceeded ({child_hop} > {}); circuit breaker triggered",
+                super::responsibilities::MAX_WAKEUP_HOPS
+            )));
+        }
         let run = insert_submission(
             &mut tx,
             &target,
@@ -606,6 +636,21 @@ impl Store {
             },
         )
         .await?;
+        let wakeup_cause = json!({
+            "trigger_rule": "delegation",
+            "cause": spec.task_kind.map(TaskKind::as_str).unwrap_or("task"),
+            "task_id": identifier,
+            "parent_run_id": actor.map(|a| a.id.as_str()),
+            "source_chat_id": source,
+            "hop_count": child_hop,
+        })
+        .to_string();
+        sqlx::query("UPDATE runs SET hop_count=?, wakeup_cause=? WHERE id=?")
+            .bind(child_hop)
+            .bind(&wakeup_cause)
+            .bind(&run.id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("UPDATE tasks SET active_run_id=? WHERE id=?")
             .bind(&run.id)
             .bind(&identifier)

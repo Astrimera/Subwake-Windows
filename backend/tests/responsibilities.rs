@@ -45,9 +45,10 @@ async fn standalone_responsibility_uses_one_chat_for_manual_and_scheduled_runs()
     );
     assert_eq!(work["project_id"], Value::Null);
     let chat_id = work["chat_id"].as_str().unwrap();
+    assert_eq!(chat_id, "top");
     let chat = backend.get(&format!("/chats/{chat_id}")).await?;
     assert_eq!(chat["project_id"], Value::Null);
-    assert_eq!(chat["kind"], "standalone");
+    assert_eq!(chat["kind"], "top");
     let path = format!("/responsibilities/{}", id(&work));
     let note = backend
         .post(
@@ -79,7 +80,7 @@ async fn standalone_responsibility_uses_one_chat_for_manual_and_scheduled_runs()
     assert_eq!(updated["chat_id"], chat_id);
     assert_eq!(updated["project_id"], Value::Null);
     let pool =
-        SqlitePool::connect_with(SqliteConnectOptions::new().filename(root.join("codey.sqlite3")))
+        SqlitePool::connect_with(SqliteConnectOptions::new().filename(root.join("subwake.sqlite3")))
             .await?;
     sqlx::query("UPDATE responsibilities SET next_at=1 WHERE id=?")
         .bind(id(&work))
@@ -158,8 +159,9 @@ async fn work_continues_in_one_chat_with_scoped_memory_and_durable_triggers() ->
     );
     let path = format!("/responsibilities/{}", id(&work));
     let chat = work["chat_id"].as_str().unwrap();
+    assert_eq!(chat, "top");
     let detail = backend.get(&format!("/chats/{chat}")).await?;
-    assert_eq!(detail["project_id"], project["id"]);
+    assert_eq!(detail["kind"], "top");
     assert_eq!(detail["settings"]["permissions"]["shell"], "ask");
     assert_eq!(
         backend.get("/responsibilities/keep-alive").await?["needed"],
@@ -301,7 +303,7 @@ async fn work_continues_in_one_chat_with_scoped_memory_and_durable_triggers() ->
     backend.stop().await?;
     // Advance the stored clock while the process is down to exercise restart catch-up.
     let db =
-        SqlitePool::connect_with(SqliteConnectOptions::new().filename(data.join("codey.sqlite3")))
+        SqlitePool::connect_with(SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")))
             .await?;
     sqlx::query("UPDATE responsibilities SET next_at=1 WHERE id=?")
         .bind(id(&work))
@@ -468,8 +470,11 @@ async fn coordinator_model_proposes_work_and_only_confirmation_creates_it() -> R
     let refreshed = backend.get("/responsibilities").await?;
     assert_eq!(refreshed["items"][0]["request_id"], proposal["request_id"]);
 
-    let chat = work["chat_id"].as_str().unwrap();
-    let follow_up = backend.post(&format!("/chats/{chat}/runs"),json!({
+    assert_eq!(work["chat_id"], "top");
+    let project_chat = backend
+        .post("/chats", json!({"project_id": project["id"]}))
+        .await?;
+    let follow_up = backend.post(&format!("/chats/{}/runs", id(&project_chat)),json!({
         "request_id":"run-project","model_id":model,"input":{"text":"A plain project question."}
     })).await?;
     backend
@@ -477,5 +482,129 @@ async fn coordinator_model_proposes_work_and_only_confirmation_creates_it() -> R
             value["state"] == "succeeded"
         })
         .await?;
+    backend.stop().await
+}
+
+#[tokio::test]
+async fn scheduled_responsibility_silent_reply_suppresses_chat_clutter_and_records_audit()
+-> Result<()> {
+    let toggle = Arc::new(Mutex::new(true));
+    let toggle_clone = toggle.clone();
+    let provider = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let toggle = toggle_clone.clone();
+            async move {
+                let prompt = body["messages"].to_string();
+                assert!(
+                    prompt.contains("[定时任务提醒") && prompt.contains("[SILENT]"),
+                    "scheduled wakeup must inform Coordinator of scheduled nature and silent rule"
+                );
+                if *toggle.lock().unwrap() {
+                    chat_sse(Answer::Text("[SILENT] 检查完毕，暂无新动态"))
+                } else {
+                    chat_sse(Answer::Text("重要提醒：发现 2 项即将到期的新事项。"))
+                }
+            }
+        }),
+    ))
+    .await?;
+
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let backend = Backend::start(&data, &temp.path().join("excluded")).await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let model = backend
+        .add_model(&provider.url, "silent-checker", "chat_completions")
+        .await?;
+
+    let work = backend
+        .post(
+            "/responsibilities",
+            json!({
+                "request_id": "silent-work-1",
+                "plan": {
+                    "title": "日常静默巡检",
+                    "objective": "检查最新公告与任务变化。",
+                    "deliverable": "仅在有重要变化时汇报。",
+                    "trigger": {"kind": "interval", "minutes": 30},
+                    "model_id": model,
+                    "silent_when_idle": true
+                }
+            }),
+        )
+        .await?;
+    assert_eq!(work["chat_id"], "top");
+
+    // 1. Trigger a scheduled run that returns [SILENT]
+    let pool =
+        SqlitePool::connect_with(SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")))
+            .await?;
+    sqlx::query("UPDATE responsibilities SET next_at=1 WHERE id=?")
+        .bind(id(&work))
+        .execute(&pool)
+        .await?;
+    let state = backend
+        .poll("/responsibilities", |v| {
+            v["items"][0]["runs"].as_array().is_some_and(|r| {
+                r.len() == 1 && r[0]["run_state"] == "succeeded"
+            })
+        })
+        .await?;
+    let first_run = &state["items"][0]["runs"][0];
+    assert_eq!(first_run["silent"], true);
+    assert!(
+        first_run["payload_summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("检查完毕")
+    );
+
+    // Top chat must have ZERO visible messages and ZERO unread count from the silent run!
+    let top_messages = backend.get("/chats/top/messages").await?;
+    assert!(
+        array(&top_messages["messages"]).is_empty(),
+        "silent scheduled run must not leave clutter in top chat"
+    );
+    let chats = backend.get("/chats").await?;
+    let top_row = array(&chats["chats"])
+        .iter()
+        .find(|c| c["id"] == "top")
+        .unwrap();
+    assert_eq!(top_row["unread"], 0);
+
+    // Wakeup audit must accurately attribute the silent run.
+    let audit = backend.get("/wakeups?limit=20").await?;
+    assert!(
+        array(&audit["rollup"])
+            .iter()
+            .any(|r| r["trigger_rule"] == "responsibility" && r["silent_runs"].as_i64() == Some(1))
+    );
+
+    // 2. Next scheduled run finds an important update -> speaks visibly to Coordinator!
+    *toggle.lock().unwrap() = false;
+    sqlx::query("UPDATE responsibilities SET next_at=2 WHERE id=?")
+        .bind(id(&work))
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let state2 = backend
+        .poll("/responsibilities", |v| {
+            v["items"][0]["runs"].as_array().is_some_and(|r| {
+                r.len() == 2 && r[0]["run_state"] == "succeeded"
+            })
+        })
+        .await?;
+    assert_eq!(state2["items"][0]["runs"][0]["silent"], false);
+    let top_messages2 = backend.get("/chats/top/messages").await?;
+    assert!(
+        array(&top_messages2["messages"]).iter().any(|m| {
+            m["item"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("发现 2 项即将到期的新事项"))
+        })
+    );
     backend.stop().await
 }

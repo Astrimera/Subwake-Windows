@@ -57,8 +57,8 @@ import type {
 import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
 import {
-  CodeYMarkLarge,
-  CodeYMarkSmall,
+  SubwakeMarkLarge,
+  SubwakeMarkSmall,
   IconAlert,
   IconArrowDown,
   IconArrowLeft,
@@ -1203,7 +1203,7 @@ export function ChatWorkspace({
       return t("chat.defaultTitle");
     }
     if (session?.scope === "global") {
-      return coordinatorName?.trim() || session.title || t("sidebar.globalCodey");
+      return coordinatorName?.trim() || session.title || t("sidebar.globalSubwake");
     }
     return session?.title || t("chat.defaultTitle");
   }, [coordinatorName, isDraftingNew, newTarget, session?.scope, session?.title, t]);
@@ -1480,12 +1480,12 @@ export function ChatWorkspace({
                 className="cy-chat-back-btn"
                 onClick={hierarchyNav.onNavigateParent}
                 title={`${t("delegation.backToParent", {
-                  name: hierarchyNav.parentLabel || coordinatorName?.trim() || t("sidebar.globalCodey"),
+                  name: hierarchyNav.parentLabel || coordinatorName?.trim() || t("sidebar.globalSubwake"),
                 })} (Alt+←)`}
               >
                 <IconArrowLeft size={13} />
                 <span className="cy-chat-back-label">
-                  {hierarchyNav.parentLabel || coordinatorName?.trim() || t("sidebar.globalCodey")}
+                  {hierarchyNav.parentLabel || coordinatorName?.trim() || t("sidebar.globalSubwake")}
                 </span>
               </button>
               <span className="cy-chat-breadcrumb-sep" aria-hidden="true">
@@ -1501,7 +1501,7 @@ export function ChatWorkspace({
             ) : newTarget?.kind === "project" || (!isDraftingNew && session?.cwd) ? (
               <IconFolder size={16} />
             ) : (
-              <CodeYMarkSmall size={16} />
+              <SubwakeMarkSmall size={16} />
             )}
           </span>
           <h1 className="cy-chat-title" title={headerTitle}>
@@ -1785,7 +1785,7 @@ export function ChatWorkspace({
             >
               <div className="cy-empty-emblem">
                 <div className="cy-empty-halo" aria-hidden="true" />
-                <CodeYMarkLarge size={74} className="cy-empty-mark" />
+                <SubwakeMarkLarge size={74} className="cy-empty-mark" />
               </div>
               <h2 className="cy-empty-title">
                 {chatMode === "quick"

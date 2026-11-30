@@ -17,8 +17,6 @@ import {
 import { desktopBridge, hasDesktopBridge, makeRequestId } from "../lib/ipc";
 import {
   INTENSITY_PRESETS,
-  MODEL_INTENSITY_LEVELS,
-  TASK_PRECISION_LEVELS,
   getModelIntensityMeta,
   getTaskPrecisionMeta,
   normalizeModelIntensity,
@@ -27,6 +25,7 @@ import {
 } from "../lib/intensity";
 import { normalizeChatgptServiceTier } from "../lib/v1Adapters";
 import { CustomSelect } from "./CustomSelect";
+import { IntensitySliders } from "./IntensitySliders";
 import { PermissionMatrix } from "./PermissionMatrix";
 import type {
   ComposerAttachment,
@@ -65,6 +64,7 @@ import {
   IconSearch,
   IconSend,
   IconShield,
+  IconSliders,
   IconSparkles,
   IconStop,
   IconX,
@@ -189,7 +189,7 @@ interface SpeechRecognitionLike extends EventTarget {
 
 type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
 
-const DRAFT_PREFIX = "codey-draft:";
+const DRAFT_PREFIX = "subwake-draft:";
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 const CODE_EXT_RE =
   /\.(tsx?|jsx?|mjs|cjs|rs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|css|scss|less|html?|vue|svelte|json|toml|ya?ml|sql|sh|ps1|bat|md|mdx)$/i;
@@ -759,7 +759,7 @@ export function Composer({
       return;
     }
 
-    // Legacy Codex app-server fuzzyFileSearch RPC removed in CodeY v0.3.0
+    // Legacy Codex app-server fuzzyFileSearch RPC removed in Subwake v0.3.0
     setMentionMatches([]);
     setMentionHasResult(false);
     setMentionLoading(false);
@@ -840,7 +840,7 @@ export function Composer({
     const customModelIds = new Set(customModelById.keys());
 
     const isPlaceholderModel = (id: string | undefined | null, model?: string | null): boolean =>
-      !id || id === "codey-unconfigured" || model === "codey-unconfigured";
+      !id || id === "subwake-unconfigured" || model === "subwake-unconfigured";
 
     const nativeById = new Map<string, NativeModel>();
     for (const m of models) {
@@ -903,7 +903,7 @@ export function Composer({
         if (
           native.hidden ||
           isPlaceholderModel(native.id, native.model) ||
-          native.id.startsWith("codey-custom-") ||
+          native.id.startsWith("subwake-custom-") ||
           customModelIds.has(native.id)
         ) {
           continue;
@@ -935,7 +935,7 @@ export function Composer({
     return list;
   }, [connections, models]);
 
-  const modelReference = selectedModel && selectedModel !== "codey-unconfigured" ? selectedModel : null;
+  const modelReference = selectedModel && selectedModel !== "subwake-unconfigured" ? selectedModel : null;
   const activeModelOption = useMemo(() => {
     if (modelReference) {
       const exact = modelOptions.find((model) => model.id === modelReference);
@@ -944,7 +944,7 @@ export function Composer({
       return aliases.length === 1 ? aliases[0] : null;
     }
     const defaultNative = models.find(
-      (m) => m.isDefault && m.id !== "codey-unconfigured" && m.model !== "codey-unconfigured"
+      (m) => m.isDefault && m.id !== "subwake-unconfigured" && m.model !== "subwake-unconfigured"
     );
     if (defaultNative) {
       return modelOptions.find((m) => m.id === defaultNative.id) || null;
@@ -2475,18 +2475,28 @@ export function Composer({
                   aria-label={t("intensity.popoverTitle")}
                 >
                   <div className="cy-intensity-pop-head">
-                    <div className="cy-intensity-pop-title-row">
-                      <span className="cy-intensity-pop-title">{t("intensity.popoverTitle")}</span>
-                      <span className="cy-pill" data-tone="active">
-                        <IconSparkles size={10} />
-                        {t("intensity.promptDrivenBadge")}
-                      </span>
-                    </div>
-                    <p className="cy-intensity-pop-sub">{t("intensity.popoverSubtitle")}</p>
+                    <span className="cy-intensity-pop-title">{t("intensity.popoverTitle")}</span>
+                    {onOpenIntensitySettings ? (
+                      <button
+                        type="button"
+                        className="cy-intensity-pop-settings-btn"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenIntensitySettings();
+                        }}
+                      >
+                        <IconSliders size={11} />
+                        <span>{t("intensity.customizePrompts")}</span>
+                      </button>
+                    ) : null}
                   </div>
 
                   {/* Quick combination presets */}
-                  <div className="cy-intensity-pop-presets" role="group" aria-label={t("intensity.presetsLabel")}>
+                  <div
+                    className="cy-intensity-pop-presets"
+                    role="group"
+                    aria-label={t("intensity.presetsLabel")}
+                  >
                     {INTENSITY_PRESETS.map((preset) => {
                       const isActive =
                         activeModelIntensity === preset.modelIntensity &&
@@ -2507,123 +2517,15 @@ export function Composer({
                     })}
                   </div>
 
-                  {/* Dual 7-tier columns */}
-                  <div className="cy-intensity-pop-columns">
-                    <div className="cy-intensity-pop-col" role="listbox" aria-label={t("intensity.modelSection")}>
-                      <div className="cy-intensity-col-head">
-                        <span className="cy-intensity-col-title">
-                          <IconCpu size={12} />
-                          {t("intensity.modelSection")}
-                        </span>
-                        <span className="cy-intensity-col-hint">{t("intensity.modelScaleHint")}</span>
-                      </div>
-                      {MODEL_INTENSITY_LEVELS.map((lvl) => {
-                        const isSelected = activeModelIntensity === lvl.value;
-                        return (
-                          <button
-                            key={lvl.value}
-                            type="button"
-                            role="option"
-                            aria-selected={isSelected}
-                            className={cn("cy-popover-item cy-intensity-option", isSelected && "is-selected")}
-                            title={t(lvl.descKey)}
-                            onClick={() => handleSelectModelIntensity(lvl.value)}
-                          >
-                            <div className="cy-popover-item-main">
-                              <div className="cy-popover-item-head">
-                                <span className="cy-popover-item-title">
-                                  <span className="cy-intensity-opt-num cy-tabular">{lvl.level}</span>
-                                  {t(lvl.labelKey)}
-                                </span>
-                                <span className="cy-intensity-bars cy-intensity-bars-7 is-model" aria-hidden="true">
-                                  {Array.from({ length: 7 }, (_, i) => (
-                                    <span
-                                      key={i}
-                                      className={cn("cy-intensity-bar", i < lvl.level && "is-filled")}
-                                    />
-                                  ))}
-                                </span>
-                              </div>
-                              <span className="cy-popover-item-desc">{t(lvl.shortDescKey)}</span>
-                            </div>
-                            {isSelected ? (
-                              <IconCheck size={12} className="cy-popover-check" />
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="cy-intensity-pop-col" role="listbox" aria-label={t("intensity.precisionSection")}>
-                      <div className="cy-intensity-col-head">
-                        <span className="cy-intensity-col-title">
-                          <IconGauge size={12} />
-                          {t("intensity.precisionSection")}
-                        </span>
-                        <span className="cy-intensity-col-hint">{t("intensity.precisionScaleHint")}</span>
-                      </div>
-                      {TASK_PRECISION_LEVELS.map((lvl) => {
-                        const isSelected = activeTaskPrecision === lvl.value;
-                        return (
-                          <button
-                            key={lvl.value}
-                            type="button"
-                            role="option"
-                            aria-selected={isSelected}
-                            className={cn("cy-popover-item cy-intensity-option", isSelected && "is-selected")}
-                            title={t(lvl.descKey)}
-                            onClick={() => handleSelectTaskPrecision(lvl.value)}
-                          >
-                            <div className="cy-popover-item-main">
-                              <div className="cy-popover-item-head">
-                                <span className="cy-popover-item-title">
-                                  <span className="cy-intensity-opt-num cy-tabular">{lvl.level}</span>
-                                  {t(lvl.labelKey)}
-                                </span>
-                                <span className="cy-intensity-bars cy-intensity-bars-7 is-precision" aria-hidden="true">
-                                  {Array.from({ length: 7 }, (_, i) => (
-                                    <span
-                                      key={i}
-                                      className={cn("cy-intensity-bar", i < lvl.level && "is-filled")}
-                                    />
-                                  ))}
-                                </span>
-                              </div>
-                              <span className="cy-popover-item-desc">{t(lvl.shortDescKey)}</span>
-                            </div>
-                            {isSelected ? (
-                              <IconCheck size={12} className="cy-popover-check" />
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  {/* Active policy summary + prompt studio link */}
-                  <div className="cy-intensity-pop-footer">
-                    <div className="cy-intensity-pop-summary">
-                      <span className="cy-intensity-pop-summary-line">
-                        <strong>{t(activeModelIntensityMeta.labelKey)}</strong>：{t(activeModelIntensityMeta.descKey)}
-                      </span>
-                      <span className="cy-intensity-pop-summary-line">
-                        <strong>{t(activeTaskPrecisionMeta.labelKey)}</strong>：{t(activeTaskPrecisionMeta.descKey)}
-                      </span>
-                    </div>
-                    {onOpenIntensitySettings ? (
-                      <button
-                        type="button"
-                        className="cy-btn cy-btn-ghost cy-btn-xs cy-intensity-pop-link"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          onOpenIntensitySettings();
-                        }}
-                      >
-                        <IconSparkles size={11} />
-                        <span>{t("intensity.customizePrompts")}</span>
-                      </button>
-                    ) : null}
-                  </div>
+                  {/* Two discrete 7-step sliders with active level & description above each bar */}
+                  <IntensitySliders
+                    compact
+                    disabled={disabled}
+                    modelIntensity={activeModelIntensity}
+                    taskPrecision={activeTaskPrecision}
+                    onChangeModelIntensity={handleSelectModelIntensity}
+                    onChangeTaskPrecision={handleSelectTaskPrecision}
+                  />
                 </div>
               ) : null}
             </div>

@@ -14,7 +14,7 @@ const client = require(path.join(appRoot, "electron", "coordinatorClient.cjs"));
 const winState = require(path.join(appRoot, "electron", "windowState.cjs"));
 
 describe("electron/coordinatorClient.cjs", () => {
-  it("enforces exact route-specific body limits matching codey-runtime", () => {
+  it("enforces exact route-specific body limits matching subwake-runtime", () => {
     assert.equal(client.getBodyLimit("/api/coordinator/svg/save"), 36 * 1024 * 1024 + 65536);
     assert.equal(client.getBodyLimit("/api/coordinator/message"), 64 * 1024 * 1024);
     assert.equal(client.getBodyLimit("/api/history/send"), 64 * 1024 * 1024);
@@ -23,7 +23,7 @@ describe("electron/coordinatorClient.cjs", () => {
   });
 
   it("validates rust connection.json strictly and rejects unsafe addresses", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "codey-conn-"));
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-conn-"));
     try {
       const write = (obj) =>
         fs.writeFileSync(path.join(tmp, "connection.json"), JSON.stringify(obj), "utf8");
@@ -31,7 +31,7 @@ describe("electron/coordinatorClient.cjs", () => {
       write({
         url: "http://127.0.0.1:54321/#abcdef0123456789",
         pid: 999,
-        instance: "codey-test-",
+        instance: "subwake-test-",
         runtimeKind: "rust",
       });
       const valid = await client.readConnection(tmp);

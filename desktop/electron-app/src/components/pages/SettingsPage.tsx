@@ -14,6 +14,7 @@ import type {
   NativeExperimentalFeature,
   NativeMemoryStatus,
   NativePermissionProfile,
+  DesktopUpdateStatus,
   NativeProject,
   NativeRateLimitSnapshot,
   NativeRateLimitWindow,
@@ -41,6 +42,7 @@ import type {
   V1Wire,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
+import { UpdateSettings } from "./UpdateSettings";
 import {
   apiRequest,
   desktopBridge,
@@ -118,6 +120,7 @@ import "../../styles/modals.css";
 import "../../styles/settings.css";
 
 export interface SettingsPageProps {
+  desktopUpdate?: DesktopUpdateStatus | null;
   themePref: ThemePreference;
   onChangeTheme: (theme: ThemePreference) => void;
   prismSettings?: PrismSettings;
@@ -610,7 +613,7 @@ function readInitialUiScale(): UiScale {
     }
   }
   try {
-    const stored = localStorage.getItem("codey-ui-scale");
+    const stored = localStorage.getItem("subwake-ui-scale");
     if (stored === "compact" || stored === "default" || stored === "comfortable") {
       return stored;
     }
@@ -628,7 +631,7 @@ function readInitialChatDensity(): ChatDensity {
     }
   }
   try {
-    const stored = localStorage.getItem("codey-chat-density");
+    const stored = localStorage.getItem("subwake-chat-density");
     if (stored === "compact" || stored === "default" || stored === "relaxed") {
       return stored;
     }
@@ -669,6 +672,7 @@ function handleRadioKeyDown<T extends string>(
 }
 
 export function SettingsPage({
+  desktopUpdate,
   themePref,
   onChangeTheme,
   prismSettings,
@@ -902,7 +906,7 @@ export function SettingsPage({
   const [v1ProbingCapsId, setV1ProbingCapsId] = useState<string | null>(null);
   const [v1SavingOverrideKey, setV1SavingOverrideKey] = useState<string | null>(null);
 
-  // V1 Legacy CodeY Config Import state
+  // V1 Legacy Subwake Config Import state
   const [legacyIncludeCreds, setLegacyIncludeCreds] = useState(false);
   const [legacyBusy, setLegacyBusy] = useState(false);
   const [legacyError, setLegacyError] = useState("");
@@ -960,7 +964,7 @@ export function SettingsPage({
     if (!hasDesktopBridge()) return;
     let cancelled = false;
     const loadDesktopPrefs = async () => {
-      if (window.codey?.getDesktopPreferences) {
+      if (window.subwake?.getDesktopPreferences) {
         try {
           const prefs = await desktopBridge.getDesktopPreferences();
           if (!cancelled && prefs) {
@@ -1017,7 +1021,7 @@ export function SettingsPage({
     }
   }, []);
 
-  // Legacy Codex app-server RPC loaders removed in CodeY v0.3.0 (all CodeY state lives in Rust v1)
+  // Legacy Codex app-server RPC loaders removed in Subwake v0.3.0 (all Subwake state lives in Rust v1)
   const loadAccountSection = useCallback(async () => {
     setAccountLoading(false);
   }, []);
@@ -1095,7 +1099,7 @@ export function SettingsPage({
 
   const effectiveV1Caps = v1Capabilities ?? localV1Caps;
   const hasV1Bridge =
-    hasDesktopBridge() && typeof window.codey?.v1Request === "function";
+    hasDesktopBridge() && typeof window.subwake?.v1Request === "function";
 
   const loadV1Diagnostics = useCallback(async () => {
     if (!hasV1Bridge) return;
@@ -2079,7 +2083,7 @@ export function SettingsPage({
           document.documentElement.dataset.scale = next;
         }
         try {
-          localStorage.setItem("codey-ui-scale", next);
+          localStorage.setItem("subwake-ui-scale", next);
         } catch {
           // Ignore storage write errors
         }
@@ -2098,7 +2102,7 @@ export function SettingsPage({
           document.documentElement.dataset.density = next;
         }
         try {
-          localStorage.setItem("codey-chat-density", next);
+          localStorage.setItem("subwake-chat-density", next);
         } catch {
           // Ignore storage write errors
         }
@@ -2113,7 +2117,7 @@ export function SettingsPage({
     setCloseToTray(next);
     setPrefsBusy(true);
     try {
-      if (window.codey?.setDesktopPreferences) {
+      if (window.subwake?.setDesktopPreferences) {
         const res = await desktopBridge.setDesktopPreferences({
           closeToTray: next,
         });
@@ -2149,7 +2153,7 @@ export function SettingsPage({
       );
       if (
         typeof res?.closeToTray === "boolean" &&
-        window.codey?.setDesktopPreferences
+        window.subwake?.setDesktopPreferences
       ) {
         setCloseToTray(res.closeToTray);
       }
@@ -2410,7 +2414,7 @@ export function SettingsPage({
   }, []);
 
   /* ------------------------------------------------------------------------ */
-  /* Legacy CodeY Config Import (Explicit Preview -> Commit)                  */
+  /* Legacy Subwake Config Import (Explicit Preview -> Commit)                  */
   /* ------------------------------------------------------------------------ */
 
   const runLegacyPreview = useCallback(
@@ -3809,7 +3813,7 @@ export function SettingsPage({
         />
       )}
 
-      {/* Legacy CodeY custom-models.json Quick-Import Card */}
+      {/* Legacy Subwake custom-models.json Quick-Import Card */}
       {hasV1Bridge && (
         <section className="cy-page-card">
           <div className="cy-page-card-head">
@@ -3820,13 +3824,13 @@ export function SettingsPage({
               <div>
                 <h2 className="cy-page-card-title">
                   {bi(
-                    "导入旧版 CodeY 自定义 API 模型",
-                    "Import Legacy CodeY Custom API Models"
+                    "导入旧版 Subwake 自定义 API 模型",
+                    "Import Legacy Subwake Custom API Models"
                   )}
                 </h2>
                 <p className="cy-page-card-desc">
                   {bi(
-                    "从旧版 CodeY 的 custom-models.json 导入自定义 API 模型。",
+                    "从旧版 Subwake 的 custom-models.json 导入自定义 API 模型。",
                     "Import custom API models from a legacy custom-models.json file."
                   )}
                 </p>
@@ -5121,25 +5125,20 @@ export function SettingsPage({
               <span className="cy-page-card-icon">
                 <IconEdit size={15} />
               </span>
-              <h2 className="cy-page-card-title">
-                {t("settings.coordinatorNameTitle")}
-              </h2>
+              <div>
+                <h2 className="cy-page-card-title">
+                  {t("settings.coordinatorNameTitle")}
+                </h2>
+                <p className="cy-page-card-desc">
+                  {t("settings.coordinatorNameDesc")}
+                </p>
+              </div>
             </div>
           </div>
-          <p className="cy-page-card-desc" style={{ marginTop: 0, marginBottom: 12 }}>
-            {t("settings.coordinatorNameDesc")}
-          </p>
-          <div
-            style={{
-              display: "flex",
-              gap: 10,
-              alignItems: "center",
-              flexWrap: "wrap",
-            }}
-          >
+          <div className="cy-coord-name-form">
             <input
               type="text"
-              className="cy-input"
+              className="cy-input cy-coord-name-input"
               aria-label={t("settings.coordinatorNameLabel")}
               value={coordinatorNameDraft}
               maxLength={32}
@@ -5154,7 +5153,6 @@ export function SettingsPage({
                   void handleSaveCoordinatorName();
                 }
               }}
-              style={{ flex: "1 1 240px", maxWidth: 360 }}
             />
             <button
               type="button"
@@ -5175,17 +5173,10 @@ export function SettingsPage({
             </button>
           </div>
           {coordinatorNameError ? (
-            <p
-              role="alert"
-              style={{
-                marginTop: 8,
-                marginBottom: 0,
-                fontSize: 12,
-                color: "var(--cy-danger, #ef4444)",
-              }}
-            >
-              {coordinatorNameError}
-            </p>
+            <div className="cy-update-callout" data-tone="error" role="alert">
+              <IconAlert size={14} className="cy-update-callout-icon" />
+              <span>{coordinatorNameError}</span>
+            </div>
           ) : null}
         </section>
 
@@ -5287,7 +5278,10 @@ export function SettingsPage({
             const effectStyle = prismSettings.effectStyle;
             const cfg = getActivePrismToneConfig(prismSettings);
             const presets = PRISM_COLOR_PRESETS[tone];
-            const activePresetId = matchingPrismPresetId(cfg.colors, tone);
+            const isCustomColorMode = cfg.colorMode === "custom";
+            const activePresetId = isCustomColorMode
+              ? null
+              : matchingPrismPresetId(cfg.colors, tone);
             const isDefault = isDefaultPrismToneConfig(cfg, tone);
 
             if (!showStudio) {
@@ -5516,7 +5510,7 @@ export function SettingsPage({
 
                   <div
                     className="cy-prism-presets-row"
-                    role="group"
+                    role="radiogroup"
                     aria-label={
                       effectStyle === "glow"
                         ? t("settings.prismGlowColorsLabel")
@@ -5524,17 +5518,19 @@ export function SettingsPage({
                     }
                   >
                     {presets.map((preset) => {
-                      const active = activePresetId === preset.id;
+                      const active = !isCustomColorMode && activePresetId === preset.id;
                       const swatchBg = `linear-gradient(135deg, ${preset.colors[0]} 0%, ${preset.colors[1]} 36%, ${preset.colors[2]} 68%, ${preset.colors[3]} 100%)`;
                       return (
                         <button
                           key={preset.id}
                           type="button"
+                          role="radio"
                           className={cn("cy-prism-preset-btn", active && "is-active")}
-                          aria-pressed={active}
+                          aria-checked={active}
                           onClick={() =>
                             onUpdatePrismSettings({
                               toneConfig: {
+                                colorMode: "preset",
                                 colors: [...preset.colors] as [
                                   string,
                                   string,
@@ -5555,56 +5551,104 @@ export function SettingsPage({
                         </button>
                       );
                     })}
+
+                    <button
+                      type="button"
+                      role="radio"
+                      className={cn(
+                        "cy-prism-preset-btn cy-prism-preset-custom",
+                        isCustomColorMode && "is-active"
+                      )}
+                      aria-checked={isCustomColorMode}
+                      onClick={() => {
+                        const targetCustom = [...cfg.customColors] as [
+                          string,
+                          string,
+                          string,
+                          string,
+                        ];
+                        onUpdatePrismSettings({
+                          toneConfig: {
+                            colorMode: "custom",
+                            colors: targetCustom,
+                            customColors: targetCustom,
+                          },
+                        });
+                      }}
+                    >
+                      <span
+                        className="cy-prism-preset-swatch is-custom"
+                        style={{
+                          background: `conic-gradient(from 0deg, ${cfg.customColors[0]}, ${cfg.customColors[1]}, ${cfg.customColors[2]}, ${cfg.customColors[3]}, ${cfg.customColors[0]})`,
+                        }}
+                        aria-hidden="true"
+                      />
+                      <span>{t("settings.prismPresetCustom")}</span>
+                      {isCustomColorMode && (
+                        <IconCheck size={11} className="cy-prism-preset-check" />
+                      )}
+                    </button>
                   </div>
 
-                  <div className="cy-prism-swatches-row">
-                    {cfg.colors.map((hex, idx) => {
-                      const streamLabel = t(
-                        effectStyle === "glow"
-                          ? "settings.prismGlowStream"
-                          : "settings.prismColorStream",
-                        { index: idx + 1 }
-                      );
-                      return (
-                        <label
-                          key={`${tone}-color-${idx}`}
-                          className="cy-prism-swatch-item"
-                        >
-                          <span
-                            className="cy-prism-swatch-well"
-                            style={{ backgroundColor: hex }}
+                  {isCustomColorMode && (
+                    <div className="cy-prism-swatches-row">
+                      {cfg.colors.map((hex, idx) => {
+                        const streamLabel = t(
+                          effectStyle === "glow"
+                            ? "settings.prismGlowStream"
+                            : "settings.prismColorStream",
+                          { index: idx + 1 }
+                        );
+                        return (
+                          <label
+                            key={`${tone}-color-${idx}`}
+                            className="cy-prism-swatch-item"
                           >
-                            <input
-                              type="color"
-                              value={hex}
-                              className="cy-prism-color-input"
-                              aria-label={streamLabel}
-                              onChange={(e) => {
-                                const nextColors = [...cfg.colors] as [
-                                  string,
-                                  string,
-                                  string,
-                                  string,
-                                ];
-                                nextColors[idx] = e.target.value;
-                                onUpdatePrismSettings({
-                                  toneConfig: { colors: nextColors },
-                                });
-                              }}
-                            />
-                          </span>
-                          <span className="cy-prism-swatch-meta">
-                            <span className="cy-prism-swatch-name">
-                              {streamLabel}
+                            <span
+                              className="cy-prism-swatch-well"
+                              style={{ backgroundColor: hex }}
+                            >
+                              <input
+                                type="color"
+                                value={hex}
+                                className="cy-prism-color-input"
+                                aria-label={streamLabel}
+                                onChange={(e) => {
+                                  const nextColors = [...cfg.colors] as [
+                                    string,
+                                    string,
+                                    string,
+                                    string,
+                                  ];
+                                  nextColors[idx] = e.target.value;
+                                  onUpdatePrismSettings({
+                                    toneConfig: {
+                                      colorMode: "custom",
+                                      colors: nextColors,
+                                      customColors: [...nextColors] as [
+                                        string,
+                                        string,
+                                        string,
+                                        string,
+                                      ],
+                                    },
+                                  });
+                                }}
+                              />
                             </span>
-                            <span className="cy-prism-swatch-hex cy-tabular">
-                              {hex.toUpperCase()}
+                            <span className="cy-prism-swatch-meta">
+                              <span className="cy-prism-swatch-name">
+                                {streamLabel}
+                              </span>
+                              <span className="cy-prism-swatch-hex cy-tabular">
+                                {hex.toUpperCase()}
+                              </span>
                             </span>
-                          </span>
-                        </label>
-                      );
-                    })}
-                  </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               </div>
             );
@@ -5784,6 +5828,8 @@ export function SettingsPage({
             </div>
           </div>
         </section>
+
+        {desktopUpdate && <UpdateSettings status={desktopUpdate} />}
 
         {/* Keyboard Shortcuts Card */}
         <section className="cy-page-card">
@@ -6467,7 +6513,7 @@ export function SettingsPage({
         </section>
       ) : null}
 
-      {/* Rust v1 Legacy CodeY Config Import Card */}
+      {/* Rust v1 Legacy Subwake Config Import Card */}
       {hasV1Bridge &&
         (hasV1Feature(effectiveV1Caps, "legacy_import") || v1BackendAvailable) && (
           <section className="cy-page-card cy-legacy-import-card">

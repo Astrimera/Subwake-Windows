@@ -80,7 +80,7 @@ export function OrchestrationSettingsSection({
   }, []);
 
   useEffect(() => {
-    if (orchestrationSettings && orchestrationSettings.revision >= saved.revision) {
+    if (orchestrationSettings && orchestrationSettings.revision > saved.revision) {
       syncFromServer(orchestrationSettings);
     }
   }, [orchestrationSettings, saved.revision, syncFromServer]);

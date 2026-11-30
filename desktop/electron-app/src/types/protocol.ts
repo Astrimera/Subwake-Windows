@@ -1,4 +1,4 @@
-/* Exact TypeScript contract matching codex-rs/codey-runtime HTTP API & Electron IPC. */
+/* Exact TypeScript contract matching codex-rs/subwake-runtime HTTP API & Electron IPC. */
 
 export type LocalePreference = "system" | "zh-CN" | "en-US";
 export type ResolvedLocale = "zh-CN" | "en-US";
@@ -500,7 +500,7 @@ export interface WindowStateInfo {
 /* -------------------------------------------------------------------------- */
 
 export type AppPageId =
-  | "codey"
+  | "subwake"
   | "quick"
   | "skills"
   | "plugins"
@@ -652,6 +652,19 @@ export interface AutomationItem {
 export interface DesktopPreferences {
   closeToTray: boolean;
   notificationsEnabled: boolean;
+}
+
+export interface DesktopUpdatePreferences {
+  enabled: boolean;
+  channel: "stable" | "beta";
+}
+
+export interface DesktopUpdateStatus extends DesktopUpdatePreferences {
+  phase: "unavailable" | "off" | "idle" | "checking" | "downloading" | "ready" | "installing" | "error";
+  currentVersion: string | null;
+  version: string | null;
+  progress: number;
+  problem: "busy" | "check" | "download" | "install" | null;
 }
 
 export interface DesktopNotificationPayload {
@@ -1122,7 +1135,7 @@ export interface NativeFuzzyFileMatch {
   indices: number[] | null;
 }
 
-export interface CodeyAgentRoleEntry {
+export interface SubwakeAgentRoleEntry {
   id: string;
   name: string;
   description: string;
@@ -1218,14 +1231,14 @@ export interface AddApiAccountInput {
 }
 
 /* ============================================================================
- * CodeY Rust Backend v1 Protocol Types (HTTP v1, Schema v3, SSE)
+ * Subwake Rust Backend v1 Protocol Types (HTTP v1, Schema v3, SSE)
  * ========================================================================== */
 
 export type V1HttpMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 export interface V1Health {
   status: "ready" | string;
-  backend: "codey" | string;
+  backend: "subwake" | string;
   api_version: number;
   version: string;
 }
@@ -1399,6 +1412,9 @@ export interface V1Run {
   answer_ready: boolean;
   error: string | null;
   cancel_requested: boolean;
+  hop_count?: number;
+  wakeup_cause?: string | null;
+  silent?: boolean;
   started_at: number | null;
   created_at: number;
   updated_at: number;
@@ -1549,6 +1565,21 @@ export interface V1TaskArtifactEvidence {
   sha256: string;
 }
 
+export interface V1ReviewFinding {
+  id: string;
+  task_id: string;
+  finding_code: string;
+  severity: "blocking" | "major" | "minor" | string;
+  location: string;
+  summary: string;
+  status: "open" | "resolved" | "deferred" | "false_positive" | string;
+  resolution_note?: string | null;
+  resolved_commit?: string | null;
+  round: number;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface V1TaskEvidence {
   run_id: string;
   criteria?: string[];
@@ -1560,6 +1591,8 @@ export interface V1TaskEvidence {
   accepted_worker_tasks?: string[];
   missing_checks: string[];
   missing_artifacts: string[];
+  findings?: V1ReviewFinding[];
+  verified_commit?: string | null;
 }
 
 export interface V1TaskDetail {
@@ -1570,6 +1603,9 @@ export interface V1TaskDetail {
 
 export interface V1ApprovalDetail {
   kind: "permission" | "question" | string;
+  mode?: "ask" | "notice" | "fyi" | string;
+  title?: string;
+  text?: string;
   tool?: string;
   action?: string;
   command?: string;
@@ -1578,6 +1614,9 @@ export interface V1ApprovalDetail {
   question?: string;
   prompt?: string;
   options?: string[];
+  recommend?: string;
+  about?: string;
+  dedupe_key?: string;
   arguments?: unknown;
   mcp?: {
     server_id: string;
@@ -1585,6 +1624,92 @@ export interface V1ApprovalDetail {
     tool_name: string;
   };
   [key: string]: unknown;
+}
+
+export interface V1AgentNotice {
+  id: string;
+  dedupe_key?: string | null;
+  kind: "notice" | "fyi" | string;
+  title: string;
+  text: string;
+  about?: string | null;
+  chat_id?: string | null;
+  run_id?: string | null;
+  responsibility_id?: string | null;
+  acknowledged: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface V1ImChannelSummary {
+  id: string;
+  kind: "feishu" | "dingtalk" | "wecom" | "slack" | "discord" | "webhook" | string;
+  name: string;
+  enabled: boolean;
+  endpoint_url: string;
+  has_secret: boolean;
+  notify_kinds: string[];
+  updated_at: number;
+}
+
+export interface V1ImChannelUpsert {
+  kind: string;
+  name: string;
+  enabled?: boolean;
+  endpoint_url: string;
+  secret?: string | null;
+  clear_secret?: boolean;
+  notify_kinds?: string[];
+}
+
+export interface V1WakeupRollup {
+  trigger_rule: string;
+  cause: string;
+  runs: number;
+  silent_runs: number;
+  failed_runs: number;
+  max_hop: number;
+  total_steps: number;
+}
+
+export interface V1WakeupItem {
+  seq: number;
+  run_id: string;
+  chat_id: string;
+  task_id?: string | null;
+  state: string;
+  model_id: string;
+  steps: number;
+  hop_count: number;
+  silent: boolean;
+  trigger_rule: string;
+  cause: string;
+  detail: Record<string, unknown>;
+  error?: string | null;
+  created_at: number;
+}
+
+export interface V1WakeupAudit {
+  max_hop_limit: number;
+  rollup: V1WakeupRollup[];
+  items: V1WakeupItem[];
+}
+
+export interface V1AcpWorker {
+  id: string;
+  name: string;
+  kind: "claude" | "codex" | "gemini" | "opencode" | "custom" | string;
+  command: string;
+  args_json: string;
+  enabled: boolean;
+  updated_at: number;
+}
+
+export interface V1DetectedCliAgent {
+  kind: string;
+  name: string;
+  command: string;
+  available: boolean;
 }
 
 export interface V1Approval {
@@ -1638,6 +1763,8 @@ export interface V1ChatgptAccount {
   source: "oauth" | "codex_import" | string;
   expires_at: number;
   updated_at: number;
+  is_active?: boolean;
+  quota?: V1ChatgptQuota | null;
 }
 
 export interface V1ChatgptQuotaWindow {
@@ -1674,6 +1801,8 @@ export interface V1ChatgptAuthStatus {
   connected: boolean;
   status: "connected" | "pending" | "disconnected";
   account: V1ChatgptAccount | null;
+  active_account_id?: string | null;
+  accounts?: V1ChatgptAccount[];
   pending_login?: { expires_at: number } | null;
   quota: V1ChatgptQuota | null;
   codex_import_available: boolean;
@@ -1683,6 +1812,8 @@ export interface V1ChatgptAuthStatus {
 
 export interface V1ChatgptImportResponse {
   account: V1ChatgptAccount;
+  updated_existing?: boolean;
+  account_count?: number;
   source_path: string;
   models_synced: number;
   quota?: V1ChatgptQuota | null;
@@ -2034,7 +2165,7 @@ export interface V1Snapshot {
   summary_settings: V1SummarySettings;
 }
 
-export interface CodeyDesktopBridge {
+export interface SubwakeDesktopBridge {
   request<T = unknown>(
     path: string,
     body?: unknown,
@@ -2057,20 +2188,24 @@ export interface CodeyDesktopBridge {
   onWindowState(listener: (state: WindowStateInfo) => void): () => void;
   onMenuCommand(listener: (command: string) => void): () => void;
   ensureBackend(): Promise<{ ok: boolean; status?: string; error?: string }>;
-  // CodeY Agent Role TOML files (safely scoped to builtin/user/project agent dirs)
-  listAgentRoles(projectCwd?: string | null): Promise<CodeyAgentRoleEntry[]>;
+  // Subwake Agent Role TOML files (safely scoped to builtin/user/project agent dirs)
+  listAgentRoles(projectCwd?: string | null): Promise<SubwakeAgentRoleEntry[]>;
   saveAgentRole(input: {
     scope: "user" | "project";
     fileName: string;
     content: string;
     projectCwd?: string | null;
-  }): Promise<CodeyAgentRoleEntry>;
+  }): Promise<SubwakeAgentRoleEntry>;
   deleteAgentRole(targetPath: string): Promise<{ ok: boolean }>;
   // Tray / desktop preferences
   setTraySettings?(opts: { closeToTray?: boolean }): Promise<{ ok: boolean; closeToTray: boolean }>;
   getTraySettings?(): Promise<{ closeToTray: boolean }>;
   getDesktopPreferences?(): Promise<DesktopPreferences>;
   setDesktopPreferences?(patch: Partial<DesktopPreferences>): Promise<DesktopPreferences>;
+  getUpdateStatus?(): Promise<DesktopUpdateStatus>;
+  setUpdatePreferences?(patch: Partial<DesktopUpdatePreferences>): Promise<DesktopUpdateStatus>;
+  installUpdate?(): Promise<void>;
+  onUpdateStatus?(listener: (status: DesktopUpdateStatus) => void): () => void;
   // Desktop notifications
   sendNotification?(payload: DesktopNotificationPayload): Promise<{ ok: boolean }>;
   onNotificationClick?(listener: (payload: DesktopNotificationClickPayload) => void): () => void;
@@ -2111,7 +2246,7 @@ export interface CodeyDesktopBridge {
   setAccountsAutoManage?(opts: { autoManage?: boolean; failoverThresholdPct?: number }): Promise<AccountsState>;
   syncAccounts?(opts?: { checkFailover?: boolean }): Promise<AccountsState>;
   onAccountsUpdated?(listener: (state: AccountsState) => void): () => void;
-  // CodeY Rust Backend v1 IPC (Bearer token held exclusively in Electron main process)
+  // Subwake Rust Backend v1 IPC (Bearer token held exclusively in Electron main process)
   v1Request?<T = unknown>(
     method: V1HttpMethod,
     path: string,
@@ -2133,6 +2268,6 @@ export interface CodeyDesktopBridge {
 
 declare global {
   interface Window {
-    codey?: CodeyDesktopBridge;
+    subwake?: SubwakeDesktopBridge;
   }
 }

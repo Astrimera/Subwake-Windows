@@ -92,7 +92,7 @@ impl Connection {
             .send_request(
                 "initialize",
                 json!({"protocolVersion":LEGACY,"capabilities":capabilities,
-                "clientInfo":{"name":"codey-backend","version":env!("CARGO_PKG_VERSION")}}),
+                "clientInfo":{"name":"subwake-backend","version":env!("CARGO_PKG_VERSION")}}),
                 15,
                 &HeaderMap::new(),
             )

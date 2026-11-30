@@ -76,7 +76,7 @@ pub(super) async fn discover(
         .header("MCP-Protocol-Version","2026-07-28").header("Mcp-Method","server/discover")
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{
             "io.modelcontextprotocol/protocolVersion":"2026-07-28",
-            "io.modelcontextprotocol/clientInfo":{"name":"CodeY","version":env!("CARGO_PKG_VERSION")},
+            "io.modelcontextprotocol/clientInfo":{"name":"Subwake","version":env!("CARGO_PKG_VERSION")},
             "io.modelcontextprotocol/clientCapabilities":{}
         }}}))
         .timeout(Duration::from_secs(8)).send().await
@@ -187,7 +187,7 @@ pub(super) async fn register(
         .clone()
         .ok_or_else(|| Fault::invalid("configure the MCP OAuth client_id for this service"))?;
     let response=client.post(url).timeout(Duration::from_secs(12)).json(&json!({
-        "client_name":"CodeY","redirect_uris":[redirect],"grant_types":["authorization_code","refresh_token"],
+        "client_name":"Subwake","redirect_uris":[redirect],"grant_types":["authorization_code","refresh_token"],
         "response_types":["code"],"token_endpoint_auth_method":"none","application_type":"native",
     })).send().await.map_err(|_|Fault::upstream("MCP OAuth client registration failed"))?;
     if !response.status().is_success() {

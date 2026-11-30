@@ -12,6 +12,10 @@ struct Proposal {
     objective: String,
     deliverable: String,
     trigger: Value,
+    #[serde(default)]
+    credential_keys: Vec<String>,
+    #[serde(default)]
+    silent_when_idle: Option<bool>,
 }
 
 pub async fn propose(store: &Store, run: &Run, call_id: &str, args: Value) -> Result<Value> {
@@ -23,7 +27,7 @@ pub async fn propose(store: &Store, run: &Run, call_id: &str, args: Value) -> Re
         // The desktop resolves the local offset when displaying and confirming the draft.
         draft.trigger["offset_minutes"] = json!(0);
     }
-    let plan = WorkPlan {
+    let mut plan = WorkPlan {
         title: draft.title,
         objective: draft.objective,
         deliverable: draft.deliverable,
@@ -33,7 +37,10 @@ pub async fn propose(store: &Store, run: &Run, call_id: &str, args: Value) -> Re
         effort: None,
         model_intensity: None,
         task_precision: None,
+        credential_keys: draft.credential_keys,
+        silent_when_idle: draft.silent_when_idle.unwrap_or(true),
     };
+    plan.normalize_credential_keys()?;
     plan.validate()?;
 
     let project_id = if let Some(project) = draft.project.as_deref() {

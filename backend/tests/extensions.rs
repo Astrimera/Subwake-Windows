@@ -30,7 +30,7 @@ async fn responses_plugin_mcp_question_summary_events_and_svg() -> Result<()> {
         "---\nname: helper\ndescription: Read the test data\n---\nSKILL_READBACK",
     )
     .await?;
-    tokio::fs::write(plugin.join("codey-plugin.json"),json!({"manifest_version":1,"name":"Test plugin",
+    tokio::fs::write(plugin.join("subwake-plugin.json"),json!({"manifest_version":1,"name":"Test plugin",
         "skills":["helper"],"mcp_servers":[{"name":"Testing MCP","transport":{"type":"http","url":format!("{}/mcp",mock.url)}}]}).to_string()).await?;
 
     let backend = Backend::start(&home, &legacy).await?;

@@ -258,15 +258,35 @@ impl Store {
         self.commit(tx).await
     }
 
-    pub async fn active_work_memory(&self, chat: &Chat) -> Result<String> {
+    pub async fn active_work_memory(&self, chat: &Chat, run: Option<&crate::types::Run>) -> Result<String> {
         let supervise = crate::agents::Tier::of(chat).supervises();
+        let active_resp_id: Option<String> = run
+            .and_then(|r| r.wakeup_cause.as_deref())
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .and_then(|v| {
+                v.get("responsibility_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+        let effective_project_id: Option<String> = if let Some(pid) = &chat.project_id {
+            Some(pid.clone())
+        } else if let Some(rid) = active_resp_id.as_deref() {
+            sqlx::query_scalar("SELECT project_id FROM responsibilities WHERE id=?")
+                .bind(rid)
+                .fetch_optional(&self.pool)
+                .await?
+                .flatten()
+        } else {
+            None
+        };
         let entries: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT m.id,m.kind,m.text FROM work_memories m
              WHERE (m.expires_at IS NULL OR m.expires_at>?)
              AND (m.agent_key IS NULL OR ?)
              AND (m.scope_chat_id IS NULL OR m.scope_chat_id=?)
              AND ((m.responsibility_id IS NULL AND (m.project_id IS NULL OR m.project_id=?))
-                OR m.responsibility_id IN (SELECT id FROM responsibilities WHERE chat_id=?))
+                OR (? IS NOT NULL AND m.responsibility_id=?)
+                OR (? IS NULL AND m.responsibility_id IN (SELECT id FROM responsibilities WHERE chat_id=?)))
              ORDER BY (m.responsibility_id IS NOT NULL) DESC,(m.scope_chat_id IS NOT NULL) DESC,
                 (m.project_id IS NOT NULL) DESC,m.updated_at DESC,id
              LIMIT 8",
@@ -274,7 +294,10 @@ impl Store {
         .bind(now())
         .bind(supervise)
         .bind(&chat.id)
-        .bind(&chat.project_id)
+        .bind(&effective_project_id)
+        .bind(&active_resp_id)
+        .bind(&active_resp_id)
+        .bind(&active_resp_id)
         .bind(&chat.id)
         .fetch_all(&self.pool)
         .await?;

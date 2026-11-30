@@ -13,7 +13,7 @@ import { hasV1Feature, v1Api } from "../../lib/v1Client";
 import { MarkdownContent } from "../MarkdownContent";
 import { CustomSelect } from "../CustomSelect";
 import {
-  CodeYMarkSmall,
+  SubwakeMarkSmall,
   IconAlert,
   IconBook,
   IconChevronDown,
@@ -36,7 +36,7 @@ export interface SkillsPageProps {
   projects: LocalProject[];
   activeWorkspace: string;
   v1Capabilities?: V1Capabilities | null;
-  onUseSkillInCodey: (skill: V1Skill, project?: V1Project) => void;
+  onUseSkillInSubwake: (skill: V1Skill, project?: V1Project) => void;
   onUseSkillInQuick: (skill: V1Skill, project?: V1Project) => void;
   onOpenSkillImport?: () => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
@@ -122,7 +122,7 @@ export function SkillsPage({
   projects,
   activeWorkspace,
   v1Capabilities,
-  onUseSkillInCodey,
+  onUseSkillInSubwake,
   onUseSkillInQuick,
   onOpenSkillImport,
   onNotify,
@@ -950,13 +950,13 @@ export function SkillsPage({
                     type="button"
                     className="cy-btn cy-btn-mint"
                     onClick={() =>
-                      onUseSkillInCodey(
+                      onUseSkillInSubwake(
                         selectedItem.skill, selectedItem.source === "project" ? selectedProject ?? undefined : undefined
                       )
                     }
                   >
-                    <CodeYMarkSmall size={15} />
-                    <span>{t("skills.useInCodey")}</span>
+                    <SubwakeMarkSmall size={15} />
+                    <span>{t("skills.useInSubwake")}</span>
                   </button>
                   <button
                     type="button"

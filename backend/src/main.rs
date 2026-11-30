@@ -1,14 +1,14 @@
 use anyhow::Result;
 use clap::Parser;
-use codey_backend::{Config, default_data_dir, serve};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use subwake_backend::{Config, default_data_dir, serve};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
-#[command(name = "codey-backend", version)]
+#[command(name = "subwake-backend", version)]
 struct Args {
-    #[arg(long, env = "CODEY_DATA_DIR")]
+    #[arg(long, env = "SUBWAKE_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[arg(long, env = "SUBWAKE_COORDINATOR_NAME")]
     coordinator_name: Option<String>,
@@ -29,7 +29,7 @@ async fn main() -> Result<()> {
     if let (Some(requests), Some(replies)) =
         (&args.computer_session, &args.computer_session_replies)
     {
-        return codey_backend::serve_computer_session(requests, replies);
+        return subwake_backend::serve_computer_session(requests, replies);
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

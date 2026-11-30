@@ -69,7 +69,7 @@ pub async fn select_model(
     .bind(id)
     .fetch_optional(db)
     .await?
-    .ok_or_else(|| Fault::invalid("choose a configured CodeY model"))?;
+    .ok_or_else(|| Fault::invalid("choose a configured Subwake model"))?;
     let chosen = model(row)?;
     if let Some(level) = effort
         && !chosen.spec.efforts.iter().any(|allowed| allowed == level)

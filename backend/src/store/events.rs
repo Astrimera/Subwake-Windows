@@ -121,8 +121,12 @@ impl Store {
     ) -> Result<Vec<Message>> {
         self.chat(chat).await?;
         Ok(sqlx::query_as(
-            "SELECT * FROM (SELECT * FROM messages WHERE chat_id=? AND seq<?
-            ORDER BY seq DESC LIMIT ?) ORDER BY seq",
+            "SELECT * FROM (
+                SELECT m.* FROM messages m
+                LEFT JOIN runs r ON r.id=m.run_id
+                WHERE m.chat_id=? AND m.seq<? AND COALESCE(r.silent, 0)=0
+                ORDER BY m.seq DESC LIMIT ?
+             ) ORDER BY seq",
         )
         .bind(chat)
         .bind(before.unwrap_or(i64::MAX))
