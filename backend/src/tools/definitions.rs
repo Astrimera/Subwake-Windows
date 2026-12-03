@@ -9,17 +9,31 @@ fn def(name: &str, description: &str, properties: Value, required: &[&str]) -> D
     }
 }
 
+pub fn restart_subwake(launcher: &std::path::Path) -> Definition {
+    let install = launcher.parent().expect("installed launcher has a parent");
+    def(
+        "restart_subwake",
+        &format!("Restart the installed Windows Subwake desktop at {} and resume this run automatically. For a requested self-update, use the user's source checkout to edit, build and test first. Install unlocked assets, then call this tool as the last action. For a backend update pass the absolute path and SHA-256 of the tested release executable. The launcher replaces the locked backend after shutdown. After restart inspect the returned result and continue with the saved instructions.", install.display()),
+        json!({
+            "continuation":{"type":"string","description":"Concrete next step for this agent after restart, including what to verify. Up to 2048 UTF-8 bytes."},
+            "staged_backend":{"type":"string","description":"Optional absolute path to the built replacement subwake-backend.exe."},
+            "expected_sha256":{"type":"string","description":"SHA-256 of the built file. Required with staged_backend."}
+        }),
+        &["continuation"],
+    )
+}
+
 pub fn project_registration() -> [Definition; 2] {
     [
         def(
             "find_project_folders",
-            "Find existing folders to register as Subwake projects. Use a folder name or name fragment in query, and an absolute parent path in within to narrow the search. Omitting within searches common local locations and nearby registered projects. Omitting query lists immediate subfolders. Results are bounded and include searched_roots and truncated.",
+            "Find existing folders. By default search trusted registered projects. Supply a canonical absolute directory in within to search another location, subject to the current permission mode. Omitting query lists immediate subfolders. Results include searched_roots and truncated.",
             json!({"query":{"type":"string"},"within":{"type":"string"}}),
             &[],
         ),
         def(
             "create_project",
-            "Register an existing absolute directory as a Subwake project. Use the folder name by default or specify a title. Returns the project and its ID, reusing any registration for the same folder.",
+            "Register a canonical absolute directory as a Subwake workspace using the current permission mode. Registration grants project agents access to its files. Returns the project and its ID, reusing an existing registration for the same folder.",
             json!({"root":{"type":"string"},"title":{"type":"string"}}),
             &["root"],
         ),
@@ -125,8 +139,8 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "read_chat",
-            "Read recent messages or a page before before_seq. Use message_seq and offset to read the exact text or tool output from one authorized message.",
-            json!({"chat_id":string,"before_seq":number,"message_seq":number,"offset":number}),
+            "Read recent messages or a page before before_seq. Use message_seq to read the exact text or tool output of one authorized message: offset pages forward, tail=true reads the end, and pattern returns matching lines with context.",
+            json!({"chat_id":string,"before_seq":number,"message_seq":number,"offset":number,"tail":{"type":"boolean"},"pattern":string}),
             &[],
         ),
         def(
@@ -221,7 +235,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
                 json!({"path":string,"start_line":number,"line_count":number}),&["path"]),
             def("write_file","Create a new UTF-8 file or replace an existing file when expected_sha256 matches.",
                 json!({"path":string,"text":string,"expected_sha256":optional_string}),&["path","text"]),
-            def("run_command","Run a command from the project root in PowerShell (Windows) or sh. When verifying a required acceptance check on the current task, pass its check_id so the backend binds this execution and its exit code to that check record.",
+            def("run_command","Run a command from the project root in PowerShell (Windows) or sh. When verifying a required acceptance check on the current task, copy its registered command verbatim and pass its check_id so the backend binds this execution and its exit code to that check record.",
                 json!({"command":string,"timeout_seconds":number,"check_id":{"type":["string","null"],"description":"Optional acceptance check ID from the current task (e.g. 'check-1') verified by this command."}}),&["command"]),
             def("publish_artifact","Publish an immutable snapshot of a workspace file as output. Use a relative path.",
                 json!({"path":string}),&["path"]),
@@ -243,10 +257,29 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     list
 }
 
+pub(super) fn enable_workspace_selection(definitions: &mut [Definition]) {
+    for tool in definitions.iter_mut().filter(|tool| {
+        matches!(
+            tool.name.as_str(),
+            "read_project_instructions"
+                | "list_files"
+                | "read_file"
+                | "write_file"
+                | "run_command"
+                | "publish_artifact"
+        )
+    }) {
+        tool.parameters["properties"]["workdir"] = json!({
+            "type":"string",
+            "description":"Absolute working directory. Defaults to the chat's project root. Supply this when the chat has no project."
+        });
+    }
+}
+
 pub fn schedule_followup() -> Definition {
     def(
         "schedule_followup",
-        "Book a one-shot future follow-up wakeup (delay_minutes or run_at_ms) with a reason, then end your turn cleanly instead of sleeping.",
+        "Schedule a one-shot recheck in your own chat (delay_minutes or run_at_ms) with a reason, then end this turn. A delegated recheck continues the same assignment.",
         json!({
             "delay_minutes":{"type":"integer","minimum":1,"maximum":10080},
             "run_at_ms":{"type":"integer"},

@@ -2,7 +2,6 @@ use crate::error::{Fault, Result};
 use crate::types::id;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_TEXT_CHUNK_CHARS: usize = 1800;
@@ -18,13 +17,10 @@ pub(crate) struct IncomingSegmentMedia {
 #[derive(Clone, Debug)]
 pub(crate) struct ParsedIncomingMessage {
     pub text: String,
+    pub command_text: String,
+    pub reply_ids: Vec<String>,
+    pub sent_at_upper_ms: Option<i64>,
     pub media: Vec<IncomingSegmentMedia>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct OutboundDirective {
-    pub kind: String, // "image" | "file"
-    pub path: String,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +170,8 @@ pub(crate) fn percent_encode_query_value(value: &str) -> String {
 
 pub(crate) fn parse_incoming_message(event: &Value, self_id: &str) -> ParsedIncomingMessage {
     let mut text_parts: Vec<String> = Vec::new();
+    let mut reply_ids = Vec::new();
+    let mut reply_positions = Vec::new();
     let mut media: Vec<IncomingSegmentMedia> = Vec::new();
 
     if let Some(segments) = event.get("message").and_then(Value::as_array) {
@@ -260,7 +258,9 @@ pub(crate) fn parse_incoming_message(event: &Value, self_id: &str) -> ParsedInco
                             .map(str::to_owned)
                             .or_else(|| v.as_i64().map(|n| n.to_string()))
                     }) {
+                        reply_positions.push(text_parts.len());
                         text_parts.push(format!("[回复消息 #{reply_id}] "));
+                        reply_ids.push(reply_id);
                     }
                 }
                 "record" => text_parts.push("[收到语音消息]".into()),
@@ -276,17 +276,25 @@ pub(crate) fn parse_incoming_message(event: &Value, self_id: &str) -> ParsedInco
         text_parts.push(raw.to_owned());
     }
 
+    let text = text_parts.join("").trim().to_owned();
+    let mut quotes = reply_positions.into_iter().peekable();
+    let command_text = text_parts.into_iter().enumerate().filter_map(|(index, part)| {
+        if quotes.next_if_eq(&index).is_some() { None } else { Some(part) }
+    }).collect::<String>();
     ParsedIncomingMessage {
-        text: text_parts.join("").trim().to_owned(),
+        text,
+        command_text: command_text.trim().to_owned(),
+        reply_ids,
+        // OneBot timestamps are second-resolution. Local acceptance provides the
+        // millisecond upper bound when delivery and the reply share a second.
+        sent_at_upper_ms: event.get("time").and_then(Value::as_i64).filter(|t| *t > 0)
+            .and_then(|t| t.checked_mul(1000)).and_then(|t| t.checked_add(999)),
         media,
     }
 }
 
-/// Parses `[[qq-image:path]]`, `[[qq-file:path]]`, and local absolute-path Markdown links
-/// `![alt](abs_path)` / `[label](abs_path)`.
-/// Returns `(cleaned_text, directives)`.
-pub(crate) fn extract_outbound_directives(text: &str) -> (String, Vec<OutboundDirective>) {
-    let mut directives = Vec::new();
+/// Render local attachment references as plain text. This path must never read files.
+pub(crate) fn mirrored_reply_text(text: &str) -> String {
     let mut cleaned = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -294,21 +302,13 @@ pub(crate) fn extract_outbound_directives(text: &str) -> (String, Vec<OutboundDi
     while i < bytes.len() {
         // Check [[qq-image:...]] or [[qq-file:...]]
         if text[i..].starts_with("[[qq-image:") || text[i..].starts_with("[[qq-file:") {
-            let (kind, prefix_len) = if text[i..].starts_with("[[qq-image:") {
-                ("image", "[[qq-image:".len())
+            let prefix_len = if text[i..].starts_with("[[qq-image:") {
+                "[[qq-image:".len()
             } else {
-                ("file", "[[qq-file:".len())
+                "[[qq-file:".len()
             };
             if let Some(rel_end) = text[i + prefix_len..].find("]]") {
-                let raw_path = text[i + prefix_len..i + prefix_len + rel_end]
-                    .trim()
-                    .trim_matches('"');
-                if !raw_path.is_empty() {
-                    directives.push(OutboundDirective {
-                        kind: kind.into(),
-                        path: raw_path.to_owned(),
-                    });
-                }
+                cleaned.push_str("[本地附件未发送]");
                 i += prefix_len + rel_end + 2;
                 continue;
             }
@@ -320,12 +320,10 @@ pub(crate) fn extract_outbound_directives(text: &str) -> (String, Vec<OutboundDi
         if (is_img || is_link)
             && let Some(parsed) = parse_local_markdown_link(&text[i..], is_img)
         {
-            directives.push(OutboundDirective {
-                kind: if is_img { "image" } else { "file" }.into(),
-                path: parsed.local_path,
-            });
-            if !parsed.label.is_empty() && !is_img {
+            if !parsed.label.is_empty() {
                 cleaned.push_str(&parsed.label);
+            } else {
+                cleaned.push_str("[本地附件未发送]");
             }
             i += parsed.consumed;
             continue;
@@ -336,31 +334,11 @@ pub(crate) fn extract_outbound_directives(text: &str) -> (String, Vec<OutboundDi
         i += ch.len_utf8();
     }
 
-    // Collapse excessive blank lines left by removed directives.
-    let mut normalized = String::with_capacity(cleaned.len());
-    let mut blank_run = 0usize;
-    for line in cleaned.lines() {
-        if line.trim().is_empty() {
-            blank_run += 1;
-            if blank_run <= 2 {
-                normalized.push('\n');
-            }
-        } else {
-            blank_run = 0;
-            if !normalized.is_empty() && !normalized.ends_with('\n') {
-                normalized.push('\n');
-            }
-            normalized.push_str(line.trim_end());
-            normalized.push('\n');
-        }
-    }
-
-    (normalized.trim().to_owned(), directives)
+    cleaned.trim().to_owned()
 }
 
 struct ParsedMdLink {
     label: String,
-    local_path: String,
     consumed: usize,
 }
 
@@ -380,45 +358,17 @@ fn parse_local_markdown_link(slice: &str, is_img: bool) -> Option<ParsedMdLink> 
     if target.is_empty() || target.contains('\n') {
         return None;
     }
-    let local_path = normalize_local_link_target(target)?;
+    let target = target.trim_matches(['<', '>']);
+    if !(target.to_ascii_lowercase().starts_with("file://")
+        || looks_like_windows_abs(target)
+        || Path::new(target).is_absolute())
+    {
+        return None;
+    }
     Some(ParsedMdLink {
         label: label.trim().to_owned(),
-        local_path,
         consumed: after_bracket + 1 + close_paren + 1,
     })
-}
-
-fn normalize_local_link_target(target: &str) -> Option<String> {
-    let trimmed = target.trim().trim_matches('<').trim_matches('>');
-    // Strip optional line anchor like #L10-L20
-    let without_anchor = trimmed.split('#').next().unwrap_or(trimmed).trim();
-    let lower = without_anchor.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("mailto:")
-        || lower.starts_with("conversation://")
-    {
-        return None;
-    }
-    if let Some(rest) = without_anchor
-        .strip_prefix("file:///")
-        .or_else(|| without_anchor.strip_prefix("FILE:///"))
-    {
-        let decoded = percent_decode_path(rest);
-        let candidate = if cfg!(windows) {
-            decoded.replace('/', "\\")
-        } else {
-            format!("/{decoded}")
-        };
-        if looks_like_windows_abs(&candidate) || Path::new(&candidate).is_absolute() {
-            return Some(candidate);
-        }
-        return None;
-    }
-    if looks_like_windows_abs(without_anchor) {
-        return Some(without_anchor.to_owned());
-    }
-    None
 }
 
 fn looks_like_windows_abs(value: &str) -> bool {
@@ -427,34 +377,6 @@ fn looks_like_windows_abs(value: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
-}
-
-fn percent_decode_path(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 /// Validates that `source` is an existing regular file strictly under one of `allowed_roots`,
@@ -522,18 +444,6 @@ pub(crate) fn freeze_outbound_file(
     })
 }
 
-pub(crate) fn dedup_directives(directives: Vec<OutboundDirective>) -> Vec<OutboundDirective> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for item in directives {
-        let key = format!("{}:{}", item.kind, item.path.to_ascii_lowercase());
-        if seen.insert(key) {
-            out.push(item);
-        }
-    }
-    out
-}
-
 /// Splits text into QQ-friendly chunks of at most `max_chars` Unicode characters,
 /// preferring paragraph (`\n\n`) and newline (`\n`) boundaries.
 pub(crate) fn chunk_text(text: &str, max_chars: usize) -> Vec<String> {
@@ -578,14 +488,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_directives_and_markdown_links() {
+    fn mirrored_text_removes_local_attachment_references() {
         let input = "已完成截图：\n[[qq-image:F:\\demo\\shot.png]]\n报告：[report.pdf](file:///F:/demo/report.pdf)\n官网：[Subwake](https://example.com)";
-        let (cleaned, directives) = extract_outbound_directives(input);
-        assert_eq!(directives.len(), 2);
-        assert_eq!(directives[0].kind, "image");
-        assert_eq!(directives[0].path, r"F:\demo\shot.png");
-        assert_eq!(directives[1].kind, "file");
-        assert!(directives[1].path.ends_with("report.pdf"));
+        let cleaned = mirrored_reply_text(input);
+        assert!(cleaned.contains("report.pdf"));
+        assert!(!cleaned.contains("file:///"));
+        assert!(!cleaned.contains("shot.png"));
         assert!(cleaned.contains("已完成截图"));
         assert!(cleaned.contains("https://example.com"));
         assert!(!cleaned.contains("[[qq-image:"));

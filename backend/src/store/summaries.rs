@@ -1,9 +1,10 @@
+use super::agent_architecture::{AgentArchitectureSettings, read_settings};
 use super::{Store, emit};
 use crate::error::Result;
 use crate::provider;
 use crate::types::now;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -115,7 +116,44 @@ impl Store {
         summary: Summary,
         previous_version: Option<i64>,
     ) -> Result<Option<Summary>> {
+        let data = json!({"chat_id":summary.chat_id,"kind":summary.kind});
+        self.persist_summary(summary, previous_version, ("summary.updated", data), None)
+            .await
+    }
+
+    pub(crate) async fn write_context_checkpoint(
+        &self,
+        summary: Summary,
+        previous_version: Option<i64>,
+        settings: AgentArchitectureSettings,
+        usage: Value,
+    ) -> Result<Option<Summary>> {
+        let data = json!({
+            "chat_id":summary.chat_id, "through_seq":summary.through_seq,
+            "model_id":summary.model_id, "error":summary.error, "usage":usage
+        });
+        self.persist_summary(
+            summary,
+            previous_version,
+            ("context.checkpoint_updated", data),
+            Some(settings),
+        )
+        .await
+    }
+
+    async fn persist_summary(
+        &self,
+        summary: Summary,
+        previous_version: Option<i64>,
+        event: (&str, Value),
+        settings: Option<AgentArchitectureSettings>,
+    ) -> Result<Option<Summary>> {
         let mut tx = self.write().await?;
+        if let Some(expected) = settings
+            && read_settings(&mut *tx).await? != expected
+        {
+            return Ok(None);
+        }
         let current: Option<Summary> =
             sqlx::query_as("SELECT * FROM summaries WHERE chat_id=? AND kind=?")
                 .bind(&summary.chat_id)
@@ -132,12 +170,7 @@ impl Store {
             .bind(&summary.chat_id).bind(&summary.kind).bind(summary.through_seq).bind(summary.through_offset)
             .bind(summary.attempted_seq).bind(&summary.text).bind(&summary.model_id)
             .bind(&summary.error).bind(summary.updated_at).execute(&mut *tx).await?;
-        emit(
-            &mut tx,
-            "summary.updated",
-            json!({"chat_id":summary.chat_id,"kind":summary.kind}),
-        )
-        .await?;
+        emit(&mut tx, event.0, event.1).await?;
         self.commit(tx).await?;
         Ok(Some(summary))
     }

@@ -5,7 +5,6 @@
 mod engine;
 mod failures;
 mod transport;
-mod watchdog;
 mod workers;
 
 use std::io;

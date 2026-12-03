@@ -34,6 +34,8 @@ const {
   abortRequest,
   abortAllRequests,
   ensureBackend,
+  reserveBackendRestart,
+  releaseBackendRestart,
   getV1DataDir,
   shutdownBackend,
   v1Request,
@@ -45,6 +47,7 @@ const {
 const { DesktopUpdater } = require("./desktopUpdater.cjs");
 const { readInstallation } = require("./updateReleases.cjs");
 const { prepareUpdateInstaller } = require("./updateInstall.cjs");
+const { listenForAgentRestart } = require("./agentRestart.cjs");
 const { parseAgentRoleToml } = require("./nativeAppServerClient.cjs");
 const {
   getGitStatus,
@@ -56,6 +59,9 @@ const {
   gitSwitchBranch,
   gitCommit,
 } = require("./gitWorkspace.cjs");
+const {
+  WINDOWS_RESERVED_DEVICE_RE, assertSafeLocalPathString, openLocalPath, openResolvedLocalPath,
+} = require("./localPathSafety.cjs");
 const { AutomationsManager } = require("./automationsManager.cjs");
 const { AccountsManager } = require("./accountsManager.cjs");
 
@@ -155,29 +161,6 @@ const ALLOWED_RPC_METHODS = new Set([
   "turn/settings/update",
 ]);
 
-const DANGEROUS_EXTENSIONS = new Set([
-  ".exe",
-  ".bat",
-  ".cmd",
-  ".ps1",
-  ".vbs",
-  ".vbe",
-  ".js",
-  ".jse",
-  ".wsf",
-  ".wsh",
-  ".msi",
-  ".msp",
-  ".scr",
-  ".com",
-  ".pif",
-  ".lnk",
-  ".hta",
-  ".reg",
-  ".cpl",
-  ".jar",
-]);
-
 const IMAGE_EXTENSIONS = new Set([
   ".png",
   ".jpg",
@@ -186,9 +169,6 @@ const IMAGE_EXTENSIONS = new Set([
   ".webp",
   ".bmp",
 ]);
-
-const WINDOWS_RESERVED_DEVICE_RE =
-  /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
 
 const MAX_AGENT_ROLE_BYTES = 512 * 1024;
 const MAX_MARKDOWN_SAVE_BYTES = 32 * 1024 * 1024;
@@ -273,6 +253,7 @@ let nativeEventsWired = false;
 let isQuitting = false;
 let quitFromTray = false;
 let pendingDesktopUpdate = null;
+let agentRestartReserved = false;
 let desktopUpdater = null;
 let backendShutdownDone = false;
 let backendShutdownInFlight = false;
@@ -468,84 +449,8 @@ function isLoginActive() {
   return true;
 }
 
-function assertSafeLocalPathString(targetPath) {
-  if (
-    typeof targetPath !== "string" ||
-    targetPath.length === 0 ||
-    targetPath.includes("\0")
-  ) {
-    throw new Error("Invalid local file path");
-  }
-  const trimmed = targetPath.trim();
-  if (!trimmed) {
-    throw new Error("Invalid local file path");
-  }
-  // Reject UNC paths (\\server\share, //server/share) and Windows device/extended paths (\\.\, \\?\, \\?\UNC\)
-  if (
-    /^[\\/]{2}/.test(trimmed) ||
-    /^\\\\[.?]\\/i.test(trimmed) ||
-    /^\/\/[.?]\//i.test(trimmed)
-  ) {
-    throw new Error("UNC and device paths are not allowed");
-  }
-  if (!path.isAbsolute(trimmed)) {
-    throw new Error("Path must be absolute");
-  }
-  if (process.platform === "win32") {
-    if (!/^[A-Za-z]:[\\/]/.test(trimmed)) {
-      throw new Error("Windows path must include a local drive letter");
-    }
-    const segments = trimmed.slice(3).split(/[\\/]+/).filter(Boolean);
-    for (const segment of segments) {
-      if (WINDOWS_RESERVED_DEVICE_RE.test(segment)) {
-        throw new Error("Reserved Windows device paths are not allowed");
-      }
-    }
-  }
-  return trimmed;
-}
-
-async function safeOpenLocalPath(targetPath, revealOnly = false) {
-  const safeInput = assertSafeLocalPathString(targetPath);
-  const resolved = path.resolve(safeInput);
-
-  if (
-    /^[\\/]{2}/.test(resolved) ||
-    (process.platform === "win32" && !/^[A-Za-z]:\\/.test(resolved))
-  ) {
-    throw new Error("Resolved path is not a safe local path");
-  }
-
-  let realPath;
-  try {
-    realPath = await fs.promises.realpath(resolved);
-  } catch {
-    throw new Error("Target file or folder does not exist");
-  }
-
-  // Re-verify realpath to block symlinks/junctions pointing to UNC shares or device paths
-  if (
-    /^[\\/]{2}/.test(realPath) ||
-    (process.platform === "win32" && !/^[A-Za-z]:\\/.test(realPath))
-  ) {
-    throw new Error("Symlink target points outside local filesystem");
-  }
-
-  const extResolved = path.extname(resolved).toLowerCase();
-  const extReal = path.extname(realPath).toLowerCase();
-  const isDangerous =
-    DANGEROUS_EXTENSIONS.has(extResolved) || DANGEROUS_EXTENSIONS.has(extReal);
-
-  if (Boolean(revealOnly) || isDangerous) {
-    shell.showItemInFolder(realPath);
-    return { ok: true, revealed: true, opened: false };
-  }
-
-  const openError = await shell.openPath(realPath);
-  if (openError) {
-    throw new Error(openError);
-  }
-  return { ok: true, opened: true, revealed: false };
+function safeOpenLocalPath(targetPath, revealOnly = false) {
+  return openLocalPath(shell, targetPath, revealOnly);
 }
 
 function getProjectsFilePath() {
@@ -1951,6 +1856,7 @@ function installSystemTray() {
       {
         label: "Quit",
         click: () => {
+          if (agentRestartReserved) return;
           quitFromTray = true;
           isQuitting = true;
           app.quit();
@@ -2416,7 +2322,7 @@ function registerIpcHandlers() {
     if (isQuitting) return;
     await desktopUpdater.install(async (file, version, installDir) => {
       const prepared = await prepareUpdateInstaller(file, version, installDir, getV1DataDir());
-      if (isQuitting) {
+      if (isQuitting || agentRestartReserved) {
         await prepared.cancel();
         throw new Error("The desktop is already closing");
       }
@@ -2818,7 +2724,7 @@ async function handleV1OpenFile(opts) {
     if (!isPathInsideDir(realTarget, realRoot)) {
       throw new Error("Workspace file symlink escapes project root");
     }
-    const openRes = await safeOpenLocalPath(realTarget, reveal);
+    const openRes = await openResolvedLocalPath(shell, resolvedTarget, realTarget, reveal);
     return { ...openRes, path: realTarget };
   }
 
@@ -3211,6 +3117,9 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on("before-quit", (event) => {
+    // The restart transaction may still abort. Keep the desktop available
+    // until the helper receives the backend's durable commit.
+    if (agentRestartReserved) { event.preventDefault(); return; }
     isQuitting = true;
     if (!backendShutdownDone) {
       event.preventDefault();
@@ -3274,6 +3183,29 @@ if (!gotSingleInstanceLock) {
   });
 
   void app.whenReady().then(async () => {
+    if (process.platform === "win32" && path.basename(process.execPath).toLowerCase() === "subwakeapp.exe") {
+      listenForAgentRestart({
+        dataDir: getV1DataDir(),
+        reserve() {
+          if (isQuitting || backendShutdownInFlight || pendingDesktopUpdate || agentRestartReserved) return false;
+          if (!reserveBackendRestart()) return false;
+          agentRestartReserved = true;
+          return true;
+        },
+        release() { agentRestartReserved = false; releaseBackendRestart(); },
+        commit() {
+          agentRestartReserved = false;
+          isQuitting = true;
+          backendShutdownDone = true; // The originating backend owns its graceful shutdown.
+          automationsManager?.stop();
+          // A renderer's beforeunload handler can veto app.quit(). The helper
+          // already has a committed restart and is waiting for this exact desktop.
+          setTimeout(() => app.exit(0), 8000).unref();
+          app.quit();
+        },
+        log: appendUiLogLine,
+      });
+    }
     await loadDesktopPreferences().catch(() => {});
     desktopUpdater = new DesktopUpdater({
       userData: app.getPath("userData"),

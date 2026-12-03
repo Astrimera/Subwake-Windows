@@ -157,7 +157,7 @@ async fn wake(db: &mut SqliteConnection, task: &Task, record: Pending) -> Result
         None
     };
     let parent = assignment(db, task).await?;
-    if !Tier::of(&chat).supervises()
+    if (!Tier::of(&chat).supervises() && task.supervisor_run_id.is_none())
         || old
             .as_ref()
             .is_some_and(|run| run.cancel_requested || run.state == "cancelled")

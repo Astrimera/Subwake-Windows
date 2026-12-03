@@ -54,7 +54,7 @@ pub fn routes() -> Router<Arc<Service>> {
 }
 
 async fn models(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
-    Ok(Json(json!({"models":s.store.models().await?})))
+    Ok(Json(json!({"models":s.store.models_with_probes().await?})))
 }
 async fn model_preferences(State(s): State<Arc<Service>>) -> Result<Json<ModelPreferences>> {
     Ok(Json(s.store.model_preferences().await?))
@@ -74,9 +74,10 @@ async fn create_model(
 async fn update_model(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
+    agent: Option<axum::Extension<super::agent_app::AgentRequest>>,
     Body(body): Body<ModelInput>,
 ) -> Result<Json<Value>> {
-    Ok(Json(json!(s.store.save_model(Some(&id), body).await?)))
+    Ok(Json(json!(s.store.save_model_with_policy(Some(&id), body, agent.is_some()).await?)))
 }
 async fn remove_model(
     State(s): State<Arc<Service>>,
@@ -85,31 +86,40 @@ async fn remove_model(
     Ok(Json(s.store.remove_model(&id).await?))
 }
 async fn probe(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    let selected = s.store.resolve_model(&s.client, &id).await?;
+    let ticket = s.store.begin_connection_probe(&id).await?;
+    let outcome = tokio::time::timeout(Duration::from_secs(25), async {
+        let selected = s.store.resolve_model(&s.client, &id).await?;
+        ticket.check_model(&selected.model)?;
+        test_connection(&s, &selected).await
+    })
+    .await
+    .unwrap_or_else(|_| Err(crate::error::Fault::upstream("model probe timed out")));
+    s.store.finish_connection_probe(ticket, outcome.is_ok()).await?;
+    Ok(Json(json!({"ok":true,"model_id":id,"usage":outcome?.usage})))
+}
+
+async fn test_connection(s: &Service, selected: &provider::RegistryReply) -> Result<provider::Reply> {
     let history = [Item::User {
         text: "Reply with OK.".into(),
         files: vec![],
     }];
-    let result = tokio::time::timeout(
-        Duration::from_secs(25),
-        provider::generate_with_store(
+    provider::generate_with_store(
             &s.client,
             Some(&s.store),
-            &selected,
+            selected,
             Prompt {
                 effort: None,
                 service_tier: None,
+                cache_key: None,
+                turn_id: None,
                 instructions: "Subwake connection test. Respond briefly.",
                 history: &history,
                 files: &HashMap::new(),
                 tools: &[],
             },
             |_| async { Ok(()) },
-        ),
     )
     .await
-    .map_err(|_| crate::error::Fault::upstream("model probe timed out"))??;
-    Ok(Json(json!({"ok":true,"model_id":id,"usage":result.usage})))
 }
 async fn summary_settings(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
     Ok(Json(json!(s.store.summary_settings().await?)))

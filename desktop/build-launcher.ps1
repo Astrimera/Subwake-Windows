@@ -15,7 +15,8 @@ $coordinatorSource = Join-Path $PSScriptRoot 'CoordinatorService.cs'
     /reference:System.Web.Extensions.dll `
     "/win32icon:$icon" `
     "/out:$output" `
-    $source $coordinatorSource
+    $source $coordinatorSource (Join-Path $PSScriptRoot 'AgentRestart.cs') `
+    (Join-Path $PSScriptRoot 'RestartPipe.cs') (Join-Path $PSScriptRoot 'RestartCandidate.cs')
 if ($LASTEXITCODE -ne 0) {
     throw 'Subwake launcher compilation failed.'
 }

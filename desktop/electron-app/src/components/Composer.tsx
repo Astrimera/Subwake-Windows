@@ -5,8 +5,10 @@ import React, {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { useI18n } from "../i18n";
+import { getComposerDraft } from "../lib/composerDraft";
 import {
   basename,
   cn,
@@ -40,7 +42,8 @@ import type {
   TaskPrecision,
   V1ChatSettings,
   V1ExtensionsCatalog,
-  V1Permissions,
+  V1GlobalPermissionPatch,
+  V1GlobalPermissions,
   V1Role,
   V1ServiceTierOption,
 } from "../types/protocol";
@@ -120,8 +123,8 @@ export interface ComposerProps {
   onChangePermissions?: (perm: PermissionSelection) => void;
   onOpenModels?: () => void;
   v1ChatSettings?: V1ChatSettings | null;
-  globalPermissions?: V1Permissions | null;
-  onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
+  globalPermissions?: V1GlobalPermissions | null;
+  onChangeGlobalPermissions?: (patch: V1GlobalPermissionPatch) => void;
   v1Roles?: V1Role[];
   v1Extensions?: V1ExtensionsCatalog | null;
   globalCoordinator?: boolean;
@@ -139,12 +142,6 @@ interface MentionTrigger {
   start: number;
   end: number;
   query: string;
-}
-
-interface MentionedFileEntry {
-  name: string;
-  path: string;
-  relativePath: string;
 }
 
 interface SpeechRecognitionAlternativeLike {
@@ -189,7 +186,6 @@ interface SpeechRecognitionLike extends EventTarget {
 
 type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
 
-const DRAFT_PREFIX = "subwake-draft:";
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 const CODE_EXT_RE =
   /\.(tsx?|jsx?|mjs|cjs|rs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|css|scss|less|html?|vue|svelte|json|toml|ya?ml|sql|sh|ps1|bat|md|mdx)$/i;
@@ -254,26 +250,6 @@ interface UnifiedModelOption {
   efforts: string[];
   serviceTiers: V1ServiceTierOption[];
   defaultEffort?: string | null;
-}
-
-function readDraft(key: string): string {
-  try {
-    return localStorage.getItem(DRAFT_PREFIX + key) || "";
-  } catch {
-    return "";
-  }
-}
-
-function writeDraft(key: string, value: string): void {
-  try {
-    if (value) {
-      localStorage.setItem(DRAFT_PREFIX + key, value);
-    } else {
-      localStorage.removeItem(DRAFT_PREFIX + key);
-    }
-  } catch {
-    // ignore storage errors
-  }
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -436,7 +412,11 @@ function renderHighlightedPath(
   return nodes;
 }
 
-export function Composer({
+export function Composer(props: ComposerProps) {
+  return <DraftComposer key={props.draftKey} {...props} />;
+}
+
+function DraftComposer({
   mode,
   draftKey,
   disabled = false,
@@ -483,13 +463,14 @@ export function Composer({
   onSubmit,
 }: ComposerProps) {
   const { t, locale } = useI18n();
-  const [text, setText] = useState<string>(() => readDraft(draftKey));
-  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const store = getComposerDraft(draftKey);
+  const { content, sending: localSending } = useSyncExternalStore(store.subscribe, store.snapshot);
+  const { text, attachments, mentions } = content;
+  const { setText, setAttachments } = store;
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
   const [targetSearch, setTargetSearch] = useState("");
   const [focused, setFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [localSending, setLocalSending] = useState(false);
   const [sendLaunching, setSendLaunching] = useState(false);
 
   // @file mention autocomplete state
@@ -513,13 +494,11 @@ export function Composer({
   const targetSearchInputRef = useRef<HTMLInputElement | null>(null);
   const composingRef = useRef(false);
   const dragDepthRef = useRef(0);
-  const prevDraftKeyRef = useRef(draftKey);
   const textRef = useRef<string>(text);
   textRef.current = text;
   const lastPrefillNonceRef = useRef<number | null>(null);
   const prefillRafRef = useRef<number | null>(null);
   const mentionReqSeqRef = useRef(0);
-  const mentionedFilesRef = useRef<Map<string, MentionedFileEntry>>(new Map());
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const voiceHintTimerRef = useRef<number | null>(null);
   const sendLaunchTimerRef = useRef<number | null>(null);
@@ -594,30 +573,6 @@ export function Composer({
     };
   }, [stopVoiceRecognition]);
 
-  // Reload draft when draftKey changes (switching chats / targets)
-  useEffect(() => {
-    if (prevDraftKeyRef.current !== draftKey) {
-      prevDraftKeyRef.current = draftKey;
-      const loaded = readDraft(draftKey);
-      textRef.current = loaded;
-      setText(loaded);
-      setAttachments([]);
-      setOpenMenu(null);
-      setMentionTrigger(null);
-      setMentionDismissedKey(null);
-      setMentionMatches([]);
-      setMentionHasResult(false);
-      setMentionLoading(false);
-      mentionedFilesRef.current.clear();
-      stopVoiceRecognition(true);
-    }
-  }, [draftKey, stopVoiceRecognition]);
-
-  // Persist draft text for current key
-  useEffect(() => {
-    writeDraft(draftKey, textRef.current);
-  }, [draftKey, text]);
-
   // Apply explicit prefill payloads (Skill handoff, Quote Message, Review Git Changes)
   useEffect(() => {
     if (!prefill || !prefill.text) return;
@@ -629,7 +584,6 @@ export function Composer({
     setText(nextText);
     setOpenMenu(null);
     setMentionTrigger(null);
-    writeDraft(draftKey, nextText);
     onConsumePrefill?.();
 
     if (prefillRafRef.current !== null) {
@@ -644,7 +598,7 @@ export function Composer({
       el.setSelectionRange(end, end);
       el.scrollTop = el.scrollHeight;
     });
-  }, [draftKey, onConsumePrefill, prefill]);
+  }, [setText, onConsumePrefill, prefill]);
 
   // Auto-grow textarea height smoothly
   useLayoutEffect(() => {
@@ -806,7 +760,7 @@ export function Composer({
       const nextCursor =
         before.length + inserted.length + (!needsTrailingSpace && after.startsWith(" ") ? 1 : 0);
 
-      mentionedFilesRef.current.set(relativePath, {
+      store.addMention({
         name: match.file_name || relativePath.split("/").pop() || relativePath,
         path: resolvedPath,
         relativePath,
@@ -1093,7 +1047,8 @@ export function Composer({
   );
 
   const isV1PermMode = Boolean(v1ChatSettings && onChangeV1Settings);
-  const v1Permissions = globalPermissions ?? v1ChatSettings?.permissions;
+  const v1Permissions = globalPermissions?.permissions ?? v1ChatSettings?.permissions;
+  const fullAccess = globalPermissions?.full_access;
   const permissionLabel = t(globalPermissions ? "v1.permGlobal" : "chat.permissionsLabel");
 
   const emitV1Settings = useCallback(
@@ -1151,6 +1106,7 @@ export function Composer({
   }, [v1ChatSettings]);
 
   const v1PermSummaryLabel = useMemo(() => {
+    if (fullAccess) return t("chat.permFullAccess");
     if (!v1Permissions) return "";
     const p = v1Permissions;
     if (p.write === "allow" && p.shell === "allow" && p.mcp === "allow") {
@@ -1163,7 +1119,7 @@ export function Composer({
       return t("v1.permAsk");
     }
     return permissionLabel;
-  }, [permissionLabel, t, v1Permissions]);
+  }, [fullAccess, permissionLabel, t, v1Permissions]);
 
   const activeSandboxLabel = useMemo(() => {
     if (isV1PermMode) return v1PermSummaryLabel;
@@ -1197,6 +1153,7 @@ export function Composer({
 
   const permTriggerTooltip = useMemo(() => {
     if (isV1PermMode && v1Permissions) {
+      if (fullAccess) return t("v1.fullAccessDescription");
       const p = v1Permissions;
       const parts = [
         permissionLabel,
@@ -1228,6 +1185,7 @@ export function Composer({
     activeSandboxLabel,
     activeServiceTier,
     activeV1Role,
+    fullAccess,
     isV1PermMode,
     permissionLabel,
     t,
@@ -1235,11 +1193,13 @@ export function Composer({
   ]);
 
   const isBusy = sending || localSending;
-  const isUnconfigured = mode === "coordinator" && Boolean(connections && !connections.ready);
+  const isUnconfigured = mode === "coordinator" && Boolean(connections &&
+    (connections.probeCounts ? connections.probeCounts.configured === 0 : !connections.ready));
   const canSend =
     !disabled &&
     !isBusy &&
     !isUnconfigured &&
+    attachments.every((item) => item.path || item.dataUrl) &&
     (text.trim().length > 0 || attachments.length > 0);
 
   const appendAttachments = useCallback((incoming: ComposerAttachment[]) => {
@@ -1510,9 +1470,9 @@ export function Composer({
       { type: "text", text: effectiveText, text_elements: [] },
     ];
 
-    if (mentionedFilesRef.current.size > 0) {
+    if (mentions.size > 0) {
       const seenMentionPaths = new Set<string>();
-      for (const [relPath, entry] of mentionedFilesRef.current.entries()) {
+      for (const [relPath, entry] of mentions) {
         if (effectiveText.includes(`@${relPath}`) && !seenMentionPaths.has(entry.path)) {
           seenMentionPaths.add(entry.path);
           input.push({
@@ -1538,7 +1498,7 @@ export function Composer({
     setMentionDismissedKey(null);
     setMentionMatches([]);
     setMentionHasResult(false);
-    setLocalSending(true);
+    if (!store.beginSend(content)) return;
     setSendLaunching(true);
     if (sendLaunchTimerRef.current !== null) {
       window.clearTimeout(sendLaunchTimerRef.current);
@@ -1553,20 +1513,11 @@ export function Composer({
         attachments: currentAttachments,
         input,
       });
-      textRef.current = "";
-      setText("");
-      setAttachments([]);
-      mentionedFilesRef.current.clear();
-      writeDraft(draftKey, "");
-      if (textareaRef.current) {
-        textareaRef.current.style.height = "auto";
-      }
+      store.finishSend(content, true);
     } catch {
-      // Keep text & attachments intact on submission error
-    } finally {
-      setLocalSending(false);
+      store.finishSend(content, false);
     }
-  }, [attachments, canSend, draftKey, isListening, onSubmit, stopVoiceRecognition, text]);
+  }, [attachments, canSend, content, isListening, mentions, onSubmit, stopVoiceRecognition, store, text]);
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -2051,7 +2002,9 @@ export function Composer({
                 <span className="cy-composer-chip-name" title={att.path || att.name}>
                   {att.name}
                 </span>
-                {att.size ? (
+                {!att.path && !att.dataUrl ? (
+                  <span className="cy-composer-chip-size" role="status">{t("chat.attachmentReselect")}</span>
+                ) : att.size ? (
                   <span className="cy-composer-chip-size cy-tabular">
                     {formatBytes(att.size)}
                   </span>
@@ -2540,9 +2493,8 @@ export function Composer({
                   "cy-composer-trigger",
                   openMenu === "permissions" && "is-open",
                   (!isV1PermMode && permissions.sandboxMode === "dangerFullAccess") ||
-                    (isV1PermMode &&
-                      v1Permissions?.write === "allow" &&
-                      v1Permissions?.shell === "allow")
+                    (isV1PermMode && (fullAccess ||
+                      (v1Permissions?.write === "allow" && v1Permissions?.shell === "allow")))
                     ? "is-warn"
                     : false,
                   hasPermBadges && "has-perm-badges"
@@ -2620,6 +2572,8 @@ export function Composer({
                       </div>
                       <PermissionMatrix
                         permissions={v1Permissions}
+                        fullAccess={fullAccess}
+                        onFullAccessChange={onChangeGlobalPermissions && ((full_access) => onChangeGlobalPermissions({ full_access }))}
                         disabled={disabled}
                         onChange={(patch) => {
                           if (globalPermissions && onChangeGlobalPermissions) {

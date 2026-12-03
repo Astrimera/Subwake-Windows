@@ -37,7 +37,7 @@ impl IsolateExecutionWatchdog {
         let shared = Arc::new((Mutex::new(Execution::default()), Condvar::new()));
         let observer = Observer(Arc::clone(&shared));
         let thread = std::thread::Builder::new()
-            .name("ui-plugin-watchdog".into())
+            .name("code-mode-watchdog".into())
             .spawn(move || {
                 let (lock, changed) = &*shared;
                 let mut state = lock
@@ -69,7 +69,7 @@ impl IsolateExecutionWatchdog {
         })
     }
 
-    pub(super) fn arm(&self, instance: u64, handle: v8::IsolateHandle) {
+    pub(super) fn arm(&self, instance: u64, handle: v8::IsolateHandle, budget: Duration) {
         let (lock, changed) = &*self.observer.0;
         let mut state = lock
             .lock()
@@ -78,7 +78,7 @@ impl IsolateExecutionWatchdog {
         state.active = Some(Active {
             instance,
             handle,
-            deadline: Instant::now() + Duration::from_millis(100),
+            deadline: Instant::now() + budget,
             terminated: false,
         });
         changed.notify_one();
@@ -91,6 +91,26 @@ impl IsolateExecutionWatchdog {
         })
     }
 
+    /// Charge only active V8 execution; host callbacks and time spent suspended
+    /// between turns do not consume a cell's remaining budget.
+    pub(super) fn run_with_budget<T>(
+        &self,
+        handle: &v8::IsolateHandle,
+        remaining: &mut Duration,
+        turn: impl FnOnce() -> T,
+    ) -> io::Result<T> {
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let start = Instant::now();
+        self.arm(0, handle.clone(), *remaining);
+        let result = turn();
+        let status = self.disarm();
+        *remaining = remaining.saturating_sub(start.elapsed());
+        status?;
+        Ok(result)
+    }
+
     fn disarm_with<'a>(
         &'a self,
         acquire: impl FnOnce(&'a Mutex<Execution>) -> MutexGuard<'a, Execution>,
@@ -98,10 +118,10 @@ impl IsolateExecutionWatchdog {
         let (lock, changed) = &*self.observer.0;
         let active = acquire(lock).active.take();
         changed.notify_one();
-        if active.is_some_and(|active| active.terminated) {
+        if active.is_some_and(|active| active.terminated || Instant::now() >= active.deadline) {
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "plugin execution deadline exceeded",
+                "isolate execution deadline exceeded",
             ))
         } else {
             Ok(())

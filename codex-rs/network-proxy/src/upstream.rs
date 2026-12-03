@@ -1,4 +1,5 @@
 use crate::connect_policy::TargetCheckedTcpConnector;
+use crate::connect_policy::checked_proxy_target;
 use crate::connect_policy::is_non_public_target;
 use crate::policy::is_private_network_ip;
 use crate::state::NetworkProxyState;
@@ -11,6 +12,7 @@ use rama_core::error::OpaqueError;
 use rama_core::extensions::ExtensionsMut;
 use rama_core::extensions::ExtensionsRef;
 use rama_core::service::BoxService;
+use rama_core::service::service_fn;
 use rama_http::Body;
 use rama_http::Request;
 use rama_http::Response;
@@ -24,6 +26,8 @@ use rama_net::address::HostWithPort;
 use rama_net::address::ProxyAddress;
 use rama_net::client::EstablishedClientConnection;
 use rama_net::http::RequestContext;
+use rama_net::Protocol;
+use rama_tcp::client::Request as TcpRequest;
 use rama_tls_rustls::client::TlsConnectorDataBuilder;
 use rama_tls_rustls::client::TlsConnectorLayer;
 use rama_tls_rustls::client::client_root_certs;
@@ -43,6 +47,9 @@ struct ProxyConfig {
     all: Option<ProxyAddress>,
     proxy_private_ips_via_upstream: bool,
 }
+
+#[derive(Clone, Debug)]
+struct SelectedHttpProxy(ProxyAddress);
 
 impl ProxyConfig {
     fn from_env(proxy_private_ips_via_upstream: bool) -> Self {
@@ -129,7 +136,7 @@ impl UpstreamClient {
     pub(crate) fn direct(state: Arc<NetworkProxyState>) -> Self {
         Self::new(
             ProxyConfig::default(),
-            TargetCheckedTcpConnector::new(state),
+            state,
             client_root_certs(),
         )
     }
@@ -137,7 +144,7 @@ impl UpstreamClient {
     pub(crate) fn from_env_proxy(state: Arc<NetworkProxyState>) -> Self {
         Self::new(
             ProxyConfig::from_env(state.proxy_private_ips_via_upstream),
-            TargetCheckedTcpConnector::new(state),
+            state,
             client_root_certs(),
         )
     }
@@ -148,7 +155,7 @@ impl UpstreamClient {
     ) -> Self {
         Self::new(
             ProxyConfig::default(),
-            TargetCheckedTcpConnector::new(state),
+            state,
             tls_root_store,
         )
     }
@@ -159,7 +166,7 @@ impl UpstreamClient {
     ) -> Self {
         Self::new(
             ProxyConfig::from_env(state.proxy_private_ips_via_upstream),
-            TargetCheckedTcpConnector::new(state),
+            state,
             tls_root_store,
         )
     }
@@ -175,10 +182,10 @@ impl UpstreamClient {
 
     fn new(
         proxy_config: ProxyConfig,
-        transport: TargetCheckedTcpConnector,
+        state: Arc<NetworkProxyState>,
         tls_root_store: Arc<rustls::RootCertStore>,
     ) -> Self {
-        let connector = build_http_connector(transport, tls_root_store);
+        let connector = build_http_connector(state, tls_root_store);
         Self {
             connector,
             proxy_config,
@@ -196,13 +203,9 @@ impl Service<Request<Body>> for UpstreamClient {
             .as_ref()
             .map(|ctx| ctx.host_with_port().to_string())
             .unwrap_or_else(|| "<unknown>".to_string());
-        let proxy = request_context.as_ref().map_or_else(
-            || self.proxy_config.proxy_for_protocol(/*is_secure*/ false),
-            |ctx| {
-                self.proxy_config
-                    .proxy_for_target(&ctx.host_with_port(), ctx.protocol.is_secure())
-            },
-        );
+        let proxy = request_context.as_ref().and_then(|ctx| {
+            self.proxy_config.proxy_for_target(&ctx.host_with_port(), ctx.protocol.is_secure())
+        });
         match proxy.as_ref() {
             Some(proxy) => info!(
                 "HTTP upstream route selected (target={authority}, route=upstream_proxy, proxy={})",
@@ -211,7 +214,7 @@ impl Service<Request<Body>> for UpstreamClient {
             None => info!("HTTP upstream route selected (target={authority}, route=direct)"),
         }
         if let Some(proxy) = proxy {
-            req.extensions_mut().insert(proxy);
+            req.extensions_mut().insert(SelectedHttpProxy(proxy));
         }
 
         let connect_started_at = Instant::now();
@@ -259,7 +262,7 @@ impl Service<Request<Body>> for UpstreamClient {
 }
 
 fn build_http_connector(
-    transport: TargetCheckedTcpConnector,
+    state: Arc<NetworkProxyState>,
     tls_root_store: Arc<rustls::RootCertStore>,
 ) -> BoxService<
     Request<Body>,
@@ -267,13 +270,36 @@ fn build_http_connector(
     BoxError,
 > {
     ensure_rustls_crypto_provider();
-    let proxy = HttpProxyConnectorLayer::optional().into_layer(transport);
     let client_config = rustls::ClientConfig::builder_with_protocol_versions(rustls::ALL_VERSIONS)
         .with_root_certificates(tls_root_store)
         .with_no_client_auth();
     let tls_config = TlsConnectorDataBuilder::from(client_config)
         .with_alpn_protocols_http_auto()
         .build();
+    let transport = TlsConnectorLayer::tunnel(None)
+        .with_connector_data(tls_config.clone())
+        .into_layer(TargetCheckedTcpConnector::new(state.clone()));
+    let proxy = HttpProxyConnectorLayer::optional().into_layer(transport);
+    let proxy = service_fn(move |mut req: Request<Body>| {
+        let state = state.clone();
+        let proxy = proxy.clone();
+        async move {
+            if let Some(SelectedHttpProxy(next_hop)) = req.extensions().get::<SelectedHttpProxy>().cloned() {
+                let target = RequestContext::try_from(&req)?.host_with_port();
+                let dial = checked_proxy_target(&state, &target, req.extensions()).await?;
+                if dial != target {
+                    // Pin the upstream hop, even for plaintext HTTP. The enclosed request retains
+                    // its original Host and TLS server name for virtual hosts and certificates.
+                    let mut tunnel = TcpRequest::new(dial).with_protocol(Protocol::HTTPS);
+                    tunnel.extensions_mut().insert(next_hop);
+                    let EstablishedClientConnection { conn, .. } = proxy.serve(tunnel).await?;
+                    return Ok(EstablishedClientConnection { input: req, conn });
+                }
+                req.extensions_mut().insert(next_hop);
+            }
+            proxy.serve(req).await
+        }
+    });
     let tls = TlsConnectorLayer::auto()
         .with_connector_data(tls_config)
         .into_layer(proxy);

@@ -2,6 +2,7 @@ use crate::attribution::BindConnectionAttribution;
 use crate::config::NetworkMode;
 use crate::connect_policy::ResolvedTargetsDenied;
 use crate::connect_policy::TargetCheckedTcpConnector;
+use crate::connect_policy::checked_proxy_target;
 use crate::connection_lifecycle::CancelOnShutdown;
 use crate::mitm;
 use crate::mitm_hook::HookEvaluation;
@@ -508,19 +509,25 @@ where
     }
 
     let mut extensions = upgraded.extensions().clone();
-    if let Some(proxy) = proxy {
+    let dial = if let Some(proxy) = proxy {
+        let dial = checked_proxy_target(&app_state, &authority, &extensions)
+            .await
+            .map_err(OpaqueError::from_boxed)?;
         extensions.insert(proxy);
-    }
+        dial
+    } else {
+        authority.clone()
+    };
 
-    let req = TcpRequest::new_with_extensions(authority.clone(), extensions)
+    let req = TcpRequest::new_with_extensions(dial, extensions)
         .with_protocol(Protocol::HTTPS);
-    let proxy_connector = HttpProxyConnector::optional(TargetCheckedTcpConnector::new(app_state));
     let tls_config = TlsConnectorDataBuilder::new()
         .with_alpn_protocols_http_auto()
         .build();
-    let connector = TlsConnectorLayer::tunnel(None)
+    let transport = TlsConnectorLayer::tunnel(None)
         .with_connector_data(tls_config)
-        .into_layer(proxy_connector);
+        .into_layer(TargetCheckedTcpConnector::new(app_state));
+    let connector = HttpProxyConnector::optional(transport);
     info!("CONNECT upstream dial started (target={authority})");
     let connect_started_at = Instant::now();
     let EstablishedClientConnection { conn: target, .. } = match connector.connect(req).await {

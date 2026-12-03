@@ -40,6 +40,7 @@ test("scheduled v1 tasks persist failures and reconcile a lost run acknowledgmen
       assert.deepEqual(body.settings.permissions, { write: "deny", shell: "deny", mcp: "deny" });
       assert.deepEqual(body.settings.permission_ceiling, body.settings.permissions);
       assert.equal(body.project_id, "project");
+      assert.equal(body.mode, "quick");
       return { id: "chat" };
     }
     if (method === "POST" && route === "/chats/chat/runs") {

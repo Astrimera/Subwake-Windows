@@ -13,8 +13,26 @@ use serde_json::{Value, json};
 use sqlx::{Sqlite, Transaction};
 
 impl Store {
+    #[cfg(test)]
     pub async fn recover(&self) -> Result<()> {
+        self.recover_startup(None).await.map(|_| ())
+    }
+
+    /// The helper publishes a final receipt after the health endpoint and
+    /// desktop respond. Leave only that caller parked while the service starts.
+    pub(crate) async fn recover_startup(
+        &self,
+        request_id: Option<&str>,
+    ) -> Result<Option<(String, String)>> {
         let mut tx = self.write().await?;
+        let deferred: Option<(String, String)> = sqlx::query_as(
+            "SELECT r.id,c.id FROM calls c JOIN runs r ON r.id=c.run_id
+             WHERE c.id=? AND c.state='running' AND r.state='running' AND NOT r.cancel_requested
+             AND json_extract(c.call,'$.name')='restart_subwake' AND c.output IS NOT NULL",
+        )
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         let runs: Vec<Run> = sqlx::query_as(
             "SELECT * FROM runs WHERE state='running' OR
             (cancel_requested=1 AND state NOT IN ('succeeded','failed','cancelled'))",
@@ -24,48 +42,59 @@ impl Store {
         for run in runs {
             if run.cancel_requested {
                 cancel_records(&mut tx, &run).await?;
-                continue;
+            } else if !deferred.as_ref().is_some_and(|(id, _)| id == &run.id) {
+                self.recover_run(&mut tx, &run).await?;
             }
-            // These operations are safe to retry after an interruption.
-            sqlx::query(
-                "UPDATE calls SET state='pending' WHERE run_id=? AND state='running'
-                 AND json_extract(call,'$.name') IN
-                   ('delegate_task','spawn_agent','start_manager','follow_up_task','report_to_parent','review_task',
-                    'find_project_folders','create_project')",
-            )
-            .bind(&run.id)
-            .execute(&mut *tx)
-            .await?;
-            let unclear = sqlx::query(
-                "UPDATE calls SET state='uncertain' WHERE run_id=? AND state='running'",
-            )
-            .bind(&run.id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-                > 0;
-            let state = if unclear { "needs_recovery" } else { "queued" };
-            let reason = unclear.then_some(
-                "backend stopped during a tool call; confirm its effects before retrying",
-            );
-            let transition = change_state(&mut tx, &run, state, reason).await?;
-            if unclear {
-                report(
-                    &mut tx,
-                    &run,
-                    Report {
-                        key: &format!("recovery:{transition}"),
-                        kind: ReportKind::Blocked,
-                        text: "重启时发现工具结果未确认，需要核对后继续。",
-                        message_seq: None,
-                        approval_id: None,
-                    },
-                )
-                .await?;
-            }
-            run_event(&mut tx, &run, "run.recovered", json!({"state":state})).await?;
         }
-        self.commit(tx).await
+        self.commit(tx).await?;
+        Ok(deferred)
+    }
+
+    pub(super) async fn recover_run(
+        &self,
+        db: &mut sqlx::SqliteConnection,
+        run: &Run,
+    ) -> Result<()> {
+        // A new backend is running. Complete the old backend's restart call
+        // before classifying interrupted external effects.
+        self.complete_app_restart(db, run).await?;
+        // These operations are safe to retry after an interruption.
+        sqlx::query(
+            "UPDATE calls SET state='pending' WHERE run_id=? AND state='running'
+             AND json_extract(call,'$.name') IN
+               ('delegate_task','spawn_agent','start_manager','follow_up_task','report_to_parent','review_task',
+                'find_project_folders','create_project')",
+        )
+        .bind(&run.id)
+        .execute(&mut *db)
+        .await?;
+        let unclear =
+            sqlx::query("UPDATE calls SET state='uncertain' WHERE run_id=? AND state='running'")
+                .bind(&run.id)
+                .execute(&mut *db)
+                .await?
+                .rows_affected()
+                > 0;
+        let state = if unclear { "needs_recovery" } else { "queued" };
+        let reason = unclear
+            .then_some("backend stopped during a tool call; confirm its effects before retrying");
+        let transition = change_state(db, run, state, reason).await?;
+        if unclear {
+            report(
+                db,
+                run,
+                Report {
+                    key: &format!("recovery:{transition}"),
+                    kind: ReportKind::Blocked,
+                    text: "重启时发现工具结果未确认，需要核对后继续。",
+                    message_seq: None,
+                    approval_id: None,
+                },
+            )
+            .await?;
+        }
+        run_event(db, run, "run.recovered", json!({"state":state})).await?;
+        Ok(())
     }
 
     pub async fn request_cancel(&self, id: &str) -> Result<Run> {

@@ -70,10 +70,6 @@ impl<'de> Deserialize<'de> for TaskCheck {
     }
 }
 
-pub(crate) fn normalize_command(command: &str) -> String {
-    command.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn normalize_checks(checks: &mut [TaskCheck]) -> Result<()> {
     let mut used = HashSet::new();
     for check in checks.iter_mut() {
@@ -249,7 +245,9 @@ impl Store {
         actor: Option<&Run>,
         mut spec: TaskSpec,
     ) -> Result<Task> {
-        validate(&spec)?;
+        let mut tx = self.write().await?;
+        let full_access = super::permissions::full_access(&mut tx).await?;
+        validate(&spec, full_access)?;
         if spec.task_kind.is_some_and(TaskKind::enforces_read_only) {
             spec.read_only = true;
         }
@@ -262,7 +260,6 @@ impl Store {
             .map(|path| crate::files::paths::relative(path))
             .collect::<Result<Vec<_>>>()?;
         let hash = digest(&serde_json::to_vec(&spec)?);
-        let mut tx = self.write().await?;
         let parent = require_chat(&mut tx, source).await?;
         let old: Option<(String, String)> = sqlx::query_as(
             "SELECT id,request_hash FROM tasks WHERE source_chat_id=? AND request_key=?",
@@ -280,7 +277,7 @@ impl Store {
             return require_task(&mut tx, &id).await;
         }
         let tier = Tier::of(&parent);
-        if !tier.supervises() {
+        if !tier.supervises() && !full_access {
             return Err(Fault::invalid(
                 "only a coordinator or manager can delegate work",
             ));
@@ -312,7 +309,7 @@ impl Store {
                     .and_then(|target| target.project_id.clone())
             })
             .or_else(|| parent.project_id.clone());
-        if tier == Tier::Manager && project != parent.project_id {
+        if !full_access && tier == Tier::Manager && project != parent.project_id {
             return Err(Fault::invalid("send project work to its Subwake manager"));
         }
         let orchestration = crate::orchestration::read_global(&mut tx).await?;
@@ -327,9 +324,17 @@ impl Store {
                 orchestration.review_gate.max_rounds
             )));
         }
-        let routes_to_manager = tier == Tier::Coordinator
-            && project.is_some()
-            && !(spec.read_only && spec.target_tier != Some(DelegationTarget::Manager));
+        let routes_to_manager = project.is_some()
+            && if full_access {
+                requested.is_none()
+                    && (spec.target_tier == Some(DelegationTarget::Manager)
+                        || (tier == Tier::Coordinator
+                            && spec.target_tier.is_none()
+                            && !spec.read_only))
+            } else {
+                tier == Tier::Coordinator
+                    && !(spec.read_only && spec.target_tier != Some(DelegationTarget::Manager))
+            };
         let target = if routes_to_manager {
             let settings = child_settings(&mut tx, &parent, spec.role_id.as_deref(), None).await?;
             spec.project_id = project.clone();
@@ -357,7 +362,7 @@ impl Store {
             {
                 return Err(Fault::invalid("the target chat has a different tier"));
             }
-            if tier == Tier::Manager
+            if !full_access && tier == Tier::Manager
                 && (target_tier != Tier::Worker || target.parent_id.as_deref() != Some(source))
             {
                 return Err(Fault::invalid("a manager can message its own worker chats"));
@@ -365,7 +370,7 @@ impl Store {
             target
         } else {
             let target_tier = spec.target_tier.unwrap_or_default();
-            if tier == Tier::Manager && target_tier != DelegationTarget::Worker {
+            if !full_access && tier == Tier::Manager && target_tier != DelegationTarget::Worker {
                 return Err(Fault::invalid("only the coordinator can start a manager"));
             }
             let ceiling = read_only_ceiling(spec.task_kind, spec.read_only);
@@ -383,6 +388,20 @@ impl Store {
             )
             .await?
         };
+        if full_access {
+            let cycle: bool = sqlx::query_scalar(
+                "WITH RECURSIVE ancestors(id,source_chat_id,parent_task_id) AS (
+                    SELECT id,source_chat_id,parent_task_id FROM tasks WHERE id=?
+                    UNION SELECT t.id,t.source_chat_id,t.parent_task_id FROM tasks t JOIN ancestors a ON t.id=a.parent_task_id)
+                 SELECT ?=? OR EXISTS(SELECT 1 FROM ancestors WHERE source_chat_id=?)"
+            ).bind(actor.and_then(|a| a.task_id.as_deref())).bind(source).bind(&target.id)
+                .bind(&target.id).fetch_one(&mut *tx).await?;
+            if cycle {
+                return Err(Fault::invalid(
+                    "cannot delegate back to the same chat or an assigning ancestor",
+                ));
+            }
+        }
         if let Some(role) = &spec.role_id
             && target.settings.role_id.as_ref() != Some(role)
         {
@@ -405,19 +424,18 @@ impl Store {
             .is_some_and(|r| r.model_id.is_some() || r.model_hint.is_some());
         if let Some(role) = role {
             for check in role.completion_checks {
-                let norm = normalize_command(&check);
                 if !spec
                     .checks
                     .iter()
-                    .any(|existing| normalize_command(&existing.command) == norm)
+                    .any(|existing| existing.command.trim() == check.trim())
                 {
                     spec.checks.push(TaskCheck::from_command(check));
                 }
             }
-            validate(&spec)?;
+            validate(&spec, full_access)?;
         }
         normalize_checks(&mut spec.checks)?;
-        validate(&spec)?;
+        validate(&spec, full_access)?;
         if target.project_id.is_none() && (!spec.artifacts.is_empty() || !spec.checks.is_empty()) {
             return Err(Fault::invalid(
                 "checks and artifacts require a project workspace",
@@ -484,7 +502,7 @@ impl Store {
             String::new()
         } else {
             format!(
-                "\n\n验收命令（执行时请在 run_command 中传入对应 check_id 以便后端核销）\n{}",
+                "\n\n验收命令（请在 run_command 中原样执行登记的命令，并传入对应 check_id）\n{}",
                 spec.checks
                     .iter()
                     .map(TaskCheck::display_summary)
@@ -715,7 +733,7 @@ async fn child_settings(
     Ok(settings)
 }
 
-fn validate(spec: &TaskSpec) -> Result<()> {
+fn validate(spec: &TaskSpec, full_access: bool) -> Result<()> {
     nonempty(&spec.request_id, 160, "request_id")?;
     crate::intensity::ModelIntensity::parse_optional(spec.model_intensity.as_deref())?;
     crate::intensity::TaskPrecision::parse_optional(spec.task_precision.as_deref())?;
@@ -733,7 +751,7 @@ fn validate(spec: &TaskSpec) -> Result<()> {
     for path in &spec.high_risk_paths {
         nonempty(path, 256, "high_risk_path")?;
     }
-    if spec.task_kind.is_some_and(TaskKind::denies_shell) && !spec.checks.is_empty() {
+    if !full_access && spec.task_kind.is_some_and(TaskKind::denies_shell) && !spec.checks.is_empty() {
         return Err(Fault::invalid(
             "read-only advisor tasks cannot require executable shell checks",
         ));

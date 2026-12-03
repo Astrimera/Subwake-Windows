@@ -73,7 +73,8 @@ impl Store {
     pub async fn save_model_service(
         &self,
         identifier: Option<&str>,
-        input: ServiceInput,
+        mut input: ServiceInput,
+        preserve_credential: bool,
     ) -> Result<ModelService> {
         nonempty(&input.name, 128, "model service name")?;
         let url = base_url(&input.url)?.to_string();
@@ -94,6 +95,9 @@ impl Store {
                 return Err(Fault::conflict(
                     "register a new service to change its endpoint",
                 ));
+            }
+            if preserve_credential {
+                input.api_key_env.clone_from(&before.api_key_env);
             }
             let clear = input.clear_secret || input.api_key_env.is_some();
             let rotate = credentials.is_some()
@@ -159,7 +163,7 @@ impl Store {
     }
 
     pub async fn link_model(&self, service_id: &str, mut request: ModelInput) -> Result<Model> {
-        request.service_id = Some(service_id.into());
+        request.service_id = Some(Some(service_id.into()));
         self.save_model(None, request).await
     }
 

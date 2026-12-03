@@ -17,6 +17,7 @@ pub(super) fn install_globals(
     scope: &mut v8::PinScope<'_, '_>,
     enabled_tools: &[EnabledToolMetadata],
 ) -> Result<(), String> {
+    super::value::install_json_encoder(scope)?;
     let global = scope.get_current_context().global(scope);
     delete_global(scope, global, "console")?;
     delete_global(scope, global, "Atomics")?;

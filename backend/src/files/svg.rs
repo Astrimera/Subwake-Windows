@@ -152,10 +152,14 @@ pub fn read(
             "stored SVG content changed"
         );
     }
-    if known == Some(&current.revision) {
-        return Ok(json!({"unchanged":true}));
-    }
-    current.document(&path)
+    let read_only = snapshot_sha256.is_some() || current.permissions.readonly();
+    let mut result = if known == Some(&current.revision) {
+        json!({"unchanged":true})
+    } else {
+        current.document(&path)?
+    };
+    result["read_only"] = Value::Bool(read_only);
+    Ok(result)
 }
 
 pub fn save(root: &Path, source: &Path, expected: &str, text: &str) -> Result<Value> {
@@ -257,10 +261,19 @@ mod tests {
         let file = dunce::canonicalize(file)?;
         let root = file.parent().unwrap();
         let opened = read(root, &file, None, None)?;
+        assert_eq!(opened["read_only"], false);
+        let digest = crate::types::digest(&fs::read(&file)?);
+        let uploaded = read(root, &file, None, Some(&digest))?;
+        assert_eq!(uploaded["read_only"], true);
+        assert_eq!(uploaded["text"], opened["text"]);
         let initial = opened["revision"].as_str().unwrap();
         assert_eq!(
             read(root, &file, Some(initial), None)?,
-            json!({"unchanged":true})
+            json!({"unchanged":true,"read_only":false})
+        );
+        assert_eq!(
+            read(root, &file, Some(initial), Some(&digest))?,
+            json!({"unchanged":true,"read_only":true})
         );
         let external = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>代理修改</text></svg>"#;
         fs::write(&file, encoding.encode(external))?;

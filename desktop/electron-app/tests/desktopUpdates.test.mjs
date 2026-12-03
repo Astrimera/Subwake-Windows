@@ -1,18 +1,25 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import updaterModule from "../electron/desktopUpdater.cjs";
 import releasesModule from "../electron/updateReleases.cjs";
+import signatureModule from "../electron/updateSignature.cjs";
 
 const { DesktopUpdater } = updaterModule;
 const { parseVersion, selectUpdate, SETUP_NAME } = releasesModule;
+const { isAuthentic, signingPayload } = signatureModule;
+const publisher = generateKeyPairSync("ed25519");
 const installation = {
   repository: "Astrimera/Subwake",
   currentVersion: parseVersion("0.4.0"),
   installDir: "example-install",
+  publicKey: publisher.publicKey,
 };
 const payload = Buffer.alloc(100, 42);
 const digest = createHash("sha256").update(payload).digest("hex");
@@ -32,10 +39,17 @@ function response(body, url) {
   return result;
 }
 
-function fixtureFetch(body = payload, onDownload = () => {}) {
+function fixtureFetch(body = payload, onDownload = () => {}, signer = publisher.privateKey) {
   return async (url) => {
     if (url.startsWith("https://api.github.com/")) {
       return response(JSON.stringify([release("v0.5.0"), release("v0.6.0-beta.1", true)]), url);
+    }
+    if (url.endsWith(".sig")) {
+      const prerelease = url.includes("v0.6.0-beta.1/");
+      const version = parseVersion(prerelease ? "0.6.0-beta.1" : "0.5.0");
+      const metadata = { version, prerelease, bytes: payload.length, digest };
+      const signature = sign(null, signingPayload(installation.repository, metadata), signer).toString("base64");
+      return response(signature, url);
     }
     onDownload(url);
     const stream = new ReadableStream({
@@ -101,11 +115,14 @@ test("background download reports progress, reuses the verified installer, and i
 test("turning updates off aborts the request and persists the channel preference", async (t) => {
   const userData = await isolated(t);
   let signal;
+  let started;
+  const requestStarted = new Promise((resolve) => { started = resolve; });
   const updater = new DesktopUpdater({
     userData,
     installation,
     fetch: (_url, options) => {
       signal = options.signal;
+      started();
       return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
     },
     onChange: () => {},
@@ -113,6 +130,7 @@ test("turning updates off aborts the request and persists the channel preference
   t.after(() => updater.stop());
   await updater.start();
   const checking = updater.check();
+  await requestStarted;
   await updater.configure({ enabled: false, channel: "beta" });
   await checking;
   assert.equal(signal.aborted, true);
@@ -139,4 +157,129 @@ test("a corrupted release never becomes installable", async (t) => {
   assert.equal(updater.status().problem, "download");
   assert.deepEqual(await fs.readdir(path.join(userData, "updates")), []);
   await updater.install(() => assert.fail("unverified installer must not execute"));
+});
+
+test("the signing tool signs metadata for the intended publisher, version, channel, and installer", async (t) => {
+  const temp = await isolated(t);
+  const file = path.join(temp, SETUP_NAME);
+  const key = path.join(temp, "test-only-key.pem");
+  await fs.writeFile(file, payload);
+  await fs.writeFile(key, publisher.privateKey.export({ format: "pem", type: "pkcs8" }));
+  const script = fileURLToPath(new URL("../../../installer/sign-update.cjs", import.meta.url));
+  await promisify(execFile)(process.execPath, [script, file, installation.repository, "v0.5.0", key, "--prerelease"]);
+  const update = {
+    version: parseVersion("0.5.0"), prerelease: true, bytes: payload.length, digest,
+    signature: (await fs.readFile(file + ".sig", "utf8")).trim(),
+  };
+  assert.ok(isAuthentic(installation, update));
+  assert.equal(isAuthentic({ ...installation, repository: "another/repository" }, update), false);
+  assert.equal(isAuthentic(installation, { ...update, prerelease: false }), false);
+  assert.equal(isAuthentic(installation, { ...update, version: parseVersion("0.5.1") }), false);
+  assert.equal(isAuthentic(installation, { ...update, bytes: 101 }), false);
+  assert.equal(isAuthentic(installation, { ...update, digest: "1".repeat(64) }), false);
+});
+
+test("an untrusted release signature blocks installer download and launch", async (t) => {
+  const userData = await isolated(t);
+  let downloads = 0;
+  const signer = generateKeyPairSync("ed25519").privateKey;
+  const updater = new DesktopUpdater({
+    userData, installation, fetch: fixtureFetch(payload, () => { downloads++; }, signer), onChange: () => {},
+  });
+  t.after(() => updater.stop());
+  await updater.start();
+  await updater.check();
+  assert.equal(updater.status().phase, "error");
+  assert.equal(downloads, 0);
+  await updater.install(() => assert.fail("untrusted publisher"));
+});
+
+test("only a packaged public Ed25519 key can enable the installed updater", async (t) => {
+  const dir = await isolated(t);
+  const appPath = path.join(dir, "app", "resources", "app");
+  const execPath = path.join(dir, "app", "SubwakeApp.exe");
+  await fs.mkdir(appPath, { recursive: true });
+  await fs.writeFile(path.join(dir, "Subwake.exe"), "");
+  await fs.writeFile(path.join(dir, "install-config.json"), JSON.stringify({ app: "Subwake", version: "0.4.0" }));
+  const read = () => releasesModule.readInstallation(execPath, appPath, "win32", "x64");
+  const setKey = (publicKeyPem) => fs.writeFile(path.join(appPath, "update-feed.json"),
+    JSON.stringify({ repository: installation.repository, publicKeyPem }));
+  await setKey(undefined);
+  assert.equal(read(), null);
+  await setKey(publisher.privateKey.export({ format: "pem", type: "pkcs8" }));
+  assert.equal(read(), null);
+  await setKey(publisher.publicKey.export({ format: "pem", type: "spki" }));
+  assert.ok(read().publicKey.equals(publisher.publicKey));
+});
+
+test("a beta receipt cannot be installed after switching to stable while offline", async (t) => {
+  const userData = await isolated(t);
+  await fs.writeFile(path.join(userData, "update-preferences.json"), JSON.stringify({ channel: "beta" }));
+  let online = true;
+  const transport = fixtureFetch();
+  const updater = new DesktopUpdater({
+    userData, installation, onChange: () => {},
+    fetch: (...args) => { if (!online) throw new Error("offline"); return transport(...args); },
+  });
+  t.after(() => updater.stop());
+  await updater.start();
+  await updater.check();
+  assert.equal(updater.status().version, "0.6.0-beta.1");
+  online = false;
+  await updater.configure({ channel: "stable" });
+  await updater.check();
+  assert.equal(updater.status().phase, "error");
+  await updater.install(() => assert.fail("a beta update was offered on the stable channel"));
+});
+
+test("a cached, authenticated installer can be installed after restarting offline", async (t) => {
+  const userData = await isolated(t);
+  const online = new DesktopUpdater({ userData, installation, fetch: fixtureFetch(), onChange: () => {} });
+  t.after(() => online.stop());
+  await online.start();
+  await online.check();
+  online.stop();
+  const offline = async () => { throw new Error("offline"); };
+  const reopened = new DesktopUpdater({ userData, installation, fetch: offline, onChange: () => {} });
+  t.after(() => reopened.stop());
+  await reopened.start();
+  await reopened.check();
+  assert.equal(reopened.status().phase, "ready");
+  let launched = false;
+  await reopened.install(async (file) => { launched = true; assert.deepEqual(await fs.readFile(file), payload); });
+  assert.equal(launched, true);
+});
+
+test("a changed receipt or installer cannot launch offline", async (t) => {
+  const userData = await isolated(t);
+  const online = new DesktopUpdater({ userData, installation, fetch: fixtureFetch(), onChange: () => {} });
+  t.after(() => online.stop());
+  await online.start();
+  await online.check();
+  online.stop();
+  const offline = async () => { throw new Error("offline"); };
+  const reopen = () => {
+    const updater = new DesktopUpdater({ userData, installation, fetch: offline, onChange: () => {} });
+    t.after(() => updater.stop());
+    return updater;
+  };
+  const cached = reopen();
+  await cached.start();
+  await cached.check();
+  const installer = path.join(userData, "updates", SETUP_NAME);
+  await fs.writeFile(installer, Buffer.alloc(payload.length, 9));
+  await cached.install(() => assert.fail("altered installer launched"));
+  await cached.check();
+  assert.equal(cached.status().phase, "error");
+  cached.stop();
+
+  await fs.writeFile(installer, payload);
+  const receiptFile = path.join(userData, "updates", "verified-release.json");
+  const receipt = JSON.parse(await fs.readFile(receiptFile, "utf8"));
+  await fs.writeFile(receiptFile, JSON.stringify({ ...receipt, version: "0.9.1" }));
+  const changed = reopen();
+  await changed.start();
+  await changed.check();
+  assert.equal(changed.status().phase, "error");
+  await changed.install(() => assert.fail("altered receipt accepted"));
 });

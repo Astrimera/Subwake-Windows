@@ -6,7 +6,7 @@ const path = require("node:path");
 const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 
-const DEFAULT_REPOSITORY = "Astrimera/Subwake";
+const { releasePublicKey, isAuthentic } = require("./updateSignature.cjs");
 const SETUP_NAME = "Subwake-Setup.exe";
 const MAX_INSTALLER_BYTES = 1024 * 1024 * 1024;
 const MAX_RELEASES_BYTES = 8 * 1024 * 1024;
@@ -62,10 +62,9 @@ function readInstallation(execPath, appPath, platform = process.platform, arch =
       return null;
     }
     const feedPath = path.join(appPath, "update-feed.json");
-    const repository = fs.existsSync(feedPath)
-      ? JSON.parse(fs.readFileSync(feedPath, "utf8")).repository
-      : DEFAULT_REPOSITORY;
-    return isRepository(repository) ? { installDir, currentVersion, repository } : null;
+    const { repository, publicKeyPem } = JSON.parse(fs.readFileSync(feedPath, "utf8"));
+    if (!isRepository(repository)) return null;
+    return { installDir, currentVersion, repository, publicKey: releasePublicKey(publicKeyPem) };
   } catch {
     return null;
   }
@@ -87,6 +86,7 @@ function selectUpdate(releases, { currentVersion, repository }, channel) {
     if (!asset || (newest && compareVersions(version, newest.version) <= 0)) continue;
     newest = {
       version,
+      prerelease: release.prerelease,
       bytes: asset.size,
       digest: asset.digest.slice(7).toLowerCase(),
       url: `https://github.com/${repository}/releases/download/${encodeURIComponent(release.tag_name)}/${SETUP_NAME}`,
@@ -122,7 +122,18 @@ async function findUpdate(fetch, installation, channel, signal) {
   }
   const rows = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   if (!Array.isArray(rows)) throw new Error("Invalid release list");
-  return selectUpdate(rows, installation, channel);
+  const update = selectUpdate(rows, installation, channel);
+  if (!update) return null;
+  const signed = await openResponse(fetch, update.url + ".sig", RELEASE_HOSTS,
+    { Accept: "application/octet-stream" }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
+  let signature = "";
+  for await (const chunk of signed.body) {
+    if (signature.length + chunk.byteLength > 128) throw new Error("Invalid update signature length");
+    signature += Buffer.from(chunk).toString("latin1");
+  }
+  update.signature = signature.trim();
+  if (!isAuthentic(installation, update)) throw new Error("Invalid publisher signature on update");
+  return update;
 }
 
 async function verifyInstaller(file, update, signal) {
@@ -168,4 +179,4 @@ async function downloadInstaller(fetch, update, destination, report, signal) {
   }
 }
 
-module.exports = { readInstallation, parseVersion, selectUpdate, findUpdate, verifyInstaller, downloadInstaller, SETUP_NAME };
+module.exports = { readInstallation, isRepository, parseVersion, compareVersions, selectUpdate, findUpdate, verifyInstaller, downloadInstaller, SETUP_NAME, MAX_INSTALLER_BYTES };

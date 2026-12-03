@@ -14,7 +14,10 @@ import type {
   V1SummarySettings,
   V1Wire,
 } from "../types/protocol";
+import { ModelCredentialFields } from "./ModelCredentialFields";
+import type { ModelCredentialDraft } from "../lib/modelCredentialDraft";
 import { useI18n } from "../i18n";
+import { ModelProbeStatus } from "./ModelProbeStatus";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
 import { hasV1Feature, v1Api } from "../lib/v1Client";
 import { cn } from "../lib/format";
@@ -28,8 +31,6 @@ import {
   IconCpu,
   IconDownload,
   IconEdit,
-  IconEye,
-  IconEyeOff,
   IconImage,
   IconKey,
   IconLayers,
@@ -59,14 +60,11 @@ export interface ModelsModalProps {
   onV1Updated?: () => Promise<void> | void;
 }
 
-interface ModelDraft {
+interface ModelDraft extends ModelCredentialDraft {
   name: string;
   model: string;
   url: string;
   wire: V1Wire;
-  api_key: string;
-  api_key_env: string;
-  clear_secret: boolean;
   rebind_credential: boolean;
   service_id: string;
   context_tokens: string;
@@ -76,12 +74,9 @@ interface ModelDraft {
   image_input: boolean;
 }
 
-interface ServiceDraft {
+interface ServiceDraft extends ModelCredentialDraft {
   name: string;
   url: string;
-  api_key: string;
-  api_key_env: string;
-  clear_secret: boolean;
 }
 
 const BLANK_MODEL_DRAFT: ModelDraft = {
@@ -193,7 +188,7 @@ function modelToDraft(model: V1Model): ModelDraft {
     url: model.spec.url || "",
     wire: model.spec.wire === "chat_completions" ? "chat_completions" : "responses",
     api_key: "",
-    api_key_env: model.spec.api_key_env || "",
+    api_key_env: model.service_id ? "" : model.spec.api_key_env || "",
     clear_secret: false,
     rebind_credential: false,
     service_id: model.service_id || "",
@@ -252,7 +247,6 @@ export function ModelsModal({
   const [savedModelId, setSavedModelId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [probingModelId, setProbingModelId] = useState<string | null>(null);
-  const [probePassedId, setProbePassedId] = useState<string | null>(null);
 
   // Shared Model Services state
   const [addingService, setAddingService] = useState(false);
@@ -284,12 +278,9 @@ export function ModelsModal({
   const [error, setError] = useState("");
   const [summarySaved, setSummarySaved] = useState(false);
 
-  // Inline legacy custom-models.json import state (credentials opt-in by default per HANDOFF.md)
-  const [legacyIncludeCreds, setLegacyIncludeCreds] = useState(false);
   const [legacyBusy, setLegacyBusy] = useState(false);
   const [legacyPreview, setLegacyPreview] = useState<{
     file: string;
-    includeCredentials: boolean;
     committed: boolean;
     response: V1LegacyImportResponse;
   } | null>(null);
@@ -404,13 +395,12 @@ export function ModelsModal({
     setEditingId(model.id);
     setEditingOriginalUrl(model.spec.url || "");
     setEditingOriginalEnv(model.spec.api_key_env || "");
-    setEditingHasEncryptedKey(Boolean(model.encrypted_key));
+    setEditingHasEncryptedKey(!model.service_id && Boolean(model.encrypted_key));
     setShowApiKey(false);
     setAdvancedOpen(true);
     setAdding(false);
     setProvider("");
     setRemovingId(null);
-    setProbePassedId(null);
     setError("");
   }, []);
 
@@ -438,7 +428,6 @@ export function ModelsModal({
     setAdvancedOpen(false);
     setRemovingId(null);
     setSavedModelId(null);
-    setProbePassedId(null);
     setAddingService(false);
     setEditingServiceId(null);
     setServiceDraft(BLANK_SERVICE_DRAFT);
@@ -468,6 +457,7 @@ export function ModelsModal({
     const unsub = desktopBridge.onV1Event((evt) => {
       if (
         evt.kind === "model.saved" ||
+        evt.kind === "model.probed" ||
         evt.kind === "model.removed" ||
         evt.kind === "model.service_changed" ||
         evt.kind === "summary.settings"
@@ -546,6 +536,7 @@ export function ModelsModal({
       setDraft((prev) => ({
         ...prev,
         service_id: serviceId,
+        rebind_credential: false,
         url: svc ? svc.url : prev.url,
         api_key: svc ? "" : prev.api_key,
         api_key_env: svc ? "" : prev.api_key_env,
@@ -565,7 +556,6 @@ export function ModelsModal({
     setDraft(BLANK_MODEL_DRAFT);
     setShowApiKey(false);
     setAdvancedOpen(false);
-    setProbePassedId(null);
     setError("");
     if (isFocusedMode) {
       onClose();
@@ -580,7 +570,6 @@ export function ModelsModal({
     setDraft(BLANK_MODEL_DRAFT);
     setShowApiKey(false);
     setAdvancedOpen(false);
-    setProbePassedId(null);
     setError("");
     setAdding(true);
     window.requestAnimationFrame(() => {
@@ -609,7 +598,6 @@ export function ModelsModal({
       setError("");
       try {
         await v1Api.probeModel(modelId);
-        setProbePassedId(modelId);
         onToast(t("v1.probeModelOk"), "done");
       } catch (err) {
         const msg = errorMessage(err);
@@ -617,9 +605,10 @@ export function ModelsModal({
         onToast(msg, "error");
       } finally {
         setProbingModelId(null);
+        void fetchCatalog();
       }
     },
-    [onToast, t]
+    [fetchCatalog, onToast, t]
   );
 
   const handleSubmitModelForm = useCallback(
@@ -1001,7 +990,7 @@ export function ModelsModal({
   );
 
   const runLegacyModelsPreview = useCallback(
-    async (file: string, includeCreds: boolean) => {
+    async (file: string) => {
       setLegacyBusy(true);
       setError("");
       try {
@@ -1009,11 +998,9 @@ export function ModelsModal({
           file,
           kind: "models",
           preview: true,
-          include_credentials: includeCreds,
         });
         setLegacyPreview({
           file,
-          includeCredentials: includeCreds,
           committed: false,
           response,
         });
@@ -1036,23 +1023,13 @@ export function ModelsModal({
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
       if (picked.canceled || !picked.path) return;
-      await runLegacyModelsPreview(picked.path, legacyIncludeCreds);
+      await runLegacyModelsPreview(picked.path);
     } catch (err) {
       const msg = errorMessage(err);
       setError(msg);
       onToast(msg, "error");
     }
-  }, [busy, legacyBusy, legacyIncludeCreds, onToast, runLegacyModelsPreview, t]);
-
-  const handleToggleLegacyCreds = useCallback(
-    (checked: boolean) => {
-      setLegacyIncludeCreds(checked);
-      if (legacyPreview && !legacyPreview.committed) {
-        void runLegacyModelsPreview(legacyPreview.file, checked);
-      }
-    },
-    [legacyPreview, runLegacyModelsPreview]
-  );
+  }, [busy, legacyBusy, onToast, runLegacyModelsPreview, t]);
 
   const handleCommitLegacyModels = useCallback(async () => {
     if (!legacyPreview || legacyBusy || legacyPreview.committed) return;
@@ -1063,7 +1040,6 @@ export function ModelsModal({
         file: legacyPreview.file,
         kind: "models",
         preview: false,
-        include_credentials: legacyPreview.includeCredentials,
       });
       setLegacyPreview((prev) =>
         prev ? { ...prev, committed: true, response } : null
@@ -1231,87 +1207,25 @@ export function ModelsModal({
               placeholder="https://api.example.com/v1"
               value={draft.url}
               disabled={busy}
-              onChange={(event) => updateDraft("url", event.target.value)}
+              onChange={({ target }) => {
+                const url = target.value;
+                setDraft((prev) => ({ ...prev, url, rebind_credential: false }));
+              }}
             />
           </label>
 
-          <div className="cy-models-form-grid">
-            <label className="cy-field">
-              <span className="cy-field-label-row">
-                <span className="cy-field-label">{t("v1.servicesApiKey")}</span>
-                {isEditing && editingHasEncryptedKey && !draft.clear_secret && (
-                  <span className="cy-pill cy-credential-pill" data-tone="done">
-                    <IconKey size={10} />
-                    <span>{bi("已存密钥", "Key saved")}</span>
-                  </span>
-                )}
-              </span>
-              <div className="cy-input-secret-wrap">
-                <input
-                  type={showApiKey ? "text" : "password"}
-                  className="cy-input cy-mono cy-input-secret"
-                  autoComplete="off"
-                  spellCheck={false}
-                  maxLength={4096}
-                  placeholder={
-                    isEditing && editingHasEncryptedKey
-                      ? bi("留空以保留已有密钥", "Leave blank to keep stored key")
-                      : "sk-..."
-                  }
-                  value={draft.api_key}
-                  disabled={busy || draft.clear_secret}
-                  onChange={(event) => updateDraft("api_key", event.target.value)}
-                />
-                <button
-                  type="button"
-                  className="cy-icon-btn cy-input-secret-toggle"
-                  onClick={() => setShowApiKey((visible) => !visible)}
-                  aria-label={
-                    showApiKey ? t("models.formHideKey") : t("models.formShowKey")
-                  }
-                  title={
-                    showApiKey ? t("models.formHideKey") : t("models.formShowKey")
-                  }
-                >
-                  {showApiKey ? <IconEyeOff size={15} /> : <IconEye size={15} />}
-                </button>
-              </div>
-            </label>
-
-            <label className="cy-field">
-              <span className="cy-field-label">{t("v1.servicesApiKeyEnv")}</span>
-              <input
-                type="text"
-                className="cy-input cy-mono"
-                maxLength={128}
-                placeholder="OPENAI_API_KEY"
-                value={draft.api_key_env}
-                disabled={busy}
-                onChange={(event) => updateDraft("api_key_env", event.target.value)}
-              />
-            </label>
-          </div>
-
-          {isEditing && editingHasEncryptedKey && (
-            <label className="cy-checkbox-row">
-              <input
-                type="checkbox"
-                checked={draft.clear_secret}
-                disabled={busy}
-                onChange={(event) => {
-                  const checked = event.target.checked;
-                  setDraft((prev) => ({
-                    ...prev,
-                    clear_secret: checked,
-                    api_key: checked ? "" : prev.api_key,
-                  }));
-                }}
-              />
-              <span>
-                {bi("清除已保存的 API Key", "Clear saved API key")}
-              </span>
-            </label>
-          )}
+          <ModelCredentialFields
+            value={draft}
+            stored={isEditing && editingHasEncryptedKey}
+            busy={busy}
+            visible={showApiKey}
+            toggleVisible={() => setShowApiKey((v) => !v)}
+            onChange={(credentials) => setDraft((prev) => ({
+              ...prev,
+              ...credentials,
+              rebind_credential: prev.rebind_credential && credentials.api_key_env === prev.api_key_env,
+            }))}
+          />
 
           {endpointChangedWithEnv && (
             <label className="cy-checkbox-row cy-rebind-checkbox">
@@ -1454,7 +1368,7 @@ export function ModelsModal({
           >
             {probingModelId === editingId ? (
               <IconRefresh size={12} className="cy-spin" />
-            ) : probePassedId === editingId ? (
+            ) : models.find((model) => model.id === editingId)?.last_probe?.ok ? (
               <IconCheck size={12} />
             ) : (
               <IconZap size={12} />
@@ -1528,90 +1442,14 @@ export function ModelsModal({
         </label>
       </div>
 
-      <div className="cy-models-form-grid">
-        <label className="cy-field">
-          <span className="cy-field-label-row">
-            <span className="cy-field-label">{t("v1.servicesApiKey")}</span>
-            {editingServiceId && editingServiceHasKey && !serviceDraft.clear_secret && (
-              <span className="cy-pill cy-credential-pill" data-tone="done">
-                <IconKey size={10} />
-                <span>{bi("已存密钥", "Key saved")}</span>
-              </span>
-            )}
-          </span>
-          <div className="cy-input-secret-wrap">
-            <input
-              type={showServiceKey ? "text" : "password"}
-              className="cy-input cy-mono cy-input-secret"
-              autoComplete="off"
-              spellCheck={false}
-              maxLength={4096}
-              placeholder={
-                editingServiceId && editingServiceHasKey
-                  ? bi("留空以保留已有密钥", "Leave blank to keep stored key")
-                  : "sk-..."
-              }
-              value={serviceDraft.api_key}
-              disabled={busy || serviceDraft.clear_secret}
-              onChange={(event) =>
-                setServiceDraft((prev) => ({ ...prev, api_key: event.target.value }))
-              }
-            />
-            <button
-              type="button"
-              className="cy-icon-btn cy-input-secret-toggle"
-              onClick={() => setShowServiceKey((visible) => !visible)}
-              aria-label={
-                showServiceKey ? t("models.formHideKey") : t("models.formShowKey")
-              }
-              title={
-                showServiceKey ? t("models.formHideKey") : t("models.formShowKey")
-              }
-            >
-              {showServiceKey ? <IconEyeOff size={15} /> : <IconEye size={15} />}
-            </button>
-          </div>
-        </label>
-
-        <label className="cy-field">
-          <span className="cy-field-label">{t("v1.servicesApiKeyEnv")}</span>
-          <input
-            type="text"
-            className="cy-input cy-mono"
-            maxLength={128}
-            placeholder="OPENAI_API_KEY"
-            value={serviceDraft.api_key_env}
-            disabled={busy}
-            onChange={(event) =>
-              setServiceDraft((prev) => ({
-                ...prev,
-                api_key_env: event.target.value,
-              }))
-            }
-          />
-        </label>
-      </div>
-
-      {editingServiceId && editingServiceHasKey && (
-        <label className="cy-checkbox-row">
-          <input
-            type="checkbox"
-            checked={serviceDraft.clear_secret}
-            disabled={busy}
-            onChange={(event) => {
-              const checked = event.target.checked;
-              setServiceDraft((prev) => ({
-                ...prev,
-                clear_secret: checked,
-                api_key: checked ? "" : prev.api_key,
-              }));
-            }}
-          />
-          <span>
-            {bi("清除已保存的 API Key", "Clear saved API key")}
-          </span>
-        </label>
-      )}
+      <ModelCredentialFields
+        value={serviceDraft}
+        stored={Boolean(editingServiceId) && editingServiceHasKey}
+        busy={busy}
+        visible={showServiceKey}
+        toggleVisible={() => setShowServiceKey((v) => !v)}
+        onChange={(credentials) => setServiceDraft((prev) => ({ ...prev, ...credentials }))}
+      />
 
       <div className="cy-models-form-actions">
         <div className="cy-models-form-actions-right">
@@ -1813,18 +1651,7 @@ export function ModelsModal({
                   </div>
 
                   {hasDesktopBridge() && (
-                    <label className="cy-checkbox-row cy-legacy-creds-toggle">
-                      <input
-                        type="checkbox"
-                        checked={legacyIncludeCreds}
-                        disabled={legacyBusy}
-                        onChange={(event) =>
-                          handleToggleLegacyCreds(event.target.checked)
-                        }
-                      />
-                      <IconKey size={13} />
-                      <span>{t("v1.legacyIncludeCreds")}</span>
-                    </label>
+                    <p className="cy-page-card-desc">{t("v1.legacyKeyNotice")}</p>
                   )}
 
                   {legacyPreview && (
@@ -2379,12 +2206,7 @@ export function ModelsModal({
                                     {model.spec.api_key_env}
                                   </span>
                                 )}
-                                {probePassedId === model.id && (
-                                  <span className="cy-pill" data-tone="done" role="status">
-                                    <IconCheck size={10} />
-                                    <span>{t("v1.probeModelOk")}</span>
-                                  </span>
-                                )}
+                                <ModelProbeStatus result={model.last_probe} />
                                 {savedModelId === model.id && (
                                   <span className="cy-pill" data-tone="done" role="status">
                                     <IconCheck size={11} />

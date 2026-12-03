@@ -145,6 +145,8 @@ impl Service {
                 Prompt {
                     effort: None,
                     service_tier: None,
+                    cache_key: None,
+                    turn_id: None,
                     instructions: instruction,
                     history: &history,
                     files: &HashMap::new(),

@@ -20,14 +20,14 @@ Windows 发布版使用静态 C 运行库，构建工具只用于编译。
 Set-Location F:\codey\backend
 cargo build --release --locked
 cargo test --locked
-.\target\release\codey-backend.exe --data-dir "$env:LOCALAPPDATA\CodeY\backend-v1"
+.\target\release\subwake-backend.exe
 ```
 
 - 默认监听 `127.0.0.1:0`，由系统分配端口。`--bind` 只接受回环地址。`--workers` 控制执行代理与快速对话共用的并发额度，默认 6，范围 1–32。总控有独立的 1 个额度，负责人有独立的 `min(--workers, 4)` 个额度。
-- 启动器必须选一个 CodeY 专用的用户目录。`--data-dir` 优先于 `CODEY_DATA_DIR`，Windows 默认 `%LOCALAPPDATA%\CodeY\backend-v1`，Unix 默认 `$XDG_DATA_HOME/CodeY/backend-v1` 或 `~/.local/share/CodeY/backend-v1`。同一目录一次由一个后端进程持锁。
+- 后端按 `--data-dir`、`SUBWAKE_DATA_DIR`、`CODEY_DATA_DIR` 的顺序选择显式配置。桌面安装配置也可指定数据目录。无显式配置时，在 Windows 的 `%LOCALAPPDATA%` 或 Unix 的 `$XDG_DATA_HOME`（默认 `~/.local/share`）下，依次检查 `Subwake/backend-v1` 和 `CodeY/backend-v1`。优先使用已有数据库的目录，全新安装使用前者。同一目录一次由一个后端进程持锁。
 - 后端打开 SQLite、恢复中断状态后，在数据目录写出 `connection-v1.json`。主进程读出 `api_version`、`base_url`、`token` 和 `pid`，发出带凭据的 `GET /health`，收到 `status: "ready"` 即可加载。上次崩溃可能留下旧连接文件，应以本次进程和健康检查为准。
 - `/api/v1` 下所有 API 请求使用 `Authorization: Bearer <token>`。由 Electron 主进程持有连接凭据，通过 preload 提供受限 IPC 并转发事件。后端拒绝带 `Origin` 的 API 请求，请从主进程发 HTTP 请求。对系统浏览器开放的回调为监听根地址上的 `GET /oauth/mcp/callback`，使用一次性 OAuth state 校验。连接文件随启动轮换，正常退出后移除。主进程应监控子进程退出，并使用带退避的重启。用户从系统托盘选择「退出」时发 `POST /admin/quit`，等待当前后端退出。其余桌面退出路径通过 `GET /responsibilities/keep-alive` 查询是否需要后台服务，返回 `needed:false` 时发 `POST /admin/shutdown`。
-- 数据目录包含 `codey.sqlite3`（含运行时 WAL）、`files/` 和显式导入的 `skills/`。启动前备份上一版 CodeY 专用数据目录。新进程在事务中升级已交付的 schema 2–8，保留会话 ID、类型、历史、任务、审批、事件游标和文件引用。schema 9 在原工作记忆表中加入对话范围与代理维护的条目键。回滚旧程序时需停服并恢复升级前对应版本的备份。全新目录只有新建的顶层会话。CodeY 会话和扩展使用自己的存储，历史导入从用户选定的文件开始。
+- 升级前，停服并备份完整数据目录，包括附件、扩展以及 SQLite 的 WAL 等伴随文件。已有 `codey.sqlite3` 继续按原名打开，由 SQLite 恢复 WAL 并在事务中升级 schema；全新数据库使用 `subwake.sqlite3`。同一目录同时出现两个数据库时，启动会暂停。核对备份后，在该目录创建 UTF-8 文件 `database-choice.txt`，单行写入要使用的文件名 `codey.sqlite3` 或 `subwake.sqlite3`，再启动。两个数据库和附件都保留。若不同目录各自含有数据库，可通过显式数据目录切换。
 - 单用户桌面后端。内置文件工具以登记的项目目录为边界。文件和父路径以实际打开的句柄核验。获准的 shell、已启用的本机 MCP 程序以当前用户身份执行，具备该用户的操作系统权限。内置命令进程保留常用 PATH、Rust 和 MSVC 开发变量，并配置 Windows PowerShell 输出为 UTF-8。以审批卡明确展示实际操作。MCP 的连接和工具发现也会启动已启用的服务器，导入插件时请把服务器命令、参数和环境变量映射展示给用户。
 
 ## 目录与依赖方向
@@ -102,9 +102,11 @@ cargo test --locked
 
 ### 全局工具权限
 
-`GET /permissions` 返回 `{permissions:{write,shell,mcp},revision}`，同 `GET /state` 的 `global_permissions` 字段。`PATCH /permissions` 按字段合并，例如 `{"shell":"allow"}`。三个字段各取 `ask`、`allow` 或 `deny`。前端检测 `global_permissions` 能力，统一使用这份设置，并按 `revision` 接收 `permissions.changed` 事件。首次升级以原全局总控的设置为初值，新库三项均为 `ask`。
+`GET /permissions` 返回 `{permissions:{write,shell,mcp},full_access,revision}`，同 `GET /state` 的 `global_permissions` 字段。`PATCH /permissions` 按字段合并，例如 `{"shell":"allow"}`。三个字段各取 `ask`、`allow` 或 `deny`。前端按 `revision` 接收 `permissions.changed` 事件。新库三项均为 `ask`，升级保留原有权限。完全访问默认关闭。
 
-现有和新建会话在开始工具调用时读取当前策略。派工链和会话父链的角色限制及显式 `permission_ceiling` 仍适用。定时任务通过 `permission_ceiling` 保留自己的运行上限。
+在常规模式下，每次工具调用合并派工链、会话父链的角色限制和显式 `permission_ceiling`。定时任务通过 `permission_ceiling` 保留自己的运行上限。
+
+支持 `global_full_access` 的后端接受 `{"full_access":true}`。总控、经理、执行代理和快速对话随即获得全部已启用工具的权限，包括原先按层级隐藏的工具。CodeY 自动放行工具审批，忽略角色与只读派工上限。未绑定项目的代理可为文件和命令工具指定绝对目录 `workdir`。凭据仍只交付给发起读取的模型步骤。ACP 的当前会话在外部代理提供一次性允许选项时自动选择该选项。关闭开关会恢复保存的细项和派工策略。用户问题、外部登录和已启动的操作各自维持原有生命周期。
 
 修改某项权限会重新判断该类别的待审批调用。允许时原调用重新入队，执行前再次检查权限。禁止时该调用以权限拒绝结束，原轮次继续处理。事件 `approval.resolved` 的 `source` 为 `global_permissions`。已开始的工具和 `question` 类待答复保持原状态。
 
@@ -179,7 +181,7 @@ cargo test --locked
 
 总控用 `search_projects({query})` 查找已登记的项目，包括尚未创建对话的工作区。返回的项目 ID 可用于派给项目负责人。派工也接受唯一匹配的项目名、文件夹名或完整路径。存在同名项目时使用项目 ID 或完整路径。
 
-总控可用 `find_project_folders({query?,within?})` 查找现有文件夹，以 `within` 指定绝对父目录。省略 `within` 时搜索常见用户目录、已登记项目的相邻目录和 Windows 本地固定卷。返回 `folders`、`searched_roots` 和 `truncated`。确定路径后，总控调用 `create_project({root,title?})` 登记工作区，并用返回的 `project.id` 派工。默认标题为文件夹名，重复登记复用原项目。桌面通过 `project.saved` 事件刷新项目列表。
+总控通过 `find_project_folders({query?,within?})` 搜索文件夹。省略 `within` 时只搜索已授权项目内部。指定规范绝对父目录时，用户须批准这次目录搜索。返回 `folders`、`searched_roots` 和 `truncated`。总控调用 `create_project({root,title?})` 时，用户须单独确认授权项目代理访问该目录的文件。批准后使用返回的 `project.id` 派工。旧版由模型自行登记的项目保留原 ID 和历史，`workspace_trusted=false` 表示需要重新确认。用户也可以在桌面重新选择该文件夹授权。桌面通过 `project.saved` 事件刷新项目列表。
 
 派工请求可带 `role_id` 和 `required_capabilities`，例如 `["tools","vision"]`。创建代理会话时会应用所选角色和默认模型，角色的验收命令并入 `checks`。派到已有会话时角色需与该会话相符。指定模型时要求其满足所有能力条件。由后端选型时优先考虑原会话或角色的默认模型，再查找其他符合条件的模型。能力条件在该任务续跑和运行中切模型时继续校验，无法满足时返回 409。实际思考等级由 `effort` 和相应默认值决定。
 
@@ -241,7 +243,7 @@ cargo test --locked
 | `GET /extensions` | `{skills,mcp_servers,plugins}` |
 | `POST /extensions/skills` | `{directory:"<absolute-path>"}`，返回 Skill |
 | `POST /extensions/skills/import` | `{path:"<absolute-path>",preview?}`，复制所选 Skill 包，返回 `{preview,entries}` |
-| `POST /extensions/plugins` | `{directory:"<absolute-path>",preview?:boolean}`。预览返回 `{plugin,preview:true,skills,mcp_servers}`，提交返回 Plugin |
+| `POST /extensions/plugins` | 用 `{directory,preview:true}` 预览，返回 `{plugin,preview:true,skills,mcp_servers,preview_digest}`。确认时发送 `{directory,preview:false,expected_digest}`，其中 `expected_digest` 为刚审核的 `preview_digest`。内容变化后需重新预览并确认，安装成功返回 Plugin。目录使用绝对路径。 |
 | `POST /extensions/mcp_servers` | `{name,transport}`，返回 `{id,spec}` |
 | `POST /extensions/mcp_servers/import` | `{file:"<absolute-path>",format?,preview?}`，返回 `{preview,format,mcp_servers,report}` |
 | `DELETE /extensions/{kind}/{id}` | kind 取 `skills`、`mcp_servers`、`plugins` |
@@ -249,7 +251,7 @@ cargo test --locked
 | `GET /roles` | `{roles}` |
 | `POST /roles/import` | `{file,format?,model_aliases?,preview?}`，返回 Role |
 | `DELETE /roles/{id}` | 返回 `{ok:true}`。有会话引用时返回 409 |
-| `POST /imports/legacy` | `{file,kind:"projects"\|"models",preview?,include_credentials?}`，返回 `{preview,entries:[{name,status,id,detail}]}` |
+| `POST /imports/legacy` | `{file,kind:"projects"\|"models",preview?}`，返回 `{preview,entries:[{name,status,id,detail}]}` |
 | `POST /imports/chats` | `{files:[absolutePath],format?,project_id?,preview?}`，返回 `{preview,entries}` |
 
 插件目录接受 CodeY 的 `codey-plugin.json`、便携的 `plugin.json` 与 `skills/`、`mcp.json`，以及旧的 `.codex-plugin/plugin.json` 与其声明的 Skill/MCP 路径或 `.mcp.json`。CodeY 清单使用 `{manifest_version:1,name,description?,skills:["skills/my-skill"],mcp_servers:[{name,transport}]}`。预览用 `plugin.report` 展示每个组件的 `kind`、`name`、`status`、`detail`。状态包括 `available`、`authorization_required`、`requires_configuration`、`requires_adapter`。Codex 托管连接器、宿主 Hook 和引导工作流需要对应的 CodeY 接口。导入后由用户选择在 `settings.plugins` 中启用。Skill 目录以 `SKILL.md` 为入口，支持 YAML 的 `name`、`description` 及目录内的资源。 [OpenAI 插件目录结构](https://developers.openai.com/plugins/build/plugins#plugin-structure)
@@ -258,7 +260,7 @@ cargo test --locked
 
 角色支持旧 CodeY TOML 和 Claude Markdown，`format` 可指定 `codey_toml` 或 `claude`。`model_aliases` 用 `{"<原 model hint>":"<CodeY model entry id>"}` 绑定模型。预览展示解析得到的指令、模型、思考等级、工具名单、Skill、MCP 和验收命令。无法绑定的模型以及需要适配的角色字段列在 `report`。带参数条件的工具规则依赖适配器，导入时对相应权限保守处理。角色通过 `Chat.settings.role_id` 使用，派工沿用会话角色或为新代理指定角色。
 
-迁移旧桌面配置时由用户选择现有 `projects.json`、`custom-models.json` 或独立角色文件。项目文件接受 `{cwd,label}` 记录，模型文件保留模型名、地址、协议、窗口、视觉、思考等级和已填价格。`preview:true` 只返回诊断和预期结果。提交重复条目会复用已有记录。带旧密钥的模型默认进入待配置状态，可在新目录填写密钥。若用户明确选择 `include_credentials:true`，在相同 Windows 用户下校验并重新加密旧 DPAPI 密钥。本接口的输入为配置文件，会话和消息只来自独立的 CodeY SQLite。
+迁移旧桌面配置时由用户选择现有 `projects.json`、`custom-models.json` 或独立角色文件。项目文件接受 `{cwd,label}` 记录，模型文件保留模型名、地址、协议、窗口、视觉、思考等级和已填价格。`preview:true` 只返回诊断和预期结果。提交重复条目会复用已有记录。带旧密钥的模型进入待配置状态。请先核对服务地址，再手动填写新的 API 密钥。兼容旧客户端传入的 `include_credentials` 字段，服务端会忽略它。本接口的输入为配置文件，会话和消息只来自独立的 CodeY SQLite。
 
 ### MCP 连接与授权
 
@@ -330,7 +332,7 @@ data: {"seq":123,"kind":"message.appended","chat_id":"top","run_id":"<run-id>","
 2. **模型与连接。** 先保存服务，再发现和添加模型，把服务地址与密钥放在服务层。接入逐项测试及手动声明按钮，分开展示用户声明、已验证、探测失败、待验证。选模下拉使用 CodeY 模型记录 ID，过滤手动停用的思考等级。继续支持独立地址的模型和原摘要设置。
 3. **插件与角色。** 设置页用本机选择器提供目录或文件绝对路径，先预览，再提交用户确认的条目。用组件报告展示需要凭据或宿主适配的部分。为会话和任务增加角色选择、模型别名映射及任务能力条件，按项目展示规则与 Skill 预览。
 4. **MCP 授权。** 按 `mcp_oauth` 能力显示连接按钮。主进程请求授权地址并打开系统浏览器，收到通知后读取状态。授权地址和回调中的参数保持在主进程与浏览器，渲染层只显示连接结果。允许重试探测、重新授权和清除本机授权。
-5. **旧 CodeY 设置。** 提供显式导入入口，项目与模型分别预览。累计导入结果按 `entries[].status`、`detail` 显示。复制旧加密密钥由用户单独勾选，默认仅导入模型配置。升级已有 Rust 数据目录与旧桌面配置导入是两个独立操作。
+5. **旧 CodeY 设置。** 提供显式导入入口，项目与模型分别预览。累计导入结果按 `entries[].status`、`detail` 显示。导入范围仅限模型配置，密钥需要用户重新配置。升级已有 Rust 数据目录与旧桌面配置导入是两个独立操作。
 
 ## 快速对话与跨 Harness 导入
 

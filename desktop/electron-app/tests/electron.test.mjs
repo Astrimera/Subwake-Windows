@@ -12,6 +12,34 @@ const require = createRequire(import.meta.url);
 
 const client = require(path.join(appRoot, "electron", "coordinatorClient.cjs"));
 const winState = require(path.join(appRoot, "electron", "windowState.cjs"));
+const { openResolvedLocalPath } = require("../electron/localPathSafety.cjs");
+
+describe("shell opening of local artifacts", () => {
+  it("opens recognized documents and reveals unrecognized or active types without invoking their handlers", async t => {
+    const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "subwake-artifact-"));
+    t.after(() => fs.promises.rm(dir, { recursive: true, force: true }));
+    const opened = [];
+    const revealed = [];
+    const shell = {
+      openPath: async p => { opened.push(p); return ""; },
+      showItemInFolder: p => revealed.push(p),
+    };
+    const document = path.join(dir, "notes.TXT");
+    await fs.promises.writeFile(document, "a benign fixture");
+    assert.equal((await openResolvedLocalPath(shell, document, document, false)).opened, true);
+    assert.equal((await openResolvedLocalPath(shell, dir, dir, false)).opened, true);
+    for (const name of ["ref.URL", "notes.txt.website", "a.search-ms", "unknown.format", "task", "link.lnk"]) {
+      const file = path.join(dir, name);
+      await fs.promises.writeFile(file, "");
+      assert.equal((await openResolvedLocalPath(shell, file, file, false)).revealed, true);
+      assert.equal((await openResolvedLocalPath(shell, document, file, false)).revealed, true);
+      assert.equal((await openResolvedLocalPath(shell, file, document, false)).revealed, true);
+    }
+    assert.equal((await openResolvedLocalPath(shell, document, document, true)).revealed, true);
+    assert.deepEqual(opened, [document, dir]);
+    assert.equal(revealed.length, 19);
+  });
+});
 
 describe("electron/coordinatorClient.cjs", () => {
   it("enforces exact route-specific body limits matching subwake-runtime", () => {
@@ -108,8 +136,8 @@ describe("electron/main.cjs security invariants (static contract check)", () => 
     assert.match(mainSource, /sandbox:\s*true/);
     assert.match(mainSource, /webSecurity:\s*true/);
     assert.match(mainSource, /auth\.openai\.com/);
-    assert.match(mainSource, /DANGEROUS_EXTENSIONS/);
-    assert.match(mainSource, /showItemInFolder/);
+    assert.match(mainSource, /openLocalPath\(shell, targetPath, revealOnly\)/);
+    assert.match(mainSource, /openResolvedLocalPath\(shell, resolvedTarget, realTarget, reveal\)/);
   });
 
   it("contains built dist/index.html with strict CSP meta header", () => {

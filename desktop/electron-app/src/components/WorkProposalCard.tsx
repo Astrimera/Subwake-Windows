@@ -59,7 +59,8 @@ export function WorkProposalCard({ proposal, project, created, onReview, onCreat
   const [error, setError] = useState("");
   const plan = created?.plan ?? planWithLocalTime(proposal);
   const needsProjectReview = !project && Boolean(proposal.project_id || proposal.project_hint);
-  const canConfirm = !needsProjectReview;
+  const requestedCredentials = Boolean(plan.credential_ids?.length || plan.credential_keys?.length);
+  const canConfirm = !needsProjectReview && !requestedCredentials;
   const projectName = project?.title || (!created ? proposal.project_hint : null);
 
   async function confirm() {
@@ -88,11 +89,15 @@ export function WorkProposalCard({ proposal, project, created, onReview, onCreat
         <div><dt>{t("workChat.project")}</dt><dd>{projectName || t(!created && needsProjectReview ? "workChat.pickProject" : "workChat.noProject")}</dd></div>
         <div><dt>{t("workChat.trigger")}</dt><dd>{scheduleLabel(plan.trigger, locale)}</dd></div>
         <div><dt>{t("workChat.deliverable")}</dt><dd>{plan.deliverable}</dd></div>
-        {plan.credential_keys && plan.credential_keys.length > 0 && (
+        {requestedCredentials && (
           <div>
             <dt>{t("workChat.boundCredentials")}</dt>
             <dd className="cy-work-cred-chips">
-              {plan.credential_keys.map((key) => (
+              {created && plan.credential_ids?.length ? (
+                <span className="cy-work-cred-chip"><IconKey size={11} />
+                  {locale === "zh-CN" ? `已选择 ${plan.credential_ids.length} 条凭据` : `Selected credentials: ${plan.credential_ids.length}`}
+                </span>
+              ) : (plan.credential_keys?.length ? plan.credential_keys : plan.credential_ids ?? []).map((key) => (
                 <span key={key} className="cy-work-cred-chip cy-mono">
                   <IconKey size={11} />
                   <span>{key}</span>

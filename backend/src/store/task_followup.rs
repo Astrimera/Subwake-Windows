@@ -48,7 +48,8 @@ impl Store {
         let hash = digest(&serde_json::to_vec(&(&request, allow_extra_review_round))?);
         let mut tx = self.write().await?;
         let mut task = require_task(&mut tx, task_id).await?;
-        if let Some(actor) = actor {
+        let full_access = super::permissions::full_access(&mut tx).await?;
+        if let Some(actor) = actor && !full_access {
             if task.source_chat_id != actor.chat_id {
                 return Err(Fault::invalid("only the delegating chat can follow up"));
             }
@@ -81,7 +82,7 @@ impl Store {
         }
         if let Some(actor) = actor {
             super::effects::assert_active(&mut tx, actor).await?;
-            if actor.chat_id == "top" && !task.spec.read_only {
+            if !full_access && actor.chat_id == "top" && !task.spec.read_only {
                 let target = require_chat(&mut tx, &task.target_chat_id).await?;
                 if let Some(project) = &target.project_id {
                     let manager: Option<String> =
@@ -96,7 +97,7 @@ impl Store {
                     }
                 }
             }
-            if actor.task_id == task.parent_task_id {
+            if actor.chat_id == task.source_chat_id && actor.task_id == task.parent_task_id {
                 sqlx::query(
                     "UPDATE tasks SET supervisor_run_id=?
                      WHERE id=? AND (supervisor_run_id IS NULL OR EXISTS(

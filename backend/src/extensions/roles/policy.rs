@@ -6,12 +6,30 @@ use sqlx::SqliteConnection;
 #[derive(serde::Serialize)]
 pub struct RoleScope {
     pub roles: Vec<Role>,
+    pub(crate) full_access: bool,
+    pub(crate) read_only: bool,
+    pub(crate) review_shell: bool,
 }
 
 impl RoleScope {
+    pub(crate) fn full_access() -> Self {
+        Self {
+            roles: Vec::new(),
+            read_only: false,
+            review_shell: false,
+            full_access: true,
+        }
+    }
+
+    pub(crate) fn allows_tier(&self, tier: crate::agents::Tier, tool: &str) -> bool {
+        self.full_access || tier.allows(tool)
+    }
+
     pub(crate) async fn from_settings(
         db: &mut SqliteConnection,
         settings: &[ChatSettings],
+        read_only: bool,
+        review_shell: bool,
     ) -> Result<Self> {
         let mut ids = std::collections::BTreeSet::new();
         let mut roles = vec![];
@@ -22,10 +40,24 @@ impl RoleScope {
                 roles.push(super::get(db, id).await?);
             }
         }
-        Ok(Self { roles })
+        Ok(Self {
+            roles,
+            read_only,
+            review_shell,
+            full_access: false,
+        })
     }
 
     pub fn allows(&self, name: &str, label: Option<&str>, server_id: Option<&str>) -> bool {
+        if self.read_only && !(self.review_shell && name == "run_command") && !matches!(name,
+            "list_models" | "set_model" | "search_projects" | "search_chats" | "read_chat"
+            | "read_project_instructions" | "list_files" | "read_file" | "read_attachment"
+            | "read_task_artifact" | "read_skill" | "list_tasks" | "task_status"
+            | "wait_for_task" | "ask_user" | "report_to_parent" | "delegate_task" | "spawn_agent"
+            | "follow_up_task" | "review_task"
+        ) {
+            return false;
+        }
         self.roles.iter().all(|role| {
             let valid = |pattern: &String| {
                 matches_pattern(pattern, name)
@@ -46,7 +78,7 @@ impl RoleScope {
     }
 
     pub fn allows_server(&self, server_id: &str) -> bool {
-        self.roles.iter().all(|role| {
+        !self.read_only && self.roles.iter().all(|role| {
             role.mcp_servers
                 .as_ref()
                 .is_none_or(|allowed| allowed.iter().any(|value| value == server_id))

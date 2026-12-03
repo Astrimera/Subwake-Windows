@@ -1,6 +1,7 @@
 use super::{Store, inputs::enqueue, require_chat};
 use crate::error::{Fault, Result};
 use crate::provider::capabilities::selection;
+use crate::provider::registry::Model;
 use crate::types::{Chat, ChatSettings, Input, Item, Run, digest, id, nonempty, now};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -122,6 +123,41 @@ pub(super) async fn insert_report_submission(
     insert_run(db, chat, task_id, false, true, request).await
 }
 
+pub(super) async fn choose_run_model(
+    db: &mut SqliteConnection,
+    chat: &Chat,
+    task_id: Option<&str>,
+    model_id: Option<&str>,
+    effort: Option<&str>,
+) -> Result<(Model, Option<String>)> {
+    let role = crate::extensions::roles::optional(db, chat.settings.role_id.as_deref()).await?;
+    let lead = if chat.kind == "top" {
+        let settings = crate::orchestration::read_global(db).await?;
+        settings.enabled.then_some(settings.roles.lead)
+    } else {
+        None
+    };
+    let role_model = role.as_ref().and_then(|r| r.model_id.as_deref());
+    let lead_model = lead.as_ref().and_then(|r| r.model_id.as_deref());
+    let preferred = chat.settings.model_id.as_deref().or(role_model).or(lead_model);
+    let selected = model_id.or(preferred);
+    if selected.is_none() && role.as_ref().is_some_and(|r| r.model_hint.is_some()) {
+        return Err(Fault::invalid("map this role's model hint or select a Subwake model explicitly"));
+    }
+    // A reasoning level is meaningful only for the model that supplied its default.
+    let default_effort = if selected == preferred {
+        chat.settings.effort.as_deref()
+            .or_else(|| role.as_ref().filter(|_| role_model.is_none() || role_model == selected).and_then(|r| r.effort.as_deref()))
+            .or_else(|| lead.as_ref().filter(|_| lead_model == selected).and_then(|r| r.effort.as_deref()))
+    } else {
+        None
+    };
+    let effort = effort.or(default_effort);
+    let required = selection::task_requirements(db, task_id).await?;
+    let model = selection::choose(db, &required, model_id, preferred, effort).await?;
+    Ok((model, effort.map(str::to_owned)))
+}
+
 async fn insert_run(
     db: &mut SqliteConnection,
     chat: &Chat,
@@ -150,35 +186,12 @@ async fn insert_run(
         return Err(Fault::conflict("unarchive the chat before sending"));
     }
     validate_input(db, &chat.id, &request.input).await?;
-    let role = crate::extensions::roles::optional(db, chat.settings.role_id.as_deref()).await?;
-    let chosen_default = chat
-        .settings
-        .model_id
-        .as_deref()
-        .or(role.as_ref().and_then(|role| role.model_id.as_deref()));
-    let model = request.model_id.as_deref().or(chosen_default);
-    if model.is_none() && role.as_ref().is_some_and(|role| role.model_hint.is_some()) {
-        return Err(Fault::invalid(
-            "map this role's model hint or select a Subwake model explicitly",
-        ));
-    }
-    let effort = request.effort.as_deref().or_else(|| {
-        if request.model_id.is_none() || request.model_id.as_deref() == chosen_default {
-            chat.settings
-                .effort
-                .as_deref()
-                .or(role.as_ref().and_then(|role| role.effort.as_deref()))
-        } else {
-            None
-        }
-    });
-    let required = selection::task_requirements(db, task_id).await?;
-    let chosen = selection::choose(
+    let (chosen, effort) = choose_run_model(
         db,
-        &required,
+        chat,
+        task_id,
         request.model_id.as_deref(),
-        chosen_default,
-        effort,
+        request.effort.as_deref(),
     )
     .await?;
     let identifier = id();
@@ -255,7 +268,7 @@ impl Store {
     }
 }
 
-pub(super) async fn steer(
+pub(crate) async fn steer(
     db: &mut SqliteConnection,
     run: &Run,
     request_id: &str,

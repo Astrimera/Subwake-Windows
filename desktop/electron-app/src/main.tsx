@@ -18,7 +18,9 @@ import "./styles/prism-flow.css";
 import { I18nProvider } from "./i18n";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { App } from "./App";
+import { migrateRendererPreferences } from "./lib/migrateRendererPreferences";
 
+migrateRendererPreferences();
 const rootEl = document.getElementById("root");
 if (rootEl) {
   ReactDOM.createRoot(rootEl).render(

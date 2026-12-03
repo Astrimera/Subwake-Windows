@@ -154,11 +154,13 @@ export function TitleBar({
     const customCount = connections.models?.length ?? 0;
     const subCount = (connections.chatgpt ? 1 : 0) + (connections.openai ? 1 : 0);
     const count = prefCount > 0 ? prefCount : customCount + subCount;
-    const ready = (connections.ready ?? count > 0) && count > 0;
-    if (ready) {
+    const health = connections.probeCounts;
+    if (count > 0) {
       return {
-        state: "connected" as const,
-        label: t("titlebar.modelsStatusConnected", { count }),
+        state: health && health.verified === count ? "connected" as const : "configured" as const,
+        label: health ? t("titlebar.modelsVerified", { verified: health.verified, count })
+          : t("titlebar.modelsConfigured", { count }),
+        detail: health ? t("titlebar.modelsProbeDetails", health) : undefined,
       };
     }
     return {
@@ -256,7 +258,7 @@ export function TitleBar({
             modelStatus.state === "unconfigured" && "is-unconfigured"
           )}
           onClick={onOpenModels}
-          title={t("sidebar.modelsAndConnections")}
+          title={modelStatus.detail || t("sidebar.modelsAndConnections")}
           aria-label={`${t("sidebar.modelsAndConnections")}: ${modelStatus.label}`}
         >
           {modelStatus.state === "loading" ? (

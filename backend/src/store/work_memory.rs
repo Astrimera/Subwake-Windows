@@ -50,6 +50,24 @@ pub struct NewMemory {
 }
 
 #[derive(Deserialize)]
+#[serde(try_from = "serde_json::Value")]
+pub struct MemoryEdit {
+    draft: MemoryDraft,
+    scope_specified: bool,
+}
+
+impl TryFrom<serde_json::Value> for MemoryEdit {
+    type Error = serde_json::Error;
+
+    fn try_from(value: serde_json::Value) -> std::result::Result<Self, Self::Error> {
+        // Older clients omit this field. Only an explicit null may clear a chat scope.
+        let scope_specified = value.get("scope_chat_id").is_some();
+        let draft = serde_json::from_value(value)?;
+        Ok(Self { draft, scope_specified })
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkNote {
     pub request_id: String,
@@ -144,6 +162,7 @@ pub(super) async fn validate(db: &mut SqliteConnection, draft: &mut MemoryDraft)
         if source.kind != "top"
             && draft.project_id.is_some()
             && draft.project_id != source.project_id
+            && !super::permissions::full_access(db).await?
         {
             return Err(Fault::invalid("memory source belongs to another project"));
         }
@@ -217,18 +236,20 @@ impl Store {
         .await
     }
 
-    pub async fn edit_work_memory(&self, key: &str, mut draft: MemoryDraft) -> Result<WorkMemory> {
+    pub async fn edit_work_memory(&self, key: &str, edit: MemoryEdit) -> Result<WorkMemory> {
         let mut tx = self.write().await?;
-        draft.scope_chat_id =
-            sqlx::query_scalar("SELECT scope_chat_id FROM work_memories WHERE id=?")
+        let mut draft = edit.draft;
+        if !edit.scope_specified {
+            draft.scope_chat_id = sqlx::query_scalar("SELECT scope_chat_id FROM work_memories WHERE id=?")
                 .bind(key)
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| Fault::missing("work memory"))?;
+        }
         validate(&mut tx, &mut draft).await?;
         let record = sqlx::query_as(
             "UPDATE work_memories SET kind=?,text=?,project_id=?,responsibility_id=?,source=?,
-             source_chat_id=?,source_run_id=?,expires_at=?,updated_at=? WHERE id=? RETURNING *",
+             source_chat_id=?,source_run_id=?,expires_at=?,scope_chat_id=?,updated_at=? WHERE id=? RETURNING *",
         )
         .bind(draft.kind.name())
         .bind(draft.text)
@@ -238,6 +259,7 @@ impl Store {
         .bind(draft.source_chat_id)
         .bind(draft.source_run_id)
         .bind(draft.expires_at)
+        .bind(draft.scope_chat_id)
         .bind(now())
         .bind(key)
         .fetch_optional(&mut *tx)
@@ -260,14 +282,9 @@ impl Store {
 
     pub async fn active_work_memory(&self, chat: &Chat, run: Option<&crate::types::Run>) -> Result<String> {
         let supervise = crate::agents::Tier::of(chat).supervises();
-        let active_resp_id: Option<String> = run
-            .and_then(|r| r.wakeup_cause.as_deref())
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-            .and_then(|v| {
-                v.get("responsibility_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            });
+        let active_resp_id: Option<String> = sqlx::query_scalar(
+            "SELECT responsibility_id FROM responsibility_run_context WHERE run_id=?")
+            .bind(run.map(|r| r.id.as_str())).fetch_optional(&self.pool).await?;
         let effective_project_id: Option<String> = if let Some(pid) = &chat.project_id {
             Some(pid.clone())
         } else if let Some(rid) = active_resp_id.as_deref() {
@@ -285,8 +302,7 @@ impl Store {
              AND (m.agent_key IS NULL OR ?)
              AND (m.scope_chat_id IS NULL OR m.scope_chat_id=?)
              AND ((m.responsibility_id IS NULL AND (m.project_id IS NULL OR m.project_id=?))
-                OR (? IS NOT NULL AND m.responsibility_id=?)
-                OR (? IS NULL AND m.responsibility_id IN (SELECT id FROM responsibilities WHERE chat_id=?)))
+                OR m.responsibility_id=?)
              ORDER BY (m.responsibility_id IS NOT NULL) DESC,(m.scope_chat_id IS NOT NULL) DESC,
                 (m.project_id IS NOT NULL) DESC,m.updated_at DESC,id
              LIMIT 8",
@@ -296,9 +312,6 @@ impl Store {
         .bind(&chat.id)
         .bind(&effective_project_id)
         .bind(&active_resp_id)
-        .bind(&active_resp_id)
-        .bind(&active_resp_id)
-        .bind(&chat.id)
         .fetch_all(&self.pool)
         .await?;
         if entries.is_empty() {

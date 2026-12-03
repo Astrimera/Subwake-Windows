@@ -90,6 +90,7 @@ impl Broker {
         let lock = store.oauth_lock(id_of_server).await;
         let _serial = lock.lock().await;
         let entry = store.mcp_entry(id_of_server).await?;
+        entry.spec.transport.validate()?;
         let Transport::Http {
             url,
             bearer_env: None,

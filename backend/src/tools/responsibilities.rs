@@ -37,11 +37,11 @@ pub async fn propose(store: &Store, run: &Run, call_id: &str, args: Value) -> Re
         effort: None,
         model_intensity: None,
         task_precision: None,
+        credential_ids: Vec::new(),
         credential_keys: draft.credential_keys,
         silent_when_idle: draft.silent_when_idle.unwrap_or(true),
     };
     plan.normalize_credential_keys()?;
-    plan.validate()?;
 
     let project_id = if let Some(project) = draft.project.as_deref() {
         let project = project.trim();
@@ -61,6 +61,7 @@ pub async fn propose(store: &Store, run: &Run, call_id: &str, args: Value) -> Re
     } else {
         None
     };
+    plan.validate_with_project(project_id.as_deref())?;
     let key = digest(format!("{}:{call_id}", run.id).as_bytes());
     Ok(json!({
         "ok":true,

@@ -1,5 +1,6 @@
 import { desktopBridge, makeRequestId } from "./ipc";
 import type {
+  V1AgentArchitectureSettings,
   V1Approval,
   V1Capabilities,
   V1Chat,
@@ -37,7 +38,7 @@ import type {
   V1ModelService,
   V1OrchestrationSettings,
   V1OrchestrationSettingsUpdate,
-  V1Permissions,
+  V1GlobalPermissionPatch,
   V1Plugin,
   V1PluginPreviewResponse,
   V1Project,
@@ -105,7 +106,7 @@ export const v1Api = {
   capabilities: () => desktopBridge.v1Capabilities(),
   state: (signal?: AbortSignal) =>
     v1Call<V1Snapshot>("GET", "/state", undefined, { signal, timeout: 15000 }),
-  updatePermissions: (patch: Partial<V1Permissions>) =>
+  updatePermissions: (patch: V1GlobalPermissionPatch) =>
     v1Call<V1GlobalPermissions>("PATCH", "/permissions", patch),
   getCoordinatorProfile: () =>
     v1Call<V1CoordinatorProfile>("GET", "/coordinator-profile"),
@@ -119,6 +120,10 @@ export const v1Api = {
     v1Call<V1OrchestrationSettings>("GET", "/orchestration-settings"),
   updateOrchestrationSettings: (patch: V1OrchestrationSettingsUpdate) =>
     v1Call<V1OrchestrationSettings>("PUT", "/orchestration-settings", patch),
+  getAgentArchitecture: (signal?: AbortSignal) =>
+    v1Call<V1AgentArchitectureSettings>("GET", "/agent-architecture", undefined, { signal }),
+  setAgentArchitecture: (settings: V1AgentArchitectureSettings) =>
+    v1Call<V1AgentArchitectureSettings>("PUT", "/agent-architecture", settings),
 
   /* Projects */
   listProjects: () => v1Call<{ projects: V1Project[] }>("GET", "/projects"),
@@ -168,10 +173,10 @@ export const v1Api = {
   ) => v1Call<V1Chat>("PATCH", `/chats/${enc(chatId)}`, patch),
   getChatMessages: (
     chatId: string,
-    params?: { before?: number; limit?: number },
+    params?: { before?: number; limit?: number; include_detail?: boolean },
     signal?: AbortSignal
   ) =>
-    v1Call<{ messages: V1Message[] }>(
+    v1Call<{ messages: V1Message[]; run_state?: V1ChatListRow["run_state"]; files?: V1File[] }>(
       "GET",
       `/chats/${enc(chatId)}/messages${qs(params || {})}`,
       undefined,
@@ -395,12 +400,14 @@ export const v1Api = {
       },
       { timeout: 90000 }
     ),
-  addPlugin: <T extends boolean>(directory: string, preview: T) =>
-    v1Call<T extends true ? V1PluginPreviewResponse : V1Plugin>(
-      "POST",
-      "/extensions/plugins",
-      { directory, preview }
-    ),
+  previewPlugin: (directory: string) =>
+    v1Call<V1PluginPreviewResponse>("POST", "/extensions/plugins", { directory, preview: true }),
+  installPlugin: (directory: string, expectedDigest: string) =>
+    v1Call<V1Plugin>("POST", "/extensions/plugins", {
+      directory,
+      preview: false,
+      expected_digest: expectedDigest,
+    }),
   removeExtension: (kind: "skills" | "mcp_servers" | "plugins", id: string) =>
     v1Call<{ ok: boolean }>("DELETE", `/extensions/${enc(kind)}/${enc(id)}`),
   probeMcpServer: (serverId: string) =>
@@ -421,7 +428,7 @@ export const v1Api = {
   listRoles: () => v1Call<{ roles: V1Role[] }>("GET", "/roles"),
   importRole: (body: {
     file: string;
-    format?: "subwake_toml" | "claude";
+    format?: "subwake_toml" | "codey_toml" | "claude";
     model_aliases?: Record<string, string>;
     preview?: boolean;
   }) => v1Call<V1Role>("POST", "/roles/import", body),
@@ -431,7 +438,6 @@ export const v1Api = {
     file: string;
     kind: "projects" | "models";
     preview?: boolean;
-    include_credentials?: boolean;
   }) => v1Call<V1LegacyImportResponse>("POST", "/imports/legacy", body),
 
   /* Native ChatGPT Subscription Auth, Codex Import & Quota */
@@ -489,10 +495,12 @@ export const v1Api = {
     v1Call<{ ok: boolean }>("DELETE", "/auth/chatgpt"),
 
   /* Files & SVG */
-  listChatFiles: (chatId: string, params?: { cursor?: string; limit?: number }) =>
+  listChatFiles: (chatId: string, params?: { cursor?: string; limit?: number }, signal?: AbortSignal) =>
     v1Call<{ files: V1File[]; next_cursor: string | null }>(
       "GET",
-      `/chats/${enc(chatId)}/files${qs(params || {})}`
+      `/chats/${enc(chatId)}/files${qs(params || {})}`,
+      undefined,
+      { signal }
     ),
   uploadChatFile: (chatId: string, name: string, data_base64: string) =>
     v1Call<V1File>(
@@ -541,12 +549,12 @@ async function allPagesBefore<T extends { seq: number }>(
   return pages.reverse().flat();
 }
 
-export async function loadChatExport(chatId: string) {
+export async function loadChatExport(chatId: string, signal?: AbortSignal) {
   async function loadFiles() {
     const files = new Map<string, V1File>();
     let cursor: string | undefined;
     do {
-      const page = await v1Api.listChatFiles(chatId, { cursor, limit: 200 });
+      const page = await v1Api.listChatFiles(chatId, { cursor, limit: 200 }, signal);
       for (const file of page.files) files.set(file.id, file);
       if (page.next_cursor && page.next_cursor === cursor) throw new Error("Invalid file cursor");
       cursor = page.next_cursor || undefined;
@@ -554,8 +562,8 @@ export async function loadChatExport(chatId: string) {
     return files;
   }
   const [messages, inputs, filesById] = await Promise.all([
-    allPagesBefore(async (before) => (await v1Api.getChatMessages(chatId, { before, limit: 200 })).messages),
-    allPagesBefore(async (before) => (await v1Api.getChatInputs(chatId, { before, limit: 200 })).inputs),
+    allPagesBefore(async (before) => (await v1Api.getChatMessages(chatId, { before, limit: 200 }, signal)).messages),
+    allPagesBefore(async (before) => (await v1Api.getChatInputs(chatId, { before, limit: 200 }, signal)).inputs),
     loadFiles(),
   ]);
   return { chatId, messages, inputs, filesById };

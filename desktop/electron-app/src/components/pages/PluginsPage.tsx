@@ -361,20 +361,24 @@ export function PluginsPage({
       if (picked.canceled || !picked.path) return;
       const directory = picked.path.trim();
       setPreviewing(true);
-      const preview = await v1Api.addPlugin(directory, true);
+      const preview = await v1Api.previewPlugin(directory);
+      if (!preview.preview_digest) throw new Error(t("v1.pluginPreviewDigestMissing"));
       setPendingPreview({ directory, data: preview });
     } catch (err) {
       onNotify?.(errorMessage(err), "error");
     } finally {
       setPreviewing(false);
     }
-  }, [committing, onNotify, previewing]);
+  }, [committing, onNotify, previewing, t]);
 
   const handleConfirmPluginImport = useCallback(async () => {
     if (!pendingPreview || committing) return;
     setCommitting(true);
     try {
-      const created = await v1Api.addPlugin(pendingPreview.directory, false);
+      const created = await v1Api.installPlugin(
+        pendingPreview.directory,
+        pendingPreview.data.preview_digest
+      );
       setPendingPreview(null);
       await loadCatalog(true);
       if (created?.id) {
@@ -385,6 +389,7 @@ export function PluginsPage({
         "success"
       );
     } catch (err) {
+      setPendingPreview(null);
       onNotify?.(errorMessage(err), "error");
     } finally {
       setCommitting(false);
@@ -870,6 +875,9 @@ export function PluginsPage({
                   </span>
                   <div style={{ minWidth: 0, flex: 1 }}>
                     <h2 className="cy-plugin-detail-title">{selectedPlugin.name}</h2>
+                    {selectedPlugin.format !== "builtin" && !selectedPlugin.snapshot ? (
+                      <p className="cy-plugin-card-desc">{t("plugins.legacySource")}</p>
+                    ) : null}
                     <div className="cy-plugin-detail-sub">
                       <span className="cy-mono">{selectedPlugin.id}</span>
                       {selectedPlugin.format === "builtin" ? (

@@ -1,4 +1,5 @@
 pub(crate) mod agent_app;
+mod agent_architecture;
 mod autoloop;
 mod catalog;
 mod chatgpt_auth;
@@ -83,6 +84,7 @@ fn api_routes() -> Router<Arc<Service>> {
         .merge(chats::routes())
         .merge(work::routes())
         .merge(responsibilities::routes())
+        .merge(agent_architecture::routes())
         .merge(autoloop::routes())
         .merge(credentials::routes())
         .merge(files::routes())
@@ -144,6 +146,7 @@ async fn capabilities() -> Json<Value> {
         "project_skills",
         "agent_roles",
         "global_permissions",
+        "global_full_access",
         "prompt_driven_intensity",
         "multi_model_orchestration",
         "coordinator_profile",
@@ -220,9 +223,18 @@ async fn global_permissions(
 
 async fn update_permissions(
     State(service): State<Arc<Service>>,
+    agent: Option<axum::Extension<agent_app::AgentRequest>>,
     Body(patch): Body<crate::store::PermissionPatch>,
 ) -> Result<Json<crate::store::GlobalPermissions>> {
-    let updated = service.store.change_global_permissions(patch).await?;
+    let updated = match agent {
+        Some(request) => {
+            service
+                .store
+                .apply_permission_change(patch, request.approved)
+                .await?
+        }
+        None => service.store.change_global_permissions(patch).await?,
+    };
     if let Err(error) = service.reconcile_tool_sessions().await {
         tracing::warn!(%error, "Could not refresh suspended tool sessions after a permission change");
     }
@@ -293,7 +305,7 @@ async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
         json!({"cursor":cursor,"top_chat_id":"top","coordinator_name":coordinator_name,"coordinator_profile":profile,"projects":store.projects().await?,
         "chats":chats.rows,"chats_next_cursor":chats.next_cursor,"tasks":tasks.rows,"tasks_next_cursor":tasks.next_cursor,
         "runs":store.runs(None,None,200).await?,"approvals":store.approvals(true).await?,
-        "models":store.models().await?,"model_preferences":store.model_preferences().await?.preferences,
+        "models":store.models_with_probes().await?,"model_preferences":store.model_preferences().await?.preferences,
         "global_permissions":store.global_permissions().await?,
         "intensity_settings":store.intensity_settings().await?,
         "orchestration_settings":store.orchestration_settings().await?,
@@ -320,6 +332,11 @@ async fn events(
     let stream = async_stream::stream! {
         loop {
             if service.shutdown.is_cancelled() { break; }
+            // Register for store notifications before querying so commits during the
+            // query never fall back to the 350ms safety poll.
+            let notified = service.store.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             match service.store.events(cursor,128).await {
                 Ok(events) if !events.is_empty() => {
                     for event in events {
@@ -330,7 +347,7 @@ async fn events(
                 }
                 Ok(_) => tokio::select! {
                     _ = service.shutdown.cancelled() => break,
-                    _ = service.store.changed.notified() => {},
+                    _ = notified => {},
                     _ = tokio::time::sleep(Duration::from_millis(350)) => {},
                 },
                 Err(_) => {

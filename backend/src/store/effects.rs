@@ -19,14 +19,18 @@ pub struct PendingCall {
     #[sqlx(json)]
     pub call: Call,
     pub approved: bool,
+    protected_arguments: Option<Vec<u8>>,
 }
 
 pub enum ToolAccess {
     Write,
     Shell,
+    ScheduledShell,
     Mcp(Value),
     Skill,
     Confirm,
+    ConfirmWrite,
+    ConfirmInstall,
     Ordinary,
 }
 
@@ -35,7 +39,13 @@ impl ToolAccess {
         match name {
             "write_file" => Self::Write,
             "run_command" => Self::Shell,
+            "restart_subwake" if !arguments["staged_backend"].is_null() => Self::ConfirmInstall,
+            "restart_subwake" => Self::Write,
             "read_skill" => Self::Skill,
+            super::credentials::TOOL_NAME if arguments["action"] == "get" => Self::Confirm,
+            super::credentials::TOOL_NAME if arguments["action"] == "delete" => Self::Write,
+            "create_project" => Self::ConfirmWrite,
+            "find_project_folders" if !arguments["within"].is_null() => Self::Confirm,
             "subwake_app" => crate::http::agent_app::access(arguments),
             crate::computer::TOOL => crate::computer::access(arguments),
             crate::qq_bridge::TOOL => crate::qq_bridge::access(arguments),
@@ -48,8 +58,26 @@ impl ToolAccess {
         match self {
             Self::Write => Some(PermissionKind::Write),
             Self::Shell => Some(PermissionKind::Shell),
+            Self::ScheduledShell | Self::ConfirmInstall => Some(PermissionKind::ScheduledShell),
             Self::Mcp(_) => Some(PermissionKind::Mcp),
-            Self::Skill | Self::Confirm | Self::Ordinary => None,
+            Self::Skill | Self::ConfirmWrite | Self::Confirm | Self::Ordinary => None,
+        }
+    }
+
+    pub(super) fn decision(
+        &self,
+        policy: &crate::types::Permissions,
+        full_access: bool,
+    ) -> Decision {
+        match self {
+            _ if full_access => Decision::Allow,
+            Self::ConfirmInstall if policy.write == Decision::Deny || policy.shell == Decision::Deny => Decision::Deny,
+            Self::ConfirmInstall => Decision::Ask,
+            Self::ConfirmWrite if policy.write == Decision::Deny => Decision::Deny,
+            Self::Confirm | Self::ConfirmWrite => Decision::Ask,
+            _ => self
+                .permission()
+                .map_or(Decision::Allow, |kind| kind.decision(policy)),
         }
     }
 
@@ -62,6 +90,9 @@ impl ToolAccess {
 
     pub(super) fn allowed_by(&self, scopes: &RoleScope, name: &str) -> bool {
         let detail = self.mcp_detail();
+        if matches!(self, Self::ScheduledShell) && !scopes.allows("run_command", None, None) {
+            return false;
+        }
         let alias = crate::tools::tool_alias(detail);
         scopes.allows(name, alias.as_deref(), detail["server_id"].as_str())
     }
@@ -76,8 +107,14 @@ pub enum CallStart {
 
 impl Store {
     pub async fn next_call(&self, run: &Run) -> Result<Option<PendingCall>> {
-        Ok(sqlx::query_as("SELECT id,call,approved FROM calls WHERE run_id=? AND state='pending' ORDER BY seq LIMIT 1")
-            .bind(&run.id).fetch_optional(&self.pool).await?)
+        let mut pending: Option<PendingCall> = sqlx::query_as("SELECT id,call,approved,protected_arguments FROM calls WHERE run_id=? AND state='pending' ORDER BY seq LIMIT 1")
+            .bind(&run.id).fetch_optional(&self.pool).await?;
+        if let Some(call) = &mut pending
+            && let Some(protected) = call.protected_arguments.take()
+        {
+            call.call.arguments = crate::provider::secret::unprotect(&protected)?;
+        }
+        Ok(pending)
     }
 
     pub async fn start_call(
@@ -87,21 +124,25 @@ impl Store {
         access: ToolAccess,
         settings: &ChatSettings,
         arguments: &Value,
+        catalog_full_access: bool,
     ) -> Result<CallStart> {
         let mut tx = self.write().await?;
         assert_active(&mut tx, run).await?;
         let chat = require_chat(&mut tx, &run.chat_id).await?;
-        if !Tier::of(&chat).allows(&call.call.name)
+        let (policy, roles) = execution_policy(&mut tx, run).await?;
+        if roles.full_access != catalog_full_access {
+            return Ok(CallStart::Reload);
+        }
+        if !roles.allows_tier(Tier::of(&chat), &call.call.name)
             || (call.call.name == "report_to_parent" && run.task_id.is_none())
         {
             return Ok(CallStart::Denied);
         }
-        let (policy, roles) = execution_policy(&mut tx, run).await?;
         if !access.allowed_by(&roles, &call.call.name) {
             return Ok(CallStart::Denied);
         }
         if matches!(access, ToolAccess::Mcp(_) | ToolAccess::Skill) {
-            let current = chat.settings;
+            let current = &chat.settings;
             if current.skills != settings.skills
                 || current.mcp_servers != settings.mcp_servers
                 || current.plugins != settings.plugins
@@ -110,30 +151,40 @@ impl Store {
                 return Ok(CallStart::Reload);
             }
         }
-        let decision = if matches!(access, ToolAccess::Confirm) {
-            Decision::Ask
-        } else {
-            access
-                .permission()
-                .map_or(Decision::Allow, |kind| kind.decision(&policy))
-        };
-        match decision {
-            Decision::Deny => return Ok(CallStart::Denied),
-            Decision::Ask if !call.approved => {
-                record_request(
-                    &mut tx,
-                    run,
-                    call,
+        let decision = access.decision(&policy, roles.full_access);
+        if decision == Decision::Deny {
+            return Ok(CallStart::Denied);
+        }
+        if !call.approved {
+            let credential = if call.call.name == super::credentials::TOOL_NAME
+                && arguments["action"] == "get"
+            {
+                match super::credentials::disclosure::request(&mut tx, run, &chat, arguments).await
+                {
+                    Ok(detail) => Some(detail),
+                    Err(error) if matches!(error.code, "invalid_request" | "not_found") => {
+                        return Ok(CallStart::Denied);
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            if decision == Decision::Ask {
+                let detail = credential.unwrap_or_else(|| {
                     json!({
-                        "kind":"permission", "tool":call.call.name, "arguments":arguments,
-                        "mcp":access.mcp_detail(), "project_id":chat.project_id
-                    }),
-                )
-                .await?;
+                            "kind":"permission", "tool":call.call.name, "arguments":arguments,
+                            "mcp":access.mcp_detail(), "project_id":chat.project_id
+                    })
+                });
+                record_request(&mut tx, run, call, detail).await?;
                 self.commit(tx).await?;
                 return Ok(CallStart::NeedsApproval);
             }
-            _ => {}
+            if let Some(grant) = credential {
+                super::credentials::disclosure::record_full_access(&mut tx, run, &call.id, grant)
+                    .await?;
+            }
         }
         let updated = sqlx::query(
             "UPDATE calls SET state='running' WHERE id=? AND run_id=? AND state='pending'",
@@ -160,9 +211,6 @@ impl Store {
     pub async fn finish_call(&self, run: &Run, call: &PendingCall, output: &Value) -> Result<()> {
         let mut tx = self.write().await?;
         record_output(&mut tx, run, &call.id, &call.call, output).await?;
-        if call.call.name == super::credentials::TOOL_NAME {
-            super::credentials::scrub_call_arguments(&mut tx, &run.id, &call.id).await?;
-        }
         self.commit(tx).await
     }
 
@@ -201,7 +249,9 @@ pub(super) async fn record_output(
     call: &Call,
     output: &Value,
 ) -> Result<()> {
-    let changed = sqlx::query("UPDATE calls SET state='done',output=?,wait_task=NULL WHERE id=? AND run_id=? AND state<>'done'")
+    let mut output = output.clone();
+    super::secret_history::redact_output(&call.name, &mut output);
+    let changed = sqlx::query("UPDATE calls SET state='done',output=?,wait_task=NULL,protected_arguments=NULL WHERE id=? AND run_id=? AND state<>'done'")
         .bind(output.to_string()).bind(id).bind(&run.id).execute(&mut *db).await?.rows_affected();
     if changed == 1 {
         let item = Item::Tool {

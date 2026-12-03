@@ -53,7 +53,10 @@ pub(crate) async fn change_state(
         .fetch_one(&mut *db)
         .await?;
     if matches!(state, "succeeded" | "failed" | "cancelled") {
-        super::credentials::scrub_run_secrets(db, &run.id).await?;
+        sqlx::query("UPDATE calls SET protected_arguments=NULL WHERE run_id=? AND protected_arguments IS NOT NULL")
+            .bind(&run.id)
+            .execute(&mut *db)
+            .await?;
     }
     run_event(
         db,
@@ -230,10 +233,12 @@ impl Store {
         }
         let seq = append(&mut tx, &run.chat_id, Some(run), item).await?;
         for call in calls {
-            sqlx::query("INSERT INTO calls(id,run_id,call,state) VALUES(?,?,?,'pending')")
+            let (public, protected) = super::secret_history::pending_call(call)?;
+            sqlx::query("INSERT INTO calls(id,run_id,call,protected_arguments,state) VALUES(?,?,?,?,'pending')")
                 .bind(id())
                 .bind(&run.id)
-                .bind(serde_json::to_string(call)?)
+                .bind(serde_json::to_string(&public)?)
+                .bind(protected)
                 .execute(&mut *tx)
                 .await?;
         }

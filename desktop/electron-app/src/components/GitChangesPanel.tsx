@@ -42,6 +42,10 @@ interface GitSectionDescriptor {
   isStaged: boolean;
 }
 
+function changePaths(file: GitFileChange): string[] {
+  return file.status === "R" && file.originalPath ? [file.originalPath, file.path] : [file.path];
+}
+
 type DiffLineKind = "add" | "del" | "hunk" | "meta" | "ctx";
 
 interface ParsedDiffLine {
@@ -598,18 +602,19 @@ export function GitChangesPanel({
 
   // Section bulk stage/unstage
   const handleBulkSectionAction = useCallback(
-    (sectionKey: GitSectionKey) => {
+    (section: GitSectionDescriptor) => {
       clearDiscardConfirm();
-      if (sectionKey === "staged") {
+      const paths = [...new Set(section.files.flatMap(changePaths))];
+      if (section.isStaged) {
         void runGitMutation(
           "bulk:unstage",
-          () => desktopBridge.gitUnstage(repoCwd, undefined, true),
+          () => desktopBridge.gitUnstage(repoCwd, paths, false),
           { collapseDiffs: true }
         );
       } else {
         void runGitMutation(
-          `bulk:stage:${sectionKey}`,
-          () => desktopBridge.gitStage(repoCwd, undefined, true),
+          `bulk:stage:${section.key}`,
+          () => desktopBridge.gitStage(repoCwd, paths, false),
           { collapseDiffs: true }
         );
       }
@@ -619,11 +624,11 @@ export function GitChangesPanel({
 
   // Per-file stage / unstage / two-click discard
   const handleStageFile = useCallback(
-    (rowKey: string, filePath: string) => {
+    (rowKey: string, file: GitFileChange) => {
       clearDiscardConfirm();
       void runGitMutation(
         `file:${rowKey}`,
-        () => desktopBridge.gitStage(repoCwd, [filePath], false),
+        () => desktopBridge.gitStage(repoCwd, changePaths(file), false),
         {
           onSuccess: () => {
             setExpandedRows((prev) => {
@@ -640,11 +645,11 @@ export function GitChangesPanel({
   );
 
   const handleUnstageFile = useCallback(
-    (rowKey: string, filePath: string) => {
+    (rowKey: string, file: GitFileChange) => {
       clearDiscardConfirm();
       void runGitMutation(
         `file:${rowKey}`,
-        () => desktopBridge.gitUnstage(repoCwd, [filePath], false),
+        () => desktopBridge.gitUnstage(repoCwd, changePaths(file), false),
         {
           onSuccess: () => {
             setExpandedRows((prev) => {
@@ -1035,7 +1040,7 @@ export function GitChangesPanel({
                       disabled={anyBulkBusy}
                       title={bulkActionLabel}
                       aria-label={bulkActionLabel}
-                      onClick={() => handleBulkSectionAction(section.key)}
+                      onClick={() => handleBulkSectionAction(section)}
                     >
                       {section.isStaged ? (
                         <IconWinMin size={10.5} />
@@ -1134,7 +1139,7 @@ export function GitChangesPanel({
                                     aria-label={t("inspector.gitUnstage")}
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                      handleUnstageFile(rowKey, file.path);
+                                        handleUnstageFile(rowKey, file);
                                     }}
                                   >
                                     <IconWinMin size={12} />
@@ -1150,7 +1155,7 @@ export function GitChangesPanel({
                                       aria-label={t("inspector.gitStage")}
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        handleStageFile(rowKey, file.path);
+                                        handleStageFile(rowKey, file);
                                       }}
                                     >
                                       <IconPlus size={12} />

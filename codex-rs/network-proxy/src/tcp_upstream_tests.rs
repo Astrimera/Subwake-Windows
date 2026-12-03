@@ -124,3 +124,26 @@ async fn remote_dns_requires_policy_independent_of_the_resolved_ip() {
         );
     }
 }
+
+#[tokio::test]
+async fn restricted_remote_dns_stops_before_opening_the_upstream_socket() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy: crate::TcpUpstreamProxy =
+        upstream.local_addr().unwrap().to_string().parse().unwrap();
+    let mut config = NetworkProxyConfig {
+        allow_local_binding: Some(true),
+        allow_upstream_proxy: true,
+        ..Default::default()
+    };
+    config.set_denied_domains(vec!["192.0.2.1".into()]);
+    let state = Arc::new(network_proxy_state_for_policy(config));
+    let target = "db.invalid:5432".parse().unwrap();
+    let result = tokio::select! {
+        _ = upstream.accept() => panic!("destination was sent to the upstream proxy"),
+        result = proxy.connect(&state, &target, crate::runtime::HostAuthorization::Approved) => result,
+    };
+    assert_eq!(
+        result.err().unwrap().to_string(),
+        "destination requires local address enforcement"
+    );
+}

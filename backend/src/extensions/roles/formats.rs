@@ -27,15 +27,28 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<Role> {
         }
     });
     let (fields, body) = match format {
-        "subwake_toml" => {
+        "subwake_toml" | "codey_toml" => {
             let fields: toml::Value =
                 toml::from_str(raw).map_err(|_| Fault::invalid("invalid Subwake role TOML"))?;
             (serde_json::to_value(fields)?, String::new())
         }
         "claude" => frontmatter(raw)?,
-        _ => return Err(Fault::invalid("use subwake_toml or claude role format")),
+        _ => {
+            return Err(Fault::invalid(
+                "use subwake_toml, codey_toml or claude role format",
+            ));
+        }
     };
-    let subwake = &fields["subwake"];
+    let subwake = match (fields.get("subwake"), fields.get("codey")) {
+        (Some(_), Some(_)) => {
+            return Err(Fault::invalid(
+                "use only one role settings table: subwake or codey",
+            ));
+        }
+        (Some(settings), None) | (None, Some(settings)) if settings.is_object() => settings,
+        (None, None) => &Value::Null,
+        _ => return Err(Fault::invalid("role settings must be a table")),
+    };
     let name = fields["name"].as_str().unwrap_or_else(|| {
         file.file_stem()
             .and_then(|name| name.to_str())
@@ -106,19 +119,30 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<Role> {
         shell: Decision::Allow,
         mcp: Decision::Allow,
     };
-    if fields["permissionMode"] == "plan" {
-        permissions.write = Decision::Deny;
-        permissions.shell = Decision::Deny;
-        permissions.mcp = Decision::Deny;
-    } else if !fields["permissionMode"].is_null() && fields["permissionMode"] != "default" {
-        report.push(
-            "permissionMode approval shortcuts require explicit Subwake permission settings".into(),
-        );
-    }
-    if !subwake["permissions"].is_null() {
-        let declared: Permissions = serde_json::from_value(subwake["permissions"].clone())
-            .map_err(|_| Fault::invalid("invalid role permission settings"))?;
-        permissions = permissions.restrict(&declared);
+    for section in [&fields, subwake] {
+        if let Some(object) = section.as_object()
+            && object.keys().any(|key| {
+                key.to_ascii_lowercase().starts_with("permission")
+                    && !matches!(key.as_str(), "permissions" | "permissionMode")
+            })
+        {
+            return Err(Fault::invalid("unsupported role permission field"));
+        }
+        match section.get("permissionMode") {
+            None => (),
+            Some(mode) if mode == "plan" => {
+                permissions.write = Decision::Deny;
+                permissions.shell = Decision::Deny;
+                permissions.mcp = Decision::Deny;
+            }
+            Some(mode) if mode == "default" => (),
+            Some(_) => return Err(Fault::invalid("unsupported role permissionMode")),
+        }
+        if let Some(declared) = section.get("permissions") {
+            let declared: Permissions = serde_json::from_value(declared.clone())
+                .map_err(|_| Fault::invalid("invalid role permission settings"))?;
+            permissions = permissions.restrict(&declared);
+        }
     }
     Ok(Role {
         id: crate::extensions::stable_id(root, "role", &file.to_string_lossy()),

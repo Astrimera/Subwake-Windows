@@ -5119,6 +5119,20 @@
   width: 100%;
 }
 
+.cy-v1-perm-row.cy-full-access-row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cy-full-access-description {
+  margin: 3px 0 0 2px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--fg-secondary);
+}
+
 .cy-perm-seg-btn.is-active.is-danger {
   background: var(--tone-error-soft);
   border-color: rgba(248, 113, 113, 0.36);

@@ -1,7 +1,7 @@
 use super::{NewChat, Store, effects::assert_active, events::event, insert_chat, require_chat};
 use crate::agents::DelegationTarget;
 use crate::error::{Fault, Result};
-use crate::files::paths::absolute_directory;
+use crate::files::paths::{absolute_directory, approved_directory};
 use crate::types::{Chat, Project, Run, id, nonempty};
 use serde_json::json;
 use sqlx::SqliteConnection;
@@ -73,9 +73,13 @@ impl Store {
     pub(crate) async fn register_project(
         &self,
         run: &Run,
+        call: &super::PendingCall,
         root: String,
         title: Option<&str>,
     ) -> Result<(Project, bool)> {
+        if !call.approved && !self.global_permissions().await?.full_access {
+            return Err(Fault::conflict("project registration requires user approval"));
+        }
         self.save_project(root, title, Some(run)).await
     }
 
@@ -85,7 +89,12 @@ impl Store {
         title: Option<&str>,
         coordinator: Option<&Run>,
     ) -> Result<(Project, bool)> {
-        let root = tokio::task::spawn_blocking(move || absolute_directory(&root))
+        let model_selected = coordinator.is_some();
+        let root = tokio::task::spawn_blocking(move || if model_selected {
+            approved_directory(&root)
+        } else {
+            absolute_directory(&root)
+        })
             .await
             .map_err(Fault::internal)??;
         if root.starts_with(&self.root) || self.root.starts_with(&root) {
@@ -103,19 +112,22 @@ impl Store {
         });
         nonempty(title, 256, "project title")?;
         let mut tx = self.write().await?;
-        if let Some(run) = coordinator {
+        let existing = if let Some(run) = coordinator {
             assert_active(&mut tx, run).await?;
-            if let Some(project) = sqlx::query_as("SELECT * FROM projects WHERE root=?")
+            sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE root=?")
                 .bind(path)
                 .fetch_optional(&mut *tx)
                 .await?
-            {
-                return Ok((project, false));
-            }
+        } else {
+            None
+        };
+        if let Some(project) = existing.as_ref().filter(|p| p.workspace_trusted) {
+            return Ok((project.clone(), false));
         }
+        let title = existing.as_ref().map_or(title, |project| project.title.as_str());
         let project: Project = sqlx::query_as(
             "INSERT INTO projects(id,title,root) VALUES(?,?,?)
-             ON CONFLICT(root) DO UPDATE SET title=excluded.title RETURNING *",
+             ON CONFLICT(root) DO UPDATE SET title=excluded.title,workspace_trusted=1 RETURNING *",
         )
         .bind(id())
         .bind(title)
@@ -132,7 +144,7 @@ impl Store {
         )
         .await?;
         self.commit(tx).await?;
-        Ok((project, true))
+        Ok((project, existing.is_none()))
     }
 
     pub async fn projects(&self) -> Result<Vec<Project>> {

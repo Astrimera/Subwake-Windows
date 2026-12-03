@@ -16,10 +16,37 @@ use tower::ServiceExt;
 
 const RESPONSE_LIMIT: usize = 96 * 1024;
 
+// This is a server-side request extension. HTTP clients cannot supply it.
+#[derive(Clone, Copy)]
+pub(super) struct AgentRequest {
+    pub approved: bool,
+}
+
+fn validate_model_credentials(action: &str, body: &Value) -> Result<()> {
+    if matches!(
+        action,
+        "model.create"
+            | "model.update"
+            | "model.link"
+            | "model.add_service"
+            | "model.update_service"
+    ) && (!body["api_key"].is_null()
+        || !body["api_key_env"].is_null()
+        || !body["spec"]["api_key_env"].is_null()
+        || body["clear_secret"] == true
+        || body["rebind_credential"] == true)
+    {
+        return Err(Fault::invalid(
+            "Configure credentials in Models and Connections, then list model.services and use the saved service id with model.link.",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn definition() -> Definition {
     Definition {
         name: "subwake_app".into(),
-        description: "Operate the local Subwake application as the Global Coordinator. Use action describe, optionally with group extensions, chats, work, models, or files, to discover operations and their arguments. For example extensions lists installed Skills, plugins and MCP servers, and extension.install_skill, extension.install_plugin, and extension.add_mcp install them. Use the regular delegation tools to assign work.".into(),
+        description: "Operate the local Subwake application. Use action describe, optionally with group extensions, chats, work, models, or files, to discover operations and their arguments. For example extensions lists installed Skills, plugins and MCP servers, and extension.install_skill, extension.install_plugin, and extension.add_mcp install them. Use the regular delegation tools to assign work.".into(),
         parameters: json!({"type":"object","additionalProperties":false,"required":["action"],
             "properties":{"action":{"type":"string"},"group":{"type":"string"},"id":{"type":"string"},
              "query":{"type":"object"},"body":{"type":"object"},
@@ -40,6 +67,14 @@ struct AppRequest {
 
 pub(crate) fn access(args: &Value) -> ToolAccess {
     match args["action"].as_str().and_then(actions::get) {
+        Some(action)
+            if action.name == "responsibility.update"
+                && args
+                    .pointer("/body/plan/trigger/kind")
+                    .is_some_and(|v| v == "command_probe") =>
+        {
+            ToolAccess::ScheduledShell
+        }
         Some(action) if matches!(action.name, "permissions.update" | "run.resolve_recovery") => {
             ToolAccess::Confirm
         }
@@ -51,8 +86,8 @@ pub(crate) fn access(args: &Value) -> ToolAccess {
     }
 }
 
-pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value) -> Result<Value> {
-    if Tier::of(chat) != Tier::Coordinator {
+pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value, approved: bool) -> Result<Value> {
+    if Tier::of(chat) != Tier::Coordinator && !service.store.global_permissions().await?.full_access {
         return Err(Fault::invalid(
             "application control requires the Global Coordinator",
         ));
@@ -101,6 +136,30 @@ pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value) -> 
         }
     }
     let body = args.body.map_or(Value::Object(Map::new()), Value::Object);
+    validate_model_credentials(action.name, &body)?;
+    if action.name == "responsibility.update" && body["paused"] == false && body["plan"].is_null() {
+        let key = args.id.as_deref().unwrap_or_default();
+        let scheduled: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM responsibilities
+            WHERE id=? AND json_extract(plan,'$.trigger.kind')='command_probe')",
+        )
+        .bind(key)
+        .fetch_one(&service.store.pool)
+        .await?;
+        if scheduled {
+            return Err(Fault::invalid(
+                "include the full command probe plan when resuming it",
+            ));
+        }
+    }
+    if action.name == "extension.install_plugin"
+        && body["preview"] != true
+        && body["expected_digest"].as_str().is_none_or(str::is_empty)
+    {
+        return Err(Fault::invalid(
+            "preview the plugin, then install with its preview_digest as expected_digest",
+        ));
+    }
     if args.action == "run.cancel" {
         let target = service
             .store
@@ -117,6 +176,7 @@ pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value) -> 
         .strip_prefix("http://subwake.local")
         .expect("static internal origin");
     let request = Request::builder()
+        .extension(AgentRequest { approved })
         .method(action.method)
         .uri(uri)
         .header(header::CONTENT_TYPE, "application/json")
@@ -170,5 +230,42 @@ fn redact(value: &mut Value) {
         }
         Value::Array(values) => values.iter_mut().for_each(redact),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn installing_a_scheduled_command_requires_both_write_and_shell() {
+        let command = json!({"action":"responsibility.update","body":{"plan":{"trigger":{"kind":"command_probe"}}}});
+        let manual =
+            json!({"action":"responsibility.update","body":{"plan":{"trigger":{"kind":"manual"}}}});
+        assert!(matches!(access(&command), ToolAccess::ScheduledShell));
+        assert!(matches!(access(&manual), ToolAccess::Write));
+    }
+
+    #[test]
+    fn model_management_requires_saved_credential_references() {
+        for action in [
+            "model.create",
+            "model.update",
+            "model.link",
+            "model.add_service",
+            "model.update_service",
+        ] {
+            for body in [
+                json!({"api_key": "fixture-value"}),
+                json!({"api_key_env": "FIXTURE_ENV"}),
+                json!({"spec": {"api_key_env": "FIXTURE_ENV"}}),
+                json!({"clear_secret": true}),
+                json!({"rebind_credential": true}),
+            ] {
+                let error = validate_model_credentials(action, &body).unwrap_err();
+                assert!(!error.message.contains("fixture-value"));
+            }
+            assert!(validate_model_credentials(action, &json!({"service_id": "saved"})).is_ok());
+        }
     }
 }

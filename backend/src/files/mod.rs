@@ -1,6 +1,7 @@
 mod blobs;
 mod context;
 mod guard;
+pub(crate) use guard::Directory;
 pub mod paths;
 pub(crate) mod project_folders;
 mod svg;

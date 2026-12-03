@@ -2,7 +2,7 @@ use super::{
     Store,
     events::event,
     supervision::{Report, ReportKind, last_reply, report, report_failed_dependencies},
-    tasks::{Task, normalize_command, require_task},
+    tasks::{Task, require_task},
 };
 use crate::error::{Fault, Result};
 use crate::types::{Run, nonempty, now};
@@ -20,7 +20,7 @@ impl Store {
         nonempty(note, 32 * 1024, "review note")?;
         let mut tx = self.write().await?;
         let task = require_task(&mut tx, id).await?;
-        if actor.is_some_and(|chat| chat != task.source_chat_id) {
+        if actor.is_some_and(|chat| chat != task.source_chat_id) && !super::permissions::full_access(&mut tx).await? {
             return Err(Fault::invalid(
                 "only the delegating chat can review this task",
             ));
@@ -44,7 +44,7 @@ impl Store {
                 .map(|f| format!("{} ({})", f.finding_code, f.summary))
                 .collect();
             return Err(Fault::conflict(format!(
-                "task has unresolved blocking review findings (resolve each with `处理：F-XX <说明>`): {}",
+                "task has unresolved blocking review findings (use `处理：F-XX <resolved|false_positive|deferred> <evidence>`): {}",
                 codes.join("; ")
             )));
         }
@@ -167,13 +167,6 @@ impl ExecutedCommandRow {
     fn passed(&self) -> bool {
         self.exit_code == Some(0) && self.ok == Some(1) && self.outcome_unknown != Some(1)
     }
-
-    fn matches_command(&self, expected: &str) -> bool {
-        let Some(actual) = self.command.as_deref() else {
-            return false;
-        };
-        actual == expected || normalize_command(actual) == normalize_command(expected)
-    }
 }
 
 pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) -> Result<Value> {
@@ -262,15 +255,10 @@ pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) 
                 && !check.id.is_empty()
                 && row.check_id.as_deref() == Some(check.id.as_str())
         };
-        let latest_match = executed.iter().find_map(|row| {
-            if matches_check_id(row) {
-                Some((row, "check_id"))
-            } else if row.matches_command(&check.command) {
-                Some((row, "command"))
-            } else {
-                None
-            }
-        });
+        let latest_match = executed
+            .iter()
+            .find(|row| row.command.as_deref() == Some(check.command.as_str()))
+            .map(|row| (row, if matches_check_id(row) { "check_id" } else { "command" }));
         if let Some((row, matched_by)) = latest_match {
             if row.passed() {
                 check_results.push(json!({
@@ -314,12 +302,7 @@ pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) 
         .iter()
         .filter(|path| !artifacts.iter().any(|file| file.1 == **path))
         .collect();
-    let findings: Vec<super::findings::ReviewFinding> = sqlx::query_as(
-        "SELECT * FROM review_findings WHERE task_id=? ORDER BY finding_code ASC",
-    )
-    .bind(&task.id)
-    .fetch_all(&mut *db)
-    .await?;
+    let findings = super::findings::task_findings(db, &task.id).await?;
     let verified_commit: Option<String> =
         sqlx::query_scalar("SELECT verified_commit FROM tasks WHERE id=?")
             .bind(&task.id)
@@ -451,6 +434,34 @@ mod tests {
         regressions::{fresh, task_spec},
     };
     use crate::types::{Call, Item};
+
+    #[tokio::test]
+    async fn historical_check_id_on_different_command_is_not_evidence() -> anyhow::Result<()> {
+        let (_data, store) = fresh().await?;
+        let workspace = tempfile::tempdir()?;
+        let project = store.create_project("fixture".into(), workspace.path().to_string_lossy().into_owned()).await?;
+        let chat = store.create_chat(NewChat { project_id: Some(project.id), ..NewChat::default() }).await?;
+        let mut spec = task_spec("verify", &chat.id);
+        spec.checks = serde_json::from_value(json!([{"id":"text", "command":"echo 'a  b'"}]))?;
+        let task = store.delegate("top", None, spec).await?;
+        let run = crate::store::regressions::claim(&store).await?;
+        store.apply_inputs(&run).await?;
+        let call = Call {
+            id: "historical".into(),
+            name: "run_command".into(),
+            arguments: json!({"command": "echo 'a b'", "check_id": "text"}).to_string(),
+        };
+        store.record_reply(&run, &Item::Assistant {
+            text: String::new(), calls: vec![call.clone()], provider_items: vec![],
+        }, &[call], Value::Null).await?;
+        let pending = store.next_call(&run).await?.unwrap();
+        store.finish_call(&run, &pending, &json!({"ok":true,"exit_code":0,"check_id":"text"})).await?;
+
+        let evidence = store.task_evidence(&task.id).await?;
+        assert_eq!(evidence["command_results"][0]["exit_code"], 0);
+        assert_eq!(evidence["check_results"][0]["status"], "missing");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn malformed_command_arguments_remain_reviewable() -> anyhow::Result<()> {

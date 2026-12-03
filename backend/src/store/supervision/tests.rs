@@ -6,6 +6,54 @@ use anyhow::Result;
 use serde_json::json;
 
 #[tokio::test]
+async fn full_access_worker_can_delegate_and_receive_an_already_dispatched_reply_after_revocation()
+-> Result<()> {
+    let (_temp, store) = fresh().await?;
+    let mut spec = task_spec("worker", "");
+    spec.target_chat_id = None;
+    let first = store.delegate("top", None, spec.clone()).await?;
+    let worker = claim(&store).await?;
+    store.apply_inputs(&worker).await?;
+    spec.request_id = "nested".into();
+    assert!(
+        store
+            .delegate(&worker.chat_id, Some(&worker), spec.clone())
+            .await
+            .is_err()
+    );
+    store
+        .change_global_permissions(serde_json::from_value(json!({"full_access":true}))?)
+        .await?;
+    let nested = store
+        .delegate(&worker.chat_id, Some(&worker), spec.clone())
+        .await?;
+    assert_eq!(nested.parent_task_id.as_deref(), Some(first.id.as_str()));
+    assert_eq!(
+        nested.supervisor_run_id.as_deref(),
+        Some(worker.id.as_str())
+    );
+    let child = claim(&store).await?;
+    store.apply_inputs(&child).await?;
+    store
+        .change_global_permissions(serde_json::from_value(json!({"full_access":false}))?)
+        .await?;
+    spec.request_id = "after-revoke".into();
+    assert!(
+        store
+            .delegate(&worker.chat_id, Some(&worker), spec)
+            .await
+            .is_err()
+    );
+    assistant(&store, &child, None).await?;
+    store.finish_answer(&child).await?;
+    store.deliver_pending_reports().await?;
+    let inputs = store.inputs(&worker.chat_id, None, 20).await?;
+    assert!(inputs.iter().any(|input| input.run_id == worker.id
+        && matches!(&input.item, Item::Notice { text } if text.contains(&nested.id))));
+    Ok(())
+}
+
+#[tokio::test]
 async fn coordinator_dispatches_both_tiers_and_wakes_on_each_reply() -> Result<()> {
     let (_temp, store) = fresh().await?;
     let top = store
@@ -146,7 +194,8 @@ async fn recovers_a_committed_worker_report_without_repeating_delivery() -> Resu
                 &call,
                 ToolAccess::Ordinary,
                 &chat.settings,
-                &json!({})
+                &json!({}),
+                false,
             )
             .await?,
         CallStart::Started

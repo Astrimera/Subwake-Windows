@@ -141,8 +141,18 @@ internal static class SubwakeSetupProgram
     internal static string DefaultDataDir(out bool detectedLegacyData)
     {
         string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string current = System.IO.Path.Combine(local, "Subwake", "backend-v1");
+        string legacy = System.IO.Path.Combine(local, "CodeY", "backend-v1");
+        foreach (string dir in new[] { current, legacy })
+        {
+            if (File.Exists(System.IO.Path.Combine(dir, "subwake.sqlite3")) || File.Exists(System.IO.Path.Combine(dir, "codey.sqlite3")))
+            {
+                detectedLegacyData = true;
+                return dir;
+            }
+        }
         detectedLegacyData = false;
-        return System.IO.Path.Combine(local, "Subwake", "backend-v1");
+        return current;
     }
 
     internal static int CountCodePoints(string text)
@@ -433,7 +443,7 @@ internal static class InstallEngine
         StopProcessesInInstallDir(installDir, dataDir, progress);
 
         Directory.CreateDirectory(installDir);
-        Directory.CreateDirectory(dataDir);
+        SubwakeUninstallFiles.PrepareDataDirectory(dataDir);
 
         string tempZipPath = null;
         bool deleteTempZip = false;

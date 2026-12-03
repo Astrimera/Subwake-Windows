@@ -1,0 +1,57 @@
+[
+  {
+    "name": "libvips-42.dll",
+    "relative": "resources/app/libvips-42.dll",
+    "sha256": "fd6f7185abdfb366e762eb7009faa5bcd8eb55c091526457108321da5ed960c9"
+  },
+  {
+    "name": "libglib-2.0-0.dll",
+    "relative": "resources/app/libglib-2.0-0.dll",
+    "sha256": "d3db20183b1a8b660a100b1f1d7ff02bc128727dbb0ffb32d7649e5266cef3f3"
+  },
+  {
+    "name": "libgobject-2.0-0.dll",
+    "relative": "resources/app/libgobject-2.0-0.dll",
+    "sha256": "8d90cf0b9d186139ab8edd6759be032a4042db0f450a28394817f28703a1a104"
+  },
+  {
+    "name": "avif_convert.dll",
+    "relative": "resources/app/avif_convert.dll",
+    "sha256": "cf89848a76f05a911a52309cc73aff8da785f80bee7383403d1737b9035c3306"
+  },
+  {
+    "name": "QBar.dll",
+    "relative": "resources/app/QBar.dll",
+    "sha256": "dab97331641b769452cc91310c8eda7fee91d8c483134d72db2cefae1d481f5d"
+  },
+  {
+    "name": "opencv.dll",
+    "relative": "resources/app/opencv.dll",
+    "sha256": "0226b02731651a93cfd4e6bc3826ba7cfedeaf0716187160e262fb4dea7c388d"
+  },
+  {
+    "name": "ncnn.dll",
+    "relative": "resources/app/ncnn.dll",
+    "sha256": "f8b0cba2fb51858fc72e90ba3f29bfae5c48247d29f267320875edc08cc8400a"
+  },
+  {
+    "name": "broadcast_ipc.dll",
+    "relative": "resources/app/broadcast_ipc.dll",
+    "sha256": "d02279c7560d7183ccde4250fe0511b309fdac707c25edc1cad4c9e2c04439a9"
+  },
+  {
+    "name": "VCRUNTIME140.dll",
+    "relative": "resources/app/VCRUNTIME140.dll",
+    "sha256": "2ef524440b4e9f458aec8f244a3e6e55473be594f9d4cbdcc725a4f82753fa82"
+  },
+  {
+    "name": "MSVCP140.dll",
+    "relative": "resources/app/MSVCP140.dll",
+    "sha256": "5b512b8ceeac62f010db1d72c037b0286b5c337884af61ecda952b693bfb7f6f"
+  },
+  {
+    "name": "VCRUNTIME140_1.dll",
+    "relative": "resources/app/VCRUNTIME140_1.dll",
+    "sha256": "3b12e4890bd2434b823dab72202267a185e1844806fc28f33bcb8e1d98c084ca"
+  }
+]

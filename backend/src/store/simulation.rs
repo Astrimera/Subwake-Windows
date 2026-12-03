@@ -134,11 +134,10 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
     let mut store = Store::open(root.clone()).await?;
 
     // Register one dummy model so submissions succeed without network calls.
-    let model_id = {
-        let model = store
-            .save_model(
-                None,
-                crate::provider::registry::ModelInput {
+    let model = store
+        .save_model(
+            None,
+            crate::provider::registry::ModelInput {
                 spec: crate::provider::registry::ModelSpec {
                     name: "SimModel".into(),
                     model: "sim-1".into(),
@@ -158,10 +157,9 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
                 clear_secret: false,
                 rebind_credential: false,
                 service_id: None,
-            })
-            .await?;
-        model.id
-    };
+            },
+        )
+        .await?;
 
     // Create 3 distinct responsibilities: interval, http_probe, webhook.
     let r_interval = store
@@ -173,10 +171,11 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
                 objective: "Periodic check".into(),
                 deliverable: "Alert or [SILENT]".into(),
                 trigger: WorkTrigger::Interval { minutes: 5 },
-                model_id: Some(model_id.clone()),
+                model_id: Some(model.id.clone()),
                 effort: None,
                 model_intensity: None,
                 task_precision: None,
+                credential_ids: Vec::new(),
                 credential_keys: vec![],
                 silent_when_idle: true,
             },
@@ -194,10 +193,11 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
                     url: "http://127.0.0.1:1/health".into(),
                     minutes: 5,
                 },
-                model_id: Some(model_id.clone()),
+                model_id: Some(model.id.clone()),
                 effort: None,
                 model_intensity: None,
                 task_precision: None,
+                credential_ids: Vec::new(),
                 credential_keys: vec![],
                 silent_when_idle: true,
             },
@@ -215,10 +215,11 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
                     path_key: String::new(),
                     description: Some("sim alerts".into()),
                 },
-                model_id: Some(model_id),
+                model_id: Some(model.id.clone()),
                 effort: None,
                 model_intensity: None,
                 task_precision: None,
+                credential_ids: Vec::new(),
                 credential_keys: vec![],
                 silent_when_idle: true,
             },
@@ -285,7 +286,7 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
         // Randomly inject a simulated 429 rate limit window
         if rng.range(16) == 0 {
             let _ = store
-                .suspend_responsibilities_until(vclock + 3 * 60_000, "simulated 429")
+                .suspend_responsibilities_until(&model, vclock + 3 * 60_000, "simulated 429")
                 .await;
         }
 

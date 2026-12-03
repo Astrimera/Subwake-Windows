@@ -66,9 +66,11 @@ impl CellActor {
         let output = OutputCollector::new(request.output_truncation);
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (initial_response_tx, initial_response_rx) = oneshot::channel();
+        let max_heap_size_bytes = request.max_heap_size_bytes;
         let (runtime_tx, runtime_control_tx, runtime_terminate_handle) = spawn_runtime(
             stored_values,
             runtime_request(request),
+            max_heap_size_bytes,
             event_tx,
             PendingRuntimeMode::PauseUntilResumed,
             task_failure_handler.clone(),
@@ -384,7 +386,7 @@ async fn run_cell<H: CellHost>(
                             task_failure_handler.clone(),
                         );
                     }
-                    RuntimeEvent::Result { stored_value_writes, error_text } => {
+                    RuntimeEvent::Result { stored_value_writes, error_text, quota_exceeded } => {
                         runtime_closed = true;
                         yield_timer = None;
                         yield_signal = None;
@@ -405,11 +407,16 @@ async fn run_cell<H: CellHost>(
                             );
                             break;
                         }
+                        let completion = if quota_exceeded {
+                            CallbackCompletion::Cancel
+                        } else {
+                            CallbackCompletion::DrainNotifications
+                        };
                         finish_callbacks(
                             &callback_cancellation_token,
                             &mut notification_tasks,
                             &mut tool_tasks,
-                            CallbackCompletion::DrainNotifications,
+                            completion,
                             task_failure_handler.as_ref(),
                         )
                         .await;

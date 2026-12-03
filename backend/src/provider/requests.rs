@@ -12,6 +12,7 @@ pub fn request(
     binding: &str,
     effort: Option<&str>,
     service_tier: Option<&str>,
+    cache_key: Option<&str>,
     instructions: &str,
     items: &[Item],
     files: &HashMap<String, ContextFile>,
@@ -31,6 +32,10 @@ pub fn request(
         };
         body["instructions"] = json!(effective_instructions);
         body["store"] = json!(false);
+        // Routes requests that share a prefix to the same cache.
+        if let Some(key) = cache_key.filter(|key| !key.is_empty()) {
+            body["prompt_cache_key"] = json!(key);
+        }
         if is_chatgpt {
             body["include"] = json!(["reasoning.encrypted_content"]);
             body["parallel_tool_calls"] = json!(true);

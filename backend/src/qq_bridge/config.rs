@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
+mod outgoing_tests;
+
 pub(crate) const DEFAULT_ONEBOT_URL: &str = "http://127.0.0.1:13001";
 pub(crate) const DEFAULT_LISTEN_PORT: u16 = 13002;
 pub(crate) const DEFAULT_MAX_ATTACHMENTS: i64 = 10;
@@ -305,7 +308,16 @@ pub(crate) async fn load_config(store: &Store) -> Result<QqBridgeConfig> {
     })
 }
 
-pub(crate) async fn save_config(store: &Store, cfg: &QqBridgeConfig) -> Result<QqBridgeConfig> {
+pub(crate) async fn save_imported_config(store: &Store, imported: &mut ImportedConfig) -> Result<QqBridgeConfig> {
+    let _guard = store.qq_delivery_lock.lock().await;
+    if imported.napcat_only {
+        imported.config.allowed_users = load_config(store).await?.allowed_users;
+    }
+    write_config(store, &imported.config).await
+}
+
+// Callers hold the delivery lock from config read through commit.
+async fn write_config(store: &Store, cfg: &QqBridgeConfig) -> Result<QqBridgeConfig> {
     if !cfg.qq_account.is_empty() {
         validate_qq_id(&cfg.qq_account, "qq_account")?;
     }
@@ -375,6 +387,7 @@ pub(crate) async fn save_config(store: &Store, cfg: &QqBridgeConfig) -> Result<Q
     .bind(ts)
     .execute(&mut *tx)
     .await?;
+    cancel_unauthorized_outgoing(&mut tx).await?;
     emit(&mut tx, "qq_bridge.changed", json!({"reason":"config"})).await?;
     store.commit(tx).await?;
 
@@ -402,6 +415,7 @@ pub(crate) async fn apply_patch(
     store: &Store,
     patch: QqBridgeConfigPatch,
 ) -> Result<QqBridgeConfig> {
+    let _guard = store.qq_delivery_lock.lock().await;
     let mut cfg = load_config(store).await?;
     if let Some(v) = patch.enabled {
         cfg.enabled = v;
@@ -467,7 +481,11 @@ pub(crate) async fn apply_patch(
     {
         cfg.onebot_token = generate_secret();
     }
-    save_config(store, &cfg).await
+    write_config(store, &cfg).await
+}
+
+pub(crate) async fn set_enabled(store: &Store, enabled: bool) -> Result<QqBridgeConfig> {
+    apply_patch(store, QqBridgeConfigPatch { enabled: Some(enabled), ..Default::default() }).await
 }
 
 pub(crate) async fn state_get(store: &Store, key: &str) -> Result<Option<String>> {
@@ -507,58 +525,6 @@ pub(crate) async fn ensure_top_watermark(store: &Store) -> Result<i64> {
     Ok(current_max)
 }
 
-pub(crate) async fn record_incoming_if_new(
-    store: &Store,
-    dedup_key: &str,
-    qq_user: &str,
-    message_id: Option<&str>,
-    text_preview: &str,
-    attachments_json: &str,
-) -> Result<bool> {
-    let mut tx = store.write().await?;
-    let rows = sqlx::query(
-        "INSERT OR IGNORE INTO qq_bridge_incoming
-         (dedup_key, qq_user, message_id, text_preview, attachments_json, action, status, created_at)
-         VALUES (?, ?, ?, ?, ?, 'chat', 'received', ?)",
-    )
-    .bind(dedup_key)
-    .bind(qq_user)
-    .bind(message_id)
-    .bind(truncate_chars(text_preview, 240))
-    .bind(attachments_json)
-    .bind(now())
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    store.commit(tx).await?;
-    Ok(rows > 0)
-}
-
-pub(crate) async fn update_incoming_outcome(
-    store: &Store,
-    dedup_key: &str,
-    action: &str,
-    run_id: Option<&str>,
-    status: &str,
-    error: Option<&str>,
-) -> Result<()> {
-    let mut tx = store.write().await?;
-    sqlx::query(
-        "UPDATE qq_bridge_incoming
-         SET action = ?, run_id = COALESCE(?, run_id), status = ?, error = ?
-         WHERE dedup_key = ?",
-    )
-    .bind(action)
-    .bind(run_id)
-    .bind(status)
-    .bind(error)
-    .bind(dedup_key)
-    .execute(&mut *tx)
-    .await?;
-    emit(&mut tx, "qq_bridge.changed", json!({"reason":"incoming"})).await?;
-    store.commit(tx).await
-}
-
 pub(crate) struct OutgoingDraft {
     pub dedup_key: String,
     pub qq_user: String,
@@ -574,6 +540,15 @@ pub(crate) async fn enqueue_outgoing(store: &Store, items: Vec<OutgoingDraft>) -
         return Ok(0);
     }
     let mut tx = store.write().await?;
+    let inserted = enqueue_outgoing_in(&mut tx, items).await?;
+    store.commit(tx).await?;
+    Ok(inserted)
+}
+
+pub(crate) async fn enqueue_outgoing_in(
+    db: &mut sqlx::SqliteConnection,
+    items: Vec<OutgoingDraft>,
+) -> Result<usize> {
     let mut inserted = 0usize;
     let ts = now();
     for item in items {
@@ -581,7 +556,8 @@ pub(crate) async fn enqueue_outgoing(store: &Store, items: Vec<OutgoingDraft>) -
             "INSERT OR IGNORE INTO qq_bridge_outgoing
              (id, dedup_key, qq_user, kind, text_content, file_path, display_name, source_seq,
               status, attempts, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?)",
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?
+             WHERE ? IN (SELECT u.value FROM qq_bridge_config c, json_each(c.allowed_users) u WHERE c.id=1)",
         )
         .bind(id())
         .bind(&item.dedup_key)
@@ -593,19 +569,43 @@ pub(crate) async fn enqueue_outgoing(store: &Store, items: Vec<OutgoingDraft>) -
         .bind(item.source_seq)
         .bind(ts)
         .bind(ts)
-        .execute(&mut *tx)
+        .bind(&item.qq_user)
+        .execute(&mut *db)
         .await?
         .rows_affected();
         inserted += rows as usize;
     }
     if inserted > 0 {
-        emit(&mut tx, "qq_bridge.changed", json!({"reason":"outgoing_queued"})).await?;
+        emit(db, "qq_bridge.changed", json!({"reason":"outgoing_queued"})).await?;
     }
-    store.commit(tx).await?;
     Ok(inserted)
 }
 
+// A revoked item remains terminal even if its recipient is granted access later.
+// Prior versions could also queue media by interpreting text in top-chat replies.
+async fn cancel_unauthorized_outgoing(db: &mut sqlx::SqliteConnection) -> Result<u64> {
+    let rows = sqlx::query(
+        "UPDATE qq_bridge_outgoing SET status = 'revoked', updated_at = ?,
+         last_error = CASE WHEN status = 'uncertain' THEN '重试授权已撤销，原投递结果未知'
+                      ELSE '投递授权已撤销' END
+         WHERE status IN ('queued','uncertain') AND (
+             NOT EXISTS (SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
+                         WHERE c.id=1 AND u.value=qq_bridge_outgoing.qq_user)
+             OR (dedup_key GLOB 'top_msg:*' AND kind IN ('image','file'))
+         )",
+    )
+    .bind(now())
+    .execute(&mut *db)
+    .await?
+    .rows_affected();
+    if rows > 0 {
+        emit(db, "qq_bridge.changed", json!({"reason":"outgoing_revoked"})).await?;
+    }
+    Ok(rows)
+}
+
 pub(crate) async fn recover_inflight_outgoing(store: &Store) -> Result<u64> {
+    let _guard = store.qq_delivery_lock.lock().await;
     let mut tx = store.write().await?;
     let rows = sqlx::query(
         "UPDATE qq_bridge_outgoing
@@ -618,18 +618,23 @@ pub(crate) async fn recover_inflight_outgoing(store: &Store) -> Result<u64> {
     .execute(&mut *tx)
     .await?
     .rows_affected();
+    cancel_unauthorized_outgoing(&mut tx).await?;
     store.commit(tx).await?;
     Ok(rows)
 }
 
 pub(crate) async fn claim_next_outgoing(store: &Store) -> Result<Option<OutgoingRecord>> {
     let mut tx = store.write().await?;
+    let cancelled = cancel_unauthorized_outgoing(&mut tx).await?;
     let row: Option<OutgoingRecord> = sqlx::query_as(
         "SELECT * FROM qq_bridge_outgoing WHERE status = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1",
     )
     .fetch_optional(&mut *tx)
     .await?;
     let Some(mut item) = row else {
+        if cancelled > 0 {
+            store.commit(tx).await?;
+        }
         return Ok(None);
     };
     let ts = now();
@@ -699,6 +704,7 @@ pub(crate) async fn retry_uncertain_outgoing(
     outgoing_id: Option<&str>,
 ) -> Result<u64> {
     let mut tx = store.write().await?;
+    cancel_unauthorized_outgoing(&mut tx).await?;
     let rows = if let Some(id_val) = outgoing_id {
         sqlx::query(
             "UPDATE qq_bridge_outgoing SET status = 'queued', updated_at = ?
@@ -786,11 +792,13 @@ pub(crate) async fn uncertain_outgoing(store: &Store) -> Result<Vec<OutgoingReco
 
 pub(crate) async fn allowed_send_roots(store: &Store, cfg: &QqBridgeConfig) -> Result<Vec<PathBuf>> {
     let mut roots = vec![store.root.join("qq-bridge").join("outbox")];
-    let project_roots: Vec<String> = sqlx::query_scalar("SELECT root FROM projects")
+    let project_roots: Vec<String> = sqlx::query_scalar("SELECT root FROM projects WHERE workspace_trusted=1")
         .fetch_all(&store.pool)
         .await?;
     for root in project_roots {
-        roots.push(PathBuf::from(root));
+        if let Ok(path) = crate::files::paths::approved_directory(&root) {
+            roots.push(path);
+        }
     }
     for root in &cfg.send_roots {
         roots.push(PathBuf::from(root));
@@ -839,7 +847,13 @@ pub(crate) fn read_napcat_webui_url(napcat_dir: &str) -> Option<String> {
     }
 }
 
-pub(crate) fn import_config_from_path(input_path: &Path) -> Result<(QqBridgeConfig, PathBuf)> {
+pub(crate) struct ImportedConfig {
+    config: QqBridgeConfig,
+    pub(crate) source: PathBuf,
+    napcat_only: bool,
+}
+
+pub(crate) fn import_config_from_path(input_path: &Path) -> Result<ImportedConfig> {
     if !input_path.exists() {
         return Err(Fault::invalid(format!(
             "找不到要导入的配置文件或目录: {}",
@@ -922,7 +936,7 @@ fn detect_napcat_runtime_dir(base_dir: &Path) -> Option<String> {
 fn import_from_napcat_onebot_file(
     file_path: &Path,
     hint_dir: Option<&Path>,
-) -> Result<(QqBridgeConfig, PathBuf)> {
+) -> Result<ImportedConfig> {
     let raw = std::fs::read_to_string(file_path)
         .map_err(|e| Fault::invalid(format!("读取 NapCat 配置文件失败: {e}")))?;
     let parsed: Value = serde_json::from_str(&raw)
@@ -1002,10 +1016,10 @@ fn import_from_napcat_onebot_file(
         cfg.event_secret = generate_secret();
     }
 
-    Ok((cfg, file_path.to_path_buf()))
+    Ok(ImportedConfig { config: cfg, source: file_path.to_owned(), napcat_only: true })
 }
 
-fn import_from_bridge_json(base_dir: &Path, config_file: &Path) -> Result<(QqBridgeConfig, PathBuf)> {
+fn import_from_bridge_json(base_dir: &Path, config_file: &Path) -> Result<ImportedConfig> {
     let raw = std::fs::read_to_string(config_file)
         .map_err(|e| Fault::invalid(format!("读取配置文件失败: {e}")))?;
     let parsed: Value = serde_json::from_str(&raw)
@@ -1069,7 +1083,7 @@ fn import_from_bridge_json(base_dir: &Path, config_file: &Path) -> Result<(QqBri
         cfg.event_secret = generate_secret();
     }
 
-    Ok((cfg, config_file.to_path_buf()))
+    Ok(ImportedConfig { config: cfg, source: config_file.to_owned(), napcat_only: false })
 }
 
 pub(crate) fn build_napcat_onebot_payload(cfg: &QqBridgeConfig) -> Result<Value> {

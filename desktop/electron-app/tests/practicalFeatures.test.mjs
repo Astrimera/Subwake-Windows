@@ -476,6 +476,12 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
       assert.equal(reloaded.length, 1);
       assert.equal(reloaded[0].runs.length, MAX_RUNS_HISTORY);
 
+      fakeNow += 10 * 60 * 1000;
+      const renamed = await mgr2.save({ ...saved, name: "Renamed", schedule: undefined });
+      assert.equal(renamed.nextRunAt, saved.nextRunAt);
+      const rescheduled = await mgr2.save({ ...renamed, schedule: { type: "interval", minutes: 45 } });
+      assert.equal(rescheduled.nextRunAt, fakeNow + 45 * 60 * 1000);
+
       // Saving an update preserves runs history and disables nextRunAt when disabled
       const edited = await mgr2.save({
         id: saved.id,

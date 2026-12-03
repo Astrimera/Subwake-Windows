@@ -1,3 +1,4 @@
+import { useChatSearch } from "./useChatSearch";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import {
@@ -49,7 +50,8 @@ import type {
   V1ExtensionsCatalog,
   V1GlobalIntensitySettings,
   V1ModelCapabilities,
-  V1Permissions,
+  V1GlobalPermissionPatch,
+  V1GlobalPermissions,
   V1Role,
   V1Run,
   V1UncertainCall,
@@ -123,8 +125,8 @@ export interface ChatWorkspaceProps {
   messageJump?: ChatMessageJump | null;
   recoveryCalls?: V1UncertainCall[];
   v1ChatSettings?: V1ChatSettings | null;
-  globalPermissions?: V1Permissions | null;
-  onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
+  globalPermissions?: V1GlobalPermissions | null;
+  onChangeGlobalPermissions?: (patch: V1GlobalPermissionPatch) => void;
   globalIntensitySettings?: V1GlobalIntensitySettings | null;
   onOpenIntensitySettings?: () => void;
   v1Roles?: V1Role[];
@@ -722,29 +724,11 @@ export function ChatWorkspace({
 
   const trimmedSearch = searchQuery.trim().toLowerCase();
 
-  const matchedBlockIds = useMemo(() => {
-    if (!searchOpen || !trimmedSearch) return [];
-    const hits: string[] = [];
-    for (const block of conversationBlocks) {
-      if (block.kind === "message") {
-        const text = messageDisplayText(block.message.text || "");
-        if (text.toLowerCase().includes(trimmedSearch)) {
-          hits.push(block.message.id);
-        }
-      } else {
-        const combined = [
-          block.summary || "",
-          ...block.messages.map((m) => messageDisplayText(m.text || "")),
-        ]
-          .join("\n")
-          .toLowerCase();
-        if (combined.includes(trimmedSearch)) {
-          hits.push(block.id);
-        }
-      }
-    }
-    return hits;
-  }, [conversationBlocks, searchOpen, trimmedSearch]);
+  const { matches: matchedBlockIds, activeId: activeMatchBlockId, safeIndex: safeSearchIndex,
+    displayedBlocks, loading: searchLoading, error: searchError, retry: retrySearch } = useChatSearch(
+    isDraftingNew ? null : selectedSessionId, searchOpen ? trimmedSearch : "", searchIndex,
+    state?.messages, conversationBlocks, hierarchyNav?.role === "coordinator" || hierarchyNav?.role === "manager"
+  );
 
   const matchedBlockIdSet = useMemo(
     () => new Set(matchedBlockIds),
@@ -754,17 +738,6 @@ export function ChatWorkspace({
   useEffect(() => {
     setSearchIndex(0);
   }, [trimmedSearch]);
-
-  const safeSearchIndex =
-    matchedBlockIds.length === 0
-      ? 0
-      : ((searchIndex % matchedBlockIds.length) + matchedBlockIds.length) %
-        matchedBlockIds.length;
-
-  const activeMatchBlockId =
-    searchOpen && matchedBlockIds.length > 0
-      ? matchedBlockIds[safeSearchIndex]
-      : null;
 
   const scrollToBlock = useCallback((blockId: string, focus = false) => {
     const container = scrollRef.current;
@@ -1563,29 +1536,25 @@ export function ChatWorkspace({
           {headerActions}
           {!isDraftingNew && session ? (
             <>
-              {conversationBlocks.length > 0 ? (
-                <>
-                  <button
-                    type="button"
-                    className={cn("cy-icon-btn", searchOpen && "is-active")}
-                    onClick={toggleSearchBar}
-                    title={t("chat.searchInChat")}
-                    aria-label={t("chat.searchInChat")}
-                  >
-                    <IconSearch size={14} />
-                  </button>
-                  <button
-                    type="button"
-                    className="cy-icon-btn"
-                    disabled={exporting}
-                    onClick={() => void handleExportMarkdown()}
-                    title={t("chat.exportMarkdown")}
-                    aria-label={t("chat.exportMarkdown")}
-                  >
-                    <IconDownload size={14} />
-                  </button>
-                </>
-              ) : null}
+              <button
+                type="button"
+                className={cn("cy-icon-btn", searchOpen && "is-active")}
+                onClick={toggleSearchBar}
+                title={t("chat.searchInChat")}
+                aria-label={t("chat.searchInChat")}
+              >
+                <IconSearch size={14} />
+              </button>
+              <button
+                type="button"
+                className="cy-icon-btn"
+                disabled={exporting}
+                onClick={() => void handleExportMarkdown()}
+                title={t("chat.exportMarkdown")}
+                aria-label={t("chat.exportMarkdown")}
+              >
+                <IconDownload size={14} />
+              </button>
               <button
                 type="button"
                 className="cy-btn cy-btn-ghost cy-btn-sm"
@@ -1718,7 +1687,7 @@ export function ChatWorkspace({
                       current: safeSearchIndex + 1,
                       total: matchedBlockIds.length,
                     })
-                  : t("chat.searchNoMatches")}
+                  : searchLoading ? t("history.searching") : searchError ? <button type="button" title={searchError} onClick={retrySearch}>{t("common.retry")}</button> : t("chat.searchNoMatches")}
               </span>
             ) : null}
             <span className="cy-chat-search-sep" aria-hidden="true" />
@@ -1759,7 +1728,7 @@ export function ChatWorkspace({
           className="cy-chat-scroll"
           onScroll={handleScroll}
         >
-          {isEmptyView ? (
+          {isEmptyView && displayedBlocks.length === 0 ? (
             workConversation ? (
               <section className="cy-coordinator-welcome">
                 <h2>
@@ -1837,7 +1806,7 @@ export function ChatWorkspace({
             <div key={streamKey} className="cy-chat-stream">
               {(() => {
                 let lastDividerTimestamp: number | null = null;
-                return conversationBlocks.map((block) => {
+                return displayedBlocks.map((block) => {
                   const blockTimestamp =
                     block.kind === "process"
                       ? block.messages[0]?.created ?? null

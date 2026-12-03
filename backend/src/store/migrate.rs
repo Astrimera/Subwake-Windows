@@ -1,9 +1,9 @@
 use crate::error::{Fault, Result};
 use sqlx::SqliteConnection;
 
-pub const VERSION: i64 = 13;
+pub const VERSION: i64 = 14;
 
-pub(super) async fn upgrade(db: &mut SqliteConnection) -> Result<()> {
+pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -> Result<()> {
     let mut version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *db)
         .await?;
@@ -112,6 +112,32 @@ pub(super) async fn upgrade(db: &mut SqliteConnection) -> Result<()> {
             .execute(&mut *db)
             .await?;
         version = 13;
+    }
+    if version == 13 {
+        for sql in [
+            include_str!("schema_project_authority.sql"),
+            include_str!("schema_acp_turns.sql"),
+            include_str!("schema_model_probes.sql"),
+            include_str!("schema_probe_approvals.sql"),
+            include_str!("schema_webhook_receipts.sql"),
+            include_str!("schema_replay_input.sql"),
+            include_str!("legacy_model_credentials.sql"),
+            include_str!("schema_extension_owners.sql"),
+            include_str!("schema_credential_bindings.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&mut *db).await?;
+        }
+        sqlx::query(
+            "CREATE INDEX calls_provider_id ON calls(run_id,json_extract(call,'$.id'),seq)",
+        )
+        .execute(&mut *db)
+        .await?;
+        super::secret_backfill::upgrade(db).await?;
+        crate::im_channels::upgrade_endpoints(db, root).await?;
+        sqlx::query("PRAGMA user_version=14")
+            .execute(&mut *db)
+            .await?;
+        version = 14;
     }
     if version != VERSION {
         return Err(Fault::conflict(

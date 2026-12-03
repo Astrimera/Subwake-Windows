@@ -149,7 +149,9 @@ async fn structured_ask_user_cards_notices_fyi_and_im_webhook_dispatch() -> Resu
         .await?;
     let run_id = id(&run).to_owned();
     backend
-        .poll(&format!("/runs/{run_id}"), |r| r["state"] == "waiting_approval")
+        .poll(&format!("/runs/{run_id}"), |r| {
+            r["state"] == "waiting_approval"
+        })
         .await?;
 
     // Verify structured ask_user approval payload
@@ -160,7 +162,10 @@ async fn structured_ask_user_cards_notices_fyi_and_im_webhook_dispatch() -> Resu
         .expect("structured ask approval must exist");
     assert_eq!(ask["detail"]["title"], "选择发布策略");
     assert_eq!(ask["detail"]["recommend"], "灰度 10%");
-    assert_eq!(ask["detail"]["options"], json!(["灰度 10%", "全量发布", "暂缓"]));
+    assert_eq!(
+        ask["detail"]["options"],
+        json!(["灰度 10%", "全量发布", "暂缓"])
+    );
 
     // Verify dedupe_key fyi was upserted in place (1 fyi row with latest text + 1 notice row)
     let notices = backend.get("/notices?unread_only=true").await?;
@@ -171,7 +176,10 @@ async fn structured_ask_user_cards_notices_fyi_and_im_webhook_dispatch() -> Resu
         .find(|n| n["dedupe_key"] == "build-progress-1")
         .expect("fyi notice");
     assert_eq!(fyi["text"], "已完成 100%");
-    let notice = items.iter().find(|n| n["kind"] == "notice").expect("notice");
+    let notice = items
+        .iter()
+        .find(|n| n["kind"] == "notice")
+        .expect("notice");
     backend
         .post(&format!("/notices/{}/ack", id(notice)), json!({}))
         .await?;
@@ -199,7 +207,11 @@ async fn structured_ask_user_cards_notices_fyi_and_im_webhook_dispatch() -> Resu
         cards.len()
     );
     assert!(cards.iter().all(|(sig, _)| sig.starts_with("sha256=")));
-    assert!(cards.iter().any(|(_, p)| p["kind"] == "ask" && p["recommend"] == "灰度 10%"));
+    assert!(
+        cards
+            .iter()
+            .any(|(_, p)| p["kind"] == "ask" && p["recommend"] == "灰度 10%")
+    );
 
     backend.stop().await
 }
@@ -272,8 +284,15 @@ async fn webhook_coalescing_untrusted_fence_trial_replay_and_http_probe_outage()
         )
         .await?;
     let wh_id = id(&wh_work).to_owned();
+    assert_eq!(
+        backend.get("/responsibilities/keep-alive").await?["needed"],
+        true
+    );
     let rotated = backend
-        .post(&format!("/responsibilities/{wh_id}/webhook-secret"), json!({}))
+        .post(
+            &format!("/responsibilities/{wh_id}/webhook-secret"),
+            json!({}),
+        )
         .await?;
     let secret = rotated["secret"].as_str().unwrap().to_owned();
     let base_origin = backend.url.trim_end_matches("/api/v1");
@@ -330,6 +349,28 @@ async fn webhook_coalescing_untrusted_fence_trial_replay_and_http_probe_outage()
         .iter()
         .find(|item| item["id"] == wh_id)
         .unwrap();
+    for (body, expected) in [
+        (malicious, &first_json),
+        (r#"{"alert":"second-burst"}"#, &second_json),
+    ] {
+        let retry: Value = backend
+            .client
+            .post(&wh_url)
+            .bearer_auth(&secret)
+            .body(body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(&retry, expected);
+    }
+    let after_retries = backend.get("/responsibilities").await?;
+    let after = array(&after_retries["items"])
+        .iter()
+        .find(|item| item["id"] == wh_id)
+        .unwrap();
+    assert_eq!(array(&after["runs"]).len(), 2);
     assert!(
         array(&wh_view["runs"])
             .iter()
@@ -358,7 +399,9 @@ async fn webhook_coalescing_untrusted_fence_trial_replay_and_http_probe_outage()
     assert_eq!(trial["cause"], "trial");
     let trial_run_id = trial["run_id"].as_str().unwrap().to_owned();
     backend
-        .poll(&format!("/runs/{trial_run_id}"), |r| r["state"] == "succeeded")
+        .poll(&format!("/runs/{trial_run_id}"), |r| {
+            r["state"] == "succeeded"
+        })
         .await?;
 
     let orig_seq = trial["seq"].as_i64().unwrap();
@@ -371,7 +414,9 @@ async fn webhook_coalescing_untrusted_fence_trial_replay_and_http_probe_outage()
     assert_eq!(replayed["cause"], "replay:trial");
     let replay_run_id = replayed["run_id"].as_str().unwrap().to_owned();
     backend
-        .poll(&format!("/runs/{replay_run_id}"), |r| r["state"] == "succeeded")
+        .poll(&format!("/runs/{replay_run_id}"), |r| {
+            r["state"] == "succeeded"
+        })
         .await?;
 
     // 3. HttpProbe: 200 baseline (zero runs) -> 503 outage wakes Coordinator!
@@ -392,9 +437,10 @@ async fn webhook_coalescing_untrusted_fence_trial_replay_and_http_probe_outage()
         )
         .await?;
     let probe_id = id(&probe_work).to_owned();
-    let pool =
-        SqlitePool::connect_with(SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")))
-            .await?;
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")),
+    )
+    .await?;
     // First tick baselines 200 OK
     sqlx::query("UPDATE responsibilities SET next_at=1 WHERE id=?")
         .bind(&probe_id)
@@ -408,23 +454,33 @@ async fn webhook_coalescing_untrusted_fence_trial_replay_and_http_probe_outage()
                 .is_some_and(|it| !it["probe_fingerprint"].is_null())
         })
         .await?;
-    // Flip endpoint to 503 -> next tick MUST wake Coordinator!
-    healthy.store(false, Ordering::SeqCst);
-    sqlx::query("UPDATE responsibilities SET next_at=2 WHERE id=?")
-        .bind(&probe_id)
-        .execute(&pool)
-        .await?;
+    // Every transition fires, including a second outage with the same fingerprint.
+    for (due, is_healthy, expected_runs) in [
+        (2_i64, false, 1),
+        (3, true, 2),
+        (4, false, 3),
+        (5, false, 3),
+    ] {
+        healthy.store(is_healthy, Ordering::SeqCst);
+        sqlx::query("UPDATE responsibilities SET next_at=? WHERE id=?")
+            .bind(due)
+            .bind(&probe_id)
+            .execute(&pool)
+            .await?;
+        backend
+            .poll("/responsibilities", |v| {
+                array(&v["items"])
+                    .iter()
+                    .find(|it| it["id"] == probe_id)
+                    .is_some_and(|it| {
+                        it["next_at"].as_i64().is_some_and(|next| next > due)
+                            && array(&it["runs"]).len() == expected_runs
+                            && it["runs"][0]["run_state"] == "succeeded"
+                    })
+            })
+            .await?;
+    }
     pool.close().await;
-    backend
-        .poll("/responsibilities", |v| {
-            array(&v["items"])
-                .iter()
-                .find(|it| it["id"] == probe_id)
-                .is_some_and(|it| {
-                    array(&it["runs"]).len() == 1 && it["runs"][0]["run_state"] == "succeeded"
-                })
-        })
-        .await?;
     assert!(
         seen_prompts
             .lock()
@@ -525,7 +581,9 @@ async fn rate_limit_auto_suspend_and_review_finding_ledger_gate() -> Result<()> 
         .await?;
     let task_id = id(&task).to_owned();
     backend
-        .poll(&format!("/tasks/{task_id}"), |t| t["task"]["state"] == "review")
+        .poll(&format!("/tasks/{task_id}"), |t| {
+            t["task"]["state"] == "review"
+        })
         .await?;
     let task_detail = backend.get(&format!("/tasks/{task_id}")).await?;
     let active_run_id = task_detail["task"]["active_run_id"]
@@ -556,7 +614,7 @@ async fn rate_limit_auto_suspend_and_review_finding_ledger_gate() -> Result<()> 
         .bearer_auth(&backend.token)
         .json(&json!({
             "expected_run_id": active_run_id,
-            "note": "处理：F-01 已改用恒定时间比较"
+            "note": "处理：F-01 已修复：已改用恒定时间比较"
         }))
         .send()
         .await?;
@@ -569,12 +627,22 @@ async fn rate_limit_auto_suspend_and_review_finding_ledger_gate() -> Result<()> 
     )?;
     run_git(&["add", "."])?;
     run_git(&["commit", "-m", "fix F-01 constant time check"])?;
+    let unresolved = backend
+        .client
+        .post(format!("{}/tasks/{task_id}/review", backend.url))
+        .bearer_auth(&backend.token)
+        .json(
+            &json!({"expected_run_id": active_run_id, "note": "处理：F-01 尚未修复，问题仍可复现"}),
+        )
+        .send()
+        .await?;
+    assert_eq!(unresolved.status(), StatusCode::CONFLICT);
     let accepted = backend
         .post(
             &format!("/tasks/{task_id}/review"),
             json!({
                 "expected_run_id": active_run_id,
-                "note": "处理：F-01 已改用恒定时间比较并提交"
+                "note": "处理：F-01 已修复：已改用恒定时间比较并提交"
             }),
         )
         .await?;
@@ -608,7 +676,9 @@ async fn rate_limit_auto_suspend_and_review_finding_ledger_gate() -> Result<()> 
         )
         .await?;
     backend
-        .poll(&format!("/runs/{}", id(&fail_run)), |r| r["state"] == "failed")
+        .poll(&format!("/runs/{}", id(&fail_run)), |r| {
+            r["state"] == "failed"
+        })
         .await?;
 
     let works = backend.get("/responsibilities").await?;
@@ -673,7 +743,10 @@ rl.on("line", (line) => {
 
     let backend = Backend::start(&temp.path().join("data"), &temp.path().join("ex")).await?;
     let project = backend
-        .post("/projects", json!({"title": "AcpProj", "root": project_dir}))
+        .post(
+            "/projects",
+            json!({"title": "AcpProj", "root": project_dir}),
+        )
         .await?;
     let worker = backend
         .post(
@@ -719,4 +792,77 @@ rl.on("line", (line) => {
     assert_eq!(turn2["outcome"]["output_text"], "ACP(acp-sess-42): step 2");
 
     backend.stop().await
+}
+
+#[tokio::test]
+async fn im_channel_masks_the_destination_and_honors_remote_receipts() -> Result<()> {
+    let sink = Server::start(
+        Router::new()
+            .route(
+                "/synthetic-hook-token",
+                post(|| async { Json(json!({"errcode":1})) }),
+            )
+            .route("/accepted", post(|| async { Json(json!({"errcode":0})) })),
+    )
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let data = tmp.path().join("data");
+    let back = Backend::start(&data, &tmp.path().join("unused")).await?;
+    let channel = back.post("/im-channels", json!({
+        "name":"Fixture","kind":"wecom","endpoint_url":format!("{}/synthetic-hook-token",sink.url),
+    })).await?;
+    let path = format!("/im-channels/{}", id(&channel));
+    assert_eq!(channel["endpoint_url"], format!("{}/…", sink.url));
+    assert!(
+        !back
+            .get("/im-channels")
+            .await?
+            .to_string()
+            .contains("synthetic-hook-token")
+    );
+    let db = SqlitePool::connect_with(
+        SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")),
+    )
+    .await?;
+    let (display, protected): (String, Vec<u8>) =
+        sqlx::query_as("SELECT endpoint_url,endpoint_blob FROM im_channels WHERE id=?")
+            .bind(id(&channel))
+            .fetch_one(&db)
+            .await?;
+    assert!(!display.contains("synthetic-hook-token"));
+    assert!(
+        !protected
+            .windows(b"synthetic-hook-token".len())
+            .any(|w| w == b"synthetic-hook-token")
+    );
+    let check_path = format!("{path}/test");
+    let err = back
+        .post(&check_path, json!({}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("rejected") && !err.contains("synthetic-hook-token"),
+        "{err}"
+    );
+    back.put(
+        &path,
+        json!({"name":"Renamed","kind":"wecom","endpoint_url":channel["endpoint_url"]}),
+    )
+    .await?;
+    assert!(
+        back.post(&check_path, json!({}))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("rejected")
+    );
+    back.put(
+        &path,
+        json!({"name":"Renamed","kind":"wecom","endpoint_url":format!("{}/accepted",sink.url)}),
+    )
+    .await?;
+    assert_eq!(back.post(&check_path, json!({})).await?["ok"], true);
+    db.close().await;
+    back.stop().await
 }

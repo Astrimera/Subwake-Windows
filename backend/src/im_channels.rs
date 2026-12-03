@@ -1,6 +1,9 @@
 //! Structured `agent_notices` (notice / fyi with dedupe_key upsert) and external IM notification
 //! & decision card channels (Feishu/Lark, DingTalk, WeCom, Slack, Discord, generic Webhook).
 
+mod endpoint;
+pub(crate) use endpoint::upgrade_endpoints;
+
 use crate::error::{Fault, Result};
 use crate::store::{Store, emit};
 use crate::types::{id, nonempty, now};
@@ -11,9 +14,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-const VALID_CHANNEL_KINDS: &[&str] = &[
-    "feishu", "dingtalk", "wecom", "slack", "discord", "webhook",
-];
+const VALID_CHANNEL_KINDS: &[&str] =
+    &["feishu", "dingtalk", "wecom", "slack", "discord", "webhook"];
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct AgentNotice {
@@ -62,6 +64,7 @@ struct ImChannelRow {
     name: String,
     enabled: i64,
     endpoint_url: String,
+    endpoint_blob: Vec<u8>,
     secret_blob: Option<Vec<u8>>,
     notify_kinds: String,
     updated_at: i64,
@@ -90,7 +93,7 @@ pub struct ImChannelUpsert {
     pub name: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    pub endpoint_url: String,
+    pub endpoint_url: Option<String>,
     pub secret: Option<String>,
     #[serde(default)]
     pub clear_secret: bool,
@@ -303,7 +306,12 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Fault::missing("notice"))?;
-        emit(&mut tx, "notice.updated", json!({"id": row.id, "acknowledged": true})).await?;
+        emit(
+            &mut tx,
+            "notice.updated",
+            json!({"id": row.id, "acknowledged": true}),
+        )
+        .await?;
         self.commit(tx).await?;
         Ok(row)
     }
@@ -328,7 +336,11 @@ impl Store {
             ));
         }
         nonempty(&input.name, 120, "channel name")?;
-        let endpoint_url = validate_channel_url(&input.endpoint_url)?;
+        let supplied_endpoint = input
+            .endpoint_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let notify_kinds = normalize_notify_kinds(input.notify_kinds)?;
         let ts = now();
 
@@ -339,22 +351,39 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| Fault::missing("im channel"))?;
+            let replacement = supplied_endpoint
+                .filter(|s| *s != old.endpoint_url)
+                .map(validate_channel_url)
+                .transpose()?;
+            let target_changed = match &replacement {
+                Some(url) => {
+                    endpoint::open(&self.root, &old.endpoint_blob).ok().as_ref() != Some(url)
+                }
+                None => false,
+            };
+            let (endpoint_url, endpoint_blob) = match replacement {
+                Some(url) => (endpoint::display(&url)?, endpoint::seal(&self.root, &url)?),
+                None => (old.endpoint_url, old.endpoint_blob),
+            };
             let secret_blob = if input.clear_secret {
                 None
             } else if let Some(sec) = input.secret.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(protect_secret(sec.trim())?)
+            } else if target_changed || kind != old.kind {
+                None
             } else {
                 old.secret_blob
             };
             sqlx::query_as(
                 "UPDATE im_channels
-                 SET kind=?, name=?, enabled=?, endpoint_url=?, secret_blob=?, notify_kinds=?, updated_at=?
+                 SET kind=?, name=?, enabled=?, endpoint_url=?, endpoint_blob=?, secret_blob=?, notify_kinds=?, updated_at=?
                  WHERE id=? RETURNING *",
             )
             .bind(&kind)
             .bind(input.name.trim())
             .bind(if input.enabled { 1 } else { 0 })
             .bind(&endpoint_url)
+            .bind(endpoint_blob)
             .bind(secret_blob)
             .bind(serde_json::to_string(&notify_kinds)?)
             .bind(ts)
@@ -362,20 +391,24 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?
         } else {
+            let endpoint_url = validate_channel_url(
+                supplied_endpoint.ok_or_else(|| Fault::invalid("endpoint_url is required"))?,
+            )?;
             let secret_blob = match input.secret.as_deref().filter(|s| !s.trim().is_empty()) {
                 Some(sec) => Some(protect_secret(sec.trim())?),
                 None => None,
             };
             sqlx::query_as(
                 "INSERT INTO im_channels
-                 (id, kind, name, enabled, endpoint_url, secret_blob, notify_kinds, updated_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
+                 (id, kind, name, enabled, endpoint_url, endpoint_blob, secret_blob, notify_kinds, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
             )
             .bind(id())
             .bind(&kind)
             .bind(input.name.trim())
             .bind(if input.enabled { 1 } else { 0 })
-            .bind(&endpoint_url)
+            .bind(endpoint::display(&endpoint_url)?)
+            .bind(endpoint::seal(&self.root, &endpoint_url)?)
             .bind(secret_blob)
             .bind(serde_json::to_string(&notify_kinds)?)
             .bind(ts)
@@ -403,10 +436,9 @@ impl Store {
 
     /// Dispatches a card to all enabled external IM channels subscribed to `card.kind`.
     pub async fn dispatch_im_card(&self, card: OutboundCard) -> Result<usize> {
-        let rows: Vec<ImChannelRow> =
-            sqlx::query_as("SELECT * FROM im_channels WHERE enabled = 1")
-                .fetch_all(&self.pool)
-                .await?;
+        let rows: Vec<ImChannelRow> = sqlx::query_as("SELECT * FROM im_channels WHERE enabled = 1")
+            .fetch_all(&self.pool)
+            .await?;
         if rows.is_empty() {
             return Ok(0);
         }
@@ -421,11 +453,13 @@ impl Store {
             if !kinds.iter().any(|k| k == &card.kind) {
                 continue;
             }
-            let secret = match row.secret_blob.as_deref() {
-                Some(blob) if !blob.is_empty() => unprotect_secret(blob).ok(),
-                _ => None,
+            let Ok(url) = endpoint::open(&self.root, &row.endpoint_blob) else {
+                continue;
             };
-            if send_to_channel(&client, &row.kind, &row.endpoint_url, secret.as_deref(), &card)
+            let Ok(secret) = row.secret_blob.as_deref().map(unprotect_secret).transpose() else {
+                continue;
+            };
+            if send_to_channel(&client, &row.kind, &url, secret.as_deref(), &card)
                 .await
                 .is_ok()
             {
@@ -462,7 +496,7 @@ impl Store {
         send_to_channel(
             &client,
             &row.kind,
-            &row.endpoint_url,
+            &endpoint::open(&self.root, &row.endpoint_blob)?,
             secret.as_deref(),
             &card,
         )
@@ -585,14 +619,43 @@ async fn send_to_channel(
             .header("X-Subwake-Signature", format!("sha256={hex}"));
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| Fault::upstream(format!("IM channel {kind} request failed: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        Fault::upstream(format!(
+            "IM channel {kind} request failed: {}",
+            e.without_url()
+        ))
+    })?;
     if !resp.status().is_success() {
         return Err(Fault::upstream(format!(
             "IM channel {kind} returned HTTP {}",
             resp.status().as_u16()
+        )));
+    }
+    validate_receipt(kind, resp).await
+}
+
+async fn validate_receipt(kind: &str, mut response: reqwest::Response) -> Result<()> {
+    let fields: &[&str] = match kind {
+        "dingtalk" | "wecom" => &["errcode"],
+        "feishu" => &["code", "StatusCode"],
+        _ => return Ok(()),
+    };
+    let error = || Fault::upstream(format!("IM channel {kind} returned an invalid receipt"));
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| error())? {
+        if chunk.len() > 64 * 1024 - bytes.len() {
+            return Err(error());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| error())?;
+    let code = fields
+        .iter()
+        .find_map(|f| value.get(f)?.as_i64())
+        .ok_or_else(error)?;
+    if code != 0 {
+        return Err(Fault::upstream(format!(
+            "IM channel {kind} rejected the message (code {code})"
         )));
     }
     Ok(())

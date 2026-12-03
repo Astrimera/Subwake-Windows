@@ -104,6 +104,7 @@ pub(super) fn inspect(directory: &Path) -> Result<(Plugin, Components)> {
         mcp_servers: parts.servers.iter().map(|entry| entry.id.clone()).collect(),
         format: Some(format.into()),
         report: serde_json::to_value(&parts.report)?,
+        snapshot: None,
     };
     Ok((plugin, parts))
 }

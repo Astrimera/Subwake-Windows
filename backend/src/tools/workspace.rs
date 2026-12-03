@@ -9,6 +9,33 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 impl Tools {
+    pub(super) async fn workspace_root(
+        &self,
+        store: &Store,
+        chat: &Chat,
+        args: &Value,
+    ) -> Result<std::path::PathBuf> {
+        if let Some(dir) = args.get("workdir") {
+            if !self.full_access || !store.global_permissions().await?.full_access {
+                return Err(Fault::invalid(
+                    "selecting a working directory requires full access",
+                ));
+            }
+            return crate::files::paths::absolute_directory(
+                dir.as_str()
+                    .ok_or_else(|| Fault::invalid("workdir must be an absolute directory"))?,
+            );
+        }
+        let selected = self.root.as_deref().ok_or_else(|| {
+            Fault::invalid("choose a project or supply an absolute workdir in full access mode")
+        })?;
+        let root = store.workspace(chat).await?;
+        if root != selected {
+            return Err(Fault::conflict("project root changed during the run"));
+        }
+        Ok(root)
+    }
+
     pub(super) async fn workspace_tool(
         &self,
         store: &Store,
@@ -18,18 +45,17 @@ impl Tools {
         args: Value,
         writes: Arc<Mutex<()>>,
     ) -> Result<Value> {
-        let selected = self
-            .root
-            .as_deref()
-            .ok_or_else(|| Fault::invalid("this chat has no workspace"))?;
-        let root = store.workspace(chat).await?;
-        if root != selected {
-            return Err(Fault::conflict("project root changed during the run"));
-        }
+        let root = self.workspace_root(store, chat, &args).await?;
         match name {
             "publish_artifact" => {
                 let file = store
-                    .publish(chat, Some(run), required(&args, "path")?)
+                    .publish_from(
+                        chat,
+                        Some(run),
+                        required(&args, "path")?,
+                        &root,
+                        self.root.as_deref() == Some(&root),
+                    )
                     .await?;
                 Ok(json!({"ok":true,"artifact":file}))
             }
@@ -42,27 +68,32 @@ impl Tools {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 if let Some(ref cid) = check_id {
+                    if self.root.as_deref() != Some(root.as_path()) {
+                        return Err(Fault::invalid(
+                            "a registered check must run in its assigned project",
+                        ));
+                    }
                     crate::store::validate_check_id(cid)?;
-                    if let Some(task_id) = &run.task_id {
-                        let task = store.task(task_id).await?;
-                        if !task.spec.checks.is_empty()
-                            && !task.spec.checks.iter().any(|c| c.id == *cid)
-                        {
-                            let valid: Vec<_> =
-                                task.spec.checks.iter().map(|c| c.id.as_str()).collect();
-                            return Err(Fault::invalid(format!(
-                                "unknown check_id '{cid}' for task {task_id}; valid check IDs: {}",
-                                valid.join(", ")
-                            )));
-                        }
+                    let task_id = run.task_id.as_deref().ok_or_else(|| {
+                        Fault::invalid("check_id requires a task with a registered check")
+                    })?;
+                    let task = store.task(task_id).await?;
+                    let check = task.spec.checks.iter().find(|check| check.id == *cid)
+                        .ok_or_else(|| Fault::invalid(format!("unknown check_id '{cid}' for task {task_id}")))?;
+                    if command != check.command {
+                        return Err(Fault::invalid(format!(
+                            "command must match the registered command for check '{cid}' verbatim"
+                        )));
                     }
                 }
-                let mut result = crate::process::shell(
-                    &root,
-                    command,
-                    args["timeout_seconds"].as_u64().unwrap_or(120),
-                )
-                .await?;
+                let timeout = args["timeout_seconds"].as_u64().unwrap_or(120);
+                let (_, role) = store.execution_policy(run).await?;
+                let mut result = if role.read_only {
+                    if !role.review_shell { return Err(Fault::invalid("shell denied for read-only task")); }
+                    crate::review_sandbox::check(&root, command, timeout).await?
+                } else {
+                    crate::process::shell(&root, command, timeout).await?
+                };
                 if let (Some(cid), Some(obj)) = (check_id, result.as_object_mut()) {
                     obj.insert("check_id".into(), json!(cid));
                 }

@@ -160,6 +160,8 @@ struct AcpRunRequest {
     task_id: Option<String>,
     prompt: String,
     timeout_seconds: Option<u64>,
+    #[serde(default)]
+    resume_after_interruption: bool,
 }
 
 async fn run_acp_worker(
@@ -173,39 +175,22 @@ async fn run_acp_worker(
         .into_iter()
         .find(|w| w.id == id && w.enabled)
         .ok_or_else(|| Fault::missing("enabled acp worker"))?;
-    let projects = s.store.projects().await?;
-    let project = projects
-        .into_iter()
-        .find(|p| p.id == input.project_id)
-        .ok_or_else(|| Fault::missing("project"))?;
-    let args: Vec<String> = serde_json::from_str(&worker.args_json).unwrap_or_default();
-    let existing = if let Some(tid) = input.task_id.as_deref() {
-        s.store
-            .acp_session(tid)
-            .await?
-            .map(|rec| rec.external_session_id)
-    } else {
-        None
-    };
+    let root = s.store.project_root(&input.project_id).await?;
+    let task_id = input.task_id.unwrap_or_else(crate::types::id);
     let timeout = Duration::from_secs(input.timeout_seconds.unwrap_or(120).clamp(5, 600));
-    let outcome = crate::acp::run_acp_turn(
-        &worker.command,
-        &args,
-        std::path::Path::new(&project.root),
+    let outcome = s.store.run_acp_turn(
+        &worker,
+        &input.project_id,
+        &root,
+        &task_id,
         &input.prompt,
-        existing.as_deref(),
+        input.resume_after_interruption,
         timeout,
-    )
-    .await?;
-    if let Some(tid) = input.task_id.as_deref() {
-        let preview: String = outcome.output_text.chars().take(240).collect();
-        s.store
-            .upsert_acp_session(tid, &worker.id, &outcome.external_session_id, Some(&preview))
-            .await?;
-    }
+    ).await?;
     Ok(Json(json!({
         "ok": true,
         "worker_id": worker.id,
+        "task_id": task_id,
         "outcome": outcome
     })))
 }

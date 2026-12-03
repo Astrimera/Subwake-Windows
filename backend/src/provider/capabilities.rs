@@ -69,7 +69,7 @@ pub fn validate_feature(feature: &str) -> Result<()> {
     Err(Fault::invalid("unknown model capability"))
 }
 
-fn fingerprint(model: &Model) -> Result<String> {
+pub(super) fn fingerprint(model: &Model) -> Result<String> {
     Ok(digest(&serde_json::to_vec(&(
         &model.spec,
         &model.key_epoch,

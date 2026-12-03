@@ -408,7 +408,8 @@ function SvgEditorStudio({
   const [mode, setMode] = useState<SvgToolMode>("select");
   const [zoom, setZoom] = useState<number | null>(null);
   const [scale, setScale] = useState(1);
-  const [canSave, setCanSave] = useState(true);
+  const [documentReadOnly, setDocumentReadOnly] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState("");
   const [fileError, setFileError] = useState("");
   const [canvasError, setCanvasError] = useState("");
@@ -437,7 +438,7 @@ function SvgEditorStudio({
   const notesStorageKey = notesTargetKey
     ? makeNotesStorageKey(notesScopeId, notesTargetKey)
     : null;
-  const readOnly = !canSave;
+  const readOnly = documentReadOnly !== false || saving;
 
   const { parsed, parseError } = useMemo(() => {
     if (!source.text) return { parsed: null, parseError: "" };
@@ -565,6 +566,8 @@ function SvgEditorStudio({
         ) {
           return;
         }
+        // Older backends only identify a live workspace document by its path entry point.
+        setDocumentReadOnly(next.read_only ?? !("path" in docRef));
         if (!next.unchanged) {
           const docData: SvgDocumentData = {
             path: next.path,
@@ -621,7 +624,7 @@ function SvgEditorStudio({
       mutate: (currentText: string) => { text: string; selected: string | null },
       options?: { coalesceKey?: string }
     ) => {
-      if (savingRef.current) return;
+      if (documentReadOnly !== false || savingRef.current) return;
       const baseText = sourceTextRef.current;
       if (!baseText) return;
       try {
@@ -660,7 +663,7 @@ function SvgEditorStudio({
         setNotice(msg);
       }
     },
-    []
+    [documentReadOnly]
   );
 
   const handleSelectShape = useCallback((pathIndex: string | null) => {
@@ -724,7 +727,7 @@ function SvgEditorStudio({
   }, [commitEdit, selected]);
 
   const handleStepHistory = useCallback((direction: "undo" | "redo") => {
-    if (savingRef.current) return;
+    if (documentReadOnly !== false || savingRef.current) return;
     coalesceRef.current = null;
     const opposite = direction === "undo" ? "redo" : "undo";
     setSource((current) => {
@@ -739,14 +742,14 @@ function SvgEditorStudio({
         [opposite]: pushHistory(current[opposite], snapshotFrame(current)),
       };
     });
-  }, []);
+  }, [documentReadOnly]);
 
   const handleSave = useCallback(
     async (closeAfter = false) => {
-      if (!dirty || !canSave || source.external || savingRef.current || !source.disk) return;
+      if (!dirty || readOnly || source.external || savingRef.current || !source.disk) return;
       coalesceRef.current = null;
       savingRef.current = true;
-      setCanSave(false);
+      setSaving(true);
       incomingRef.current += 1;
       try {
         const activeFileId = resolvedFileIdRef.current;
@@ -792,11 +795,11 @@ function SvgEditorStudio({
         incomingRef.current += 1;
         savingRef.current = false;
         if (mountedRef.current) {
-          setCanSave(true);
+          setSaving(false);
         }
       }
     },
-    [canSave, dirty, docRef, onClose, onToast, source.disk, source.external, source.text, t]
+    [readOnly, dirty, docRef, onClose, onToast, source.disk, source.external, source.text, t]
   );
 
   const handleClose = useCallback(() => {
@@ -1031,7 +1034,8 @@ function SvgEditorStudio({
     notes,
     focusedNote,
     draftRegion: regionDraft?.region ?? null,
-    blocked: readOnly,
+    blocked: saving,
+    readOnly,
   });
   canvasStateRef.current = {
     mode,
@@ -1040,7 +1044,8 @@ function SvgEditorStudio({
     notes,
     focusedNote,
     draftRegion: regionDraft?.region ?? null,
-    blocked: readOnly,
+    blocked: saving,
+    readOnly,
   };
 
   const canvasCallbacksRef = useRef<SvgEditCallbacks>({
@@ -1095,7 +1100,7 @@ function SvgEditorStudio({
   // Fast overlay + zoom update without remounting the SVG
   useLayoutEffect(() => {
     controllerRef.current?.update();
-  }, [zoom, selected, notes, focusedNote, regionDraft, mode]);
+  }, [zoom, selected, notes, focusedNote, regionDraft, mode, readOnly]);
 
   const showShapeInspector = Boolean(shapeInfo);
   const showAnnotateInspector =
@@ -1114,7 +1119,7 @@ function SvgEditorStudio({
 
   const statusLabel = fileError
     ? t("svg.statusReadError", { error: fileError })
-    : notice || (dirty ? t("svg.statusUnsaved") : parsed ? t("svg.statusFollowing") : "");
+    : notice || (dirty ? t("svg.statusUnsaved") : parsed ? t(documentReadOnly ? "svg.readOnly" : "svg.statusFollowing") : "");
 
   const shapeTagLabel = shapeInfo
     ? TAG_LABEL_KEYS[shapeInfo.tag]
@@ -1255,7 +1260,7 @@ function SvgEditorStudio({
               disabled={!dirty || readOnly || Boolean(source.external)}
               onClick={() => void handleSave(false)}
             >
-              <span>{readOnly ? t("svg.saving") : t("svg.save")}</span>
+              <span>{t(saving ? "svg.saving" : documentReadOnly ? "svg.readOnly" : "svg.save")}</span>
             </button>
             <button
               type="button"
@@ -1307,7 +1312,7 @@ function SvgEditorStudio({
                 <button
                   type="button"
                   className="cy-btn cy-btn-danger cy-btn-sm"
-                  disabled={readOnly}
+                  disabled={saving}
                   onClick={onClose}
                 >
                   {t("svg.discardAndClose")}
@@ -1369,7 +1374,7 @@ function SvgEditorStudio({
 
             {parsed && !effectiveCanvasError && !inspectorOpen && (
               <div className="cy-svg-canvas-hint" aria-hidden="true">
-                {t("svg.emptyCanvasHint")}
+                {t(documentReadOnly ? "svg.readOnlyHint" : "svg.emptyCanvasHint")}
               </div>
             )}
           </main>

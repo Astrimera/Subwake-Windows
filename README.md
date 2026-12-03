@@ -28,13 +28,26 @@ In Subwake, open **Settings → Models & API**. Sign in with your ChatGPT subscr
 
 The Windows installer build checks for updates at startup and in the background. Configure automatic downloads and the release channel under **Settings → General → App updates**.
 
-Build the x64 installer with the same semantic version as the release tag, omitting the leading `v` for the build argument.
+Provision an Ed25519 publisher key on a separate signing machine and keep the private key outside the repository and the GitHub release workflow. Distribute only its public key to the Windows packager.
 
 ```powershell
-.\installer\build-installer.ps1 -Version 0.5.0 -UpdateRepository OWNER/REPO
+openssl genpkey -algorithm ED25519 -out C:\keys\publisher-private.pem
+openssl pkey -in C:\keys\publisher-private.pem -pubout -out C:\keys\publisher-public.pem
 ```
 
-In the public GitHub Releases repository specified at build time, publish `dist-installer/Subwake-Setup.exe` as a release asset named `Subwake-Setup.exe`. Use a tag such as `v0.5.0` for a stable release and mark versions such as `v0.6.0-beta.1` as prereleases. The beta channel receives both types. The updater validates the asset against the SHA-256 digest reported by GitHub. Use a separate public release repository if the source repository is private.
+Build with a publicly readable release repository and the trusted public key. A build without the key disables automatic updates. Use the same semantic version for the installer and release tag.
+
+```powershell
+.\installer\build-installer.ps1 -Version 0.5.0 -UpdateRepository OWNER/REPO -UpdatePublicKeyFile C:\keys\publisher-public.pem
+```
+
+Transfer the completed installer to the signing machine, verify the build, and sign it there. Publish both `Subwake-Setup.exe` and `Subwake-Setup.exe.sig` on the matching GitHub release.
+
+```powershell
+node installer/sign-update.cjs dist-installer/Subwake-Setup.exe OWNER/REPO v0.5.0 C:\keys\publisher-private.pem
+```
+
+Use a tag such as `v0.5.0` for stable releases. For a prerelease, mark it as a prerelease on GitHub and pass `--prerelease` to the signing tool. The beta channel receives both. The installed updater verifies the publisher signature over the repository, version, channel flag, installer size and SHA-256 before making the update available. A verified download remains installable offline. For existing installations that predate publisher verification, distribute the first key-bearing installer through a separately trusted channel.
 
 ## Working in Subwake
 

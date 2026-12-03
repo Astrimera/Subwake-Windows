@@ -14,6 +14,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 pub(super) struct HttpPeer {
     client: Client,
+    endpoint_client: Client,
     store: Store,
     server: String,
     url: String,
@@ -32,9 +33,12 @@ impl HttpPeer {
         url: String,
         key: Option<String>,
         extra: HeaderMap,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        let address = reqwest::Url::parse(&url).map_err(|_| Fault::invalid("invalid MCP URL"))?;
+        let endpoint_client = super::http_endpoint::client(&client, &address)?.clone();
+        Ok(Self {
             client,
+            endpoint_client,
             store,
             server,
             url,
@@ -43,7 +47,7 @@ impl HttpPeer {
             extra,
             session: None,
             version: None,
-        }
+        })
     }
 
     fn headers(
@@ -76,7 +80,7 @@ impl HttpPeer {
         let mut headers = params.clone();
         let modern = mcp_modern::request_headers(&mut headers, message)
             .map_err(|e| RpcError::Rejected(e.message))?;
-        self.headers(self.client.post(&self.url), key, modern)
+        self.headers(self.endpoint_client.post(&self.url), key, modern)
             .headers(headers)
             .header(ACCEPT, "application/json, text/event-stream")
             .json(message)
@@ -171,7 +175,7 @@ impl Drop for HttpPeer {
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let close = self.headers(
-                self.client.delete(&self.url),
+                self.endpoint_client.delete(&self.url),
                 self.last_key.as_deref(),
                 false,
             );

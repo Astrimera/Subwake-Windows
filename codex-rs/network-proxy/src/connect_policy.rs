@@ -3,6 +3,8 @@ use crate::network_policy::NetworkDecisionSource;
 use crate::network_policy::NetworkPolicyDecision;
 use crate::network_policy::emit_block_decision_audit_event;
 use crate::policy::is_non_public_ip;
+use crate::policy::normalize_host;
+use crate::policy::numeric_host_address;
 use crate::reasons::REASON_POLICY_DENIED;
 use crate::runtime::HostAuthorization;
 use crate::runtime::HostBlockDecision;
@@ -15,6 +17,7 @@ use rama_core::Service;
 use rama_core::error::BoxError;
 use rama_core::error::ErrorExt as _;
 use rama_core::error::OpaqueError;
+use rama_core::extensions::Extensions;
 use rama_core::extensions::ExtensionsMut;
 use rama_net::address::Host;
 use rama_net::address::HostWithPort;
@@ -26,6 +29,7 @@ use rama_tcp::client::TcpStreamConnector;
 use rama_tcp::client::service::TcpConnector;
 use std::error::Error;
 use std::io;
+use std::net::IpAddr;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU8;
@@ -98,6 +102,33 @@ impl DialPolicy {
         Self::for_target(extensions, target)
             .map_or(HostAuthorization::RequireAllowlist, |p| p.authorization)
     }
+
+    async fn record_denial(&self, state: &NetworkProxyState) {
+        let host = normalize_host(&self.target.host.to_string());
+        emit_block_decision_audit_event(
+            state,
+            BlockDecisionAuditEventArgs {
+                source: NetworkDecisionSource::BaselinePolicy,
+                reason: REASON_POLICY_DENIED,
+                protocol: self.protocol,
+                server_address: &host,
+                server_port: self.target.port,
+                method: self.method.as_deref(),
+                client_addr: self.client.as_deref(),
+            },
+        );
+        let _ = state.record_blocked(BlockedRequest::new(BlockedRequestArgs {
+            host,
+            port: Some(self.target.port),
+            client: self.client.clone(),
+            method: self.method.clone(),
+            mode: None,
+            protocol: self.protocol.as_policy_protocol().into(),
+            reason: REASON_POLICY_DENIED.into(),
+            decision: Some(NetworkPolicyDecision::Deny.as_str().into()),
+            source: Some(NetworkDecisionSource::BaselinePolicy.as_str().into()),
+        })).await;
+    }
 }
 
 /// Connects traffic whose host policy has already allowed the request.
@@ -155,33 +186,7 @@ where
             && attempts.load(Ordering::Relaxed) == BLOCKED
             && let Some(policy) = policy
         {
-            let host = crate::policy::normalize_host(&policy.target.host.to_string());
-            emit_block_decision_audit_event(
-                &self.state,
-                BlockDecisionAuditEventArgs {
-                    source: NetworkDecisionSource::BaselinePolicy,
-                    reason: REASON_POLICY_DENIED,
-                    protocol: policy.protocol,
-                    server_address: &host,
-                    server_port: policy.target.port,
-                    method: policy.method.as_deref(),
-                    client_addr: policy.client.as_deref(),
-                },
-            );
-            let _ = self
-                .state
-                .record_blocked(BlockedRequest::new(BlockedRequestArgs {
-                    host,
-                    port: Some(policy.target.port),
-                    client: policy.client,
-                    method: policy.method,
-                    mode: None,
-                    protocol: policy.protocol.as_policy_protocol().into(),
-                    reason: REASON_POLICY_DENIED.into(),
-                    decision: Some(NetworkPolicyDecision::Deny.as_str().into()),
-                    source: Some(NetworkDecisionSource::BaselinePolicy.as_str().into()),
-                }))
-                .await;
+            policy.record_denial(&self.state).await;
             return Err(ResolvedTargetsDenied.into());
         }
         result
@@ -200,12 +205,7 @@ impl TcpStreamConnector for TargetCheckedStreamConnector {
     type Error = BoxError;
 
     async fn connect(&self, addr: SocketAddr) -> Result<TcpStream, Self::Error> {
-        if self
-            .state
-            .resolved_target_blocked(&self.target.host.to_string(), addr.ip(), self.authorization)
-            .await?
-            || (is_non_public_ip(addr.ip()) && !self.allows_non_public_target(addr).await?)
-        {
+        if !address_allowed(&self.state, &self.target, addr.ip(), self.authorization).await? {
             self.attempts.fetch_or(BLOCKED, Ordering::Relaxed);
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -222,37 +222,44 @@ impl TcpStreamConnector for TargetCheckedStreamConnector {
     }
 }
 
-impl TargetCheckedStreamConnector {
-    async fn allows_non_public_target(&self, addr: SocketAddr) -> Result<bool, BoxError> {
-        if self.state.allow_local_binding().await.map_err(|err| {
-            let err: BoxError = err.into();
-            OpaqueError::from_boxed(err)
-                .context("read network proxy config")
-                .into_boxed()
-        })? {
-            return Ok(true);
-        }
-
-        if !target_matches_non_public_addr(&self.target.host, addr.ip()) {
-            return Ok(false);
-        }
-
-        self.state
-            .host_blocked_with_local_binding(
-                &self.target.host.to_string(),
-                self.target.port,
-                /*allow_local_binding*/ None,
-                self.authorization,
-            )
-            .await
-            .map(|decision| decision == HostBlockDecision::Allowed)
-            .map_err(|err| {
-                let err: BoxError = err.into();
-                OpaqueError::from_boxed(err)
-                    .context("evaluate network proxy target")
-                    .into_boxed()
-            })
+async fn address_allowed(state: &NetworkProxyState, target: &HostWithPort, ip: IpAddr, authorization: HostAuthorization) -> Result<bool, BoxError> {
+    let host = target.host.to_string();
+    if state.resolved_target_blocked(&host, ip, authorization).await? {
+        return Ok(false);
     }
+    if !is_non_public_ip(ip) || state.allow_local_binding().await? {
+        return Ok(true);
+    }
+    if !target_matches_non_public_addr(&target.host, ip) {
+        return Ok(false);
+    }
+    Ok(state.host_blocked_with_local_binding(&host, target.port, None, authorization).await? == HostBlockDecision::Allowed)
+}
+
+/// The upstream must dial the checked address itself. Asking it to resolve the name again
+/// would invalidate the local decision. Preserve remote-only DNS when no IP rules apply.
+pub(crate) async fn checked_proxy_target(state: &NetworkProxyState, target: &HostWithPort, extensions: &Extensions) -> Result<HostWithPort, BoxError> {
+    let authorization = DialPolicy::authorization(extensions, target);
+    let host = target.host.to_string();
+    let literal = numeric_host_address(&normalize_host(&host));
+    if let Some(ip) = literal {
+        if address_allowed(state, target, ip, authorization).await? {
+            return Ok(HostWithPort::new(ip.into(), target.port));
+        }
+    } else {
+        if state.permits_remote_tcp_dns().await? {
+            return Ok(target.clone());
+        }
+        for addr in tokio::net::lookup_host((host.as_str(), target.port)).await? {
+            if address_allowed(state, target, addr.ip(), authorization).await? {
+                return Ok(HostWithPort::from(addr));
+            }
+        }
+    }
+    if let Some(policy) = DialPolicy::for_target(extensions, target) {
+        policy.record_denial(state).await;
+    }
+    Err(ResolvedTargetsDenied.into())
 }
 
 pub(crate) fn is_non_public_target(host: &Host) -> bool {

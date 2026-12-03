@@ -51,10 +51,10 @@
   - `backend/src/untrusted.rs`、`backend/src/store/responsibilities.rs`、`backend/src/engine/responsibilities.rs`
 - **进度**：[x] 已完成
 
-### 5. 开箱即用的场景模板（Recipes）+ 30 秒互动试跑
+### 5. 开箱即用的场景模板（Recipes）与互动试跑
 - **已落地实现**：
   - 在 `desktop/electron-app/src/lib/workRecipes.ts` 内置 6 套默认静默安全的高频场景配方（GitHub 主干回归巡检、HTTP 接口健康静默探针、工作日晨间简报、课程/平台公告截止提醒、本地项目命令探针、Webhook 告警研判）。
-  - 新增 `POST /api/v1/responsibilities/{id}/trial`（`cause = "trial"`）与 `WorkPanel.tsx` 一键「30秒试跑」入口。
+  - 新增 `POST /api/v1/responsibilities/{id}/trial`（`cause = "trial"`）与 `WorkPanel.tsx` 一键「试跑」入口。试跑使用实际模型，耗时取决于执行内容。
 - **涉及模块**：
   - `desktop/electron-app/src/lib/workRecipes.ts`、`desktop/electron-app/src/components/pages/WorkPanel.tsx`、`backend/src/http/responsibilities.rs`
 - **进度**：[x] 已完成

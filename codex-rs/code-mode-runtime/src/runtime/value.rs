@@ -23,6 +23,11 @@ pub(super) fn serialize_output_text(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> Result<String, String> {
+    if let Ok(text) = v8::Local::<v8::String>::try_from(value)
+        && text.length() > super::heap::payload_budget(scope)
+    {
+        return Err("text exceeds the cell transfer budget".into());
+    }
     if value.is_undefined()
         || value.is_null()
         || value.is_boolean()
@@ -280,14 +285,51 @@ fn parse_non_mcp_output_audio(
     Ok(Some(audio_url.to_rust_string_lossy(scope)))
 }
 
+struct JsonEncoder(v8::Global<v8::Function>);
+
+pub(super) fn install_json_encoder(scope: &mut v8::PinScope<'_, '_>) -> Result<(), String> {
+    // Capture built-ins before cell code runs. A separate replacer closure on
+    // each call also handles recursive getters/toJSON calls independently.
+    const SOURCE: &str = r#"((encode, ErrorType) => (value, budget) =>
+        encode(value, (key, item) => {
+            budget -= key.length + 1;
+            if (typeof item === 'string') budget -= item.length + 2;
+            if (budget < 0) throw new ErrorType('JSON exceeds the cell transfer budget');
+            return item;
+        }))(JSON.stringify, RangeError)"#;
+    let source = v8::String::new(scope, SOURCE).ok_or("cannot initialize JSON encoder")?;
+    let function = v8::Script::compile(scope, source, None)
+        .and_then(|s| s.run(scope))
+        .and_then(|v| v8::Local::<v8::Function>::try_from(v).ok())
+        .ok_or("cannot initialize JSON encoder")?;
+    let encoder = JsonEncoder(v8::Global::new(scope, function));
+    scope.set_slot(encoder);
+    Ok(())
+}
+
 fn stringify_json_value(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> Result<Option<String>, String> {
     let tc = std::pin::pin!(v8::TryCatch::new(scope));
     let mut tc = tc.init();
-    if let Some(stringified) = v8::json::stringify(&tc, value) {
-        return Ok(Some(stringified.to_rust_string_lossy(&tc)));
+    if tc.get_slot::<JsonEncoder>().is_none() {
+        install_json_encoder(&mut tc)?;
+    }
+    let function = v8::Local::new(&tc, &tc.get_slot::<JsonEncoder>().unwrap().0);
+    let budget = super::heap::payload_budget(&tc);
+    let limit = v8::Number::new(&tc, budget as f64);
+    let receiver = v8::undefined(&tc);
+    if let Some(result) = function.call(&mut tc, receiver.into(), &[value, limit.into()]) {
+        if result.is_undefined() {
+            return Ok(None);
+        }
+        let text =
+            v8::Local::<v8::String>::try_from(result).map_err(|_| "invalid JSON encoding")?;
+        if text.utf8_length(&tc) > budget {
+            return Err("JSON exceeds the cell transfer budget".into());
+        }
+        return Ok(Some(text.to_rust_string_lossy(&tc)));
     }
     if tc.has_caught() {
         return Err(tc
@@ -346,6 +388,28 @@ pub(super) fn json_to_v8<'s>(
     v8::json::parse(scope, json)
 }
 
+fn diagnostic_text(scope: &v8::PinScope<'_, '_>, text: v8::Local<'_, v8::String>) -> String {
+    if text.length() <= super::heap::payload_budget(scope) {
+        return text.to_rust_string_lossy(scope);
+    }
+    // Copy the ends directly from a V8 rope without flattening a large error.
+    const EDGE: usize = 32 * 1024;
+    let mut edge = [0u16; EDGE];
+    text.write_v2(scope, 0, &mut edge, v8::WriteFlags::empty());
+    let start = String::from_utf16_lossy(&edge);
+    text.write_v2(
+        scope,
+        (text.length() - EDGE) as u32,
+        &mut edge,
+        v8::WriteFlags::empty(),
+    );
+    format!(
+        "{start}…[{} UTF-16 code units omitted]…{}",
+        text.length() - 2 * EDGE,
+        String::from_utf16_lossy(&edge)
+    )
+}
+
 pub(super) fn value_to_error_text(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
@@ -354,9 +418,9 @@ pub(super) fn value_to_error_text(
         && let Ok(object) = v8::Local::<v8::Object>::try_from(value)
         && let Some(key) = v8::String::new(scope, "stack")
         && let Some(stack) = object.get(scope, key.into())
-        && stack.is_string()
+        && let Ok(stack) = v8::Local::<v8::String>::try_from(stack)
     {
-        return stack.to_rust_string_lossy(scope);
+        return diagnostic_text(scope, stack);
     }
     // The stack getter can call exit() and V8 can clear its termination before
     // returning here. Never enter a user-defined toString() after that.
@@ -367,7 +431,10 @@ pub(super) fn value_to_error_text(
         // send_scope_result reports this as successful exit and preserves prior stores.
         return String::new();
     }
-    value.to_rust_string_lossy(scope)
+    value
+        .to_string(scope)
+        .map(|s| diagnostic_text(scope, s))
+        .unwrap_or_default()
 }
 
 pub(super) fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {

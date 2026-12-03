@@ -34,14 +34,18 @@ import type {
   V1ModelCapabilities,
   V1ModelService,
   V1OrchestrationSettings,
-  V1Permissions,
+  V1GlobalPermissionPatch,
+  V1GlobalPermissions,
   V1Project,
   V1ServiceDiscoverResponse,
   V1ServiceInput,
   V1SummarySettings,
   V1Wire,
 } from "../../types/protocol";
+import { ModelCredentialFields } from "../ModelCredentialFields";
+import type { ModelCredentialDraft } from "../../lib/modelCredentialDraft";
 import { useI18n } from "../../i18n";
+import { ModelProbeStatus } from "../ModelProbeStatus";
 import { UpdateSettings } from "./UpdateSettings";
 import {
   apiRequest,
@@ -114,6 +118,7 @@ import {
 import { ChatgptSubscriptionCard } from "../ChatgptSubscriptionCard";
 import { CustomSelect, type CustomSelectOption } from "../CustomSelect";
 import { PermissionMatrix } from "../PermissionMatrix";
+import { AgentArchitectureSettingsSection } from "./AgentArchitectureSettingsSection";
 import { IntensitySettingsSection } from "./IntensitySettingsSection";
 import { OrchestrationSettingsSection } from "./OrchestrationSettingsSection";
 import "../../styles/modals.css";
@@ -149,8 +154,8 @@ export interface SettingsPageProps {
   v1Models?: V1Model[];
   v1ChatgptAuth?: V1ChatgptAuthStatus | null;
   summarySettings?: V1SummarySettings | null;
-  globalPermissions?: V1Permissions | null;
-  onChangeGlobalPermissions?: (patch: Partial<V1Permissions>) => void;
+  globalPermissions?: V1GlobalPermissions | null;
+  onChangeGlobalPermissions?: (patch: V1GlobalPermissionPatch) => void;
   v1IntensitySettings?: V1GlobalIntensitySettings | null;
   onIntensitySettingsSaved?: (settings: V1GlobalIntensitySettings) => void;
   v1CoordinatorProfile?: V1CoordinatorProfile | null;
@@ -166,6 +171,7 @@ type SettingsSectionId =
   | "models"
   | "intensity"
   | "orchestration"
+  | "architecture"
   | "general"
   | "permissions"
   | "projects"
@@ -183,12 +189,9 @@ interface MergedProjectEntry {
   isV1: boolean;
 }
 
-interface V1ServiceDraft {
+interface V1ServiceDraft extends ModelCredentialDraft {
   name: string;
   url: string;
-  api_key: string;
-  api_key_env: string;
-  clear_secret: boolean;
 }
 
 const BLANK_V1_SERVICE_DRAFT: V1ServiceDraft = {
@@ -899,7 +902,6 @@ export function SettingsPage({
 
   // V1 Per-Model Probe & Capabilities UI state
   const [v1ProbingModelId, setV1ProbingModelId] = useState<string | null>(null);
-  const [v1ProbePassedId, setV1ProbePassedId] = useState<string | null>(null);
   const [v1OpenCapsId, setV1OpenCapsId] = useState<string | null>(null);
   const [v1CapsByModel, setV1CapsByModel] = useState<Record<string, V1ModelCapabilities>>({});
   const [v1LoadingCapsId, setV1LoadingCapsId] = useState<string | null>(null);
@@ -907,13 +909,11 @@ export function SettingsPage({
   const [v1SavingOverrideKey, setV1SavingOverrideKey] = useState<string | null>(null);
 
   // V1 Legacy Subwake Config Import state
-  const [legacyIncludeCreds, setLegacyIncludeCreds] = useState(false);
   const [legacyBusy, setLegacyBusy] = useState(false);
   const [legacyError, setLegacyError] = useState("");
   const [legacyPreview, setLegacyPreview] = useState<{
     file: string;
     kind: "projects" | "models";
-    includeCredentials: boolean;
     committed: boolean;
     response: V1LegacyImportResponse;
   } | null>(null);
@@ -1198,6 +1198,7 @@ export function SettingsPage({
     const unsubscribe = desktopBridge.onV1Event((evt) => {
       if (
         evt.kind === "model.saved" ||
+        evt.kind === "model.probed" ||
         evt.kind === "model.removed" ||
         evt.kind === "model.service_changed" ||
         evt.kind === "summary.settings"
@@ -1828,15 +1829,15 @@ export function SettingsPage({
       setV1ProbingModelId(modelId);
       try {
         await v1Api.probeModel(modelId);
-        setV1ProbePassedId(modelId);
         notifyRef.current?.(t("v1.probeModelOk"), "success");
       } catch (err) {
         notifyRef.current?.(errorMessage(err), "error");
       } finally {
         setV1ProbingModelId(null);
+        void loadV1ModelsSection();
       }
     },
-    [t]
+    [loadV1ModelsSection, t]
   );
 
   const handleToggleV1CapsDrawer = useCallback(
@@ -2418,7 +2419,7 @@ export function SettingsPage({
   /* ------------------------------------------------------------------------ */
 
   const runLegacyPreview = useCallback(
-    async (file: string, kind: "projects" | "models", includeCreds: boolean) => {
+    async (file: string, kind: "projects" | "models") => {
       setLegacyBusy(true);
       setLegacyError("");
       try {
@@ -2426,12 +2427,11 @@ export function SettingsPage({
           file,
           kind,
           preview: true,
-          include_credentials: kind === "models" ? includeCreds : false,
         });
         setLegacyPreview({
           file,
           kind,
-          includeCredentials: kind === "models" ? includeCreds : false,
+
           committed: false,
           response,
         });
@@ -2457,23 +2457,9 @@ export function SettingsPage({
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
       if (picked.canceled || !picked.path) return;
-      await runLegacyPreview(picked.path, kind, legacyIncludeCreds);
+      await runLegacyPreview(picked.path, kind);
     },
-    [legacyBusy, legacyIncludeCreds, runLegacyPreview, t]
-  );
-
-  const handleToggleLegacyIncludeCreds = useCallback(
-    (checked: boolean) => {
-      setLegacyIncludeCreds(checked);
-      if (
-        legacyPreview &&
-        legacyPreview.kind === "models" &&
-        !legacyPreview.committed
-      ) {
-        void runLegacyPreview(legacyPreview.file, "models", checked);
-      }
-    },
-    [legacyPreview, runLegacyPreview]
+    [legacyBusy, runLegacyPreview, t]
   );
 
   const handleCommitLegacyImport = useCallback(async () => {
@@ -2485,10 +2471,6 @@ export function SettingsPage({
         file: legacyPreview.file,
         kind: legacyPreview.kind,
         preview: false,
-        include_credentials:
-          legacyPreview.kind === "models"
-            ? legacyPreview.includeCredentials
-            : false,
       });
       setLegacyPreview((prev) =>
         prev ? { ...prev, committed: true, response } : null
@@ -2691,6 +2673,7 @@ export function SettingsPage({
       label: t("settings.navOrchestration"),
       icon: <IconUsers size={15} />,
     },
+    { id: "architecture", label: t("settings.architecture.title"), icon: <IconLayers size={15} /> },
     { id: "general", label: t("settings.navGeneral"), icon: <IconSliders size={15} /> },
     {
       id: "permissions",
@@ -3853,18 +3836,7 @@ export function SettingsPage({
             </div>
           </div>
 
-          <label className="cy-checkbox-row cy-legacy-creds-toggle">
-            <input
-              type="checkbox"
-              checked={legacyIncludeCreds}
-              disabled={legacyBusy}
-              onChange={(e) =>
-                handleToggleLegacyIncludeCreds(e.target.checked)
-              }
-            />
-            <IconKey size={13} />
-            <span>{t("v1.legacyIncludeCreds")}</span>
-          </label>
+          <p className="cy-page-card-desc">{t("v1.legacyKeyNotice")}</p>
 
           {legacyError && (
             <div className="cy-alert" role="alert">
@@ -4053,87 +4025,14 @@ export function SettingsPage({
                 </label>
               </div>
 
-              <div className="cy-models-form-grid">
-                <label className="cy-field">
-                  <span className="cy-field-label-row">
-                    <span className="cy-field-label">{t("v1.servicesApiKey")}</span>
-                    {svcEditingId && svcEditingHasKey && !svcDraft.clear_secret && (
-                      <span className="cy-pill cy-credential-pill" data-tone="done">
-                        <IconKey size={10} />
-                        <span>{bi("已存密钥", "Key saved")}</span>
-                      </span>
-                    )}
-                  </span>
-                  <div className="cy-input-secret-wrap">
-                    <input
-                      type={svcShowKey ? "text" : "password"}
-                      className="cy-input cy-mono cy-input-secret"
-                      autoComplete="off"
-                      spellCheck={false}
-                      maxLength={4096}
-                      placeholder={
-                        svcEditingId && svcEditingHasKey
-                          ? bi("留空以保留已有密钥", "Leave blank to keep stored key")
-                          : "sk-..."
-                      }
-                      value={svcDraft.api_key}
-                      disabled={modelsBusy || svcDraft.clear_secret}
-                      onChange={(e) =>
-                        setSvcDraft((prev) => ({ ...prev, api_key: e.target.value }))
-                      }
-                    />
-                    <button
-                      type="button"
-                      className="cy-icon-btn cy-input-secret-toggle"
-                      aria-label={
-                        svcShowKey ? t("models.formHideKey") : t("models.formShowKey")
-                      }
-                      onClick={() => setSvcShowKey((v) => !v)}
-                    >
-                      {svcShowKey ? <IconEyeOff size={15} /> : <IconEye size={15} />}
-                    </button>
-                  </div>
-                </label>
-
-                <label className="cy-field">
-                  <span className="cy-field-label">{t("v1.servicesApiKeyEnv")}</span>
-                  <input
-                    type="text"
-                    className="cy-input cy-mono"
-                    maxLength={128}
-                    placeholder="OPENAI_API_KEY"
-                    value={svcDraft.api_key_env}
-                    disabled={modelsBusy}
-                    onChange={(e) =>
-                      setSvcDraft((prev) => ({
-                        ...prev,
-                        api_key_env: e.target.value,
-                      }))
-                    }
-                  />
-                </label>
-              </div>
-
-              {svcEditingId && svcEditingHasKey && (
-                <label className="cy-checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={svcDraft.clear_secret}
-                    disabled={modelsBusy}
-                    onChange={(e) => {
-                      const checked = e.target.checked;
-                      setSvcDraft((prev) => ({
-                        ...prev,
-                        clear_secret: checked,
-                        api_key: checked ? "" : prev.api_key,
-                      }));
-                    }}
-                  />
-                  <span>
-                    {bi("清除已保存的 API Key", "Clear saved API key")}
-                  </span>
-                </label>
-              )}
+              <ModelCredentialFields
+                value={svcDraft}
+                stored={Boolean(svcEditingId) && svcEditingHasKey}
+                busy={modelsBusy}
+                visible={svcShowKey}
+                toggleVisible={() => setSvcShowKey((v) => !v)}
+                onChange={(credentials) => setSvcDraft((prev) => ({ ...prev, ...credentials }))}
+              />
 
               <div className="cy-models-form-actions">
                 <div className="cy-models-form-actions-right">
@@ -4647,12 +4546,7 @@ export function SettingsPage({
                               {model.spec.api_key_env}
                             </span>
                           )}
-                          {v1ProbePassedId === model.id && (
-                            <span className="cy-pill" data-tone="done" role="status">
-                              <IconCheck size={10} />
-                              <span>{t("v1.probeModelOk")}</span>
-                            </span>
-                          )}
+                          <ModelProbeStatus result={model.last_probe} />
                         </div>
 
                         <div className="cy-custom-model-endpoint cy-mono">
@@ -5990,7 +5884,9 @@ export function SettingsPage({
             </div>
             <div className="cy-v1-perm-matrix">
               <PermissionMatrix
-                permissions={globalPermissions}
+                permissions={globalPermissions.permissions}
+                fullAccess={globalPermissions.full_access}
+                onFullAccessChange={(full_access) => onChangeGlobalPermissions({ full_access })}
                 onChange={onChangeGlobalPermissions}
                 disabled={!backendReady}
               />
@@ -6529,18 +6425,7 @@ export function SettingsPage({
               </div>
             </div>
 
-            <label className="cy-checkbox-row cy-legacy-creds-toggle">
-              <input
-                type="checkbox"
-                checked={legacyIncludeCreds}
-                disabled={legacyBusy}
-                onChange={(e) =>
-                  handleToggleLegacyIncludeCreds(e.target.checked)
-                }
-              />
-              <IconKey size={13} />
-              <span>{t("v1.legacyIncludeCreds")}</span>
-            </label>
+            <p className="cy-page-card-desc">{t("v1.legacyKeyNotice")}</p>
 
             <div className="cy-legacy-actions">
               <button
@@ -7064,6 +6949,7 @@ export function SettingsPage({
               onNotify={onNotify}
             />
           )}
+          {section === "architecture" && <AgentArchitectureSettingsSection />}
           {section === "general" && renderGeneralSection()}
           {section === "permissions" && renderPermissionsSection()}
           {section === "projects" && renderProjectsSection()}

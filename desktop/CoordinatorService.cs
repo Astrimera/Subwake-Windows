@@ -56,6 +56,7 @@ internal static class CoordinatorService
     internal static string ResolveV1DataDir(string root = null)
     {
         string configured = Environment.GetEnvironmentVariable("SUBWAKE_DATA_DIR");
+        if (string.IsNullOrWhiteSpace(configured)) configured = Environment.GetEnvironmentVariable("CODEY_DATA_DIR");
         if (!string.IsNullOrEmpty(configured) && configured.Trim().Length > 0)
         {
             return configured.Trim();
@@ -66,7 +67,12 @@ internal static class CoordinatorService
             return installCfg.DataDir;
         }
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        return Path.Combine(localAppData, "Subwake", "backend-v1");
+        string current = Path.Combine(localAppData, "Subwake", "backend-v1");
+        string legacy = Path.Combine(localAppData, "CodeY", "backend-v1");
+        foreach (string dir in new[] { current, legacy })
+            if (File.Exists(Path.Combine(dir, "subwake.sqlite3")) || File.Exists(Path.Combine(dir, "codey.sqlite3")))
+                return dir;
+        return current;
     }
 
     internal static string ResolveV1BackendExe(string root)
@@ -155,7 +161,7 @@ internal static class CoordinatorService
         catch (OverflowException) { return null; }
     }
 
-    internal static string EnsureV1Backend(string root, string dataDir)
+    internal static string EnsureV1Backend(string root, string dataDir, string restartRequestId = null)
     {
         if (string.IsNullOrEmpty(dataDir) || dataDir.Trim().Length == 0)
         {
@@ -180,6 +186,8 @@ internal static class CoordinatorService
         start.WorkingDirectory = root;
         start.Arguments = "--data-dir \"" + dataDir + "\"";
         start.EnvironmentVariables["SUBWAKE_DATA_DIR"] = dataDir;
+        if (restartRequestId != null) start.EnvironmentVariables["SUBWAKE_RESTART_REQUEST_ID"] = restartRequestId;
+        else start.EnvironmentVariables.Remove("SUBWAKE_RESTART_REQUEST_ID");
         if (installCfg != null && !string.IsNullOrEmpty(installCfg.CoordinatorName)
             && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SUBWAKE_COORDINATOR_NAME")))
         {
@@ -199,7 +207,7 @@ internal static class CoordinatorService
             {
                 healthy = ReadV1Health(dataDir);
                 if (healthy != null) return healthy;
-                if (process.HasExited && process.ExitCode != 0)
+                if (process.HasExited && (restartRequestId != null || process.ExitCode != 0))
                 {
                     healthy = ReadV1Health(dataDir);
                     if (healthy != null) return healthy;
@@ -207,7 +215,16 @@ internal static class CoordinatorService
                 }
                 Thread.Sleep(200);
             }
+            if (restartRequestId != null && !process.HasExited)
+            {
+                process.Kill();
+                if (!process.WaitForExit(10000)) throw new IOException("Replacement backend did not stop.");
+            }
         }
+        if (File.Exists(Path.Combine(dataDir, "codey.sqlite3")) && File.Exists(Path.Combine(dataDir, "subwake.sqlite3"))
+            && !File.Exists(Path.Combine(dataDir, "database-choice.txt")))
+            throw new IOException("Both databases exist. Check database-choice.txt in " + dataDir
+                + ". Select the database to open by writing codey.sqlite3 or subwake.sqlite3 to that file in UTF-8.");
         throw new IOException("Subwake backend could not start within 30s. Data directory: " + dataDir);
     }
 

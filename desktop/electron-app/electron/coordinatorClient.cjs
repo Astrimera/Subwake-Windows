@@ -45,6 +45,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/coordinator-profile$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/intensity-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/orchestration-settings$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/agent-architecture$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/events$/, methods: new Set(["GET"]) },
   { pattern: /^\/admin\/shutdown$/, methods: new Set(["POST"]) },
 
@@ -104,7 +105,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/responsibilities$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/responsibilities\/keep-alive$/, methods: new Set(["GET"]) },
   { pattern: /^\/responsibilities\/[^/]+$/, methods: new Set(["PUT"]) },
-  { pattern: /^\/responsibilities\/[^/]+\/(?:runs|trial|webhook-secret|notes|skill)$/, methods: new Set(["POST"]) },
+  { pattern: /^\/responsibilities\/[^/]+\/(?:runs|trial|webhook-secret|notes|skill|probe-decision)$/, methods: new Set(["POST"]) },
   { pattern: /^\/responsibilities\/[^/]+\/runs\/[^/]+\/replay$/, methods: new Set(["POST"]) },
   { pattern: /^\/wakeups$/, methods: new Set(["GET"]) },
   { pattern: /^\/notices$/, methods: new Set(["GET"]) },
@@ -193,6 +194,7 @@ let v1Child = null;
 /** @type {Promise<void> | null} */
 let v1ChildExitPromise = null;
 let v1ShuttingDown = false;
+let restartReserved = false;
 let v1StartedReady = false;
 let v1RestartAttempts = 0;
 /** @type {NodeJS.Timeout | null} */
@@ -577,7 +579,7 @@ function readInstallConfig() {
 }
 
 function getV1DataDir() {
-  const explicit = process.env.SUBWAKE_DATA_DIR;
+  const explicit = process.env.SUBWAKE_DATA_DIR?.trim() || process.env.CODEY_DATA_DIR;
   if (typeof explicit === "string" && explicit.trim().length > 0) {
     return path.resolve(explicit.trim());
   }
@@ -596,7 +598,11 @@ function getV1DataDir() {
           process.env.XDG_DATA_HOME.trim().length > 0
         ? process.env.XDG_DATA_HOME.trim()
         : path.join(os.homedir(), ".local", "share");
-  return path.join(baseDir, "Subwake", "backend-v1");
+  const current = path.join(baseDir, "Subwake", "backend-v1");
+  const legacy = path.join(baseDir, "CodeY", "backend-v1");
+  return [current, legacy].find(dir =>
+    ["subwake.sqlite3", "codey.sqlite3"].some(name => fs.existsSync(path.join(dir, name)))
+  ) || current;
 }
 
 function resolveBackendBinary() {
@@ -1746,6 +1752,7 @@ async function ensureBackendInternal() {
     const spawnCwd = fs.existsSync(repoRoot)
       ? repoRoot
       : path.dirname(backendBin);
+    if (restartReserved) return { ok: false, status: "shutting_down" };
     child = spawn(backendBin, ["--data-dir", dataDir], {
       cwd: spawnCwd,
       env: spawnEnv,
@@ -1845,6 +1852,14 @@ async function ensureBackendInternal() {
           pid: endpoint.pid,
         };
       } catch {
+        if (["subwake.sqlite3", "codey.sqlite3"].every(name => fs.existsSync(path.join(dataDir, name)))
+            && !fs.existsSync(path.join(dataDir, "database-choice.txt"))) {
+          return {
+            ok: false,
+            status: "exited",
+            error: `Both databases exist. To select one, write codey.sqlite3 or subwake.sqlite3 in UTF-8 to ${path.join(dataDir, "database-choice.txt")} and restart.`,
+          };
+        }
         const detail =
           childState.exitCode !== null
             ? `exit code ${childState.exitCode}`
@@ -1868,7 +1883,7 @@ async function ensureBackendInternal() {
 }
 
 function ensureBackend() {
-  if (v1ShuttingDown) return Promise.resolve({ ok: false, status: "shutting_down" });
+  if (v1ShuttingDown || restartReserved) return Promise.resolve({ ok: false, status: "shutting_down" });
   if (!inFlightEnsure) {
     inFlightEnsure = ensureBackendInternal().finally(() => {
       inFlightEnsure = null;
@@ -1876,6 +1891,14 @@ function ensureBackend() {
   }
   return inFlightEnsure;
 }
+
+function reserveBackendRestart() {
+  if (v1ShuttingDown || restartReserved) return false;
+  restartReserved = true;
+  return true;
+}
+
+function releaseBackendRestart() { restartReserved = false; }
 
 async function shutdownBackend({ preserveResponsibilities = false, cancelAgents = false, forUpdate = false } = {}) {
   v1ShuttingDown = true;
@@ -2000,6 +2023,8 @@ module.exports = {
   abortRequest,
   abortAllRequests,
   ensureBackend,
+  reserveBackendRestart,
+  releaseBackendRestart,
   shutdownBackend,
   getV1DataDir,
   resolveBackendBinary,

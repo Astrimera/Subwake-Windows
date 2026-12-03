@@ -21,6 +21,7 @@ pub struct Tools {
     pub definitions: Vec<Definition>,
     pub instructions: String,
     pub unavailable: Vec<String>,
+    pub(crate) full_access: bool,
     skills: Vec<Skill>,
     mcp: McpSet,
     root: Option<PathBuf>,
@@ -50,6 +51,14 @@ impl Tools {
                 .map_err(Fault::internal)??;
             catalog.skills.extend(skills);
         }
+        // Keep skill, server, and tool lists in deterministic order so prompt
+        // caches do not invalidate across restarts or concurrent MCP loads.
+        catalog
+            .skills
+            .sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.name.cmp(&b.name)));
+        catalog
+            .servers
+            .sort_by(|a, b| a.id.cmp(&b.id).then_with(|| a.spec.name.cmp(&b.spec.name)));
         let mut instructions = String::new();
         for skill in &catalog.skills {
             instructions.push_str(&format!(
@@ -62,23 +71,29 @@ impl Tools {
         }
         let mut mcp = McpSet::load(store, catalog.servers, client, root.as_deref()).await;
         let mut definitions = definitions::builtins(
-            root.is_some(),
+            root.is_some() || roles.full_access,
             !catalog.skills.is_empty(),
             !mcp.definitions.is_empty() || instructions.contains("\n- MCP "),
         );
+        if roles.full_access {
+            definitions::enable_workspace_selection(&mut definitions);
+        }
         let tier = Tier::of(chat);
+        if let Some(launcher) = crate::engine::restart::installed_launcher() {
+            definitions.push(definitions::restart_subwake(&launcher));
+        }
         definitions.push(definitions::agent_credentials());
-        if tier.supervises() {
+        if roles.allows_tier(tier, "long_term_memory") {
             definitions.push(definitions::long_term_memory());
             definitions.push(definitions::schedule_followup());
         }
-        if tier == Tier::Coordinator {
+        if roles.allows_tier(tier, "subwake_app") {
             definitions.push(crate::http::agent_app::definition());
             definitions.push(definitions::responsibility_proposal());
             definitions.extend(definitions::project_registration());
         }
         if cfg!(windows)
-            && (tier == Tier::Coordinator
+            && (roles.full_access || tier == Tier::Coordinator
                 || chat
                     .settings
                     .plugins
@@ -89,7 +104,7 @@ impl Tools {
             definitions.push(crate::computer::definition());
         }
         if crate::qq_bridge::is_enabled(store).await
-            && (tier == Tier::Coordinator
+            && (roles.full_access || tier == Tier::Coordinator
                 || chat
                     .settings
                     .plugins
@@ -101,7 +116,7 @@ impl Tools {
         }
         definitions.append(&mut mcp.definitions);
         definitions.retain(|definition| {
-            if !tier.allows(&definition.name)
+            if !roles.allows_tier(tier, &definition.name)
                 || (definition.name == "report_to_parent" && !assigned)
             {
                 return false;
@@ -114,8 +129,10 @@ impl Tools {
                 detail["server_id"].as_str(),
             )
         });
+        definitions.sort_by(|a, b| a.name.cmp(&b.name));
         let unavailable = std::mem::take(&mut mcp.unavailable);
         Ok(Self {
+            full_access: roles.full_access,
             definitions,
             instructions,
             unavailable,
@@ -152,13 +169,10 @@ impl Tools {
         match name {
             "long_term_memory" => store.agent_memory(run, args).await,
             "schedule_followup" => store.schedule_followup(run, args).await,
-            "agent_credentials" => store.agent_credentials(run, args).await,
+            "agent_credentials" => store.agent_credentials(run, &call.id, args).await,
             "list_models" => store.model_choices(&args).await,
             "read_project_instructions" => {
-                let root = self
-                    .root
-                    .clone()
-                    .ok_or_else(|| Fault::invalid("select a project for instructions"))?;
+                let root = self.workspace_root(store, chat, &args).await?;
                 let directory = args["directory"].as_str().map(str::to_owned);
                 let sections = tokio::task::spawn_blocking(move || {
                     project::instructions(&root, directory.as_deref())
@@ -181,7 +195,7 @@ impl Tools {
                 let projects = store
                     .search_projects(
                         args["query"].as_str().unwrap_or_default(),
-                        chat.project_id.as_deref(),
+                        if self.full_access { None } else { chat.project_id.as_deref() },
                     )
                     .await?;
                 Ok(json!({"ok":true,"projects":projects}))
@@ -189,12 +203,13 @@ impl Tools {
             "find_project_folders" => {
                 let request = serde_json::from_value(args)
                     .map_err(|_| Fault::invalid("use string fields query and within"))?;
-                store.find_project_folders(request).await
+                store.find_project_folders(request, call).await
             }
             "create_project" => {
                 let (project, created) = store
                     .register_project(
                         run,
+                        call,
                         required(&args, "root")?.to_owned(),
                         args["title"].as_str(),
                     )
@@ -204,8 +219,15 @@ impl Tools {
             "search_chats" => self.search(store, chat, &args).await,
             "read_chat" => self.read_chat(store, chat, &args).await,
             "propose_responsibility" => responsibilities::propose(store, run, &call.id, args).await,
-            "delegate_task" | "spawn_agent" | "start_manager" => {
-                tasks::delegate(store, run, &call.id, name, args).await
+            "delegate_task" | "spawn_agent" | "start_manager" | "follow_up_task" => {
+                if let Some(output) = store.prior_dispatch_output(run, call, &args).await? {
+                    return Ok(output);
+                }
+                if name == "follow_up_task" {
+                    tasks::follow_up(store, run, &call.id, &args).await
+                } else {
+                    tasks::delegate(store, run, &call.id, name, args).await
+                }
             }
             "report_to_parent" => {
                 store
@@ -240,7 +262,6 @@ impl Tools {
                     .await?;
                 Ok(json!({"ok":true,"task":task}))
             }
-            "follow_up_task" => tasks::follow_up(store, run, &call.id, &args).await,
             "read_attachment" | "read_task_artifact" => {
                 attachments::read(store, chat, name, &args).await
             }

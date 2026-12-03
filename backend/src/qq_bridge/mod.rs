@@ -1,6 +1,9 @@
+mod approval_cards;
 pub(crate) mod config;
 pub(crate) mod crypto;
+mod inbox;
 pub(crate) mod media;
+mod native;
 pub(crate) mod napcat;
 pub(crate) mod onebot;
 pub(crate) mod runtime;
@@ -23,7 +26,7 @@ pub(crate) fn installed() -> Value {
         "name": "QQ 总控桥接",
         "format": "builtin",
         "enabled_by_default": "coordinator",
-        "description": "通过本地 NapCat OneBot 11 把私聊 QQ 连接到 Subwake 顶层总控。支持双向收发文字/图片/文件、审批卡片远程拍板与主动消息推送。",
+        "description": "通过独立原生 QQ 接口把私聊连接到 Subwake 顶层总控。支持双向收发文字、图片和文件，保留旧 OneBot 配置兼容入口。",
         "skills": [],
         "mcp_servers": []
     })
@@ -32,7 +35,7 @@ pub(crate) fn installed() -> Value {
 pub(crate) fn definition() -> Definition {
     Definition {
         name: TOOL.into(),
-        description: "Interact with Subwake's built-in QQ Coordinator Bridge (NapCat OneBot 11). Normal replies in the Global Coordinator chat are mirrored to QQ automatically when the bridge is active. Use this tool to inspect QQ bridge status or proactively push messages, images, or files to whitelisted QQ users (for example from scheduled responsibilities or explicit notifications). Allowed files must live under the bridge outbox directory, a registered Subwake project root, or configured send_roots.".into(),
+        description: "Interact with Subwake's built-in QQ Coordinator Bridge. Normal replies in the Global Coordinator chat are mirrored to QQ automatically when the bridge is active. Use this tool to inspect QQ bridge status or proactively push messages, images, or files to whitelisted QQ users. Allowed files must live under the bridge outbox directory, a registered Subwake project root, or configured send_roots.".into(),
         parameters: json!({
             "type": "object",
             "additionalProperties": false,
@@ -153,7 +156,7 @@ pub(crate) async fn prompt_hint(store: &Store) -> String {
     }
     let outbox = QqBridge::outbox_dir(store);
     format!(
-        "\n<qq_bridge>\nQQ Coordinator Bridge is ENABLED. Messages prefixed with `[QQ ...]` arrive from the user's QQ private chat, and your replies in this global chat are forwarded back to QQ automatically. To attach an image or file in your reply, include `[[qq-image:ABSOLUTE_PATH]]` or `[[qq-file:ABSOLUTE_PATH]]` (allowed roots: `{}`, registered project roots, and configured send_roots). For proactive notifications or explicit sends, you may also call the `qq_bridge` tool.\n</qq_bridge>",
+        "\n<qq_bridge>\nQQ Coordinator Bridge is ENABLED. Messages prefixed with `[QQ ...]` arrive from the user's QQ private chat, and your replies in this global chat are forwarded back to QQ automatically. For images and files, call the qq_bridge tool with send_image or send_file and the intended recipient. Plain text and Markdown links never attach a local file. Allowed roots for approved sends include the bridge outbox at {}, registered project roots, and configured send_roots.\n</qq_bridge>",
         outbox.display()
     )
 }

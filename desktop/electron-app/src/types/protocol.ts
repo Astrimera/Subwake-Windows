@@ -331,6 +331,7 @@ export interface ModelConnections {
   chatgpt: boolean;
   openai: boolean;
   ready?: boolean;
+  probeCounts?: { configured: number; verified: number; failed: number; untested: number };
   loginPending?: boolean;
   models: CustomModelPublic[];
   preferenceModels: PreferenceModel[];
@@ -366,8 +367,8 @@ export interface SvgDocumentData {
 }
 
 export type SvgReadResponse =
-  | { unchanged: true }
-  | (SvgDocumentData & { unchanged?: false });
+  | { unchanged: true; read_only?: boolean }
+  | (SvgDocumentData & { unchanged?: false; read_only?: boolean });
 
 export type SvgSaveResponse =
   | (SvgDocumentData & { conflict?: false })
@@ -1272,8 +1273,11 @@ export interface V1Permissions {
 
 export interface V1GlobalPermissions {
   permissions: V1Permissions;
+  full_access?: boolean;
   revision: number;
 }
+
+export type V1GlobalPermissionPatch = Partial<V1Permissions> & { full_access?: boolean };
 
 export interface V1GlobalIntensitySettings {
   default_model_intensity: ModelIntensity;
@@ -1829,6 +1833,7 @@ export interface V1Model {
   spec: V1ModelSpec;
   encrypted_key: boolean;
   service_id?: string | null;
+  last_probe?: { ok: boolean; checked_at: number } | null;
 }
 
 export interface V1ModelInput {
@@ -1877,6 +1882,12 @@ export interface V1CapabilityObservation {
 export interface V1ModelCapabilities {
   checks: Record<string, V1CapabilityObservation>;
   overrides: Record<string, boolean>;
+}
+
+export interface V1AgentArchitectureSettings {
+  architecture: "checkpoint" | "rolling_history" | "ledger";
+  compact_after_tokens: number;
+  retain_recent_tokens: number;
 }
 
 export interface V1SummarySettings {
@@ -1978,6 +1989,7 @@ export interface V1Plugin {
   description: string;
   skills: string[];
   mcp_servers: string[];
+  snapshot?: string | null;
   format?: string | null;
   enabled_by_default?: "coordinator";
   report?: V1PluginReportEntry[] | Record<string, unknown> | null;
@@ -1986,6 +1998,7 @@ export interface V1Plugin {
 export interface V1PluginPreviewResponse {
   plugin: V1Plugin;
   preview: true;
+  preview_digest: string;
   skills: V1Skill[];
   mcp_servers: V1McpEntry[];
 }
@@ -2109,8 +2122,8 @@ export interface V1SvgDocument {
 }
 
 export type V1SvgReadResponse =
-  | ({ unchanged: true } & Partial<V1SvgDocument>)
-  | ({ unchanged?: false } & V1SvgDocument);
+  | ({ unchanged: true; read_only: boolean } & Partial<V1SvgDocument>)
+  | ({ unchanged?: false; read_only: boolean } & V1SvgDocument);
 
 export type V1SvgSaveResponse =
   | ({ conflict: true; document: V1SvgDocument })

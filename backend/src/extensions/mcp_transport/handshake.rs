@@ -21,6 +21,8 @@ impl Connection {
         client: &Client,
         cwd: Option<&Path>,
     ) -> Result<Self> {
+        // Registrations persisted by older versions must satisfy the current policy as well.
+        entry.spec.transport.validate()?;
         let connect = || -> Result<Peer> {
             Ok(match &entry.spec.transport {
                 Transport::Stdio {
@@ -46,7 +48,7 @@ impl Connection {
                     url.clone(),
                     bearer_env.as_deref().map(secret::read_env).transpose()?,
                     resolve_headers(headers_env)?,
-                ))),
+                )?)),
             })
         };
         let root_uri = cwd

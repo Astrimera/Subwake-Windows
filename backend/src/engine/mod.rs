@@ -2,6 +2,7 @@ mod context;
 mod context_summary;
 mod prompt_summary;
 mod responsibilities;
+pub(crate) mod restart;
 mod summary;
 mod tool_sessions;
 mod turn;

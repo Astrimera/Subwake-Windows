@@ -51,11 +51,13 @@ pub(crate) async fn insert_message(
     item: &Item,
     created_at: i64,
 ) -> Result<i64> {
+    let mut public = item.clone();
+    super::secret_history::redact_item(&mut public);
     let result =
         sqlx::query("INSERT INTO messages(chat_id,run_id,item,created_at) VALUES(?,?,?,?)")
             .bind(chat)
             .bind(run_id)
-            .bind(serde_json::to_string(item)?)
+            .bind(serde_json::to_string(&public)?)
             .bind(created_at)
             .execute(db)
             .await?;
@@ -89,12 +91,14 @@ pub(crate) async fn append(
 
 impl Store {
     pub async fn message(&self, chat: &str, sequence: i64) -> Result<Message> {
-        sqlx::query_as("SELECT * FROM messages WHERE chat_id=? AND seq=?")
+        let mut message: Message = sqlx::query_as("SELECT * FROM messages WHERE chat_id=? AND seq=?")
             .bind(chat)
             .bind(sequence)
             .fetch_optional(&self.pool)
             .await?
-            .ok_or_else(|| Fault::missing("message in this chat"))
+            .ok_or_else(|| Fault::missing("message in this chat"))?;
+        super::secret_history::redact_item(&mut message.item);
+        Ok(message)
     }
 
     pub async fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
@@ -120,18 +124,62 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<Message>> {
         self.chat(chat).await?;
-        Ok(sqlx::query_as(
+        self.message_range(chat, 0, before.unwrap_or(i64::MAX), limit.clamp(1, 300))
+            .await
+    }
+
+    pub(crate) async fn message_range(
+        &self,
+        chat: &str,
+        after: i64,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<Message>> {
+        let mut messages: Vec<Message> = sqlx::query_as(
             "SELECT * FROM (
                 SELECT m.* FROM messages m
                 LEFT JOIN runs r ON r.id=m.run_id
-                WHERE m.chat_id=? AND m.seq<? AND COALESCE(r.silent, 0)=0
+                WHERE m.chat_id=? AND m.seq>? AND m.seq<? AND COALESCE(r.silent, 0)=0
                 ORDER BY m.seq DESC LIMIT ?
              ) ORDER BY seq",
         )
         .bind(chat)
-        .bind(before.unwrap_or(i64::MAX))
-        .bind(limit.clamp(1, 300))
+        .bind(after)
+        .bind(before)
+        .bind(limit)
         .fetch_all(&self.pool)
-        .await?)
+        .await?;
+        for message in &mut messages {
+            super::secret_history::redact_item(&mut message.item);
+        }
+        Ok(messages)
+    }
+
+    /// Fetch the earliest messages in `(after, before)` in chronological order.
+    /// Compaction uses this so long backlogs fold from the beginning instead of
+    /// skipping early messages.
+    pub(crate) async fn message_range_asc(
+        &self,
+        chat: &str,
+        after: i64,
+        before: i64,
+        limit: i64,
+    ) -> Result<Vec<Message>> {
+        let mut messages: Vec<Message> = sqlx::query_as(
+            "SELECT m.* FROM messages m
+             LEFT JOIN runs r ON r.id=m.run_id
+             WHERE m.chat_id=? AND m.seq>? AND m.seq<? AND COALESCE(r.silent, 0)=0
+             ORDER BY m.seq ASC LIMIT ?",
+        )
+        .bind(chat)
+        .bind(after)
+        .bind(before)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        for message in &mut messages {
+            super::secret_history::redact_item(&mut message.item);
+        }
+        Ok(messages)
     }
 }

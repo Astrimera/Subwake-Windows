@@ -64,6 +64,63 @@ pub(super) async fn claim(store: &Store) -> Result<Run> {
 
 const ALL_LANES: [RunLane; 3] = [RunLane::Coordinator, RunLane::Manager, RunLane::Execution];
 
+#[tokio::test]
+async fn revoking_full_access_invalidates_an_advertised_tool_and_pending_settings_edits()
+-> Result<()> {
+    let (_temp, store) = fresh().await?;
+    let patch = |enabled| serde_json::from_value(json!({"full_access":enabled}));
+    assert!(
+        store
+            .apply_permission_change(patch(true)?, false)
+            .await
+            .is_err()
+    );
+    store.change_global_permissions(patch(true)?).await?;
+    store
+        .submit("top", prompt("full", "Use an execution tool"))
+        .await?;
+    let run = claim(&store).await?;
+    store.apply_inputs(&run).await?;
+    assistant(&store, &run, Some("run_command")).await?;
+    let call = store.next_call(&run).await?.unwrap();
+    let chat = store.chat("top").await?;
+    store.change_global_permissions(patch(false)?).await?;
+    assert!(matches!(
+        store
+            .start_call(
+                &run,
+                &call,
+                ToolAccess::Shell,
+                &chat.settings,
+                &json!({}),
+                true
+            )
+            .await?,
+        CallStart::Reload
+    ));
+    assert!(matches!(
+        store
+            .start_call(
+                &run,
+                &call,
+                ToolAccess::Shell,
+                &chat.settings,
+                &json!({}),
+                false
+            )
+            .await?,
+        CallStart::Denied
+    ));
+    assert!(
+        store
+            .apply_permission_change(patch(true)?, false)
+            .await
+            .is_err()
+    );
+    assert!(!store.global_permissions().await?.full_access);
+    Ok(())
+}
+
 pub(super) async fn assistant(store: &Store, run: &Run, tool: Option<&str>) -> Result<()> {
     let calls: Vec<_> = tool
         .map(|tool| Call {
@@ -192,7 +249,7 @@ async fn interrupted_tool_retries_with_new_approval_and_current_permissions() ->
     let call = store.next_call(&run).await?.unwrap();
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}), false)
             .await?,
         CallStart::NeedsApproval
     ));
@@ -205,7 +262,7 @@ async fn interrupted_tool_retries_with_new_approval_and_current_permissions() ->
     let call = store.next_call(&run).await?.unwrap();
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}), false)
             .await?,
         CallStart::Started
     ));
@@ -215,7 +272,7 @@ async fn interrupted_tool_retries_with_new_approval_and_current_permissions() ->
     let call = store.next_call(&run).await?.unwrap();
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}), false)
             .await?,
         CallStart::NeedsApproval
     ));
@@ -239,7 +296,7 @@ async fn interrupted_tool_retries_with_new_approval_and_current_permissions() ->
     assert!(!call.approved);
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}), false)
             .await?,
         CallStart::NeedsApproval
     ));
@@ -253,7 +310,7 @@ async fn interrupted_tool_retries_with_new_approval_and_current_permissions() ->
         .await?;
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}), false)
             .await?,
         CallStart::Denied
     ));
@@ -278,7 +335,7 @@ async fn global_denial_clears_pending_calls_and_read_only_ceiling_still_applies(
     let call = store.next_call(&run).await?.unwrap();
     assert!(matches!(
         store
-            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}))
+            .start_call(&run, &call, ToolAccess::Shell, &chat.settings, &json!({}), false)
             .await?,
         CallStart::NeedsApproval
     ));
@@ -333,7 +390,8 @@ async fn followup_receipt_remains_idempotent_after_worker_finishes() -> Result<(
                 &call,
                 ToolAccess::Ordinary,
                 &top.settings,
-                &json!({})
+                &json!({}),
+                false,
             )
             .await?,
         CallStart::Started

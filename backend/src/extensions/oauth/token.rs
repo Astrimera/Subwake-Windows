@@ -43,8 +43,9 @@ impl Token {
             ("resource", &self.resource),
         ];
         form.extend_from_slice(additional);
-        let response = client
-            .post(secure_url(&self.token_endpoint)?)
+        let url = secure_url(&self.token_endpoint)?;
+        let response = crate::extensions::http_endpoint::client(client, &url)?
+            .post(url)
             .timeout(Duration::from_secs(12))
             .form(&form)
             .send()

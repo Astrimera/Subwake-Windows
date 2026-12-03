@@ -1,13 +1,19 @@
+pub(crate) mod calibration;
+mod checkpoint;
+mod digest;
+pub(crate) mod groups;
+mod jobs;
+mod ledger;
+mod transcript;
+
 use super::Service;
 use crate::error::{Fault, Result};
 use crate::provider::RegistryReply;
+use crate::store::agent_architecture::AgentArchitecture;
 use crate::types::{Chat, Item, Message};
-use std::collections::BTreeSet;
+use groups::{Group, group_messages};
 
-struct Group {
-    first: i64,
-    entries: Vec<Item>,
-}
+const HISTORY_PAGE: i64 = 300;
 
 impl Service {
     pub(super) async fn history(
@@ -16,42 +22,41 @@ impl Service {
         budget: usize,
         selected: &RegistryReply,
     ) -> Result<Vec<Item>> {
-        let messages = self.store.messages(&chat.id, None, 300).await?;
-        let mut groups = groups(messages);
-        for group in &mut groups {
-            let tool_count = group.entries.len().saturating_sub(1).max(1);
-            let cap = (budget / (2 * tool_count)).clamp(384, 32 * 1024);
-            for item in &mut group.entries {
-                if let Item::Tool { output, .. } = item {
-                    let rendered = serde_json::to_string(output)?;
-                    if rendered.len() > cap {
-                        let preview = &rendered[..rendered.floor_char_boundary(cap / 2)];
-                        let files = output.get("artifact_files").cloned();
-                        let task_id = output.get("task_id").cloned();
-                        *output = serde_json::json!({"context_truncated":true,"preview":preview,"artifact_files":files,"task_id":task_id});
-                    }
+        loop {
+            let settings = self.store.agent_architecture().await?;
+            let history = match settings.architecture {
+                AgentArchitecture::Checkpoint => {
+                    self.checkpoint_history(chat, budget, selected, settings)
+                        .await
                 }
+                AgentArchitecture::RollingHistory => {
+                    self.rolling_history(chat, budget, selected).await
+                }
+                AgentArchitecture::Ledger => {
+                    self.ledger_history(chat, budget, selected, settings).await
+                }
+            };
+            // A settings save can race with the auxiliary model request.
+            if self.store.agent_architecture().await? == settings {
+                return history;
             }
         }
-        let mut fit = groups.len();
-        let mut used = 0;
-        for (index, group) in groups.iter().enumerate().rev() {
-            let size = serde_json::to_vec(&group.entries)?.len();
-            if used + size > budget.saturating_sub(1800) && fit != groups.len() {
-                break;
-            }
-            if size > budget.saturating_add(4 * 1024) && fit == groups.len() {
-                return Err(Fault::invalid(
-                    "recent message or tool batch exceeds this model's context; choose a larger context model",
-                ));
-            }
-            used += size;
-            fit = index;
-        }
-        let mut retained = groups.split_off(fit);
+    }
+
+    async fn rolling_history(
+        &self,
+        chat: &Chat,
+        budget: usize,
+        selected: &RegistryReply,
+    ) -> Result<Vec<Item>> {
+        let messages = self.store.messages(&chat.id, None, HISTORY_PAGE).await?;
+        let groups = group_messages(messages, budget, 0)?;
+        let start = fit_recent(&groups, budget.saturating_sub(1800), budget)?;
         let mut history = vec![];
-        if let Some(first) = retained.iter().map(|g| g.first).min()
-            && let Some(summary) = self.context_summary(&chat.id, first, selected).await?
+        if let Some(first) = groups.get(start)
+            && let Some(summary) = self
+                .context_summary(&chat.id, first.first, selected)
+                .await?
             && !summary.is_empty()
         {
             history.push(Item::Notice {
@@ -60,55 +65,41 @@ impl Service {
                 ),
             });
         }
-        for group in &mut retained {
-            history.append(&mut group.entries);
-        }
+        history.extend(groups.into_iter().skip(start).flat_map(|group| group.items));
         Ok(history)
     }
 }
 
-// Keep a complete function exchange together. Asynchronous task notices are
-// emitted after its tool results in provider input, while UI order stays intact.
-fn groups(messages: Vec<Message>) -> Vec<Group> {
-    let mut result = Vec::new();
-    let mut active = None::<(Group, BTreeSet<String>)>;
-    let mut notices = Vec::new();
-    for message in messages {
-        let seq = message.seq;
-        if let Some((group, pending)) = &mut active {
-            if let Item::Tool { call_id, .. } = &message.item {
-                if pending.remove(call_id) {
-                    group.entries.push(message.item);
-                }
-            } else {
-                notices.push(Group {
-                    first: seq,
-                    entries: vec![message.item],
-                });
-            }
-            if pending.is_empty() {
-                result.push(active.take().unwrap().0);
-                result.append(&mut notices);
-            }
-            continue;
-        }
-        match &message.item {
-            Item::Assistant { calls, .. } if !calls.is_empty() => {
-                let pending = calls.iter().map(|call| call.id.clone()).collect();
-                active = Some((
-                    Group {
-                        first: seq,
-                        entries: vec![message.item],
-                    },
-                    pending,
-                ));
-            }
-            Item::Tool { .. } => {}
-            _ => result.push(Group {
-                first: seq,
-                entries: vec![message.item],
-            }),
-        }
+fn fit_recent(groups: &[Group], limit: usize, budget: usize) -> Result<usize> {
+    if groups
+        .last()
+        .is_some_and(|group| group.bytes > budget.saturating_add(4 * 1024))
+    {
+        return Err(Fault::invalid(
+            "recent message or tool batch exceeds this model's context; choose a larger context model",
+        ));
     }
-    result
+    Ok(recent_start(groups, limit))
+}
+
+fn recent_start(groups: &[Group], limit: usize) -> usize {
+    let mut start = groups.len();
+    let mut used = 0;
+    for (index, group) in groups.iter().enumerate().rev() {
+        if used + group.bytes > limit && start != groups.len() {
+            break;
+        }
+        used += group.bytes;
+        start = index;
+    }
+    start
+}
+
+/// Drop the extra row fetched to detect a page that did not reach the start.
+fn trim_probe_row(messages: &mut Vec<Message>) -> bool {
+    let limited = messages.len() > HISTORY_PAGE as usize;
+    if limited {
+        messages.remove(0);
+    }
+    limited
 }

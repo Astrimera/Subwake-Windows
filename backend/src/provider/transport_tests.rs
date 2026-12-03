@@ -131,6 +131,8 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
             Prompt {
                 effort: None,
                 service_tier: None,
+                cache_key: None,
+                turn_id: None,
                 instructions: "",
                 history: &[],
                 files: &HashMap::new(),
@@ -191,5 +193,97 @@ async fn exhausts_the_retry_budget_for_a_silent_model_stream() -> anyhow::Result
     assert_eq!(error.code, "provider_error");
     assert!(error.message.contains("timed out"));
     assert!(observation.deltas.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn flushes_small_stream_deltas_on_time_and_before_tool_call_frames() -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let selected = RegistryReply {
+        model: Model {
+            id: "stream-flush-test".into(),
+            key_epoch: "stream-flush-test".into(),
+            encrypted_key: false,
+            service_id: None,
+            spec: serde_json::from_value(json!({
+                "name": "Stream Test",
+                "model": "test-model",
+                "url": format!("http://{}/v1", listener.local_addr()?),
+                "wire": Wire::Responses,
+                "stream": true,
+            }))?,
+        },
+        secret: None,
+        chatgpt: None,
+    };
+    let router = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            let body = async_stream::stream! {
+                // Token 1: flushes immediately on first token.
+                yield Ok::<_, Infallible>(Bytes::from_static(
+                    b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"\xE6\x88\x91\"}\n\n",
+                ));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                // Token 2 (< 64 bytes): must flush during the 160ms pause via the flush timer.
+                yield Ok::<_, Infallible>(Bytes::from_static(
+                    b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"\xE5\x85\x88\xE6\x9F\xA5\"}\n\n",
+                ));
+                tokio::time::sleep(Duration::from_millis(160)).await;
+                // Token 3 immediately followed by a non-text frame + 250ms tool-call delay:
+                // must flush immediately on the non-text frame before the 250ms delay.
+                yield Ok::<_, Infallible>(Bytes::from_static(
+                    b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"\xE7\x9C\x8B\"}\n\n\
+                      data: {\"type\":\"response.output_text.done\",\"text\":\"\xE6\x88\x91\xE5\x85\x88\xE6\x9F\xA5\xE7\x9C\x8B\"}\n\n",
+                ));
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                yield Ok::<_, Infallible>(Bytes::from_static(
+                    b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"\xE6\x88\x91\xE5\x85\x88\xE6\x9F\xA5\xE7\x9C\x8B\"}]}]}}\n\n",
+                ));
+            };
+            ([(CONTENT_TYPE, "text/event-stream")], Body::from_stream(body)).into_response()
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .read_timeout(Duration::from_secs(5))
+        .build()?;
+    let started = tokio::time::Instant::now();
+    let mut observed: Vec<(String, Duration)> = Vec::new();
+    let reply = generate(
+        &client,
+        &selected,
+        Prompt {
+            effort: None,
+            service_tier: None,
+            cache_key: None,
+            turn_id: None,
+            instructions: "",
+            history: &[],
+            files: &HashMap::new(),
+            tools: &[],
+        },
+        |delta| {
+            observed.push((delta, started.elapsed()));
+            ready(Ok(()))
+        },
+    )
+    .await?;
+    server.abort();
+
+    assert_eq!(reply.text, "我先查看");
+    assert_eq!(
+        observed.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>(),
+        vec!["我", "先查", "看"],
+        "deltas should flush incrementally rather than stalling until stream completion: {observed:?}"
+    );
+    // Token 3 must have flushed on output_text.done, well before the 250ms tail pause finished.
+    let total = started.elapsed();
+    let third_at = observed[2].1;
+    assert!(
+        total.saturating_sub(third_at) >= Duration::from_millis(120),
+        "trailing text should flush before tool-call/completion delay (third_at={third_at:?}, total={total:?})"
+    );
     Ok(())
 }

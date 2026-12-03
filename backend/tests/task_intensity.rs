@@ -261,8 +261,9 @@ async fn prompt_driven_intensity_controls_system_prompts_overrides_and_delegatio
         .await?;
 
     let prompts = seen_prompts.lock().unwrap().clone();
-    // Coordinator receives <reply_first_turn> on step 1 right after user message,
-    // and omits it on subsequent tool-result steps so it doesn't spam opening replies.
+    // The reply-first cue is static: it applies when the latest input is a new
+    // user message, and stays in place on tool follow-up steps so the
+    // instruction prefix remains cache-stable.
     let coord_prompts: Vec<&String> = prompts
         .iter()
         .filter(|(_, sys)| sys.contains("Global Coordinator"))
@@ -274,8 +275,9 @@ async fn prompt_driven_intensity_controls_system_prompts_overrides_and_delegatio
         "coordinator step 1 must receive reply-first cue"
     );
     assert!(
-        !coord_prompts[1].contains("<reply_first_turn>"),
-        "coordinator tool follow-up step should not repeat reply-first cue"
+        coord_prompts[1].contains("<reply_first_turn>")
+            && coord_prompts[1].contains("When continuing from tool results, do not repeat"),
+        "coordinator tool follow-up step keeps the same conditional cue"
     );
 
     // Inherited worker got flagship + obsessive + CUSTOM_OBSESSIVE_DIRECTIVE_V1, and no reply-first cue

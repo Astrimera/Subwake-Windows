@@ -38,7 +38,7 @@ pub struct FindingDraft {
 #[derive(Clone, Debug, Deserialize)]
 pub struct FindingResolution {
     pub code: String,
-    pub status: String, // "resolved" | "deferred" | "false_positive"
+    pub status: String, // "open" | "resolved" | "deferred" | "false_positive"
     pub note: String,
 }
 
@@ -118,21 +118,32 @@ pub fn parse_resolutions_from_text(text: &str) -> Vec<FindingResolution> {
         if !(raw_code.starts_with("F-") || raw_code.starts_with("f-")) || note.is_empty() {
             continue;
         }
-        let lower = note.to_ascii_lowercase();
-        let status = if lower.contains("误报") || lower.contains("false_positive") || lower.contains("false positive") {
-            "false_positive"
-        } else if lower.contains("延期") || lower.contains("deferred") || lower.contains("defer") {
-            "deferred"
-        } else {
-            "resolved"
-        };
         out.push(FindingResolution {
             code: raw_code.to_ascii_uppercase(),
-            status: status.into(),
+            status: disposition(note).unwrap_or("open").into(),
             note: note.to_owned(),
         });
     }
     out
+}
+
+fn disposition(note: &str) -> Option<&'static str> {
+    let separator = |c: char| c.is_whitespace() || matches!(c, ':' | '：' | ',' | '，');
+    let (token, explanation) = note.trim().split_once(separator)?;
+    if explanation
+        .trim_matches(separator)
+        .trim_matches('-')
+        .trim()
+        .is_empty()
+    {
+        return None;
+    }
+    match token.to_ascii_lowercase().as_str() {
+        "resolved" | "fixed" | "已修复" | "已解决" => Some("resolved"),
+        "false_positive" | "误报" => Some("false_positive"),
+        "deferred" | "已延期" | "延期" => Some("deferred"),
+        _ => None,
+    }
 }
 
 /// Reads current Git HEAD SHA inside `workspace` if it is a Git repository.
@@ -142,9 +153,24 @@ pub fn workspace_git_head(workspace: &Path) -> Option<String> {
     if let Some(sha) = read_git_head_fast(workspace) {
         return Some(sha);
     }
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["rev-parse", "HEAD"])
-        .current_dir(workspace)
+    let git = trusted_git()?;
+    let mut cmd = std::process::Command::new(&git);
+    cmd.current_dir(git.parent()?).env_clear();
+    #[cfg(windows)]
+    {
+        let system = crate::process::windows_system_dir().ok()?;
+        cmd.env("SystemRoot", system.parent()?)
+            .env("PATH", &system)
+            .env("GIT_CONFIG_GLOBAL", "NUL");
+    }
+    #[cfg(unix)]
+    cmd.env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "--verify", "HEAD"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -160,23 +186,58 @@ pub fn workspace_git_head(workspace: &Path) -> Option<String> {
     normalize_git_sha(&String::from_utf8_lossy(&output.stdout))
 }
 
+fn trusted_git() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let candidates = [
+        ("ProgramW6432", "Git/cmd/git.exe"),
+        ("ProgramFiles", "Git/cmd/git.exe"),
+        ("ProgramFiles(x86)", "Git/cmd/git.exe"),
+        ("LOCALAPPDATA", "Programs/Git/cmd/git.exe"),
+    ]
+    .into_iter()
+    .filter_map(|(key, suffix)| {
+        let dir = std::path::PathBuf::from(std::env::var_os(key)?);
+        dir.is_absolute().then(|| dir.join(suffix))
+    });
+    #[cfg(unix)]
+    let candidates = [
+        "/usr/bin/git",
+        "/opt/homebrew/bin/git",
+        "/usr/local/bin/git",
+        "/bin/git",
+    ]
+    .into_iter()
+    .map(std::path::PathBuf::from);
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
 fn read_git_head_fast(workspace: &Path) -> Option<String> {
     let git_dir = workspace.join(".git");
-    let head_raw = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let read = |name: &str, max| -> Option<String> {
+        let bytes =
+            crate::files::workspace::read_scoped(workspace, &git_dir.join(name), max).ok()?;
+        String::from_utf8(bytes).ok()
+    };
+    let head_raw = read("HEAD", 4096)?;
     let trimmed = head_raw.trim();
     if let Some(sha) = normalize_git_sha(trimmed) {
         return Some(sha);
     }
     let rel_ref = trimmed.strip_prefix("ref:")?.trim();
-    if rel_ref.contains("..") || rel_ref.starts_with('/') || rel_ref.starts_with('\\') {
+    if !rel_ref.starts_with("refs/")
+        || rel_ref.contains([':', '\\'])
+        || rel_ref
+            .split('/')
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
         return None;
     }
-    if let Ok(ref_val) = std::fs::read_to_string(git_dir.join(rel_ref))
+    if let Some(ref_val) = read(rel_ref, 4096)
         && let Some(sha) = normalize_git_sha(&ref_val)
     {
         return Some(sha);
     }
-    if let Ok(packed) = std::fs::read_to_string(git_dir.join("packed-refs")) {
+    if let Some(packed) = read("packed-refs", 4 * 1024 * 1024) {
         for line in packed.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
@@ -221,6 +282,9 @@ pub(crate) async fn record_parsed_findings(
              VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
              ON CONFLICT(task_id, finding_code) DO UPDATE SET
                  severity=excluded.severity,
+                 status='open',
+                 resolution_note=NULL,
+                 resolved_commit=NULL,
                  location=CASE WHEN excluded.location <> '' THEN excluded.location ELSE review_findings.location END,
                  summary=excluded.summary,
                  round=excluded.round,
@@ -258,12 +322,16 @@ pub(crate) async fn apply_resolutions_in_tx(
         nonempty(&res.note, 2000, "finding resolution")?;
         let rows = sqlx::query(
             "UPDATE review_findings
-             SET status = ?, resolution_note = ?, resolved_commit = COALESCE(?, resolved_commit), updated_at = ?
+             SET status = ?, resolution_note = ?, resolved_commit = ?, updated_at = ?
              WHERE task_id = ? AND finding_code = ?",
         )
         .bind(&res.status)
         .bind(&res.note)
-        .bind(commit_sha)
+        .bind(if res.status == "open" {
+            None
+        } else {
+            commit_sha
+        })
         .bind(ts)
         .bind(task_id)
         .bind(&res.code)
@@ -279,24 +347,39 @@ pub(crate) async fn open_blocking_findings(
     db: &mut SqliteConnection,
     task_id: &str,
 ) -> Result<Vec<ReviewFinding>> {
-    Ok(sqlx::query_as(
-        "SELECT * FROM review_findings
-         WHERE task_id = ? AND severity = 'blocking' AND status = 'open'
-         ORDER BY finding_code ASC",
-    )
-    .bind(task_id)
-    .fetch_all(&mut *db)
-    .await?)
+    Ok(task_findings(db, task_id)
+        .await?
+        .into_iter()
+        .filter(|finding| finding.severity == "blocking" && finding.status == "open")
+        .collect())
+}
+
+pub(super) async fn task_findings(
+    db: &mut SqliteConnection,
+    task_id: &str,
+) -> Result<Vec<ReviewFinding>> {
+    let mut findings: Vec<ReviewFinding> =
+        sqlx::query_as("SELECT * FROM review_findings WHERE task_id = ? ORDER BY finding_code ASC")
+            .bind(task_id)
+            .fetch_all(db)
+            .await?;
+    // Older versions inferred a disposition from arbitrary prose. Require an explicit
+    // disposition when reading those receipts as well as when processing new notes.
+    for finding in &mut findings {
+        if finding.status != "open"
+            && finding.resolution_note.as_deref().and_then(disposition)
+                != Some(finding.status.as_str())
+        {
+            finding.status = "open".into();
+            finding.resolved_commit = None;
+        }
+    }
+    Ok(findings)
 }
 
 impl Store {
     pub async fn review_findings(&self, task_id: &str) -> Result<Vec<ReviewFinding>> {
-        Ok(sqlx::query_as(
-            "SELECT * FROM review_findings WHERE task_id = ? ORDER BY finding_code ASC",
-        )
-        .bind(task_id)
-        .fetch_all(&self.pool)
-        .await?)
+        task_findings(&mut *self.pool.acquire().await?, task_id).await
     }
 }
 
@@ -315,12 +398,32 @@ mod tests {
         assert_eq!(findings[0].severity, "blocking");
         assert_eq!(findings[0].location, "backend/src/http.rs:95");
 
-        let fix = "处理：F-01 已改用 subtle::ConstantTimeEq 并补充单测\n处理：F-02 延期至下个清理 PR";
+        let fix = "处理：F-01 已修复，已改用 subtle::ConstantTimeEq 并补充单测\n处理：F-02 延期：下个清理 PR 跟进";
         let res = parse_resolutions_from_text(fix);
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].code, "F-01");
         assert_eq!(res[0].status, "resolved");
         assert_eq!(res[1].code, "F-02");
         assert_eq!(res[1].status, "deferred");
+        for note in [
+            "尚未修复",
+            "仍可复现",
+            "not a false positive",
+            "deferred?",
+            "resolved",
+            "unrelated prose",
+        ] {
+            assert_eq!(
+                parse_resolutions_from_text(&format!("处理：F-01 {note}"))[0].status,
+                "open"
+            );
+        }
+        assert_eq!(
+            parse_resolutions_from_text(
+                "Resolution: F-01 false_positive: unreachable in this version"
+            )[0]
+            .status,
+            "false_positive"
+        );
     }
 }

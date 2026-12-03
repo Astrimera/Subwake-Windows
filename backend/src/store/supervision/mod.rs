@@ -103,7 +103,7 @@ pub(super) async fn report(
     )
     .await?;
     let source = super::require_chat(db, &task.source_chat_id).await?;
-    if !Tier::of(&source).supervises() {
+    if !Tier::of(&source).supervises() && task.supervisor_run_id.is_none() {
         // Work saved by earlier releases can have a worker as its task source.
         delivery::show_only(db, &source.id, seq, report_text).await?;
     } else if !source.archived

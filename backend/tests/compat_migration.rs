@@ -2,7 +2,7 @@ mod support;
 
 use anyhow::Result;
 use serde_json::json;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use support::{Backend, array};
 
 #[tokio::test]
@@ -11,11 +11,14 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("data");
     std::fs::create_dir_all(&root)?;
-    let path = root.join("subwake.sqlite3");
+    let path = root.join("codey.sqlite3");
     let options = SqliteConnectOptions::new()
         .filename(&path)
-        .create_if_missing(true);
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .pragma("wal_autocheckpoint", "0");
     let pool = SqlitePoolOptions::new()
+        .max_connections(1)
         .connect_with(options.clone())
         .await?;
     sqlx::raw_sql(include_str!("../src/store/schema.sql"))
@@ -40,16 +43,18 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
         INSERT INTO approvals(id,call_id,run_id,detail,state,created_at)
             VALUES('approval-old','call-old','run-old','{\"kind\":\"permission\"}','pending',11);
     ").execute(&pool).await?;
-    pool.close().await;
-
+    // Keep a connection open so the committed v2 records are still in the legacy WAL.
+    assert!(std::fs::metadata(root.join("codey.sqlite3-wal"))?.len() > 32);
     let backend = Backend::start(&root, &temp.path().join("codex-excluded")).await?;
+    pool.close().await;
+    assert!(!root.join("subwake.sqlite3").exists());
     let capabilities = backend.get("/capabilities").await?;
-    assert_eq!(capabilities["schema_version"], 13);
+    assert_eq!(capabilities["schema_version"], 14);
     assert_eq!(capabilities["api_version"], 1);
     assert_eq!(
         backend.get("/permissions").await?,
         json!({
-            "permissions":{"write":"ask","shell":"allow","mcp":"ask"},"revision":0
+            "permissions":{"write":"ask","shell":"allow","mcp":"ask"},"revision":0,"full_access":false
         })
     );
     assert!(
@@ -88,7 +93,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(version, 13);
+    assert_eq!(version, 14);
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await?;
@@ -103,7 +108,7 @@ async fn upgrades_v9_without_losing_bound_responsibilities_notes_or_runs() -> Re
     let root = temp.path().join("data");
     tokio::fs::create_dir(&root).await?;
     let options = SqliteConnectOptions::new()
-        .filename(root.join("subwake.sqlite3"))
+        .filename(root.join("codey.sqlite3"))
         .create_if_missing(true)
         .foreign_keys(true);
     let pool = SqlitePoolOptions::new()
@@ -142,6 +147,7 @@ async fn upgrades_v9_without_losing_bound_responsibilities_notes_or_runs() -> Re
     pool.close().await;
 
     let backend = Backend::start(&root, &temp.path().join("excluded")).await?;
+    assert_eq!(backend.get("/projects").await?["projects"][0]["id"], "p");
     let list = backend.get("/responsibilities").await?;
     let work = &list["items"][0];
     assert_eq!(work["id"], "w");

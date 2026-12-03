@@ -1,6 +1,8 @@
 pub mod capabilities;
 mod chat;
+pub(crate) mod connection_probe;
 pub mod chatgpt;
+pub(crate) mod chatgpt_affinity;
 mod model_config;
 pub mod preferences;
 pub mod registry;
@@ -65,6 +67,11 @@ pub struct Reply {
 pub struct Prompt<'a> {
     pub effort: Option<&'a str>,
     pub service_tier: Option<&'a str>,
+    /// Stable routing key for provider prompt caches, such as the chat ID.
+    pub cache_key: Option<&'a str>,
+    /// Turn-scoped identifier (run ID) for ChatGPT sticky-routing state
+    /// (`x-codex-turn-state`). Never reuse across distinct turns.
+    pub turn_id: Option<&'a str>,
     pub instructions: &'a str,
     pub history: &'a [Item],
     pub files: &'a HashMap<String, ContextFile>,
@@ -123,6 +130,7 @@ where
         &binding,
         prompt.effort,
         prompt.service_tier,
+        prompt.cache_key,
         prompt.instructions,
         prompt.history,
         prompt.files,
@@ -146,6 +154,13 @@ where
                     )
                 })?;
                 call = chatgpt::apply_chatgpt_headers(call, access, true);
+                call = chatgpt_affinity::apply_headers(
+                    call,
+                    &endpoint,
+                    access,
+                    prompt.cache_key,
+                    prompt.turn_id,
+                );
             } else if let Some(key) = &selected.secret {
                 call = call.bearer_auth(key);
             }
@@ -153,11 +168,20 @@ where
             let failure = match call.send().await {
                 Ok(response) if response.status().is_success() => {
                     if is_chatgpt
-                        && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
+                        && let Some(access) = active_chatgpt.as_ref()
                     {
-                        store
-                            .record_chatgpt_header_quota(&access.row_id, response.headers())
-                            .await;
+                        chatgpt_affinity::observe_response(
+                            &endpoint,
+                            access,
+                            prompt.cache_key,
+                            prompt.turn_id,
+                            response.headers(),
+                        );
+                        if let Some(store) = store {
+                            store
+                                .record_chatgpt_header_quota(&access.row_id, response.headers())
+                                .await;
+                        }
                     }
                     let mut delivered_text = false;
                     let result = read_reply(response, wire, is_chatgpt, &binding, &mut |delta| {
@@ -257,6 +281,9 @@ where
     .map_err(|_| Fault::upstream("model request exceeded its total time limit"))?
 }
 
+const DELTA_FLUSH_BYTES: usize = 64;
+const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(75);
+
 async fn read_reply<F, Fut>(
     response: reqwest::Response,
     wire: Wire,
@@ -283,7 +310,25 @@ where
         let mut done = false;
         let mut pending = String::new();
         let mut received = 0usize;
-        while let Some(frame) = frames.next().await {
+        let mut last_flush = tokio::time::Instant::now();
+        loop {
+            let frame = if pending.is_empty() {
+                frames.next().await
+            } else {
+                let deadline = last_flush + DELTA_FLUSH_INTERVAL;
+                tokio::select! {
+                    biased;
+                    frame = frames.next() => frame,
+                    _ = tokio::time::sleep_until(deadline) => {
+                        text(std::mem::take(&mut pending)).await?;
+                        last_flush = tokio::time::Instant::now();
+                        continue;
+                    }
+                }
+            };
+            let Some(frame) = frame else {
+                break;
+            };
             let next = match frame? {
                 stream::Frame::Done => {
                     done = true;
@@ -300,9 +345,18 @@ where
                     return Err(Fault::upstream("model output is too large"));
                 }
                 pending.push_str(&delta);
-                if pending.len() >= 256 || received == delta.len() {
+                if received == delta.len()
+                    || pending.len() >= DELTA_FLUSH_BYTES
+                    || last_flush.elapsed() >= DELTA_FLUSH_INTERVAL
+                {
                     text(std::mem::take(&mut pending)).await?;
+                    last_flush = tokio::time::Instant::now();
                 }
+            } else if !pending.is_empty() {
+                // Flush trailing text immediately when transitioning to non-text SSE frames
+                // (e.g., output_text.done or tool-call argument deltas).
+                text(std::mem::take(&mut pending)).await?;
+                last_flush = tokio::time::Instant::now();
             }
             if wire == Wire::Responses && responses.done() {
                 break;

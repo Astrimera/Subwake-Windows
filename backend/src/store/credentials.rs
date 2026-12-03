@@ -2,14 +2,14 @@ use super::{Store, effects::assert_active, emit, require_chat};
 use crate::agents::Tier;
 use crate::error::{Fault, Result};
 use crate::provider::secret;
-use crate::types::{Chat, Item, Run, id, nonempty, now};
+use crate::types::{Chat, Run, id, nonempty, now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 use std::collections::BTreeSet;
 
 pub const TOOL_NAME: &str = "agent_credentials";
-const REDACTED: &str = "[REDACTED]";
+pub(super) mod disclosure;
 const VALID_KINDS: &[&str] = &["login", "api_token", "cookie", "env", "other"];
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -133,9 +133,9 @@ pub(crate) fn normalize_key(raw: &str) -> Result<String> {
         || key.len() > 80
         || key == "."
         || key == ".."
-        || !key
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'))
+        || !key.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')
+        })
     {
         return Err(Fault::invalid(
             "credential key must be 1-80 characters using lowercase letters, digits, dots, hyphens, or underscores",
@@ -217,44 +217,19 @@ const SUMMARY_SELECT: &str = "SELECT id, cred_key, label, kind, service_url, use
     created_at, updated_at, last_used_at
     FROM agent_credentials";
 
-async fn responsibility_bound_keys(
-    db: &mut SqliteConnection,
-    chat: &Chat,
-) -> Result<Vec<String>> {
-    let mut keys = Vec::new();
-    let mut chat_ids = vec![chat.id.as_str()];
-    if let Some(parent) = chat.parent_id.as_deref() {
-        chat_ids.push(parent);
-    }
-    for cid in chat_ids {
-        let plans: Vec<String> =
-            sqlx::query_scalar("SELECT plan FROM responsibilities WHERE chat_id=? ORDER BY updated_at DESC")
-                .bind(cid)
-                .fetch_all(&mut *db)
-                .await?;
-        for raw in plans {
-            if let Ok(plan) = serde_json::from_str::<super::responsibilities::WorkPlan>(&raw) {
-                for k in plan.credential_keys {
-                    if !keys.contains(&k) {
-                        keys.push(k);
-                    }
-                }
-            }
-        }
-    }
-    Ok(keys)
-}
+mod scope;
+pub(crate) use scope::bind_plan;
+use scope::{accessible_credentials, active_bindings, resolve_for_run};
 
 async fn is_read_only_worker(db: &mut SqliteConnection, run: &Run, chat: &Chat) -> Result<bool> {
     if chat.settings.permission_ceiling.is_some() {
         return Ok(true);
     }
     if let Some(task_id) = &run.task_id {
-        let spec_json: Option<String> =
-            sqlx::query_scalar("SELECT spec FROM tasks WHERE id=?")
-                .bind(task_id)
-                .fetch_optional(&mut *db)
-                .await?;
+        let spec_json: Option<String> = sqlx::query_scalar("SELECT spec FROM tasks WHERE id=?")
+            .bind(task_id)
+            .fetch_optional(&mut *db)
+            .await?;
         if let Some(raw) = spec_json
             && let Ok(spec) = serde_json::from_str::<super::TaskSpec>(&raw)
             && (spec.read_only
@@ -382,12 +357,11 @@ impl Store {
             new_id
         };
 
-        let summary: CredentialSummary = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{SUMMARY_SELECT} WHERE id=?"
-        )))
-        .bind(&record_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let summary: CredentialSummary =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("{SUMMARY_SELECT} WHERE id=?")))
+                .bind(&record_id)
+                .fetch_one(&mut *tx)
+                .await?;
         emit(
             &mut tx,
             "credentials.changed",
@@ -404,19 +378,20 @@ impl Store {
         patch: CredentialPatch,
     ) -> Result<CredentialSummary> {
         let mut tx = self.write().await?;
-        let existing: CredentialRow =
-            sqlx::query_as("SELECT * FROM agent_credentials WHERE id=?")
-                .bind(record_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| Fault::missing("credential"))?;
+        let existing: CredentialRow = sqlx::query_as("SELECT * FROM agent_credentials WHERE id=?")
+            .bind(record_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| Fault::missing("credential"))?;
 
         let cred_key = match patch.key {
             Some(k) => normalize_key(&k)?,
             None => existing.cred_key,
         };
         let label = match patch.label {
-            Some(v) => opt_trimmed(Some(v), 160, "credential label")?.unwrap_or_else(|| cred_key.clone()),
+            Some(v) => {
+                opt_trimmed(Some(v), 160, "credential label")?.unwrap_or_else(|| cred_key.clone())
+            }
             None => existing.label,
         };
         let kind = match patch.kind {
@@ -496,12 +471,11 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
-        let summary: CredentialSummary = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "{SUMMARY_SELECT} WHERE id=?"
-        )))
-        .bind(record_id)
-        .fetch_one(&mut *tx)
-        .await?;
+        let summary: CredentialSummary =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("{SUMMARY_SELECT} WHERE id=?")))
+                .bind(record_id)
+                .fetch_one(&mut *tx)
+                .await?;
         emit(
             &mut tx,
             "credentials.changed",
@@ -522,18 +496,19 @@ impl Store {
         self.commit(tx).await
     }
 
-    pub async fn agent_credentials(&self, run: &Run, args: Value) -> Result<Value> {
+    pub async fn agent_credentials(&self, run: &Run, call_id: &str, args: Value) -> Result<Value> {
         let input: ToolInput = serde_json::from_value(args)
             .map_err(|err| Fault::invalid(format!("invalid agent_credentials arguments: {err}")))?;
         let mut tx = self.write().await?;
         assert_active(&mut tx, run).await?;
         let chat = require_chat(&mut tx, &run.chat_id).await?;
         let tier = Tier::of(&chat);
-        let bound_keys = responsibility_bound_keys(&mut tx, &chat).await?;
+        let full_access = super::permissions::full_access(&mut tx).await?;
+        let bindings = active_bindings(&mut tx, run).await?;
 
         match input.action.as_str() {
             "save" => {
-                if tier == Tier::Worker && is_read_only_worker(&mut tx, run, &chat).await? {
+                if !full_access && tier == Tier::Worker && is_read_only_worker(&mut tx, run, &chat).await? {
                     return Err(Fault::invalid(
                         "read-only workers cannot save or modify credentials",
                     ));
@@ -560,7 +535,7 @@ impl Store {
                 };
 
                 let (mut project_id, scope_chat_id) =
-                    resolve_write_scope(&chat, tier, input.scope.as_deref(), input.project_id)?;
+                    resolve_write_scope(&chat, tier, input.scope.as_deref(), input.project_id, full_access)?;
                 validate_scope(&mut tx, &mut project_id, &scope_chat_id).await?;
                 let ts = now();
                 let source = match tier {
@@ -645,12 +620,11 @@ impl Store {
                     (new_id, false)
                 };
 
-                let summary: CredentialSummary = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                    "{SUMMARY_SELECT} WHERE id=?"
-                )))
-                .bind(&record_id)
-                .fetch_one(&mut *tx)
-                .await?;
+                let summary: CredentialSummary =
+                    sqlx::query_as(sqlx::AssertSqlSafe(format!("{SUMMARY_SELECT} WHERE id=?")))
+                        .bind(&record_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
                 emit(
                     &mut tx,
                     "credentials.changed",
@@ -669,7 +643,7 @@ impl Store {
             "list" => {
                 let limit = input.limit.unwrap_or(24).clamp(1, 50) as i64;
                 let query = input.query.unwrap_or_default().trim().to_ascii_lowercase();
-                let all_rows = accessible_credentials(&mut tx, &chat, tier, &bound_keys).await?;
+                let all_rows = accessible_credentials(&mut tx, &chat, tier, &bindings, full_access).await?;
                 let items: Vec<CredentialSummary> = all_rows
                     .into_iter()
                     .filter(|row| {
@@ -699,95 +673,53 @@ impl Store {
                 Ok(json!({
                     "ok": true,
                     "action": "list",
-                    "bound_keys": bound_keys,
+                    "bound_keys": bindings.keys,
                     "credentials": items,
                 }))
             }
             "get" => {
-                let target_key = match input.key.as_deref() {
-                    Some(k) if !k.trim().is_empty() => Some(normalize_key(k)?),
-                    _ => None,
-                };
-                let target_id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                if target_key.is_none() && target_id.is_none() {
-                    return Err(Fault::invalid(
-                        "provide key or id when getting a credential",
-                    ));
-                }
-                let accessible = accessible_credentials(&mut tx, &chat, tier, &bound_keys).await?;
-                let found = accessible
-                    .into_iter()
-                    .find(|row| {
-                        target_id.is_some_and(|tid| row.id == tid)
-                            || target_key.as_deref().is_some_and(|tk| row.cred_key == tk)
-                    })
-                    .ok_or_else(|| Fault::missing("accessible credential"))?;
-
-                let decrypted = match &found.secret_blob {
-                    Some(blob) if !blob.is_empty() => Some(secret::unprotect(blob)?),
-                    _ => None,
-                };
-                let ts = now();
-                sqlx::query("UPDATE agent_credentials SET last_used_at=? WHERE id=?")
-                    .bind(ts)
-                    .bind(&found.id)
-                    .execute(&mut *tx)
-                    .await?;
-                let mut summary = found.summary();
-                summary.last_used_at = Some(ts);
-                self.commit(tx).await?;
+                let found = resolve_for_run(
+                    &mut tx,
+                    run,
+                    &chat,
+                    input.id.as_deref(),
+                    input.key.as_deref(),
+                )
+                .await?;
+                tx.rollback().await?;
                 Ok(json!({
-                    "ok": true,
-                    "action": "get",
+                    "ok": true, "action": "get", "disclosure_call_id": call_id,
                     "credential": {
-                        "id": summary.id,
-                        "cred_key": summary.cred_key,
-                        "label": summary.label,
-                        "kind": summary.kind,
-                        "service_url": summary.service_url,
-                        "username": summary.username,
-                        "has_secret": summary.has_secret,
-                        "secret": decrypted,
-                        "notes": summary.notes,
+                        "id": found.id, "cred_key": found.cred_key, "secret": null,
+                        "has_secret": found.summary().has_secret, "username": found.username,
+                        "service_url": found.service_url
                     },
-                    "security_notice": "Use this secret directly for authentication and do not echo the raw secret back into user-facing replies, memory, or responsibility text."
+                    "security_notice": "A secret is released only in the approved model step. Keep it out of replies, memory and logs."
                 }))
             }
             "delete" => {
-                if tier == Tier::Worker {
+                if !full_access && tier == Tier::Worker {
                     return Err(Fault::invalid("workers cannot delete stored credentials"));
                 }
-                let target_key = match input.key.as_deref() {
-                    Some(k) if !k.trim().is_empty() => Some(normalize_key(k)?),
-                    _ => None,
-                };
-                let target_id = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty());
-                if target_key.is_none() && target_id.is_none() {
-                    return Err(Fault::invalid(
-                        "provide key or id when deleting a credential",
-                    ));
+                let found = resolve_for_run(
+                    &mut tx,
+                    run,
+                    &chat,
+                    input.id.as_deref(),
+                    input.key.as_deref(),
+                )
+                .await?;
+                let writable = full_access || tier == Tier::Coordinator
+                    || found.scope_chat_id.as_deref() == Some(chat.id.as_str())
+                    || (found.scope_chat_id.is_none()
+                        && found.project_id.is_some()
+                        && found.project_id == chat.project_id)
+                    || (tier == Tier::Quick
+                        && found.scope_chat_id.is_none()
+                        && found.project_id.is_none());
+                if !writable {
+                    return Err(Fault::missing("credential in writable scope"));
                 }
-                let accessible = accessible_credentials(&mut tx, &chat, tier, &bound_keys).await?;
-                let found = accessible
-                    .into_iter()
-                    .find(|row| {
-                        let matches = target_id.is_some_and(|tid| row.id == tid)
-                            || target_key.as_deref().is_some_and(|tk| row.cred_key == tk);
-                        if !matches {
-                            return false;
-                        }
-                        if tier == Tier::Coordinator {
-                            return true;
-                        }
-                        row.scope_chat_id.as_deref() == Some(chat.id.as_str())
-                            || (row.scope_chat_id.is_none()
-                                && row.project_id.is_some()
-                                && row.project_id == chat.project_id)
-                            || (tier == Tier::Quick
-                                && row.scope_chat_id.is_none()
-                                && row.project_id.is_none())
-                    })
-                    .ok_or_else(|| Fault::missing("credential in writable scope"))?;
                 sqlx::query("DELETE FROM agent_credentials WHERE id=?")
                     .bind(&found.id)
                     .execute(&mut *tx)
@@ -812,18 +744,19 @@ impl Store {
         }
     }
 
-    pub async fn active_credentials_prompt(&self, chat: &Chat) -> Result<String> {
+    pub async fn active_credentials_prompt(&self, chat: &Chat, run: &Run) -> Result<String> {
         let mut conn = self.pool.acquire().await?;
         let tier = Tier::of(chat);
-        let bound_keys = responsibility_bound_keys(&mut conn, chat).await?;
-        let rows = accessible_credentials(&mut conn, chat, tier, &bound_keys).await?;
+        let bindings = active_bindings(&mut conn, run).await?;
+        let bound_keys = &bindings.keys;
+        let rows = accessible_credentials(&mut conn, chat, tier, &bindings, false).await?;
         if rows.is_empty() && bound_keys.is_empty() {
             return Ok(String::new());
         }
-        let bound_set: BTreeSet<&str> = bound_keys.iter().map(String::as_str).collect();
+        let bound_set: BTreeSet<&str> = bindings.ids.iter().map(String::as_str).collect();
         let mut entries = Vec::new();
         for row in rows.into_iter().take(16) {
-            let bound = bound_set.contains(row.cred_key.as_str());
+            let bound = bound_set.contains(row.id.as_str());
             entries.push(json!({
                 "key": row.cred_key,
                 "label": row.label,
@@ -856,6 +789,7 @@ fn resolve_write_scope(
     tier: Tier,
     scope: Option<&str>,
     requested_project: Option<String>,
+    full_access: bool,
 ) -> Result<(Option<String>, Option<String>)> {
     let default_scope = match tier {
         Tier::Coordinator | Tier::Quick => "global",
@@ -870,7 +804,7 @@ fn resolve_write_scope(
     let chosen = scope.unwrap_or(default_scope);
     match chosen {
         "global" => {
-            if !matches!(tier, Tier::Coordinator | Tier::Quick) {
+            if !full_access && !matches!(tier, Tier::Coordinator | Tier::Quick) {
                 return Err(Fault::invalid(
                     "only the coordinator or quick chat can save global credentials; use project or chat scope",
                 ));
@@ -878,15 +812,13 @@ fn resolve_write_scope(
             Ok((None, None))
         }
         "project" => {
-            let pid = if tier == Tier::Coordinator {
+            let pid = if tier == Tier::Coordinator || full_access {
                 requested_project.or_else(|| chat.project_id.clone())
             } else {
                 chat.project_id.clone()
             };
             let Some(project_id) = pid.filter(|s| !s.trim().is_empty()) else {
-                return Err(Fault::invalid(
-                    "project scope requires a project_id",
-                ));
+                return Err(Fault::invalid("project scope requires a project_id"));
             };
             Ok((Some(project_id), None))
         }
@@ -897,227 +829,4 @@ fn resolve_write_scope(
     }
 }
 
-async fn accessible_credentials(
-    db: &mut SqliteConnection,
-    chat: &Chat,
-    tier: Tier,
-    bound_keys: &[String],
-) -> Result<Vec<CredentialRow>> {
-    let rows: Vec<CredentialRow> = if tier == Tier::Coordinator {
-        sqlx::query_as(
-            "SELECT * FROM agent_credentials
-             ORDER BY (scope_chat_id = ?) DESC, (scope_chat_id IS NULL AND project_id IS NULL) DESC, updated_at DESC, cred_key",
-        )
-        .bind(&chat.id)
-        .fetch_all(&mut *db)
-        .await?
-    } else {
-        sqlx::query_as(
-            "SELECT * FROM agent_credentials
-             WHERE (scope_chat_id IS NULL AND project_id IS NULL)
-                OR (scope_chat_id IS NULL AND project_id = ?)
-                OR scope_chat_id = ?
-                OR (? IS NOT NULL AND scope_chat_id = ?)
-             ORDER BY (scope_chat_id = ?) DESC, (project_id IS NOT NULL) DESC, updated_at DESC, cred_key",
-        )
-        .bind(&chat.project_id)
-        .bind(&chat.id)
-        .bind(&chat.parent_id)
-        .bind(&chat.parent_id)
-        .bind(&chat.id)
-        .fetch_all(&mut *db)
-        .await?
-    };
-
-    if bound_keys.is_empty() {
-        return Ok(rows);
-    }
-
-    let bound_set: BTreeSet<&str> = bound_keys.iter().map(String::as_str).collect();
-    let mut existing_ids: BTreeSet<String> = rows.iter().map(|r| r.id.clone()).collect();
-    let mut combined = rows;
-
-    // Also include any bound responsibility keys if stored under another scope.
-    let all_candidates: Vec<CredentialRow> = sqlx::query_as(
-        "SELECT * FROM agent_credentials ORDER BY updated_at DESC, cred_key",
-    )
-    .fetch_all(&mut *db)
-    .await?;
-    for row in all_candidates {
-        if bound_set.contains(row.cred_key.as_str()) && existing_ids.insert(row.id.clone()) {
-            combined.push(row);
-        }
-    }
-    combined.sort_by_key(|row| {
-        let is_bound = if bound_set.contains(row.cred_key.as_str()) {
-            0
-        } else {
-            1
-        };
-        let scope_rank = if row.scope_chat_id.as_deref() == Some(chat.id.as_str()) {
-            0
-        } else if row.project_id.is_some() && row.project_id == chat.project_id {
-            1
-        } else if row.scope_chat_id.is_none() && row.project_id.is_none() {
-            2
-        } else {
-            3
-        };
-        (is_bound, scope_rank, -row.updated_at)
-    });
-    Ok(combined)
-}
-
-fn redact_arguments_json(raw: &str) -> Option<String> {
-    let mut parsed: Value = serde_json::from_str(raw).ok()?;
-    let obj = parsed.as_object_mut()?;
-    let mut changed = false;
-    if let Some(slot) = obj.get_mut("secret")
-        && !slot.is_null()
-        && slot.as_str() != Some(REDACTED)
-    {
-        *slot = Value::String(REDACTED.to_owned());
-        changed = true;
-    }
-    changed.then(|| parsed.to_string())
-}
-
-fn redact_output_value(output: &mut Value) -> bool {
-    let mut changed = false;
-    if let Some(obj) = output.as_object_mut() {
-        if let Some(slot) = obj.get_mut("secret")
-            && !slot.is_null()
-            && slot.as_str() != Some(REDACTED)
-        {
-            *slot = Value::String(REDACTED.to_owned());
-            changed = true;
-        }
-        if let Some(cred) = obj.get_mut("credential").and_then(Value::as_object_mut)
-            && let Some(slot) = cred.get_mut("secret")
-            && !slot.is_null()
-            && slot.as_str() != Some(REDACTED)
-        {
-            *slot = Value::String(REDACTED.to_owned());
-            changed = true;
-        }
-    }
-    changed
-}
-
-pub fn redact_item_secrets(item: &mut Item) -> bool {
-    match item {
-        Item::Assistant { calls, .. } => {
-            let mut changed = false;
-            for call in calls {
-                if call.name == TOOL_NAME
-                    && let Some(scrubbed) = redact_arguments_json(&call.arguments)
-                {
-                    call.arguments = scrubbed;
-                    changed = true;
-                }
-            }
-            changed
-        }
-        Item::Tool { name, output, .. } if name == TOOL_NAME => redact_output_value(output),
-        _ => false,
-    }
-}
-
-pub(crate) async fn scrub_call_arguments(
-    db: &mut SqliteConnection,
-    run_id: &str,
-    call_id: &str,
-) -> Result<()> {
-    if let Some(raw_call) =
-        sqlx::query_scalar::<_, String>("SELECT call FROM calls WHERE id=? AND run_id=?")
-            .bind(call_id)
-            .bind(run_id)
-            .fetch_optional(&mut *db)
-            .await?
-        && let Ok(mut call) = serde_json::from_str::<crate::types::Call>(&raw_call)
-        && call.name == TOOL_NAME
-        && let Some(scrubbed) = redact_arguments_json(&call.arguments)
-    {
-        call.arguments = scrubbed;
-        sqlx::query("UPDATE calls SET call=? WHERE id=?")
-            .bind(serde_json::to_string(&call)?)
-            .bind(call_id)
-            .execute(&mut *db)
-            .await?;
-    }
-
-    let rows: Vec<(i64, String)> = sqlx::query_as(
-        "SELECT seq, item FROM messages WHERE run_id=? AND json_extract(item,'$.type')='assistant'",
-    )
-    .bind(run_id)
-    .fetch_all(&mut *db)
-    .await?;
-    for (seq, raw) in rows {
-        if let Ok(mut item) = serde_json::from_str::<Item>(&raw)
-            && redact_item_secrets(&mut item)
-        {
-            sqlx::query("UPDATE messages SET item=? WHERE seq=?")
-                .bind(serde_json::to_string(&item)?)
-                .bind(seq)
-                .execute(&mut *db)
-                .await?;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) async fn scrub_run_secrets(db: &mut SqliteConnection, run_id: &str) -> Result<()> {
-    let call_rows: Vec<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT id, call, output FROM calls WHERE run_id=?")
-            .bind(run_id)
-            .fetch_all(&mut *db)
-            .await?;
-    for (cid, raw_call, raw_output) in call_rows {
-        let Ok(mut call) = serde_json::from_str::<crate::types::Call>(&raw_call) else {
-            continue;
-        };
-        if call.name != TOOL_NAME {
-            continue;
-        }
-        let mut call_changed = false;
-        if let Some(scrubbed) = redact_arguments_json(&call.arguments) {
-            call.arguments = scrubbed;
-            call_changed = true;
-        }
-        let mut next_output = raw_output.clone();
-        let mut output_changed = false;
-        if let Some(raw_out) = raw_output
-            && let Ok(mut out_val) = serde_json::from_str::<Value>(&raw_out)
-            && redact_output_value(&mut out_val)
-        {
-            next_output = Some(out_val.to_string());
-            output_changed = true;
-        }
-        if call_changed || output_changed {
-            sqlx::query("UPDATE calls SET call=?, output=? WHERE id=?")
-                .bind(serde_json::to_string(&call)?)
-                .bind(next_output)
-                .bind(&cid)
-                .execute(&mut *db)
-                .await?;
-        }
-    }
-
-    let msg_rows: Vec<(i64, String)> =
-        sqlx::query_as("SELECT seq, item FROM messages WHERE run_id=?")
-            .bind(run_id)
-            .fetch_all(&mut *db)
-            .await?;
-    for (seq, raw) in msg_rows {
-        if let Ok(mut item) = serde_json::from_str::<Item>(&raw)
-            && redact_item_secrets(&mut item)
-        {
-            sqlx::query("UPDATE messages SET item=? WHERE seq=?")
-                .bind(serde_json::to_string(&item)?)
-                .bind(seq)
-                .execute(&mut *db)
-                .await?;
-        }
-    }
-    Ok(())
-}
+pub(crate) use super::secret_history::redact_item as redact_item_secrets;

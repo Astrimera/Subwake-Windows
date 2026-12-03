@@ -9,6 +9,42 @@ const WORKER_REPLY: &str = "Read the fixture from the registered workspace.";
 const DONE: &str = "Verified the empty workspace through a worker.";
 
 #[tokio::test]
+async fn older_model_selected_project_needs_consent_before_workspace_access() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let project_path = temp.path().join("workspace");
+    tokio::fs::create_dir(&data).await?;
+    tokio::fs::create_dir(&project_path).await?;
+    tokio::fs::write(project_path.join("AGENTS.md"), "fixture instructions").await?;
+    let project_path = dunce::canonicalize(project_path)?;
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(data.join("subwake.sqlite3"))
+        .create_if_missing(true);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new().connect_with(options).await?;
+    sqlx::raw_sql(include_str!("../src/store/schema.sql")).execute(&pool).await?;
+    sqlx::query("INSERT INTO projects(id,title,root) VALUES('prior','Fixture',?)")
+        .bind(project_path.to_str().unwrap()).execute(&pool).await?;
+    sqlx::raw_sql(r#"
+        PRAGMA user_version=2;
+        INSERT INTO events(kind,run_id,data,created_at)
+        VALUES('project.saved','prior-run','{"project_id":"prior"}',1);
+    "#).execute(&pool).await?;
+    pool.close().await;
+
+    let backend = Backend::start(&data, &temp.path().join("unused")).await?;
+    assert_eq!(backend.get("/projects").await?["projects"][0]["workspace_trusted"], false);
+    let result = backend.client.get(format!("{}/projects/prior/context", backend.url))
+        .bearer_auth(&backend.token).send().await?;
+    assert_eq!(result.status(), 409);
+    let confirmed = backend.post("/projects", json!({"title":"Fixture","root":project_path})).await?;
+    assert_eq!(confirmed["id"], "prior");
+    assert_eq!(confirmed["workspace_trusted"], true);
+    assert_eq!(backend.get("/projects/prior/context").await?["instructions"][0]["text"], "fixture instructions");
+    backend.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn coordinator_finds_and_dispatches_to_registered_projects_without_chats() -> Result<()> {
     let provider = Server::start(Router::new().route(
         "/v1/chat/completions",
@@ -185,7 +221,7 @@ async fn coordinator_selects_and_registers_a_folder_then_dispatches() -> Result<
     let provider = Server::start(Router::new().route(
         "/v1/chat/completions",
         post({
-            let parent = temp.path().to_path_buf();
+            let parent = dunce::canonicalize(temp.path())?;
             let canonical = canonical.clone();
             let other = other.clone();
             let data = data.clone();
@@ -204,6 +240,7 @@ async fn coordinator_selects_and_registers_a_folder_then_dispatches() -> Result<
     ))
     .await?;
     let backend = Backend::start(&data, &temp.path().join("unused")).await?;
+    backend.patch("/permissions", json!({"write":"allow","shell":"allow","mcp":"allow"})).await?;
     backend
         .add_model(&provider.url, "fixture", "chat_completions")
         .await?;
@@ -218,6 +255,22 @@ async fn coordinator_selects_and_registers_a_folder_then_dispatches() -> Result<
             }}),
         )
         .await?;
+    for (tool, path, decision, count) in [
+        ("find_project_folders", dunce::canonicalize(temp.path())?, "approve", 0),
+        ("create_project", data.clone(), "deny", 0),
+        ("create_project", canonical.clone(), "approve", 0),
+        ("create_project", canonical.join("."), "approve", 1),
+    ] {
+        let pending = backend.poll("/approvals?pending_only=true", |reply| {
+            !array(&reply["approvals"]).is_empty()
+        }).await?;
+        let approval = &pending["approvals"][0];
+        assert_eq!(approval["detail"]["tool"], tool);
+        let field = if tool == "create_project" { "root" } else { "within" };
+        assert_eq!(approval["detail"]["arguments"][field], json!(path));
+        assert_eq!(array(&backend.get("/projects").await?["projects"]).len(), count);
+        backend.post(&format!("/approvals/{}/resolve", id(approval)), json!({"decision":decision})).await?;
+    }
     let end = backend
         .poll(&format!("/runs/{}", id(&run)), |value| {
             value["state"] == "failed" || value["state"] == "succeeded"
@@ -232,7 +285,7 @@ async fn coordinator_selects_and_registers_a_folder_then_dispatches() -> Result<
     let tasks = backend.get("/tasks?chat_id=top").await?;
     assert_eq!(tasks["tasks"][0]["spec"]["project_id"], id(project));
     assert_eq!(tasks["tasks"][0]["result_excerpt"], WORKER_REPLY);
-    assert!(array(&backend.get("/approvals?pending_only=false").await?["approvals"]).is_empty());
+    assert_eq!(array(&backend.get("/approvals?pending_only=false").await?["approvals"]).len(), 4);
     backend.stop().await?;
     Ok(())
 }
@@ -280,13 +333,14 @@ fn registration_answer(
         if text.contains("下属回报") {
             return Answer::Text("等待负责人验收。");
         }
-        return call(
-            "find-folder",
-            "find_project_folders",
-            json!({"query":"演示项目","within":parent}),
-        );
+        return call("default-search", "find_project_folders", json!({"query":"演示项目"}));
     }
     match last_tool {
+        Some(("default-search", result)) => {
+            assert_eq!(result["folders"], json!([]));
+            assert_eq!(result["searched_roots"], json!([]));
+            call("find-folder", "find_project_folders", json!({"query":"演示项目","within":parent}))
+        }
         Some(("find-folder", result)) => {
             assert_eq!(array(&result["folders"]).len(), 2, "{result}");
             assert_eq!(result["folders"][0]["path"], json!(canonical));

@@ -8,6 +8,7 @@ import {
   type WorkSkillDraft, type WorkTrigger,
 } from "../../lib/responsibilities";
 import { WORK_RECIPES, type WorkRecipe } from "../../lib/workRecipes";
+import { eligibleCredentials, resolveTypedCredentials, toggleCredential, unresolvedKeys } from "../../lib/workCredentialBindings";
 import type {
   V1AgentNotice,
   V1Approval,
@@ -27,12 +28,13 @@ const en = {
   project: "Project", pickProject: "Choose folder", noProject: "No project", trigger: "Trigger",
   manual: "Run manually", interval: "Repeat at an interval", calendar: "On selected days", github: "GitHub branch changes",
   webhook: "Inbound Webhook", httpProbe: "HTTP endpoint probe", commandProbe: "Workspace command probe",
-  webhookDesc: "Webhook description", webhookHelp: "Authenticate via X-Subwake-Signature (HMAC-SHA256) or Bearer secret. Payloads are staged in read-only untrusted files.",
+  webhookDesc: "Webhook description", webhookHelp: 'Authenticate with X-Subwake-Signature (HMAC-SHA256) or a Bearer secret. Include "subwake_delivery": {"id":"event-123","timestamp":<Unix seconds>} in the body. Use a unique ID per event and a timestamp within five minutes. For legacy bodies, identical bytes count as one event. Payloads are stored as read-only files.',
   probeUrl: "Endpoint URL", probeUrlHelp: "Zero-token fingerprint polling; wakes Coordinator only when response changes.",
   probeCommand: "Command", probeCommandHelp: "Runs in the linked project workspace; wakes Coordinator only when stdout/exit code changes.",
+  approveProbe: "Approve once", skipProbe: "Skip this check", probeDue: "Scheduled for",
   silentWhenIdle: "Stay silent when nothing important changed (no clutter in Coordinator or IM)",
   silentBadge: "Silent when idle", directTopBadge: "Direct to Coordinator", silentRun: "Silent",
-  trialRun: "30s Trial", replayRun: "Replay", rotateWebhook: "Rotate webhook secret",
+  trialRun: "Trial run", replayRun: "Replay", rotateWebhook: "Rotate webhook secret",
   limitedUntil: "Rate-limited until", coalescedEvents: "Coalesced events", followupsTitle: "Scheduled follow-ups",
   recipesTitle: "Starter recipes", recipesHide: "Hide recipes", useRecipe: "Use template",
   imChannelsTitle: "IM notification channels", imAdd: "Add channel", imTest: "Test", imDelete: "Delete",
@@ -61,7 +63,7 @@ const en = {
   sourceConversation: "Source conversation", noSourceConversation: "No conversation linked",
   completedResult: "Completed run",
   addCredential: "Add credential", editCredential: "Edit credential",
-  credBanner: "Maintained by you and the agent. Secrets are encrypted at rest with Windows DPAPI and referenced only by key inside responsibilities.",
+  credBanner: "Passwords and tokens are stored with Windows DPAPI encryption. Responsibilities reference the credentials you select.",
   credKey: "Credential key", credKeyPlaceholder: "e.g. canvas-school",
   credLabel: "Display name", credLabelPlaceholder: "e.g. University Canvas",
   credKind: "Type", credKindLogin: "Login", credKindApiToken: "API Token", credKindCookie: "Cookie", credKindEnv: "Env Var", credKindOther: "Other",
@@ -73,7 +75,9 @@ const en = {
   credEncrypted: "Secret encrypted", credNoSecret: "No secret stored",
   credLastUsed: "Last used", credRemove: "Delete", confirmDeleteCred: "Delete this credential?",
   boundCredentials: "Bound credentials (optional)",
-  boundCredentialsHint: "Select stored credentials or enter extra keys separated by commas. Only keys are saved on the task.",
+  boundCredentialsHint: "Select a global credential or one from this project. You can also enter unique keys separated by commas.",
+  unresolvedKey: "Unresolved key", missingRecord: "Unavailable credential",
+  chooseMatchingCredential: "Choose a specific stored credential for this key",
   extraCredKeysPlaceholder: "Optional extra keys, e.g. canvas-school, github-bot",
 };
 type Copy = typeof en;
@@ -85,12 +89,13 @@ const zh: Copy = {
   project: "项目", pickProject: "选择文件夹", noProject: "不关联项目", trigger: "触发方式",
   manual: "手动运行", interval: "按间隔重复", calendar: "按星期和时间", github: "GitHub 分支更新",
   webhook: "Webhook 回调触发", httpProbe: "HTTP 接口指纹探针", commandProbe: "项目命令输出探针",
-  webhookDesc: "Webhook 用途说明", webhookHelp: "通过 X-Subwake-Signature (HMAC-SHA256) 或 Bearer 密钥鉴权，载荷自动隔离为只读文件。",
+  webhookDesc: "Webhook 用途说明", webhookHelp: '使用 X-Subwake-Signature（HMAC-SHA256）或 Bearer 密钥鉴权。在正文中添加 "subwake_delivery": {"id":"event-123","timestamp":<Unix 秒>}，每个事件使用独立 ID，时间与服务端相差最多五分钟。旧格式中完全相同的正文算作同一事件。载荷隔离为只读文件。',
   probeUrl: "监测地址 (URL)", probeUrlHelp: "零 Token 轮询响应指纹，仅在内容变化时唤醒主控。",
   probeCommand: "巡检命令", probeCommandHelp: "在关联项目目录中执行轻量命令，仅在输出或退出码变化时唤醒主控。",
+  approveProbe: "批准本次", skipProbe: "跳过本次", probeDue: "计划时间",
   silentWhenIdle: "无重要变化时保持静默（不打扰主控对话、QQ 与外部通知渠道）",
   silentBadge: "无事静默", directTopBadge: "直达主控", silentRun: "静默",
-  trialRun: "30秒试跑", replayRun: "精准补跑", rotateWebhook: "轮换 Webhook 密钥",
+  trialRun: "试跑", replayRun: "精准补跑", rotateWebhook: "轮换 Webhook 密钥",
   limitedUntil: "限流暂停至", coalescedEvents: "待合并事件", followupsTitle: "动态延后复查",
   recipesTitle: "精选配方模板", recipesHide: "收起模板", useRecipe: "套用此模板",
   imChannelsTitle: "外部通知渠道 (IM)", imAdd: "添加渠道", imTest: "测试", imDelete: "删除",
@@ -119,7 +124,7 @@ const zh: Copy = {
   sourceConversation: "来源会话", noSourceConversation: "未关联会话",
   completedResult: "已完成的运行",
   addCredential: "添加凭据", editCredential: "编辑凭据",
-  credBanner: "由你与 AI 助手共同维护。密码与令牌通过 Windows DPAPI 加密落盘，长期事项仅引用凭据键名，不存明文。",
+  credBanner: "密码和令牌通过 Windows DPAPI 加密保存。长期事项引用你选定的凭据记录。",
   credKey: "凭据键名", credKeyPlaceholder: "例如 canvas-school",
   credLabel: "显示名称", credLabelPlaceholder: "例如 学校 Canvas 账号",
   credKind: "类型", credKindLogin: "账号密码", credKindApiToken: "API 令牌", credKindCookie: "Cookie", credKindEnv: "环境变量", credKindOther: "其他",
@@ -131,7 +136,9 @@ const zh: Copy = {
   credEncrypted: "密钥已加密", credNoSecret: "未保存密钥",
   credLastUsed: "最近使用", credRemove: "删除", confirmDeleteCred: "确定删除这条凭据？",
   boundCredentials: "绑定凭据（可选）",
-  boundCredentialsHint: "勾选已存凭据或输入额外键名（逗号分隔）。任务配置仅保存键名，不保存明文密码。",
+  boundCredentialsHint: "可选择全局或本项目的凭据。也可输入范围内唯一的键名，多个键名用逗号分隔。",
+  unresolvedKey: "尚未匹配的键名", missingRecord: "凭据不可用",
+  chooseMatchingCredential: "请为这个键名选择一条已存凭据",
   extraCredKeysPlaceholder: "额外键名，如 canvas-school, github-bot",
 };
 
@@ -293,6 +300,7 @@ const attentionStates = new Set(["waiting_approval", "needs_recovery", "failed"]
 
 function statusOf(item: ResponsibilityView, copy: Copy) {
   const latest = item.runs[0];
+  if (item.pending_probe_approval) return copy.pendingApproval;
   if (latest?.run_state === "waiting_approval" || latest?.run_state === "needs_recovery") return copy.waiting;
   if (latest?.run_state && liveStates.has(latest.run_state)) return copy.active;
   if (item.last_error || latest?.error || latest?.run_state === "failed") return copy.failed;
@@ -363,7 +371,7 @@ export function WorkPanel({
   } : null);
   const [busy, setBusy] = useState(false);
   const [memoryLoading, setMemoryLoading] = useState(tab === "memory");
-  const [credLoading, setCredLoading] = useState(tab === "credentials");
+  const [credLoading, setCredLoading] = useState(tab !== "memory");
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
   const requestSeq = useRef(0);
@@ -374,6 +382,9 @@ export function WorkPanel({
   const manualKeys = useRef(new Map<string, string>());
   const clock = new Intl.DateTimeFormat(locale, { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
   const projectTitle = (id: string | null) => projects.find((project) => project.id === id)?.title || copy.allProjects;
+  const pickerCredentials = editor?.type === "plan" ? eligibleCredentials(credentials, editor.projectId) : [];
+  const credentialCaption = (entry: AgentCredential) =>
+    `${entry.cred_key} · ${entry.project_id ? projects.find((p) => p.id === entry.project_id)?.title || entry.project_id : copy.allProjects}`;
   const memoryChatId = memoryChat?.id;
 
   const refreshMemory = useCallback(async () => {
@@ -391,10 +402,10 @@ export function WorkPanel({
   const refreshCredentials = useCallback(async () => {
     const seq = ++credRequestSeq.current;
     try {
-      const res = await workApi.credentials(memoryChatId);
+      const res = await workApi.credentials(tab === "work" ? undefined : memoryChatId);
       if (seq === credRequestSeq.current) setCredentials(res.items);
     } catch (failure) {
-      if (seq === credRequestSeq.current && tab === "credentials") setError(displayError(failure));
+      if (seq === credRequestSeq.current) setError(displayError(failure));
     } finally {
       if (seq === credRequestSeq.current) setCredLoading(false);
     }
@@ -546,6 +557,18 @@ export function WorkPanel({
     }
   }
 
+  function changePlanProject(projectId: string) {
+    setEditor((current) => {
+      if (current?.type !== "plan" || current.projectId === projectId) return current;
+      const eligible = new Set(eligibleCredentials(credentials, projectId).map((entry) => entry.id));
+      return { ...current, projectId, plan: {
+        ...current.plan,
+        credential_ids: current.plan.credential_ids?.filter((id) => eligible.has(id)),
+        credential_keys: unresolvedKeys(current.plan, credentials),
+      }};
+    });
+  }
+
   async function saveEditor() {
     if (!editor) return;
     const form = editor;
@@ -556,10 +579,14 @@ export function WorkPanel({
             .split(/[,\s]+/)
             .map((s) => s.trim().toLowerCase())
             .filter(Boolean);
-          const mergedKeys = Array.from(new Set([...(form.plan.credential_keys || []), ...extra]));
+          const available = eligibleCredentials(credentials, form.projectId);
+          const toResolve = form.item ? extra : [...unresolvedKeys(form.plan, available), ...extra];
+          const resolved = resolveTypedCredentials(toResolve, available);
+          if ("invalidKey" in resolved) throw new Error(`${copy.chooseMatchingCredential} · ${resolved.invalidKey}`);
           const planToSave: WorkPlan = {
             ...form.plan,
-            ...(mergedKeys.length > 0 ? { credential_keys: mergedKeys } : { credential_keys: [] }),
+            credential_ids: [...new Set([...(form.plan.credential_ids || []), ...resolved.ids])],
+            credential_keys: form.item ? form.plan.credential_keys?.filter((key) => !extra.includes(key)) : [],
           };
           if (form.item) await workApi.update(form.item, { plan: planToSave });
           else {
@@ -633,13 +660,23 @@ export function WorkPanel({
   const grouped = { ongoing: [] as ResponsibilityView[], waiting: [] as ResponsibilityView[], delivered: [] as ResponsibilityView[] };
   for (const item of items) {
     const latest = item.runs[0];
-    if (item.last_error || latest?.error || (latest?.run_state && attentionStates.has(latest.run_state))) grouped.waiting.push(item);
+    if (item.pending_probe_approval || item.last_error || latest?.error || (latest?.run_state && attentionStates.has(latest.run_state))) grouped.waiting.push(item);
     else if (latest?.run_state === "succeeded") grouped.delivered.push(item);
     else grouped.ongoing.push(item);
   }
 
   function card(item: ResponsibilityView) {
+    const available = eligibleCredentials(credentials, item.project_id);
+    const bindings = [
+      ...(item.plan.credential_ids ?? []).map((id) => {
+        const entry = available.find((row) => row.id === id);
+        return { id, label: entry ? credentialCaption(entry) : credLoading ? id : `${copy.missingRecord} · ${id}` };
+      }),
+      ...unresolvedKeys(item.plan, available).map((key) => ({ id: `key:${key}`, label: `${copy.unresolvedKey} · ${key}` })),
+    ];
     const latest = item.runs[0];
+    const dueAt = item.next_at;
+    const project = projects.find((entry) => entry.id === item.project_id);
     const successful = item.runs.find((entry) => entry.run_state === "succeeded" && entry.run_id);
     const isLimited = Boolean(item.limited_until && item.limited_until > Date.now());
     const pendingFollowups = (item.followups || []).filter((f) => f.status === "pending");
@@ -652,9 +689,25 @@ export function WorkPanel({
           <span className="cy-work-status">{statusOf(item, copy)}</span>
         </header>
         <p className="cy-work-muted">
-          {item.project_id ? projectTitle(item.project_id) : copy.noProject}
-          {item.next_at ? ` · ${copy.next} ${clock.format(item.next_at)}` : ""}
+          {project?.title || item.project_id || copy.noProject}
+          {dueAt != null ? ` · ${item.pending_probe_approval ? copy.probeDue : copy.next} ${clock.format(dueAt)}` : ""}
         </p>
+        {item.pending_probe_approval && item.plan.trigger.kind === "command_probe" && dueAt != null && (
+          <section className="cy-work-probe-review" aria-label={copy.pendingApproval}>
+            {project?.root && <p className="cy-work-muted">{project.root}</p>}
+            <pre><code>{item.plan.trigger.command}</code></pre>
+            <div className="cy-work-actions">
+              <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
+                onClick={() => void perform(async () => { await workApi.decideProbe(item.id, item.revision, dueAt, true); })}>
+                {copy.approveProbe}
+              </button>
+              <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
+                onClick={() => void perform(async () => { await workApi.decideProbe(item.id, item.revision, dueAt, false); })}>
+                {copy.skipProbe}
+              </button>
+            </div>
+          </section>
+        )}
         <div className="cy-work-badges-row">
           {item.chat_id === "top" && <span className="cy-work-mini-badge is-accent">{copy.directTopBadge}</span>}
           {isSilentMode && <span className="cy-work-mini-badge is-mint">{copy.silentBadge}</span>}
@@ -679,12 +732,12 @@ export function WorkPanel({
         ) : (
           <p className="cy-work-result">{item.plan.objective}</p>
         )}
-        {item.plan.credential_keys && item.plan.credential_keys.length > 0 && (
+        {bindings.length > 0 && (
           <div className="cy-work-cred-chips" aria-label={copy.credentials}>
-            {item.plan.credential_keys.map((key) => (
-              <span key={key} className="cy-work-cred-chip cy-mono">
+            {bindings.map(({ id, label }) => (
+              <span key={id} className="cy-work-cred-chip cy-mono">
                 <IconKey size={11} />
-                <span>{key}</span>
+                <span>{label}</span>
               </span>
             ))}
           </div>
@@ -703,7 +756,7 @@ export function WorkPanel({
           <button type="button" className="cy-btn cy-btn-sm" disabled={busy || isRunning}
             onClick={() => void perform(async () => {
               await workApi.trial(item.id, makeRequestId());
-            }, chinese ? "已发起 30 秒演练试跑" : "Trial run started")}>{copy.trialRun}</button>
+            }, chinese ? "试跑已开始" : "Trial run started")}>{copy.trialRun}</button>
           <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() =>
             setEditor({ type: "note", item, key: makeRequestId(), text: "", expiry: "auto" })}>{copy.note}</button>
         </div>
@@ -764,7 +817,8 @@ export function WorkPanel({
                 <button
                   type="button"
                   className="cy-work-inline-btn"
-                  disabled={busy || isRunning}
+                  disabled={busy || isRunning || entry.can_replay === false}
+                  title={entry.can_replay === false ? (chinese ? "该历史记录缺少原始输入" : "Original input unavailable for this run") : undefined}
                   onClick={() => void perform(async () => {
                     await workApi.replayRun(item.id, entry.seq, makeRequestId());
                   }, chinese ? "已发起精准补跑" : "Replay started")}
@@ -955,11 +1009,11 @@ export function WorkPanel({
                   { value: "", label: copy.noProject },
                   ...projects.map((project) => ({ value: project.id, label: project.title })),
                 ]}
-                onChange={(val) => setEditor({ ...editor, projectId: val })} /></Field>
+                onChange={changePlanProject} /></Field>
               {!editor.item && <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
                 onClick={() => void perform(async () => {
                   const projectId = await onPickProject();
-                  if (projectId) setEditor((current) => current?.type === "plan" ? { ...current, projectId } : current);
+                  if (projectId) changePlanProject(projectId);
                 })}>{copy.pickProject}</button>}
             </div>
             <Field label={copy.objective} wide><textarea required rows={4} maxLength={1400} value={editor.plan.objective}
@@ -998,30 +1052,42 @@ export function WorkPanel({
             <fieldset className="cy-work-days cy-work-cred-picker is-wide">
               <legend>{copy.boundCredentials}</legend>
               <p className="cy-work-muted is-wide">{copy.boundCredentialsHint}</p>
-              {credentials.length > 0 && (
+              {pickerCredentials.length > 0 && (
                 <div className="cy-work-cred-picker-list">
-                  {credentials.map((cred) => {
-                    const selectedKeys = editor.plan.credential_keys || [];
-                    const checked = selectedKeys.includes(cred.cred_key);
+                  {pickerCredentials.map((cred) => {
+                    const checked = editor.plan.credential_ids?.includes(cred.id) ?? false;
                     return (
                       <label key={cred.id} title={cred.label}>
                         <input
                           type="checkbox"
                           checked={checked}
                           onChange={(e) => {
-                            const next = e.target.checked
-                              ? Array.from(new Set([...selectedKeys, cred.cred_key]))
-                              : selectedKeys.filter((k) => k !== cred.cred_key);
-                            setEditor({ ...editor, plan: { ...editor.plan, credential_keys: next } });
+                            setEditor({ ...editor, plan: toggleCredential(editor.plan, cred, e.target.checked) });
                           }}
                         />
                         <IconKey size={11} />
-                        <span className="cy-mono">{cred.cred_key}</span>
+                        <span className="cy-mono">{credentialCaption(cred)}</span>
                       </label>
                     );
                   })}
                 </div>
               )}
+              {unresolvedKeys(editor.plan, pickerCredentials).map((key) => (
+                <button key={key} type="button" className="cy-work-cred-chip" title={copy.credRemove}
+                  onClick={() => setEditor({ ...editor, plan: { ...editor.plan,
+                    credential_keys: editor.plan.credential_keys?.filter((value) => value !== key),
+                  } })}>
+                  {copy.unresolvedKey} · {key} <IconX size={11} />
+                </button>
+              ))}
+              {!credLoading && editor.plan.credential_ids?.filter((id) => !pickerCredentials.some((entry) => entry.id === id)).map((id) => (
+                <button key={id} type="button" className="cy-work-cred-chip" title={copy.credRemove}
+                  onClick={() => setEditor({ ...editor, plan: { ...editor.plan,
+                    credential_ids: editor.plan.credential_ids?.filter((value) => value !== id),
+                  } })}>
+                  {copy.missingRecord} · {id} <IconX size={11} />
+                </button>
+              ))}
               <input
                 type="text"
                 placeholder={copy.extraCredKeysPlaceholder}

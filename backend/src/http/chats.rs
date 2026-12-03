@@ -41,6 +41,8 @@ struct Filter {
 
 #[derive(Deserialize)]
 struct Page {
+    #[serde(default)]
+    include_detail: bool,
     before: Option<i64>,
     limit: Option<i64>,
 }
@@ -114,6 +116,22 @@ async fn messages(
             provider_items.clear();
         }
         crate::store::credentials::redact_item_secrets(&mut message.item);
+    }
+    if page.include_detail {
+        let file_ids: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match &message.item {
+                crate::types::Item::User { files, .. } => Some(files),
+                _ => None,
+            })
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let (run_state, files) = tokio::try_join!(
+            s.store.chat_run_state(&id),
+            s.store.message_files(&id, &file_ids),
+        )?;
+        return Ok(Json(json!({"messages":messages,"run_state":run_state,"files":files})));
     }
     Ok(Json(json!({"messages":messages})))
 }

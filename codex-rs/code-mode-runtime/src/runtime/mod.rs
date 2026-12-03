@@ -2,6 +2,7 @@ mod audio;
 mod callbacks;
 mod event_channel;
 mod globals;
+mod heap;
 mod module_loader;
 mod timers;
 mod value;
@@ -12,10 +13,12 @@ use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::sync::mpsc as std_mpsc;
 use std::thread;
+use std::time::Duration;
 
 use crate::TaskFailureHandler;
 use crate::session_runtime::OutputItem;
 use crate::v8_init::ensure_v8_initialized;
+use crate::watchdog::IsolateExecutionWatchdog;
 use codex_code_mode_protocol::CodeModeToolKind;
 use codex_code_mode_protocol::EnabledToolMetadata;
 use codex_code_mode_protocol::ExecuteRequest;
@@ -24,6 +27,9 @@ use codex_protocol::ToolName;
 pub(crate) use event_channel::RuntimeEventReceiver;
 pub(crate) use event_channel::RuntimeEventSender;
 pub(crate) use event_channel::runtime_event_channel;
+pub(crate) use heap::DEFAULT_CELL_HEAP_BYTES;
+pub(crate) use heap::MAX_CELL_HEAP_BYTES;
+pub(crate) use heap::MIN_CELL_HEAP_BYTES;
 use serde_json::Value as JsonValue;
 
 #[derive(Debug)]
@@ -68,6 +74,7 @@ pub(crate) enum RuntimeEvent {
     Result {
         stored_value_writes: HashMap<String, Arc<JsonValue>>,
         error_text: Option<String>,
+        quota_exceeded: bool,
     },
     ThreadPanicked,
 }
@@ -75,6 +82,7 @@ pub(crate) enum RuntimeEvent {
 pub(crate) fn spawn_runtime(
     stored_values: HashMap<String, Arc<JsonValue>>,
     request: ExecuteRequest,
+    max_heap_size_bytes: usize,
     event_tx: impl Into<RuntimeEventSender>,
     pending_mode: PendingRuntimeMode,
     task_failure_handler: Option<TaskFailureHandler>,
@@ -87,6 +95,7 @@ pub(crate) fn spawn_runtime(
     String,
 > {
     let event_tx = event_tx.into();
+    let heap_reservation = heap::reserve(max_heap_size_bytes)?;
     ensure_v8_initialized()?;
 
     let (command_tx, command_rx) = std_mpsc::channel();
@@ -104,6 +113,8 @@ pub(crate) fn spawn_runtime(
         })
         .collect::<Vec<_>>();
     let config = RuntimeConfig {
+        heap_reservation,
+        max_heap_size_bytes,
         tool_call_id: request.tool_call_id,
         enabled_tools,
         source: request.source,
@@ -146,8 +157,9 @@ fn spawn_supervised_runtime_thread(
     });
 }
 
-#[derive(Clone)]
 struct RuntimeConfig {
+    heap_reservation: heap::Reservation<'static>,
+    max_heap_size_bytes: usize,
     tool_call_id: String,
     enabled_tools: Vec<EnabledToolMetadata>,
     source: String,
@@ -188,9 +200,11 @@ fn run_runtime(
     isolate_handle_tx: std_mpsc::SyncSender<v8::IsolateHandle>,
     runtime_command_tx: std_mpsc::Sender<RuntimeCommand>,
 ) {
-    let isolate = &mut v8::Isolate::new(v8::CreateParams::default());
+    let mut cell_isolate =
+        heap::CellIsolate::new(config.max_heap_size_bytes, config.heap_reservation);
+    let isolate = &mut cell_isolate.isolate;
     let isolate_handle = isolate.thread_safe_handle();
-    if isolate_handle_tx.send(isolate_handle).is_err() {
+    if isolate_handle_tx.send(isolate_handle.clone()).is_err() {
         return;
     }
     isolate.set_host_import_module_dynamically_callback(module_loader::dynamic_import_callback);
@@ -227,67 +241,77 @@ fn run_runtime(
 
     let _ = event_tx.blocking_send(RuntimeEvent::Started);
 
-    let pending_promise = match module_loader::evaluate_main_module(scope, &config.source) {
-        Ok(pending_promise) => pending_promise,
-        Err(error_text) => {
-            send_scope_result(scope, &event_tx, Some(error_text));
+    let watchdog = match IsolateExecutionWatchdog::new() {
+        Ok(watchdog) => watchdog,
+        Err(error) => {
+            send_scope_result(
+                scope,
+                &event_tx,
+                Some(format!("cannot start cell watchdog: {error}")),
+            );
             return;
         }
     };
-
-    match module_loader::completion_state(scope, pending_promise.as_ref()) {
-        CompletionState::Completed { error_text } => {
-            send_scope_result(scope, &event_tx, error_text);
+    let mut remaining = Duration::from_secs(30);
+    let mut pending_promise = None;
+    let mut command = None;
+    loop {
+        let result = watchdog.run_with_budget(&isolate_handle, &mut remaining, || {
+            if let Some(command) = command.take() {
+                match command {
+                    RuntimeCommand::ToolResponse { id, result } => {
+                        module_loader::resolve_tool_response(scope, &id, Ok(result))?;
+                    }
+                    RuntimeCommand::ToolError { id, error_text } => {
+                        module_loader::resolve_tool_response(scope, &id, Err(error_text))?;
+                    }
+                    RuntimeCommand::TimeoutFired { id } => {
+                        timers::invoke_timeout_callback(scope, id)?
+                    }
+                    RuntimeCommand::ObservePendingFrontier => {}
+                    RuntimeCommand::Terminate => {
+                        unreachable!("termination is handled between turns")
+                    }
+                }
+                scope.perform_microtask_checkpoint();
+            } else {
+                pending_promise = module_loader::evaluate_main_module(scope, &config.source)?;
+            }
+            Ok::<_, String>(module_loader::completion_state(
+                scope,
+                pending_promise.as_ref(),
+            ))
+        });
+        let quota_error = if heap::exceeded(scope) {
+            Some("cell heap limit exceeded")
+        } else if result.is_err() {
+            Some("cell execution time limit exceeded")
+        } else {
+            None
+        };
+        if let Some(reason) = quota_error {
+            let _ = event_tx.blocking_send(RuntimeEvent::Result {
+                stored_value_writes: HashMap::new(),
+                error_text: Some(reason.to_string()),
+                quota_exceeded: true,
+            });
             return;
         }
-        CompletionState::Pending => {}
-    }
-
-    let mut pending_promise = pending_promise;
-    while let Some(command) =
-        next_runtime_command(&event_tx, &command_rx, &control_rx, pending_mode)
-    {
-        match command {
-            RuntimeCommand::Terminate => break,
-            RuntimeCommand::ToolResponse { id, result } => {
-                if let Err(error_text) =
-                    module_loader::resolve_tool_response(scope, &id, Ok(result))
-                {
-                    send_scope_result(scope, &event_tx, Some(error_text));
-                    return;
-                }
-            }
-            RuntimeCommand::ToolError { id, error_text } => {
-                if let Err(runtime_error) =
-                    module_loader::resolve_tool_response(scope, &id, Err(error_text))
-                {
-                    send_scope_result(scope, &event_tx, Some(runtime_error));
-                    return;
-                }
-            }
-            RuntimeCommand::TimeoutFired { id } => {
-                if let Err(runtime_error) = timers::invoke_timeout_callback(scope, id) {
-                    send_scope_result(scope, &event_tx, Some(runtime_error));
-                    return;
-                }
-            }
-            RuntimeCommand::ObservePendingFrontier => {}
-        }
-
-        scope.perform_microtask_checkpoint();
-        match module_loader::completion_state(scope, pending_promise.as_ref()) {
-            CompletionState::Completed { error_text } => {
+        match result {
+            Ok(Ok(CompletionState::Pending)) => {}
+            Ok(Ok(CompletionState::Completed { error_text })) => {
                 send_scope_result(scope, &event_tx, error_text);
                 return;
             }
-            CompletionState::Pending => {}
-        }
-
-        if let Some(promise) = pending_promise.as_ref() {
-            let promise = v8::Local::new(scope, promise);
-            if promise.state() != v8::PromiseState::Pending {
-                pending_promise = None;
+            Ok(Err(error_text)) => {
+                send_scope_result(scope, &event_tx, Some(error_text));
+                return;
             }
+            Err(_) => unreachable!("watchdog expiry was handled above"),
+        }
+        command = next_runtime_command(&event_tx, &command_rx, &control_rx, pending_mode);
+        if matches!(command, None | Some(RuntimeCommand::Terminate)) {
+            return;
         }
     }
 }
@@ -341,6 +365,7 @@ fn send_result(
     let _ = event_tx.blocking_send(RuntimeEvent::Result {
         stored_value_writes,
         error_text,
+        quota_exceeded: false,
     });
 }
 
@@ -445,6 +470,7 @@ text("continued after cancellation");
             let (_runtime_tx, _runtime_control_tx, runtime_terminate_handle) = spawn_runtime(
                 HashMap::new(),
                 execute_request(source),
+                crate::runtime::DEFAULT_CELL_HEAP_BYTES,
                 event_tx,
                 PendingRuntimeMode::Continue,
                 /*task_failure_handler*/ None,
@@ -496,6 +522,7 @@ text("after");
 await new Promise(() => {});
 "#,
             ),
+            crate::runtime::DEFAULT_CELL_HEAP_BYTES,
             event_tx,
             PendingRuntimeMode::PauseUntilResumed,
             /*task_failure_handler*/ None,
@@ -564,6 +591,7 @@ text("done");
 setTimeout(() => text("late"), 3_600_000);
 "#,
             ),
+            crate::runtime::DEFAULT_CELL_HEAP_BYTES,
             event_tx,
             PendingRuntimeMode::Continue,
             /*task_failure_handler*/ None,

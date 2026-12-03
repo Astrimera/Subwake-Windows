@@ -119,8 +119,15 @@ pub struct ModelInput {
     pub clear_secret: bool,
     #[serde(default)]
     pub rebind_credential: bool,
-    #[serde(default)]
-    pub service_id: Option<String>,
+    // Omission retains an existing link; JSON null explicitly detaches the model.
+    #[serde(default, deserialize_with = "service_link")]
+    pub service_id: Option<Option<String>>,
+}
+
+fn service_link<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Debug, Serialize)]

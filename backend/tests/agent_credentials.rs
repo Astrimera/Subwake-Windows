@@ -8,18 +8,22 @@ use support::{Answer, Backend, Server, array, call, chat_sse, id, last_chat_tool
 
 #[cfg(windows)]
 #[tokio::test]
-async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_history() -> Result<()> {
-    let secret_value = "Canvas-Super-Secret-9981!";
+async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_history()
+-> Result<()> {
+    let secret_value = "fixture-vault-marker";
     let observed_decrypted = Arc::new(Mutex::new(None::<String>));
     let observed_prompt = Arc::new(Mutex::new(Vec::<String>::new()));
+    let disclosures = Arc::new(Mutex::new(Vec::<String>::new()));
 
     let obs_secret = observed_decrypted.clone();
     let obs_prompt = observed_prompt.clone();
+    let provider_disclosures = disclosures.clone();
     let mock = Server::start(Router::new().route(
         "/v1/chat/completions",
         post(move |Json(body): Json<Value>| {
             let obs_secret = obs_secret.clone();
             let obs_prompt = obs_prompt.clone();
+            let provider_disclosures = provider_disclosures.clone();
             async move {
                 if let Some(sys) = body["messages"][0]["content"].as_str() {
                     obs_prompt.lock().unwrap().push(sys.to_owned());
@@ -34,8 +38,24 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
                     .unwrap_or_default()
                     .to_owned();
 
-                let last_tool = last_chat_tool(&body);
-                let answer = if latest_user.starts_with("SAVE_AND_PROPOSE") {
+                let messages = array(&body["messages"]);
+                let current = messages
+                    .iter()
+                    .rposition(|m| m["role"] == "user")
+                    .unwrap_or(0);
+                let current_turn = json!({"messages":&messages[current..]});
+                let last_tool = last_chat_tool(&current_turn);
+                if body.to_string().contains(secret_value) {
+                    provider_disclosures.lock().unwrap().push(
+                        last_tool
+                            .as_ref()
+                            .map_or("(no tool)", |(id, _)| *id)
+                            .to_owned(),
+                    );
+                }
+                let answer = if latest_user == "HISTORY_ONLY" {
+                    Answer::Text("Read prior context.")
+                } else if latest_user.starts_with("SAVE_AND_PROPOSE") {
                     match last_tool {
                         None => call(
                             "cred_save",
@@ -71,8 +91,9 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
                             if let Some(sec) = parsed["credential"]["secret"].as_str() {
                                 *obs_secret.lock().unwrap() = Some(sec.to_owned());
                             }
-                            Answer::Text("Checked Canvas cleanly using encrypted credential.")
+                            call("after_get", "agent_credentials", json!({"action": "list"}))
                         }
+                        Some(("after_get", _)) => Answer::Text("Checked the fixture."),
                         _ => call(
                             "cred_get",
                             "agent_credentials",
@@ -93,7 +114,9 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
     let caps = back.get("/capabilities").await?;
     assert!(array(&caps["features"]).contains(&json!("agent_credentials")));
 
-    let model_id = back.add_model(&mock.url, "cred-test", "chat_completions").await?;
+    let model_id = back
+        .add_model(&mock.url, "cred-test", "chat_completions")
+        .await?;
     back.put("/summary-settings", json!({"automatic": false}))
         .await?;
 
@@ -108,8 +131,10 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
             }),
         )
         .await?;
-    back.poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "succeeded")
-        .await?;
+    back.poll(&format!("/runs/{}", id(&run)), |r| {
+        r["state"] == "succeeded"
+    })
+    .await?;
 
     // 2. Verify HTTP /credentials returns metadata ONLY (no raw secret)
     let creds = back.get("/credentials").await?;
@@ -131,7 +156,10 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
         .find(|m| m["item"]["type"] == "tool" && m["item"]["name"] == "propose_responsibility")
         .unwrap()["item"]["output"]["draft"]
         .clone();
-    assert_eq!(proposal["plan"]["credential_keys"], json!(["canvas-school"]));
+    assert_eq!(
+        proposal["plan"]["credential_keys"],
+        json!(["canvas-school"])
+    );
 
     let created = back
         .post(
@@ -154,8 +182,26 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
         )
         .await?;
     let work_run_id = work_run["run_id"].as_str().unwrap();
-    back.poll(&format!("/runs/{work_run_id}"), |r| r["state"] == "succeeded")
-        .await?;
+    let approval = pending_disclosure(&back, work_run_id).await?;
+    assert_eq!(approval["detail"]["kind"], "permission");
+    let grant = &approval["detail"]["arguments"];
+    assert_eq!(grant["credential_id"], items[0]["id"]);
+    assert_eq!(grant["model"], "cred-test");
+    assert_eq!(
+        grant["provider_endpoint"],
+        format!("{}/v1/chat/completions", mock.url)
+    );
+    assert!(!approval.to_string().contains(secret_value));
+    assert!(disclosures.lock().unwrap().is_empty());
+    back.post(
+        &format!("/approvals/{}/resolve", id(&approval)),
+        json!({"decision":"approve"}),
+    )
+    .await?;
+    back.poll(&format!("/runs/{work_run_id}"), |r| {
+        r["state"] == "succeeded"
+    })
+    .await?;
 
     assert_eq!(
         observed_decrypted.lock().unwrap().as_deref(),
@@ -163,14 +209,65 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
         "agent should receive decrypted secret during active run"
     );
     assert!(
-        observed_prompt
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|p| p.contains("Bound responsibility credential keys: canvas-school")
-                && !p.contains(secret_value)),
+        observed_prompt.lock().unwrap().iter().any(|p| p
+            .contains("Bound responsibility credential keys: canvas-school")
+            && !p.contains(secret_value)),
         "prompt should inject bound credential metadata without raw secret"
     );
+    let history_run = back
+        .post(
+            &format!("/chats/{resp_chat_id}/runs"),
+            json!({"request_id":"history-only","input":{"text":"HISTORY_ONLY"},"model_id":model_id}),
+        )
+        .await?;
+    back.poll(&format!("/runs/{}", id(&history_run)), |v| {
+        v["state"] == "succeeded"
+    })
+    .await?;
+    assert_eq!(*disclosures.lock().unwrap(), ["cred_get"]);
+
+    // Changing the destination after an approval card was issued invalidates its grant.
+    let reroute_run = back
+        .post(
+            &format!("/responsibilities/{resp_id}/runs"),
+            json!({"request_id":"changed-provider"}),
+        )
+        .await?;
+    let reroute_id = reroute_run["run_id"].as_str().unwrap();
+    let stale = pending_disclosure(&back, reroute_id).await?;
+    let rerouted = Arc::new(Mutex::new(Vec::<bool>::new()));
+    let sink = rerouted.clone();
+    let other = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let sink = sink.clone();
+            async move {
+                sink.lock()
+                    .unwrap()
+                    .push(body.to_string().contains("fixture-vault-marker"));
+                chat_sse(Answer::Text("Handled without sharing credentials."))
+            }
+        }),
+    ))
+    .await?;
+    back.put(
+        &format!("/models/{model_id}"),
+        json!({"spec":{"name":"cred-test","model":"cred-test",
+        "url":format!("{}/v1",other.url),"wire":"chat_completions","efforts":["low","high"],
+        "input_price":0.0,"output_price":0.0}}),
+    )
+    .await?;
+    back.post(
+        &format!("/approvals/{}/resolve", id(&stale)),
+        json!({"decision":"approve"}),
+    )
+    .await?;
+    back.poll(&format!("/runs/{reroute_id}"), |r| {
+        r["state"] == "succeeded"
+    })
+    .await?;
+    assert!(!rerouted.lock().unwrap().is_empty());
+    assert!(!rerouted.lock().unwrap().contains(&true));
 
     // 5. After completion, verify raw secret does NOT exist anywhere in plaintext SQLite tables
     let resp_msgs = back.get(&format!("/chats/{resp_chat_id}/messages")).await?;
@@ -188,6 +285,7 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
         "SELECT call FROM calls",
         "SELECT COALESCE(output,'') FROM calls",
         "SELECT plan FROM responsibilities",
+        "SELECT detail FROM approvals",
         "SELECT data FROM events",
     ] {
         let rows: Vec<String> = sqlx::query_scalar(query).fetch_all(&db).await?;
@@ -199,10 +297,11 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
         }
     }
     // Also confirm DPAPI secret_blob bytes do not store plaintext UTF-8 secret
-    let blobs: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT secret_blob FROM agent_credentials WHERE secret_blob IS NOT NULL")
-            .fetch_all(&db)
-            .await?;
+    let blobs: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT secret_blob FROM agent_credentials WHERE secret_blob IS NOT NULL",
+    )
+    .fetch_all(&db)
+    .await?;
     assert_eq!(blobs.len(), 1);
     assert!(
         !blobs[0]
@@ -228,4 +327,73 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
 
     back.stop().await?;
     Ok(())
+}
+
+async fn pending_disclosure(back: &Backend, run_id: &str) -> Result<Value> {
+    let matches = |a: &&Value| a["run_id"] == run_id && a["detail"]["tool"] == "agent_credentials";
+    let list = back
+        .poll("/approvals?pending_only=true", |v| {
+            array(&v["approvals"]).iter().find(matches).is_some()
+        })
+        .await?;
+    Ok(array(&list["approvals"])
+        .iter()
+        .find(matches)
+        .unwrap()
+        .clone())
+}
+
+#[tokio::test]
+async fn project_plans_bind_only_eligible_credential_ids() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let back = Backend::start(&tmp.path().join("data"), &tmp.path().join("unused")).await?;
+    let mut pairs = Vec::new();
+    for name in ["project-a", "project-b"] {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir)?;
+        let project = back
+            .post("/projects", json!({"title":name,"root":dir}))
+            .await?;
+        let cred = back
+            .post(
+                "/credentials",
+                json!({"key":"same-key","label":name,"project_id":id(&project)}),
+            )
+            .await?;
+        pairs.push((id(&project).to_owned(), id(&cred).to_owned()));
+    }
+    let create = |request: &str, ids: Value| {
+        json!({"request_id":request,"project_id":pairs[0].0,
+        "plan":{"title":"Check fixture","objective":"Review sample","deliverable":"Report","trigger":{"kind":"manual"},
+                "credential_keys":["same-key"],"credential_ids":ids}})
+    };
+    let bound = back
+        .post("/responsibilities", create("scope-valid", json!([])))
+        .await?;
+    assert_eq!(bound["plan"]["credential_ids"], json!([pairs[0].1]));
+    let denied = back
+        .post(
+            "/responsibilities",
+            create("scope-wrong", json!([pairs[1].1])),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(denied.contains("scope"), "{denied}");
+    back.post("/credentials", json!({"key":"same-key","label":"global"}))
+        .await?;
+    let ambiguous = back
+        .post("/responsibilities", create("scope-ambiguous", json!([])))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(ambiguous.contains("unique"), "{ambiguous}");
+    let chosen = back
+        .post(
+            "/responsibilities",
+            create("scope-exact", json!([pairs[0].1])),
+        )
+        .await?;
+    assert_eq!(chosen["plan"]["credential_ids"], json!([pairs[0].1]));
+    back.stop().await
 }

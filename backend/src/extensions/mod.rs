@@ -1,4 +1,5 @@
 mod catalog;
+mod http_endpoint;
 mod import;
 mod mcp;
 mod mcp_http;
@@ -8,6 +9,8 @@ pub(crate) mod oauth;
 pub(crate) mod project;
 pub(crate) mod roles;
 mod stdio;
+mod snapshot;
+mod ownership;
 
 pub use catalog::{McpImport, McpSpec, PluginInstall, SkillInstall};
 pub(crate) use import::mcp_config::FORMATS as MCP_IMPORT_FORMATS;
@@ -179,6 +182,13 @@ impl Transport {
                 {
                     return Err(Fault::invalid(
                         "MCP endpoint must be HTTP(S) without embedded credentials, query or fragment",
+                    ));
+                }
+                if (bearer_env.is_some() || !headers_env.is_empty() || oauth.is_some())
+                    && !http_endpoint::permits_credentials(&address)
+                {
+                    return Err(Fault::invalid(
+                        "MCP credentials require HTTPS or loopback HTTP",
                     ));
                 }
                 if let Some(env) = bearer_env {

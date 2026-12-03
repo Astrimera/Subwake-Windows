@@ -901,16 +901,17 @@ async fn oversized_initial_response_does_not_close_the_shared_host() {
         )
         .await
         .expect("start oversized response");
-    let error = started
+    let result = started
         .initial_response()
         .await
-        .expect_err("oversized initial response should fail");
+        .expect("read bounded cell error");
     assert!(
-        error.contains("IPC frame limit"),
-        "unexpected error: {error}"
+        matches!(result, RuntimeResponse::Result { error_text: Some(ref error), .. }
+        if error.contains("cell transfer budget")),
+        "{result:?}"
     );
 
-    // The default session still returns raw output after the oversized frame failed.
+    // The default session still returns valid raw output after rejecting the large one.
     let actual = execute(
         &session,
         ExecuteRequest {

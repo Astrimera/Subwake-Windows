@@ -31,6 +31,7 @@ import type {
   V1File,
   V1GlobalIntensitySettings,
   V1GlobalPermissions,
+  V1GlobalPermissionPatch,
   V1InputReceipt,
   V1Message,
   V1Model,
@@ -555,7 +556,7 @@ export function App() {
   }, []);
 
   const permissionWrites = useRef(Promise.resolve());
-  const handleChangeGlobalPermissions = useCallback((patch: Partial<V1Permissions>) => {
+  const handleChangeGlobalPermissions = useCallback((patch: V1GlobalPermissionPatch) => {
     permissionWrites.current = permissionWrites.current.then(async () => {
       try {
         applyGlobalPermissions(await v1Api.updatePermissions(patch));
@@ -912,6 +913,31 @@ export function App() {
     []
   );
 
+  const pruneSettledStreamingDeltas = useCallback(
+    (chatId: string, incomingMessages: V1Message[]) => {
+      const seqs = new Set(incomingMessages.map((m) => m.seq));
+      const maxSeq = incomingMessages.reduce((max, m) => Math.max(max, m.seq), -Infinity);
+      const nowMs = Date.now();
+      setStreamingDeltasByRun((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [runId, delta] of Object.entries(prev)) {
+          if (delta.chatId !== chatId) continue;
+          const settled = typeof delta.settledMessageSeq === "number";
+          const materialized =
+            settled && (seqs.has(delta.settledMessageSeq!) || maxSeq >= delta.settledMessageSeq!);
+          const expired = delta.settledAt != null && nowMs - delta.settledAt > 60_000;
+          if (materialized || expired) {
+            delete next[runId];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    []
+  );
+
   const syncChatTimeline = useCallback(
     async (chatId: string) => {
       if (!chatId) return;
@@ -933,11 +959,12 @@ export function App() {
           [chatId]: mergeV1InputsMonotonic(prev[chatId], incomingInputs),
         }));
         pruneConfirmedOptimistic(chatId, incomingMessages, incomingInputs);
+        pruneSettledStreamingDeltas(chatId, incomingMessages);
       } catch {
         // Ignore transient background refresh failures; next event or retry will resync
       }
     },
-    [pruneConfirmedOptimistic]
+    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas]
   );
 
   const loadChatDetails = useCallback(
@@ -963,6 +990,7 @@ export function App() {
           [chatId]: mergeV1InputsMonotonic(prev[chatId], incomingInputs),
         }));
         pruneConfirmedOptimistic(chatId, incomingMessages, incomingInputs);
+        pruneSettledStreamingDeltas(chatId, incomingMessages);
         if (fileRes.files?.length) {
           setFilesById((prev) => {
             const next = { ...prev };
@@ -991,7 +1019,7 @@ export function App() {
         setPollError(err instanceof Error ? err.message : String(err));
       }
     },
-    [pruneConfirmedOptimistic]
+    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas]
   );
 
   const refreshV1Snapshot = useCallback(
@@ -1312,7 +1340,9 @@ export function App() {
             setStreamingDeltasByRun((prev) => {
               const existing = prev[runId];
               const nextText =
-                existing && existing.step === step ? existing.text + deltaText : deltaText;
+                existing && existing.step === step && existing.settledMessageSeq == null
+                  ? existing.text + deltaText
+                  : deltaText;
               return {
                 ...prev,
                 [runId]: {
@@ -1321,6 +1351,8 @@ export function App() {
                   step,
                   text: nextText,
                   updatedAt: ev.created_at || Date.now(),
+                  settledMessageSeq: null,
+                  settledAt: null,
                 },
               };
             });
@@ -1356,16 +1388,43 @@ export function App() {
           break;
         }
 
-        case "model.completed":
-        case "message.appended": {
-          if (ev.run_id) {
+        case "model.completed": {
+          const runId = ev.run_id;
+          const isSilent = ev.data?.silent === true;
+          const messageSeq =
+            typeof ev.data?.message_seq === "number" ? ev.data.message_seq : null;
+          const step = typeof ev.data?.step === "number" ? ev.data.step : null;
+          if (runId) {
             setStreamingDeltasByRun((prev) => {
-              if (!prev[ev.run_id!]) return prev;
-              const next = { ...prev };
-              delete next[ev.run_id!];
-              return next;
+              const existing = prev[runId];
+              if (!existing) return prev;
+              if (isSilent || messageSeq == null) {
+                const next = { ...prev };
+                delete next[runId];
+                return next;
+              }
+              if (step != null && existing.step !== step) return prev;
+              return {
+                ...prev,
+                [runId]: {
+                  ...existing,
+                  settledMessageSeq: messageSeq,
+                  settledAt: Date.now(),
+                },
+              };
             });
           }
+          if (ev.chat_id && ev.chat_id === activeId) {
+            void syncChatTimeline(ev.chat_id);
+          }
+          void v1Api
+            .listChats({ limit: 200 })
+            .then((r) => mergeV1ChatRows(r.chats || []))
+            .catch(() => {});
+          break;
+        }
+
+        case "message.appended": {
           if (ev.chat_id && ev.chat_id === activeId) {
             void syncChatTimeline(ev.chat_id);
           }
@@ -1410,13 +1469,24 @@ export function App() {
                   if ((map.get(run.id)?.updated_at ?? 0) <= run.updated_at) map.set(run.id, run);
                   return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
                 });
-                if (run.state !== "running") {
+                if (run.state === "failed" || run.state === "cancelled") {
                   setStreamingDeltasByRun((prev) => {
                     if (!prev[run.id]) return prev;
                     const next = { ...prev };
                     delete next[run.id];
                     return next;
                   });
+                } else if (run.state !== "running") {
+                  setStreamingDeltasByRun((prev) => {
+                    const existing = prev[run.id];
+                    if (!existing || typeof existing.settledMessageSeq === "number") return prev;
+                    const next = { ...prev };
+                    delete next[run.id];
+                    return next;
+                  });
+                  if (run.state === "succeeded" && run.chat_id === activeChatIdRef.current) {
+                    void syncChatTimeline(run.chat_id);
+                  }
                 }
                 if (!isV1RunActive(run.state)) {
                   setRecoveryCallsByRun((prev) => {
@@ -1505,9 +1575,10 @@ export function App() {
         }
 
         case "permissions.changed": {
-          const { permissions, revision } = ev.data;
+          const { permissions, revision, full_access } = ev.data;
           if (permissions && typeof revision === "number") {
-            applyGlobalPermissions({ permissions: permissions as V1Permissions, revision });
+            applyGlobalPermissions({ permissions: permissions as V1Permissions, revision,
+              full_access: typeof full_access === "boolean" ? full_access : undefined });
           }
           break;
         }
@@ -1736,6 +1807,7 @@ export function App() {
         }
 
         case "model.saved":
+        case "model.probed":
         case "model.removed":
         case "model.service_changed": {
           void refreshModelCatalog().catch(() => {});
@@ -1965,9 +2037,13 @@ export function App() {
   const coordState = useMemo<CoordinatorState | null>(() => {
     if (!backendReady) return null;
     const cid = activeChat?.id || null;
-    const activeDelta = activeChatRun?.state === "running"
-      ? streamingDeltasByRun[activeChatRun.id]
-      : null;
+    const rawActiveDelta = activeChatRun ? streamingDeltasByRun[activeChatRun.id] ?? null : null;
+    const activeDelta =
+      rawActiveDelta &&
+      (activeChatRun?.state === "running" ||
+        typeof rawActiveDelta.settledMessageSeq === "number")
+        ? rawActiveDelta
+        : null;
     const role = delegationRole(activeChat);
     const supervisor = delegationSupported && (role === "coordinator" || role === "manager");
     const history = cid ? messagesByChat[cid] || [] : [];
@@ -3568,7 +3644,7 @@ export function App() {
                   messageJump={messageJump}
                   recoveryCalls={activeRecoveryCalls}
                   v1ChatSettings={activeChat?.settings || draftSettings}
-                  globalPermissions={v1GlobalPermissions?.permissions}
+                  globalPermissions={v1GlobalPermissions}
                   onChangeGlobalPermissions={handleChangeGlobalPermissions}
                   globalIntensitySettings={v1IntensitySettings}
                   onOpenIntensitySettings={handleOpenIntensitySettings}
@@ -3774,7 +3850,7 @@ export function App() {
                     v1ChatSettings={
                       (isQuickView ? activeChat?.settings : null) || quickDraftSettings
                     }
-                    globalPermissions={v1GlobalPermissions?.permissions}
+                    globalPermissions={v1GlobalPermissions}
                     onChangeGlobalPermissions={handleChangeGlobalPermissions}
                     globalIntensitySettings={v1IntensitySettings}
                     onOpenIntensitySettings={handleOpenIntensitySettings}
@@ -3977,7 +4053,7 @@ export function App() {
                     v1Models={v1Models}
                     v1ChatgptAuth={v1ChatgptAuth}
                     summarySettings={v1SummarySettings}
-                    globalPermissions={v1GlobalPermissions?.permissions}
+                    globalPermissions={v1GlobalPermissions}
                     onChangeGlobalPermissions={handleChangeGlobalPermissions}
                     v1IntensitySettings={v1IntensitySettings}
                     onIntensitySettingsSaved={applyIntensitySettings}
@@ -4093,6 +4169,8 @@ export function App() {
       <ErrorBoundary label="HistoryModal" onReset={() => setHistoryOpen(false)}>
         <HistoryModal
           open={historyOpen}
+          onOpenSvg={setSvgDocument}
+          onOpenPreview={setArtifactPreview}
           onClose={() => setHistoryOpen(false)}
           models={nativeModelsList}
           connections={connections}

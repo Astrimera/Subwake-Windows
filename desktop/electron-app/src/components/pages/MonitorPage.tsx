@@ -18,6 +18,7 @@ import { hasDesktopBridge, makeRequestId } from "../../lib/ipc";
 import { taskKindI18nKey } from "../../lib/orchestration";
 import { workApi } from "../../lib/responsibilities";
 import { v1Api } from "../../lib/v1Client";
+import { countModelProbes } from "../../lib/v1Adapters";
 import { cn } from "../../lib/format";
 import { CustomSelect } from "../CustomSelect";
 import {
@@ -1355,7 +1356,7 @@ export function MonitorPage({
                 <span className="cy-mp-kpi-num cy-tabular">{models.length}</span>
                 {models.length > 0 ? (
                   <span className="cy-mp-kpi-sub cy-tabular">
-                    {t("titlebar.modelsStatusConnected", { count: models.length })}
+                    {t("titlebar.modelsVerified", { count: models.length, verified: countModelProbes(models).verified })}
                   </span>
                 ) : null}
               </div>

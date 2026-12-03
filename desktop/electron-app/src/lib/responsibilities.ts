@@ -26,6 +26,7 @@ export interface WorkPlan {
   model_id: string | null;
   effort: string | null;
   credential_keys?: string[];
+  credential_ids?: string[];
   silent_when_idle?: boolean;
 }
 
@@ -67,6 +68,7 @@ export interface WorkRun {
   hop_count?: number;
   silent?: boolean;
   payload_summary?: string | null;
+  can_replay?: boolean;
   created_at: number;
 }
 
@@ -86,6 +88,7 @@ export interface ResponsibilityFollowup {
 export interface ResponsibilityView extends Responsibility {
   has_webhook_secret?: boolean;
   pending_event_count?: number;
+  pending_probe_approval?: boolean;
   runs: WorkRun[];
   followups?: ResponsibilityFollowup[];
 }
@@ -173,6 +176,8 @@ export const workApi = {
     v1Call<Responsibility>("POST", "/responsibilities", { request_id: requestId, project_id: projectId, plan }),
   update: (item: Responsibility, change: { plan?: WorkPlan; paused?: boolean }) =>
     v1Call<Responsibility>("PUT", responsibility(item.id), { revision: item.revision, ...change }),
+  decideProbe: (id: string, revision: number, dueAt: number, allow: boolean) =>
+    v1Call<unknown>("POST", `${responsibility(id)}/probe-decision`, { revision, due_at: dueAt, allow }),
   run: (id: string, requestId: string) =>
     v1Call<WorkRun>("POST", `${responsibility(id)}/runs`, { request_id: requestId }),
   trial: (id: string, requestId: string) =>

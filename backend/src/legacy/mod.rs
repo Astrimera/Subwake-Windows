@@ -17,8 +17,9 @@ pub struct ImportRequest {
     pub kind: Kind,
     #[serde(default)]
     pub preview: bool,
-    #[serde(default)]
-    pub include_credentials: bool,
+    // Older clients can send this flag. Credentials always require fresh entry.
+    #[serde(default, rename = "include_credentials")]
+    _include_credentials: bool,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -63,7 +64,7 @@ impl Store {
             file,
             kind,
             preview,
-            include_credentials,
+            ..
         } = request;
         let (file, entries) = tokio::task::spawn_blocking(move || load(&file, kind))
             .await
@@ -73,9 +74,7 @@ impl Store {
         for (index, item) in entries.into_iter().enumerate() {
             let result = match kind {
                 Kind::Projects => projects::apply(&mut tx, &self.root, &item, preview).await,
-                Kind::Models => {
-                    models::apply(&mut tx, &file, &item, preview, include_credentials).await
-                }
+                Kind::Models => models::apply(&mut tx, &file, &item, preview).await,
             };
             match result {
                 Ok(entry) => results.push(entry),

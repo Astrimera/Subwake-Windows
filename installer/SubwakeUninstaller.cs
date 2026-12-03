@@ -158,34 +158,22 @@ internal static class SubwakeUninstallerProgram
             throw new InvalidOperationException(SubwakeI18n.F("UninstInvalidDirFmt", installDir));
         }
 
+        var manifest = SubwakeUninstallFiles.Manifest();
+        if (SubwakeUninstallFiles.HasLink(installDir))
+            throw new InvalidOperationException(SubwakeI18n.F("UninstInvalidDirFmt", installDir));
         StopProcessesInDir(installDir, dataDir);
-        RemoveShortcutsAndRegistry();
-
-        string selfExe = System.IO.Path.GetFullPath(Assembly.GetExecutingAssembly().Location);
-        foreach (string dir in Directory.GetDirectories(installDir))
+        SubwakeUninstallFiles.RemovePayload(installDir, dataDir, manifest);
+        RemoveShortcutsAndRegistry(installDir);
+        if (removeData)
         {
-            try { Directory.Delete(dir, true); } catch { }
-        }
-        foreach (string file in Directory.GetFiles(installDir))
-        {
-            if (string.Equals(System.IO.Path.GetFullPath(file), selfExe, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-            try { File.Delete(file); } catch { }
+            SubwakeUninstallFiles.RemoveData(dataDir, installDir);
+            string profile = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Subwake", "profile");
+            if (!SubwakeUninstallFiles.Within(installDir, profile))
+                SubwakeUninstallFiles.RemoveDataTree(profile);
         }
 
-        if (removeData && !string.IsNullOrWhiteSpace(dataDir) && Directory.Exists(dataDir))
-        {
-            try { Directory.Delete(dataDir, true); } catch { }
-            string localSubwakeProfile = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Subwake",
-                "profile");
-            try { if (Directory.Exists(localSubwakeProfile)) Directory.Delete(localSubwakeProfile, true); } catch { }
-        }
-
-        ScheduleSelfDelete(selfExe, installDir);
+        ScheduleSelfDelete(Assembly.GetExecutingAssembly().Location);
     }
 
     private static void StopProcessesInDir(string installDir, string dataDir)
@@ -203,11 +191,15 @@ internal static class SubwakeUninstallerProgram
                     int pid = Convert.ToInt32(map["pid"]);
                     string baseUrl = map.ContainsKey("base_url") ? map["base_url"] as string : null;
                     string token = map.ContainsKey("token") ? map["token"] as string : null;
-                    if (pid > 0 && IsProcessInsideDir(pid, prefix) && !string.IsNullOrEmpty(baseUrl) && !string.IsNullOrEmpty(token))
+                    Uri endpoint;
+                    if (pid > 0 && IsProcessInsideDir(pid, prefix) && !string.IsNullOrEmpty(token)
+                        && Uri.TryCreate(baseUrl, UriKind.Absolute, out endpoint) && endpoint.Scheme == "http"
+                        && endpoint.IsLoopback && endpoint.UserInfo.Length == 0)
                     {
-                        var req = (HttpWebRequest)WebRequest.Create(baseUrl.TrimEnd('/') + "/admin/shutdown");
+                        var req = (HttpWebRequest)WebRequest.Create(new Uri(endpoint, "/admin/shutdown"));
                         req.Method = "POST";
                         req.Proxy = null;
+                        req.AllowAutoRedirect = false;
                         req.Timeout = 2000;
                         req.ContentLength = 0;
                         req.Headers["Authorization"] = "Bearer " + token;
@@ -257,62 +249,81 @@ internal static class SubwakeUninstallerProgram
         }
     }
 
-    private static void RemoveShortcutsAndRegistry()
+    private static void DeleteOwnedShortcut(string path, string launcher, string uninstaller)
     {
+        if (!File.Exists(path) || SubwakeUninstallFiles.HasLink(path)) return;
+        object shell = null;
+        object link = null;
         try
         {
-            string desktopLnk = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
-                "Subwake.lnk");
-            if (File.Exists(desktopLnk)) File.Delete(desktopLnk);
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell", true);
+            shell = Activator.CreateInstance(shellType);
+            link = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
+            string target = link.GetType().InvokeMember("TargetPath", BindingFlags.GetProperty, null, link, null) as string;
+            if (string.Equals(target, launcher, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(target, uninstaller, StringComparison.OrdinalIgnoreCase)) File.Delete(path);
         }
-        catch { }
-
-        try
+        finally
         {
-            string startFolder = System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.Programs),
-                "Subwake");
-            if (Directory.Exists(startFolder)) Directory.Delete(startFolder, true);
+            if (link != null) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(link);
+            if (shell != null) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);
         }
-        catch { }
+    }
 
+    private static void RemoveShortcutsAndRegistry(string installDir)
+    {
+        string launcher = System.IO.Path.Combine(installDir, "Subwake.exe");
+        string uninstaller = System.IO.Path.Combine(installDir, "Uninstall-Subwake.exe");
         try
         {
-            using (RegistryKey runKey = Registry.CurrentUser.OpenSubKey(RunRegKey, true))
+            DeleteOwnedShortcut(System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Subwake.lnk"), launcher, uninstaller);
+            string start = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Subwake");
+            if (Directory.Exists(start) && !SubwakeUninstallFiles.HasLink(start))
             {
-                if (runKey != null && runKey.GetValue("Subwake") != null)
-                {
-                    runKey.DeleteValue("Subwake", false);
-                }
+                foreach (string path in Directory.GetFiles(start, "*.lnk")) DeleteOwnedShortcut(path, launcher, uninstaller);
+                SubwakeUninstallFiles.RemoveEmpty(start);
             }
         }
         catch { }
 
-        try
+        using (RegistryKey run = Registry.CurrentUser.OpenSubKey(RunRegKey, true))
         {
-            Registry.CurrentUser.DeleteSubKeyTree(UninstallRegKey, false);
+            if (run != null && string.Equals(run.GetValue("Subwake") as string, "\"" + launcher + "\"", StringComparison.OrdinalIgnoreCase))
+                run.DeleteValue("Subwake", false);
         }
-        catch { }
+        string location;
+        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(UninstallRegKey))
+            location = key == null ? null : key.GetValue("InstallLocation") as string;
+        if (string.Equals(location, installDir, StringComparison.OrdinalIgnoreCase))
+            Registry.CurrentUser.DeleteSubKeyTree(UninstallRegKey, false);
     }
 
-    private static void ScheduleSelfDelete(string selfExe, string installDir)
+    private static void ScheduleSelfDelete(string selfExe)
     {
-        try
-        {
-            string cmd = string.Format(
-                "/C ping 127.0.0.1 -n 3 > nul & del /F /Q \"{0}\" & rmdir /S /Q \"{1}\"",
-                selfExe,
-                installDir);
-            Process.Start(new ProcessStartInfo("cmd.exe", cmd)
-            {
-                CreateNoWindow = true,
-                WindowStyle = ProcessWindowStyle.Hidden,
-                UseShellExecute = false,
-                WorkingDirectory = System.IO.Path.GetTempPath()
-            });
-        }
-        catch { }
+        // Paths are environment data, never PowerShell source. Only the original executable
+        // and its empty parent directory qualify for deferred cleanup.
+        const string script = @"
+$p = $env:SUBWAKE_UNINSTALL_FILE
+$root = [IO.Path]::GetDirectoryName($p)
+Wait-Process -Id ([int]$env:SUBWAKE_UNINSTALL_PID) -ErrorAction SilentlyContinue
+for ($d = $p; $null -ne $d; $d = [IO.Path]::GetDirectoryName($d)) {
+    if ([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) { exit }
+}
+if ([IO.File]::GetLastWriteTimeUtc($p).Ticks -ne [long]$env:SUBWAKE_UNINSTALL_STAMP) { exit }
+[IO.File]::Delete($p)
+try { [IO.Directory]::Delete($root, $false) } catch [IO.IOException] {}
+";
+        string powershell = System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        var start = new ProcessStartInfo(powershell, "-NoProfile -NonInteractive -EncodedCommand " +
+            Convert.ToBase64String(Encoding.Unicode.GetBytes(script))) {
+            CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, UseShellExecute = false,
+            WorkingDirectory = System.IO.Path.GetTempPath()
+        };
+        start.EnvironmentVariables["SUBWAKE_UNINSTALL_FILE"] = selfExe;
+        start.EnvironmentVariables["SUBWAKE_UNINSTALL_PID"] = Process.GetCurrentProcess().Id.ToString();
+        start.EnvironmentVariables["SUBWAKE_UNINSTALL_STAMP"] = File.GetLastWriteTimeUtc(selfExe).Ticks.ToString();
+        using (Process cleanup = Process.Start(start)) { }
     }
 }
 

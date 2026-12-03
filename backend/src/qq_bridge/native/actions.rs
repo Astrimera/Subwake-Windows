@@ -1,0 +1,176 @@
+use super::NativeClient;
+use crate::error::{Fault, Result};
+use crate::qq_bridge::{config, media::safe_filename};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+impl NativeClient {
+    pub(crate) async fn action(&self, action: &str, params: Value) -> Result<Value> {
+        let store = self
+            .inner
+            .state
+            .lock()
+            .await
+            .store
+            .clone()
+            .ok_or_else(|| Fault::conflict("原生 QQ 连接器尚未配置"))?;
+        let cfg = config::load_config(&store).await?;
+        let snapshot = self.snapshot().await;
+        match action {
+            "get_status" => Ok(
+                json!({"online":snapshot["phase"] == "logged_in","good":snapshot["phase"] == "logged_in"}),
+            ),
+            "get_login_info" => {
+                let uin = snapshot["uin"]
+                    .as_str()
+                    .ok_or_else(|| Fault::conflict("QQ 尚未登录"))?;
+                Ok(json!({"user_id":uin,"nickname":""}))
+            }
+            "send_private_msg" | "upload_private_file" => {
+                let uin = params["user_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| params["user_id"].as_u64().map(|value| value.to_string()))
+                    .ok_or_else(|| Fault::invalid("缺少 QQ 收件人"))?;
+                if !cfg.enabled || !cfg.allowed_users.contains(&uin) {
+                    return Err(Fault::conflict("QQ 发送未启用或收件人不在白名单"));
+                }
+                if !cfg.qq_account.is_empty()
+                    && snapshot["uin"].as_str() != Some(cfg.qq_account.as_str())
+                {
+                    return Err(Fault::conflict("当前 QQ 账号与桥接配置不一致"));
+                }
+                if action == "upload_private_file" {
+                    let path = params["file"]
+                        .as_str()
+                        .ok_or_else(|| Fault::invalid("缺少文件路径"))?;
+                    return self
+                        .send_media(&store, &cfg, &uin, path, params["name"].as_str(), false)
+                        .await;
+                }
+                let segments = params["message"]
+                    .as_array()
+                    .ok_or_else(|| Fault::invalid("缺少 QQ 消息内容"))?;
+                if segments.len() != 1 {
+                    return Err(Fault::invalid("原生 QQ 每次发送一个文本或附件"));
+                }
+                let segment = &segments[0];
+                match segment["type"].as_str() {
+                    Some("text") => {
+                        self.call(
+                            "send_text",
+                            json!({"uin":uin,"text":segment["data"]["text"]}),
+                        )
+                        .await
+                    }
+                    Some("image") => {
+                        let file = segment["data"]["file"]
+                            .as_str()
+                            .ok_or_else(|| Fault::invalid("缺少图片路径"))?;
+                        let path = reqwest::Url::parse(file)
+                            .ok()
+                            .and_then(|url| url.to_file_path().ok())
+                            .ok_or_else(|| Fault::invalid("原生 QQ 图片必须为本地文件"))?;
+                        self.send_media(&store, &cfg, &uin, &path.to_string_lossy(), None, true)
+                            .await
+                    }
+                    _ => Err(Fault::invalid("不支持的原生 QQ 消息类型")),
+                }
+            }
+            "get_file" | "get_image" => {
+                let id = params["file_id"]
+                    .as_str()
+                    .or_else(|| params["file"].as_str())
+                    .unwrap_or("");
+                if !id.starts_with("native:") || uuid::Uuid::parse_str(&id[7..]).is_err() {
+                    return Err(Fault::invalid("原生 QQ 附件标识无效"));
+                }
+                let raw = config::state_get(&store, &format!("native_media:{id}"))
+                    .await?
+                    .ok_or_else(|| Fault::invalid("原生 QQ 附件记录不存在"))?;
+                let reference: Value = serde_json::from_str(&raw)?;
+                let user = reference["user_id"].as_str().unwrap_or("");
+                if !cfg.enabled
+                    || !cfg.allowed_users.iter().any(|allowed| allowed == user)
+                    || reference["self_uin"] != snapshot["uin"]
+                {
+                    return Err(Fault::conflict("QQ 附件所属账号或收件权限已变化"));
+                }
+                let max_bytes = cfg.max_attachment_mb.clamp(1, 200) as u64 * 1024 * 1024;
+                if reference["bytes"]
+                    .as_u64()
+                    .is_some_and(|bytes| bytes > max_bytes)
+                {
+                    return Err(Fault::invalid("QQ 附件超过设置的大小限制"));
+                }
+                let name = safe_filename(
+                    reference["name"].as_str().unwrap_or("attachment.bin"),
+                    "attachment.bin",
+                );
+                let path = store
+                    .root
+                    .join("qq-bridge/native/account/downloads")
+                    .join(format!("{}_{}", &id[7..], name));
+                let mut response = self.call("download", json!({
+                    "msg_id":reference["msg_id"],"element_id":reference["element_id"],"peer_uid":reference["peer_uid"],
+                    "path":path,"max_bytes":max_bytes,"expected_bytes":reference["bytes"],"online":reference["online"],
+                })).await?;
+                if response["file"].as_str() != path.to_str() {
+                    return Err(Fault::upstream("QQ 下载目标不匹配"));
+                }
+                response["file_name"] = name.into();
+                Ok(response)
+            }
+            "get_friend_msg_history" => {
+                let uin = params["user_id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| params["user_id"].as_u64().map(|value| value.to_string()))
+                    .unwrap_or_default();
+                if !cfg.enabled || !cfg.allowed_users.contains(&uin) {
+                    return Err(Fault::conflict("QQ 历史查询用户不在白名单"));
+                }
+                let response = self
+                    .call("history", json!({"uin":uin,"count":params["count"]}))
+                    .await?;
+                let mut messages = Vec::new();
+                if let Some(records) = response["messages"].as_array() {
+                    for record in records {
+                        if let Some(event) = super::events::normalize(
+                            &store,
+                            &cfg,
+                            snapshot["uin"].as_str().unwrap_or(""),
+                            record,
+                        )
+                        .await?
+                        {
+                            messages.push(event);
+                        }
+                    }
+                }
+                Ok(json!({"messages":messages}))
+            }
+            _ => Err(Fault::invalid("原生 QQ 不支持该接口")),
+        }
+    }
+
+    async fn send_media(
+        &self,
+        store: &crate::store::Store,
+        cfg: &config::QqBridgeConfig,
+        uin: &str,
+        raw: &str,
+        name: Option<&str>,
+        image: bool,
+    ) -> Result<Value> {
+        let path = dunce::canonicalize(PathBuf::from(raw)).map_err(Fault::internal)?;
+        let spool = dunce::canonicalize(super::super::runtime::QqBridge::spool_dir(store))
+            .map_err(Fault::internal)?;
+        if !path.starts_with(spool) || !path.is_file() {
+            return Err(Fault::invalid("QQ 附件必须先进入已批准的发送缓存"));
+        }
+        self.call(if image {"send_image"} else {"send_file"}, json!({
+            "uin":uin,"path":path,"name":name,"max_bytes":cfg.max_attachment_mb.clamp(1,200) as u64 * 1024 * 1024,
+        })).await
+    }
+}

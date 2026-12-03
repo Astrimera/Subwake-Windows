@@ -7,6 +7,74 @@ use std::path::Path;
 use support::{Answer, Backend, Server, array, chat_sse, id};
 
 #[tokio::test]
+async fn plugin_confirmation_covers_resources_and_install_survives_source_removal() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let source = temp.path().join("plugin");
+    let data = temp.path().join("data");
+    std::fs::create_dir_all(&source)?;
+    skill(&source, "helper", "INSTALLED_BODY")?;
+    std::fs::write(source.join("plugin.json"), r#"{"name":"Snapshot test"}"#)?;
+    std::fs::write(source.join("resource.txt"), "original resource")?;
+    std::fs::write(
+        source.join("mcp.json"),
+        json!({"mcpServers":{"helper":{
+            "command":"node","args":["${PLUGIN_ROOT}/resource.txt"],"cwd":"."
+        }}})
+        .to_string(),
+    )?;
+    let backend = Backend::start(&data, &temp.path().join("external")).await?;
+    let endpoint = "/extensions/plugins";
+    let inspect = json!({"directory":source,"preview":true});
+    let preview = backend.post(endpoint, inspect.clone()).await?;
+    let confirm =
+        |digest: &Value| json!({"directory":source,"preview":false,"expected_digest":digest});
+    std::fs::write(source.join("resource.txt"), "updated resource")?;
+    let changed = backend
+        .client
+        .post(format!("{}{endpoint}", backend.url))
+        .bearer_auth(&backend.token)
+        .json(&confirm(&preview["preview_digest"]))
+        .send()
+        .await?;
+    assert_eq!(changed.status(), reqwest::StatusCode::CONFLICT);
+    assert!(array(&backend.get("/extensions").await?["skills"]).is_empty());
+    let next = backend.post(endpoint, inspect).await?;
+    assert_ne!(next["preview_digest"], preview["preview_digest"]);
+    let installed = backend
+        .post(endpoint, confirm(&next["preview_digest"]))
+        .await?;
+    assert_eq!(installed["skills"], preview["plugin"]["skills"]);
+    assert_eq!(installed["mcp_servers"], preview["plugin"]["mcp_servers"]);
+    std::fs::rename(&source, temp.path().join("moved"))?;
+    backend.stop().await?;
+    let backend = Backend::start(&data, &temp.path().join("external")).await?;
+    let skill_id = installed["skills"][0].as_str().unwrap();
+    let document = backend
+        .get(&format!("/extensions/skills/{skill_id}/document"))
+        .await?;
+    assert!(document.to_string().contains("INSTALLED_BODY"));
+    let catalog = backend.get("/extensions").await?;
+    let transport = &catalog["mcp_servers"][0]["spec"]["transport"];
+    let cwd = Path::new(transport["cwd"].as_str().unwrap());
+    let packaged_resource = Path::new(transport["args"][0].as_str().unwrap());
+    assert!(
+        dunce::canonicalize(cwd)?.starts_with(dunce::canonicalize(data.join("installed-plugins"))?),
+        "snapshot working directory: {cwd:?}"
+    );
+    assert!(packaged_resource.starts_with(cwd));
+    assert_eq!(
+        std::fs::read_to_string(packaged_resource)?,
+        "updated resource"
+    );
+    backend
+        .delete(&format!("{endpoint}/{}", id(&installed)))
+        .await?;
+    assert!(!cwd.exists());
+    backend.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("project");
@@ -24,7 +92,7 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
     )?;
     std::fs::write(&models,json!([{"id":"m1","name":"Legacy GPT","model":"formerly-gpt",
         "url":"http://127.0.0.1:9/v1/chat/completions","protocol":"chat_completions","context_window":500000,
-        "vision":true,"efforts":["low","high"]}]).to_string())?;
+        "vision":true,"efforts":["low","high"],"credential":"synthetic-fixture","api_key_env":"LEGACY_KEY"}]).to_string())?;
     let role = source.join("reviewer.toml");
     std::fs::write(
         &role,
@@ -70,11 +138,19 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
         back.post("/imports/legacy", request).await?["entries"][0]["status"],
         "already_registered"
     );
-    let imported = back
-        .post("/imports/legacy", json!({"file":models,"kind":"models"}))
-        .await?;
+    let request = json!({"file":models,"kind":"models","include_credentials":true});
+    let mut preview = request.clone();
+    preview["preview"] = json!(true);
+    assert_eq!(
+        back.post("/imports/legacy", preview).await?["entries"][0]["status"],
+        "requires_credential"
+    );
+    let imported = back.post("/imports/legacy", request).await?;
+    assert_eq!(imported["entries"][0]["status"], "requires_credential");
     let model = imported["entries"][0]["id"].as_str().unwrap();
     let catalog = back.get("/models").await?;
+    assert_eq!(catalog["models"][0]["encrypted_key"], false);
+    assert!(catalog["models"][0]["spec"]["api_key_env"].is_null());
     assert_eq!(catalog["models"][0]["spec"]["context_tokens"], 500000);
     assert_eq!(catalog["models"][0]["spec"]["image_input"], true);
     assert_eq!(catalog["models"][0]["spec"]["wire"], "chat_completions");
@@ -284,5 +360,124 @@ fn skill(root: &Path, name: &str, text: &str) -> Result<()> {
         dir.join("SKILL.md"),
         format!("---\nname: {name}\ndescription: Example\n---\n{text}"),
     )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_role_permissions_survive_preview_install_and_execution() -> Result<()> {
+    use support::{call, last_chat_tool};
+
+    let model = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let answer = match last_chat_tool(&body) {
+                None => call(
+                    "write",
+                    "write_file",
+                    json!({"path":"marker.txt","text":"fixture"}),
+                ),
+                Some(("write", result)) => {
+                    assert_eq!(result["ok"], false, "{result}");
+                    assert_eq!(result["error"], "denied by tool permissions");
+                    Answer::Text("Read-only role verified")
+                }
+                Some((id, _)) => panic!("unexpected call {id}"),
+            };
+            chat_sse(answer)
+        }),
+    ))
+    .await?;
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("project");
+    std::fs::create_dir(&workspace)?;
+    let role = temp.path().join("reviewer.toml");
+    std::fs::write(
+        &role,
+        r#"
+name = "Legacy reviewer"
+[permissions]
+write = "allow"
+shell = "allow"
+mcp = "deny"
+[codey]
+completion_checks = ["review completed"]
+disallowed_tools = ["Bash"]
+[codey.permissions]
+write = "deny"
+shell = "deny"
+mcp = "allow"
+"#,
+    )?;
+    let backend = Backend::start(&temp.path().join("data"), &temp.path().join("unused")).await?;
+    let preview = backend
+        .post("/roles/import", json!({"file":role,"preview":true}))
+        .await?;
+    assert_eq!(
+        preview["permissions"],
+        json!({"write":"deny","shell":"deny","mcp":"deny"})
+    );
+    assert_eq!(preview["disallowed_tools"], json!(["run_command"]));
+    assert_eq!(preview["completion_checks"], json!(["review completed"]));
+    let installed = backend
+        .post("/roles/import", json!({"file":role,"format":"codey_toml"}))
+        .await?;
+    assert_eq!(preview, installed);
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    backend
+        .patch(
+            "/permissions",
+            json!({"write":"allow","shell":"allow","mcp":"allow"}),
+        )
+        .await?;
+    let selected = backend
+        .add_model(&model.url, "fixture", "chat_completions")
+        .await?;
+    let project = backend
+        .post("/projects", json!({"title":"Fixture","root":workspace}))
+        .await?;
+    let chat = backend
+        .post(
+            "/chats",
+            json!({"mode":"quick","project_id":id(&project),
+        "settings":{"role_id":id(&installed),"model_id":selected}}),
+        )
+        .await?;
+    let run = backend
+        .post(
+            &format!("/chats/{}/runs", id(&chat)),
+            json!({"request_id":"legacy-role","input":{"text":"Check role permissions"}}),
+        )
+        .await?;
+    let finished = backend
+        .poll(&format!("/runs/{}", id(&run)), |run| {
+            matches!(run["state"].as_str(), Some("succeeded" | "failed"))
+        })
+        .await?;
+    assert_eq!(finished["state"], "succeeded", "{finished}");
+    assert!(!workspace.join("marker.txt").exists());
+
+    for invalid in [
+        "[codey.permissions]\nunknown = 'deny'",
+        "[codey.permissions]\nwrite = 'other'",
+        "[codey]\npermission_mode = 'plan'",
+        "[subwake]\npermissionMode = 'unknown'",
+        "[codey]\n[subwake]",
+    ] {
+        std::fs::write(&role, invalid)?;
+        for preview_only in [true, false] {
+            let response = backend
+                .client
+                .post(format!("{}/roles/import", backend.url))
+                .bearer_auth(&backend.token)
+                .json(&json!({"file":role,"preview":preview_only}))
+                .send()
+                .await?;
+            assert_eq!(response.status(), 400, "{invalid}");
+        }
+    }
+    assert_eq!(backend.get("/roles").await?["roles"], json!([installed]));
+    backend.stop().await?;
     Ok(())
 }

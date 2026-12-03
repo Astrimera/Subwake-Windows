@@ -143,6 +143,7 @@ async fn termination_rejects_a_waiting_store_commit_before_the_next_cell_can_loa
     let reader = runtime
         .execute(
             CreateCellRequest {
+                max_heap_size_bytes: crate::runtime::DEFAULT_CELL_HEAP_BYTES,
                 output_truncation: CodeModeOutputTruncation::Client,
                 tool_call_id: "reader".to_string(),
                 enabled_tools: Vec::new(),
@@ -168,6 +169,7 @@ async fn termination_rejects_a_waiting_store_commit_before_the_next_cell_can_loa
 
 fn execute_request(source: &str) -> CreateCellRequest {
     CreateCellRequest {
+        max_heap_size_bytes: crate::runtime::DEFAULT_CELL_HEAP_BYTES,
         output_truncation: CodeModeOutputTruncation::Client,
         tool_call_id: "call-1".to_string(),
         enabled_tools: Vec::new(),

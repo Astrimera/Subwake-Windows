@@ -4,6 +4,7 @@ param(
     [string]$OutputDir,
     [string]$Version,
     [string]$UpdateRepository = 'Astrimera/CodeY',
+    [string]$UpdatePublicKeyFile,
     [string]$BackendBinary,
     [string]$FrontendDist
 )
@@ -26,6 +27,31 @@ if ($Version.Length -gt 99 -or $Version -notmatch $versionPattern -or
 }
 if ($UpdateRepository -notmatch '\A[A-Za-z0-9-]+/[A-Za-z0-9_.-]+\z' -or ($UpdateRepository -split '/')[1] -in '.', '..') {
     throw 'UpdateRepository must be a GitHub owner/repository.'
+}
+
+$updatePublicKeyPem = $null
+if ($UpdatePublicKeyFile) {
+    $keyPath = (Resolve-Path -LiteralPath $UpdatePublicKeyFile).Path
+    $validator = Join-Path $repoRoot 'desktop/electron-app/electron/updateSignature.cjs'
+    $canonicalKey = & node -e "const fs=require('node:fs'); const key=require(process.argv[1]).releasePublicKey(fs.readFileSync(process.argv[2], 'utf8')); process.stdout.write(key.export({type:'spki',format:'pem'}))" $validator $keyPath
+    if ($LASTEXITCODE -ne 0) { throw 'Invalid update publisher public key.' }
+    $updatePublicKeyPem = $canonicalKey -join "`n"
+    try {
+        $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$UpdateRepository/releases?per_page=100" -Headers @{ 'User-Agent' = 'Subwake-Release-Preflight' } -TimeoutSec 10 -ErrorAction Stop
+        $readyRelease = $releases | Where-Object {
+            $assets = $_.assets | Where-Object state -eq 'uploaded'
+            $installerAsset = $assets | Where-Object name -ceq 'Subwake-Setup.exe'
+            !$_.draft -and $installerAsset.digest -match '^sha256:[0-9a-f]{64}$' -and
+                $assets.name -ccontains 'Subwake-Setup.exe.sig'
+        } | Select-Object -First 1
+        if (!$readyRelease) {
+            Write-Warning 'The release feed has no published installer with a SHA-256 digest and signature sidecar. Publish both assets to enable update delivery.'
+        }
+    } catch {
+        Write-Warning "Anonymous access to the release feed at $UpdateRepository could not be verified. Check the public distribution repository before publishing this installer."
+    }
+} else {
+    Write-Warning 'This build has automatic updates disabled. Supply -UpdatePublicKeyFile with the publisher public key to enable verified updates.'
 }
 
 $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
@@ -82,7 +108,7 @@ if (-not (Test-Path $backendExe)) {
 
 Write-Host '[3/6] Building Subwake.exe launcher and Uninstall-Subwake.exe...' -ForegroundColor Cyan
 [void](New-Item -ItemType Directory -Path $OutputDir -Force)
-$OutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
+$OutputDir = (Get-Item -LiteralPath $OutputDir -Force).FullName
 $buildWork = Join-Path $OutputDir ('_subwake-build-' + [Guid]::NewGuid().ToString('N'))
 [void](New-Item -ItemType Directory -Path $buildWork)
 $stagingRoot = Join-Path $buildWork 'payload'
@@ -96,19 +122,6 @@ if (-not (Test-Path $launcherExe)) {
 }
 
 $i18nSrc = Join-Path $PSScriptRoot 'SubwakeLocalization.cs'
-$uninstallerSrc = Join-Path $PSScriptRoot 'SubwakeUninstaller.cs'
-$uninstallerExe = Join-Path $stagingRoot 'Uninstall-Subwake.exe'
-& $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ `
-    "/reference:$refPresFramework" `
-    "/reference:$refPresCore" `
-    "/reference:$refWinBase" `
-    /reference:System.Xaml.dll `
-    /reference:System.Web.Extensions.dll `
-    "/win32icon:$iconPath" `
-    "/out:$uninstallerExe" `
-    $uninstallerSrc $i18nSrc
-if ($LASTEXITCODE -ne 0) { throw 'Uninstaller compilation failed.' }
-
 Write-Host '[4/6] Staging standalone Electron runtime + app bundle + backend...' -ForegroundColor Cyan
 $electronDist = Join-Path $electronAppDir 'node_modules\electron\dist'
 if (-not (Test-Path (Join-Path $electronDist 'electron.exe'))) {
@@ -131,7 +144,7 @@ $resourcesAppDir = Join-Path $stagedAppDir 'resources\app'
 Copy-Item -Path (Join-Path $electronAppDir 'package.json') -Destination $resourcesAppDir -Force
 Copy-Item -Path (Join-Path $electronAppDir 'electron') -Destination (Join-Path $resourcesAppDir 'electron') -Recurse -Force
 Copy-Item -LiteralPath $distDir -Destination (Join-Path $resourcesAppDir 'dist') -Recurse -Force
-$feedConfig = @{ repository = $UpdateRepository } | ConvertTo-Json -Compress
+$feedConfig = @{ repository = $UpdateRepository; publicKeyPem = $updatePublicKeyPem } | ConvertTo-Json -Compress
 [IO.File]::WriteAllText((Join-Path $resourcesAppDir 'update-feed.json'), $feedConfig)
 
 # Copy desktop assets (icons, tray icons) into both resources/app/assets and root assets/
@@ -150,6 +163,26 @@ $stagedBackendDir = Join-Path $stagingRoot 'backend'
 [void](New-Item -ItemType Directory -Path $stagedBackendDir -Force)
 Copy-Item -Path $backendExe -Destination (Join-Path $stagedBackendDir 'subwake-backend.exe') -Force
 Copy-Item -Path $launcherExe -Destination (Join-Path $stagingRoot 'Subwake.exe') -Force
+
+$ownedFiles = Join-Path $buildWork 'installed-files.txt'
+$ownedPaths = @(Get-ChildItem -LiteralPath $stagingRoot -Recurse -Force -File | ForEach-Object {
+    $_.FullName.Substring($stagingRoot.Length + 1)
+}) + @('install-config.json', '.subwake-update.lock')
+[IO.File]::WriteAllLines($ownedFiles, [string[]]$ownedPaths, [Text.UTF8Encoding]::new($false))
+$uninstallFilesSrc = Join-Path $PSScriptRoot 'SubwakeUninstallFiles.cs'
+$uninstallerSrc = Join-Path $PSScriptRoot 'SubwakeUninstaller.cs'
+$uninstallerExe = Join-Path $stagingRoot 'Uninstall-Subwake.exe'
+& $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ `
+    "/reference:$refPresFramework" `
+    "/reference:$refPresCore" `
+    "/reference:$refWinBase" `
+    /reference:System.Xaml.dll `
+    /reference:System.Web.Extensions.dll `
+    "/win32icon:$iconPath" `
+    "/resource:$ownedFiles,Subwake.InstalledFiles" `
+    "/out:$uninstallerExe" `
+    $uninstallerSrc $uninstallFilesSrc $i18nSrc
+if ($LASTEXITCODE -ne 0) { throw 'Uninstaller compilation failed.' }
 
 Write-Host '[5/6] Compressing installer payload...' -ForegroundColor Cyan
 $payloadZip = Join-Path $buildWork 'payload.zip'
@@ -184,7 +217,7 @@ $finalSetup = Join-Path $OutputDir 'Subwake-Setup.exe'
     "/win32icon:$iconPath" `
     "/resource:$versionFile,Subwake.ReleaseVersion" `
     "/out:$setupStub" `
-    $setupSrc $updateSrc $i18nSrc
+    $setupSrc $updateSrc $uninstallFilesSrc $i18nSrc
 if ($LASTEXITCODE -ne 0) { throw 'SubwakeSetup.cs compilation failed.' }
 
 $outStream = [System.IO.File]::Open($stagedSetup, [IO.FileMode]::CreateNew)

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AttachmentMeta, V1File, SvgDocumentRef, MediaPreview,
   ComposerAttachment,
   ModelConnections,
   NativeModel,
@@ -12,7 +13,8 @@ import type {
 import { useI18n } from "../i18n";
 import { hasDesktopBridge, makeRequestId } from "../lib/ipc";
 import { cn, modelEfforts } from "../lib/format";
-import { isV1RunActive, mapV1ApprovalToPendingRequest } from "../lib/v1Adapters";
+import { MediaAttachments } from "./MediaAttachments";
+import { buildAttachmentsFromFileIds, isV1RunActive, mapV1ApprovalToPendingRequest } from "../lib/v1Adapters";
 import { v1Api } from "../lib/v1Client";
 import {
   SubwakeMarkSmall,
@@ -37,6 +39,8 @@ export interface HistoryModalProps {
   models: NativeModel[];
   connections: ModelConnections | null;
   onToast: (msg: string, tone?: "info" | "done" | "error") => void;
+  onOpenSvg: (ref: SvgDocumentRef) => void;
+  onOpenPreview: (preview: MediaPreview) => void;
   onOpenChat?: (chatId: string) => void;
 }
 
@@ -92,16 +96,9 @@ function mergeMessagesBySeq(older: V1Message[], newer: V1Message[]): V1Message[]
   return [...map.values()].sort((a, b) => a.seq - b.seq);
 }
 
-function formatMessageText(msg: V1Message, attachmentBadge: string): string {
+function formatMessageText(msg: V1Message): string {
   const item = msg.item;
-  if (item.type === "user") {
-    const base = item.text || "";
-    if (Array.isArray(item.files) && item.files.length > 0) {
-      const suffix = item.files.map(() => attachmentBadge).join(" ");
-      return base ? `${base}\n${suffix}` : suffix;
-    }
-    return base;
-  }
+  if (item.type === "user") return item.text || "";
   if (item.type === "assistant") {
     if (item.text?.trim()) return item.text;
     if (Array.isArray(item.calls) && item.calls.length > 0) {
@@ -124,7 +121,7 @@ export function HistoryModal({
   models,
   connections,
   onToast,
-  onOpenChat,
+  onOpenChat, onOpenSvg, onOpenPreview,
 }: HistoryModalProps) {
   const { t, locale } = useI18n();
 
@@ -141,6 +138,8 @@ export function HistoryModal({
 
   // Chat detail view state
   const [target, setTarget] = useState<V1ChatListRow | null>(null);
+  const [detailFiles, setDetailFiles] = useState<Map<string, V1File>>(new Map());
+  const [runStatus, setRunStatus] = useState<{chatId: string; state: V1ChatListRow["run_state"]} | null>(null);
   const [messages, setMessages] = useState<V1Message[]>([]);
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -218,6 +217,8 @@ export function HistoryModal({
     olderAbortRef.current = null;
     setTarget(null);
     setMessages([]);
+    setDetailFiles(new Map());
+    setRunStatus(null);
     setHasMoreOlder(false);
     setPendingRequests([]);
     setSearchError("");
@@ -318,10 +319,12 @@ export function HistoryModal({
 
     try {
       const [msgRes, approvalRes] = await Promise.all([
-        v1Api.getChatMessages(chatId, { limit: MESSAGES_PAGE_LIMIT }, controller.signal),
+        v1Api.getChatMessages(chatId, { limit: MESSAGES_PAGE_LIMIT, include_detail: true }, controller.signal),
         v1Api.listApprovals(true).catch(() => ({ approvals: [] })),
       ]);
       if (controller.signal.aborted || targetIdRef.current !== chatId) return;
+      if (msgRes.run_state !== undefined) setRunStatus({ chatId, state: msgRes.run_state });
+      setDetailFiles((prev) => new Map([...prev, ...(msgRes.files ?? []).map((f) => [f.id, f] as const)]));
       const incoming = Array.isArray(msgRes.messages) ? msgRes.messages : [];
       setMessages((prev) => (resetScroll ? incoming : mergeMessagesBySeq(prev, incoming)));
       setHasMoreOlder((prev) =>
@@ -356,6 +359,8 @@ export function HistoryModal({
     lastAutoScrollCountRef.current = 0;
 
     setMessages([]);
+    setDetailFiles(new Map());
+    setRunStatus(null);
     setHasMoreOlder(false);
     setPendingRequests([]);
     setDetailLoading(true);
@@ -364,20 +369,29 @@ export function HistoryModal({
     setDetailError("");
     setReplyBusyId(null);
 
+    let flight = 0;
     const tick = async (initial: boolean) => {
-      if (!active || document.hidden) return;
-      await refreshDetailMessages(chatId, initial);
-      if (active && targetIdRef.current === chatId) {
+      if (!active) return;
+      const current = ++flight;
+      if (!document.hidden) await refreshDetailMessages(chatId, initial);
+      if (active && current === flight && targetIdRef.current === chatId) {
         timer = window.setTimeout(() => {
           void tick(false);
         }, 2500);
       }
     };
 
+    const onVisibility = () => {
+      if (document.hidden) return;
+      window.clearTimeout(timer);
+      void tick(false);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     void tick(true);
 
     return () => {
       active = false;
+      document.removeEventListener("visibilitychange", onVisibility);
       window.clearTimeout(timer);
       detailAbortRef.current?.abort();
       detailAbortRef.current = null;
@@ -401,10 +415,11 @@ export function HistoryModal({
     try {
       const res = await v1Api.getChatMessages(
         chatId,
-        { before: oldestSeq, limit: MESSAGES_PAGE_LIMIT },
+        { before: oldestSeq, limit: MESSAGES_PAGE_LIMIT, include_detail: true },
         controller.signal
       );
       if (controller.signal.aborted || targetIdRef.current !== chatId) return;
+      setDetailFiles((prev) => new Map([...prev, ...(res.files ?? []).map((f) => [f.id, f] as const)]));
       const older = Array.isArray(res.messages) ? res.messages : [];
       setMessages((prev) => mergeMessagesBySeq(older, prev));
       setHasMoreOlder(older.length >= MESSAGES_PAGE_LIMIT);
@@ -421,10 +436,12 @@ export function HistoryModal({
   }, [hasMoreOlder, loadingOlder, messages, onToast, target]);
 
   const transcriptMessages = useMemo(() => {
-    const items: Array<{ id: string; role: "user" | "assistant" | "meta"; text: string }> = [];
+    const items: Array<{ id: string; role: "user" | "assistant" | "meta"; text: string; attachments: AttachmentMeta[] }> = [];
     for (const msg of messages) {
-      const text = formatMessageText(msg, t("history.attachmentBadge"));
-      if (!text.trim()) continue;
+      const text = formatMessageText(msg);
+      const attachments = msg.item.type === "user"
+        ? buildAttachmentsFromFileIds(msg.item.files ?? [], detailFiles) : [];
+      if (!text.trim() && !attachments.length) continue;
       const role =
         msg.item.type === "user"
           ? "user"
@@ -434,13 +451,13 @@ export function HistoryModal({
       items.push({
         id: `v1-msg-${msg.seq}`,
         role,
-        text,
+        text, attachments,
       });
     }
     return items;
-  }, [messages, t]);
+  }, [messages, detailFiles]);
 
-  const isReplying = Boolean(target && isV1RunActive(target.run_state));
+  const isReplying = Boolean(target && isV1RunActive(runStatus?.chatId === target.id ? runStatus.state : target.run_state));
 
   // Scroll to bottom when initial transcript loads
   useEffect(() => {
@@ -589,6 +606,8 @@ export function HistoryModal({
     olderAbortRef.current = null;
     setTarget(null);
     setMessages([]);
+    setDetailFiles(new Map());
+    setRunStatus(null);
     setHasMoreOlder(false);
     setPendingRequests([]);
     setDetailError("");
@@ -889,7 +908,13 @@ export function HistoryModal({
                       )}
                     >
                       {msg.role === "user" ? (
-                        <div className="cy-history-user-bubble">{msg.text}</div>
+                        <div className="cy-history-user-bubble">
+                          {msg.text}
+                          {target && msg.attachments.length > 0 && <MediaAttachments sessionId={target.id}
+                            messageId={msg.id} attachments={msg.attachments} onOpenSvg={onOpenSvg}
+                            onOpenImageLightbox={(img) => onOpenPreview({name:img.name, image_url:img.src, path:img.path})}
+                            onError={(err) => onToast(err, "error")} />}
+                        </div>
                       ) : msg.role === "meta" ? (
                         <div className="cy-history-meta-line cy-mono">{msg.text}</div>
                       ) : (

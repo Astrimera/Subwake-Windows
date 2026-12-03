@@ -62,7 +62,7 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "extension.install_plugin",
                 "POST",
                 "extensions/plugins",
-                "Install a local compatible plugin directory. Body {directory, preview?}. The result includes the plugin id and its component ids.",
+                "Inspect a local plugin with body {directory, preview:true}. Review the components, then install with {directory, preview:false, expected_digest} using the returned preview_digest. If contents change, preview them again.",
                 mcp
             ),
             a!(
@@ -231,7 +231,7 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "permissions.update",
                 "PATCH",
                 "permissions",
-                "Change global write, shell or MCP permissions. Body {write?,shell?,mcp?} with ask, allow or deny. The user confirms the change."
+                "Update global tool permissions with {write?,shell?,mcp?,full_access?}. Decisions are ask, allow or deny. Full access is a separate boolean for every agent tier. In managed mode, changing these settings requires user confirmation."
             ),
             a!(
                 "intensity.settings",
@@ -370,13 +370,13 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "model.create",
                 "POST",
                 "models",
-                "Add a model using a ModelInput object."
+                "Add a model using a ModelInput object. For authenticated providers, pass service_id from model.services. Users configure credentials in Models and Connections."
             ),
             a!(
                 "model.update",
                 "PUT",
                 "models/{id}",
-                "Update a model using a ModelInput object."
+                "Update a model using a ModelInput object. Omit all credential fields. Use a saved service_id to select another connection."
             ),
             a!(
                 "model.remove",
@@ -424,13 +424,13 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "model.add_service",
                 "POST",
                 "model-services",
-                "Save a provider connection with a ServiceInput object. Use saved credential references."
+                "Add a credential-free provider with {name,url}. Users configure provider credentials in Models and Connections."
             ),
             a!(
                 "model.update_service",
                 "PUT",
                 "model-services/{id}",
-                "Update a provider connection with a ServiceInput object."
+                "Rename a provider connection with {name,url} and its existing URL. Saved credentials are preserved."
             ),
             a!(
                 "model.remove_service",
@@ -448,7 +448,7 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "model.link",
                 "POST",
                 "model-services/{id}/models",
-                "Link a model to a saved provider with a ModelInput object."
+                "Pass the saved provider id from model.services and body {spec}. The model uses the saved connection's endpoint and credentials."
             ),
             a!(
                 "summary.settings",

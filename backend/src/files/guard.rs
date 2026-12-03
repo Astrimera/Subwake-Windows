@@ -4,7 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-pub(super) struct Directory {
+pub(crate) struct Directory {
     handles: Vec<(File, PathBuf)>,
 }
 

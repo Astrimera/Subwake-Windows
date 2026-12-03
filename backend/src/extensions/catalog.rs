@@ -42,7 +42,9 @@ pub struct McpImport {
 pub struct PluginInstall {
     pub directory: PathBuf,
     #[serde(default)]
-    pub preview: bool,
+    pub preview: Option<bool>,
+    #[serde(default)]
+    pub expected_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -56,6 +58,8 @@ pub(super) struct Plugin {
     pub format: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub report: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
 }
 
 pub struct Catalog {
@@ -127,7 +131,7 @@ impl Store {
         validate_mcp(&spec)?;
         let entry = McpEntry { id: id(), spec };
         let mut tx = self.write().await?;
-        insert(&mut tx, "mcp_servers", &entry.id, &entry).await?;
+        super::ownership::register_independent_mcp(&mut tx, &entry).await?;
         emit(&mut tx, "extensions.changed", json!({"id":entry.id})).await?;
         self.commit(tx).await?;
         Ok(entry)
@@ -143,7 +147,7 @@ impl Store {
         if !preview && !parts.servers.is_empty() {
             let mut tx = self.write().await?;
             for server in &parts.servers {
-                insert(&mut tx, "mcp_servers", &server.id, server).await?;
+                super::ownership::register_independent_mcp(&mut tx, server).await?;
                 emit(&mut tx, "extensions.changed", json!({"id":server.id})).await?;
             }
             self.commit(tx).await?;
@@ -154,17 +158,25 @@ impl Store {
     }
 
     pub async fn import_plugin(&self, request: PluginInstall) -> Result<Value> {
-        let preview = request.preview;
-        let (plugin, parts) =
-            tokio::task::spawn_blocking(move || import::inspect(&request.directory))
-                .await
-                .map_err(Fault::internal)??;
+        let preview = request.preview == Some(true);
+        if request.preview == Some(false) && request.expected_digest.is_none() {
+            return Err(Fault::invalid("preview the plugin and provide expected_digest to confirm installation"));
+        }
+        let data = self.root.clone();
+        let package = tokio::task::spawn_blocking(move || {
+            super::snapshot::Package::capture(&data, &request.directory, preview)
+        }).await.map_err(Fault::internal)??;
+        let super::snapshot::Package { directory, digest, plugin, parts } = package;
         if preview {
             return Ok(
-                json!({"plugin":plugin,"preview":true,"skills":parts.skills,"mcp_servers":parts.servers}),
+                json!({"plugin":plugin,"preview":true,"preview_digest":digest,"skills":parts.skills,"mcp_servers":parts.servers}),
             );
         }
+        if request.expected_digest.as_ref().is_some_and(|expected| expected != &digest) {
+            return Err(Fault::conflict("plugin contents changed; preview the plugin again"));
+        }
         let mut tx = self.write().await?;
+        let previous = super::ownership::previous(&mut tx, &plugin.id).await?;
         for skill in parts.skills {
             insert(&mut tx, "skills", &skill.id, &skill).await?;
         }
@@ -172,8 +184,17 @@ impl Store {
             insert(&mut tx, "mcp_servers", &server.id, &server).await?;
         }
         insert(&mut tx, "plugins", &plugin.id, &plugin).await?;
+        if let Some(previous) = &previous {
+            super::ownership::prune_components(&mut tx, previous).await?;
+        }
         emit(&mut tx, "extensions.changed", json!({"id":plugin.id})).await?;
+        // The committed registration must retain its resource tree even if this
+        // request is cancelled while SQLite acknowledges the commit.
+        let _ = directory.keep();
         self.commit(tx).await?;
+        if let Some(previous) = &previous {
+            super::snapshot::retire(self, previous.snapshot.as_deref()).await;
+        }
         Ok(serde_json::to_value(plugin)?)
     }
 
@@ -187,24 +208,10 @@ impl Store {
             _ => return Err(Fault::missing("extension kind")),
         };
         let mut tx = self.write().await?;
-        let shared: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM chats c, json_each(c.settings,?) WHERE value=? UNION ALL
-             SELECT 1 FROM plugins p, json_each(p.spec,?) WHERE value=? UNION ALL
-             SELECT 1 FROM roles r, json_each(r.spec,?) WHERE value=?)",
-        )
-        .bind(format!("$.{table}"))
-        .bind(id)
-        .bind(format!("$.{table}"))
-        .bind(id)
-        .bind(format!("$.{table}"))
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await?;
-        if shared {
-            return Err(Fault::conflict(
-                "disable references to the extension before removing it",
-            ));
-        }
+        let previous = if table == "plugins" {
+            super::ownership::previous(&mut tx, id).await?
+        } else { None };
+        super::ownership::require_detached(&mut tx, &format!("$.{table}"), id).await?;
         // table is selected by the closed allowlist above; IDs use binds.
         if sqlx::query(AssertSqlSafe(format!("DELETE FROM {table} WHERE id=?")))
             .bind(id)
@@ -215,8 +222,15 @@ impl Store {
         {
             return Err(Fault::missing("extension"));
         }
+        if let Some(plugin) = &previous {
+            super::ownership::prune_components(&mut tx, plugin).await?;
+        }
         emit(&mut tx, "extensions.changed", json!({"id":id})).await?;
-        self.commit(tx).await
+        self.commit(tx).await?;
+        if let Some(plugin) = previous {
+            super::snapshot::retire(self, plugin.snapshot.as_deref()).await;
+        }
+        Ok(())
     }
 
     pub async fn catalog(&self, settings: &ChatSettings) -> Result<Catalog> {

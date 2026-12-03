@@ -135,17 +135,4 @@ impl Store {
             .map_err(Fault::internal)?
     }
 
-    pub(crate) async fn project_root(&self, id: &str) -> Result<PathBuf> {
-        let root: String = sqlx::query_scalar("SELECT root FROM projects WHERE id=?")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| Fault::missing("project"))?;
-        let canonical =
-            dunce::canonicalize(&root).map_err(|_| Fault::missing("project directory"))?;
-        if canonical != Path::new(&root) {
-            return Err(Fault::conflict("project directory changed"));
-        }
-        Ok(canonical)
-    }
 }

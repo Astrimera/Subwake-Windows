@@ -1,7 +1,7 @@
 use crate::error::{Fault, Result};
 use serde_json::{Value, json};
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
@@ -121,13 +121,25 @@ impl Drop for ProcessTree {
     }
 }
 
-pub async fn shell(root: &Path, script: &str, seconds: u64) -> Result<Value> {
+#[cfg(windows)]
+pub(crate) fn windows_system_dir() -> Result<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 1024];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as _) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err(Fault::invalid("Windows system directory unavailable"));
+    }
+    Ok(std::ffi::OsString::from_wide(&buf[..n]).into())
+}
+
+pub(crate) fn spawn_shell(root: &Path, script: &str) -> Result<(Child, ProcessTree)> {
     #[cfg(windows)]
     let mut command = {
-        let system = std::env::var_os("SystemRoot")
-            .ok_or_else(|| Fault::invalid("SystemRoot is unavailable"))?;
-        let powershell =
-            std::path::PathBuf::from(system).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let powershell = windows_system_dir()?
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
         let mut command = command(powershell);
         let script = format!(
             "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding;\n{script}"
@@ -152,38 +164,94 @@ pub async fn shell(root: &Path, script: &str, seconds: u64) -> Result<Value> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (mut child, tree) = spawn(&mut command)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Fault::invalid("command stdout is unavailable"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| Fault::invalid("command stderr is unavailable"))?;
-    let wait = async move {
-        let result = child.wait().await;
-        drop(tree);
-        result
-    };
-    let result = tokio::time::timeout(Duration::from_secs(seconds.clamp(1, 600)), async {
-        tokio::try_join!(wait, capture(stdout), capture(stderr))
-    })
-    .await;
-    match result {
-        Ok(Ok((status, stdout, stderr))) => {
-            Ok(json!({"ok":status.success(),"exit_code":status.code(),
-            "stdout":stdout.0,"stderr":stderr.0,"output_truncated":stdout.1 || stderr.1}))
-        }
-        Ok(Err(_)) => {
-            Ok(json!({"ok":false,"error":"could not observe command exit","outcome_unknown":true}))
-        }
-        Err(_) => Ok(json!({"ok":false,"error":"command timed out","outcome_unknown":true})),
+    spawn(&mut command)
+}
+
+pub(crate) struct CapturedOutput {
+    pub status: ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub truncated: bool,
+}
+
+pub(crate) async fn collect_output(
+    process: (Child, ProcessTree),
+    timeout: Duration,
+    per_stream_limit: usize,
+) -> std::io::Result<CapturedOutput> {
+    match observe_output(process, timeout, per_stream_limit).await? {
+        OutputOutcome::Exited(output) => Ok(output),
+        OutputOutcome::TimedOut { .. } => Err(std::io::ErrorKind::TimedOut.into()),
     }
 }
 
-async fn capture(mut stream: impl AsyncRead + Unpin) -> std::io::Result<(String, bool)> {
-    let mut bytes = Vec::new();
+enum OutputOutcome {
+    Exited(CapturedOutput),
+    TimedOut { stdout: Vec<u8>, stderr: Vec<u8> },
+}
+
+async fn observe_output(
+    (mut child, tree): (Child, ProcessTree),
+    timeout: Duration,
+    limit: usize,
+) -> std::io::Result<OutputOutcome> {
+    let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("missing stdout pipe"))?;
+    let stderr = child.stderr.take().ok_or_else(|| std::io::Error::other("missing stderr pipe"))?;
+    let mut tree = Some(tree);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let observation = async {
+        let wait = async {
+            let status = child.wait().await?;
+            // Descendants may still hold the pipes open after the shell exits.
+            drop(tree.take());
+            Ok::<_, std::io::Error>(status)
+        };
+        tokio::try_join!(wait, capture(stdout, limit, &mut out), capture(stderr, limit, &mut err))
+    };
+    match tokio::time::timeout(timeout, observation).await {
+        Ok(result) => {
+            let (status, out_truncated, err_truncated) = result?;
+            Ok(OutputOutcome::Exited(CapturedOutput {
+                status, stdout: out, stderr: err, truncated: out_truncated || err_truncated,
+            }))
+        }
+        Err(_) => {
+            // Close the job / kill the process group, then verify the shell exited.
+            // If termination cannot be observed, keep the uncertain-outcome path.
+            drop(tree.take());
+            tokio::time::timeout(Duration::from_secs(5), child.wait())
+                .await
+                .map_err(|_| std::io::Error::other("command termination unconfirmed"))??;
+            Ok(OutputOutcome::TimedOut { stdout: out, stderr: err })
+        }
+    }
+}
+
+pub async fn shell(root: &Path, script: &str, seconds: u64) -> Result<Value> {
+    let child = spawn_shell(root, script)?;
+    let seconds = seconds.clamp(1, 600);
+    match observe_output(child, Duration::from_secs(seconds), 48 * 1024).await {
+        Ok(OutputOutcome::Exited(output)) => Ok(json!({
+            "ok":output.status.success(), "exit_code":output.status.code(),
+            "stdout":String::from_utf8_lossy(&output.stdout), "stderr":String::from_utf8_lossy(&output.stderr),
+            "output_truncated":output.truncated,
+        })),
+        Ok(OutputOutcome::TimedOut { stdout, stderr }) => Ok(json!({
+            "ok":false, "exit_code":null, "timed_out":true, "timeout_seconds":seconds,
+            "error":"Command timed out and the shell exited. Check any partial effects before retrying.",
+            "stdout":String::from_utf8_lossy(&stdout), "stderr":String::from_utf8_lossy(&stderr),
+            "output_truncated":true,
+        })),
+        Err(_) => Ok(json!({"ok":false,"error":"could not observe command exit","outcome_unknown":true})),
+    }
+}
+
+async fn capture(
+    mut stream: impl AsyncRead + Unpin,
+    limit: usize,
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<bool> {
     let mut chunk = [0u8; 4096];
     let mut truncated = false;
     loop {
@@ -191,9 +259,27 @@ async fn capture(mut stream: impl AsyncRead + Unpin) -> std::io::Result<(String,
         if size == 0 {
             break;
         }
-        let keep = size.min(48 * 1024 - bytes.len());
+        let keep = size.min(limit - bytes.len());
         bytes.extend_from_slice(&chunk[..keep]);
         truncated |= keep < size;
     }
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+    Ok(truncated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_capture_drains_an_oversized_stream() -> std::io::Result<()> {
+        let limit = 512 * 1024;
+        let mut input = tokio::io::repeat(42).take(16 * 1024 * 1024);
+        let mut bytes = Vec::new();
+        let truncated = capture(&mut input, limit, &mut bytes).await?;
+        assert!(truncated);
+        assert_eq!(input.limit(), 0);
+        assert_eq!(bytes.len(), limit);
+        assert_eq!(bytes.capacity(), limit);
+        Ok(())
+    }
 }

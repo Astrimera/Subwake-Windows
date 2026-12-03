@@ -18,7 +18,8 @@ use super::transport::QueuedOutput;
 use super::transport::Transport;
 use super::transport::blocking_reader;
 use super::transport::blocking_writer;
-use super::watchdog::IsolateExecutionWatchdog;
+use crate::watchdog::IsolateExecutionWatchdog;
+use crate::watchdog::Observer;
 use codex_plugin_host::MAX_INSTANCES;
 use codex_plugin_host::protocol::ErrorCode;
 use codex_plugin_host::protocol::HostMessage;
@@ -130,7 +131,7 @@ pub(super) fn run() -> io::Result<()> {
 fn admit_turn(
     packet: Packet<HostMessage>,
     instance: Arc<Instance>,
-    observer: &super::watchdog::Observer,
+    observer: &Observer,
     command_tx: &mpsc::SyncSender<Command>,
 ) -> io::Result<()> {
     if instance.closed.load(Ordering::Acquire) {
@@ -211,7 +212,7 @@ fn execute(
             send_close(&outgoing_tx, instance, error)?;
             continue;
         };
-        watchdog.arm(instance.id, engine.handle());
+        watchdog.arm(instance.id, engine.handle(), std::time::Duration::from_millis(100));
         let result = engine
             .transport
             .ensure_open()

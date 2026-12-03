@@ -937,6 +937,14 @@
   font-weight: 600;
 }
 
+.cy-work-probe-review pre {
+  margin: 6px 0;
+  padding: 8px;
+  background: var(--bg-surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* Agent Credentials Vault & Bound Credential Chips */
 .cy-work-cred-banner {
   display: flex;

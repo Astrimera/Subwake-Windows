@@ -19,6 +19,15 @@ pub(crate) fn absolute_directory(raw: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Keep a model-supplied path bound to the directory name shown in the approval card.
+pub(crate) fn approved_directory(raw: &str) -> Result<PathBuf> {
+    let canonical = absolute_directory(raw)?;
+    if canonical != Path::new(raw) {
+        return Err(Fault::invalid("select the canonical directory path for approval"));
+    }
+    Ok(canonical)
+}
+
 pub fn relative(input: &str) -> Result<String> {
     let normalized = input.replace('\\', "/");
     let bad = normalized.is_empty()
@@ -72,11 +81,18 @@ impl Store {
             .project_id
             .as_deref()
             .ok_or_else(|| Fault::invalid("select a project for workspace tools"))?;
-        let root: String = sqlx::query_scalar("SELECT root FROM projects WHERE id=?")
+        self.project_root(project).await
+    }
+
+    pub(crate) async fn project_root(&self, project: &str) -> Result<PathBuf> {
+        let (root, trusted): (String, bool) = sqlx::query_as("SELECT root,workspace_trusted FROM projects WHERE id=?")
             .bind(project)
             .fetch_optional(&self.pool)
             .await?
             .ok_or_else(|| Fault::missing("project"))?;
+        if !trusted && !self.global_permissions().await?.full_access {
+            return Err(Fault::conflict("approve this project directory again to enable workspace access"));
+        }
         let path = dunce::canonicalize(&root)
             .map_err(|_| Fault::invalid("project directory is unavailable"))?;
         if path != Path::new(&root)

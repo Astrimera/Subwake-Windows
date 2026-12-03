@@ -57,6 +57,12 @@ pub struct ChatChange {
     pub read_through: Option<i64>,
 }
 
+macro_rules! chat_run_state { () => { "(SELECT r.state FROM runs r WHERE r.chat_id=c.id ORDER BY
+                 (r.state IN ('succeeded','failed','cancelled')) ASC,
+                 (r.awaiting_reports<>0) ASC,
+                 CASE WHEN r.state NOT IN ('succeeded','failed','cancelled') THEN (r.started_at IS NULL) ELSE 0 END,
+                 r.seq DESC LIMIT 1)" }; }
+
 #[derive(Serialize, sqlx::FromRow)]
 pub struct ChatListRow {
     #[sqlx(flatten)]
@@ -169,6 +175,15 @@ impl Store {
         Ok(chat)
     }
 
+    pub(crate) async fn chat_run_state(&self, id: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(concat!(
+            "SELECT ", chat_run_state!(), " FROM chats c WHERE c.id=?"
+        ))
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn find_chats(&self, filter: ChatFilter<'_>) -> Result<Page<ChatListRow>> {
         let ChatFilter {
             project,
@@ -185,18 +200,14 @@ impl Store {
         let key = Cursor::decode(cursor)?;
         let limit = limit.unwrap_or(100).clamp(1, 200);
         let mode = mode.map(ChatMode::as_str);
-        let rows: Vec<ChatListRow> = sqlx::query_as(
+        let rows: Vec<ChatListRow> = sqlx::query_as(concat!(
             "SELECT c.*, (4*(c.kind='top')+2*COALESCE(p.manager_chat_id=c.id,0)+c.pinned) AS priority,
              (SELECT COUNT(*) FROM messages m LEFT JOIN runs r ON r.id=m.run_id
                WHERE m.chat_id=c.id AND m.seq>c.read_seq
                AND COALESCE(r.silent, 0)=0
                AND json_extract(m.item,'$.type') IN ('assistant','notice')
                AND COALESCE(json_extract(m.item,'$.text'),'') <> '') AS unread,
-             (SELECT r.state FROM runs r WHERE r.chat_id=c.id ORDER BY
-                 (r.state IN ('succeeded','failed','cancelled')) ASC,
-                 (r.awaiting_reports<>0) ASC,
-                 CASE WHEN r.state NOT IN ('succeeded','failed','cancelled') THEN (r.started_at IS NULL) ELSE 0 END,
-                 r.seq DESC LIMIT 1) AS run_state
+             ", chat_run_state!(), " AS run_state
              FROM chats c LEFT JOIN projects p ON p.id=c.project_id
              WHERE (? OR c.archived=0) AND (? IS NULL OR c.id=? OR c.parent_id=?)
              AND (? IS NULL OR c.mode=?)
@@ -209,7 +220,7 @@ impl Store {
                  OR EXISTS(SELECT 1 FROM inputs i JOIN runs r ON i.run_id=r.id
                  WHERE r.chat_id=c.id AND instr(lower(json_extract(i.item,'$.text')),lower(?))>0))
              AND (? IS NULL OR (-priority,-c.updated_at,c.id) > (?,?,?))
-             ORDER BY priority DESC,c.updated_at DESC,c.id LIMIT ?")
+             ORDER BY priority DESC,c.updated_at DESC,c.id LIMIT ?"))
             .bind(archived).bind(scope).bind(scope).bind(scope)
             .bind(mode).bind(mode)
             .bind(project).bind(project).bind(project).bind(project)

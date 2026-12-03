@@ -1,3 +1,4 @@
+mod review_sandbox;
 mod acp;
 mod agents;
 mod computer;
@@ -68,9 +69,24 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
         &format!("http://{}", listener.local_addr()?),
     )?);
     store.finish_agent_quit().await?;
-    store.recover().await?;
+    let restart_id = std::env::var("SUBWAKE_RESTART_REQUEST_ID").ok();
+    let deferred = store.recover_startup(restart_id.as_deref()).await?;
     write_connection(&root, listener.local_addr()?, &token)?;
-    let mut scheduler = tokio::spawn(app.clone().schedule());
+    let restart_store = store.clone();
+    let stopping = shutdown.clone();
+    let scheduler_app = app.clone();
+    let mut scheduler = tokio::spawn(async move {
+        let restart = async move {
+            if let Some((run, request)) = deferred {
+                tokio::select! {
+                    _ = stopping.cancelled() => {},
+                    result = restart_store.resume_after_restart(&run, &request) => result?,
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(scheduler_app.schedule(), restart).map(|_| ())
+    });
     tracing::info!(address = %listener.local_addr()?, "Subwake backend ready");
     let server = axum::serve(listener, http::router(app, token))
         .with_graceful_shutdown(shutdown.clone().cancelled_owned())
@@ -110,6 +126,9 @@ fn write_connection(root: &Path, address: SocketAddr, token: &str) -> Result<()>
 }
 
 pub fn default_data_dir() -> Result<PathBuf> {
+    if let Some(legacy_override) = std::env::var_os("CODEY_DATA_DIR").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(legacy_override));
+    }
     #[cfg(windows)]
     let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
@@ -117,5 +136,14 @@ pub fn default_data_dir() -> Result<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
     let base = root.context("use --data-dir to select a Subwake data directory")?;
-    Ok(base.join("Subwake").join("backend-v1"))
+    let current = base.join("Subwake").join("backend-v1");
+    let legacy = base.join("CodeY").join("backend-v1");
+    for dir in [&current, &legacy] {
+        for name in ["subwake.sqlite3", "codey.sqlite3"] {
+            if dir.join(name).try_exists()? {
+                return Ok(dir.clone());
+            }
+        }
+    }
+    Ok(current)
 }

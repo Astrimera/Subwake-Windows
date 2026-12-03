@@ -51,6 +51,7 @@ export interface SvgCanvasState {
   focusedNote: string | null;
   draftRegion: SvgRegion | null;
   blocked: boolean;
+  readOnly: boolean;
 }
 
 export interface SvgEditCallbacks {
@@ -763,7 +764,8 @@ function drawOverlay(
   selected: string | null,
   notes: readonly SvgNote[],
   focusedNote: string | null,
-  draft: SvgRegion | null
+  draft: SvgRegion | null,
+  readOnly: boolean
 ): void {
   const { doc, overlay, root } = scene;
   const layers: SVGElement[] = [];
@@ -783,7 +785,7 @@ function drawOverlay(
         "vector-effect": "non-scaling-stroke",
       })
     );
-    if (selectedObj.box.width > 0 && selectedObj.box.height > 0) {
+    if (!readOnly && selectedObj.box.width > 0 && selectedObj.box.height > 0) {
       for (const idx of [0, 1, 3] as const) {
         const pt = selectedObj.corners[idx];
         layers.push(
@@ -960,7 +962,8 @@ export function mountSandboxedSvg(
       activeSelected,
       ui.notes,
       ui.focusedNote,
-      regionOverride ?? ui.draftRegion
+      regionOverride ?? ui.draftRegion,
+      ui.readOnly
     );
   }
 
@@ -1008,7 +1011,7 @@ export function mountSandboxedSvg(
       const isResize = targetEl?.getAttribute("data-svg-resize") === "true";
       const key = isResize ? ui.selected : findShapeAt(scene, targetEl, event.altKey);
       options.callbacksRef.current.onSelect(key);
-      if (!key) return;
+      if (!key || ui.readOnly) return;
       const obj = computeShapeGeometry(scene, key);
       if (!obj) return;
 

@@ -18,7 +18,7 @@ test("tray quit uses the explicit cancellation route on an attached backend", as
 
 test("an older backend receives shutdown after the desktop persists the quit intent", async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "subwake-quit-test-"));
-  const database = path.join(dir, "subwake.sqlite3");
+  const database = path.join(dir, "codey.sqlite3");
   const marker = path.join(dir, "cancel-agents-on-quit");
   try {
     await fs.writeFile(database, "");

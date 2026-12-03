@@ -5,6 +5,7 @@ mod service;
 mod session_runtime;
 mod ui;
 mod v8_init;
+mod watchdog;
 
 pub(crate) type TaskFailureHandler = std::sync::Arc<dyn Fn(String) + Send + Sync>;
 

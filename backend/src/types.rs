@@ -44,18 +44,32 @@ pub struct Permissions {
 }
 
 impl Permissions {
+    pub(crate) const FULL: Self = Self {
+        write: Decision::Allow,
+        shell: Decision::Allow,
+        mcp: Decision::Allow,
+    };
+    pub(crate) const READ_ONLY: Self = Self {
+        write: Decision::Deny,
+        shell: Decision::Deny,
+        mcp: Decision::Deny,
+    };
+
     pub fn restrict(&self, ceiling: &Self) -> Self {
-        fn restrict(a: Decision, b: Decision) -> Decision {
-            match (a, b) {
-                (Decision::Deny, _) | (_, Decision::Deny) => Decision::Deny,
-                (Decision::Ask, _) | (_, Decision::Ask) => Decision::Ask,
-                _ => Decision::Allow,
-            }
-        }
         Self {
-            write: restrict(self.write, ceiling.write),
-            shell: restrict(self.shell, ceiling.shell),
-            mcp: restrict(self.mcp, ceiling.mcp),
+            write: self.write.restrict(ceiling.write),
+            shell: self.shell.restrict(ceiling.shell),
+            mcp: self.mcp.restrict(ceiling.mcp),
+        }
+    }
+}
+
+impl Decision {
+    pub(crate) fn restrict(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Deny, _) | (_, Self::Deny) => Self::Deny,
+            (Self::Ask, _) | (_, Self::Ask) => Self::Ask,
+            _ => Self::Allow,
         }
     }
 }
@@ -107,6 +121,7 @@ pub struct Project {
     pub title: String,
     pub root: String,
     pub manager_chat_id: Option<String>,
+    pub workspace_trusted: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

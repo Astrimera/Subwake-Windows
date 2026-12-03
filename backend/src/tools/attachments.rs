@@ -15,7 +15,7 @@ pub async fn read(store: &Store, chat: &Chat, name: &str, args: &Value) -> Resul
         if store.run(id).await?.task_id.as_deref() != Some(&task.id) {
             return Err(Fault::missing("published task artifact"));
         }
-    } else if file.chat_id != chat.id {
+    } else if file.chat_id != chat.id && !store.global_permissions().await?.full_access {
         return Err(Fault::missing("file in this chat"));
     }
     let text = if file.media_type == "image/svg+xml" {

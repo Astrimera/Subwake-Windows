@@ -46,6 +46,19 @@ impl Store {
             .ok_or_else(|| Fault::missing("file"))
     }
 
+    pub(crate) async fn message_files(&self, chat: &str, ids: &[&str]) -> Result<Vec<File>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(sqlx::query_as(
+            "SELECT * FROM files WHERE chat_id=? AND id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(chat)
+        .bind(serde_json::to_string(ids)?)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     pub async fn files(&self, chat: &str, cursor: Option<&str>, limit: i64) -> Result<Page<File>> {
         let key = Cursor::decode(cursor)?;
         let limit = limit.clamp(1, 300);
@@ -90,9 +103,21 @@ impl Store {
     }
 
     pub async fn publish(&self, chat: &Chat, run: Option<&Run>, path: &str) -> Result<File> {
-        let logical = paths::relative(path)?;
         let root = self.workspace(chat).await?;
-        let resolved = paths::existing(&root, &logical)?;
+        self.publish_from(chat, run, path, &root, true).await
+    }
+
+    pub(crate) async fn publish_from(
+        &self,
+        chat: &Chat,
+        run: Option<&Run>,
+        path: &str,
+        root: &std::path::Path,
+        in_project: bool,
+    ) -> Result<File> {
+        let logical = paths::relative(path)?;
+        let resolved = paths::existing(root, &logical)?;
+        let root = root.to_owned();
         let name = logical.rsplit('/').next().unwrap().to_owned();
         let content =
             tokio::task::spawn_blocking(move || read_scoped(&root, &resolved, FILE_LIMIT))
@@ -102,7 +127,7 @@ impl Store {
             &chat.id,
             run.map(|run| run.id.as_str()),
             name,
-            Some(logical),
+            in_project.then_some(logical),
             content,
         )
         .await

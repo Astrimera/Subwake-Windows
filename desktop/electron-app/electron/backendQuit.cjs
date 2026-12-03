@@ -20,8 +20,13 @@ async function rememberQuit(dataDir) {
   try {
     await fs.access(path.join(dataDir, "subwake.sqlite3"));
   } catch (error) {
-    if (error.code === "ENOENT") return;
-    throw error;
+    if (error.code !== "ENOENT") throw error;
+    try {
+      await fs.access(path.join(dataDir, "codey.sqlite3"));
+    } catch (legacyError) {
+      if (legacyError.code === "ENOENT") return;
+      throw legacyError;
+    }
   }
   const marker = await fs.open(path.join(dataDir, "cancel-agents-on-quit"), "a", 0o600);
   try {

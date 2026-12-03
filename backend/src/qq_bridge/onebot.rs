@@ -9,6 +9,7 @@ use std::time::Duration;
 
 #[derive(Clone)]
 pub(crate) struct OneBotClient {
+    pub(crate) native: super::native::NativeClient,
     local: reqwest::Client,
     media: reqwest::Client,
 }
@@ -39,7 +40,7 @@ impl OneBotClient {
             .connect_timeout(Duration::from_secs(8))
             .build()
             .map_err(Fault::internal)?;
-        Ok(Self { local, media })
+        Ok(Self { local, media, native: Default::default() })
     }
 
     pub(crate) async fn call_action(
@@ -49,6 +50,9 @@ impl OneBotClient {
         action: &str,
         params: Value,
     ) -> Result<Value> {
+        if self.native.selected() {
+            return self.native.action(action, params).await;
+        }
         let endpoint = format!("{}/{}", base_url.trim_end_matches('/'), action);
         let mut req = self.local.post(&endpoint).json(&params);
         if !token.trim().is_empty() {

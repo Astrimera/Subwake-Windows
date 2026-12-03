@@ -34,15 +34,21 @@ impl Store {
 
     pub async fn decide(&self, approval: &str, allow: bool) -> Result<Run> {
         let mut tx = self.write().await?;
+        let run = Self::decide_in(&mut tx, approval, allow).await?;
+        self.commit(tx).await?;
+        Ok(run)
+    }
+
+    pub(crate) async fn decide_in(db: &mut SqliteConnection, approval: &str, allow: bool) -> Result<Run> {
         let (run_id, state, call_id, call_json, detail): (String, String, String, String, String) =
             sqlx::query_as("SELECT a.run_id,a.state,a.call_id,c.call,a.detail FROM approvals a JOIN calls c ON c.id=a.call_id WHERE a.id=?")
-                .bind(approval).fetch_optional(&mut *tx).await?.ok_or_else(|| Fault::missing("approval"))?;
+                .bind(approval).fetch_optional(&mut *db).await?.ok_or_else(|| Fault::missing("approval"))?;
         if serde_json::from_str::<Value>(&detail)?["kind"] != "permission" {
             return Err(Fault::invalid(
                 "answer the question instead of approving a command",
             ));
         }
-        let run = require_run(&mut tx, &run_id).await?;
+        let run = require_run(db, &run_id).await?;
         let decision = if allow { "approved" } else { "denied" };
         if state == decision {
             return Ok(run);
@@ -51,7 +57,7 @@ impl Store {
             return Err(Fault::conflict("approval has already been resolved"));
         }
         resolve_permission(
-            &mut tx,
+            db,
             &run,
             approval,
             &call_id,
@@ -60,13 +66,18 @@ impl Store {
             true,
         )
         .await?;
-        self.commit(tx).await?;
-        self.run(&run_id).await
+        require_run(db, &run_id).await
     }
 
     pub async fn answer(&self, approval: &str, answer: &str) -> Result<Run> {
-        crate::types::nonempty(answer, 64 * 1024, "answer")?;
         let mut tx = self.write().await?;
+        let run = Self::answer_in(&mut tx, approval, answer).await?;
+        self.commit(tx).await?;
+        Ok(run)
+    }
+
+    pub(crate) async fn answer_in(db: &mut SqliteConnection, approval: &str, answer: &str) -> Result<Run> {
+        crate::types::nonempty(answer, 64 * 1024, "answer")?;
         let (run_id, state, call_id, call_json, detail, old_answer): (
             String,
             String,
@@ -79,10 +90,10 @@ impl Store {
                 FROM approvals a JOIN calls c ON c.id=a.call_id WHERE a.id=?",
         )
         .bind(approval)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut *db)
         .await?
         .ok_or_else(|| Fault::missing("question"))?;
-        let run = require_run(&mut tx, &run_id).await?;
+        let run = require_run(db, &run_id).await?;
         if serde_json::from_str::<Value>(&detail)?["kind"] != "question" {
             return Err(Fault::invalid("the request needs a permission decision"));
         }
@@ -96,10 +107,10 @@ impl Store {
             .bind(answer)
             .bind(now())
             .bind(approval)
-            .execute(&mut *tx)
+            .execute(&mut *db)
             .await?;
         record_output(
-            &mut tx,
+            db,
             &run,
             &call_id,
             &serde_json::from_str(&call_json)?,
@@ -107,15 +118,14 @@ impl Store {
         )
         .await?;
         run_event(
-            &mut tx,
+            db,
             &run,
             "approval.resolved",
             json!({"approval_id":approval,"decision":"answered"}),
         )
         .await?;
-        change_state(&mut tx, &run, "queued", None).await?;
-        self.commit(tx).await?;
-        self.run(&run_id).await
+        change_state(db, &run, "queued", None).await?;
+        require_run(db, &run_id).await
     }
 }
 
@@ -123,8 +133,11 @@ pub(super) async fn record_request(
     db: &mut SqliteConnection,
     run: &Run,
     call: &PendingCall,
-    detail: Value,
+    mut detail: Value,
 ) -> Result<String> {
+    if let Some(args) = detail.get_mut("arguments") {
+        super::secret_history::redact_arguments(&call.call.name, args);
+    }
     let changed = sqlx::query(
         "UPDATE calls SET state='approval' WHERE id=? AND run_id=? AND state='pending'",
     )
@@ -187,9 +200,11 @@ async fn resolve_permission(
     manual: bool,
 ) -> Result<()> {
     let decision = if allow { "approved" } else { "denied" };
-    sqlx::query("UPDATE approvals SET state=?,resolved_at=? WHERE id=?")
+    let source = if manual { "user" } else { "global_permissions" };
+    sqlx::query("UPDATE approvals SET state=?,resolved_at=?,detail=json_set(detail,'$.source',?) WHERE id=?")
         .bind(decision)
         .bind(now())
+        .bind(source)
         .bind(approval)
         .execute(&mut *db)
         .await?;
@@ -208,7 +223,6 @@ async fn resolve_permission(
         };
         record_output(db, run, call_id, call, &json!({"ok":false,"error":error})).await?;
     }
-    let source = if manual { "user" } else { "global_permissions" };
     run_event(
         db,
         run,

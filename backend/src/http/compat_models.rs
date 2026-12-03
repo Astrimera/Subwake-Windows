@@ -33,15 +33,16 @@ async fn save(
     State(s): State<Arc<Service>>,
     Body(input): Body<ServiceInput>,
 ) -> Result<Json<Value>> {
-    Ok(Json(json!(s.store.save_model_service(None, input).await?)))
+    Ok(Json(json!(s.store.save_model_service(None, input, false).await?)))
 }
 async fn update(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
+    agent: Option<axum::Extension<super::agent_app::AgentRequest>>,
     Body(input): Body<ServiceInput>,
 ) -> Result<Json<Value>> {
     Ok(Json(json!(
-        s.store.save_model_service(Some(&id), input).await?
+        s.store.save_model_service(Some(&id), input, agent.is_some()).await?
     )))
 }
 async fn remove(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {

@@ -62,13 +62,7 @@ impl InProcessCodeModeSession {
     ) -> Self {
         Self {
             runtime: SessionRuntime::new_with_task_failure_handler(task_failure_handler),
-            options: CodeModeSessionOptions {
-                cell_execution_limits: CodeModeSessionCellExecutionLimits {
-                    max_heap_size_bytes: None,
-                    ..options.cell_execution_limits
-                },
-                ..options
-            },
+            options,
         }
     }
 
@@ -84,7 +78,7 @@ impl InProcessCodeModeSession {
         let started = self
             .runtime
             .execute(
-                runtime_request(request, self.options.output_truncation),
+                runtime_request(request, &self.options)?,
                 runtime::ObserveMode::YieldAfter(self.resolve_yield_timeout(yield_time_ms))
                     .with_yield_signal(preempt.unwrap_or_default()),
                 Arc::new(ProtocolDelegate { delegate }),
@@ -121,7 +115,7 @@ impl InProcessCodeModeSession {
         let started = self
             .runtime
             .execute(
-                runtime_request(request, self.options.output_truncation),
+                runtime_request(request, &self.options)?,
                 runtime::ObserveMode::PendingFrontier,
                 Arc::new(ProtocolDelegate { delegate }),
             )
@@ -377,10 +371,19 @@ impl runtime::SessionRuntimeDelegate for ProtocolDelegate {
 
 fn runtime_request(
     request: ExecuteRequest,
-    output_truncation: CodeModeOutputTruncation,
-) -> runtime::CreateCellRequest {
-    runtime::CreateCellRequest {
-        output_truncation,
+    options: &CodeModeSessionOptions,
+) -> Result<runtime::CreateCellRequest, String> {
+    let max_heap_size_bytes = options
+        .cell_execution_limits
+        .max_heap_size_bytes
+        .unwrap_or(crate::runtime::DEFAULT_CELL_HEAP_BYTES)
+        .min(crate::runtime::MAX_CELL_HEAP_BYTES);
+    if max_heap_size_bytes < crate::runtime::MIN_CELL_HEAP_BYTES {
+        return Err("cell heap limit is too small to initialize V8".to_string());
+    }
+    Ok(runtime::CreateCellRequest {
+        output_truncation: options.output_truncation,
+        max_heap_size_bytes,
         tool_call_id: request.tool_call_id,
         enabled_tools: request
             .enabled_tools
@@ -399,7 +402,7 @@ fn runtime_request(
             })
             .collect(),
         source: request.source,
-    }
+    })
 }
 
 fn runtime_cell_id(cell_id: &CellId) -> runtime::CellId {

@@ -79,9 +79,10 @@ async fn standalone_responsibility_uses_one_chat_for_manual_and_scheduled_runs()
         .await?;
     assert_eq!(updated["chat_id"], chat_id);
     assert_eq!(updated["project_id"], Value::Null);
-    let pool =
-        SqlitePool::connect_with(SqliteConnectOptions::new().filename(root.join("subwake.sqlite3")))
-            .await?;
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new().filename(root.join("subwake.sqlite3")),
+    )
+    .await?;
     sqlx::query("UPDATE responsibilities SET next_at=1 WHERE id=?")
         .bind(id(&work))
         .execute(&pool)
@@ -302,9 +303,10 @@ async fn work_continues_in_one_chat_with_scoped_memory_and_durable_triggers() ->
         .await?;
     backend.stop().await?;
     // Advance the stored clock while the process is down to exercise restart catch-up.
-    let db =
-        SqlitePool::connect_with(SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")))
-            .await?;
+    let db = SqlitePool::connect_with(
+        SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")),
+    )
+    .await?;
     sqlx::query("UPDATE responsibilities SET next_at=1 WHERE id=?")
         .bind(id(&work))
         .execute(&db)
@@ -539,18 +541,19 @@ async fn scheduled_responsibility_silent_reply_suppresses_chat_clutter_and_recor
     assert_eq!(work["chat_id"], "top");
 
     // 1. Trigger a scheduled run that returns [SILENT]
-    let pool =
-        SqlitePool::connect_with(SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")))
-            .await?;
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")),
+    )
+    .await?;
     sqlx::query("UPDATE responsibilities SET next_at=1 WHERE id=?")
         .bind(id(&work))
         .execute(&pool)
         .await?;
     let state = backend
         .poll("/responsibilities", |v| {
-            v["items"][0]["runs"].as_array().is_some_and(|r| {
-                r.len() == 1 && r[0]["run_state"] == "succeeded"
-            })
+            v["items"][0]["runs"]
+                .as_array()
+                .is_some_and(|r| r.len() == 1 && r[0]["run_state"] == "succeeded")
         })
         .await?;
     let first_run = &state["items"][0]["runs"][0];
@@ -592,19 +595,77 @@ async fn scheduled_responsibility_silent_reply_suppresses_chat_clutter_and_recor
     pool.close().await;
     let state2 = backend
         .poll("/responsibilities", |v| {
-            v["items"][0]["runs"].as_array().is_some_and(|r| {
-                r.len() == 2 && r[0]["run_state"] == "succeeded"
-            })
+            v["items"][0]["runs"]
+                .as_array()
+                .is_some_and(|r| r.len() == 2 && r[0]["run_state"] == "succeeded")
         })
         .await?;
     assert_eq!(state2["items"][0]["runs"][0]["silent"], false);
     let top_messages2 = backend.get("/chats/top/messages").await?;
-    assert!(
-        array(&top_messages2["messages"]).iter().any(|m| {
-            m["item"]["text"]
-                .as_str()
-                .is_some_and(|t| t.contains("发现 2 项即将到期的新事项"))
-        })
-    );
+    assert!(array(&top_messages2["messages"]).iter().any(|m| {
+        m["item"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("发现 2 项即将到期的新事项"))
+    }));
     backend.stop().await
+}
+
+#[tokio::test]
+async fn a_due_command_probe_waits_for_its_slot_and_obeys_live_revocation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project_dir = tmp.path().join("project");
+    std::fs::create_dir(&project_dir)?;
+    let back = Backend::start(&tmp.path().join("data"), &tmp.path().join("unused")).await?;
+    let proj = back
+        .post(
+            "/projects",
+            json!({"title":"Probe fixture","root":project_dir}),
+        )
+        .await?;
+    back.patch("/permissions", json!({"shell":"ask"})).await?;
+    #[cfg(windows)]
+    let command = "[IO.File]::WriteAllText([IO.Path]::Combine([Environment]::CurrentDirectory,'observed.txt'),'fixture')";
+    #[cfg(not(windows))]
+    let command = "echo fixture > observed.txt";
+    let work=back.post("/responsibilities",json!({"request_id":"probe-ask","project_id":id(&proj),
+        "plan":{"title":"Check temporary project","objective":"Check fixture","deliverable":"Report",
+        "trigger":{"kind":"command_probe","command":command,"minutes":1}}})).await?;
+    let key = id(&work);
+    let find = |rows: &Value| {
+        array(&rows["items"])
+            .iter()
+            .find(|v| v["id"] == key)
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let pending = back
+        .poll("/responsibilities", |rows| {
+            find(rows)["pending_probe_approval"] == true
+        })
+        .await?;
+    let first = find(&pending);
+    assert!(!project_dir.join("observed.txt").exists());
+    let decide = format!("/responsibilities/{key}/probe-decision");
+    let outdated = back
+        .post(
+            &decide,
+            json!({"revision":first["revision"],"due_at":0,"allow":true}),
+        )
+        .await;
+    assert!(outdated.is_err());
+    back.patch("/permissions", json!({"shell":"deny"})).await?;
+    back.poll("/responsibilities", |rows| {
+        find(rows)["last_error"].is_string()
+    })
+    .await?;
+    assert!(!project_dir.join("observed.txt").exists());
+    assert!(
+        back.post(
+            &decide,
+            json!({"revision":first["revision"],"due_at":first["next_at"],"allow":true})
+        )
+        .await
+        .is_err()
+    );
+    back.stop().await
 }

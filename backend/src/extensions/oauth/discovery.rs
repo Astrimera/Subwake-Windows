@@ -1,11 +1,12 @@
 use crate::error::{Fault, Result};
+use crate::extensions::http_endpoint;
 use crate::provider::stream;
 use reqwest::{
     Client, Url,
     header::{HeaderMap, WWW_AUTHENTICATE},
 };
 use serde_json::{Value, json};
-use std::{net::IpAddr, time::Duration};
+use std::time::Duration;
 
 pub(super) struct Endpoint {
     pub resource: String,
@@ -19,14 +20,7 @@ pub(super) struct Endpoint {
 
 pub(super) fn secure_url(value: &str) -> Result<Url> {
     let url = Url::parse(value).map_err(|_| Fault::invalid("invalid OAuth URL"))?;
-    let loopback = url.host_str().is_some_and(|host| {
-        host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    });
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+    if !http_endpoint::permits_credentials(&url)
         || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
@@ -52,7 +46,7 @@ fn well_known(base: &Url, prefix: &str, include_path: bool) -> Url {
 }
 
 async fn get(client: &Client, url: Url) -> Result<Value> {
-    let response = client
+    let response = http_endpoint::client(client, &url)?
         .get(url)
         .timeout(Duration::from_secs(8))
         .send()
@@ -71,7 +65,7 @@ pub(super) async fn discover(
     configured: &[String],
 ) -> Result<Endpoint> {
     let url = secure_url(server)?;
-    let probe=client.post(url.clone()).headers(headers.clone())
+    let probe=http_endpoint::client(client, &url)?.post(url.clone()).headers(headers.clone())
         .header("accept","application/json, text/event-stream")
         .header("MCP-Protocol-Version","2026-07-28").header("Mcp-Method","server/discover")
         .json(&json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{
@@ -186,7 +180,7 @@ pub(super) async fn register(
         .registration
         .clone()
         .ok_or_else(|| Fault::invalid("configure the MCP OAuth client_id for this service"))?;
-    let response=client.post(url).timeout(Duration::from_secs(12)).json(&json!({
+    let response=http_endpoint::client(client, &url)?.post(url).timeout(Duration::from_secs(12)).json(&json!({
         "client_name":"Subwake","redirect_uris":[redirect],"grant_types":["authorization_code","refresh_token"],
         "response_types":["code"],"token_endpoint_auth_method":"none","application_type":"native",
     })).send().await.map_err(|_|Fault::upstream("MCP OAuth client registration failed"))?;

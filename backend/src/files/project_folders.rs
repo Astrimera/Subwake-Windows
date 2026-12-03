@@ -1,6 +1,6 @@
-use super::paths::absolute_directory;
+use super::paths::approved_directory;
 use crate::error::{Fault, Result};
-use crate::store::Store;
+use crate::store::{PendingCall, Store};
 use crate::types::Project;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -21,7 +21,10 @@ pub(crate) struct FolderSearch {
 }
 
 impl Store {
-    pub(crate) async fn find_project_folders(&self, request: FolderSearch) -> Result<Value> {
+    pub(crate) async fn find_project_folders(&self, request: FolderSearch, call: &PendingCall) -> Result<Value> {
+        if request.within.is_some() && !call.approved && !self.global_permissions().await?.full_access {
+            return Err(Fault::conflict("searching this directory requires user approval"));
+        }
         let storage = self.root.clone();
         let registered = if request.within.is_none() {
             self.projects().await?
@@ -44,7 +47,7 @@ fn find(request: FolderSearch, storage: &Path, registered: &[Project]) -> Result
     let explicit = request.within.is_some();
     let roots = match request.within {
         Some(root) => {
-            let path = absolute_directory(&root)?;
+            let path = approved_directory(&root)?;
             if path.starts_with(storage) {
                 return Err(Fault::invalid("select a folder outside Subwake storage"));
             }
@@ -65,7 +68,7 @@ fn find(request: FolderSearch, storage: &Path, registered: &[Project]) -> Result
             truncated = true;
             break;
         }
-        if !scanned.insert(path.clone()) {
+        if !scanned.insert(path.clone()) || !dunce::canonicalize(&path).is_ok_and(|resolved| resolved == path) {
             continue;
         }
         let entries = match fs::read_dir(&path) {
@@ -116,23 +119,11 @@ fn find(request: FolderSearch, storage: &Path, registered: &[Project]) -> Result
 }
 
 fn default_roots(storage: &Path, registered: &[Project]) -> Vec<PathBuf> {
-    let mut paths = vec![];
-    if let Some(home) = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        let home = PathBuf::from(home);
-        paths.extend([home.join("Documents"), home.join("Desktop"), home]);
-    }
-    paths.extend(
-        registered
-            .iter()
-            .filter_map(|project| Path::new(&project.root).parent().map(Path::to_path_buf)),
-    );
-    #[cfg(windows)]
-    paths.extend(fixed_drives());
-    let mut seen = HashSet::new();
-    paths
-        .into_iter()
-        .filter_map(|path| absolute_directory(path.to_str()?).ok())
-        .filter(|path| !path.starts_with(storage) && seen.insert(path.clone()))
+    registered
+        .iter()
+        .filter(|project| project.workspace_trusted)
+        .filter_map(|project| approved_directory(&project.root).ok())
+        .filter(|path| !path.starts_with(storage) && !storage.starts_with(path))
         .collect()
 }
 
@@ -150,18 +141,4 @@ fn directory_entry(entry: &fs::DirEntry) -> bool {
     }
     #[cfg(not(windows))]
     true
-}
-
-#[cfg(windows)]
-fn fixed_drives() -> impl Iterator<Item = PathBuf> {
-    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
-    const DRIVE_FIXED: u32 = 3;
-    // GetLogicalDrives has no arguments. Each GetDriveTypeW call receives a live NUL-terminated root.
-    let present = unsafe { GetLogicalDrives() };
-    (b'A'..=b'Z').filter_map(move |letter| {
-        let mask = 1 << (letter - b'A');
-        let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
-        (present & mask != 0 && unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED)
-            .then(|| PathBuf::from(format!("{}:\\", char::from(letter))))
-    })
 }

@@ -52,7 +52,7 @@ stateDiagram-v2
 2. 若在 Git 仓库中新增了 `blocking` 发现，立即锁定当前 `HEAD` 至 `tasks.verified_commit`。
 3. `Store::review_task` 放行前必须同时满足：
    - 所有 `checks` 与 `artifacts` 证据齐备；
-   - `open_blocking_findings == 0`（每条阻断项必须通过 `处理：F-XX <说明>` 核销）；
+   - `open_blocking_findings == 0`（每条阻断项必须通过 `处理：F-XX <resolved|false_positive|deferred> <说明>` 核销）；
    - 若存在已标记 `resolved` 的 `blocking` 项且位于 Git 仓库内，当前 `HEAD` 必须**不同于**记录阻断时的 `verified_commit`（防止同提交洗白）。
 
 ---

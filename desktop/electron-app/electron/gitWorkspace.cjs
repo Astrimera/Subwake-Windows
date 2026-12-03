@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
+const { gitExecutable, gitEnvironment } = require("./gitProcess.cjs");
 
 const GIT_TIMEOUT_MS = 8000;
 const GIT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -20,7 +21,7 @@ function isPathInsideDir(targetPath, parentDir) {
   const normTarget = normalizeFsPath(targetPath);
   const normParent = normalizeFsPath(parentDir);
   const rel = path.relative(normParent, normTarget);
-  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+  return Boolean(rel) && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
 /**
@@ -42,7 +43,9 @@ function unquoteGitPath(raw) {
   for (let i = 0; i < inner.length; i += 1) {
     const ch = inner[i];
     if (ch !== "\\" || i + 1 >= inner.length) {
-      const encoded = Buffer.from(ch, "utf8");
+      const character = String.fromCodePoint(inner.codePointAt(i));
+      i += character.length - 1;
+      const encoded = Buffer.from(character, "utf8");
       for (const b of encoded) bytes.push(b);
       continue;
     }
@@ -411,8 +414,16 @@ async function resolveValidDirectory(cwd, validatePathFn) {
  */
 function runGit(args, cwd, execFileFn = execFile, stdinText = undefined) {
   return new Promise((resolve, reject) => {
+    const executable = gitExecutable();
+    const pathspecStart = args.indexOf("--");
+    if (stdinText === undefined && ["add", "restore", "reset", "rm"].includes(args[0]) &&
+        pathspecStart !== -1 && args.reduce((sum, arg) => sum + arg.length + 3, 0) > 16000) {
+      // Group operations can exceed the Windows command-line length limit.
+      stdinText = args.slice(pathspecStart + 1).join("\0") + "\0";
+      args = [...args.slice(0, pathspecStart), "--pathspec-from-file=-", "--pathspec-file-nul"];
+    }
     const child = execFileFn(
-      "git",
+      executable,
       args,
       {
         cwd,
@@ -420,11 +431,7 @@ function runGit(args, cwd, execFileFn = execFile, stdinText = undefined) {
         maxBuffer: GIT_MAX_BUFFER_BYTES,
         windowsHide: true,
         encoding: "utf8",
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: "0",
-          LC_ALL: "C",
-        },
+        env: gitEnvironment(executable),
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -619,7 +626,9 @@ async function getGitStatus(cwd, validatePathFn, options = {}) {
 
   try {
     const { stdout } = await runGit(
-      ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-b", "-uall"],
+      ["-c", "core.quotepath=false", "-c", "status.relativePaths=true", "-c", "color.ui=false",
+        "-c", "color.status=false", "-c", "core.fsmonitor=false",
+        "status", "--short", "--no-column", "-b", "-uall", "--", "."],
       realDir,
       execFileFn
     );
@@ -671,28 +680,6 @@ async function getGitStatus(cwd, validatePathFn, options = {}) {
 }
 
 /**
- * Resolve git repo top-level if `realDir` is inside a git repo.
- *
- * @param {string} realDir
- * @param {typeof execFile} execFileFn
- * @returns {Promise<string | null>}
- */
-async function getRepoTopLevel(realDir, execFileFn) {
-  try {
-    const { stdout } = await runGit(
-      ["rev-parse", "--show-toplevel"],
-      realDir,
-      execFileFn
-    );
-    const top = stdout.trim();
-    if (!top) return null;
-    return await fs.promises.realpath(path.resolve(top));
-  } catch {
-    return null;
-  }
-}
-
-/**
  * Inspect git diff for a workspace or specific relative file path.
  *
  * @param {string} cwd
@@ -711,14 +698,11 @@ async function getGitDiff(cwd, filePath, staged = false, validatePathFn, options
     safeFilePath = validateGitRelativePath(filePath, realDir);
   }
 
-  const baseArgs = ["-c", "core.quotepath=false", "diff", "--no-ext-diff"];
+  const baseArgs = ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-textconv"];
   if (staged) {
     baseArgs.push("--cached");
   }
-  baseArgs.push("--");
-  if (safeFilePath) {
-    baseArgs.push(safeFilePath);
-  }
+  baseArgs.push("--", safeFilePath || ".");
 
   let diffStdout = "";
   try {
@@ -729,34 +713,6 @@ async function getGitDiff(cwd, filePath, staged = false, validatePathFn, options
       return { diff: "", truncated: false };
     }
     throw err;
-  }
-
-  // If `cwd` is a subdirectory of a git repo and `safeFilePath` is repo-relative
-  // (as emitted by `git status --porcelain`), retry from repo top-level ONLY if the
-  // resolved target path remains strictly inside `realDir`.
-  if (safeFilePath && diffStdout.length === 0) {
-    const repoTop = await getRepoTopLevel(realDir, execFileFn);
-    if (repoTop && normalizeFsPath(repoTop) !== normalizeFsPath(realDir)) {
-      const topTarget = path.resolve(repoTop, safeFilePath);
-      if (isPathInsideDir(topTarget, realDir)) {
-        const relFromCwd = path.relative(realDir, topTarget).replace(/\\/g, "/");
-        if (relFromCwd && !relFromCwd.startsWith("..") && !relFromCwd.startsWith("-")) {
-          const retryArgs = ["-c", "core.quotepath=false", "diff", "--no-ext-diff"];
-          if (staged) retryArgs.push("--cached");
-          retryArgs.push("--", relFromCwd);
-          try {
-            const retryRes = await runGit(retryArgs, realDir, execFileFn);
-            diffStdout = retryRes.stdout;
-            if (diffStdout.length === 0 && !staged) {
-              // Check if untracked relative to realDir
-              safeFilePath = relFromCwd;
-            }
-          } catch {
-            // fall through to untracked check
-          }
-        }
-      }
-    }
   }
 
   if (diffStdout.length > 0) {
@@ -888,7 +844,7 @@ async function gitStage(cwd, paths = [], all = false, validatePathFn, options = 
   /** @type {string[]} */
   let args;
   if (all) {
-    args = ["add", "-A"];
+    args = ["add", "-A", "--", "."];
   } else {
     if (!Array.isArray(paths) || paths.length === 0) {
       throw new Error("At least one relative path is required to stage");
@@ -953,7 +909,7 @@ async function gitUnstage(cwd, paths = [], all = false, validatePathFn, options 
 
     if (isUnknownRestoreCommandError(err)) {
       const resetArgs = all
-        ? ["reset"]
+        ? ["reset", "HEAD", "--", "."]
         : ["reset", "HEAD", "--", ...validatedPaths];
       try {
         const { stdout, stderr } = await runGit(resetArgs, realDir, execFileFn);
@@ -1035,6 +991,13 @@ async function gitDiscard(
       throw new Error("Target path is not a regular file");
     }
 
+    const listed = await runGit(
+      ["ls-files", "-z", "--others", "--exclude-standard", "--", safeFilePath], realDir, execFileFn
+    );
+    const expectedPath = path.relative(realDir, candidate).split(path.sep).join("/");
+    if (listed.stdout !== expectedPath + "\0") {
+      return { ok: false, error: "File is no longer an untracked workspace file" };
+    }
     await fs.promises.unlink(realFile);
     return { ok: true };
   }

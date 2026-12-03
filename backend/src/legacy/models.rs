@@ -1,9 +1,7 @@
 use super::{Entry, source_key, track};
 use crate::error::{Fault, Result};
-use crate::provider::{registry::import_model, secret};
+use crate::provider::registry::import_model;
 use crate::store::emit;
-use crate::types::nonempty;
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 use std::path::Path;
@@ -13,7 +11,6 @@ pub(super) async fn apply(
     file: &Path,
     item: &Value,
     preview: bool,
-    include_credentials: bool,
 ) -> Result<Entry> {
     let model = item["model"]
         .as_str()
@@ -47,30 +44,13 @@ pub(super) async fn apply(
             "preserved current Subwake entry",
         ));
     }
-    let encrypted = item["credential"].as_str().filter(|text| !text.is_empty());
-    let mut detail = "registered without probing the upstream".to_owned();
-    let selected = if let Some(encoded) = encrypted {
-        if !include_credentials {
-            detail = "enter the upstream API key in Subwake after import".into();
-            None
-        } else if preview {
-            detail =
-                "encrypted key will be checked under the current Windows user when applied".into();
-            None
-        } else {
-            let bytes = STANDARD
-                .decode(encoded)
-                .map_err(|_| Fault::invalid("invalid protected legacy API key"))?;
-            if bytes.len() > 32 * 1024 {
-                return Err(Fault::invalid("protected legacy key is too large"));
-            }
-            let plaintext = secret::unprotect(&bytes)?;
-            nonempty(&plaintext, 8192, "legacy API key")?;
-            detail = "copied encrypted API key to Subwake storage".into();
-            Some(secret::protect(&plaintext)?)
-        }
+    // Legacy credential blobs authenticate the Windows user, not the model endpoint.
+    let needs_key = item["credential"].as_str().is_some_and(|v| !v.is_empty())
+        || item["api_key_env"].as_str().is_some_and(|v| !v.is_empty());
+    let detail = if needs_key {
+        "verify the model URL and configure a new credential after import"
     } else {
-        None
+        "registered without probing the upstream"
     };
     let spec = json!({"name":name,"model":model,"url":url,"wire":wire,
         "context_tokens":item["context_window"].as_u64().unwrap_or(32_768),
@@ -78,12 +58,12 @@ pub(super) async fn apply(
         "image_input":item["vision"]==true,"input_price":item["input_price"],"output_price":item["output_price"],
         "stream":item["stream"].as_bool().unwrap_or(true),
     });
-    let stored = import_model(db, spec, selected, preview).await?;
+    let stored = import_model(db, spec, preview).await?;
     if let Some(id) = &stored {
         track(db, &source, id).await?;
         emit(db, "model.saved", json!({"id":id})).await?;
     }
-    let status = if encrypted.is_some() && !include_credentials {
+    let status = if needs_key {
         "requires_credential"
     } else if preview {
         "ready"

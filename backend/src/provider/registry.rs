@@ -12,7 +12,6 @@ pub use super::model_config::{
 pub async fn import_model(
     db: &mut SqliteConnection,
     spec: Value,
-    secret: Option<Vec<u8>>,
     preview: bool,
 ) -> Result<Option<String>> {
     let spec: ModelSpec = serde_json::from_value(spec)
@@ -27,10 +26,9 @@ pub async fn import_model(
         return Ok(None);
     }
     let key = id();
-    sqlx::query("INSERT INTO models(id,spec,secret,key_epoch,created_at) VALUES(?,?,?,?,?)")
+    sqlx::query("INSERT INTO models(id,spec,key_epoch,created_at) VALUES(?,?,?,?)")
         .bind(&key)
         .bind(serde_json::to_string(&spec)?)
-        .bind(secret)
         .bind(id())
         .bind(now())
         .execute(db)
@@ -134,7 +132,16 @@ impl Store {
         }
     }
 
-    pub async fn save_model(&self, id_param: Option<&str>, mut input: ModelInput) -> Result<Model> {
+    pub async fn save_model(&self, id_param: Option<&str>, input: ModelInput) -> Result<Model> {
+        self.save_model_with_policy(id_param, input, false).await
+    }
+
+    pub(crate) async fn save_model_with_policy(
+        &self,
+        id_param: Option<&str>,
+        mut input: ModelInput,
+        preserve_credential: bool,
+    ) -> Result<Model> {
         if let Some(key) = &input.api_key {
             nonempty(key, 8192, "API key")?;
         }
@@ -148,12 +155,25 @@ impl Store {
         } else {
             None
         };
+        if preserve_credential
+            && let Some(previous) = &previous
+            && previous.service_id.is_none()
+            && input.service_id.is_none()
+            && (previous.encrypted_key || previous.spec.api_key_env.is_some())
+        {
+            if previous.spec.endpoint()? != input.spec.endpoint()? {
+                return Err(Fault::invalid(
+                    "select a saved provider connection to change a credentialed endpoint",
+                ));
+            }
+            input.spec.api_key_env = previous.spec.api_key_env.clone();
+        }
         if let Some(previous) = &previous
             && previous.spec.auth == ModelAuth::Chatgpt
         {
             if input.api_key.is_some()
                 || input.spec.api_key_env.is_some()
-                || input.service_id.is_some()
+                || input.service_id.as_ref().is_some_and(Option::is_some)
                 || input.clear_secret
                 || input.spec.url != previous.spec.url
                 || input.spec.wire != previous.spec.wire
@@ -179,7 +199,7 @@ impl Store {
         let link = input
             .service_id
             .clone()
-            .or_else(|| previous.as_ref().and_then(|model| model.service_id.clone()));
+            .unwrap_or_else(|| previous.as_ref().and_then(|model| model.service_id.clone()));
         if let Some(service_id) = &link {
             if input.api_key.is_some() || input.spec.api_key_env.is_some() || input.clear_secret {
                 return Err(Fault::invalid(
@@ -204,7 +224,11 @@ impl Store {
             return select_model(&mut tx, Some(&entry_id), None).await;
         }
         let chosen_id = if let (Some(identifier), Some(previous)) = (id_param, previous) {
-            let clear = input.clear_secret || input.spec.api_key_env.is_some() || link.is_some();
+            let detached = previous.service_id.is_some() && link.is_none();
+            let clear = input.clear_secret
+                || input.spec.api_key_env.is_some()
+                || link.is_some()
+                || (detached && maybe_secret.is_none());
             let origin_changed =
                 previous.spec.endpoint()?.origin() != input.spec.endpoint()?.origin();
             if origin_changed && previous.encrypted_key && !clear && maybe_secret.is_none() {
@@ -222,6 +246,7 @@ impl Store {
                 ));
             }
             let key_changed = origin_changed
+                || previous.service_id != link
                 || input.clear_secret
                 || maybe_secret.is_some()
                 || input.spec.api_key_env != previous.spec.api_key_env;
@@ -272,6 +297,19 @@ impl Store {
         if in_use {
             return Err(Fault::conflict("model is assigned to an unfinished run"));
         }
+        let plans: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(plan,'$.title') FROM responsibilities
+             WHERE json_extract(plan,'$.model_id')=? ORDER BY created_at,id",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !plans.is_empty() {
+            return Err(Fault::conflict(format!(
+                "select another model for these responsibilities before deleting this model: {}",
+                plans.join(", ")
+            )));
+        }
         delete_model_record(&mut tx, id).await?;
         self.commit(tx).await?;
         Ok(json!({"ok":true}))
@@ -287,6 +325,19 @@ pub(super) async fn delete_model_record(db: &mut SqliteConnection, id: &str) -> 
         == 0
     {
         return Err(Fault::missing("model"));
+    }
+    // A subscription catalog can retire a model without a user-initiated deletion.
+    let paused: Vec<String> = sqlx::query_scalar(
+        "UPDATE responsibilities SET paused=1,next_at=NULL,revision=revision+1,updated_at=?,
+         last_error='Model removed. Select an available model and resume this responsibility.'
+         WHERE json_extract(plan,'$.model_id')=? RETURNING id",
+    )
+    .bind(now())
+    .bind(id)
+    .fetch_all(&mut *db)
+    .await?;
+    for responsibility in paused {
+        crate::store::emit(db, "responsibility.changed", json!({"id":responsibility})).await?;
     }
     super::preferences::ModelPreferences::remove_model(db, id).await?;
     crate::orchestration::remove_model(db, id).await?;

@@ -29,6 +29,18 @@ const enMod = await loadTsModule("src/i18n/en-US.ts");
 const v1Adapters = await loadTsModule("src/lib/v1Adapters.ts");
 const v1Delegation = await loadTsModule("src/lib/v1Delegation.ts");
 const prismSettingsMod = await loadTsModule("src/lib/prismSettings.ts");
+const { editModelCredential } = await loadTsModule("src/lib/modelCredentialDraft.ts");
+
+it("replaces a preset credential source with the one entered in a model or service form", () => {
+  const preset = { api_key: "", api_key_env: "PROVIDER_KEY", clear_secret: false };
+  assert.deepEqual(editModelCredential(preset, "api_key", " "), { ...preset, api_key: " " });
+  const key = editModelCredential(preset, "api_key", "fixture");
+  assert.deepEqual(key, { api_key: "fixture", api_key_env: "", clear_secret: false });
+  assert.deepEqual(editModelCredential(key, "api_key_env", "PROVIDER_KEY"), preset);
+
+  const cleared = { api_key: "", api_key_env: "", clear_secret: true };
+  assert.deepEqual(editModelCredential(cleared, "api_key", "fixture"), key);
+});
 
 it("prefers the live chat owner and leaves an awaiting supervisor out of steer routing", () => {
   const waiting = { id: "waiting", seq: 4, state: "waiting_workers", awaiting_reports: true };
@@ -57,13 +69,14 @@ it("groups manager and worker tasks by assignment, retaining independent direct 
   assert.deepEqual(tree[1].children[0].dependencyTitles, ["Direct"]);
 });
 
-it("keeps internal delegation reports and tool chatter out of the supervisor transcript", () => {
+it("keeps internal delegation reports and empty tool calls out of the supervisor transcript while preserving text commentary as process steps", () => {
   const notice = { type: "notice", text: "下属回报 · 核验文件 · 已回报\n已验证。\n任务 t1 · 对话 child · 执行 r1 · 消息 23" };
   const messages = [
     { seq: 1, item: { type: "user", text: "Internal assignment", files: [] }, created_at: 1 },
     { seq: 2, item: notice, created_at: 2 },
-    { seq: 3, item: { type: "assistant", text: "Running...", calls: [{ name: "delegate_task" }] }, created_at: 3 },
-    { seq: 4, item: { type: "assistant", text: "已验收。", calls: [] }, created_at: 4 },
+    { seq: 3, item: { type: "assistant", text: "", calls: [{ name: "delegate_task" }] }, created_at: 3 },
+    { seq: 4, item: { type: "assistant", text: "Running...", calls: [{ name: "delegate_task" }] }, created_at: 4 },
+    { seq: 5, item: { type: "assistant", text: "已验收。", calls: [] }, created_at: 5 },
   ];
   const inputs = [
     { seq: 1, run_id: "parent", request_id: "task:t1", state: "applied", message_seq: 1,
@@ -78,10 +91,21 @@ it("keeps internal delegation reports and tool chatter out of the supervisor tra
   const chat = v1Adapters.buildV1ConversationMessages({
     chatId: "parent", messages, inputs, filesById: new Map(), supervisor: true,
   });
-  assert.deepEqual(chat.map(({ text }) => text), ["已验收。"]);
+  assert.deepEqual(
+    chat.map(({ text, phase }) => ({ text, phase })),
+    [
+      { text: "Running...", phase: "commentary" },
+      { text: "已验收。", phase: "final_answer" },
+    ]
+  );
+  const blocks = formatMod.groupConversationMessages(chat);
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].kind, "process");
+  assert.equal(blocks[1].kind, "message");
+  assert.equal(blocks[1].message.text, "已验收。");
 });
 
-it("keeps the opening reply visible alongside tool calls after a human user message while hiding later tool chatter", () => {
+it("keeps the opening reply visible alongside tool calls and folds later mid-turn assistant text into process blocks instead of dropping it", () => {
   const messages = [
     { seq: 1, item: { type: "user", text: "帮我查一下项目构建", files: [] }, created_at: 1000 },
     {
@@ -98,12 +122,21 @@ it("keeps the opening reply visible alongside tool calls after a human user mess
       seq: 4,
       item: {
         type: "assistant",
+        text: "",
+        calls: [{ id: "c1b", name: "read_file", arguments: "{}" }],
+      },
+      created_at: 2700,
+    },
+    {
+      seq: 5,
+      item: {
+        type: "assistant",
         text: "Calling delegate_task...",
         calls: [{ id: "c2", name: "delegate_task", arguments: "{}" }],
       },
       created_at: 3000,
     },
-    { seq: 5, item: { type: "assistant", text: "已派发给项目负责人执行，完成后第一时间同步你。", calls: [] }, created_at: 4000 },
+    { seq: 6, item: { type: "assistant", text: "已派发给项目负责人执行，完成后第一时间同步你。", calls: [] }, created_at: 4000 },
   ];
   const inputs = [
     {
@@ -119,6 +152,7 @@ it("keeps the opening reply visible alongside tool calls after a human user mess
     [
       { role: "user", text: "帮我查一下项目构建", phase: null },
       { role: "assistant", text: "收到，我先定位项目并安排构建检查。", phase: "final_answer" },
+      { role: "assistant", text: "Calling delegate_task...", phase: "commentary" },
       { role: "assistant", text: "已派发给项目负责人执行，完成后第一时间同步你。", phase: "final_answer" },
     ]
   );
@@ -1692,6 +1726,61 @@ describe("sent message visibility & monotonic timeline sync", () => {
     assert.equal(mergedInputs[0].message_seq, 1);
     assert.equal(mergedInputs[0].state, "applied");
   });
+
+  it("keeps a settled streaming reply visible across run completion until its persisted message_seq arrives", () => {
+    const baseMessages = [
+      { seq: 10, chat_id: "c1", run_id: "r1", item: { type: "user", text: "Hi", files: [] }, created_at: 1000 },
+    ];
+    const settledDelta = {
+      runId: "r1",
+      chatId: "c1",
+      step: 1,
+      text: "Here is the complete answer.",
+      updatedAt: 2000,
+      settledMessageSeq: 11,
+      settledAt: 2001,
+    };
+    const succeededRun = { id: "r1", state: "succeeded" };
+
+    // Before syncChatTimeline delivers seq 11, the settled streaming delta stays visible as delivered
+    const beforeSync = v1Adapters.buildV1ConversationMessages({
+      chatId: "c1",
+      messages: baseMessages,
+      inputs: [],
+      filesById: new Map(),
+      streamingDelta: settledDelta,
+      activeRun: succeededRun,
+      supervisor: true,
+    });
+    assert.equal(beforeSync.length, 2);
+    assert.equal(beforeSync[1].id, "stream:r1:1");
+    assert.equal(beforeSync[1].text, "Here is the complete answer.");
+    assert.equal(beforeSync[1].status, "delivered");
+    assert.equal(beforeSync[1].streaming, false);
+
+    // Once seq 11 arrives in messages, the streaming delta deduplicates cleanly without duplicates
+    const afterSync = v1Adapters.buildV1ConversationMessages({
+      chatId: "c1",
+      messages: [
+        ...baseMessages,
+        {
+          seq: 11,
+          chat_id: "c1",
+          run_id: "r1",
+          item: { type: "assistant", text: "Here is the complete answer.", calls: [] },
+          created_at: 2002,
+        },
+      ],
+      inputs: [],
+      filesById: new Map(),
+      streamingDelta: settledDelta,
+      activeRun: succeededRun,
+      supervisor: true,
+    });
+    assert.equal(afterSync.length, 2);
+    assert.equal(afterSync[1].id, "msg:11");
+    assert.equal(afterSync[1].text, "Here is the complete answer.");
+  });
 });
 
 describe("prism background customization settings", () => {
@@ -1747,4 +1836,14 @@ describe("prism background customization settings", () => {
     assert.equal(prismSettingsMod.getActivePrismToneConfig(cleaned), cleaned.light);
     assert.equal(prismSettingsMod.isDefaultPrismToneConfig(cleaned.light, "light"), false);
   });
+});
+
+it("keeps older distinct messages from the same request searchable", async () => {
+  const { olderConversationBlocks, matchingChatBlocks } = await loadTsModule("src/lib/chatSearch.ts");
+  const pair = ["early", "late"].map((id) => ({
+    id, session_id: "chat", request_id: "same", role:"assistant", phase:"final_answer", text:id,
+  }));
+  const older = olderConversationBlocks(pair,[pair[1]]);
+  assert.deepEqual(matchingChatBlocks(older,"early"), ["early"]);
+  assert.deepEqual(matchingChatBlocks(older,"late"), []);
 });

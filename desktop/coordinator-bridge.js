@@ -3,6 +3,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const http = require("node:http");
+const { openLocalPath } = require("./electron-app/electron/localPathSafety.cjs");
 let installed = false;
 
 exports.install = function installCoordinatorBridge(electron) {
@@ -32,10 +33,7 @@ exports.install = function installCoordinatorBridge(electron) {
     const result = await requestCoordinator(target, request.body);
     if (target.pathname === "/api/coordinator/open" ||
         (target.pathname === "/api/coordinator/artifact" && result.mime && result.text === undefined && !result.image_url)) {
-      if (!result.path || !path.isAbsolute(result.path)) throw new Error("Invalid attachment path");
-      const error = await electron.shell.openPath(result.path);
-      if (error) throw new Error(error);
-      return { ok: true, opened: true };
+      return openLocalPath(electron.shell, result.path);
     }
     return result;
   });

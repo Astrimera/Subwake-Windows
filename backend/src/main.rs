@@ -8,6 +8,9 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(name = "subwake-backend", version)]
 struct Args {
+    /// Let the installed launcher check that a candidate supports restoring the originating run.
+    #[arg(long, hide = true)]
+    print_restart_protocol: bool,
     #[arg(long, env = "SUBWAKE_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[arg(long, env = "SUBWAKE_COORDINATOR_NAME")]
@@ -26,6 +29,10 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if args.print_restart_protocol {
+        println!("SUBWAKE_RESTART_V1");
+        return Ok(());
+    }
     if let (Some(requests), Some(replies)) =
         (&args.computer_session, &args.computer_session_replies)
     {

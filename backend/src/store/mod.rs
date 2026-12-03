@@ -1,7 +1,10 @@
+pub(crate) mod agent_architecture;
 mod agent_memory;
 mod approvals;
 mod chats;
 pub(crate) mod credentials;
+mod database_path;
+mod dispatch_receipts;
 mod effects;
 mod events;
 pub(crate) mod findings;
@@ -9,8 +12,10 @@ mod inputs;
 mod migrate;
 pub(crate) mod paging;
 mod permissions;
+pub(crate) mod probe_approval;
 mod projects;
 mod recovery;
+mod restart;
 #[cfg(test)]
 mod regressions;
 #[cfg(test)]
@@ -18,6 +23,8 @@ mod simulation;
 mod requests;
 pub(crate) mod responsibilities;
 mod runs;
+mod secret_backfill;
+pub(crate) mod secret_history;
 mod shutdown;
 mod summaries;
 mod supervision;
@@ -45,6 +52,7 @@ pub(crate) use events::{event, insert_message};
 pub use migrate::VERSION as SCHEMA_VERSION;
 pub use permissions::{GlobalPermissions, PermissionPatch};
 pub use requests::Submission;
+pub(crate) use requests::{insert_submission, steer};
 pub(crate) use runs::RunLane;
 pub use summaries::{Summary, SummarySettings};
 pub use tasks::{Task, TaskCheck, TaskSpec};
@@ -64,13 +72,14 @@ pub struct Store {
     pub(crate) pool: SqlitePool,
     pub root: PathBuf,
     pub changed: Arc<Notify>,
-    oauth_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+    pub(crate) qq_delivery_lock: Arc<Mutex<()>>,
+    operation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 }
 
 impl Store {
     pub async fn open(root: PathBuf) -> Result<Self> {
         let options = SqliteConnectOptions::new()
-            .filename(root.join("subwake.sqlite3"))
+            .filename(database_path::select(&root)?)
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
@@ -81,7 +90,7 @@ impl Store {
             .connect_with(options)
             .await?;
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        migrate::upgrade(&mut tx).await?;
+        migrate::upgrade(&mut tx, &root).await?;
         sqlx::query(
             "INSERT OR IGNORE INTO chats(id,kind,title,settings,created_at,updated_at)
                      VALUES('top','top','顶层 Subwake','{}',?,?)",
@@ -93,12 +102,14 @@ impl Store {
         crate::coordinator_profile::initialize(&mut tx, &root).await?;
         permissions::initialize(&mut tx).await?;
         tx.commit().await?;
+        secret_backfill::reclaim_pages(&pool).await?;
         std::fs::create_dir_all(root.join("files")).map_err(Fault::internal)?;
         Ok(Self {
             pool,
             root,
             changed: Arc::new(Notify::new()),
-            oauth_locks: Arc::new(Mutex::new(HashMap::new())),
+            qq_delivery_lock: Arc::new(Mutex::new(())),
+            operation_locks: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -107,13 +118,17 @@ impl Store {
     }
 
     pub(crate) async fn oauth_lock(&self, server: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.oauth_locks.lock().await;
-        if let Some(lock) = locks.get(server).and_then(std::sync::Weak::upgrade) {
+        self.operation_lock(&format!("oauth:{server}")).await
+    }
+
+    pub(crate) async fn operation_lock(&self, key: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.operation_locks.lock().await;
+        if let Some(lock) = locks.get(key).and_then(std::sync::Weak::upgrade) {
             return lock;
         }
         locks.retain(|_, lock| lock.strong_count() > 0);
         let lock = Arc::new(Mutex::new(()));
-        locks.insert(server.into(), Arc::downgrade(&lock));
+        locks.insert(key.into(), Arc::downgrade(&lock));
         lock
     }
 

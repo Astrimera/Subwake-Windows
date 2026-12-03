@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use subtle::ConstantTimeEq;
 
+mod webhook_receipt;
+
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MINUTE;
 pub const MAX_WAKEUP_HOPS: i64 = 8;
@@ -230,6 +232,8 @@ pub struct WorkPlan {
     pub task_precision: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub credential_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credential_ids: Vec<String>,
     #[serde(default = "default_silent_when_idle")]
     pub silent_when_idle: bool,
 }
@@ -239,10 +243,6 @@ fn default_silent_when_idle() -> bool {
 }
 
 impl WorkPlan {
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.validate_with_project(None)
-    }
-
     pub(crate) fn validate_with_project(&self, project_id: Option<&str>) -> Result<()> {
         nonempty(&self.title, 180, "responsibility title")?;
         nonempty(&self.objective, 6000, "responsibility objective")?;
@@ -349,6 +349,7 @@ pub struct WorkRun {
     pub hop_count: i64,
     pub silent: bool,
     pub payload_summary: Option<String>,
+    pub can_replay: bool,
     pub created_at: i64,
 }
 
@@ -372,6 +373,7 @@ pub struct ResponsibilityFollowup {
 pub struct ResponsibilityView {
     #[serde(flatten)]
     pub responsibility: Responsibility,
+    pub pending_probe_approval: bool,
     pub has_webhook_secret: bool,
     pub pending_event_count: usize,
     pub runs: Vec<WorkRun>,
@@ -396,7 +398,7 @@ const RUNS_SELECT: &str = "SELECT x.seq,x.responsibility_id,x.cause,x.source_url
             m.seq AS result_seq,
             x.hop_count,
             CASE WHEN x.silent<>0 OR coalesce(r.silent,0)<>0 THEN 1 ELSE 0 END AS silent,
-            x.payload_summary,
+            x.payload_summary, x.replay_input IS NOT NULL AS can_replay,
             x.created_at
        FROM responsibility_runs x
        LEFT JOIN runs r ON r.id=x.run_id
@@ -506,6 +508,12 @@ impl Store {
             sqlx::query_as("SELECT * FROM responsibilities ORDER BY updated_at DESC,id")
                 .fetch_all(&self.pool)
                 .await?;
+        let pending_probes: std::collections::HashSet<(String, i64, i64)> =
+            sqlx::query_as("SELECT responsibility_id, revision, due_at FROM responsibility_probe_slots WHERE state='pending'")
+                .fetch_all(&self.pool)
+                .await?
+                .into_iter()
+                .collect();
         let runs: Vec<WorkRun> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{RUNS_SELECT} WHERE x.seq IN (
                SELECT seq FROM (
@@ -553,6 +561,9 @@ impl Store {
                     .remove(&responsibility.id)
                     .unwrap_or_default();
                 ResponsibilityView {
+                    pending_probe_approval: !responsibility.paused && responsibility.next_at.is_some_and(|due| {
+                        pending_probes.contains(&(responsibility.id.clone(), responsibility.revision, due))
+                    }),
                     responsibility,
                     has_webhook_secret,
                     pending_event_count,
@@ -596,6 +607,7 @@ impl Store {
             return require(&mut tx, &existing).await;
         }
 
+        super::credentials::bind_plan(&mut tx, input.project_id.as_deref(), &mut input.plan).await?;
         let settings = input.plan.settings(ChatSettings::default());
         requests::validate_chat_settings(&mut tx, &settings).await?;
 
@@ -667,8 +679,13 @@ impl Store {
         } else {
             old.probe_fingerprint
         };
-        let error = if source_changed { None } else { old.last_error };
-        let limited_until = if change.paused == Some(false) {
+        let model_changed = plan.model_id != old.plan.model_id;
+        let error = if source_changed || (model_changed && old.limited_until.is_some()) {
+            None
+        } else {
+            old.last_error
+        };
+        let limited_until = if change.paused == Some(false) || model_changed {
             None
         } else {
             old.limited_until
@@ -682,6 +699,9 @@ impl Store {
         };
 
         if provided_plan {
+            if plan.credential_ids != old.plan.credential_ids || plan.credential_keys != old.plan.credential_keys {
+                super::credentials::bind_plan(&mut tx, old.project_id.as_deref(), &mut plan).await?;
+            }
             // Validate plan model/effort settings; NEVER overwrite Global Coordinator (`top`) chat title/settings!
             let settings = plan.settings(ChatSettings::default());
             requests::validate_chat_settings(&mut tx, &settings).await?;
@@ -741,7 +761,8 @@ impl Store {
 
     pub async fn background_service_needed(&self) -> Result<bool> {
         Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM responsibilities WHERE paused=0 AND next_at IS NOT NULL
+            "SELECT EXISTS(SELECT 1 FROM responsibilities WHERE paused=0
+               AND (next_at IS NOT NULL OR json_extract(plan,'$.trigger.kind')='webhook')
              UNION ALL
              SELECT 1 FROM responsibilities WHERE paused=0 AND pending_events IS NOT NULL
              UNION ALL
@@ -823,32 +844,32 @@ impl Store {
         if let Some(previous) = receipt(&mut tx, responsibility_id, &trigger).await? {
             return Ok(previous);
         }
-        let orig: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT cause, source_url, payload_summary FROM responsibility_runs
+        let orig: Option<(String, Option<String>, Option<String>, Option<String>, i64)> = sqlx::query_as(
+            "SELECT cause, source_url, payload_summary, replay_input, hop_count FROM responsibility_runs
              WHERE responsibility_id=? AND seq=?",
         )
         .bind(responsibility_id)
         .bind(source_seq)
         .fetch_optional(&mut *tx)
         .await?;
-        let Some((orig_cause, orig_source, orig_payload)) = orig else {
+        let Some((orig_cause, orig_source, orig_payload, original_input, hop_count)) = orig else {
             return Err(Fault::missing("responsibility run"));
         };
+        let input = original_input.ok_or_else(|| Fault::conflict("original input unavailable for this historical run"))?;
         if responsibility_busy(&mut tx, &item.id).await? {
             return Err(Fault::conflict(
                 "this responsibility already has work in progress",
             ));
         }
-        let result = submit_to_coordinator(
+        let result = enqueue_responsibility_input(
             &mut tx,
-            &self.root,
             &item,
             &trigger,
             &format!("replay:{orig_cause}"),
             orig_source.as_deref(),
             orig_payload.as_deref(),
-            None,
-            0,
+            input,
+            hop_count,
             now(),
         )
         .await?;
@@ -905,8 +926,15 @@ impl Store {
                 "invalid webhook signature or bearer token",
             ));
         }
+        let delivery = webhook_receipt::Delivery::from_body(raw_body, ts)?;
+        if let Some(response) = delivery.previous(&mut tx, &item.id).await? {
+            return Ok(response);
+        }
         if item.paused {
-            return Ok(json!({"ok": true, "status": "ignored_paused"}));
+            let response = json!({"ok": true, "status": "ignored_paused"});
+            delivery.save(&mut tx, &item.id, &response).await?;
+            self.commit(tx).await?;
+            return Ok(response);
         }
 
         let staged = stage_untrusted_payload(
@@ -917,7 +945,7 @@ impl Store {
         )?;
         let summary = format!("Webhook payload ({} bytes, sha256={})", staged.bytes, &staged.sha256[..12]);
 
-        if responsibility_busy(&mut tx, &item.id).await? {
+        let response = if responsibility_busy(&mut tx, &item.id).await? {
             coalesce_event(
                 &mut tx,
                 &item,
@@ -930,36 +958,39 @@ impl Store {
                 ts,
             )
             .await?;
-            self.commit(tx).await?;
-            return Ok(json!({"ok": true, "status": "coalesced"}));
-        }
-
-        let key = format!("webhook:{}:{}", ts, &staged.sha256[..12]);
-        let run = submit_to_coordinator(
-            &mut tx,
-            &self.root,
-            &item,
-            &key,
-            "webhook",
-            None,
-            Some(&summary),
-            Some(&staged.fenced_block),
-            0,
-            ts,
-        )
-        .await?;
+            json!({"ok": true, "status": "coalesced"})
+        } else {
+            let key = format!("webhook:{}", delivery.key);
+            let run = submit_to_coordinator(
+                &mut tx,
+                &self.root,
+                &item,
+                &key,
+                "webhook",
+                None,
+                Some(&summary),
+                Some(&staged.fenced_block),
+                0,
+                ts,
+            )
+            .await?;
+            json!({"ok": true, "status": "triggered", "work_run": run})
+        };
+        delivery.save(&mut tx, &item.id, &response).await?;
         self.commit(tx).await?;
-        Ok(json!({"ok": true, "status": "triggered", "work_run": run}))
+        Ok(response)
     }
 
     pub async fn due_responsibilities(&self, ts: i64) -> Result<Vec<Responsibility>> {
         Ok(sqlx::query_as(
             "SELECT w.* FROM responsibilities w
+             LEFT JOIN responsibility_probe_slots p ON p.responsibility_id=w.id
+                AND p.revision=w.revision AND p.due_at=w.next_at
              WHERE w.paused=0
                AND w.next_at IS NOT NULL
                AND w.next_at<=?
                AND (w.limited_until IS NULL OR w.limited_until<=?)
-             ORDER BY w.next_at LIMIT 16",
+             ORDER BY CASE WHEN p.state IN ('pending','running') THEN p.checked_at ELSE w.next_at END, w.id LIMIT 16",
         )
         .bind(ts)
         .bind(ts)
@@ -1067,7 +1098,7 @@ impl Store {
                 // Baseline on first run; only wake LLM when fingerprint changes!
                 if fingerprint.as_deref().is_some_and(|old| old != new_fp) {
                     let cause = item.plan.trigger.kind_name();
-                    let key = format!("{cause}:{new_fp}");
+                    let key = format!("{cause}:{due}:{new_fp}");
                     let staged =
                         stage_untrusted_payload(&self.root, &item.id, &label, &raw_body)?;
                     let summary = format!(
@@ -1296,7 +1327,7 @@ impl Store {
                         MAX_WAKEUP_HOPS, reason
                     ),
                     about: responsibility_id.clone(),
-                    chat_id: Some("top".into()),
+                    chat_id: Some(run.chat_id.clone()),
                     run_id: Some(run.id.clone()),
                     responsibility_id: responsibility_id.clone(),
                 })
@@ -1334,10 +1365,11 @@ impl Store {
         let row: ResponsibilityFollowup = sqlx::query_as(
             "INSERT INTO responsibility_followups
              (id, responsibility_id, chat_id, due_at, reason, hop_count, created_run_id, status, created_at, updated_at)
-             VALUES (?, ?, 'top', ?, ?, ?, ?, 'pending', ?, ?) RETURNING *",
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?) RETURNING *",
         )
         .bind(&fid)
         .bind(&validated_resp_id)
+        .bind(&run.chat_id)
         .bind(due_at)
         .bind(reason)
         .bind(next_hop)
@@ -1406,7 +1438,33 @@ impl Store {
                 return Ok(());
             }
         }
-        let chat = require_chat(&mut tx, "top").await?;
+        // Previously every follow-up stored `top`. The creating run is authoritative for
+        // both the original chat and its delegation scope, including after a restart.
+        let creator = match current.created_run_id.as_deref() {
+            Some(id) => Some(super::runs::require_run(&mut tx, id).await?),
+            None => None,
+        };
+        let chat_id = creator.as_ref().map_or(&current.chat_id, |run| &run.chat_id);
+        let chat = require_chat(&mut tx, chat_id).await?;
+        let task = match creator.as_ref().and_then(|run| run.task_id.as_deref()) {
+            Some(id) => Some(super::tasks::require_task(&mut tx, id).await?),
+            None => None,
+        };
+        if creator.as_ref().is_some_and(|run| run.cancel_requested || run.state == "cancelled")
+            || task.as_ref().is_some_and(|task| matches!(task.state.as_str(), "completed" | "cancelled"))
+        {
+            sqlx::query("UPDATE responsibility_followups SET status='blocked',chat_id=?,error='originating work closed',updated_at=? WHERE id=?")
+                .bind(chat_id).bind(ts).bind(&current.id).execute(&mut *tx).await?;
+            return self.commit(tx).await;
+        }
+        // A follow-up must not displace a live run as the owner of this assignment.
+        if let Some(id) = task.as_ref().and_then(|t| t.active_run_id.as_deref())
+            && !super::runs::require_run(&mut tx, id).await?.terminal()
+        {
+            sqlx::query("UPDATE responsibility_followups SET due_at=?,updated_at=? WHERE id=?")
+                .bind(ts + MINUTE).bind(ts).bind(&current.id).execute(&mut *tx).await?;
+            return self.commit(tx).await;
+        }
         let prompt = format!(
             "[预约复查提醒 / Scheduled Follow-up] (ID: {}, 第 {}/{} 跳)\n\
              复查事项：{}\n\n\
@@ -1426,7 +1484,7 @@ impl Store {
         let outcome = requests::insert_report_submission(
             &mut tx,
             &chat,
-            None,
+            task.as_ref().map(|task| task.id.as_str()),
             Submission {
                 request_id: format!("followup:{}", current.id),
                 input: Input {
@@ -1441,6 +1499,15 @@ impl Store {
         .await;
         match outcome {
             Ok(run) => {
+                if let Some(creator) = &creator {
+                    // Only carry grants already held by the actual creator.
+                    sqlx::query("INSERT OR IGNORE INTO responsibility_run_context(run_id,responsibility_id)
+                        SELECT ?,responsibility_id FROM responsibility_run_context WHERE run_id=?")
+                        .bind(&run.id).bind(&creator.id).execute(&mut *tx).await?;
+                }
+                if let Some(task) = &task {
+                    super::task_followup::attach_run(&mut tx, task, &run).await?;
+                }
                 sqlx::query("UPDATE runs SET hop_count=?, wakeup_cause=? WHERE id=?")
                     .bind(current.hop_count)
                     .bind(&cause_json)
@@ -1448,9 +1515,10 @@ impl Store {
                     .execute(&mut *tx)
                     .await?;
                 sqlx::query(
-                    "UPDATE responsibility_followups SET status='fired', fired_run_id=?, updated_at=? WHERE id=?",
+                    "UPDATE responsibility_followups SET status='fired', fired_run_id=?, chat_id=?, updated_at=? WHERE id=?",
                 )
                 .bind(&run.id)
+                .bind(chat_id)
                 .bind(ts)
                 .bind(&current.id)
                 .execute(&mut *tx)
@@ -1458,9 +1526,10 @@ impl Store {
             }
             Err(fault) => {
                 sqlx::query(
-                    "UPDATE responsibility_followups SET status='failed', error=?, updated_at=? WHERE id=?",
+                    "UPDATE responsibility_followups SET status='failed', error=?, chat_id=?, updated_at=? WHERE id=?",
                 )
                 .bind(&fault.message)
+                .bind(chat_id)
                 .bind(ts)
                 .bind(&current.id)
                 .execute(&mut *tx)
@@ -1471,9 +1540,21 @@ impl Store {
         self.commit(tx).await
     }
 
-    /// Suspends active scheduled responsibilities until `until_ms` when upstream quota/429 hits.
-    pub async fn suspend_responsibilities_until(&self, until_ms: i64, reason: &str) -> Result<u64> {
+    /// A service connection shares credentials across its models. Standalone entries
+    /// have independent credentials, even when configured with the same URL.
+    pub async fn suspend_responsibilities_until(
+        &self,
+        model: &crate::provider::registry::Model,
+        until_ms: i64,
+        reason: &str,
+    ) -> Result<u64> {
         let mut tx = self.write().await?;
+        let top = require_chat(&mut tx, "top").await?;
+        let default_model = match requests::choose_run_model(&mut tx, &top, None, None, None).await {
+            Ok((model, _)) => Some(model.id),
+            Err(error) if error.code == "invalid_request" || error.code == "not_found" => None,
+            Err(error) => return Err(error),
+        };
         let affected = sqlx::query(
             "UPDATE responsibilities
              SET limited_until = CASE
@@ -1482,12 +1563,20 @@ impl Store {
                  END,
                  last_error = ?,
                  updated_at = ?
-             WHERE paused = 0 AND next_at IS NOT NULL",
+             WHERE paused = 0 AND next_at IS NOT NULL
+               AND COALESCE(json_extract(plan, '$.model_id'), ?) IN (
+                 SELECT id FROM model_registry WHERE key_epoch = ?
+                   AND (id = ? OR service_id = ?)
+               )",
         )
         .bind(until_ms)
         .bind(until_ms)
         .bind(reason)
         .bind(now())
+        .bind(default_model)
+        .bind(&model.key_epoch)
+        .bind(&model.id)
+        .bind(model.service_id.as_deref())
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -1495,7 +1584,7 @@ impl Store {
             emit(
                 &mut tx,
                 "responsibility.rate_limited",
-                json!({"limited_until": until_ms, "affected": affected, "reason": reason}),
+                json!({"limited_until": until_ms, "affected": affected, "reason": reason, "model_id": model.id}),
             )
             .await?;
         }
@@ -1671,20 +1760,12 @@ async fn submit_to_coordinator(
     hop_count: i64,
     ts: i64,
 ) -> Result<WorkRun> {
-    if hop_count > MAX_WAKEUP_HOPS {
-        return Err(Fault::conflict(format!(
-            "hop TTL exceeded ({hop_count} > {MAX_WAKEUP_HOPS})"
-        )));
-    }
-    let mut savepoint = db.begin().await?;
-    // Always route scheduled responsibilities directly to the Global Coordinator (`top`)!
-    let chat = require_chat(&mut savepoint, "top").await?;
     let source = source_url.map_or_else(String::new, |url| format!("\n来源链接：{url}"));
     let project_line = if let Some(pid) = item.project_id.as_deref() {
         let proj: Option<(String, String)> =
             sqlx::query_as("SELECT title, root FROM projects WHERE id=?")
                 .bind(pid)
-                .fetch_optional(&mut *savepoint)
+                .fetch_optional(&mut *db)
                 .await?;
         match proj {
             Some((title, path)) => format!("\n关联项目：{title} (project_id={pid}, root={path})"),
@@ -1730,6 +1811,29 @@ async fn submit_to_coordinator(
         item.plan.title, item.id, item.plan.objective, item.plan.deliverable
     );
 
+    enqueue_responsibility_input(db, item, trigger, cause, source_url, payload_summary, input, hop_count, ts).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_responsibility_input(
+    db: &mut SqliteConnection,
+    item: &Responsibility,
+    trigger: &str,
+    cause: &str,
+    source_url: Option<&str>,
+    payload_summary: Option<&str>,
+    input: String,
+    hop_count: i64,
+    ts: i64,
+) -> Result<WorkRun> {
+    if hop_count > MAX_WAKEUP_HOPS {
+        return Err(Fault::conflict(format!(
+            "hop TTL exceeded ({hop_count} > {MAX_WAKEUP_HOPS})"
+        )));
+    }
+    let mut savepoint = db.begin().await?;
+    let chat = require_chat(&mut savepoint, "top").await?;
+
     let cause_json = json!({
         "trigger_rule": "responsibility",
         "cause": cause,
@@ -1737,6 +1841,8 @@ async fn submit_to_coordinator(
         "title": item.plan.title,
         "trigger_kind": item.plan.trigger.kind_name(),
         "source_event": source_url,
+        "model_intensity": item.plan.model_intensity,
+        "task_precision": item.plan.task_precision,
         "hop_count": hop_count
     })
     .to_string();
@@ -1751,7 +1857,7 @@ async fn submit_to_coordinator(
                 digest(format!("{}:{trigger}", item.id).as_bytes())
             ),
             input: Input {
-                text: input,
+                text: input.clone(),
                 files: Vec::new(),
             },
             model_id: item.plan.model_id.clone(),
@@ -1779,8 +1885,8 @@ async fn submit_to_coordinator(
 
     sqlx::query(
         "INSERT INTO responsibility_runs
-         (responsibility_id,trigger_key,cause,source_url,run_id,error,hop_count,silent,payload_summary,created_at)
-         VALUES(?,?,?,?,?,?,?,0,?,?)",
+         (responsibility_id,trigger_key,cause,source_url,run_id,error,hop_count,silent,payload_summary,replay_input,created_at)
+         VALUES(?,?,?,?,?,?,?,0,?,?,?)",
     )
     .bind(&item.id)
     .bind(trigger)
@@ -1790,6 +1896,7 @@ async fn submit_to_coordinator(
     .bind(error)
     .bind(hop_count)
     .bind(payload_summary)
+    .bind(input)
     .bind(ts)
     .execute(&mut *db)
     .await?;
@@ -1851,6 +1958,7 @@ mod tests {
                     effort: None,
                     model_intensity: None,
                     task_precision: None,
+                    credential_ids: Vec::new(),
                     credential_keys: Vec::new(),
                     silent_when_idle: true,
                     trigger: WorkTrigger::Github {

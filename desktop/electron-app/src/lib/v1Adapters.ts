@@ -571,8 +571,7 @@ export function mapV1ModelsToConnections(
   preferences: (string | null)[] = []
 ): ModelConnections {
   const apiModels = models.filter((m) => m.spec.auth !== "chatgpt");
-  const hasChatgptModels = models.some((m) => m.spec.auth === "chatgpt");
-  const chatgptConnected = Boolean(chatgptAuth?.connected || hasChatgptModels);
+  const probeCounts = countModelProbes(models);
 
   const publicModels: CustomModelPublic[] = apiModels.map((m) => ({
     id: m.id,
@@ -588,9 +587,10 @@ export function mapV1ModelsToConnections(
   }));
 
   return {
-    chatgpt: chatgptConnected,
+    chatgpt: chatgptAuth?.connected === true,
     openai: false,
-    ready: models.length > 0,
+    ready: probeCounts.verified > 0,
+    probeCounts,
     loginPending: chatgptAuth?.status === "pending",
     models: publicModels,
     preferenceModels: models.map((m) => ({
@@ -607,6 +607,16 @@ export function mapV1ModelsToConnections(
     workspace: "",
     looseWorkspace: "",
   };
+}
+
+export function countModelProbes(models: readonly V1Model[]) {
+  let verified = 0;
+  let failed = 0;
+  for (const model of models) {
+    if (model.last_probe?.ok === true) verified++;
+    if (model.last_probe?.ok === false) failed++;
+  }
+  return { configured: models.length, verified, failed, untested: models.length - verified - failed };
 }
 
 export function mapV1ModelsToNativeList(
@@ -627,7 +637,7 @@ export function mapV1ModelsToNativeList(
   });
 }
 
-function buildAttachmentsFromFileIds(
+export function buildAttachmentsFromFileIds(
   fileIds: string[],
   filesById: Map<string, V1File>
 ): AttachmentMeta[] {
@@ -689,6 +699,8 @@ export interface StreamingDeltaState {
   step: number;
   text: string;
   updatedAt: number;
+  settledMessageSeq?: number | null;
+  settledAt?: number | null;
 }
 
 export interface OptimisticUserMessage {
@@ -801,10 +813,12 @@ export function buildV1ConversationMessages(params: {
   }
 
   const orderedMessages = [...messages].sort((a, b) => a.seq - b.seq);
+  let maxMaterializedSeq = -Infinity;
   let awaitingOpeningReply = false;
 
   for (const msg of orderedMessages) {
     materializedMessageSeqs.add(msg.seq);
+    if (msg.seq > maxMaterializedSeq) maxMaterializedSeq = msg.seq;
     const item = msg.item;
     if (item.type === "user") {
       const receipt = receiptByMsgSeq.get(msg.seq);
@@ -841,7 +855,9 @@ export function buildV1ConversationMessages(params: {
       const hasAnyCalls = Array.isArray(item.calls) && item.calls.length > 0;
       const trimmedText = (item.text || "").trim();
       const isOpeningReply = awaitingOpeningReply && trimmedText.length > 0;
-      if (supervisor && hasAnyCalls && !isOpeningReply) continue;
+      // In supervisor chats, keep empty-text tool calls hidden, while preserving non-empty
+      // mid-turn assistant text as collapsible commentary so streamed replies never vanish.
+      if (supervisor && hasAnyCalls && !trimmedText) continue;
       const calls = Array.isArray(item.calls)
         ? item.calls.filter((call) => call.name !== "propose_responsibility")
         : [];
@@ -990,12 +1006,22 @@ export function buildV1ConversationMessages(params: {
     return (a.seq ?? a.updated_revision) - (b.seq ?? b.updated_revision);
   });
 
-  // Append active streaming delta buffer if run is still active and has live text
+  // Append active (or recently settled, not-yet-materialized) streaming delta buffer
+  const deltaSettled = typeof streamingDelta?.settledMessageSeq === "number";
+  const deltaMaterialized =
+    deltaSettled &&
+    (materializedMessageSeqs.has(streamingDelta!.settledMessageSeq!) ||
+      maxMaterializedSeq >= streamingDelta!.settledMessageSeq!);
+  const deltaActive =
+    !activeRun ||
+    (streamingDelta?.runId === activeRun.id &&
+      (activeRun.state === "running" || deltaSettled));
   if (
     streamingDelta &&
+    !deltaMaterialized &&
     streamingDelta.chatId === chatId &&
     streamingDelta.text.trim().length > 0 &&
-    (!activeRun || (streamingDelta.runId === activeRun.id && activeRun.state === "running"))
+    deltaActive
   ) {
     out.push({
       id: `stream:${streamingDelta.runId}:${streamingDelta.step}`,
@@ -1003,13 +1029,13 @@ export function buildV1ConversationMessages(params: {
       thread_id: chatId,
       role: "assistant",
       text: streamingDelta.text,
-      status: "streaming",
+      status: deltaSettled ? "delivered" : "streaming",
       created: streamingDelta.updatedAt / 1000,
       phase: "final_answer",
       updated_revision: Number.MAX_SAFE_INTEGER,
       notification_sequence: 0,
       run_id: streamingDelta.runId,
-      streaming: true,
+      streaming: !deltaSettled,
     });
   }
 

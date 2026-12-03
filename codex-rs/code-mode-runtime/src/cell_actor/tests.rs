@@ -140,6 +140,7 @@ fn spawn_cell_actor_harness_with_host_and_failure_handler<H: CellHost>(
             yield_time_ms: None,
             max_output_tokens: None,
         },
+        crate::runtime::DEFAULT_CELL_HEAP_BYTES,
         runtime_event_tx,
         PendingRuntimeMode::PauseUntilResumed,
         /*task_failure_handler*/ None,
@@ -300,6 +301,7 @@ async fn termination_during_completion_commit_preserves_output_and_discards_losi
                 .blocking_send(RuntimeEvent::Result {
                     stored_value_writes: HashMap::new(),
                     error_text: Some("uncommitted error".repeat(128 * 1024)),
+                    quota_exceeded: false,
                 })
                 .expect("completion");
         })
@@ -409,6 +411,7 @@ async fn queued_termination_preempts_unobserved_runtime_completion() {
         .blocking_send(RuntimeEvent::Result {
             stored_value_writes: HashMap::new(),
             error_text: None,
+            quota_exceeded: false,
         })
         .unwrap();
     harness.yield_signal.cancel();

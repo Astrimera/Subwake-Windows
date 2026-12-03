@@ -1,5 +1,6 @@
 use super::Service;
 use crate::error::{Fault, Result};
+use crate::store::probe_approval::ProbeAuthorization;
 use crate::store::responsibilities::{ProbeObservation, WorkTrigger};
 use crate::types::{digest, now};
 use futures::{StreamExt, stream};
@@ -87,19 +88,29 @@ impl Service {
                         } else {
                             None
                         };
-                        match project_root {
-                            Some(root) => match command_probe(&root, command).await {
-                                Ok((fp, output)) => Some(ProbeObservation::Fingerprint {
-                                    fingerprint: fp,
-                                    source_url: None,
-                                    raw_body: output,
-                                    label: format!("command_probe:{}", item.plan.title),
-                                }),
-                                Err(err) => Some(ProbeObservation::ProbeError(err)),
+                        match self.store.authorize_probe(&item, now()).await {
+                            Err(err) => {
+                                tracing::warn!(%err, "could not authorize scheduled command probe");
+                                return;
+                            }
+                            Ok(ProbeAuthorization::Wait) => return,
+                            Ok(ProbeAuthorization::Skip(reason)) => {
+                                Some(ProbeObservation::ProbeError(Fault::invalid(reason)))
+                            }
+                            Ok(ProbeAuthorization::Run) => match project_root {
+                                Some(root) => match command_probe(&root, command).await {
+                                    Ok((fp, output)) => Some(ProbeObservation::Fingerprint {
+                                        fingerprint: fp,
+                                        source_url: None,
+                                        raw_body: output,
+                                        label: format!("command_probe:{}", item.plan.title),
+                                    }),
+                                    Err(err) => Some(ProbeObservation::ProbeError(err)),
+                                },
+                                None => Some(ProbeObservation::ProbeError(Fault::invalid(
+                                    "command_probe requires a valid linked project workspace",
+                                ))),
                             },
-                            None => Some(ProbeObservation::ProbeError(Fault::invalid(
-                                "command_probe requires a valid linked project workspace",
-                            ))),
                         }
                     }
                     _ => None,
@@ -169,7 +180,8 @@ async fn github_head(
 }
 
 async fn http_probe(client: &Client, raw_url: &str) -> Result<(String, Vec<u8>)> {
-    let parsed = Url::parse(raw_url.trim()).map_err(|_| Fault::invalid("invalid http_probe url"))?;
+    let parsed =
+        Url::parse(raw_url.trim()).map_err(|_| Fault::invalid("invalid http_probe url"))?;
     match parsed.scheme() {
         "https" => {}
         "http"
@@ -211,40 +223,23 @@ async fn http_probe(client: &Client, raw_url: &str) -> Result<(String, Vec<u8>)>
 }
 
 async fn command_probe(workspace: &Path, command: &str) -> Result<(String, Vec<u8>)> {
-    let mut cmd = if cfg!(windows) {
-        let mut c = tokio::process::Command::new("powershell.exe");
-        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
-        #[cfg(windows)]
-        {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            c.creation_flags(CREATE_NO_WINDOW);
-        }
-        c
-    } else {
-        let mut c = tokio::process::Command::new("sh");
-        c.args(["-c", command]);
-        c
+    let child = crate::process::spawn_shell(workspace, command)?;
+    let output =
+        crate::process::collect_output(child, Duration::from_secs(15), MAX_PROBE_BODY_BYTES)
+            .await
+            .map_err(|error| {
+                Fault::upstream(format!("command_probe could not complete: {error}"))
+            })?;
+
+    let mut combined = format!("exit_code={}\n", output.status.code().unwrap_or(-1)).into_bytes();
+    let mut append = |bytes: &[u8]| {
+        let keep = bytes.len().min(MAX_PROBE_BODY_BYTES - combined.len());
+        combined.extend_from_slice(&bytes[..keep]);
     };
-    cmd.current_dir(workspace)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-
-    let output = tokio::time::timeout(Duration::from_secs(15), cmd.output())
-        .await
-        .map_err(|_| Fault::upstream("command_probe timed out (15s limit)"))?
-        .map_err(|e| Fault::upstream(format!("command_probe failed to start: {e}")))?;
-
-    let mut combined = Vec::new();
-    combined.extend_from_slice(format!("exit_code={}\n", output.status.code().unwrap_or(-1)).as_bytes());
-    combined.extend_from_slice(&output.stdout);
+    append(&output.stdout);
     if !output.stderr.is_empty() {
-        combined.extend_from_slice(b"\n--- stderr ---\n");
-        combined.extend_from_slice(&output.stderr);
-    }
-    if combined.len() > MAX_PROBE_BODY_BYTES {
-        combined.truncate(MAX_PROBE_BODY_BYTES);
+        append(b"\n--- stderr ---\n");
+        append(&output.stderr);
     }
     let fp = digest(&combined);
     Ok((fp, combined))
@@ -255,6 +250,47 @@ mod tests {
     use super::*;
     use axum::{Json, Router, extract::OriginalUri, http::HeaderMap, routing::get};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn command_probe_drains_both_streams_and_bounds_the_snapshot() -> anyhow::Result<()> {
+        let workspace = tempfile::tempdir()?;
+        #[cfg(windows)]
+        let script =
+            "[Console]::Out.Write('x' * 600000); [Console]::Error.Write('y' * 600000); exit 7";
+        #[cfg(unix)]
+        let script =
+            "head -c 600000 /dev/zero | tr '\\000' x; head -c 600000 /dev/zero >&2; exit 7";
+        let (fingerprint, output) = command_probe(workspace.path(), script).await?;
+        let header = b"exit_code=7\n";
+        assert_eq!(output.len(), MAX_PROBE_BODY_BYTES);
+        assert!(output.starts_with(header));
+        assert!(output[header.len()..].iter().all(|byte| *byte == b'x'));
+        assert_eq!(fingerprint, digest(&output));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn command_probe_clears_parent_only_environment() -> anyhow::Result<()> {
+        // Put the marker in an isolated test process so parallel tests never observe it.
+        const MARKER: &str = "SUBWAKE_PROBE_TEST_MARKER";
+        if std::env::var_os(MARKER).is_none() {
+            let status = tokio::process::Command::new(std::env::current_exe()?)
+                .arg("command_probe_clears_parent_only_environment")
+                .env(MARKER, "fixture")
+                .status()
+                .await?;
+            assert!(status.success());
+            return Ok(());
+        }
+        #[cfg(windows)]
+        let script = "if ($env:SUBWAKE_PROBE_TEST_MARKER) { exit 1 }; exit 0";
+        #[cfg(unix)]
+        let script = "test -z \"$SUBWAKE_PROBE_TEST_MARKER\"";
+        let workspace = tempfile::tempdir()?;
+        let (_, output) = command_probe(workspace.path(), script).await?;
+        assert_eq!(output, b"exit_code=0\n");
+        Ok(())
+    }
 
     #[tokio::test]
     async fn github_poll_encodes_branch_and_rejects_invalid_head() -> anyhow::Result<()> {

@@ -208,6 +208,6 @@ async fn ask(
     effort: Option<&str>,
 ) -> Result<Reply> {
     provider::generate(client,selected,Prompt{
-        effort,service_tier:None,instructions:"This is an isolated Subwake compatibility probe. Follow the request precisely.",history,files,tools,
+        effort,service_tier:None,cache_key:None,turn_id:None,instructions:"This is an isolated Subwake compatibility probe. Follow the request precisely.",history,files,tools,
     },|_|async{Ok(())}).await
 }

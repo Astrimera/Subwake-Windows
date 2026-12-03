@@ -13,6 +13,50 @@ const COMMAND: &str =
 const COMMAND: &str = "echo once >>counter.txt; sleep 40";
 
 #[tokio::test]
+async fn shell_deadline_returns_partial_output_and_resumes_the_same_run() -> Result<()> {
+    #[cfg(windows)]
+    let command = "Write-Output 'first batch'; Start-Sleep -Seconds 30";
+    #[cfg(unix)]
+    let command = "echo 'first batch'; sleep 30";
+    let model = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            match last_chat_tool(&body) {
+                None => chat_sse(call("scan", "run_command", json!({
+                    "command": command, "timeout_seconds": 2
+                }))),
+                Some(("scan", out)) => {
+                    assert_eq!(out["timed_out"], true);
+                    assert_eq!(out["ok"], false);
+                    assert_eq!(out["timeout_seconds"], 2);
+                    assert!(out["stdout"].as_str().unwrap().contains("first batch"));
+                    chat_sse(Answer::Text("Received the partial scan"))
+                }
+                _ => unreachable!(),
+            }
+        }),
+    )).await?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    tokio::fs::create_dir(&root).await?;
+    let backend = Backend::start(&temp.path().join("data"), &temp.path().join("unused")).await?;
+    backend.patch("/permissions", json!({"shell":"allow"})).await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    let selected = backend.add_model(&model.url, "worker", "chat_completions").await?;
+    let project = backend.post("/projects", json!({"title":"Timeout test","root":root})).await?;
+    let chat = backend.post("/chats", json!({"mode":"quick","project_id":id(&project),
+        "settings":{"model_id":selected}})).await?;
+    let run = backend.post(&format!("/chats/{}/runs", id(&chat)), json!({
+        "request_id":"timeout", "input":{"text":"Scan fixture"}
+    })).await?;
+    let url = format!("/runs/{}", id(&run));
+    let finished = backend.poll(&url, |v| v["state"] == "succeeded" || v["state"] == "needs_recovery").await?;
+    assert_eq!(finished["state"], "succeeded");
+    assert!(array(&backend.get(&format!("{url}/recovery")).await?["calls"]).is_empty());
+    backend.stop().await
+}
+
+#[tokio::test]
 async fn interrupted_command_keeps_same_run_and_requires_resolution() -> Result<()> {
     let model = Server::start(Router::new().route(
         "/v1/chat/completions",

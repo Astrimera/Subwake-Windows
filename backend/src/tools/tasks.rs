@@ -5,7 +5,8 @@ use serde_json::{Value, json};
 
 pub async fn allowed_task(store: &Store, chat: &Chat, id: &str) -> Result<Task> {
     let task = store.task(id).await?;
-    if chat.kind != "top" && chat.id != task.source_chat_id && chat.id != task.target_chat_id {
+    if chat.kind != "top" && chat.id != task.source_chat_id && chat.id != task.target_chat_id
+        && !store.global_permissions().await?.full_access {
         return Err(Fault::missing("task in this chat"));
     }
     Ok(task)
@@ -44,6 +45,8 @@ pub async fn delegate(
     }
     if tool == "start_manager" {
         object.insert("target_tier".into(), json!("manager"));
+    } else if tool == "spawn_agent" {
+        object.insert("target_tier".into(), json!("worker"));
     }
     let mut spec: crate::store::TaskSpec = serde_json::from_value(args)
         .map_err(|e| Fault::invalid(format!("invalid task arguments: {e}")))?;
@@ -62,7 +65,7 @@ pub async fn delegate(
 }
 
 pub async fn list(store: &Store, chat: &Chat, args: &Value) -> Result<Value> {
-    let scope = if chat.kind == "top" {
+    let scope = if chat.kind == "top" || store.global_permissions().await?.full_access {
         args["chat_id"].as_str()
     } else {
         Some(chat.id.as_str())

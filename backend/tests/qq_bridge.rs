@@ -269,9 +269,9 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
     .await?;
 
     // Mock LLM server driving 3 distinct flows:
-    // 1. MEDIA_FLOW: replies with text + [[qq-image:...]] + [[qq-file:...]]
+    // 1. MEDIA_FLOW: local attachment references in ordinary replies stay text-only.
     // 2. ASK_FLOW: calls ask_user -> resumes with answer -> replies confirmed
-    // 3. TOOL_FLOW: calls qq_bridge(send_message) allowed + rejects unauthorized user
+    // 3. TOOL_FLOW: explicitly sends text and files, then rejects an unauthorized user.
     let outbox_png_str = outbox_png.to_string_lossy().into_owned();
     let outbox_txt_str = outbox_txt.to_string_lossy().into_owned();
     let observed_tool_results = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -310,6 +310,22 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
                 } else if latest_user.contains("TOOL_FLOW") {
                     match last_tool {
                         Some((cid, parsed)) if cid == "qq_send_ok" => {
+                            obs_tools.lock().unwrap().push(parsed);
+                            return chat_sse(call(
+                                "qq_send_image",
+                                "qq_bridge",
+                                json!({"action": "send_image", "path": png}),
+                            ));
+                        }
+                        Some((cid, parsed)) if cid == "qq_send_image" => {
+                            obs_tools.lock().unwrap().push(parsed);
+                            return chat_sse(call(
+                                "qq_send_file",
+                                "qq_bridge",
+                                json!({"action": "send_file", "path": txt}),
+                            ));
+                        }
+                        Some((cid, parsed)) if cid == "qq_send_file" => {
                             obs_tools.lock().unwrap().push(parsed);
                             return chat_sse(call(
                                 "qq_send_blocked",
@@ -378,8 +394,8 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
         .await?;
     back.put("/summary-settings", json!({"automatic": false}))
         .await?;
-    // Allow MCP so qq_bridge proactive tool executes cleanly in TOOL_FLOW
-    back.patch("/permissions", json!({"mcp": "allow"})).await?;
+    // Text mirroring must respect the attachment boundary even with MCP disabled.
+    back.patch("/permissions", json!({"mcp": "deny"})).await?;
     back.patch("/chats/top", json!({"settings": {"model_id": model_id}}))
         .await?;
 
@@ -512,7 +528,7 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
         .await?;
     assert_eq!(unauth_resp.status().as_u16(), 204);
 
-    // 4. Whitelisted QQ message with image + text -> multimodal top run -> text + image + file reply!
+    // 4. A whitelisted inbound image is accepted; model-written attachment references stay text.
     let media_payload = serde_json::to_vec(&json!({
         "post_type": "message",
         "message_type": "private",
@@ -543,7 +559,7 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
         .await?;
     assert_eq!(r1_dup.status().as_u16(), 204);
 
-    // Wait for OneBot mock to receive text reply, image reply, AND file upload!
+    // By the time text is delivered, the complete mirror draft has been enqueued.
     wait_for("step4 media reply", Duration::from_secs(10), || {
         let calls = recorded_calls.lock().unwrap();
         let has_text = calls.iter().any(|c| {
@@ -553,19 +569,10 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
                     .as_str()
                     .is_some_and(|t| t.contains("已收到你的图片和说明"))
         });
-        let has_image = calls.iter().any(|c| {
-            c.action == "send_private_msg"
-                && c.body["message"][0]["type"] == "image"
-                && c.body["message"][0]["data"]["file"]
-                    .as_str()
-                    .is_some_and(|f| f.starts_with("file:///") && f.ends_with("chart.png"))
-        });
-        let has_file = calls.iter().any(|c| {
-            c.action == "upload_private_file" && c.body["name"] == "summary.txt"
-        });
-        has_text && has_image && has_file
+        has_text
     })
     .await?;
+    assert_eq!(std::fs::read_dir(root.join("qq-bridge").join("spool"))?.count(), 0);
 
     // Verify Bearer token was sent to OneBot API and PNG was stored natively in top chat
     {
@@ -646,7 +653,7 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
         "self_id": 100000001i64,
         "user_id": 100000002i64,
         "message_id": 2004,
-        "time": 1700000025,
+        "time": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs(),
         "message": [{"type": "text", "data": {"text": "选方案 B"}}]
     }))?;
     let answer_sig = format!("sha1={}", hmac_sha1_hex(event_secret, &answer_payload));
@@ -667,7 +674,8 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
     })
     .await?;
 
-    // 7. Proactive qq_bridge tool (succeeds for allowed user, rejects non-whitelisted user)
+    // 7. Explicitly permitted tool calls can send attachments to the allowed user.
+    back.patch("/permissions", json!({"mcp": "allow"})).await?;
     let tool_run = back
         .post(
             "/chats/top/runs",
@@ -684,21 +692,35 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
     .await?;
 
     wait_for("step7 proactive qq_bridge tool", Duration::from_secs(8), || {
-        recorded_calls.lock().unwrap().iter().any(|c| {
+        let calls = recorded_calls.lock().unwrap();
+        let has_text = calls.iter().any(|c| {
             c.action == "send_private_msg"
                 && c.body["message"][0]["data"]["text"]
                     .as_str()
                     .is_some_and(|t| t.contains("来自 qq_bridge 工具的主动推送"))
-        })
+        });
+        let has_image = calls.iter().any(|c| {
+            c.action == "send_private_msg"
+                && c.body["message"][0]["type"] == "image"
+                && c.body["message"][0]["data"]["file"]
+                    .as_str()
+                    .is_some_and(|f| f.starts_with("file:///") && f.ends_with("chart.png"))
+        });
+        let has_file = calls.iter().any(|c| {
+            c.action == "upload_private_file" && c.body["name"] == "summary.txt"
+        });
+        has_text && has_image && has_file
     })
     .await?;
 
     let tool_outputs = observed_tool_results.lock().unwrap().clone();
-    assert_eq!(tool_outputs.len(), 2);
+    assert_eq!(tool_outputs.len(), 4);
     assert_eq!(tool_outputs[0]["ok"], true);
-    assert_eq!(tool_outputs[1]["ok"], false);
+    assert_eq!(tool_outputs[1]["ok"], true);
+    assert_eq!(tool_outputs[2]["ok"], true);
+    assert_eq!(tool_outputs[3]["ok"], false);
     assert!(
-        tool_outputs[1]["error"]
+        tool_outputs[3]["error"]
             .as_str()
             .unwrap_or("")
             .contains("白名单")

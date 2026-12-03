@@ -617,7 +617,7 @@ class AutomationsManager {
       throw new Error(`Maximum of ${MAX_AUTOMATIONS} automations reached`);
     }
 
-    const schedule = sanitizeSchedule(input.schedule);
+    const schedule = sanitizeSchedule(input.schedule ?? existing?.schedule);
     const enabled =
       input.enabled !== undefined
         ? Boolean(input.enabled)
@@ -655,6 +655,8 @@ class AutomationsManager {
       ? existing.runs.slice(0, MAX_RUNS_HISTORY)
       : [];
 
+    const keepScheduledTime = existing?.enabled && existing.nextRunAt != null &&
+      JSON.stringify(existing.schedule) === JSON.stringify(schedule);
     const nextItem = {
       id: existing ? existing.id : requestedId || generateId("auto"),
       name,
@@ -669,7 +671,7 @@ class AutomationsManager {
       createdAt: existing ? existing.createdAt : now,
       updatedAt: now,
       lastRunAt: existing ? existing.lastRunAt : null,
-      nextRunAt: enabled ? computeNextRunAt(schedule, now) : null,
+      nextRunAt: !enabled ? null : keepScheduledTime ? existing.nextRunAt : computeNextRunAt(schedule, now),
       lastStatus: existing ? existing.lastStatus : "idle",
       lastError: existing ? existing.lastError : null,
       runs: preservedRuns,
@@ -750,7 +752,7 @@ class AutomationsManager {
       const permissions = policyPermissions(item.sandbox, item.approvalPolicy);
       const capabilities = await this._v1Request("GET", "/capabilities");
       const chat = await this._v1Request("POST", "/chats", {
-        title: item.name, project_id: project.id,
+        title: item.name, project_id: project.id, mode: "quick",
         settings: {
           model_id: modelId, effort: item.effort, permissions,
           ...(capabilities.features?.includes("global_permissions") ? { permission_ceiling: permissions } : {}),

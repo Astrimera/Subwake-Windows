@@ -50,7 +50,8 @@ impl Store {
             .map_err(|error| Fault::invalid(format!("invalid memory request: {error}")))?;
         let chat = self.chat(&run.chat_id).await?;
         let tier = Tier::of(&chat);
-        if !tier.supervises() {
+        let full_access = self.global_permissions().await?.full_access;
+        if !tier.supervises() && !full_access {
             return Err(Fault::invalid("long-term memory is for Subwake supervisors"));
         }
         match action {
@@ -93,7 +94,7 @@ impl Store {
                     },
                 );
                 let (project_id, scope_chat_id) = match scope {
-                    Scope::Global if tier == Tier::Coordinator && project_id.is_none() => {
+                    Scope::Global if (tier == Tier::Coordinator || full_access) && project_id.is_none() => {
                         (None, None)
                     }
                     Scope::Chat if project_id.is_none() => {
@@ -103,7 +104,7 @@ impl Store {
                         let project_id = project_id
                             .or_else(|| chat.project_id.clone())
                             .ok_or_else(|| Fault::invalid("a project memory needs a project ID"))?;
-                        if tier != Tier::Coordinator
+                        if !full_access && tier != Tier::Coordinator
                             && Some(&project_id) != chat.project_id.as_ref()
                         {
                             return Err(Fault::invalid(
@@ -120,10 +121,11 @@ impl Store {
                     project_id,
                     scope_chat_id,
                     responsibility_id: None,
-                    source: if tier == Tier::Coordinator {
-                        "Subwake coordinator"
-                    } else {
-                        "Subwake manager"
+                    source: match tier {
+                        Tier::Coordinator => "Subwake coordinator",
+                        Tier::Manager => "Subwake manager",
+                        Tier::Worker => "Subwake worker",
+                        Tier::Quick => "Subwake quick chat",
                     }
                     .into(),
                     source_chat_id: Some(chat.id),
@@ -142,7 +144,7 @@ impl Store {
                      ON CONFLICT(COALESCE(scope_chat_id,''),COALESCE(project_id,''),agent_key)
                      WHERE agent_key IS NOT NULL DO UPDATE SET kind=excluded.kind,text=excluded.text,
                      source=excluded.source,source_chat_id=excluded.source_chat_id,
-                     source_run_id=excluded.source_run_id,updated_at=excluded.updated_at,expires_at=NULL
+                     source_run_id=excluded.source_run_id,updated_at=excluded.updated_at
                      RETURNING *",
                 ).bind(&memory_id).bind(format!("agent-memory:{memory_id}")).bind("")
                     .bind(kind.name()).bind(draft.text.trim()).bind(draft.project_id).bind(draft.scope_chat_id)
@@ -159,7 +161,7 @@ impl Store {
                     "DELETE FROM work_memories WHERE id=?
                      AND (? OR scope_chat_id=? OR (scope_chat_id IS NULL
                          AND project_id IS NOT NULL AND project_id=? AND responsibility_id IS NULL))"
-                ).bind(&id).bind(tier == Tier::Coordinator).bind(&chat.id).bind(&chat.project_id)
+                ).bind(&id).bind(tier == Tier::Coordinator || full_access).bind(&chat.id).bind(&chat.project_id)
                     .execute(&mut *tx).await?.rows_affected();
                 if changed == 0 {
                     return Err(Fault::missing("memory in this conversation's scope"));
@@ -182,7 +184,7 @@ impl Store {
             "SELECT m.* FROM work_memories m WHERE (m.expires_at IS NULL OR m.expires_at>",
         );
         sql.push_bind(now()).push(")");
-        if Tier::of(chat) == Tier::Coordinator {
+        if Tier::of(chat) == Tier::Coordinator || self.global_permissions().await?.full_access {
             if let Some(project_id) = project_id {
                 sql.push(" AND m.project_id=").push_bind(project_id);
             }

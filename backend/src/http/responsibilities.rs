@@ -6,7 +6,7 @@ use crate::store::{
     responsibilities::{
         NewResponsibility, Responsibility, ResponsibilityView, UpdateResponsibility, WorkRun,
     },
-    work_memory::{MemoryDraft, NewMemory, WorkMemory, WorkNote, WorkSkill},
+    work_memory::{MemoryEdit, NewMemory, WorkMemory, WorkNote, WorkSkill},
 };
 use axum::{
     Json, Router,
@@ -22,6 +22,7 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/responsibilities", get(list).post(create))
         .route("/responsibilities/keep-alive", get(keep_alive))
         .route("/responsibilities/{id}", put(update))
+        .route("/responsibilities/{id}/probe-decision", post(decide_probe))
         .route("/responsibilities/{id}/runs", post(run_now))
         .route("/responsibilities/{id}/trial", post(run_trial))
         .route("/responsibilities/{id}/runs/{seq}/replay", post(replay_run))
@@ -65,6 +66,15 @@ async fn keep_alive(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
     Ok(Json(
         json!({"needed":s.store.background_service_needed().await?}),
     ))
+}
+
+async fn decide_probe(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(input): Body<crate::store::probe_approval::ProbeDecision>,
+) -> Result<Json<Value>> {
+    s.store.decide_probe_slot(&id, input).await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
@@ -163,7 +173,7 @@ async fn remember(
 async fn edit_memory(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
-    Body(input): Body<MemoryDraft>,
+    Body(input): Body<MemoryEdit>,
 ) -> Result<Json<WorkMemory>> {
     Ok(Json(s.store.edit_work_memory(&id, input).await?))
 }

@@ -50,7 +50,7 @@ async fn structured_checks_with_check_id_complete_multi_module_dependencies() ->
                     if let Some((call_id, _)) = trailing_chat_tool(&body) {
                         if call_id.starts_with("write-") {
                             let tag = call_id.strip_prefix("write-").unwrap();
-                            // Intentionally run a different shell command string than spec.checks[0].command,
+                            // Execute the exact command registered for the worker's check,
                             // binding explicitly via check_id so backend verifies the real execution & exit_code.
                             let check_id = if tag == "verify" {
                                 "verify-all"
@@ -128,7 +128,7 @@ async fn structured_checks_with_check_id_complete_multi_module_dependencies() ->
                             "checks": [{
                                 "id": "calc-reg",
                                 "label": "计算模块回归测试通过",
-                                "command": "py -m unittest -v test_calculation_regressions"
+                                "command": pass_cmd(&format!("mod{idx}"))
                             }],
                             "artifacts": [format!("mod{idx}.txt")]
                         }),
@@ -146,7 +146,7 @@ async fn structured_checks_with_check_id_complete_multi_module_dependencies() ->
                             "checks": [{
                                 "id": "verify-all",
                                 "label": "全模块联调通过",
-                                "command": "py -m unittest discover"
+                                "command": pass_cmd("verify")
                             }],
                             "artifacts": ["verify.txt"],
                             "depends_on": deps
@@ -270,7 +270,11 @@ async fn stalled_missing_evidence_wakes_supervisor_then_closes_cleanly_preservin
                                 json!({"path": "fix.txt"}),
                             ));
                         }
-                        // Deliberately skip running the required check command!
+                        if call_id == "pub-fix" {
+                            return chat_sse(call("mislabeled-check", "run_command",
+                                json!({"command":pass_cmd("other"), "check_id":"calc-reg"})));
+                        }
+                        // The mismatched check must leave the required command missing.
                         return chat_sse(Answer::Text("Code edited and artifact published."));
                     }
                     return chat_sse(call(
@@ -388,6 +392,9 @@ async fn stalled_missing_evidence_wakes_supervisor_then_closes_cleanly_preservin
     assert_eq!(fix_detail["task"]["state"], "review");
     assert_eq!(array(&fix_detail["evidence"]["artifacts"]).len(), 1);
     assert_eq!(array(&fix_detail["evidence"]["missing_checks"]).len(), 1);
+    let rejected_check = &fix_detail["evidence"]["command_results"][0];
+    assert!(rejected_check["error"].as_str().unwrap().contains("registered command"));
+    assert!(rejected_check["exit_code"].is_null());
     assert_eq!(tokio::fs::read_to_string(workspace.join("fix.txt")).await?, "preserved-code");
 
     let verify_detail = backend.get(&format!("/tasks/{verify_id}")).await?;
@@ -486,7 +493,7 @@ async fn stalled_missing_evidence_remediated_by_followup_unblocks_downstream() -
                         json!({
                             "title": "Fix task",
                             "brief": "Implement fix",
-                            "checks": [{"id": "calc-reg", "label": "回归测试", "command": "pytest"}]
+                            "checks": [{"id": "calc-reg", "label": "回归测试", "command": pass_cmd("remediated")}]
                         }),
                     ));
                 }

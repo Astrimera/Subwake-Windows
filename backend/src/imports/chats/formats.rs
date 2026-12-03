@@ -39,6 +39,10 @@ pub struct Turn {
     pub timestamp: Option<Value>,
 }
 
+pub(super) fn transcript_timestamp(value: &Value) -> Option<Value> {
+    (value.is_i64() || value.as_str().is_some_and(|s| s.len() <= 40)).then(|| value.clone())
+}
+
 pub struct Transcript {
     pub format: Format,
     pub title: String,
@@ -65,9 +69,7 @@ impl Transcript {
             self.turns.push(Turn {
                 role,
                 text,
-                timestamp: (timestamp.is_i64()
-                    || timestamp.as_str().is_some_and(|s| s.len() <= 40))
-                .then(|| timestamp.clone()),
+                timestamp: transcript_timestamp(timestamp),
             });
         } else {
             self.skipped += 1;
