@@ -153,6 +153,7 @@ pub(super) async fn missing_evidence(
 
 #[derive(sqlx::FromRow)]
 struct ExecutedCommandRow {
+    seq: i64,
     call_id: String,
     run_id: String,
     command: Option<String>,
@@ -188,7 +189,8 @@ pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) 
             .collect::<Vec<_>>(),
     )?;
     let executed: Vec<ExecutedCommandRow> = sqlx::query_as(
-        "SELECT id AS call_id,
+        "SELECT seq,
+                id AS call_id,
                 run_id,
                 json_extract(CASE WHEN json_valid(call->>'$.arguments') THEN call->>'$.arguments' ELSE '{}' END,'$.command') AS command,
                 COALESCE(
@@ -205,6 +207,16 @@ pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) 
     )
     .bind(&runs)
     .fetch_all(&mut *db)
+    .await?;
+    let latest_write_seq: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(seq), 0) FROM calls
+         WHERE run_id IN (SELECT value FROM json_each(?))
+           AND state='done'
+           AND json_extract(call,'$.name') IN ('write_file','apply_patch')
+           AND COALESCE(json_extract(output,'$.ok'), 0)=1",
+    )
+    .bind(&runs)
+    .fetch_one(&mut *db)
     .await?;
     let passed_commands: Vec<String> = executed
         .iter()
@@ -260,7 +272,7 @@ pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) 
             .find(|row| row.command.as_deref() == Some(check.command.as_str()))
             .map(|row| (row, if matches_check_id(row) { "check_id" } else { "command" }));
         if let Some((row, matched_by)) = latest_match {
-            if row.passed() {
+            if row.passed() && row.seq > latest_write_seq {
                 check_results.push(json!({
                     "id": check.id,
                     "label": check.label,
@@ -270,6 +282,19 @@ pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) 
                     "matched_call_id": row.call_id,
                     "executed_command": row.command,
                     "exit_code": row.exit_code,
+                }));
+            } else if row.passed() {
+                missing_checks.push(format!("{} (stale: workspace edited after check)", check.display_summary()));
+                check_results.push(json!({
+                    "id": check.id,
+                    "label": check.label,
+                    "command": check.command,
+                    "status": "stale",
+                    "matched_by": matched_by,
+                    "matched_call_id": row.call_id,
+                    "executed_command": row.command,
+                    "exit_code": row.exit_code,
+                    "stale_reason": "files were modified after this check passed; re-run check",
                 }));
             } else {
                 missing_checks.push(check.display_summary());

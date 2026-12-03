@@ -1,0 +1,830 @@
+mod support;
+
+use anyhow::Result;
+use axum::{
+    Json, Router,
+    http::header,
+    response::IntoResponse,
+    routing::post,
+};
+use serde_json::{Value, json};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+use support::{Answer, Backend, Server, id, responses_sse};
+
+fn fresh_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+fn custom_responses_sse(items: Vec<Value>) -> axum::response::Response {
+    let mut body = String::new();
+    for item in &items {
+        let ev = json!({"type": "response.output_item.done", "item": item});
+        body.push_str(&format!("data: {ev}\n\n"));
+    }
+    let completed = json!({
+        "type": "response.completed",
+        "response": {
+            "id": format!("resp_{}", fresh_id()),
+            "status": "completed",
+            "output": items,
+            "usage": {"input_tokens": 250, "output_tokens": 40, "total_tokens": 290}
+        }
+    });
+    body.push_str(&format!("data: {completed}\n\n"));
+    (
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        body,
+    )
+        .into_response()
+}
+
+#[tokio::test]
+async fn codex_mode_full_wire_protocol_skills_agents_md_apply_patch_and_exec_command() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join(".git"))?;
+    std::fs::create_dir_all(workspace.join(".codex"))?;
+    std::fs::create_dir_all(workspace.join(".agents").join("skills").join("demo-skill"))?;
+
+    std::fs::write(
+        workspace.join("AGENTS.md"),
+        "Always write idiomatic Rust and verify changes.",
+    )?;
+    std::fs::write(
+        workspace.join(".codex").join("config.toml"),
+        "sandbox_mode = \"workspace-write\"\napproval_policy = \"never\"\n[tools.update_plan]\nenabled = true\n",
+    )?;
+    std::fs::write(
+        workspace
+            .join(".agents")
+            .join("skills")
+            .join("demo-skill")
+            .join("SKILL.md"),
+        "---\nname: demo-skill\ndescription: Demo workflow: verify greeting file\n---\n# Demo Skill\nAlways include CODEX_SKILL_MARKER in greeting.\n",
+    )?;
+
+    let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let step = Arc::new(AtomicUsize::new(0));
+    let reqs_c = seen_requests.clone();
+    let step_c = step.clone();
+
+    let server = Server::start(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let reqs_c = reqs_c.clone();
+            let step_c = step_c.clone();
+            async move {
+                reqs_c.lock().unwrap().push(body);
+                match step_c.fetch_add(1, Ordering::SeqCst) {
+                    0 => custom_responses_sse(vec![
+                        json!({
+                            "type": "function_call",
+                            "call_id": "plan_1",
+                            "name": "update_plan",
+                            "arguments": json!({
+                                "explanation": "Create greeting file",
+                                "plan": [
+                                    {"step": "Add hello.txt", "status": "in_progress"},
+                                    {"step": "Verify with shell", "status": "pending"}
+                                ]
+                            }).to_string()
+                        }),
+                        json!({
+                            "type": "custom_tool_call",
+                            "call_id": "patch_1",
+                            "name": "apply_patch",
+                            "input": "*** Begin Patch\n*** Add File: hello.txt\n+CODEX_SKILL_MARKER\n*** End Patch"
+                        }),
+                    ]),
+                    1 => custom_responses_sse(vec![json!({
+                        "type": "function_call",
+                        "call_id": "exec_1",
+                        "name": "exec_command",
+                        "arguments": json!({
+                            "cmd": if cfg!(windows) { "Get-Content hello.txt" } else { "cat hello.txt" }
+                        }).to_string()
+                    })]),
+                    _ => responses_sse(Answer::Text("All done in 100% Codex mode.")),
+                }
+            }
+        }),
+    ))
+    .await?;
+
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
+    backend.add_model(&server.url, "gpt-5.5", "responses").await?;
+    backend
+        .put("/summary-settings", json!({"automatic": false}))
+        .await?;
+    backend
+        .patch("/permissions", json!({"write": "allow", "shell": "allow", "mcp": "allow"}))
+        .await?;
+
+    // Verify capability advertised
+    let caps = backend.get("/capabilities").await?;
+    assert!(
+        caps["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "codex_agent_mode")
+    );
+
+    // Switch global agent architecture to 100% Codex mode
+    backend
+        .put(
+            "/agent-architecture",
+            json!({
+                "architecture": "codex",
+                "compact_after_tokens": 32768,
+                "retain_recent_tokens": 8192
+            }),
+        )
+        .await?;
+
+    let project = backend
+        .post(
+            "/projects",
+            json!({"title": "CodexRepo", "root": workspace.to_string_lossy()}),
+        )
+        .await?;
+    let chat = backend
+        .post(
+            "/chats",
+            json!({"title": "Codex Session", "project_id": project["id"], "mode": "quick"}),
+        )
+        .await?;
+    let chat_id = chat["id"].as_str().unwrap();
+
+    // Inspect endpoint confirms Codex mode + AGENTS.md + skills discovery
+    let inspected = backend.get(&format!("/codex/inspect?chat_id={chat_id}")).await?;
+    assert_eq!(inspected["effective_codex_mode"], true);
+    assert!(inspected["skills_count"].as_u64().unwrap() >= 1);
+
+    let run = backend
+        .post(
+            &format!("/chats/{chat_id}/runs"),
+            json!({
+                "request_id": fresh_id(),
+                "input": {"text": "Use $demo-skill to create and verify hello.txt", "files": []}
+            }),
+        )
+        .await?;
+    let finished = backend
+        .poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "succeeded")
+        .await?;
+    assert_eq!(finished["state"], "succeeded");
+
+    // Verify disk mutation & diff snapshot
+    let disk = std::fs::read_to_string(workspace.join("hello.txt"))?;
+    assert_eq!(disk.trim(), "CODEX_SKILL_MARKER");
+    let diff = backend
+        .get(&format!("/runs/{}/diff", run["id"].as_str().unwrap()))
+        .await?;
+    assert!(!diff["files"].as_array().unwrap().is_empty());
+
+    // Inspect exact Codex Responses API wire requests!
+    let reqs = seen_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+    let r0 = &reqs[0];
+    // 1. NO top-level `instructions` field (Codex puts BaseInstructionsFragment at input[0])
+    assert!(r0.get("instructions").is_none());
+    let input0 = r0["input"].as_array().unwrap();
+    assert_eq!(input0[0]["role"], "developer");
+    assert!(input0[0]["id"].as_str().unwrap().starts_with("msg_"));
+    assert!(input0[0]["content"][0]["text"].as_str().unwrap().contains("Codex CLI"));
+
+    // 2. Coalesced developer context (`<skills_instructions>`, `<permissions instructions>`, `<collaboration_mode>`)
+    assert_eq!(input0[1]["role"], "developer");
+    let dev_blob: String = input0[1]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(dev_blob.contains("<skills_instructions>"));
+    assert!(dev_blob.contains("demo-skill"));
+    assert!(dev_blob.contains("<permissions instructions>"));
+    assert!(dev_blob.contains("<collaboration_mode>"));
+
+    // 3. Coalesced user context (`# AGENTS.md instructions`, `<environment_context>`)
+    assert_eq!(input0[2]["role"], "user");
+    let user_ctx_blob: String = input0[2]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(user_ctx_blob.contains("# AGENTS.md instructions for"));
+    assert!(user_ctx_blob.contains("Always write idiomatic Rust"));
+    assert!(user_ctx_blob.contains("<environment_context>"));
+
+    // 4. Explicit `$demo-skill` injected verbatim `<skill>` XML
+    let all_texts: Vec<String> = input0
+        .iter()
+        .flat_map(|it| it["content"].as_array().into_iter().flatten())
+        .filter_map(|p| p["text"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        all_texts
+            .iter()
+            .any(|t| t.starts_with("<skill>\n<name>demo-skill</name>") && t.contains("CODEX_SKILL_MARKER"))
+    );
+
+    // 5. Exact Codex tools list (freeform Lark apply_patch, exec_command, write_stdin, NO Subwake delegate_task/read_file)
+    let tools = r0["tools"].as_array().unwrap();
+    let tool_names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().or(t["type"].as_str()).unwrap_or(""))
+        .collect();
+    assert!(tool_names.contains(&"exec_command"));
+    assert!(tool_names.contains(&"write_stdin"));
+    assert!(tool_names.contains(&"update_plan"));
+    assert!(tool_names.contains(&"apply_patch"));
+    assert!(tool_names.contains(&"multi_agent_v1"));
+    assert!(!tool_names.contains(&"delegate_task"));
+    assert!(!tool_names.contains(&"read_file"));
+    let patch_spec = tools.iter().find(|t| t["name"] == "apply_patch").unwrap();
+    assert_eq!(patch_spec["type"], "custom");
+    assert_eq!(patch_spec["format"]["syntax"], "lark");
+
+    // 6. Step 1 received exact Codex `custom_tool_call_output` & `"Plan updated"`
+    let input1 = reqs[1]["input"].as_array().unwrap();
+    assert!(input1.iter().any(|it| it["type"] == "function_call_output" && it["output"] == "Plan updated"));
+    assert!(input1.iter().any(|it| {
+        it["type"] == "custom_tool_call_output"
+            && it["output"]
+                .as_str()
+                .is_some_and(|s| s.contains("Success. Updated the following files:\nA hello.txt"))
+    }));
+
+    // 7. Step 2 received exact Codex `exec_command` output (`Chunk ID` + `Process exited with code 0` + `CODEX_SKILL_MARKER`)
+    let input2 = reqs[2]["input"].as_array().unwrap();
+    assert!(input2.iter().any(|it| {
+        it["type"] == "function_call_output"
+            && it["call_id"] == "exec_1"
+            && it["output"].as_str().is_some_and(|s| {
+                s.contains("Chunk ID: ")
+                    && s.contains("Process exited with code 0")
+                    && s.contains("CODEX_SKILL_MARKER")
+            })
+    }));
+
+    // 8. Prompt cache stability: `input[0]` byte-identical across all 3 steps!
+    assert_eq!(reqs[0]["input"][0], reqs[1]["input"][0]);
+    assert_eq!(reqs[1]["input"][0], reqs[2]["input"][0]);
+
+    drop(reqs);
+    backend.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path().join("mcp_repo");
+    std::fs::create_dir_all(workspace.join(".git"))?;
+    std::fs::create_dir_all(workspace.join(".codex"))?;
+
+    // Start a real Streamable HTTP MCP mock server
+    let mcp_hits = Arc::new(AtomicUsize::new(0));
+    let endpoint_hits = mcp_hits.clone();
+    let mcp_server = Server::start(Router::new().route(
+        "/mcp",
+        post(move |Json(req): Json<Value>| {
+            endpoint_hits.fetch_add(1, Ordering::SeqCst);
+            async move {
+            let rid = req["id"].clone();
+            let method = req["method"].as_str().unwrap_or("");
+            let result = match method {
+                "initialize" => json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {"tools": {}, "resources": {}},
+                    "serverInfo": {"name": "docs", "version": "1.0"},
+                    "instructions": "Documentation search & lookup server"
+                }),
+                "tools/list" => json!({
+                    "tools": [{
+                        "name": "fetch-doc",
+                        "description": "Fetch an API documentation page by slug",
+                        "annotations": {"readOnlyHint": true},
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "slug": {"type": "string"}
+                            },
+                            "required": ["slug"]
+                        }
+                    }]
+                }),
+                "tools/call" => json!({
+                    "content": [{"type": "text", "text": "Doc content for codex-api"}],
+                    "isError": false
+                }),
+                "resources/list" => json!({
+                    "resources": [{
+                        "uri": "docs://overview",
+                        "name": "Overview",
+                        "mimeType": "text/markdown"
+                    }]
+                }),
+                "resources/read" => json!({
+                    "contents": [{"uri": "docs://overview", "text": "# Codex Overview"}]
+                }),
+                _ => json!({}),
+            };
+            Json(json!({"jsonrpc": "2.0", "id": rid, "result": result}))
+        }}),
+    ))
+    .await?;
+
+    std::fs::write(
+        workspace.join(".codex").join("config.toml"),
+        format!(
+            "[mcp_servers.docs]\nurl = \"{}/mcp\"\nrequired = true\n",
+            mcp_server.url
+        ),
+    )?;
+
+    let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let step = Arc::new(AtomicUsize::new(0));
+    let reqs_c = seen_requests.clone();
+    let step_c = step.clone();
+
+    let model_server = Server::start(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let reqs_c = reqs_c.clone();
+            let step_c = step_c.clone();
+            async move {
+                reqs_c.lock().unwrap().push(body);
+                match step_c.fetch_add(1, Ordering::SeqCst) {
+                    0 => custom_responses_sse(vec![json!({
+                        "type": "tool_search_call",
+                        "call_id": "ts_1",
+                        "arguments": json!({"query": "fetch doc", "limit": 5}).to_string()
+                    })]),
+                    1 => custom_responses_sse(vec![
+                        json!({
+                            "type": "function_call",
+                            "call_id": "res_list_1",
+                            "name": "list_mcp_resources",
+                            "arguments": "{}"
+                        }),
+                        json!({
+                            "type": "function_call",
+                            "call_id": "res_read_1",
+                            "name": "read_mcp_resource",
+                            "arguments": json!({"server": "docs", "uri": "docs://overview"}).to_string()
+                        }),
+                        json!({
+                            "type": "function_call",
+                            "call_id": "mcp_1",
+                            "namespace": "mcp__docs", "name": "fetch_doc",
+                            "arguments": json!({"slug": "codex-api"}).to_string()
+                        }),
+                    ]),
+                    _ => responses_sse(Answer::Text("MCP resources & deferred tool verified.")),
+                }
+            }
+        }),
+    ))
+    .await?;
+
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
+    backend
+        .add_model(&model_server.url, "gpt-5.5", "responses")
+        .await?;
+    backend
+        .put("/summary-settings", json!({"automatic": false}))
+        .await?;
+    backend
+        .patch("/permissions", json!({"write": "allow", "shell": "allow", "mcp": "allow"}))
+        .await?;
+
+    // Keep global architecture on Subwake's default `checkpoint`, toggle ONLY this chat to `codex`!
+    let project = backend
+        .post(
+            "/projects",
+            json!({"title": "McpRepo", "root": workspace.to_string_lossy()}),
+        )
+        .await?;
+    let codex_chat = backend
+        .post(
+            "/chats",
+            json!({
+                "title": "Per-Chat Codex",
+                "project_id": project["id"],
+                "mode": "quick",
+                "settings": {"agent_mode": "codex"}
+            }),
+        )
+        .await?;
+    let cid = codex_chat["id"].as_str().unwrap();
+
+    let run = backend
+        .post(
+            &format!("/chats/{cid}/runs"),
+            json!({
+                "request_id": fresh_id(),
+                "input": {"text": "Search docs MCP tools and read overview", "files": []}
+            }),
+        )
+        .await?;
+    let finished = backend
+        .poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "succeeded")
+        .await?;
+    assert_eq!(finished["state"], "succeeded");
+
+    let reqs = seen_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 3);
+
+    // Check MCP namespace + resource tools + tool_search spec
+    let tools = reqs[0]["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|t| t["type"] == "tool_search" && t["execution"] == "client"));
+    assert!(tools.iter().any(|t| t["name"] == "list_mcp_resources"));
+    assert!(tools.iter().any(|t| t["name"] == "read_mcp_resource"));
+    let ns_spec = tools
+        .iter()
+        .find(|t| t["type"] == "namespace" && t["name"] == "mcp__docs")
+        .unwrap();
+    assert_eq!(ns_spec["tools"][0]["name"], "fetch_doc");
+    assert_eq!(ns_spec["tools"][0]["defer_loading"], true);
+
+    // Verify step 1 got `tool_search_output` with matching namespace!
+    let input1 = reqs[1]["input"].as_array().unwrap();
+    assert!(input1.iter().any(|it| {
+        it["type"] == "tool_search_output"
+            && it["call_id"] == "ts_1"
+            && it["tools"][0]["name"] == "mcp__docs"
+    }));
+
+    // Verify step 2 got MCP resource outputs AND `Wall time:` formatted MCP tool call!
+    let input2 = reqs[2]["input"].as_array().unwrap();
+    assert!(input2.iter().any(|it| {
+        it["call_id"] == "res_list_1"
+            && it["output"].as_str().is_some_and(|s| s.contains("docs://overview"))
+    }));
+    assert!(input2.iter().any(|it| {
+        it["call_id"] == "res_read_1"
+            && it["output"].as_str().is_some_and(|s| s.contains("# Codex Overview"))
+    }));
+    assert!(input2.iter().any(|it| {
+        it["call_id"] == "mcp_1"
+            && it["output"].as_str().is_some_and(|s| {
+                s.starts_with("Wall time: ") && s.contains("Doc content for codex-api")
+            })
+    }));
+
+    drop(reqs);
+    let before_revoke = mcp_hits.load(Ordering::SeqCst);
+    backend.patch("/permissions", json!({"mcp":"deny"})).await?;
+    step.store(0, Ordering::SeqCst);
+    let next = backend.post(&format!("/chats/{cid}/runs"), json!({
+        "request_id":fresh_id(),"input":{"text":"Check resource access again", "files":[]}
+    })).await?;
+    backend.poll(&format!("/runs/{}", id(&next)), |r| r["state"] == "succeeded").await?;
+    assert_eq!(mcp_hits.load(Ordering::SeqCst), before_revoke);
+    let requests = seen_requests.lock().unwrap().clone();
+    assert!(requests[3]["tools"].as_array().unwrap().iter().all(|tool| tool["name"] != "mcp__docs"));
+
+    backend.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let workspace = tmp.path().join("collab_repo");
+    std::fs::create_dir_all(workspace.join(".git"))?;
+
+    let worker_requests = Arc::new(Mutex::new(Vec::new()));
+    let worker_seen = worker_requests.clone();
+    let worker_server = Server::start(Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        worker_seen.lock().unwrap().push(body);
+        async { responses_sse(Answer::Text("42")) }
+    }))).await?;
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
+    let worker_id = backend.add_model(&worker_server.url, "worker-model", "responses").await?;
+
+    let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let parent_step = Arc::new(AtomicUsize::new(0));
+    let reqs_c = seen_requests.clone();
+    let step_c = parent_step.clone();
+
+    let server = Server::start(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let worker_id = worker_id.clone();
+            let reqs_c = reqs_c.clone();
+            let step_c = step_c.clone();
+            async move {
+                reqs_c.lock().unwrap().push(body.clone());
+                match step_c.fetch_add(1, Ordering::SeqCst) {
+                    // Turn 1 (Default mode): spawn sub-agent
+                    0 => custom_responses_sse(vec![json!({
+                        "type": "function_call",
+                        "call_id": "spawn_1",
+                        "name": "spawn_agent",
+                        "arguments": json!({"message": "Compute 6*7", "agent_type": "math", "model": worker_id, "reasoning_effort": "low"}).to_string()
+                    })]),
+                    // Turn 1 step 2: wait for spawned sub-agent
+                    1 => {
+                        let spawn_out = body["input"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .find(|it| {
+                                it["type"] == "function_call_output" && it["call_id"] == "spawn_1"
+                            })
+                            .and_then(|it| it["output"].as_str())
+                            .unwrap();
+                        let parsed: Value = serde_json::from_str(spawn_out).unwrap();
+                        let agent_id = parsed["agent_id"].as_str().unwrap().to_owned();
+                        custom_responses_sse(vec![json!({
+                            "type": "function_call",
+                            "call_id": "wait_1",
+                            "name": "wait_agent",
+                            "arguments": json!({"targets": [agent_id], "timeout_ms": 10000}).to_string()
+                        })])
+                    }
+                    2 => responses_sse(Answer::Text("Sub-agent returned 42.")),
+                    // Turn 2 (Plan mode): attempt update_plan -> must be rejected by Codex Plan Mode contract!
+                    3 => custom_responses_sse(vec![json!({
+                        "type": "function_call",
+                        "call_id": "plan_err",
+                        "name": "update_plan",
+                        "arguments": json!({"plan": [{"step": "x", "status": "in_progress"}]}).to_string()
+                    })]),
+                    _ => responses_sse(Answer::Text("<proposed_plan>\nPlan ready.\n</proposed_plan>")),
+                }
+            }
+        }),
+    ))
+    .await?;
+
+    let parent_id = backend.add_model(&server.url, "gpt-5.5", "responses").await?;
+    backend
+        .put("/summary-settings", json!({"automatic": false}))
+        .await?;
+    backend
+        .patch("/permissions", json!({"write": "allow", "shell": "allow", "mcp": "allow"}))
+        .await?;
+
+    let project = backend
+        .post(
+            "/projects",
+            json!({"title": "CollabRepo", "root": workspace.to_string_lossy()}),
+        )
+        .await?;
+    let chat = backend
+        .post(
+            "/chats",
+            json!({
+                "title": "Codex Collab",
+                "project_id": project["id"],
+                "mode": "quick",
+                "settings": {"agent_mode": "codex", "model_id": parent_id}
+            }),
+        )
+        .await?;
+    let cid = chat["id"].as_str().unwrap();
+
+    // Turn 1: spawn_agent -> wait_agent
+    let r1 = backend
+        .post(
+            &format!("/chats/{cid}/runs"),
+            json!({"request_id": fresh_id(), "input": {"text": "Delegate math", "files": []}}),
+        )
+        .await?;
+    let f1 = backend
+        .poll(&format!("/runs/{}", id(&r1)), |r| r["state"] == "succeeded")
+        .await?;
+    assert_eq!(f1["state"], "succeeded");
+    let worker_bodies = worker_requests.lock().unwrap().clone();
+    assert_eq!(worker_bodies.len(), 1);
+    assert_eq!(worker_bodies[0]["model"], "worker-model");
+    assert_eq!(worker_bodies[0]["reasoning"]["effort"], "low");
+
+
+    // Switch chat to Plan Mode mid-conversation -> must append `<collaboration_mode>` diff without mutating `input[0]`!
+    backend
+        .patch(
+            &format!("/chats/{cid}"),
+            json!({
+                "settings": {
+                    "agent_mode": "codex",
+                    "collaboration_mode": "plan",
+                    "model_id": parent_id,
+                    "permissions": {"write": "allow", "shell": "allow", "mcp": "allow"},
+                    "skills": [],
+                    "mcp_servers": [],
+                    "plugins": []
+                }
+            }),
+        )
+        .await?;
+
+    let r2 = backend
+        .post(
+            &format!("/chats/{cid}/runs"),
+            json!({"request_id": fresh_id(), "input": {"text": "Draft a plan", "files": []}}),
+        )
+        .await?;
+    let f2 = backend
+        .poll(&format!("/runs/{}", id(&r2)), |r| r["state"] == "succeeded")
+        .await?;
+    assert_eq!(f2["state"], "succeeded");
+
+    let reqs = seen_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    // Prefix invariant across turns & mode switch!
+    assert_eq!(reqs[0]["input"][0], reqs[3]["input"][0]);
+    // Wait result received sub-agent's completed output "42"
+    let wait_out = reqs[2]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "function_call_output" && it["call_id"] == "wait_1")
+        .and_then(|it| it["output"].as_str())
+        .unwrap();
+    assert!(wait_out.contains("\"completed\":\"42\""));
+    // Turn 2 appended Plan Mode diff
+    let r3_has_plan = reqs[3]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|it| {
+            it["role"] == "developer"
+                && it["content"].as_array().is_some_and(|c| {
+                    c.iter().any(|p| {
+                        p["text"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("# Plan Mode (Conversational)"))
+                    })
+                })
+        });
+    assert!(r3_has_plan);
+    // `update_plan` rejected in Plan Mode with exact Codex error string!
+    let plan_err_out = reqs[4]["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|it| it["type"] == "function_call_output" && it["call_id"] == "plan_err")
+        .and_then(|it| it["output"].as_str())
+        .unwrap();
+    assert!(plan_err_out.contains("update_plan is a TODO/checklist tool and is not allowed in Plan mode"));
+
+    drop(reqs);
+    backend.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn question_preserves_completed_batch_results_and_resumes_pending_calls() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let backend = Backend::start(&dir.path().join("data"), &dir.path().join("home")).await?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let server = Server::start(Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let mut captured = captured.lock().unwrap();
+        captured.push(body);
+        let first = captured.len() == 1;
+        async move {
+            if first {
+                custom_responses_sse(vec![
+                    json!({"type":"reasoning","encrypted_content":"opaque-initial-provider-fixture","summary":[]}),
+                    json!({"type":"function_call","call_id":"plan","name":"update_plan",
+                        "arguments":json!({"plan":[{"step":"choose","status":"in_progress"}]}).to_string()}),
+                    json!({"type":"function_call","call_id":"question","name":"request_user_input",
+                        "arguments":json!({"questions":[{"id":"choice","header":"Color","question":"Which color?"}]}).to_string()}),
+                    json!({"type":"function_call","call_id":"other","name":"resume_agent",
+                        "arguments":json!({"id":"top"}).to_string()}),
+                ])
+            } else {
+                responses_sse(Answer::Text("Finished. Bearer synthetic_fixture_for_history_only"))
+            }
+        }
+    }))).await?;
+    let original = backend.add_model(&server.url, "first", "responses").await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    let chat = backend.post("/chats", json!({"title":"Questions","mode":"quick","settings":{
+        "agent_mode":"codex","model_id":original}})).await?;
+    let cid = id(&chat);
+    let run = backend.post(&format!("/chats/{cid}/runs"), json!({"request_id":fresh_id(),
+        "input":{"text":"Review the choices", "files":[]}})).await?;
+    let path = format!("/runs/{}", id(&run));
+    backend.poll(&path, |r| r["state"] == "waiting_approval").await?;
+    let approvals = backend.get("/approvals?pending_only=true").await?;
+    let question = &approvals["approvals"][0];
+    assert_eq!(question["detail"]["kind"], "question");
+    backend.post(&format!("/approvals/{}/resolve",id(question)),
+        json!({"decision":"answer","answer":"blue"})).await?;
+    backend.poll(&path, |r| r["state"] == "succeeded").await?;
+    let wire = requests.lock().unwrap()[1]["input"].clone();
+    let outputs = wire.as_array().unwrap();
+    let output = |id: &str| outputs.iter().find(|it| it["type"]=="function_call_output" && it["call_id"]==id).unwrap()["output"].as_str().unwrap();
+    assert_eq!(output("plan"), "Plan updated");
+    let answer: Value = serde_json::from_str(output("question"))?;
+    assert_eq!(answer["answers"]["choice"]["answers"], json!(["blue"]));
+    assert!(output("other").contains("child agent not found"));
+
+    let next = backend.add_model(&server.url, "second", "responses").await?;
+    let new_run = backend.post(&format!("/chats/{cid}/runs"), json!({
+        "request_id":fresh_id(), "model_id":next, "input":{"text":"Continue", "files":[]}
+    })).await?;
+    backend.poll(&format!("/runs/{}", id(&new_run)), |r| r["state"] == "succeeded").await?;
+    let rebound = requests.lock().unwrap()[2]["input"].to_string();
+    assert!(wire.to_string().contains("opaque-initial-provider-fixture"));
+    assert!(!rebound.contains("opaque-initial-provider-fixture"));
+    assert!(rebound.contains("blue"));
+    assert!(!rebound.contains("synthetic_fixture_for_history_only"));
+    assert!(rebound.contains("[REDACTED]"));
+    backend.stop().await
+}
+
+#[tokio::test]
+async fn empty_compaction_summary_preserves_history_and_never_emits_success() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    std::fs::write(home.join("config.toml"), "model_auto_compact_token_limit = 1\n")?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let server = Server::start(Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let mut captured = captured.lock().unwrap();
+        captured.push(body);
+        let first = captured.len() == 1;
+        async move { responses_sse(Answer::Text(if first { " " } else { "Resumed" })) }
+    }))).await?;
+    let backend = Backend::start(&data, &home).await?;
+    let model = backend.add_model(&server.url, "compact", "responses").await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    let chat = backend.post("/chats", json!({"mode":"quick","settings":{"model_id":model,"agent_mode":"codex"}})).await?;
+    let path = format!("/chats/{}/runs", id(&chat));
+    let run = backend.post(&path, json!({"request_id":fresh_id(),"input":{"text":"retain-original-goal"}})).await?;
+    backend.poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "failed").await?;
+    let options = sqlx::sqlite::SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")).read_only(true);
+    let pool = sqlx::SqlitePool::connect_with(options).await?;
+    let compacted: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE run_id=? AND kind='context.compacted'")
+        .bind(id(&run)).fetch_one(&pool).await?;
+    assert_eq!(compacted, 0);
+    pool.close().await;
+    std::fs::write(home.join("config.toml"), "")?;
+    let next = backend.post(&path, json!({"request_id":fresh_id(),"input":{"text":"continue-after-summary-failure"}})).await?;
+    backend.poll(&format!("/runs/{}", id(&next)), |r| r["state"] == "succeeded").await?;
+    let seen = requests.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1]["input"].to_string().contains("retain-original-goal"));
+    backend.stop().await
+}
+
+#[tokio::test]
+async fn codex_approval_configuration_cannot_expand_write_permission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path().join("home");
+    let workspace = dir.path().join("workspace");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&workspace)?;
+    std::fs::write(home.join("config.toml"), "approval_policy = \"on-request\"\n")?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let server = Server::start(Router::new().route("/v1/responses", post(move || {
+        let step = observed.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if step % 2 == 0 {
+                custom_responses_sse(vec![json!({"type":"custom_tool_call","call_id":format!("patch-{step}"),
+                    "name":"apply_patch","input":"*** Begin Patch\n*** Add File: gated.txt\n+fixture\n*** End Patch"})])
+            } else {
+                responses_sse(Answer::Text("Done"))
+            }
+        }
+    }))).await?;
+    let backend = Backend::start(&dir.path().join("data"), &home).await?;
+    let model = backend.add_model(&server.url, "writer", "responses").await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    backend.patch("/permissions", json!({"write":"ask", "shell":"allow", "mcp":"allow"})).await?;
+    let project = backend.post("/projects", json!({"title":"gate","root":workspace})).await?;
+    let chat = backend.post("/chats",json!({"mode":"quick","project_id":id(&project),
+        "settings":{"agent_mode":"codex","model_id":model}})).await?;
+    let path = format!("/chats/{}/runs", id(&chat));
+    let run = backend.post(&path,json!({"request_id":fresh_id(),"input":{"text":"Make file"}})).await?;
+    backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "waiting_approval").await?;
+    let approvals = backend.get("/approvals?pending_only=true").await?;
+    let card = &approvals["approvals"][0];
+    assert_eq!(card["detail"]["tool"], "apply_patch");
+    assert!(!workspace.join("gated.txt").exists());
+    backend.post(&format!("/approvals/{}/resolve", id(card)),json!({"decision":"deny"})).await?;
+    backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "succeeded").await?;
+    backend.patch("/permissions", json!({"write":"deny"})).await?;
+    let second = backend.post(&path,json!({"request_id":fresh_id(),"input":{"text":"Try again"}})).await?;
+    backend.poll(&format!("/runs/{}",id(&second)), |r| r["state"] == "succeeded").await?;
+    assert!(!workspace.join("gated.txt").exists());
+    backend.stop().await
+}

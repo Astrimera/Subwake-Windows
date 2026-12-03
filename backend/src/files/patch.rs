@@ -26,7 +26,6 @@ use crate::error::{Fault, Result};
 use crate::types::digest;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
@@ -68,6 +67,7 @@ enum PlannedWrite {
     Write {
         rel_path: String,
         action: &'static str,
+        before: Option<Vec<u8>>,
         content: Vec<u8>,
         expected_sha: Option<String>,
         lines_added: usize,
@@ -76,11 +76,21 @@ enum PlannedWrite {
     },
     Delete {
         rel_path: String,
+        before: Vec<u8>,
         expected_sha: String,
     },
 }
 
+#[cfg(test)]
 pub fn apply(root: &Path, patch_text: &str, expected_sha: Option<&Value>) -> Result<Value> {
+    apply_with_records(root, patch_text, expected_sha).map(|(value, _)| value)
+}
+
+pub fn apply_with_records(
+    root: &Path,
+    patch_text: &str,
+    expected_sha: Option<&Value>,
+) -> Result<(Value, Vec<crate::store::FileEditRecord>)> {
     if patch_text.len() > MAX_PATCH_BYTES {
         return Err(Fault::invalid("patch exceeds 2 MiB limit"));
     }
@@ -127,6 +137,7 @@ pub fn apply(root: &Path, patch_text: &str, expected_sha: Option<&Value>) -> Res
                 plan.push(PlannedWrite::Write {
                     rel_path: rel,
                     action: "added",
+                    before: None,
                     content,
                     expected_sha: None,
                     lines_added: lines.len(),
@@ -153,6 +164,7 @@ pub fn apply(root: &Path, patch_text: &str, expected_sha: Option<&Value>) -> Res
                 }
                 plan.push(PlannedWrite::Delete {
                     rel_path: rel,
+                    before: current,
                     expected_sha: current_sha,
                 });
             }
@@ -209,6 +221,7 @@ pub fn apply(root: &Path, patch_text: &str, expected_sha: Option<&Value>) -> Res
                     plan.push(PlannedWrite::Write {
                         rel_path: target_rel,
                         action: "moved",
+                        before: None,
                         content,
                         expected_sha: None,
                         lines_added: added,
@@ -217,12 +230,14 @@ pub fn apply(root: &Path, patch_text: &str, expected_sha: Option<&Value>) -> Res
                     });
                     plan.push(PlannedWrite::Delete {
                         rel_path: rel,
+                        before: current,
                         expected_sha: current_sha,
                     });
                 } else {
                     plan.push(PlannedWrite::Write {
                         rel_path: rel,
                         action: "updated",
+                        before: Some(current),
                         content,
                         expected_sha: Some(current_sha),
                         lines_added: added,
@@ -234,8 +249,11 @@ pub fn apply(root: &Path, patch_text: &str, expected_sha: Option<&Value>) -> Res
         }
     }
 
-    // Phase 2: Commit validated changes atomically via Directory::pin.
+    // Phase 2: Commit validated changes atomically via Directory::pin, with
+    // full rollback of already-committed files if any write/delete fails.
+    let _guard = super::workspace_write_guard();
     let mut results = Vec::new();
+    let mut records = Vec::new();
     let mut move_sources: HashSet<String> = HashSet::new();
     for item in &plan {
         if let PlannedWrite::Write {
@@ -247,18 +265,31 @@ pub fn apply(root: &Path, patch_text: &str, expected_sha: Option<&Value>) -> Res
         }
     }
 
+
     for item in plan {
         match item {
             PlannedWrite::Write {
                 rel_path,
                 action,
+                before,
                 content,
                 expected_sha,
                 lines_added,
                 lines_removed,
                 from_path,
             } => {
-                let sha = write_pinned(root, &rel_path, &content, expected_sha.as_deref())?;
+                let sha = match write_pinned(root, &rel_path, &content, expected_sha.as_deref()) {
+                    Ok(sha) => sha,
+                    Err(err) => {
+                        return Err(rollback_changes(root, &records, err));
+                    }
+                };
+                records.push(crate::store::FileEditRecord {
+                    rel_path: rel_path.clone(),
+                    action: action.to_owned(),
+                    before,
+                    after: Some(content.clone()),
+                });
                 let mut entry = json!({
                     "action": action,
                     "path": rel_path,
@@ -274,9 +305,18 @@ pub fn apply(root: &Path, patch_text: &str, expected_sha: Option<&Value>) -> Res
             }
             PlannedWrite::Delete {
                 rel_path,
+                before,
                 expected_sha,
             } => {
-                delete_pinned(root, &rel_path, &expected_sha)?;
+                if let Err(err) = delete_pinned(root, &rel_path, &expected_sha) {
+                    return Err(rollback_changes(root, &records, err));
+                }
+                records.push(crate::store::FileEditRecord {
+                    rel_path: rel_path.clone(),
+                    action: "deleted".to_owned(),
+                    before: Some(before),
+                    after: None,
+                });
                 if !move_sources.contains(&rel_path) {
                     results.push(json!({
                         "action": "deleted",
@@ -287,10 +327,13 @@ pub fn apply(root: &Path, patch_text: &str, expected_sha: Option<&Value>) -> Res
         }
     }
 
-    Ok(json!({
-        "ok": true,
-        "files": results,
-    }))
+    Ok((
+        json!({
+            "ok": true,
+            "files": results,
+        }),
+        records,
+    ))
 }
 
 fn parse_expected_sha(
@@ -662,6 +705,72 @@ where
     None
 }
 
+pub(crate) fn apply_changes(root: &Path, records: &[crate::store::FileEditRecord]) -> Result<()> {
+    let _guard = super::workspace_write_guard();
+    apply_changes_locked(root, records)
+}
+
+pub(crate) fn apply_changes_locked(
+    root: &Path,
+    records: &[crate::store::FileEditRecord],
+) -> Result<()> {
+    apply_changes_checked_locked(root, records, || Ok(()))
+}
+
+pub(crate) fn apply_changes_checked_locked(
+    root: &Path,
+    records: &[crate::store::FileEditRecord],
+    before_change: impl Fn() -> Result<()>,
+) -> Result<()> {
+    for (index, record) in records.iter().enumerate() {
+        if let Err(error) = before_change().and_then(|()| change_file(root, record, false)) {
+            return Err(rollback_changes(root, &records[..index], error));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn rollback_changes(
+    root: &Path,
+    records: &[crate::store::FileEditRecord],
+    error: Fault,
+) -> Fault {
+    let mut conflicts = Vec::new();
+    for record in records.iter().rev() {
+        if change_file(root, record, true).is_err() {
+            conflicts.push(record.rel_path.as_str());
+        }
+    }
+    if conflicts.is_empty() {
+        error
+    } else {
+        Fault::conflict(format!(
+            "{error}; could not roll back: {}",
+            conflicts.join(", ")
+        ))
+    }
+}
+
+fn change_file(root: &Path, record: &crate::store::FileEditRecord, undo: bool) -> Result<()> {
+    let rel = paths::relative(&record.rel_path)?;
+    let (before, after) = if undo {
+        (&record.after, &record.before)
+    } else {
+        (&record.before, &record.after)
+    };
+    let expected = before.as_ref().map(|bytes| digest(bytes));
+    match after {
+        Some(content) => write_pinned(root, &rel, content, expected.as_deref()).map(|_| ()),
+        None => delete_pinned(
+            root,
+            &rel,
+            expected
+                .as_deref()
+                .ok_or_else(|| Fault::invalid("missing file precondition"))?,
+        ),
+    }
+}
+
 fn write_pinned(
     root: &Path,
     rel_path: &str,
@@ -680,18 +789,19 @@ fn write_pinned(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => return Err(Fault::internal(err)),
     };
+    if exists && expected_sha.is_none() {
+        return Err(Fault::conflict(format!("file '{rel_path}' appeared during save")));
+    }
     if exists {
-        let current = read_file_bytes(&directory, name)?;
+        let current = pinned_digest(&directory, name)?;
         if let Some(want) = expected_sha
-            && want != digest(&current).as_str()
+            && want != current.as_str()
         {
             return Err(Fault::conflict(format!(
                 "file '{rel_path}' changed during patch application"
             )));
         }
-        OpenOptions::new()
-            .write(true)
-            .open(&target)
+        workspace::check_writable(&target)
             .map_err(|_| Fault::invalid(format!("file '{rel_path}' is read-only")))?;
     } else if expected_sha.is_some() {
         return Err(Fault::conflict(format!(
@@ -716,8 +826,8 @@ fn write_pinned(
     directory.verify()?;
     if exists {
         if let Some(want) = expected_sha {
-            let current = read_file_bytes(&directory, name)?;
-            if want != digest(&current).as_str() {
+            let current = pinned_digest(&directory, name)?;
+            if want != current.as_str() {
                 return Err(Fault::conflict(format!(
                     "file '{rel_path}' changed during save"
                 )));
@@ -744,8 +854,8 @@ fn delete_pinned(root: &Path, rel_path: &str, expected_sha: &str) -> Result<()> 
         .file_name()
         .ok_or_else(|| Fault::invalid("expected a file path"))?;
     let directory = Directory::pin(root, destination.parent().unwrap_or(root), false)?;
-    let current = read_file_bytes(&directory, name)?;
-    if digest(&current) != expected_sha {
+    let current = pinned_digest(&directory, name)?;
+    if current != expected_sha {
         return Err(Fault::conflict(format!(
             "file '{rel_path}' changed before deletion"
         )));
@@ -755,22 +865,33 @@ fn delete_pinned(root: &Path, rel_path: &str, expected_sha: &str) -> Result<()> 
     Ok(())
 }
 
-fn read_file_bytes(directory: &Directory, name: &std::ffi::OsStr) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let file = directory.open_file(name)?;
-    let mut data = Vec::new();
-    file.take(MAX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| Fault::invalid("file cannot be read"))?;
-    if data.len() > MAX_FILE_BYTES {
-        return Err(Fault::invalid("file exceeds 2 MiB limit"));
-    }
-    Ok(data)
+fn pinned_digest(directory: &Directory, name: &std::ffi::OsStr) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = directory.open_file(name)?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(Fault::internal)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_between_file_writes_rolls_back_the_previous_write() -> anyhow::Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = dunce::canonicalize(project.path())?;
+        let records = ["one.txt", "two.txt"].map(|name| crate::store::FileEditRecord {
+            rel_path: name.to_owned(), action:"add".into(), before:None, after:Some(b"fixture".to_vec()),
+        });
+        let _guard = crate::files::workspace_write_guard();
+        let cancel_after_first_write = || {
+            if root.join("one.txt").exists() { Err(Fault::conflict("command cancelled")) } else { Ok(()) }
+        };
+        assert!(apply_changes_checked_locked(&root, &records, cancel_after_first_write).is_err());
+        assert!(!root.join("one.txt").exists() && !root.join("two.txt").exists());
+        Ok(())
+    }
 
     #[test]
     fn applies_add_update_move_and_delete_patches() -> Result<()> {

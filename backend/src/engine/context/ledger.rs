@@ -175,9 +175,10 @@ impl Card {
                     output,
                 } => {
                     let arguments = pending.remove(call_id.as_str()).unwrap_or(Value::Null);
-                    if let Some((key, supersedes, text)) = artifact_entry(name, &arguments, output) {
-                        self.artifacts
-                            .retain(|entry| entry.key != key && supersedes.as_deref() != Some(entry.key.as_str()));
+                    for (key, supersedes, text) in artifact_entries(name, &arguments, output) {
+                        self.artifacts.retain(|entry| {
+                            entry.key != key && supersedes.as_deref() != Some(entry.key.as_str())
+                        });
                         self.artifacts.push(Entry { seq, key, text });
                     }
                 }
@@ -225,6 +226,36 @@ fn failed(output: &Value) -> bool {
     output["ok"] == json!(false) || output.get("error").is_some_and(|error| !error.is_null())
 }
 
+fn artifact_entries(
+    name: &str,
+    arguments: &Value,
+    output: &Value,
+) -> Vec<(String, Option<String>, String)> {
+    let suffix = if failed(output) { " (failed)" } else { "" };
+    if name == "apply_patch" {
+        let Some(files) = output["files"].as_array() else {
+            return Vec::new();
+        };
+        return files
+            .iter()
+            .filter_map(|file| {
+                let path = file["path"].as_str()?;
+                let action = file["action"].as_str().unwrap_or("patched");
+                let sha = file["sha256"]
+                    .as_str()
+                    .map(|hash| format!(" sha256={hash}"))
+                    .unwrap_or_default();
+                Some((
+                    format!("wrote:{path}"),
+                    Some(format!("read:{path}")),
+                    format!("{action} {path}{sha}{suffix}"),
+                ))
+            })
+            .collect();
+    }
+    artifact_entry(name, arguments, output).into_iter().collect()
+}
+
 fn artifact_entry(
     name: &str,
     arguments: &Value,
@@ -232,26 +263,6 @@ fn artifact_entry(
 ) -> Option<(String, Option<String>, String)> {
     let suffix = if failed(output) { " (failed)" } else { "" };
     match name {
-        "apply_patch" => {
-            let files = output["files"].as_array()?;
-            let first = files.first()?;
-            let path = first["path"].as_str()?;
-            let action = first["action"].as_str().unwrap_or("patched");
-            let sha = first["sha256"]
-                .as_str()
-                .map(|hash| format!(" sha256={hash}"))
-                .unwrap_or_default();
-            let extra = if files.len() > 1 {
-                format!(" (+{} more)", files.len() - 1)
-            } else {
-                String::new()
-            };
-            Some((
-                format!("wrote:{path}"),
-                Some(format!("read:{path}")),
-                format!("{action} {path}{sha}{extra}{suffix}"),
-            ))
-        }
         "write_file" => {
             let path = arguments["path"]
                 .as_str()
@@ -648,7 +659,12 @@ impl Service {
         settings: AgentArchitectureSettings,
     ) -> Result<Vec<Item>> {
         let bpt = bytes_per_token(&chat.id, &selected.model.id);
-        let limits = Limits::new(budget, settings, bpt);
+        let mut effective_settings = settings;
+        if let Some(model_cap) = selected.model.spec.auto_compact_tokens {
+            effective_settings.compact_after_tokens =
+                effective_settings.compact_after_tokens.min(model_cap);
+        }
+        let limits = Limits::new(budget, effective_settings, bpt);
         let saved = self.store.summary(&chat.id, KIND).await?;
         let version = saved.as_ref().map(|summary| summary.updated_at);
         let mut state = saved.unwrap_or_else(|| Summary::empty(&chat.id, KIND));
@@ -697,6 +713,7 @@ impl Service {
                     let masked = compile(&messages, &stored, limits.offload)?;
                     used = total(&masked) + render_note(&card, &stored, limits.note).len();
                     state = stored;
+                    self.world_state.reset_chat(&chat.id).await;
                     groups = masked;
                 }
             }

@@ -41,7 +41,9 @@ async fn disconnect(
     State(service): State<Arc<Service>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    Ok(Json(service.oauth.disconnect(&service.store, &id).await?))
+    let status = service.oauth.disconnect(&service.store, &id).await?;
+    service.reconcile_tool_sessions().await?;
+    Ok(Json(status))
 }
 
 async fn probe(State(service): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {

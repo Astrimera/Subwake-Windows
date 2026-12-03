@@ -15,6 +15,10 @@ pub struct Submission {
     pub model_id: Option<String>,
     pub effort: Option<String>,
     pub max_steps: Option<i64>,
+    /// Optional enforced per-run step budget (>0). Distinct from legacy `max_steps`
+    /// so older clients sending small `max_steps` values remain unlimited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_budget: Option<i64>,
 }
 
 pub(crate) async fn validate_chat_settings(
@@ -42,6 +46,26 @@ pub(crate) async fn validate_chat_settings(
     }
     crate::intensity::ModelIntensity::parse_optional(settings.model_intensity.as_deref())?;
     crate::intensity::TaskPrecision::parse_optional(settings.task_precision.as_deref())?;
+    if let Some(mode) = settings.agent_mode.as_deref() {
+        let norm = mode.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "" | "default" | "subwake" | "codex") {
+            return Err(Fault::invalid(
+                "unsupported agent_mode (use default, subwake, or codex)",
+            ));
+        }
+    }
+    if let Some(mode) = settings.sandbox_mode.as_deref() {
+        let norm = mode.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "" | "host" | "workspace_write" | "read_only") {
+            return Err(Fault::invalid("unsupported sandbox_mode (use host, workspace_write, or read_only)"));
+        }
+    }
+    if let Some(mode) = settings.collaboration_mode.as_deref() {
+        let norm = mode.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "" | "default" | "plan") {
+            return Err(Fault::invalid("unsupported collaboration_mode (use default or plan)"));
+        }
+    }
     if settings.model_id.is_some() || settings.effort.is_some() {
         let base_model = settings
             .model_id
@@ -195,6 +219,11 @@ async fn insert_run(
     )
     .await?;
     let identifier = id();
+    let enforced_steps = request
+        .step_budget
+        .filter(|n| *n > 0)
+        .map(|n| n.clamp(1, 10_000))
+        .unwrap_or(0);
     let run: Run = sqlx::query_as(
         "INSERT INTO runs(id,chat_id,task_id,request_key,request_hash,state,
                                     model_id,effort,max_steps,created_at,updated_at)
@@ -207,7 +236,7 @@ async fn insert_run(
     .bind(hash)
     .bind(&chosen.id)
     .bind(effort)
-    .bind(0)
+    .bind(enforced_steps)
     .bind(now())
     .bind(now())
     .fetch_one(&mut *db)

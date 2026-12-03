@@ -791,6 +791,24 @@ rl.on("line", (line) => {
     assert_eq!(turn2["outcome"]["resumed_existing_session"], true);
     assert_eq!(turn2["outcome"]["output_text"], "ACP(acp-sess-42): step 2");
 
+    let disabled = backend.post("/acp-workers", json!({
+        "name":"Disabled fixture", "kind":"custom", "enabled":false,
+        "command":node_bin, "args":[mock_acp.to_string_lossy()]
+    })).await?;
+    let rejected = backend.client.post(format!("{}/acp-workers/{}/run", backend.url, id(&disabled)))
+        .bearer_auth(&backend.token)
+        .json(&json!({"project_id":id(&project),"prompt":"fixture"})).send().await?;
+    assert_eq!(rejected.status(), 404);
+
+    let manager = backend.post("/chats", json!({
+        "title":"ACP dispatch fixture","project_id":id(&project)
+    })).await?;
+    let rejected = backend.client.post(format!("{}/chats/{}/tasks", backend.url, id(&manager)))
+        .bearer_auth(&backend.token)
+        .json(&json!({"request_id":"disabled-worker","title":"fixture","brief":"fixture",
+                      "acp_worker_id":id(&disabled)})).send().await?;
+    assert_eq!(rejected.status(), 404);
+
     backend.stop().await
 }
 

@@ -1,20 +1,44 @@
-use super::protocol::{prompt_output, rpc_call};
+use super::protocol::{prompt_output, rpc_call, rpc_call_streaming};
 use super::{AcpSessionRecord, AcpTurnOutcome, AcpWorker};
 use crate::error::{Fault, Result};
 use crate::store::Store;
-use crate::types::{nonempty, now};
+use crate::types::{Run, nonempty, now};
 use axum::http::StatusCode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::BufReader;
-use tokio::process::Command;
 
 impl Store {
     pub(crate) async fn run_acp_turn(
         &self,
-        worker: &AcpWorker,
+        worker_id: &str,
+        project_id: &str,
+        root: &std::path::Path,
+        task_id: &str,
+        prompt: &str,
+        resume_after_interruption: bool,
+        timeout: Duration,
+    ) -> Result<AcpTurnOutcome> {
+        self.run_acp_turn_for_run(
+            None,
+            worker_id,
+            project_id,
+            root,
+            task_id,
+            prompt,
+            resume_after_interruption,
+            timeout,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn run_acp_turn_for_run(
+        &self,
+        run: Option<&Run>,
+        worker_id: &str,
         project_id: &str,
         root: &std::path::Path,
         task_id: &str,
@@ -29,9 +53,10 @@ impl Store {
             .try_lock_owned()
             .map_err(|_| Fault::conflict("an ACP turn for this task is already running"))?;
         let existing = self.acp_session(task_id).await?;
+        let worker = self.enabled_acp_worker(worker_id).await?;
         let prompt_hash = format!("{:x}", Sha256::digest(prompt.as_bytes()));
         if let Some(session) = &existing {
-            verify_scope(session, worker, project_id)?;
+            verify_scope(session, &worker, project_id)?;
             if let Some(pending) = &session.pending_prompt_hash {
                 if !resume_after_interruption || pending == &prompt_hash {
                     return Err(uncertain(task_id));
@@ -40,17 +65,14 @@ impl Store {
         }
 
         let args: Vec<String> = serde_json::from_str(&worker.args_json)?;
-        let mut cmd = Command::new(&worker.command);
+        // Use sanitized `process::command` instead of raw `Command::new` so host
+        // API secrets are never leaked into external ACP worker subprocesses.
+        let mut cmd = crate::process::command(&worker.command);
         cmd.args(args)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000);
+            .stderr(Stdio::null());
         let (mut child, tree) = crate::process::spawn(&mut cmd)?;
         let mut stdin = child
             .stdin
@@ -114,11 +136,12 @@ impl Store {
                 };
             // Commit before the first prompt byte. Cancellation, timeout, lost replies and
             // process crashes therefore leave the original session available for inspection.
-            self.mark_acp_pending(task_id, worker, project_id, &session_id, &prompt_hash)
+            self.mark_acp_pending(task_id, &worker, project_id, &session_id, &prompt_hash)
                 .await?;
             prompt_dispatched = true;
-            let result = rpc_call(
+            let result = rpc_call_streaming(
                 Some(self),
+                run,
                 &mut stdin,
                 &mut reader,
                 3,
@@ -143,9 +166,7 @@ impl Store {
         let _ = child.wait().await;
         let outcome = match result {
             Ok(outcome) => outcome,
-            Err(fault) if !prompt_dispatched || fault.code == "acp_turn_stopped" => {
-                return Err(fault);
-            }
+            Err(fault) if !prompt_dispatched || fault.code == "acp_turn_stopped" => return Err(fault),
             Err(_) => return Err(uncertain(task_id)),
         };
         let preview: String = outcome.output_text.chars().take(240).collect();

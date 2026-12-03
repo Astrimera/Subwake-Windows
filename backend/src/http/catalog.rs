@@ -280,5 +280,8 @@ async fn remove_extension(
     Path((kind, id)): Path<(String, String)>,
 ) -> Result<Json<Value>> {
     s.store.remove_extension(&kind, &id).await?;
+    if matches!(kind.as_str(), "mcp_servers" | "plugins") {
+        s.reconcile_tool_sessions().await?;
+    }
     Ok(Json(json!({"ok":true})))
 }

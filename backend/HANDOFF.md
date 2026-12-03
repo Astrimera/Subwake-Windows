@@ -238,6 +238,10 @@ cargo test --locked
 
 ### 插件、项目规则与角色
 
+项目生命周期钩子单独授权。支持 `project_hook_permissions` 的后端会在桌面“设置 → 项目 → 项目钩子权限”启用核对入口。桌面通过 `GET /projects/{id}/hooks` 读取当前命令、脚本路径与 SHA-256、整体 `revision` 和 `approved`。用户核对后，以 `PUT /projects/{id}/hooks` 提交所见的 `revision`。版本已变时返回 409 并重新读取清单，`DELETE` 同一路径撤销授权。
+
+项目钩子在只读沙盒内运行。工作目录包含 `.subwake/hooks/`、`.claude/hooks/` 下的常规文件，以及 `.subwake/hooks.json` 顶级 `files` 数组列出的项目相对路径。脚本可用相对路径或 `CLAUDE_PROJECT_DIR` 引用这些文件。规则或脚本变化后，需要重新核对或撤销旧授权，期间项目工具调用会提示阻塞原因。用户在全局 `/hooks` 中配置的命令仍按宿主权限运行。钩子接收经过脱敏的事件，审批恢复使用卡片对应的有效参数。
+
 | 方法与路径 | 请求及响应 |
 | --- | --- |
 | `GET /extensions` | `{skills,mcp_servers,plugins}` |

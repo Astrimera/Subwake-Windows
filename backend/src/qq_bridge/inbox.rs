@@ -195,6 +195,7 @@ pub(super) async fn submit(
                 model_id: None,
                 effort: None,
                 max_steps: None,
+                step_budget: None,
             },
         )
         .await?;

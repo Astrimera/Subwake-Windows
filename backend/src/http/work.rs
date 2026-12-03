@@ -19,14 +19,19 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/runs/{id}/model", patch(set_model))
         .route("/runs/{id}/cancel", post(cancel))
         .route("/runs/{id}/recovery", get(recovery).post(resolve))
+        .route("/runs/{id}/diff", get(run_diff))
         .route("/tasks", get(tasks))
         .route("/chats/{id}/tasks", post(delegate))
         .route("/tasks/{id}", get(task))
         .route("/tasks/{id}/continue", post(continue_task))
         .route("/tasks/{id}/follow-up", post(follow_up))
         .route("/tasks/{id}/review", post(review))
+        .route("/tasks/{id}/worktree", get(task_worktree))
+        .route("/tasks/{id}/worktree/cleanup", post(cleanup_worktree))
         .route("/approvals", get(approvals))
         .route("/approvals/{id}/resolve", post(resolve_approval))
+        .route("/terminals", get(list_terminals))
+        .route("/terminals/{id}/kill", post(kill_terminal))
 }
 
 #[derive(Deserialize)]
@@ -34,6 +39,8 @@ pub fn routes() -> Router<Arc<Service>> {
 struct Steer {
     request_id: String,
     input: Input,
+    #[serde(default)]
+    interrupt: bool,
 }
 
 #[derive(Deserialize)]
@@ -95,9 +102,11 @@ async fn steer(
     Path(id): Path<String>,
     Body(body): Body<Steer>,
 ) -> Result<Json<Value>> {
-    Ok(Json(json!(
-        s.store.steer(&id, &body.request_id, body.input).await?
-    )))
+    let run = s.store.steer(&id, &body.request_id, body.input).await?;
+    if body.interrupt {
+        s.notify_steer_preempt(&id).await;
+    }
+    Ok(Json(json!(run)))
 }
 async fn set_model(
     State(s): State<Arc<Service>>,
@@ -115,6 +124,10 @@ async fn cancel(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result
 }
 async fn recovery(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
     Ok(Json(json!({"calls":s.store.uncertain_calls(&id).await?})))
+}
+async fn run_diff(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    s.store.run(&id).await?;
+    Ok(Json(json!(s.store.run_diff(&id).await?)))
 }
 async fn resolve(
     State(s): State<Arc<Service>>,
@@ -208,4 +221,56 @@ async fn resolve_approval(
         Approval::Answer { answer } => s.store.answer(&id, &answer).await?,
     };
     Ok(Json(json!(run)))
+}
+
+#[derive(Deserialize)]
+struct TerminalQuery {
+    chat_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KillTerminalBody {
+    chat_id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct WorktreeCleanupBody {
+    delete_branch: bool,
+}
+
+async fn task_worktree(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!({"worktree": s.store.task_worktree(&id).await?})))
+}
+
+async fn cleanup_worktree(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(body): Body<WorktreeCleanupBody>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        s.store
+            .cleanup_task_worktree(&id, body.delete_branch)
+            .await?,
+    ))
+}
+
+async fn list_terminals(
+    State(s): State<Arc<Service>>,
+    Query(query): Query<TerminalQuery>,
+) -> Result<Json<Value>> {
+    let sessions = s.terminals.list_sessions(query.chat_id.as_deref()).await;
+    Ok(Json(json!({"sessions": sessions})))
+}
+
+async fn kill_terminal(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(body): Body<KillTerminalBody>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.terminals.kill_process(&body.chat_id, &id).await?))
 }

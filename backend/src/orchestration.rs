@@ -737,7 +737,7 @@ pub(crate) fn format_orchestration_prompt(
         let high_risk = settings.review_gate.high_risk_patterns.join(", ");
         let review_line = if settings.review_gate.enabled {
             format!(
-                "- Independent two-tier code review (task_kind=\"code_review\", read-only): Before shipping substantial changes, run a dedicated review pass. Only concrete, reproducible defects in [{blocking}] block shipping; advisory notes never block. Cap review loops at {max_rounds} rounds—if still unresolved after round {max_rounds}, call ask_user so the human decides whether to ship or continue. Pass high_risk_paths when touching sensitive areas ({high_risk}) to escalate review effort from {} to {}.",
+                "- Independent two-tier code review (task_kind=\"code_review\", read-only): Before shipping substantial changes, run a dedicated review pass. Only concrete, reproducible defects in [{blocking}] block shipping; advisory notes never block. Cap review loops at {max_rounds} rounds—if still unresolved after round {max_rounds}, request approval with allow_extra_review_round=true before continuing. Pass high_risk_paths when touching sensitive areas ({high_risk}) to escalate review effort from {} to {}.",
                 settings.review_gate.default_effort, settings.review_gate.high_risk_effort
             )
         } else {
@@ -823,6 +823,9 @@ mod tests {
                 output_price: Some(2.0),
                 api_key_env: None,
                 stream: true,
+                verbosity: None,
+                truncation_bytes: None,
+                auto_compact_tokens: None,
             },
             encrypted_key: false,
             service_id: None,

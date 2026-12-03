@@ -26,7 +26,9 @@ CodeY HTTP / qq_bridge 工具
 
 运行时不启动官方 QQ.exe，不启动 Electron 窗口，不调用 NapCat，不使用截图、OCR、键鼠或 UI Automation。普通 Node 路径和官方 QQ 客户端同时运行时已经实测接收消息。最初关闭官方 QQ 的测试结束后，QQ 已重新打开。
 
-这条路径复用了官方原生 SDK；它不是独立重写的 QQ 网络协议。首次准备会从本机已经安装的 SDK 复制经过哈希校验的组件，因此本机需要保留受支持的安装文件。复制完成后，进程使用私有运行目录中的组件和独立账号目录，不从 QQ 窗口读取登录态。
+连接器复用官方原生 SDK。含 QQ 运行时的安装包把固定版本的组件放在后端旁的 `backend/qq-runtime`。启动时优先校验并复制这套组件到私有运行目录。使用这个安装包的 Windows x64 电脑可以直接登录，无需预装 QQ、Node.js 或另行安装 QQ 所需的 VC++ 运行库。
+
+构建含 QQ 运行时的安装包时，给 `installer/build-installer.ps1` 传入 `-QqNodeRoot`，指向官方 Windows x64 Node.js 20.16.0 ZIP 的解压根目录。SDK 默认取自构建机已验证版本的 QQ 安装目录，也可以用 `-QqSdkRoot` 指定该版本的 SDK 根目录。普通源码构建在缺少内置运行时目录时仍可从本机取得组件。
 
 ## 源码分工
 

@@ -70,8 +70,8 @@ pub fn instructions(root: &Path, directory: Option<&str>) -> Result<Vec<Instruct
         .map(paths::relative)
         .transpose()?;
     let mut dirs = vec![PathBuf::new()];
-    if let Some(path) = directory {
-        let target = paths::existing(root, &path)?;
+    if let Some(ref path) = directory {
+        let target = paths::existing(root, path)?;
         if !target.is_dir() {
             return Err(Fault::invalid(
                 "project instruction target must be a directory",
@@ -86,8 +86,27 @@ pub fn instructions(root: &Path, directory: Option<&str>) -> Result<Vec<Instruct
     }
     let mut sections = vec![];
     let mut budget = 40 * 1024;
+    // Also check optional user-global instructions (~/.subwake/AGENTS.md) on root load.
+    if directory.is_none()
+        && let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
+    {
+        let global_path = PathBuf::from(home).join(".subwake").join("AGENTS.md");
+        if global_path.is_file()
+            && let Ok(bytes) = std::fs::read(&global_path)
+            && bytes.len() <= 32 * 1024
+            && let Ok(text) = std::str::from_utf8(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+            && !text.trim().is_empty()
+        {
+            let limit = text.floor_char_boundary(budget.min(text.len()));
+            sections.push(Instruction {
+                path: "~/.subwake/AGENTS.md".into(),
+                text: text[..limit].to_owned(),
+            });
+            budget = budget.saturating_sub(limit);
+        }
+    }
     for dir in dirs {
-        for filename in ["AGENTS.override.md", "AGENTS.md"] {
+        for filename in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"] {
             let relative = dir.join(filename).to_string_lossy().replace('\\', "/");
             if !root.join(&relative).exists() {
                 continue;
@@ -114,6 +133,16 @@ pub fn instructions(root: &Path, directory: Option<&str>) -> Result<Vec<Instruct
         }
     }
     Ok(sections)
+}
+
+/// Read instructions strictly inside a nested subdirectory (excluding the root,
+/// which is already loaded in the frozen baseline) for cache-safe auto-injection.
+pub fn nested_instructions(root: &Path, directory: &str) -> Result<Vec<Instruction>> {
+    let all = instructions(root, Some(directory))?;
+    Ok(all
+        .into_iter()
+        .filter(|entry| entry.path.contains('/') && !entry.path.starts_with("~/"))
+        .collect())
 }
 
 impl Store {

@@ -46,11 +46,15 @@ async fn import_role(
     State(s): State<Arc<Service>>,
     Body(body): Body<RoleImport>,
 ) -> Result<Json<Value>> {
-    Ok(Json(json!(s.store.import_role(body).await?)))
+    let role = s.store.import_role(body).await?;
+    s.reconcile_tool_sessions().await?;
+    Ok(Json(json!(role)))
 }
 
 async fn remove_role(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    Ok(Json(s.store.remove_role(&id).await?))
+    let result = s.store.remove_role(&id).await?;
+    s.reconcile_tool_sessions().await?;
+    Ok(Json(result))
 }
 
 async fn import_legacy(

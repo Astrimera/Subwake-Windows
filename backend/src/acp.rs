@@ -115,6 +115,14 @@ impl Store {
         )
     }
 
+    pub(crate) async fn enabled_acp_worker(&self, id: &str) -> Result<AcpWorker> {
+        sqlx::query_as("SELECT * FROM acp_workers WHERE id=? AND enabled=1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| Fault::missing("enabled ACP worker"))
+    }
+
     pub async fn save_acp_worker(&self, input: AcpWorkerInput) -> Result<AcpWorker> {
         let kind = input.kind.trim().to_ascii_lowercase();
         if !VALID_KINDS.contains(&kind.as_str()) {

@@ -103,10 +103,23 @@ impl Store {
         if preview {
             return Ok(role);
         }
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT spec FROM roles WHERE id=? AND EXISTS
+            (SELECT 1 FROM chats WHERE json_extract(settings,'$.role_id')=roles.id)",
+        ).bind(&role.id).fetch_optional(&mut *tx).await?;
+        let terminal_policy_changed = previous.as_deref().is_some_and(|spec| {
+            serde_json::from_str::<Role>(spec).map_or(true, |old| {
+                old.tools != role.tools || old.disallowed_tools != role.disallowed_tools
+                    || old.permissions.shell != role.permissions.shell || old.permissions.write != role.permissions.write
+            })
+        });
         sqlx::query("INSERT INTO roles(id,spec) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET spec=excluded.spec")
             .bind(&role.id).bind(serde_json::to_string(&role)?).execute(&mut *tx).await?;
         emit(&mut tx, "roles.changed", json!({"id":role.id})).await?;
         self.commit(tx).await?;
+        if terminal_policy_changed {
+            self.terminal_grants.revoke(None);
+        }
         Ok(role)
     }
 

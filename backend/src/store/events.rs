@@ -1,8 +1,24 @@
 use super::Store;
 use crate::error::{Fault, Result};
 use crate::types::{Event, Item, Message, Run, now};
+use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
+
+/// High-frequency streaming event dispatched directly over an in-memory
+/// broadcast channel to connected SSE clients without opening a SQLite
+/// write transaction per chunk. Intentionally omits `seq` so durable SSE
+/// cursors (`Last-Event-ID`) remain aligned strictly with persisted events.
+#[derive(Clone, Debug, Serialize)]
+pub struct EphemeralEvent {
+    pub kind: String,
+    pub chat_id: Option<String>,
+    pub run_id: Option<String>,
+    pub task_id: Option<String>,
+    pub data: Value,
+    pub created_at: i64,
+    pub ephemeral: bool,
+}
 
 pub(crate) async fn event(
     db: &mut SqliteConnection,
@@ -115,6 +131,52 @@ impl Store {
         let mut tx = self.write().await?;
         run_event(&mut tx, run, kind, data).await?;
         self.commit(tx).await
+    }
+
+    /// Broadcast a high-frequency live event (e.g. `model.delta`,
+    /// `model.reasoning`, `turn.diff`) directly to connected SSE streams
+    /// without contending on SQLite's write lock or bloating the `events` table.
+    pub fn emit_ephemeral(&self, run: &Run, kind: &str, data: Value) {
+        let _ = self.live_events.send(EphemeralEvent {
+            kind: kind.to_owned(),
+            chat_id: Some(run.chat_id.clone()),
+            run_id: Some(run.id.clone()),
+            task_id: run.task_id.clone(),
+            data,
+            created_at: now(),
+            ephemeral: true,
+        });
+    }
+
+    /// Retain at most `keep` most recent durable events to prevent unbounded DB growth.
+    pub(crate) async fn prune_old_events(&self, keep: i64) -> Result<u64> {
+        let keep = keep.max(1_000);
+        let max_seq: Option<i64> = sqlx::query_scalar("SELECT MAX(seq) FROM events")
+            .fetch_one(&self.pool)
+            .await?;
+        let Some(max_seq) = max_seq else {
+            return Ok(0);
+        };
+        let cutoff = max_seq.saturating_sub(keep);
+        if cutoff <= 0 {
+            return Ok(0);
+        }
+        let mut tx = self.write().await?;
+        let deleted = sqlx::query("DELETE FROM events WHERE seq <= ?")
+            .bind(cutoff)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    /// Append a system context notice to a chat without mutating top-level prompt prefixes.
+    pub async fn append_system_notice(&self, run: &Run, text: String) -> Result<i64> {
+        let mut tx = self.write().await?;
+        let seq = append(&mut tx, &run.chat_id, Some(run), &Item::Notice { text }).await?;
+        self.commit(tx).await?;
+        Ok(seq)
     }
 
     pub async fn messages(

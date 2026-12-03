@@ -89,6 +89,20 @@ pub struct ChatSettings {
     pub model_intensity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_precision: Option<String>,
+    /// Optional per-chat agent runtime mode: `codex` (100% Codex architecture),
+    /// `subwake` (Subwake native architecture), or omitted/`default` (inherits
+    /// the global `agent_architecture` preference).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_mode: Option<String>,
+    /// Shell execution sandbox mode: `host` (default), `workspace_write`, or `read_only`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<String>,
+    /// Collaboration mode: `default` (full execution) or `plan` (read-only exploration + plan).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration_mode: Option<String>,
+    /// Enable provider-hosted `web_search` tool on Responses API models.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub web_search_enabled: bool,
     pub permissions: Permissions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_ceiling: Option<Permissions>,

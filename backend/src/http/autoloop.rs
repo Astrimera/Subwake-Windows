@@ -170,16 +170,11 @@ async fn run_acp_worker(
     Body(input): Body<AcpRunRequest>,
 ) -> Result<Json<Value>> {
     crate::types::nonempty(&input.prompt, 64 * 1024, "prompt")?;
-    let workers = s.store.acp_workers().await?;
-    let worker = workers
-        .into_iter()
-        .find(|w| w.id == id && w.enabled)
-        .ok_or_else(|| Fault::missing("enabled acp worker"))?;
     let root = s.store.project_root(&input.project_id).await?;
     let task_id = input.task_id.unwrap_or_else(crate::types::id);
     let timeout = Duration::from_secs(input.timeout_seconds.unwrap_or(120).clamp(5, 600));
     let outcome = s.store.run_acp_turn(
-        &worker,
+        &id,
         &input.project_id,
         &root,
         &task_id,
@@ -189,7 +184,7 @@ async fn run_acp_worker(
     ).await?;
     Ok(Json(json!({
         "ok": true,
-        "worker_id": worker.id,
+        "worker_id": id,
         "task_id": task_id,
         "outcome": outcome
     })))

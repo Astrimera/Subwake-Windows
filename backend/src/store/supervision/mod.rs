@@ -115,7 +115,7 @@ pub(super) async fn report(
 }
 
 fn format_report(task: &Task, run: &Run, update: &Report<'_>) -> String {
-    let text: String = update.text.trim().chars().take(750).collect();
+    let text: String = update.text.trim().chars().take(3500).collect();
     let mut message = format!("下属回报 · {} · {}", task.spec.title, update.kind.label());
     if !text.is_empty() {
         message.push('\n');
@@ -139,7 +139,7 @@ pub(super) async fn last_reply(
     run: &Run,
 ) -> Result<Option<(i64, String)>> {
     Ok(sqlx::query_as(
-        "SELECT seq,substr(json_extract(item,'$.text'),1,950) FROM messages
+        "SELECT seq,substr(json_extract(item,'$.text'),1,4000) FROM messages
          WHERE run_id=? AND json_extract(item,'$.type')='assistant'
            AND json_array_length(item,'$.calls')=0 ORDER BY seq DESC LIMIT 1",
     )

@@ -117,7 +117,8 @@ async fn global_approval_and_results_wake_the_full_chain_after_restart() -> Resu
             v["state"] == "succeeded"
         })
         .await?;
-    assert_eq!(backend.get(&run_path).await?["state"], "waiting_workers");
+    // The manager's dispatch notice can briefly wake the original run independently.
+    backend.poll(&run_path, |v| v["state"] == "waiting_workers" && v["awaiting_reports"] == true).await?;
     release_worker.notify_one();
 
     let pending = backend

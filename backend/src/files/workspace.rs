@@ -7,8 +7,16 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 pub(super) fn open_regular(path: &Path) -> std::io::Result<File> {
+    open_regular_for(path, false)
+}
+
+pub(super) fn check_writable(path: &Path) -> std::io::Result<()> {
+    open_regular_for(path, true).map(drop)
+}
+
+fn open_regular_for(path: &Path, write: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(!write).write(write);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -120,11 +128,18 @@ pub fn list(root: &Path, path: Option<&str>) -> Result<Value> {
     )
 }
 
-pub fn write(root: &Path, path: &str, text: &str, expected: Option<&str>) -> Result<Value> {
+pub fn write_with_record(
+    root: &Path,
+    path: &str,
+    text: &str,
+    expected: Option<&str>,
+) -> Result<(Value, crate::store::FileEditRecord)> {
+    let _guard = super::workspace_write_guard();
     if text.len() > 2 * 1024 * 1024 {
         return Err(Fault::invalid("write exceeds 2 MiB"));
     }
-    let destination = root.join(paths::relative(path)?);
+    let rel = paths::relative(path)?;
+    let destination = root.join(&rel);
     let name = destination
         .file_name()
         .ok_or_else(|| Fault::invalid("expected a file path"))?;
@@ -136,6 +151,7 @@ pub fn write(root: &Path, path: &str, text: &str, expected: Option<&str>) -> Res
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(Fault::internal(error)),
     };
+    let mut before = None;
     if exists {
         let current = read_limited(directory.open_file(name)?, 2 * 1024 * 1024)?;
         if expected != Some(digest(&current).as_str()) {
@@ -143,9 +159,8 @@ pub fn write(root: &Path, path: &str, text: &str, expected: Option<&str>) -> Res
                 "read the existing file and send its sha256 for replacement",
             ));
         }
-        OpenOptions::new()
-            .write(true)
-            .open(&target)
+        before = Some(current);
+        check_writable(&target)
             .map_err(|_| Fault::invalid("existing file is read-only"))?;
     } else if expected.is_some() {
         return Err(Fault::conflict("the file being replaced no longer exists"));
@@ -184,5 +199,14 @@ pub fn write(root: &Path, path: &str, text: &str, expected: Option<&str>) -> Res
             }
         })?;
     }
-    Ok(json!({"ok":true,"path":path,"sha256":digest(text.as_bytes())}))
+    let record = crate::store::FileEditRecord {
+        rel_path: rel,
+        action: if exists { "updated" } else { "added" }.into(),
+        before,
+        after: Some(text.as_bytes().to_vec()),
+    };
+    Ok((
+        json!({"ok":true,"path":path,"sha256":digest(text.as_bytes())}),
+        record,
+    ))
 }

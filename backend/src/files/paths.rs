@@ -77,11 +77,21 @@ pub fn existing(root: &Path, name: &str) -> Result<PathBuf> {
 
 impl Store {
     pub async fn workspace(&self, chat: &Chat) -> Result<PathBuf> {
+        Ok(self.workspace_with_lease(chat).await?.0)
+    }
+
+    pub(crate) async fn workspace_with_lease(&self, chat: &Chat) -> Result<(PathBuf, Option<tokio::sync::OwnedMutexGuard<()>>)> {
         let project = chat
             .project_id
             .as_deref()
             .ok_or_else(|| Fault::invalid("select a project for workspace tools"))?;
-        self.project_root(project).await
+        let root = self.project_root(project).await?;
+        if chat.kind == "agent"
+            && let Some((worktree, lease)) = self.locked_chat_worktree(&chat.id, &root).await?
+        {
+            return Ok((worktree, Some(lease)));
+        }
+        Ok((root, None))
     }
 
     pub(crate) async fn project_root(&self, project: &str) -> Result<PathBuf> {

@@ -1,4 +1,4 @@
-mod context;
+pub(crate) mod context;
 mod context_summary;
 mod prompt_summary;
 mod responsibilities;
@@ -31,13 +31,18 @@ pub struct Service {
     pub(crate) chatgpt: crate::provider::chatgpt::Broker,
     pub(crate) computer: crate::computer::ComputerUse,
     pub(crate) qq_bridge: crate::qq_bridge::QqBridge,
+    pub(crate) terminals: crate::terminal_sessions::TerminalManager,
+    pub(crate) world_state: context::world_state::WorldStateRegistry,
+    pub(crate) codex: crate::codex_mode::CodexSessionRegistry,
     active: Mutex<HashMap<String, ActiveRun>>,
     suspended_tools: Mutex<HashMap<String, tool_sessions::LoadedTools>>,
+    idle_tool_pool: Mutex<Vec<tool_sessions::PooledTools>>,
     workers: usize,
 }
 
 struct ActiveRun {
     cancel: CancellationToken,
+    preempt: Arc<tokio::sync::Notify>,
     lane: RunLane,
 }
 
@@ -51,19 +56,41 @@ impl Service {
         Ok(Self {
             computer: crate::computer::ComputerUse::new(&store.root),
             qq_bridge: crate::qq_bridge::QqBridge::new()?,
+            terminals: crate::terminal_sessions::TerminalManager::new(),
             store,
             client: provider::client()?,
             shutdown,
             writes: Arc::new(Mutex::new(())),
             oauth: crate::extensions::oauth::Broker::new(loopback),
             chatgpt: crate::provider::chatgpt::Broker::new(),
+            world_state: context::world_state::WorldStateRegistry::default(),
+            codex: crate::codex_mode::CodexSessionRegistry::default(),
             active: Mutex::new(HashMap::new()),
             suspended_tools: Mutex::new(HashMap::new()),
+            idle_tool_pool: Mutex::new(Vec::new()),
             workers,
         })
     }
 
     pub async fn schedule(self: Arc<Self>) -> anyhow::Result<()> {
+        let log_retention = tokio::spawn({
+            let service = self.clone();
+            async move {
+                let mut timer = tokio::time::interval(Duration::from_secs(3600));
+                loop {
+                    tokio::select! {
+                        _ = service.shutdown.cancelled() => break,
+                        _ = timer.tick() => {
+                            let root = service.store.root.clone();
+                            if let Ok(Err(err)) = tokio::task::spawn_blocking(move ||
+                                crate::process::output_logs::cleanup(&root)).await {
+                                tracing::warn!(%err, "could not prune command logs");
+                            }
+                        }
+                    }
+                }
+            }
+        });
         let summaries = tokio::spawn(self.clone().summaries());
         let responsibilities = tokio::spawn(self.clone().schedule_responsibilities());
         let qq_bridge = tokio::spawn(self.qq_bridge.clone().run_loop(self.clone()));
@@ -99,8 +126,13 @@ impl Service {
             }
         }
         self.shutdown.cancel();
+        self.store.terminal_grants.revoke(None);
+        log_retention.await?;
         while running.join_next().await.is_some() {}
         self.suspended_tools.lock().await.clear();
+        self.idle_tool_pool.lock().await.clear();
+        self.terminals.shutdown_all().await;
+        self.codex.shutdown_all().await;
         self.computer.shutdown().await;
         self.qq_bridge.shutdown().await;
         summaries.await?;
@@ -139,27 +171,34 @@ impl Service {
                 break;
             };
             let cancel = CancellationToken::new();
+            let preempt = Arc::new(tokio::sync::Notify::new());
             active.insert(
                 claimed.run.id.clone(),
                 ActiveRun {
                     cancel: cancel.clone(),
+                    preempt: preempt.clone(),
                     lane: claimed.lane,
                 },
             );
             drop(active);
             let svc = self.clone();
-            running.spawn(async move { svc.drive(claimed.run, cancel).await });
+            running.spawn(async move { svc.drive(claimed.run, cancel, preempt).await });
         }
         Ok(())
     }
 
-    async fn drive(self: Arc<Self>, run: Run, cancel: CancellationToken) -> Result<()> {
+    async fn drive(
+        self: Arc<Self>,
+        run: Run,
+        cancel: CancellationToken,
+        preempt: Arc<tokio::sync::Notify>,
+    ) -> Result<()> {
         let id = run.id.clone();
         let outcome = tokio::select! {
             biased;
             _ = self.shutdown.cancelled() => Ok(()),
             _ = cancel.cancelled() => self.store.cancel_live(&id).await,
-            response = AssertUnwindSafe(self.turn(run)).catch_unwind() => match response {
+            response = AssertUnwindSafe(self.turn(run, preempt)).catch_unwind() => match response {
                 Ok(result) => result,
                 Err(_) => Err(Fault::internal("run worker panicked")),
             },
@@ -180,10 +219,30 @@ impl Service {
 
     pub async fn cancel(&self, id: &str) -> Result<Run> {
         let run = self.store.request_cancel(id).await?;
+        self.store.terminal_grants.revoke_run(id);
         self.suspended_tools.lock().await.remove(id);
         if let Some(active) = self.active.lock().await.get(id) {
             active.cancel.cancel();
         }
         Ok(run)
+    }
+
+    /// Wake and preempt an in-flight model stream when the user steers with `interrupt=true`.
+    pub async fn notify_steer_preempt(&self, run_id: &str) {
+        if let Some(active) = self.active.lock().await.get(run_id) {
+            active.preempt.notify_one();
+        }
+    }
+
+    /// Returns true if `chat` should execute using the 100% Codex-compatible native agent runtime.
+    pub async fn is_codex_mode(&self, chat: &crate::types::Chat) -> Result<bool> {
+        match chat.settings.agent_mode.as_deref().map(str::trim) {
+            Some(m) if m.eq_ignore_ascii_case("codex") => Ok(true),
+            Some(m) if m.eq_ignore_ascii_case("subwake") => Ok(false),
+            _ => Ok(
+                self.store.agent_architecture().await?.architecture
+                    == crate::store::agent_architecture::AgentArchitecture::Codex,
+            ),
+        }
     }
 }

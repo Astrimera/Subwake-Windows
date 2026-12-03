@@ -15,6 +15,11 @@ pub(crate) enum AgentArchitecture {
     /// Compiled from the chat ledger: offload, batched masking, then an
     /// anchored card built in the background.
     Ledger,
+    /// 100% Codex-compatible native agent runtime: Codex prompt/context layout,
+    /// WorldState diffs, compaction, freeform apply_patch, unified exec,
+    /// Codex MCP (config.toml + namespaced tools + resources + tool_search),
+    /// and Codex progressive-disclosure Skills ($skill mentions).
+    Codex,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]

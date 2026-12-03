@@ -13,6 +13,7 @@ mod inputs;
 mod migrate;
 pub(crate) mod paging;
 mod permissions;
+mod plans;
 pub(crate) mod probe_approval;
 mod projects;
 mod recovery;
@@ -27,8 +28,10 @@ mod runs;
 mod secret_backfill;
 pub(crate) mod secret_history;
 mod shutdown;
+pub(crate) mod snapshots;
 mod summaries;
 mod supervision;
+mod review_override;
 mod task_followup;
 mod task_review;
 mod tasks;
@@ -44,17 +47,19 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, broadcast};
 
 pub(crate) use chats::insert_chat;
 pub use chats::{ChatChange, ChatFilter, ChatMode, NewChat};
 pub use effects::{CallStart, PendingCall, ToolAccess};
+pub use events::EphemeralEvent;
 pub(crate) use events::{event, insert_message};
 pub use migrate::VERSION as SCHEMA_VERSION;
 pub use permissions::{GlobalPermissions, PermissionPatch};
 pub use requests::Submission;
 pub(crate) use requests::{insert_submission, steer};
 pub(crate) use runs::RunLane;
+pub use snapshots::{FileEditRecord, ForkRequest, RewindRequest};
 pub use summaries::{Summary, SummarySettings};
 pub use tasks::{Task, TaskCheck, TaskSpec};
 pub(crate) use tasks::validate_check_id;
@@ -73,7 +78,9 @@ pub struct Store {
     pub(crate) pool: SqlitePool,
     pub root: PathBuf,
     pub changed: Arc<Notify>,
+    pub live_events: broadcast::Sender<EphemeralEvent>,
     pub(crate) qq_delivery_lock: Arc<Mutex<()>>,
+    pub(crate) terminal_grants: Arc<crate::process::terminal_grants::TerminalGrants>,
     operation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 }
 
@@ -105,13 +112,19 @@ impl Store {
         tx.commit().await?;
         secret_backfill::reclaim_pages(&pool).await?;
         std::fs::create_dir_all(root.join("files")).map_err(Fault::internal)?;
-        Ok(Self {
+        let (live_events, _) = broadcast::channel(1024);
+        let store = Self {
             pool,
             root,
             changed: Arc::new(Notify::new()),
+            live_events,
             qq_delivery_lock: Arc::new(Mutex::new(())),
+            terminal_grants: Arc::default(),
             operation_locks: Arc::new(Mutex::new(HashMap::new())),
-        })
+        };
+        snapshots::repair_legacy_forks(&store).await?;
+        let _ = store.prune_old_events(50_000).await;
+        Ok(store)
     }
 
     pub async fn write(&self) -> Result<Transaction<'_, Sqlite>> {

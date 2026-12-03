@@ -259,6 +259,16 @@ impl Store {
         self.commit(tx).await
     }
 
+    pub async fn reopen_answer_for_hook(&self, run: &Run) -> Result<()> {
+        let mut tx = self.write().await?;
+        sqlx::query("UPDATE runs SET answer_ready=0,updated_at=? WHERE id=?")
+            .bind(now())
+            .bind(&run.id)
+            .execute(&mut *tx)
+            .await?;
+        self.commit(tx).await
+    }
+
     pub async fn finish_answer(&self, run: &Run) -> Result<bool> {
         let mut tx = self.write().await?;
         let current = require_run(&mut tx, &run.id).await?;

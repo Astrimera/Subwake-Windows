@@ -4,6 +4,7 @@ mod definitions;
 mod mcp_result;
 mod responsibilities;
 mod tasks;
+pub(crate) mod web;
 mod workspace;
 
 use crate::agents::Tier;
@@ -32,15 +33,11 @@ impl Tools {
         store: &Store,
         client: &reqwest::Client,
         chat: &Chat,
+        root: Option<PathBuf>,
         assigned: bool,
         mcp_access: Decision,
         roles: &RoleScope,
     ) -> Result<Self> {
-        let root = if chat.project_id.is_some() {
-            Some(store.workspace(chat).await?)
-        } else {
-            None
-        };
         let mut catalog = store.catalog(&chat.settings).await?;
         catalog
             .servers
@@ -277,6 +274,7 @@ impl Tools {
     ) -> Result<Value> {
         let name = call.call.name.as_str();
         match name {
+            "update_plan" => store.execute_update_plan(run, &args).await,
             "long_term_memory" => store.agent_memory(run, args).await,
             "schedule_followup" => store.schedule_followup(run, args).await,
             "agent_credentials" => store.agent_credentials(run, &call.id, args).await,

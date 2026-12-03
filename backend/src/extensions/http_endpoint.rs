@@ -18,11 +18,11 @@ fn loopback_http(url: &Url) -> bool {
         })
 }
 
-pub(super) fn permits_credentials(url: &Url) -> bool {
+pub(crate) fn permits_credentials(url: &Url) -> bool {
     url.scheme() == "https" || loopback_http(url)
 }
 
-pub(super) fn client<'a>(default: &'a Client, url: &Url) -> Result<&'a Client> {
+pub(crate) fn client<'a>(default: &'a Client, url: &Url) -> Result<&'a Client> {
     if !loopback_http(url) {
         return Ok(default);
     }

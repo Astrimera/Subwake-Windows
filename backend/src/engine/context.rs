@@ -5,6 +5,7 @@ pub(crate) mod groups;
 mod jobs;
 mod ledger;
 mod transcript;
+pub(crate) mod world_state;
 
 use super::Service;
 use crate::error::{Fault, Result};
@@ -34,6 +35,10 @@ impl Service {
                 }
                 AgentArchitecture::Ledger => {
                     self.ledger_history(chat, budget, selected, settings).await
+                }
+                AgentArchitecture::Codex => {
+                    self.checkpoint_history(chat, budget, selected, settings)
+                        .await
                 }
             };
             // A settings save can race with the auxiliary model request.

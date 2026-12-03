@@ -174,8 +174,8 @@ impl Store {
     }
 }
 
-fn media(name: &str, content: &[u8]) -> String {
-    let kind = if content.starts_with(b"\x89PNG\r\n\x1a\n") {
+pub(crate) fn raster_media(content: &[u8]) -> Option<&'static str> {
+    Some(if content.starts_with(b"\x89PNG\r\n\x1a\n") {
         "image/png"
     } else if content.starts_with(b"\xff\xd8\xff") {
         "image/jpeg"
@@ -183,7 +183,13 @@ fn media(name: &str, content: &[u8]) -> String {
         "image/gif"
     } else if content.starts_with(b"RIFF") && content.get(8..12) == Some(b"WEBP") {
         "image/webp"
-    } else if name.to_ascii_lowercase().ends_with(".svg") {
+    } else {
+        return None;
+    })
+}
+
+fn media(name: &str, content: &[u8]) -> String {
+    let kind = if let Some(kind) = raster_media(content) { kind } else if name.to_ascii_lowercase().ends_with(".svg") {
         "image/svg+xml"
     } else if mime_guess::from_path(name)
         .first_raw()

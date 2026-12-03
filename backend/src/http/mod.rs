@@ -9,6 +9,7 @@ mod compat_projects;
 mod credentials;
 mod execpolicy;
 mod files;
+mod hooks;
 mod oauth;
 mod responsibilities;
 mod work;
@@ -79,6 +80,7 @@ fn api_routes() -> Router<Arc<Service>> {
             get(coordinator_profile).put(update_coordinator_profile),
         )
         .route("/events", get(events))
+        .route("/codex/inspect", get(codex_inspect))
         .route("/admin/shutdown", post(shutdown))
         .route("/admin/shutdown-for-update", post(shutdown_for_update))
         .route("/admin/quit", post(quit))
@@ -87,6 +89,7 @@ fn api_routes() -> Router<Arc<Service>> {
         .merge(responsibilities::routes())
         .merge(agent_architecture::routes())
         .merge(execpolicy::routes())
+        .merge(hooks::routes())
         .merge(autoloop::routes())
         .merge(credentials::routes())
         .merge(files::routes())
@@ -172,6 +175,21 @@ async fn capabilities() -> Json<Value> {
         "untrusted_data_fence",
         "review_finding_ledger",
         "acp_workers",
+        "acp_orchestration",
+        "execpolicy",
+        "lifecycle_hooks",
+        "project_hook_permissions",
+        "workspace_sandbox",
+        "persistent_terminals",
+        "file_snapshots_rewind",
+        "turn_diff_tracker",
+        "chat_fork",
+        "plan_mode",
+        "git_worktree_isolation",
+        "fts5_memory",
+        "mcp_session_pool",
+        "steer_preempt",
+        "codex_agent_mode",
     ];
     if cfg!(windows) {
         features.push("computer_use_ultra");
@@ -191,6 +209,20 @@ async fn capabilities() -> Json<Value> {
 async fn shutdown(State(service): State<Arc<Service>>) -> Json<Value> {
     service.shutdown.cancel();
     Json(json!({"ok":true}))
+}
+
+#[derive(Deserialize)]
+struct CodexInspectQuery {
+    chat_id: Option<String>,
+}
+
+async fn codex_inspect(
+    State(service): State<Arc<Service>>,
+    Query(query): Query<CodexInspectQuery>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        crate::codex_mode::turn::inspect_codex_state(&service, query.chat_id.as_deref()).await?,
+    ))
 }
 
 async fn shutdown_for_update(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
@@ -331,6 +363,7 @@ async fn events(
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
     let mut cursor = query.after.unwrap_or(0).max(last).max(0);
+    let mut live_rx = service.store.live_events.subscribe();
     let stream = async_stream::stream! {
         loop {
             if service.shutdown.is_cancelled() { break; }
@@ -346,12 +379,27 @@ async fn events(
                         let encoded = Event::default().event("subwake").id(cursor.to_string()).json_data(&event);
                         yield encoded;
                     }
+                    // Also drain any already-buffered ephemeral live events immediately.
+                    while let Ok(live) = live_rx.try_recv() {
+                        yield Event::default().event("subwake").json_data(&live);
+                    }
                 }
-                Ok(_) => tokio::select! {
-                    _ = service.shutdown.cancelled() => break,
-                    _ = notified => {},
-                    _ = tokio::time::sleep(Duration::from_millis(350)) => {},
-                },
+                Ok(_) => {
+                    while let Ok(live) = live_rx.try_recv() {
+                        yield Event::default().event("subwake").json_data(&live);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = service.shutdown.cancelled() => break,
+                        live = live_rx.recv() => {
+                            if let Ok(live) = live {
+                                yield Event::default().event("subwake").json_data(&live);
+                            }
+                        }
+                        _ = notified => {},
+                        _ = tokio::time::sleep(Duration::from_millis(350)) => {},
+                    }
+                }
                 Err(_) => {
                     yield Event::default().event("subwake_error").json_data(json!({"error":"event stream unavailable"}));
                     break;

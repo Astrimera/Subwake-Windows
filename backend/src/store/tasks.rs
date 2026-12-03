@@ -157,6 +157,10 @@ pub struct TaskSpec {
     pub artifacts: Vec<String>,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_worker_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -288,6 +292,13 @@ impl Store {
             }
             super::effects::assert_active(&mut tx, run).await?;
         }
+        if let Some(worker_id) = &spec.acp_worker_id {
+            let enabled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM acp_workers WHERE id=? AND enabled=1)")
+                .bind(worker_id).fetch_one(&mut *tx).await?;
+            if !enabled {
+                return Err(Fault::missing("enabled ACP worker"));
+            }
+        }
         if let Some(reference) = &spec.project_id {
             spec.project_id = Some(super::projects::resolve_project_id(&mut tx, reference).await?);
         }
@@ -317,12 +328,18 @@ impl Store {
             && orchestration.enabled
             && orchestration.review_gate.enabled
             && spec.review_round.unwrap_or(1) > orchestration.review_gate.max_rounds
-            && !spec.allow_extra_review_round
         {
-            return Err(Fault::conflict(format!(
-                "code review reached the configured cap of {} rounds; pause and call ask_user so the user can decide whether to accept/ship or authorize an extra review round (then retry with allow_extra_review_round=true)",
-                orchestration.review_gate.max_rounds
-            )));
+            if !spec.allow_extra_review_round {
+                return Err(Fault::conflict(format!(
+                    "code review reached the configured cap of {} rounds. Request user approval with allow_extra_review_round=true",
+                    orchestration.review_gate.max_rounds
+                )));
+            }
+            if let Some(actor) = actor {
+                super::review_override::require_grant(
+                    &mut tx, actor, spec.request_id.strip_prefix("tool:"), None, i64::from(spec.review_round.unwrap_or(1)),
+                ).await?;
+            }
         }
         let routes_to_manager = project.is_some()
             && if full_access {
@@ -651,6 +668,7 @@ impl Store {
                 model_id: chosen_model_id,
                 effort,
                 max_steps: None,
+                step_budget: None,
             },
         )
         .await?;
@@ -674,6 +692,24 @@ impl Store {
             .bind(&identifier)
             .execute(&mut *tx)
             .await?;
+        let isolated = spec.isolation.as_deref() == Some("worktree");
+        if isolated {
+            let project_id = target.project_id.as_deref().filter(|_| target.kind == "agent")
+                .ok_or_else(|| Fault::invalid("worktree isolation requires a project execution worker"))?;
+            let root = self.project_root(project_id).await?;
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM tasks WHERE target_chat_id=? AND id<>?)"
+            ).bind(&target.id).bind(&identifier).fetch_one(&mut *tx).await?;
+            if exists {
+                return Err(Fault::conflict("assign a new worker chat for a new isolated worktree"));
+            }
+            let (path, branch) = crate::files::worktree::layout(&self.root, &identifier);
+            sqlx::query("INSERT INTO task_worktrees(task_id,project_root,worktree_path,branch_name,base_commit,state,created_at,updated_at)
+                VALUES(?,?,?,?,'','provisioning',?,?)")
+                .bind(&identifier).bind(root.to_string_lossy().as_ref())
+                .bind(path.to_string_lossy().as_ref()).bind(branch)
+                .bind(now()).bind(now()).execute(&mut *tx).await?;
+        }
         super::supervision::report_failed_dependencies(&mut tx, &identifier).await?;
         event(
             &mut tx,
@@ -689,6 +725,14 @@ impl Store {
         )
         .await?;
         self.commit(tx).await?;
+        if isolated && let Err(error) = self.workspace(&target).await {
+            // Dispatch is committed. Surface the provisioning failure on the existing task;
+            // the worker independently verifies its workspace before executing any tools.
+            let mut tx = self.write().await?;
+            event(&mut tx, "task.worktree_provision_failed", Some(&target.id), Some(&run.id),
+                  Some(&identifier), json!({"error":error.message})).await?;
+            self.commit(tx).await?;
+        }
         self.task(&identifier).await
     }
 }

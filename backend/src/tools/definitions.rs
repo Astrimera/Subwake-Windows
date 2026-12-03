@@ -107,11 +107,13 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         "read_only":{"type":"boolean","description":"Enforce a read-only permission ceiling on the spawned worker (automatically enabled for advisor_plan, advisor_copy, and code_review)."},
         "review_round":{"type":["integer","null"],"minimum":1,"maximum":20,"description":"1-based code review round number when task_kind is code_review."},
         "high_risk_paths":{"type":"array","items":string,"description":"Sensitive files or areas touched by a code_review (e.g. auth, billing, permissions, messaging, migrations) to escalate review effort."},
-        "allow_extra_review_round":{"type":"boolean","description":"Set true ONLY after the user explicitly approves running a code_review round beyond review_gate.max_rounds."},
+        "allow_extra_review_round":{"type":"boolean","description":"Set true to request the user's approval for this extra review round."},
         "required_capabilities":names,
         "criteria":{"type":"array","items":string,"description":"Human-readable acceptance criteria and expected outcomes (NOT shell commands)."},
         "checks":{"type":"array","items":check_item,"description":"Machine-verifiable shell command checks. Put human-readable prose in criteria or check.label, and put ONLY executable commands in command. Leave empty when no command verification is required."},
-        "artifacts":names,"depends_on":names});
+        "artifacts":names,"depends_on":names,
+        "isolation":{"type":["string","null"],"enum":["shared","worktree",null],"description":"Workspace isolation mode for parallel workers. Use 'worktree' to provision an isolated git worktree and branch for this worker so concurrent edits and builds cannot collide."},
+        "acp_worker_id":{"type":["string","null"],"description":"Optional registered ACP external worker ID (e.g. local Claude Code / Codex / Gemini CLI) to execute this delegated task."}});
     let mut list = vec![
         def(
             "list_models",
@@ -187,7 +189,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "follow_up_task",
-            "Add requirements to the active run, or start another run in the same task and target chat. For code_review tasks capped at max_rounds, ask the user via ask_user before passing allow_extra_review_round=true.",
+            "Add requirements to the active run, or start another run in the same task and target chat. For code_review tasks capped at max_rounds, request a one-time user approval with allow_extra_review_round=true.",
             json!({"task_id":string,"text":string,"model_id":optional_string,"effort":optional_string,"allow_extra_review_round":{"type":"boolean"}}),
             &["task_id", "text"],
         ),
@@ -224,6 +226,35 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             json!({"file_id":string,"offset":number,"max_bytes":number}),
             &["file_id"],
         ),
+        def(
+            "update_plan",
+            "Create or update the structured checklist plan for the current session so the user can track multi-step progress (at most one step in_progress at a time).",
+            json!({
+                "explanation": optional_string,
+                "plan": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "step": string,
+                            "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]}
+                        },
+                        "required": ["step", "status"]
+                    }
+                }
+            }),
+            &["plan"],
+        ),
+        def(
+            "web_fetch",
+            "Fetch a public HTTP/HTTPS documentation or web page safely (private/localhost/metadata IPs blocked). HTML is cleaned to readable text and wrapped as untrusted external data.",
+            json!({
+                "url": string,
+                "max_chars": {"type": "integer", "minimum": 1000, "maximum": 32768}
+            }),
+            &["url"],
+        ),
     ];
     if workspace {
         list.extend([
@@ -233,6 +264,8 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
                 json!({"path":optional_string}),&[]),
             def("read_file","Read UTF-8 text by line number and return its SHA-256.",
                 json!({"path":string,"start_line":number,"line_count":number}),&["path"]),
+            def("view_image","Attach a workspace image file (.png, .jpg, .webp, .gif; up to 8 MiB) so vision-capable models can inspect screenshots, diagrams, or UI mockups directly.",
+                json!({"path":string}),&["path"]),
             def("grep_files","Search UTF-8 workspace files for a text pattern (faster than shell; skips .git/target/node_modules). Returns relative paths, 1-based line numbers, and matching lines.",
                 json!({"pattern":string,"path":optional_string,"glob":optional_string,"case_sensitive":{"type":"boolean"},"max_results":number}),&["pattern"]),
             def("find_files","Find workspace files by optional glob (e.g. '*.rs', 'src/**/*.ts') or path substring, skipping build/VCS directories.",
@@ -241,8 +274,14 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
                 json!({"patch":string,"expected_sha256":{"type":["string","object","null"]}}),&["patch"]),
             def("write_file","Create a new UTF-8 file or replace an existing file completely when expected_sha256 matches. For edits to existing files, prefer apply_patch.",
                 json!({"path":string,"text":string,"expected_sha256":optional_string}),&["path","text"]),
-            def("run_command","Run a command from the project root in PowerShell (Windows) or sh. When verifying a required acceptance check on the current task, copy its registered command verbatim and pass its check_id so the backend binds this execution and its exit code to that check record.",
-                json!({"command":string,"timeout_seconds":number,"check_id":{"type":["string","null"],"description":"Optional acceptance check ID from the current task (e.g. 'check-1') verified by this command."}}),&["command"]),
+            def("run_command","Run a command from the project root in PowerShell (Windows) or sh. For sandboxed Windows Remove-Item, pass an absolute -LiteralPath under $env:SUBWAKE_WORKSPACE_ROOT. When verifying a required acceptance check on the current task, copy its registered command verbatim and pass its check_id so the backend binds this execution and its exit code to that check record.",
+                json!({"command":string,"timeout_seconds":number,"check_id":{"type":["string","null"],"description":"Optional acceptance check ID from the current task (e.g. 'check-1') verified by this command."},"require_escalated":{"type":"boolean","description":"Request unsandboxed host execution (prompts for user approval when sandbox_mode is active)."}}),&["command"]),
+            def("exec_command","Start an interactive or potentially long-running shell command in a managed background session. If it does not exit within yield_time_ms (default 10000), it stays alive and returns a session_id you can interact with via write_stdin or stop via kill_process. For sandboxed Windows Remove-Item, pass an absolute -LiteralPath under $env:SUBWAKE_WORKSPACE_ROOT.",
+                json!({"command":string,"yield_time_ms":{"type":"integer","minimum":250,"maximum":30000},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":98304}}),&["command"]),
+            def("write_stdin","Send text (or Ctrl+C as '\\u0003') to an active background terminal session, or pass empty chars to poll newly accumulated output.",
+                json!({"session_id":string,"chars":{"type":"string"},"eof":{"type":"boolean"},"yield_time_ms":{"type":"integer","minimum":250,"maximum":30000},"max_output_bytes":{"type":"integer","minimum":1024,"maximum":98304}}),&["session_id"]),
+            def("kill_process","Terminate a running background terminal session and its entire child process tree.",
+                json!({"session_id":string}),&["session_id"]),
             def("publish_artifact","Publish an immutable snapshot of a workspace file as output. Use a relative path.",
                 json!({"path":string}),&["path"]),
         ]);
@@ -295,11 +334,13 @@ pub(super) fn enable_workspace_selection(definitions: &mut [Definition]) {
             "read_project_instructions"
                 | "list_files"
                 | "read_file"
+                | "view_image"
                 | "grep_files"
                 | "find_files"
                 | "apply_patch"
                 | "write_file"
                 | "run_command"
+                | "exec_command"
                 | "publish_artifact"
         )
     }) {

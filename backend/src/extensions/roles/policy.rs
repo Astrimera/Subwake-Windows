@@ -49,10 +49,14 @@ impl RoleScope {
     }
 
     pub fn allows(&self, name: &str, label: Option<&str>, server_id: Option<&str>) -> bool {
-        if self.read_only && !(self.review_shell && name == "run_command") && !matches!(name,
+        let effective_name = match name {
+            "exec_command" | "write_stdin" | "kill_process" => "run_command",
+            other => other,
+        };
+        if self.read_only && !(self.review_shell && effective_name == "run_command") && !matches!(name,
             "list_models" | "set_model" | "search_projects" | "search_chats" | "read_chat"
             | "read_project_instructions" | "list_files" | "read_file" | "grep_files"
-            | "find_files" | "read_attachment"
+            | "find_files" | "view_image" | "web_fetch" | "update_plan" | "read_attachment"
             | "read_task_artifact" | "read_skill" | "list_tasks" | "task_status"
             | "wait_for_task" | "ask_user" | "report_to_parent" | "delegate_task" | "spawn_agent"
             | "follow_up_task" | "review_task"
@@ -62,6 +66,7 @@ impl RoleScope {
         self.roles.iter().all(|role| {
             let valid = |pattern: &String| {
                 matches_pattern(pattern, name)
+                    || matches_pattern(pattern, effective_name)
                     || label.is_some_and(|label| matches_pattern(pattern, label))
             };
             let allow = role
@@ -114,6 +119,23 @@ fn matches_pattern(pattern: &str, name: &str) -> bool {
         rest = tail;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_shell_covers_interactive_operations_and_leaves_file_writes_disabled() {
+        let mut scope = RoleScope { read_only:true, review_shell:true, full_access:false, roles:vec![] };
+        for name in ["run_command", "exec_command", "write_stdin", "kill_process"] {
+            assert!(scope.allows(name, None, None), "{name}");
+        }
+        assert!(!scope.allows("apply_patch", None, None));
+        scope.review_shell = false;
+        assert!(!scope.allows("exec_command", None, None));
+        assert!(!scope.allows("write_stdin", None, None));
+    }
 }
 
 pub(super) fn normalize(values: Vec<String>, deny: bool, report: &mut Vec<String>) -> Vec<String> {

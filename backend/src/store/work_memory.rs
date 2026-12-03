@@ -170,6 +170,35 @@ pub(super) async fn validate(db: &mut SqliteConnection, draft: &mut MemoryDraft)
     Ok(())
 }
 
+pub(super) async fn sync_fts_upsert(
+    db: &mut SqliteConnection,
+    memory_id: &str,
+    kind: &str,
+    text: &str,
+    source: &str,
+) -> Result<()> {
+    sqlx::query("DELETE FROM work_memories_fts WHERE memory_id=?")
+        .bind(memory_id)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("INSERT INTO work_memories_fts(memory_id,kind,text,source) VALUES(?,?,?,?)")
+        .bind(memory_id)
+        .bind(kind)
+        .bind(text)
+        .bind(source)
+        .execute(&mut *db)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn sync_fts_delete(db: &mut SqliteConnection, memory_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM work_memories_fts WHERE memory_id=?")
+        .bind(memory_id)
+        .execute(&mut *db)
+        .await?;
+    Ok(())
+}
+
 impl Store {
     pub async fn work_memories(&self) -> Result<Vec<WorkMemory>> {
         Ok(
@@ -205,14 +234,15 @@ impl Store {
         validate(&mut tx, &mut draft).await?;
         let memory_id = id();
         let ts = now();
-        let record = sqlx::query_as(
+        let record: WorkMemory = sqlx::query_as(
             "INSERT INTO work_memories(id,request_key,create_hash,kind,text,project_id,responsibility_id,
              source,source_chat_id,source_run_id,expires_at,created_at,updated_at,scope_chat_id)
              VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *"
-        ).bind(&memory_id).bind(request.request_id).bind(hash).bind(draft.kind.name()).bind(draft.text)
-          .bind(draft.project_id).bind(draft.responsibility_id).bind(draft.source).bind(draft.source_chat_id)
+        ).bind(&memory_id).bind(request.request_id).bind(hash).bind(draft.kind.name()).bind(&draft.text)
+          .bind(draft.project_id).bind(draft.responsibility_id).bind(&draft.source).bind(draft.source_chat_id)
           .bind(draft.source_run_id).bind(draft.expires_at).bind(ts).bind(ts).bind(draft.scope_chat_id)
           .fetch_one(&mut *tx).await?;
+        sync_fts_upsert(&mut tx, &record.id, &record.kind, &record.text, &record.source).await?;
         emit(&mut tx, "work.memory_changed", json!({"id":memory_id})).await?;
         self.commit(tx).await?;
         Ok(record)
@@ -247,15 +277,15 @@ impl Store {
                 .ok_or_else(|| Fault::missing("work memory"))?;
         }
         validate(&mut tx, &mut draft).await?;
-        let record = sqlx::query_as(
+        let record: WorkMemory = sqlx::query_as(
             "UPDATE work_memories SET kind=?,text=?,project_id=?,responsibility_id=?,source=?,
              source_chat_id=?,source_run_id=?,expires_at=?,scope_chat_id=?,updated_at=? WHERE id=? RETURNING *",
         )
         .bind(draft.kind.name())
-        .bind(draft.text)
+        .bind(&draft.text)
         .bind(draft.project_id)
         .bind(draft.responsibility_id)
-        .bind(draft.source)
+        .bind(&draft.source)
         .bind(draft.source_chat_id)
         .bind(draft.source_run_id)
         .bind(draft.expires_at)
@@ -265,6 +295,7 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Fault::missing("work memory"))?;
+        sync_fts_upsert(&mut tx, &record.id, &record.kind, &record.text, &record.source).await?;
         emit(&mut tx, "work.memory_changed", json!({"id":key})).await?;
         self.commit(tx).await?;
         Ok(record)
@@ -276,6 +307,7 @@ impl Store {
             .bind(key)
             .execute(&mut *tx)
             .await?;
+        sync_fts_delete(&mut tx, key).await?;
         emit(&mut tx, "work.memory_changed", json!({"id":key})).await?;
         self.commit(tx).await
     }
@@ -299,7 +331,7 @@ impl Store {
         let entries: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT m.id,m.kind,m.text FROM work_memories m
              WHERE (m.expires_at IS NULL OR m.expires_at>?)
-             AND (m.agent_key IS NULL OR ?)
+             AND (m.agent_key IS NULL OR ? OR (m.project_id IS NOT NULL AND m.project_id=? AND m.scope_chat_id IS NULL))
              AND (m.scope_chat_id IS NULL OR m.scope_chat_id=?)
              AND ((m.responsibility_id IS NULL AND (m.project_id IS NULL OR m.project_id=?))
                 OR m.responsibility_id=?)
@@ -309,6 +341,7 @@ impl Store {
         )
         .bind(now())
         .bind(supervise)
+        .bind(&effective_project_id)
         .bind(&chat.id)
         .bind(&effective_project_id)
         .bind(&active_resp_id)

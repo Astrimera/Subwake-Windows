@@ -700,6 +700,49 @@ function formatToolOutputBrief(name: string, output: unknown): string {
     if (name === "mcp_search_tools" && Array.isArray(rec.tools)) {
       return `mcp_search_tools · ${rec.tools.length} tools`;
     }
+    if (name === "tool_search") {
+      const q = typeof rec.query === "string" ? rec.query : "";
+      const ns = typeof rec.matched_namespaces === "number" ? rec.matched_namespaces : 0;
+      return `tool_search "${q}" · ${ns} namespaces`;
+    }
+    if (name === "list_mcp_resources" || name === "list_mcp_resource_templates" || name === "read_mcp_resource") {
+      return `${name} · ok`;
+    }
+    if (name === "request_user_input") {
+      return typeof rec.answer === "string" ? `request_user_input · answered` : `request_user_input`;
+    }
+    if (name === "spawn_agent" || name === "send_input" || name === "resume_agent" || name === "wait_agent" || name === "close_agent") {
+      return `${name} · ok`;
+    }
+    if (name === "exec_command" || name === "write_stdin") {
+      const status = typeof rec.status === "string" ? rec.status : "done";
+      const sid = typeof rec.session_id === "string" ? ` [${rec.session_id}]` : "";
+      if (typeof rec.exit_code === "number") {
+        return `${name}${sid} (exit ${rec.exit_code})`;
+      }
+      if (typeof rec.output === "string") {
+        const exitMatch = rec.output.match(/Process exited with code (-?\d+)/);
+        if (exitMatch) return `${name} (exit ${exitMatch[1]})`;
+        const runMatch = rec.output.match(/Process running with session ID (\d+)/);
+        if (runMatch) return `${name} [session ${runMatch[1]}]`;
+      }
+      return `${name}${sid} · ${status}`;
+    }
+    if (name === "kill_process" && typeof rec.session_id === "string") {
+      return `kill_process · ${rec.session_id}`;
+    }
+    if (name === "view_image" && typeof rec.path === "string") {
+      return `view_image · ${rec.path}`;
+    }
+    if (name === "web_fetch" && typeof rec.url === "string") {
+      const status = typeof rec.status === "number" ? ` (${rec.status})` : "";
+      return `web_fetch${status} · ${rec.url.slice(0, 120)}`;
+    }
+    if (name === "update_plan") {
+      const plan = rec.plan as Record<string, unknown> | undefined;
+      const count = Array.isArray(plan?.items) ? plan.items.length : 0;
+      return `update_plan · ${count} steps`;
+    }
     if (typeof rec.exit_code === "number") {
       return `${name} (exit ${rec.exit_code})`;
     }

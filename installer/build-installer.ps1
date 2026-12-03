@@ -6,10 +6,15 @@ param(
     [string]$UpdateRepository = 'Astrimera/CodeY',
     [string]$UpdatePublicKeyFile,
     [string]$BackendBinary,
-    [string]$FrontendDist
+    [string]$FrontendDist,
+    [string]$QqNodeRoot,
+    [string]$QqSdkRoot
 )
 
 $ErrorActionPreference = 'Stop'
+if ($QqSdkRoot -and -not $QqNodeRoot) {
+    throw 'Pass -QqNodeRoot with -QqSdkRoot to build an installer with the native QQ runtime.'
+}
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if (-not $OutputDir) {
@@ -163,6 +168,12 @@ $stagedBackendDir = Join-Path $stagingRoot 'backend'
 [void](New-Item -ItemType Directory -Path $stagedBackendDir -Force)
 Copy-Item -Path $backendExe -Destination (Join-Path $stagedBackendDir 'subwake-backend.exe') -Force
 Copy-Item -Path $launcherExe -Destination (Join-Path $stagingRoot 'Subwake.exe') -Force
+if ($QqNodeRoot) {
+    Write-Host 'Staging pinned native QQ and Node.js runtime...' -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot 'stage-qq-runtime.ps1') `
+        -Destination (Join-Path $stagedBackendDir 'qq-runtime') `
+        -NodeRoot $QqNodeRoot -SdkRoot $QqSdkRoot
+}
 
 $ownedFiles = Join-Path $buildWork 'installed-files.txt'
 $ownedPaths = @(Get-ChildItem -LiteralPath $stagingRoot -Recurse -Force -File | ForEach-Object {

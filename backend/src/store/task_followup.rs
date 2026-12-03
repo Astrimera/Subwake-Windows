@@ -117,39 +117,50 @@ impl Store {
             .ok_or_else(|| Fault::conflict("task has no active run"))?;
         let run = require_run(&mut tx, current).await?;
         let user_authored = actor.is_none();
-        if actor.is_some()
+        if let Some(actor) = actor
             && run.terminal()
             && task.spec.task_kind == Some(TaskKind::CodeReview)
         {
             let orchestration = crate::orchestration::read_global(&mut tx).await?;
             if orchestration.enabled && orchestration.review_gate.enabled {
-                let completed_rounds: i64 =
-                    sqlx::query_scalar("SELECT COUNT(*) FROM runs WHERE task_id=?")
-                        .bind(task_id)
-                        .fetch_one(&mut *tx)
+                let next_round = super::review_override::next_round(&mut tx, task_id).await?;
+                let completed_rounds = next_round - 1;
+                if next_round > i64::from(orchestration.review_gate.max_rounds) {
+                    if !allow_extra_review_round {
+                        event(
+                            &mut tx,
+                            "task.review_cap_reached",
+                            Some(&task.source_chat_id),
+                            Some(&run.id),
+                            Some(task_id),
+                            json!({
+                                "title": task.spec.title,
+                                "completed_rounds": completed_rounds,
+                                "max_rounds": orchestration.review_gate.max_rounds,
+                            }),
+                        )
                         .await?;
-                let next_round = completed_rounds + 1;
-                if next_round > i64::from(orchestration.review_gate.max_rounds)
-                    && !allow_extra_review_round
-                {
+                        self.commit(tx).await?;
+                        return Err(Fault::conflict(format!(
+                            "code review for task {} reached the cap of {} rounds ({} completed). Request approval for this specific round with allow_extra_review_round=true.",
+                            task.id, orchestration.review_gate.max_rounds, completed_rounds
+                        )));
+                    }
+                    super::review_override::require_grant(
+                        &mut tx, actor, request.request_id.strip_prefix("agent-followup:"), Some(task_id), next_round,
+                    ).await?;
                     event(
                         &mut tx,
-                        "task.review_cap_reached",
+                        "task.review_override",
                         Some(&task.source_chat_id),
                         Some(&run.id),
                         Some(task_id),
                         json!({
-                            "title": task.spec.title,
-                            "completed_rounds": completed_rounds,
-                            "max_rounds": orchestration.review_gate.max_rounds,
+                            "next_round": next_round,
+                            "user_confirmed": true,
                         }),
                     )
                     .await?;
-                    self.commit(tx).await?;
-                    return Err(Fault::conflict(format!(
-                        "code review for task {} reached the cap of {} rounds ({} completed). Do NOT start another review round automatically—call ask_user so the user can decide whether to accept/ship as-is or authorize an extra review round (if approved, retry follow_up_task with allow_extra_review_round=true).",
-                        task.id, orchestration.review_gate.max_rounds, completed_rounds
-                    )));
                 }
                 task.spec.review_round = Some(next_round.clamp(1, 20) as u8);
                 sqlx::query("UPDATE tasks SET spec=?,updated_at=? WHERE id=?")

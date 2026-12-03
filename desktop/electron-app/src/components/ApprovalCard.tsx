@@ -290,6 +290,11 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
 
       {isV1 && v1Perm ? (
         <div className="cy-approval-body">
+          {v1Detail?.review_override && (
+            <p className="cy-approval-reason">
+              {t("approval.extraReview", { round: v1Detail.review_override.round })}
+            </p>
+          )}
           {v1Perm.summary || v1Perm.action ? (
             <p className="cy-approval-reason">
               {v1Perm.summary || v1Perm.action}

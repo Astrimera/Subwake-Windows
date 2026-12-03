@@ -1,5 +1,6 @@
 mod blobs;
 mod context;
+pub mod diff;
 mod guard;
 pub(crate) use guard::Directory;
 pub mod patch;
@@ -9,14 +10,23 @@ pub mod search;
 mod svg;
 pub(crate) mod tree;
 pub mod workspace;
+pub(crate) mod worktree;
 
 pub use blobs::{File, Upload};
+pub(crate) use blobs::raster_media;
 pub(crate) use svg::SAVE_REQUEST_LIMIT;
 
 use crate::error::{Fault, Result};
 use crate::store::Store;
 use serde_json::Value;
 use std::path::PathBuf;
+
+// The last hash check and rename must be serialized across all in-process
+// workspace writers, including isolated shell write-back and patch rollback.
+pub(crate) fn workspace_write_guard() -> std::sync::MutexGuard<'static, ()> {
+    static WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    WRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 impl Store {
     async fn svg_source(&self, file: &File) -> Result<(PathBuf, PathBuf)> {
@@ -25,6 +35,11 @@ impl Store {
             .as_ref()
             .filter(|_| file.run_id.is_none())
         {
+            // Legacy fork metadata without a stored registration must not open a live project file.
+            let registration = self.blob_path(&file.id).join(&file.name);
+            if !std::fs::symlink_metadata(registration).is_ok_and(|m| m.is_file()) {
+                return Err(Fault::conflict("workspace attachment registration is unavailable"));
+            }
             let chat = self.chat(&file.chat_id).await?;
             let root = self.workspace(&chat).await?;
             let path = paths::existing(&root, path)?;

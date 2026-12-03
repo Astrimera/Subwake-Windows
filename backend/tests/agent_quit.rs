@@ -9,6 +9,49 @@ use support::{Answer, Backend, Server, array, call, chat_sse, id, last_chat_tool
 use tokio::sync::Notify;
 
 #[tokio::test]
+async fn revoking_shell_stops_an_active_run_command() -> Result<()> {
+    let command = if cfg!(windows) {
+        "Set-Content -LiteralPath 'ready' 'yes'; Start-Sleep -Seconds 40"
+    } else {
+        "printf yes > ready; sleep 40"
+    };
+    let model = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| async move {
+            if let Some((_, out)) = last_chat_tool(&body) {
+                return chat_sse(Answer::Text(if out["ok"] == false
+                    && out["error"].as_str().is_some_and(|s| s.contains("cancelled")) {
+                    "Command cancellation confirmed"
+                } else { "Unexpected command result" }));
+            }
+            chat_sse(call("hold", "run_command", json!({"command":command})))
+        }),
+    )).await?;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    tokio::fs::create_dir(&root).await?;
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("excluded")).await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    let model_id = backend.add_model(&model.url, "revocation", "chat_completions").await?;
+    backend.patch("/permissions", json!({"shell":"allow","write":"allow"})).await?;
+    let project = backend.post("/projects", json!({"title":"Revocation","root":root})).await?;
+    let chat = backend.post("/chats", json!({"project_id":id(&project),"mode":"quick",
+        "settings":{"model_id":model_id,"agent_mode":"subwake","sandbox_mode":"host"}})).await?;
+    let run = backend.post(&format!("/chats/{}/runs", id(&chat)), json!({
+        "request_id":"revoke-shell","input":{"text":"Run the fixture"}
+    })).await?;
+    let marker = root.join("ready");
+    tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        while !marker.is_file() { tokio::time::sleep(std::time::Duration::from_millis(25)).await; }
+    }).await?;
+    backend.patch("/permissions", json!({"shell":"deny"})).await?;
+    backend.poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "succeeded").await?;
+    let messages = backend.get(&format!("/chats/{}/messages", id(&chat))).await?;
+    assert!(messages.to_string().contains("Command cancellation confirmed"), "{messages}");
+    backend.stop().await
+}
+
+#[tokio::test]
 async fn update_waits_for_running_agents_and_keeps_their_results() -> Result<()> {
     let release = Arc::new(Notify::new());
     let gate = release.clone();

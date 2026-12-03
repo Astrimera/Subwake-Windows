@@ -62,11 +62,39 @@ pub async fn capture(store: &Store, run: &Run, mut output: Value) -> Result<Valu
             object.insert("artifact_files".into(), json!(artifacts));
         }
         if let Some(result) = object.get_mut("result") {
+            neutralize_mcp_text(result);
             let text = result.to_string();
             if text.len() > 96 * 1024 {
                 *result = json!({"truncated":true,"preview":&text[..text.floor_char_boundary(32 * 1024)]});
             }
         }
+        object.insert("untrusted_source".into(), json!("mcp"));
     }
     Ok(output)
+}
+
+/// Neutralize spoofed system/fence tags inside external MCP text outputs so
+/// untrusted tool responses cannot break out of prompt boundaries.
+fn neutralize_mcp_text(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if s.contains("</untrusted_external_data") || s.contains("</system_context_update") {
+                let cleaned = crate::untrusted::neutralize_fence(s)
+                    .replace("</system_context_update", "<\\/system_context_update")
+                    .replace("</SYSTEM_CONTEXT_UPDATE", "<\\/SYSTEM_CONTEXT_UPDATE");
+                *s = cleaned;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                neutralize_mcp_text(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                neutralize_mcp_text(v);
+            }
+        }
+        _ => {}
+    }
 }

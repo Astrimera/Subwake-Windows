@@ -981,6 +981,9 @@ fn fallback_chatgpt_models(base_url: &str) -> Vec<ModelSpec> {
             output_price: Some(0.0),
             api_key_env: None,
             stream: true,
+            verbosity: None,
+            truncation_bytes: None,
+            auto_compact_tokens: None,
         })
         .collect()
 }
@@ -1111,6 +1114,19 @@ fn parse_chatgpt_models_catalog(body: &Value, base_url: &str) -> Vec<ModelSpec> 
             output_price: Some(0.0),
             api_key_env: None,
             stream: true,
+            verbosity: item
+                .get("default_verbosity")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            truncation_bytes: item
+                .get("truncation_policy")
+                .and_then(|v| v.get("limit"))
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            auto_compact_tokens: item
+                .get("auto_compact_token_limit")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
         };
         if spec.validate().is_ok() {
             specs.push(spec);

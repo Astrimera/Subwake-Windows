@@ -1,6 +1,7 @@
 mod review_sandbox;
 mod acp;
 mod agents;
+pub(crate) mod codex_mode;
 mod computer;
 mod coordinator_profile;
 mod engine;
@@ -17,6 +18,7 @@ mod process;
 mod provider;
 mod qq_bridge;
 mod store;
+mod terminal_sessions;
 mod tools;
 mod types;
 mod untrusted;

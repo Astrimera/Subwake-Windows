@@ -1,11 +1,13 @@
 use super::Body;
 use crate::engine::Service;
 use crate::error::Result;
-use crate::store::{ChatChange, ChatFilter, ChatMode, NewChat, Submission};
+use crate::store::{
+    ChatChange, ChatFilter, ChatMode, ForkRequest, NewChat, RewindRequest, Submission,
+};
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    routing::get,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,6 +22,10 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/chats/{id}/inputs", get(inputs))
         .route("/chats/{id}/runs", get(runs).post(submit))
         .route("/chats/{id}/summary", get(summary).post(refresh_summary))
+        .route("/chats/{id}/checkpoints", get(checkpoints))
+        .route("/chats/{id}/rewind", post(rewind))
+        .route("/chats/{id}/fork", post(fork))
+        .route("/chats/{id}/plan", get(chat_plan))
 }
 
 #[derive(Deserialize)]
@@ -167,6 +173,37 @@ async fn submit(
 
 async fn summary(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
     Ok(Json(json!(s.prompt_summary(&id).await?)))
+}
+
+async fn checkpoints(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(json!({"checkpoints": s.store.chat_checkpoints(&id).await?})))
+}
+
+async fn rewind(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(body): Body<RewindRequest>,
+) -> Result<Json<Value>> {
+    let result = {
+        let _guard = s.writes.lock().await;
+        s.store.rewind_chat(&id, body).await?
+    };
+    s.world_state.reset_chat(&id).await;
+    s.codex.reset_chat(&id).await;
+    Ok(Json(result))
+}
+
+async fn fork(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(body): Body<ForkRequest>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(s.store.fork_chat(&id, body).await?)))
+}
+
+async fn chat_plan(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    s.store.chat(&id).await?;
+    Ok(Json(json!({"plan": s.store.chat_plan(&id).await?})))
 }
 
 async fn refresh_summary(

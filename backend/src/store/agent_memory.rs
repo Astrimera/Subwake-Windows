@@ -51,8 +51,9 @@ impl Store {
         let chat = self.chat(&run.chat_id).await?;
         let tier = Tier::of(&chat);
         let full_access = self.global_permissions().await?.full_access;
-        if !tier.supervises() && !full_access {
-            return Err(Fault::invalid("long-term memory is for Subwake supervisors"));
+        let is_recall = matches!(action, Action::Recall { .. });
+        if !tier.supervises() && !full_access && !is_recall {
+            return Err(Fault::invalid("writing long-term memory is for Subwake supervisors"));
         }
         match action {
             Action::Recall {
@@ -148,8 +149,9 @@ impl Store {
                      RETURNING *",
                 ).bind(&memory_id).bind(format!("agent-memory:{memory_id}")).bind("")
                     .bind(kind.name()).bind(draft.text.trim()).bind(draft.project_id).bind(draft.scope_chat_id)
-                    .bind(key).bind(draft.source).bind(draft.source_chat_id).bind(draft.source_run_id)
+                    .bind(key).bind(&draft.source).bind(draft.source_chat_id).bind(draft.source_run_id)
                     .bind(time).bind(time).fetch_one(&mut *tx).await?;
+                super::work_memory::sync_fts_upsert(&mut tx, &record.id, &record.kind, &record.text, &record.source).await?;
                 emit(&mut tx, "work.memory_changed", json!({"id":record.id})).await?;
                 self.commit(tx).await?;
                 Ok(json!({"ok":true,"memory":record}))
@@ -166,6 +168,7 @@ impl Store {
                 if changed == 0 {
                     return Err(Fault::missing("memory in this conversation's scope"));
                 }
+                super::work_memory::sync_fts_delete(&mut tx, &id).await?;
                 emit(&mut tx, "work.memory_changed", json!({"id":id})).await?;
                 self.commit(tx).await?;
                 Ok(json!({"ok":true,"id":id}))
@@ -180,6 +183,19 @@ impl Store {
         project_id: Option<&str>,
         limit: Option<u32>,
     ) -> Result<Vec<WorkMemory>> {
+        let trimmed_query = query.map(str::trim).filter(|text| !text.is_empty());
+        if let Some(q) = trimmed_query {
+            nonempty(q, 300, "memory search")?;
+            // Try FTS5 BM25 ranked recall first for clean word queries.
+            if let Some(fts_expr) = build_fts5_query(q)
+                && let Ok(rows) = self
+                    .recall_memory_fts(chat, &fts_expr, project_id, limit)
+                    .await
+                && !rows.is_empty()
+            {
+                return Ok(rows);
+            }
+        }
         let mut sql = QueryBuilder::<Sqlite>::new(
             "SELECT m.* FROM work_memories m WHERE (m.expires_at IS NULL OR m.expires_at>",
         );
@@ -200,8 +216,7 @@ impl Store {
                 .push(")) OR m.responsibility_id IN (SELECT id FROM responsibilities WHERE chat_id=")
                 .push_bind(&chat.id).push("))");
         }
-        if let Some(query) = query.map(str::trim).filter(|text| !text.is_empty()) {
-            nonempty(query, 300, "memory search")?;
+        if let Some(query) = trimmed_query {
             for word in query.split_whitespace().take(6) {
                 sql.push(" AND instr(lower(m.text || ' ' || COALESCE(m.agent_key,'')),lower(")
                     .push_bind(word)
@@ -215,5 +230,64 @@ impl Store {
             sql.push(" LIMIT ").push_bind(limit);
         }
         Ok(sql.build_query_as().fetch_all(&self.pool).await?)
+    }
+
+    async fn recall_memory_fts(
+        &self,
+        chat: &Chat,
+        fts_expr: &str,
+        project_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<WorkMemory>> {
+        let mut sql = QueryBuilder::<Sqlite>::new(
+            "SELECT m.* FROM work_memories_fts f JOIN work_memories m ON m.id=f.memory_id WHERE f.work_memories_fts MATCH ",
+        );
+        sql.push_bind(fts_expr)
+            .push(" AND (m.expires_at IS NULL OR m.expires_at>")
+            .push_bind(now())
+            .push(")");
+        if Tier::of(chat) == Tier::Coordinator || self.global_permissions().await?.full_access {
+            if let Some(project_id) = project_id {
+                sql.push(" AND m.project_id=").push_bind(project_id);
+            }
+        } else {
+            if project_id.is_some() && project_id != chat.project_id.as_deref() {
+                return Err(Fault::invalid(
+                    "memory project is outside this conversation's scope",
+                ));
+            }
+            sql.push(" AND (m.scope_chat_id IS NULL OR m.scope_chat_id=")
+                .push_bind(&chat.id)
+                .push(") AND ((m.responsibility_id IS NULL AND (m.project_id IS NULL OR m.project_id=")
+                .push_bind(&chat.project_id)
+                .push(")) OR m.responsibility_id IN (SELECT id FROM responsibilities WHERE chat_id=")
+                .push_bind(&chat.id)
+                .push("))");
+        }
+        sql.push(" ORDER BY bm25(work_memories_fts) ASC, (m.scope_chat_id=")
+            .push_bind(&chat.id)
+            .push(") DESC, m.updated_at DESC");
+        if let Some(limit) = limit {
+            sql.push(" LIMIT ").push_bind(limit);
+        }
+        Ok(sql.build_query_as().fetch_all(&self.pool).await?)
+    }
+}
+
+fn build_fts5_query(raw: &str) -> Option<String> {
+    let mut terms = Vec::new();
+    for token in raw.split_whitespace().take(6) {
+        let clean: String = token
+            .chars()
+            .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if clean.len() >= 2 && clean.is_ascii() {
+            terms.push(format!("\"{clean}\"*"));
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" AND "))
     }
 }

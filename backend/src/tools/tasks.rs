@@ -86,6 +86,7 @@ pub async fn follow_up(store: &Store, actor: &Run, call_id: &str, args: &Value) 
         model_id: args["model_id"].as_str().map(str::to_owned),
         effort: args["effort"].as_str().map(str::to_owned),
         max_steps: None,
+        step_budget: None,
     };
     let adjusted = use_default_effort(
         store,

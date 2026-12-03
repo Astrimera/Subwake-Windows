@@ -123,11 +123,56 @@ fn parse(response: &Value, items: &[Value], binding: &str) -> Result<Reply> {
     for item in items {
         match item["type"].as_str() {
             Some("function_call") => {
+                let name = required(item, "name")?;
+                let name = match item["namespace"].as_str() {
+                    Some(namespace) if namespace.starts_with("mcp__") => format!("{namespace}.{name}"),
+                    _ => name,
+                };
                 reply.calls.push(Call {
                     id: required(item, "call_id")?,
-                    name: required(item, "name")?,
+                    name,
                     arguments: required(item, "arguments")?,
                 });
+                provider_output.push(item.clone());
+            }
+            Some("custom_tool_call") => {
+                // Freeform/grammar tool call (e.g. Codex freeform `apply_patch`).
+                let name = required(item, "name")?;
+                let raw_input = item["input"].as_str().unwrap_or_default();
+                let args = if name == "apply_patch" {
+                    json!({"patch": raw_input}).to_string()
+                } else {
+                    json!({"input": raw_input}).to_string()
+                };
+                reply.calls.push(Call {
+                    id: required(item, "call_id")?,
+                    name,
+                    arguments: args,
+                });
+                provider_output.push(item.clone());
+            }
+            Some("tool_search_call") => {
+                // Codex client-side deferred tool search call.
+                let args = if let Some(s) = item["arguments"].as_str() {
+                    s.to_owned()
+                } else if item.get("arguments").is_some_and(|v| !v.is_null()) {
+                    item["arguments"].to_string()
+                } else {
+                    json!({
+                        "query": item["query"].as_str().unwrap_or_default(),
+                        "limit": item["limit"],
+                    })
+                    .to_string()
+                };
+                reply.calls.push(Call {
+                    id: required(item, "call_id")?,
+                    name: "tool_search".into(),
+                    arguments: args,
+                });
+                provider_output.push(item.clone());
+            }
+            Some("compaction") if item["encrypted_content"].is_string() => {
+                // Remote Compaction V2 opaque encrypted state item.
                 provider_output.push(item.clone());
             }
             Some("message") if item["role"] == "assistant" => {

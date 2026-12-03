@@ -30,6 +30,7 @@ export function AgentArchitectureSettingsSection() {
   }, [reload]);
 
   const options = [
+    { value: "codex", label: t("settings.architecture.codex") },
     { value: "ledger", label: t("settings.architecture.ledger") },
     { value: "checkpoint", label: t("settings.architecture.checkpoint") },
     { value: "rolling_history", label: t("settings.architecture.rolling") },
@@ -43,11 +44,13 @@ export function AgentArchitectureSettingsSection() {
     ))
   );
   const hintKey =
-    draft?.architecture === "ledger"
-      ? "settings.architecture.ledgerHint"
-      : draft?.architecture === "checkpoint"
-        ? "settings.architecture.checkpointHint"
-        : "settings.architecture.rollingHint";
+    draft?.architecture === "codex"
+      ? "settings.architecture.codexHint"
+      : draft?.architecture === "ledger"
+        ? "settings.architecture.ledgerHint"
+        : draft?.architecture === "checkpoint"
+          ? "settings.architecture.checkpointHint"
+          : "settings.architecture.rollingHint";
   const maxRetained = Math.floor((draft?.compact_after_tokens ?? 0) / 2);
 
   const edit = (patch: Partial<V1AgentArchitectureSettings>) => {

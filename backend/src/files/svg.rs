@@ -3,7 +3,9 @@ use anyhow::{Context, Result, ensure};
 use quick_xml::{Reader, events::Event};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::fs::{self, Permissions};
+use std::fs::Permissions;
+#[cfg(test)]
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -163,6 +165,7 @@ pub fn read(
 }
 
 pub fn save(root: &Path, source: &Path, expected: &str, text: &str) -> Result<Value> {
+    let _guard = super::workspace_write_guard();
     // Serialize the edited document only after checking the exact version seen by the editor.
     let path = resolve(source)?;
     let directory = Directory::pin(
@@ -177,9 +180,7 @@ pub fn save(root: &Path, source: &Path, expected: &str, text: &str) -> Result<Va
     }
     ensure!(!current.permissions.readonly(), "SVG 文件是只读的");
     // Read permissions alone are insufficient when a directory permits replacement.
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&target)
+    super::workspace::check_writable(&target)
         .context("SVG 文件不可写")?;
     ensure!(
         text.len() <= FILE_LIMIT,

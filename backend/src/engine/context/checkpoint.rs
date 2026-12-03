@@ -111,7 +111,12 @@ impl Service {
         let version = saved.as_ref().map(|summary| summary.updated_at);
         let checkpoint = saved.unwrap_or_else(|| Summary::empty(&chat.id, KIND));
         let bpt = bytes_per_token(&chat.id, &selected.model.id);
-        let limits = Limits::new(budget, settings, bpt);
+        let mut effective_settings = settings;
+        if let Some(model_cap) = selected.model.spec.auto_compact_tokens {
+            effective_settings.compact_after_tokens =
+                effective_settings.compact_after_tokens.min(model_cap);
+        }
+        let limits = Limits::new(budget, effective_settings, bpt);
         let window = self.checkpoint_window(&checkpoint, budget).await?;
         let active_note = checkpoint_note(&checkpoint, limits.note);
         let Some(before) = window.compaction_boundary(limits, active_note.len()) else {
@@ -147,6 +152,20 @@ impl Service {
             .saturating_sub(previous.len() + 512)
             .min(MAX_SOURCE_BYTES);
         let text = transcript::render(older, source_budget, false)?;
+        let workdir = if chat.project_id.is_some() {
+            Some(self.store.workspace(chat).await?)
+        } else {
+            None
+        };
+        let _ = self
+            .store
+            .run_hooks(
+                crate::extensions::hooks::HookEvent::PreCompact,
+                None,
+                workdir.as_deref(),
+                serde_json::json!({"chat_id": chat.id, "through_seq": through}),
+            )
+            .await;
         let result = self
             .summarize_checkpoint(previous, text, limits.note, selected)
             .await;
@@ -177,6 +196,16 @@ impl Service {
             return window.into_history(&checkpoint, limits);
         };
         if stored.through_seq != checkpoint.through_seq {
+            self.world_state.reset_chat(&chat.id).await;
+            let _ = self
+                .store
+                .run_hooks(
+                    crate::extensions::hooks::HookEvent::PostCompact,
+                    None,
+                    workdir.as_deref(),
+                    serde_json::json!({"chat_id": chat.id, "through_seq": stored.through_seq}),
+                )
+                .await;
             return self
                 .checkpoint_window(&stored, budget)
                 .await?

@@ -1318,11 +1318,23 @@ export interface V1ChatSettings {
   task_intensity?: TaskIntensity | null;
   model_intensity?: ModelIntensity | null;
   task_precision?: TaskPrecision | null;
+  agent_mode?: "default" | "subwake" | "codex" | null;
+  sandbox_mode?: string | null;
+  collaboration_mode?: "default" | "plan" | null;
+  web_search_enabled?: boolean;
   permissions: V1Permissions;
   permission_ceiling?: V1Permissions;
   skills: string[];
   mcp_servers: string[];
   plugins: string[];
+}
+
+export interface V1ProjectHooks {
+  revision: string;
+  approved: boolean;
+  has_grant: boolean;
+  files: Record<string, string>;
+  rules: { event: string; matcher?: string; command: string; enabled: boolean; timeout_seconds: number }[];
 }
 
 export interface V1Project {
@@ -1606,6 +1618,7 @@ export interface V1TaskDetail {
 }
 
 export interface V1ApprovalDetail {
+  review_override?: { task_id?: string; round: number };
   kind: "permission" | "question" | string;
   mode?: "ask" | "notice" | "fyi" | string;
   title?: string;
@@ -1885,7 +1898,7 @@ export interface V1ModelCapabilities {
 }
 
 export interface V1AgentArchitectureSettings {
-  architecture: "checkpoint" | "rolling_history" | "ledger";
+  architecture: "checkpoint" | "rolling_history" | "ledger" | "codex";
   compact_after_tokens: number;
   retain_recent_tokens: number;
 }

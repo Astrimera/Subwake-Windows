@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::SqliteConnection;
 
+mod trusted;
+#[cfg(windows)]
+pub(crate) use trusted::readonly_search_dirs;
+
 const PREFERENCE_KEY: &str = "execpolicy";
 const MAX_RULES: usize = 256;
 
@@ -114,7 +118,7 @@ impl ExecPolicySettings {
         // Match user-configured prefix rules (longest matching prefix wins; Deny > Ask > Allow).
         let mut best_match: Option<(usize, RuleDecision)> = None;
         for rule in &self.rules {
-            if prefix_matches(&rule.prefix, &tokens) {
+            if prefix_matches(rule, &tokens) {
                 let len = rule.prefix.len();
                 let replace = match best_match {
                     None => true,
@@ -145,12 +149,56 @@ impl ExecPolicySettings {
             && !compound
             && !destructive
             && is_builtin_readonly(&tokens)
+            && trusted::available(&tokens[0])
         {
             return Decision::Allow;
         }
 
         coarse
     }
+
+    pub(crate) fn automatically_readonly(&self, command: &str) -> bool {
+        self.auto_allow_readonly && readonly_tokens(command).is_some_and(|tokens| trusted::available(&tokens[0]))
+    }
+
+    pub(crate) fn readonly_candidate(&self, command: &str) -> bool {
+        self.auto_allow_readonly && readonly_tokens(command).is_some()
+    }
+
+    /// Evaluate ONLY explicit `Deny` rules, used even in `full_access` mode so
+    /// administrator/user denylists can never be bypassed.
+    pub fn is_explicitly_denied(&self, command: &str) -> bool {
+        let Some(tokens) = tokenize_command(command) else {
+            return false;
+        };
+        if tokens.is_empty() {
+            return false;
+        }
+        self.rules.iter().any(|rule| {
+            rule.decision == RuleDecision::Deny && prefix_matches(rule, &tokens)
+        })
+    }
+}
+
+fn readonly_tokens(command: &str) -> Option<Vec<String>> {
+    if has_shell_metacharacters(command) {
+        return None;
+    }
+    let tokens = tokenize_command(command)?;
+    (!is_destructive(&tokens) && is_builtin_readonly(&tokens)).then_some(tokens)
+}
+
+pub(crate) fn prepare_shell<'a>(
+    command: &'a str, mode: &crate::codex_mode::config::CodexSandboxMode, approved: bool,
+) -> Result<std::borrow::Cow<'a, str>> {
+    use crate::codex_mode::config::CodexSandboxMode;
+    if *mode == CodexSandboxMode::ReadOnly && !approved
+        && let Some(tokens) = readonly_tokens(command)
+    {
+        return trusted::bind(&tokens).map(std::borrow::Cow::Owned).ok_or_else(||
+            Fault::invalid("no trusted installation for this read-only command; request approval using the executable's absolute path"));
+    }
+    Ok(std::borrow::Cow::Borrowed(command))
 }
 
 fn priority(decision: RuleDecision) -> u8 {
@@ -161,9 +209,49 @@ fn priority(decision: RuleDecision) -> u8 {
     }
 }
 
+/// Interpreters and generic wrappers that must NEVER be auto-approved as a
+/// bare 1-token prefix (e.g. `python foo.py` must not allow arbitrary `python -c ...`).
+fn is_unbounded_interpreter(exe: &str) -> bool {
+    matches!(
+        exe,
+        "python"
+            | "python3"
+            | "py"
+            | "node"
+            | "deno"
+            | "bun"
+            | "ruby"
+            | "perl"
+            | "php"
+            | "lua"
+            | "bash"
+            | "sh"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "env"
+            | "xargs"
+            | "find"
+            | "awk"
+            | "gawk"
+            | "sed"
+            | "curl"
+            | "wget"
+            | "iwr"
+            | "irm"
+            | "invoke-webrequest"
+            | "invoke-restmethod"
+            | "eval"
+            | "exec"
+    )
+}
+
 /// Derive a safe 1-or-2 token prefix from a simple shell command when the user
 /// chooses "remember prefix" on an approval card. Returns `None` for compound
-/// shell chains or destructive commands.
+/// shell chains, destructive commands, or bare script interpreters.
 pub fn derive_remember_prefix(command: &str) -> Option<Vec<String>> {
     if has_shell_metacharacters(command) {
         return None;
@@ -172,8 +260,8 @@ pub fn derive_remember_prefix(command: &str) -> Option<Vec<String>> {
     if tokens.is_empty() || is_destructive(&tokens) {
         return None;
     }
-    let exe = normalize_exe(&tokens[0]);
-    if exe.is_empty() {
+    let exe = plain_program(&tokens[0])?;
+    if exe.is_empty() || is_unbounded_interpreter(&exe) {
         return None;
     }
     let has_subcommand = matches!(
@@ -184,7 +272,6 @@ pub fn derive_remember_prefix(command: &str) -> Option<Vec<String>> {
             | "npx"
             | "pnpm"
             | "yarn"
-            | "bun"
             | "docker"
             | "kubectl"
             | "gh"
@@ -202,6 +289,8 @@ pub fn derive_remember_prefix(command: &str) -> Option<Vec<String>> {
     );
     if has_subcommand && tokens.len() >= 2 && !tokens[1].starts_with('-') && tokens[1].len() <= 48 {
         Some(vec![exe, tokens[1].clone()])
+    } else if has_subcommand {
+        None
     } else {
         Some(vec![exe])
     }
@@ -222,11 +311,28 @@ fn normalize_exe(raw: &str) -> String {
     lower
 }
 
-fn prefix_matches(prefix: &[String], tokens: &[String]) -> bool {
+fn plain_program(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let name = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
+fn prefix_matches(rule: &CommandRule, tokens: &[String]) -> bool {
+    let prefix = &rule.prefix;
     if prefix.is_empty() || tokens.len() < prefix.len() {
         return false;
     }
-    if normalize_exe(&prefix[0]) != normalize_exe(&tokens[0]) {
+    let program_matches = match rule.decision {
+        RuleDecision::Allow => match plain_program(&prefix[0]) {
+            Some(program) => plain_program(&tokens[0]).as_ref() == Some(&program),
+            None => std::path::Path::new(&prefix[0]).is_absolute() && prefix[0] == tokens[0],
+        },
+        _ => normalize_exe(&prefix[0]) == normalize_exe(&tokens[0]),
+    };
+    if !program_matches {
         return false;
     }
     prefix[1..]
@@ -243,7 +349,7 @@ fn has_shell_metacharacters(command: &str) -> bool {
     let mut i = 0;
     while i < chars.len() {
         let ch = chars[i];
-        if ch == '\n' || ch == '\r' {
+        if ch.is_control() || matches!(ch, '$' | '`' | '{' | '}' | '(' | ')' | '%' | '!' | '#') {
             return true;
         }
         if ch == '\'' && !in_double {
@@ -256,13 +362,8 @@ fn has_shell_metacharacters(command: &str) -> bool {
             i += 1;
             continue;
         }
-        if !in_single {
-            if ch == '`' || (ch == '$' && chars.get(i + 1) == Some(&'(')) {
-                return true;
-            }
-            if !in_double && matches!(ch, ';' | '|' | '&' | '>' | '<') {
-                return true;
-            }
+        if !in_single && !in_double && matches!(ch, ';' | '|' | '&' | '>' | '<') {
+            return true;
         }
         i += 1;
     }
@@ -322,16 +423,29 @@ fn is_destructive(tokens: &[String]) -> bool {
     let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
     match exe.as_str() {
         "rm" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" => true,
+        "mv" | "move" | "move-item" | "mi" | "cp" | "copy" | "copy-item" | "set-content"
+        | "sc" | "add-content" | "out-file" => true,
+        "curl" | "wget" | "iwr" | "irm" | "invoke-webrequest" | "invoke-restmethod" => true,
+        "powershell" | "pwsh" | "cmd" | "bash" | "sh" | "zsh" => true,
+        "chmod" | "chown" | "icacls" | "takeown" | "reg" | "net" | "taskkill" | "stop-process" => {
+            true
+        }
         "shutdown" | "reboot" | "format" | "format-volume" | "mkfs" | "diskpart" | "dd" => true,
         "git" => {
             let sub = lower.get(1).map(String::as_str).unwrap_or("");
             match sub {
-                "reset" => lower.iter().any(|t| t == "--hard"),
+                "reset" => lower.iter().any(|t| t == "--hard" || t == "--merge"),
                 "push" => lower
                     .iter()
                     .any(|t| t == "-f" || t == "--force" || t == "--force-with-lease"),
                 "clean" => lower.iter().any(|t| t.contains('f')),
-                "branch" => lower.iter().any(|t| t == "-d" || t == "-D" || t == "--delete"),
+                "checkout" | "restore" | "rebase" | "merge" => true,
+                "stash" => lower
+                    .get(2)
+                    .is_some_and(|t| matches!(t.as_str(), "drop" | "clear")),
+                "branch" => lower
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "-d" | "-f" | "--delete" | "--force")),
                 _ => false,
             }
         }
@@ -339,32 +453,190 @@ fn is_destructive(tokens: &[String]) -> bool {
     }
 }
 
+/// Return true if any token references an external path (`..`, absolute path,
+/// UNC path, drive prefix, or home expansion `~`) so read-only auto-allow stays
+/// confined to the workspace root.
+fn has_external_path_arg(tokens: &[String]) -> bool {
+    for raw in tokens.iter().skip(1) {
+        let arg = raw.trim();
+        if arg.is_empty() {
+            continue;
+        }
+        // Check value portion of `--flag=value` as well as bare positional args.
+        let candidate = if let Some((_, val)) = arg.split_once('=') {
+            val
+        } else if arg.starts_with('-') {
+            continue;
+        } else {
+            arg
+        };
+        if candidate.contains(':') || candidate.starts_with('/')
+            || candidate.starts_with('\\')
+            || candidate.starts_with('~')
+            || candidate.contains("..")
+        {
+            return true;
+        }
+        let bytes = candidate.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return true;
+        }
+    }
+    false
+}
+
+fn readonly_options(exe: &str, args: &[String]) -> bool {
+    // Match known read/display flags. Unknown options often select plugins,
+    // preprocessors, output paths, or shell-specific providers.
+    let safe: &[&str] = match exe {
+        "git" => &[
+            "--",
+            "--no-pager",
+            "--stat",
+            "--short",
+            "--porcelain",
+            "--branch",
+            "--oneline",
+            "--name-only",
+            "--name-status",
+            "--show-toplevel",
+            "--show-current",
+            "--list",
+            "--all",
+            "--remotes",
+            "--no-color",
+            "--contains",
+            "--merged",
+            "--no-merged",
+            "--cached",
+            "--staged",
+            "--abbrev-ref",
+            "-a",
+            "-r",
+            "-v",
+            "-vv",
+            "-b",
+            "-s",
+            "-n",
+        ],
+        "rg" | "grep" | "findstr" | "select-string" => &[
+            "--",
+            "-n",
+            "-i",
+            "-r",
+            "-l",
+            "-h",
+            "-w",
+            "-s",
+            "-e",
+            "-f",
+            "-g",
+            "--files",
+            "--hidden",
+            "--line-number",
+            "--ignore-case",
+            "--fixed-strings",
+            "--glob",
+            "--count",
+            "--files-with-matches",
+            "--no-heading",
+            "--no-filename",
+            "-pattern",
+            "-path",
+            "-literalpath",
+            "-simplematch",
+        ],
+        "ls" | "dir" | "get-childitem" => &[
+            "--",
+            "-a",
+            "-l",
+            "-la",
+            "-al",
+            "-h",
+            "-lh",
+            "-name",
+            "-file",
+            "-directory",
+            "-recurse",
+            "-force",
+            "-path",
+            "-literalpath",
+        ],
+        "cat" | "head" | "tail" | "wc" => &[
+            "--",
+            "-n",
+            "-c",
+            "-w",
+            "-l",
+            "-m",
+            "-raw",
+            "-path",
+            "-literalpath",
+        ],
+        "cargo" | "rustc" | "node" | "npm" | "python" | "python3" | "py" => &["--version", "-v"],
+        _ => &[],
+    };
+    args.iter().all(|arg| {
+        !arg.starts_with('-')
+            || safe.contains(&arg.as_str())
+            || (matches!(exe, "git" | "head" | "tail")
+                && arg
+                    .strip_prefix('-')
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+    })
+}
+
 fn is_builtin_readonly(tokens: &[String]) -> bool {
     let Some(first) = tokens.first() else {
         return false;
     };
-    let exe = normalize_exe(first);
+    let Some(exe) = plain_program(first) else { return false; };
     let lower: Vec<String> = tokens.iter().map(|t| t.to_ascii_lowercase()).collect();
+    if has_external_path_arg(tokens) || !readonly_options(&exe, &lower[1..]) {
+        return false;
+    }
     match exe.as_str() {
         "git" => {
+            // Reject `-C <dir>`, `-c <cfg>`, `--git-dir`, `--work-tree`, `--output`, `--ext-diff`.
+            if tokens.iter().skip(1).any(|t| {
+                let tl = t.to_ascii_lowercase();
+                t == "-C"
+                    || tl == "-c"
+                    || tl.starts_with("--git-dir")
+                    || tl.starts_with("--work-tree")
+                    || tl.starts_with("--output")
+                    || tl == "--ext-diff"
+                    || tl == "--textconv"
+            }) {
+                return false;
+            }
             let mut idx = 1;
-            // Allow read-only `-C <dir>` or `--no-pager` before subcommand.
-            while idx < lower.len() {
-                if lower[idx] == "-c" && idx + 1 < lower.len() && tokens[idx] == "-C" {
-                    idx += 2;
-                } else if lower[idx] == "--no-pager" {
-                    idx += 1;
-                } else {
-                    break;
-                }
+            while idx < lower.len() && lower[idx] == "--no-pager" {
+                idx += 1;
             }
             let sub = lower.get(idx).map(String::as_str).unwrap_or("");
             match sub {
                 "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "grep"
                 | "describe" | "blame" => true,
-                "branch" => !lower[idx + 1..]
-                    .iter()
-                    .any(|t| matches!(t.as_str(), "-d" | "-m" | "-c" | "--delete" | "--move" | "--copy")),
+                "branch" => {
+                    // Only allow pure listing flags (`-a`, `-r`, `-v`, `-vv`, `--list`, `--show-current`, `--all`, `--remotes`).
+                    lower[idx + 1..].iter().all(|t| {
+                        matches!(
+                            t.as_str(),
+                            "-a" | "-r"
+                                | "-v"
+                                | "-vv"
+                                | "--list"
+                                | "--show-current"
+                                | "--all"
+                                | "--remotes"
+                                | "--no-color"
+                                | "--contains"
+                                | "--merged"
+                                | "--no-merged"
+                        )
+                    })
+                }
                 _ => false,
             }
         }
@@ -443,8 +715,17 @@ impl Store {
     pub async fn save_execpolicy(&self, settings: ExecPolicySettings) -> Result<ExecPolicySettings> {
         settings.validate()?;
         let mut tx = self.write().await?;
+        let previous = read_in(&mut tx).await?;
+        let changed = previous.auto_allow_readonly != settings.auto_allow_readonly
+            || previous.rules.len() != settings.rules.len()
+            || previous.rules.iter().zip(&settings.rules).any(|(old, new)| {
+                old.prefix != new.prefix || old.decision != new.decision
+            });
         save_in(&mut tx, &settings).await?;
         self.commit(tx).await?;
+        if changed {
+            self.terminal_grants.revoke(None);
+        }
         Ok(settings)
     }
 }
@@ -471,13 +752,54 @@ mod tests {
             ],
         };
 
-        // Built-in read-only upgrades Ask -> Allow
-        assert_eq!(policy.evaluate("git status", Decision::Ask), Decision::Allow);
+        // Built-in read-only upgrades Ask -> Allow inside workspace
+        let installed = |name| if trusted::available(name) { Decision::Allow } else { Decision::Ask };
+        assert_eq!(policy.evaluate("pwd", Decision::Ask), Decision::Allow);
+        assert_eq!(policy.evaluate("git status", Decision::Ask), installed("git"));
+        assert_eq!(
+            policy.evaluate("git --no-pager diff --stat", Decision::Ask),
+            installed("git")
+        );
+        assert!(readonly_tokens("rg TODO src").is_some());
+        assert_eq!(policy.evaluate("rg TODO src", Decision::Ask), installed("rg"));
+
+        // Path escapes and write/mutation flags are NEVER auto-allowed
         assert_eq!(
             policy.evaluate("git -C f:/codey diff --stat", Decision::Ask),
-            Decision::Allow
+            Decision::Ask
         );
-        assert_eq!(policy.evaluate("rg TODO src", Decision::Ask), Decision::Allow);
+        assert_eq!(
+            policy.evaluate("cat /etc/passwd", Decision::Ask),
+            Decision::Ask
+        );
+        assert_eq!(
+            policy.evaluate("cat ../secret.env", Decision::Ask),
+            Decision::Ask
+        );
+        assert_eq!(
+            policy.evaluate("git diff --output=pwn.txt", Decision::Ask),
+            Decision::Ask
+        );
+        assert_eq!(
+            policy.evaluate("git branch -f main HEAD~1", Decision::Ask),
+            Decision::Ask
+        );
+        assert_eq!(
+            policy.evaluate("git branch new-branch", Decision::Ask),
+            Decision::Ask
+        );
+        assert_eq!(
+            policy.evaluate("git branch --list", Decision::Ask),
+            installed("git")
+        );
+
+        for disguised in ["./git status", r".\git.cmd status", "git.ps1 status", "./cargo test", "cargo.bat test"] {
+            assert_eq!(policy.evaluate(disguised, Decision::Ask), Decision::Ask);
+            assert!(derive_remember_prefix(disguised).is_none());
+        }
+        // Explicit deny check works independently of full_access
+        assert!(policy.is_explicitly_denied("git push origin main"));
+        assert!(!policy.is_explicitly_denied("git status"));
 
         // Non-readonly command like echo still requires Ask
         assert_eq!(policy.evaluate("echo test", Decision::Ask), Decision::Ask);
@@ -520,5 +842,9 @@ mod tests {
         assert_eq!(derive_remember_prefix("cargo test && echo ok"), None);
         assert_eq!(derive_remember_prefix("rm -rf build"), None);
         assert_eq!(derive_remember_prefix("git reset --hard HEAD"), None);
+        assert_eq!(derive_remember_prefix("python foo.py"), None);
+        assert_eq!(derive_remember_prefix("node script.js"), None);
+        assert_eq!(derive_remember_prefix("powershell -c dir"), None);
+        assert_eq!(derive_remember_prefix("curl https://example.com"), None);
     }
 }

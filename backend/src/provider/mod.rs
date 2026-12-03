@@ -28,7 +28,22 @@ use std::future::Future;
 use std::time::Duration;
 
 const MODEL_TIME_LIMIT: Duration = Duration::from_secs(420);
-const MODEL_MAX_ATTEMPTS: u32 = 3;
+const MODEL_MAX_ATTEMPTS: u32 = 5;
+
+fn retry_backoff(attempt: u32, retry_after_ms: Option<i64>) -> Duration {
+    let base_ms: u64 = if let Some(ms) = retry_after_ms.filter(|&m| m > 0) {
+        (ms as u64).min(15_000)
+    } else {
+        (450u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(5))).min(15_000)
+    };
+    // Deterministic-free ±10% jitter using nanosecond clock entropy to prevent thundering herds.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64;
+    let jitter_pct = 90 + (nanos % 21); // [90..110]%
+    Duration::from_millis((base_ms * jitter_pct) / 100)
+}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Definition {
@@ -119,11 +134,91 @@ where
     .await
 }
 
+pub fn model_binding(selected: &RegistryReply) -> Result<String> {
+    let endpoint = selected.model.spec.endpoint()?;
+    let wire = selected.model.spec.wire;
+    Ok(digest(
+        format!(
+            "{}\0{}\0{}\0{}\0{}",
+            selected.model.id,
+            selected.model.key_epoch,
+            endpoint,
+            wire.path(),
+            selected.model.spec.model
+        )
+        .as_bytes(),
+    ))
+}
+
+/// Stream a pre-assembled wire JSON request (used by Codex native mode so its
+/// exact `ResponsesApiRequest` payload reuses Subwake's WebSocket, HTTP SSE,
+/// ChatGPT sticky routing, quota tracking, 401 refresh, 429 failover, and retries).
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_raw_stream<F, Fut, R, RFut>(
+    client: &reqwest::Client,
+    store: Option<&Store>,
+    selected: &RegistryReply,
+    cache_key: Option<&str>,
+    turn_id: Option<&str>,
+    request: Value,
+    text: F,
+    reasoning: R,
+) -> Result<Reply>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+    R: FnMut(String) -> RFut,
+    RFut: Future<Output = Result<()>>,
+{
+    let empty_files = HashMap::new();
+    let prompt = Prompt {
+        effort: None,
+        service_tier: None,
+        cache_key,
+        turn_id,
+        instructions: "",
+        history: &[],
+        files: &empty_files,
+        tools: &[],
+    };
+    execute_stream_request(client, store, selected, &prompt, request, text, reasoning).await
+}
+
 pub async fn generate_stream<F, Fut, R, RFut>(
     client: &reqwest::Client,
     store: Option<&Store>,
     selected: &RegistryReply,
     prompt: Prompt<'_>,
+    text: F,
+    reasoning: R,
+) -> Result<Reply>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+    R: FnMut(String) -> RFut,
+    RFut: Future<Output = Result<()>>,
+{
+    let binding = model_binding(selected)?;
+    let request = requests::request(
+        selected,
+        &binding,
+        prompt.effort,
+        prompt.service_tier,
+        prompt.cache_key,
+        prompt.instructions,
+        prompt.history,
+        prompt.files,
+        prompt.tools,
+    );
+    execute_stream_request(client, store, selected, &prompt, request, text, reasoning).await
+}
+
+async fn execute_stream_request<F, Fut, R, RFut>(
+    client: &reqwest::Client,
+    store: Option<&Store>,
+    selected: &RegistryReply,
+    prompt: &Prompt<'_>,
+    request: Value,
     mut text: F,
     mut reasoning: R,
 ) -> Result<Reply>
@@ -136,28 +231,7 @@ where
     let endpoint = selected.model.spec.endpoint()?;
     let wire = selected.model.spec.wire;
     let is_chatgpt = selected.is_chatgpt();
-    let binding = digest(
-        format!(
-            "{}\0{}\0{}\0{}\0{}",
-            selected.model.id,
-            selected.model.key_epoch,
-            endpoint,
-            wire.path(),
-            selected.model.spec.model
-        )
-        .as_bytes(),
-    );
-    let request = requests::request(
-        selected,
-        &binding,
-        prompt.effort,
-        prompt.service_tier,
-        prompt.cache_key,
-        prompt.instructions,
-        prompt.history,
-        prompt.files,
-        prompt.tools,
-    );
+    let binding = model_binding(selected)?;
     if let Some(key) = prompt.cache_key.filter(|k| !k.is_empty()) {
         observe_request_prefix(&format!("{binding}:{key}"), key, &request);
     }
@@ -178,7 +252,7 @@ where
                     selected,
                     ws_access,
                     &binding,
-                    &prompt,
+                    prompt,
                     &request,
                     &mut text,
                     &mut reasoning,
@@ -339,8 +413,9 @@ where
             if attempt == MODEL_MAX_ATTEMPTS {
                 return Err(failure);
             }
-            tracing::warn!(attempt, reason = %failure, "retrying model request");
-            tokio::time::sleep(Duration::from_millis(450 * (1 << (attempt - 1)))).await;
+            let wait = retry_backoff(attempt, failure.retry_after_ms());
+            tracing::warn!(attempt, wait_ms = wait.as_millis() as u64, reason = %failure, "retrying model request");
+            tokio::time::sleep(wait).await;
         }
     })
     .await
@@ -502,7 +577,13 @@ where
 }
 
 fn validate_reply(reply: &Reply) -> Result<()> {
-    if reply.text.is_empty() && reply.calls.is_empty() {
+    let has_compaction = reply.provider_items.iter().any(|p| {
+        p["items"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|it| matches!(it["type"].as_str(), Some("compaction" | "context_compaction")))
+        })
+    });
+    if reply.text.is_empty() && reply.calls.is_empty() && !has_compaction {
         return Err(Fault::upstream("model returned no text or tool calls"));
     }
     if reply.text.len() > 1024 * 1024
@@ -517,7 +598,7 @@ fn validate_reply(reply: &Reply) -> Result<()> {
             || call.id.len() > 256
             || !keys.insert(&call.id)
             || call.name.is_empty()
-            || call.name.len() > 64
+            || call.name.len() > 128
             || call.arguments.len() > 256 * 1024
         {
             return Err(Fault::upstream(

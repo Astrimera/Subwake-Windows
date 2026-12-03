@@ -243,7 +243,9 @@ pub(super) fn start(
     work: &Path,
     scratch: &Path,
     system: &Path,
+    writable: bool,
     encoded: &str,
+    stdin: std::fs::File,
 ) -> Result<Child> {
     let raw = unsafe { CreateJobObjectW(null(), null()) };
     if raw.is_null() {
@@ -251,7 +253,8 @@ pub(super) fn start(
     }
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    limits.BasicLimitInformation.ActiveProcessLimit = 64;
     if unsafe {
         SetInformationJobObject(
             raw,
@@ -263,8 +266,6 @@ pub(super) fn start(
     {
         return Err(win_error("job limits"));
     }
-    let (stdin, stdin_w) = io::pipe().map_err(Fault::internal)?;
-    drop(stdin_w);
     let (stdout, out_w) = io::pipe().map_err(Fault::internal)?;
     let (stderr, err_w) = io::pipe().map_err(Fault::internal)?;
     let handles = [
@@ -308,21 +309,38 @@ pub(super) fn start(
     let windir = system
         .parent()
         .ok_or_else(|| Fault::invalid("invalid Windows system directory"))?;
+    let mut path_parts = crate::store::execpolicy::readonly_search_dirs();
+    if writable && let Some(host_path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&host_path) {
+            let lower = dir.to_string_lossy().to_ascii_lowercase();
+            let safe_toolchain = lower.contains("\\git\\")
+                || lower.contains("\\nodejs")
+                || lower.contains("\\.cargo\\bin")
+                || lower.contains("\\.rustup\\")
+                || lower.contains("\\python")
+                || lower.contains("\\dotnet");
+            if safe_toolchain && dir.is_dir() && !path_parts.contains(&dir) {
+                path_parts.push(dir);
+            }
+        }
+    }
+    let safe_path = std::env::join_paths(&path_parts)
+        .unwrap_or_else(|_| system.as_os_str().to_os_string());
     let mut env = Vec::new();
     for (name, value) in [
-        ("APPDATA", scratch),
-        ("HOME", scratch),
-        ("LOCALAPPDATA", scratch),
-        ("PATH", system),
-        ("SystemDrive", windir.ancestors().last().unwrap_or(windir)),
-        ("SystemRoot", windir),
-        ("TEMP", scratch),
-        ("TMP", scratch),
-        ("USERPROFILE", scratch),
-        ("windir", windir),
+        ("APPDATA", scratch.as_os_str()),
+        ("HOME", scratch.as_os_str()),
+        ("LOCALAPPDATA", scratch.as_os_str()),
+        ("PATH", safe_path.as_os_str()),
+        ("SystemDrive", windir.ancestors().last().unwrap_or(windir).as_os_str()),
+        ("SystemRoot", windir.as_os_str()),
+        ("TEMP", scratch.as_os_str()),
+        ("TMP", scratch.as_os_str()),
+        ("USERPROFILE", scratch.as_os_str()),
+        ("windir", windir.as_os_str()),
     ] {
         env.extend(format!("{name}=").encode_utf16());
-        env.extend(value.as_os_str().encode_wide());
+        env.extend(value.encode_wide());
         env.push(0);
     }
     env.push(0);
@@ -363,21 +381,39 @@ pub(super) fn start(
     })
 }
 
-pub(super) fn wait(process: OwnedHandle, seconds: u64) -> Result<u32> {
+pub(super) fn stop_tree(job: OwnedHandle) -> Result<()> {
+    let raw = job.as_raw_handle();
+    if unsafe { TerminateJobObject(raw, 1) } == 0 { return Err(win_error("stopping sandbox")); }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        if unsafe { QueryInformationJobObject(raw, JobObjectBasicAccountingInformation,
+            (&mut accounting as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+            size_of_val(&accounting) as u32, null_mut()) } == 0 {
+            return Err(win_error("verifying sandbox shutdown"));
+        }
+        if accounting.ActiveProcesses == 0 { return Ok(()); }
+        if std::time::Instant::now() >= deadline { return Err(Fault::invalid("sandbox shutdown could not be verified")); }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+pub(super) fn wait(process: OwnedHandle, timeout: Option<std::time::Duration>) -> Result<Option<u32>> {
     let status = unsafe {
         WaitForSingleObject(
             process.as_raw_handle(),
-            (seconds.clamp(1, 600) * 1000) as u32,
+            timeout.map_or(INFINITE, |value| value.as_millis().min(u128::from(INFINITE - 1)) as u32),
         )
     };
+    if status == WAIT_TIMEOUT {
+        return Ok(None);
+    }
     if status != WAIT_OBJECT_0 {
-        return Err(Fault::invalid(
-            "read-only process did not finish before its deadline",
-        ));
+        return Err(win_error("wait for exit"));
     }
     let mut exit = 0;
     if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut exit) } == 0 {
         return Err(win_error("exit code"));
     }
-    Ok(exit)
+    Ok(Some(exit))
 }

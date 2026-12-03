@@ -43,19 +43,21 @@ impl Store {
         remember_prefix: bool,
     ) -> Result<Run> {
         let mut tx = self.write().await?;
+        let requested: Option<String> = if allow && remember_prefix {
+            sqlx::query_scalar("SELECT detail FROM approvals WHERE id=? AND state='pending' AND json_extract(detail,'$.frozen_arguments')=1")
+                .bind(approval).fetch_optional(&mut *tx).await?
+        } else {
+            None
+        };
         let run = Self::decide_in(&mut tx, approval, allow).await?;
-        if allow && remember_prefix {
-            let detail: Option<String> =
-                sqlx::query_scalar("SELECT detail FROM approvals WHERE id=?")
-                    .bind(approval)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-            if let Some(raw) = detail
-                && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-                && parsed["tool"] == "run_command"
-                && let Some(command) = parsed["arguments"]["command"].as_str()
+        if let Some(raw) = requested {
+            let card: Value = serde_json::from_str(&raw)?;
+            if matches!(card["tool"].as_str(), Some("run_command" | "exec_command"))
+                && let Some(field @ ("cmd" | "command")) = card["shell_argument"].as_str()
+                && let Some(command) = card["arguments"][field].as_str()
             {
-                let _ = super::execpolicy::remember_prefix_in(&mut tx, command).await?;
+                // Derive what may be remembered from the command the user reviewed.
+                super::execpolicy::remember_prefix_in(&mut tx, command).await?;
             }
         }
         self.commit(tx).await?;
@@ -117,7 +119,8 @@ impl Store {
         .await?
         .ok_or_else(|| Fault::missing("question"))?;
         let run = require_run(db, &run_id).await?;
-        if serde_json::from_str::<Value>(&detail)?["kind"] != "question" {
+        let detail_json: Value = serde_json::from_str(&detail)?;
+        if detail_json["kind"] != "question" {
             return Err(Fault::invalid("the request needs a permission decision"));
         }
         if old_answer.as_deref() == Some(answer) {
@@ -132,12 +135,40 @@ impl Store {
             .bind(approval)
             .execute(&mut *db)
             .await?;
+        let recorded = if let Some(qids) = detail_json["codex_question_ids"].as_array()
+            && !qids.is_empty()
+        {
+            let mut answers_map = serde_json::Map::new();
+            let parsed_answer = serde_json::from_str::<Value>(answer).ok();
+            for qid in qids.iter().filter_map(Value::as_str) {
+                let vals = parsed_answer
+                    .as_ref()
+                    .and_then(|v| v.as_object())
+                    .and_then(|obj| obj.get(qid))
+                    .and_then(|v| {
+                        v.as_str().map(|s| vec![s.to_owned()]).or_else(|| {
+                            v.as_array().map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                        })
+                    })
+                    .unwrap_or_else(|| vec![answer.to_owned()]);
+                answers_map.insert(qid.to_owned(), json!({"answers": vals}));
+            }
+            let codex_text = json!({"answers": answers_map}).to_string();
+            json!({"ok":true,"answer":answer,"__codex_text":codex_text})
+        } else {
+            json!({"ok":true,"answer":answer})
+        };
         record_output(
             db,
             &run,
             &call_id,
             &serde_json::from_str(&call_json)?,
-            &json!({"ok":true,"answer":answer}),
+            &recorded,
         )
         .await?;
         run_event(
@@ -150,6 +181,104 @@ impl Store {
         change_state(db, &run, "queued", None).await?;
         require_run(db, &run_id).await
     }
+}
+
+/// A manual grant belongs to one project, workspace and effective policy.
+pub(super) async fn approval_scope(
+    db: &mut SqliteConnection,
+    run: &Run,
+    project: Option<&str>,
+    arguments: &Value,
+    policy: Value,
+) -> Result<String> {
+    let target_project = arguments["project_id"].as_str().or(project);
+    let root: Option<(String, bool)> =
+        sqlx::query_as("SELECT root,workspace_trusted FROM projects WHERE id=?")
+            .bind(target_project)
+            .fetch_optional(&mut *db)
+            .await?;
+    let worktree: Option<(String, String)> = sqlx::query_as("SELECT w.worktree_path,w.state FROM task_worktrees w JOIN tasks t ON w.task_id=t.id WHERE t.target_chat_id=? ORDER BY w.created_at DESC,w.task_id DESC LIMIT 1")
+        .bind(&run.chat_id).fetch_optional(&mut *db).await?;
+    let global: Option<i64> = sqlx::query_scalar(
+        "SELECT json_extract(value,'$.revision') FROM preferences WHERE key='global_permissions'",
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok(crate::types::digest(&serde_json::to_vec(&(
+        project,
+        target_project,
+        root,
+        worktree,
+        global,
+        policy,
+    ))?))
+}
+
+pub(super) async fn grant_matches(
+    db: &mut SqliteConnection,
+    run: &Run,
+    call: &PendingCall,
+    arguments: &Value,
+    scope: &str,
+) -> Result<bool> {
+    if !call.approved
+        || serde_json::from_str::<Value>(&call.call.arguments)
+            .ok()
+            .as_ref()
+            != Some(arguments)
+    {
+        return Ok(false);
+    }
+    let record: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT c.call,c.protected_arguments FROM calls c JOIN approvals a ON a.run_id=c.run_id AND a.call_id=c.id
+         WHERE c.run_id=? AND c.id=? AND c.state='pending' AND c.approved=1
+           AND a.rowid=(SELECT MAX(last.rowid) FROM approvals last WHERE last.run_id=c.run_id AND last.call_id=c.id)
+           AND json_extract(a.detail,'$.hook_policy_revision') IS (SELECT value FROM preferences WHERE key='lifecycle_hooks_revision')
+           AND a.state='approved' AND json_extract(a.detail,'$.approval_scope')=?
+           AND json_extract(a.detail,'$.frozen_arguments')=1 AND json_extract(a.detail,'$.source')='user'
+         ORDER BY a.rowid DESC LIMIT 1")
+        .bind(&run.id).bind(&call.id).bind(scope).fetch_optional(&mut *db).await?;
+    let Some((raw, protected)) = record else {
+        return Ok(false);
+    };
+    let saved: Call = serde_json::from_str(&raw)?;
+    if saved.name != call.call.name || saved.id != call.call.id {
+        return Ok(false);
+    }
+    let raw = match protected {
+        Some(bytes) => crate::provider::secret::unprotect(&bytes)?,
+        None => saved.arguments,
+    };
+    Ok(serde_json::from_str::<Value>(&raw)? == *arguments)
+}
+
+/// Persist the exact effective arguments in the same transaction as the card.
+pub(super) async fn permission_request(
+    db: &mut SqliteConnection,
+    run: &Run,
+    call: &PendingCall,
+    mut detail: Value,
+    arguments: &Value,
+    scope: &str,
+) -> Result<String> {
+    let mut effective = call.call.clone();
+    effective.arguments = serde_json::to_string(arguments)?;
+    let (public, protected) = super::secret_history::pending_call(&effective)?;
+    sqlx::query("UPDATE calls SET call=?,protected_arguments=?,approved=0 WHERE id=? AND run_id=? AND state='pending'")
+        .bind(serde_json::to_string(&public)?)
+        .bind(protected)
+        .bind(&call.id)
+        .bind(&run.id)
+        .execute(&mut *db)
+        .await?;
+    let hooks: Option<String> =
+        sqlx::query_scalar("SELECT value FROM preferences WHERE key='lifecycle_hooks_revision'")
+            .fetch_optional(&mut *db)
+            .await?;
+    detail["hook_policy_revision"] = json!(hooks);
+    detail["frozen_arguments"] = json!(true);
+    detail["approval_scope"] = json!(scope);
+    record_request(db, run, call, detail).await
 }
 
 pub(super) async fn record_request(

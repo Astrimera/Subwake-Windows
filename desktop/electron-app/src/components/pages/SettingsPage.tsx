@@ -118,6 +118,7 @@ import {
 import { ChatgptSubscriptionCard } from "../ChatgptSubscriptionCard";
 import { CustomSelect, type CustomSelectOption } from "../CustomSelect";
 import { PermissionMatrix } from "../PermissionMatrix";
+import { ProjectHookPermission } from "./ProjectHookPermission";
 import { AgentArchitectureSettingsSection } from "./AgentArchitectureSettingsSection";
 import { IntensitySettingsSection } from "./IntensitySettingsSection";
 import { OrchestrationSettingsSection } from "./OrchestrationSettingsSection";
@@ -6337,6 +6338,9 @@ export function SettingsPage({
                     >
                       {item.path}
                     </span>
+                    {item.v1Id && hasV1Feature(effectiveV1Caps, "project_hook_permissions") && (
+                      <ProjectHookPermission key={item.v1Id} projectId={item.v1Id} />
+                    )}
                   </div>
                 </div>
 

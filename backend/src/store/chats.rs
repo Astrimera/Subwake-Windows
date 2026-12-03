@@ -145,6 +145,7 @@ impl Store {
     pub async fn change_chat(&self, id: &str, change: ChatChange) -> Result<Chat> {
         let mut tx = self.write().await?;
         let mut chat = require_chat(&mut tx, id).await?;
+        let previous_settings = chat.settings.clone();
         if let Some(title) = change.title {
             nonempty(&title, 256, "chat title")?;
             chat.title = title;
@@ -172,6 +173,19 @@ impl Store {
             .bind(chat.archived).bind(chat.read_seq).bind(chat.updated_at).bind(id).execute(&mut *tx).await?;
         super::events::event(&mut tx, "chat.updated", Some(id), None, None, json!({})).await?;
         self.commit(tx).await?;
+        let settings = &chat.settings;
+        let ceiling = |s: &ChatSettings| s.permission_ceiling.as_ref().map(|p| (p.shell, p.write));
+        if previous_settings.role_id != settings.role_id
+            || previous_settings.collaboration_mode != settings.collaboration_mode
+            || ceiling(&previous_settings) != ceiling(settings)
+            || previous_settings.permissions.shell != settings.permissions.shell
+            || previous_settings.permissions.write != settings.permissions.write {
+            // Task and chat ancestors contribute to a worker's effective policy.
+            self.terminal_grants.revoke(None);
+        } else if previous_settings.sandbox_mode != settings.sandbox_mode
+            || previous_settings.agent_mode != settings.agent_mode {
+            self.terminal_grants.revoke(Some(id));
+        }
         Ok(chat)
     }
 

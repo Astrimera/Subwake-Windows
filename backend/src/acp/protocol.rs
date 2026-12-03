@@ -63,6 +63,18 @@ pub(super) async fn rpc_call(
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    rpc_call_streaming(store, None, writer, reader, req_id, method, params).await
+}
+
+pub(super) async fn rpc_call_streaming(
+    store: Option<&crate::store::Store>,
+    run: Option<&crate::types::Run>,
+    writer: &mut (impl AsyncWrite + Unpin),
+    reader: &mut (impl AsyncBufRead + Unpin),
+    req_id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
     write_frame(
         writer,
         json!({"jsonrpc":"2.0","id":req_id,"method":method,"params":params}),
@@ -129,6 +141,25 @@ pub(super) async fn rpc_call(
                                 ));
                             }
                             text.push_str(chunk);
+                            if let (Some(st), Some(r)) = (store, run) {
+                                st.emit_ephemeral(
+                                    r,
+                                    "model.delta",
+                                    json!({"step": r.steps + 1, "text": chunk}),
+                                );
+                            }
+                        } else if update["sessionUpdate"] == "agent_thought_chunk"
+                            && update["content"]["type"] == "text"
+                            && let Some(chunk) = update["content"]["text"].as_str()
+                            && !chunk.is_empty()
+                        {
+                            if let (Some(st), Some(r)) = (store, run) {
+                                st.emit_ephemeral(
+                                    r,
+                                    "model.reasoning",
+                                    json!({"step": r.steps + 1, "text": chunk}),
+                                );
+                            }
                         }
                     }
                     continue;

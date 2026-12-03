@@ -6,7 +6,7 @@ use axum::{
 use serde_json::json;
 use std::fmt;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Fault {
     status: StatusCode,
     transient_transport: bool,

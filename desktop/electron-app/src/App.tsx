@@ -1310,8 +1310,14 @@ export function App() {
         lastSeqRef.current = ev.seq;
       }
 
-      // Track recent timeline events (skip high-frequency model.delta)
-      if (ev.kind !== "model.delta") {
+      // Track recent timeline events (skip high-frequency ephemeral streaming chunks)
+      const isEphemeral =
+        (ev as unknown as { ephemeral?: boolean }).ephemeral === true ||
+        ev.kind === "model.delta" ||
+        ev.kind === "model.reasoning" ||
+        ev.kind === "turn.diff" ||
+        ev.kind === "model.preempted";
+      if (!isEphemeral) {
         setRecentEvents((prev) => [
           ...prev.slice(-119),
           {

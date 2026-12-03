@@ -168,7 +168,15 @@ impl Store {
             json!({"call_id":call_id,"action":action}),
         )
         .await?;
-        change_state(&mut tx, &run, "queued", None).await?;
+        let remaining_uncertain: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM calls WHERE run_id=? AND state='uncertain'",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if remaining_uncertain == 0 {
+            change_state(&mut tx, &run, "queued", None).await?;
+        }
         self.commit(tx).await?;
         self.run(id).await
     }

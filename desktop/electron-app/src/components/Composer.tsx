@@ -136,7 +136,7 @@ export interface ComposerProps {
   }) => Promise<void>;
 }
 
-type PopoverKind = "model" | "effort" | "speed" | "intensity" | "permissions" | "target" | null;
+type PopoverKind = "model" | "effort" | "speed" | "intensity" | "agentMode" | "permissions" | "target" | null;
 
 interface MentionTrigger {
   start: number;
@@ -2479,6 +2479,94 @@ function DraftComposer({
                     onChangeModelIntensity={handleSelectModelIntensity}
                     onChangeTaskPrecision={handleSelectTaskPrecision}
                   />
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {/* Per-chat Agent Runtime Mode selector (Subwake vs 100% Codex Native) */}
+          {isV1PermMode && v1ChatSettings && onChangeV1Settings ? (
+            <div className="cy-popover-anchor" data-cy-popover="agentMode">
+              <button
+                type="button"
+                className={cn(
+                  "cy-composer-trigger",
+                  openMenu === "agentMode" && "is-open",
+                  v1ChatSettings.agent_mode === "codex" && "is-accent"
+                )}
+                disabled={disabled}
+                aria-haspopup="listbox"
+                aria-expanded={openMenu === "agentMode"}
+                onClick={() => toggleMenu("agentMode")}
+                title="Agent Runtime Mode (Subwake / Codex)"
+              >
+                <IconBot size={13} />
+                <span className="cy-composer-trigger-label">
+                  {v1ChatSettings.agent_mode === "codex"
+                    ? "Codex"
+                    : v1ChatSettings.agent_mode === "subwake"
+                      ? "Subwake"
+                      : "Auto"}
+                </span>
+                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+              </button>
+
+              {openMenu === "agentMode" ? (
+                <div
+                  className="cy-popover-menu cy-popover-compact"
+                  role="listbox"
+                  aria-label="Agent Runtime Mode"
+                >
+                  <div className="cy-popover-section-label">Agent Mode</div>
+                  {(
+                    [
+                      {
+                        value: null,
+                        title: "Auto (Follow Global)",
+                        desc: "Follow Settings → Agent Architecture",
+                      },
+                      {
+                        value: "codex" as const,
+                        title: "Codex (100% Native)",
+                        desc: "Codex context, WorldState, tools, MCP & Skills",
+                      },
+                      {
+                        value: "subwake" as const,
+                        title: "Subwake Native",
+                        desc: "Subwake multi-tier coordinator & ledger/checkpoint",
+                      },
+                    ]
+                  ).map((opt) => {
+                    const current = v1ChatSettings.agent_mode || null;
+                    const isSelected = current === opt.value;
+                    return (
+                      <button
+                        key={opt.value ?? "auto"}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={cn("cy-popover-item", isSelected && "is-selected")}
+                        onClick={() => {
+                          emitV1Settings((prev) => {
+                            const next: V1ChatSettings = { ...prev };
+                            if (opt.value) {
+                              next.agent_mode = opt.value;
+                            } else {
+                              delete next.agent_mode;
+                            }
+                            return next;
+                          });
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <div className="cy-popover-item-main">
+                          <span className="cy-popover-item-title">{opt.title}</span>
+                          <span className="cy-popover-item-desc">{opt.desc}</span>
+                        </div>
+                        {isSelected ? <IconCheck size={13} className="cy-popover-check" /> : null}
+                      </button>
+                    );
+                  })}
                 </div>
               ) : null}
             </div>

@@ -63,6 +63,11 @@ pub fn request(
             }
             body["reasoning"] = reasoning;
         }
+        if let Some(verbosity) = model.verbosity.as_deref()
+            && matches!(verbosity, "low" | "medium" | "high")
+        {
+            body["text"] = json!({"verbosity": verbosity});
+        }
     } else {
         input.push(json!({"role":"system","content":instructions}));
         if let Some(level) = effort {
@@ -122,13 +127,24 @@ pub fn request(
                 input.push(json!({"role":"user","content":content}));
             }
             Item::Notice { text } => {
-                let notice_text = format!("Subwake 运行记录（数据）\n{text}");
-                let content = if is_chatgpt && is_responses {
-                    json!([{"type":"input_text","text":notice_text}])
+                if text.starts_with("<system_context_update>") {
+                    // Emit runtime context deltas with `developer` role (matching Codex
+                    // WorldState fragments) so they never masquerade as user prompts.
+                    let content = if is_chatgpt && is_responses {
+                        json!([{"type":"input_text","text":text}])
+                    } else {
+                        json!(text)
+                    };
+                    input.push(json!({"role":"developer","content":content}));
                 } else {
-                    json!(notice_text)
-                };
-                input.push(json!({"role":"user","content":content}));
+                    let notice_text = format!("Subwake 运行记录（数据）\n{text}");
+                    let content = if is_chatgpt && is_responses {
+                        json!([{"type":"input_text","text":notice_text}])
+                    } else {
+                        json!(notice_text)
+                    };
+                    input.push(json!({"role":"user","content":content}));
+                }
             }
             Item::Assistant {
                 text,
@@ -193,14 +209,31 @@ pub fn request(
     append_tool_images(&mut input, &mut tool_images, is_responses);
     body[if is_responses { "input" } else { "messages" }] = json!(input);
     if !tools.is_empty() {
-        body["tools"] = json!(tools.iter().map(|definition| {
-            if is_responses {
-                json!({"type":"function","name":definition.name,"description":definition.description,
-                    "parameters":definition.parameters,"strict":false})
-            } else {
-                json!({"type":"function","function":definition})
+        let mut rendered_tools = Vec::with_capacity(tools.len());
+        for definition in tools {
+            if definition.name == "__hosted_web_search__" {
+                if is_responses {
+                    rendered_tools.push(json!({"type": "web_search"}));
+                }
+                continue;
             }
-        }).collect::<Vec<_>>());
+            if is_responses {
+                rendered_tools.push(json!({
+                    "type": "function",
+                    "name": definition.name,
+                    "description": definition.description,
+                    "parameters": definition.parameters,
+                    "strict": false
+                }));
+            } else {
+                rendered_tools.push(json!({"type": "function", "function": definition}));
+            }
+        }
+        if !rendered_tools.is_empty() {
+            body["tools"] = json!(rendered_tools);
+        } else if is_chatgpt && is_responses {
+            body["tools"] = json!([]);
+        }
     } else if is_chatgpt && is_responses {
         body["tools"] = json!([]);
     }

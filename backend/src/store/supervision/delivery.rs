@@ -211,6 +211,7 @@ async fn wake(db: &mut SqliteConnection, task: &Task, record: Pending) -> Result
         model_id: None,
         effort: None,
         max_steps: None,
+        step_budget: None,
     };
     let run = match insert_report_submission(db, &chat, scope, submission).await {
         Ok(run) => run,

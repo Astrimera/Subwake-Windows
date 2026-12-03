@@ -124,7 +124,7 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
         .build()?;
     let mut deltas = Vec::new();
     let result = tokio::time::timeout(
-        Duration::from_secs(6),
+        Duration::from_secs(15),
         generate(
             &client,
             &selected,
@@ -186,7 +186,7 @@ async fn does_not_replay_partial_text_or_retry_invalid_stream_data() -> anyhow::
 #[tokio::test]
 async fn exhausts_the_retry_budget_for_a_silent_model_stream() -> anyhow::Result<()> {
     let observation = probe(FirstResponse::AlwaysSilentSse).await?;
-    assert_eq!(observation.attempts, 3);
+    assert_eq!(observation.attempts, super::MODEL_MAX_ATTEMPTS as usize);
     let Err(error) = observation.result else {
         panic!("silent model stream unexpectedly completed");
     };

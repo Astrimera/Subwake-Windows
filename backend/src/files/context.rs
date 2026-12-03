@@ -61,7 +61,7 @@ impl Store {
         }
         Ok(result)
     }
-    async fn shared_task_artifact(&self, chat: &str, item: &Item, file: &File) -> Result<bool> {
+    pub(crate) async fn shared_task_artifact(&self, chat: &str, item: &Item, file: &File) -> Result<bool> {
         let Item::Tool { name, output, .. } = item else {
             return Ok(false);
         };

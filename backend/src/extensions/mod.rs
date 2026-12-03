@@ -1,5 +1,6 @@
 mod catalog;
-mod http_endpoint;
+pub(crate) mod hooks;
+pub(crate) mod http_endpoint;
 mod import;
 mod mcp;
 mod mcp_http;
@@ -12,7 +13,7 @@ mod stdio;
 mod snapshot;
 mod ownership;
 
-pub use catalog::{McpImport, McpSpec, PluginInstall, SkillInstall};
+pub use catalog::{McpEntry, McpImport, McpSpec, PluginInstall, SkillInstall};
 pub(crate) use import::mcp_config::FORMATS as MCP_IMPORT_FORMATS;
 pub use import::skills::SkillsImport;
 pub(crate) use import::stable_id;

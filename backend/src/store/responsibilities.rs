@@ -1494,6 +1494,7 @@ impl Store {
                 model_id: None,
                 effort: None,
                 max_steps: None,
+                step_budget: None,
             },
         )
         .await;
@@ -1863,6 +1864,7 @@ async fn enqueue_responsibility_input(
             model_id: item.plan.model_id.clone(),
             effort: item.plan.effort.clone(),
             max_steps: None,
+            step_budget: None,
         },
     )
     .await;

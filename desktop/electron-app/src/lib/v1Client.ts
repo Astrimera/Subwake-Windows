@@ -42,6 +42,7 @@ import type {
   V1Plugin,
   V1PluginPreviewResponse,
   V1Project,
+  V1ProjectHooks,
   V1ProjectContext,
   V1PromptSummaryView,
   V1Role,
@@ -127,6 +128,12 @@ export const v1Api = {
 
   /* Projects */
   listProjects: () => v1Call<{ projects: V1Project[] }>("GET", "/projects"),
+  projectHooks: (id: string, signal?: AbortSignal) =>
+    v1Call<V1ProjectHooks>("GET", `/projects/${enc(id)}/hooks`, undefined, { signal }),
+  approveProjectHooks: (id: string, revision: string) =>
+    v1Call<{ ok: boolean }>("PUT", `/projects/${enc(id)}/hooks`, { revision }),
+  revokeProjectHooks: (id: string) =>
+    v1Call<{ ok: boolean }>("DELETE", `/projects/${enc(id)}/hooks`),
   createProject: (title: string, root: string) =>
     v1Call<V1Project>("POST", "/projects", { title, root }),
   projectContext: (projectId: string, directory?: string) =>

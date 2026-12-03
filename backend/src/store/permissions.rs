@@ -95,6 +95,8 @@ impl Store {
         {
             return Ok(current);
         }
+        let old_full = current.full_access;
+        let old = current.permissions.clone();
         current.full_access = patch.full_access.unwrap_or(current.full_access);
         current.permissions = Permissions {
             write: patch.write.unwrap_or(current.permissions.write),
@@ -114,6 +116,11 @@ impl Store {
         .await?;
         reconcile_pending(&mut tx, &patch).await?;
         self.commit(tx).await?;
+        let tighter = |before: Decision, after| before != after && before.restrict(after) == after;
+        if (old_full && !current.full_access) || (!current.full_access
+            && (tighter(old.shell, current.permissions.shell) || tighter(old.write, current.permissions.write))) {
+            self.terminal_grants.revoke(None);
+        }
         Ok(current)
     }
 }
@@ -203,7 +210,16 @@ pub(super) async fn scoped_policy(
         return Ok((Permissions::FULL, RoleScope::full_access()));
     }
     let mut policy = global.permissions;
-    let (settings, read_only, review_shell) = scoped_settings(db, chat_id, task_id).await?;
+    let (settings, mut read_only, mut review_shell) = scoped_settings(db, chat_id, task_id).await?;
+    let in_plan_mode = settings.iter().any(|s| {
+        s.collaboration_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("plan"))
+    });
+    if in_plan_mode {
+        read_only = true;
+        review_shell = false;
+    }
     let scope = RoleScope::from_settings(db, &settings, read_only, review_shell).await?;
     if read_only {
         policy = policy.restrict(&Permissions {

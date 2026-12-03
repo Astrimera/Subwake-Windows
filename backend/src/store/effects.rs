@@ -1,6 +1,6 @@
 use super::{
     Store,
-    approvals::record_request,
+    approvals::{approval_scope, grant_matches, permission_request, record_request},
     events::{append, run_event},
     permissions::{PermissionKind, execution_policy},
     require_chat,
@@ -13,7 +13,7 @@ use crate::types::{Call, ChatSettings, Decision, Item, Run};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
-#[derive(Debug, sqlx::FromRow)]
+#[derive(Clone, Debug, sqlx::FromRow)]
 pub struct PendingCall {
     pub id: String,
     #[sqlx(json)]
@@ -23,6 +23,7 @@ pub struct PendingCall {
 }
 
 pub enum ToolAccess {
+    ExtraReview,
     Write,
     Shell,
     ScheduledShell,
@@ -37,8 +38,18 @@ pub enum ToolAccess {
 impl ToolAccess {
     pub(crate) fn classify(name: &str, arguments: &Value, mcp: Value) -> Self {
         match name {
+            "follow_up_task" | "delegate_task" | "spawn_agent" | "start_manager"
+                if arguments["allow_extra_review_round"] == true => Self::ExtraReview,
             "write_file" | "apply_patch" => Self::Write,
-            "run_command" => Self::Shell,
+            "run_command" | "exec_command" => Self::Shell,
+            "write_stdin"
+                if arguments["eof"] == true || arguments["chars"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty() && s != "\u{3}") =>
+            {
+                Self::Shell
+            }
+            "write_stdin" | "kill_process" => Self::Ordinary,
             "restart_subwake" if !arguments["staged_backend"].is_null() => Self::ConfirmInstall,
             "restart_subwake" => Self::Write,
             "read_skill" => Self::Skill,
@@ -61,7 +72,7 @@ impl ToolAccess {
             Self::Shell => Some(PermissionKind::Shell),
             Self::ScheduledShell | Self::ConfirmInstall => Some(PermissionKind::ScheduledShell),
             Self::Mcp(_) => Some(PermissionKind::Mcp),
-            Self::Skill | Self::ConfirmWrite | Self::Confirm | Self::Ordinary => None,
+            Self::Skill | Self::ConfirmWrite | Self::Confirm | Self::Ordinary | Self::ExtraReview => None,
         }
     }
 
@@ -71,6 +82,7 @@ impl ToolAccess {
         full_access: bool,
     ) -> Decision {
         match self {
+            Self::ExtraReview => Decision::Ask,
             _ if full_access => Decision::Allow,
             Self::ConfirmInstall if policy.write == Decision::Deny || policy.shell == Decision::Deny => Decision::Deny,
             Self::ConfirmInstall => Decision::Ask,
@@ -94,6 +106,11 @@ impl ToolAccess {
         if matches!(self, Self::ScheduledShell) && !scopes.allows("run_command", None, None) {
             return false;
         }
+        if let Some(servers) = detail["server_ids"].as_array()
+            && !servers.iter().all(|id| id.as_str().is_some_and(|id| scopes.allows_server(id)))
+        {
+            return false;
+        }
         let alias = crate::tools::tool_alias(detail);
         scopes.allows(name, alias.as_deref(), detail["server_id"].as_str())
     }
@@ -109,7 +126,12 @@ pub enum CallStart {
 impl Store {
     pub async fn pending_calls(&self, run: &Run, limit: usize) -> Result<Vec<PendingCall>> {
         let mut pending: Vec<PendingCall> = sqlx::query_as(
-            "SELECT id,call,approved,protected_arguments FROM calls WHERE run_id=? AND state='pending' ORDER BY seq LIMIT ?",
+            "SELECT c.id,c.call,c.protected_arguments,
+                    (c.approved AND EXISTS(SELECT 1 FROM approvals a WHERE a.run_id=c.run_id AND a.call_id=c.id AND a.state='approved'
+                        AND a.rowid=(SELECT MAX(last.rowid) FROM approvals last WHERE last.run_id=c.run_id AND last.call_id=c.id)
+                        AND json_extract(a.detail,'$.hook_policy_revision') IS (SELECT value FROM preferences WHERE key='lifecycle_hooks_revision')
+                        AND json_extract(a.detail,'$.frozen_arguments')=1 AND json_extract(a.detail,'$.source')='user')) AS approved
+             FROM calls c WHERE c.run_id=? AND c.state='pending' ORDER BY c.seq LIMIT ?",
         )
         .bind(&run.id)
         .bind(limit.clamp(1, 32) as i64)
@@ -163,17 +185,37 @@ impl Store {
             }
         }
         let mut decision = access.decision(&policy, roles.full_access);
-        if !roles.full_access
-            && matches!(access, ToolAccess::Shell)
+        if matches!(access, ToolAccess::Shell)
             && let Some(command) = arguments["command"].as_str()
         {
             let execpolicy = super::execpolicy::read_in(&mut tx).await?;
-            decision = execpolicy.evaluate(command, decision);
+            if roles.full_access {
+                if execpolicy.is_explicitly_denied(command) {
+                    decision = Decision::Deny;
+                }
+            } else {
+                decision = execpolicy.evaluate(command, decision);
+                let escalated = arguments["require_escalated"] == json!(true);
+                let read_only = chat.settings.sandbox_mode.as_deref()
+                    .and_then(crate::codex_mode::config::CodexSandboxMode::parse)
+                    == Some(crate::codex_mode::config::CodexSandboxMode::ReadOnly);
+                if policy.write == Decision::Ask && !roles.read_only
+                    && (escalated || (!read_only && !execpolicy.automatically_readonly(command)))
+                {
+                    decision = decision.restrict(Decision::Ask);
+                }
+                if arguments["require_escalated"] == json!(true) && decision == Decision::Allow {
+                    decision = Decision::Ask;
+                }
+            }
         }
         if decision == Decision::Deny {
             return Ok(CallStart::Denied);
         }
-        if !call.approved {
+        let scope = if call.approved || decision == Decision::Ask {
+            approval_scope(&mut tx, run, chat.project_id.as_deref(), arguments, json!([policy, roles, chat.settings, access.mcp_detail()])).await?
+        } else { String::new() };
+        if !grant_matches(&mut tx, run, call, arguments, &scope).await? {
             let credential = if call.call.name == super::credentials::TOOL_NAME
                 && arguments["action"] == "get"
             {
@@ -188,14 +230,20 @@ impl Store {
             } else {
                 None
             };
-            if decision == Decision::Ask {
-                let detail = credential.unwrap_or_else(|| {
+            if decision == Decision::Ask || call.approved {
+                let mut detail = credential.unwrap_or_else(|| {
                     json!({
                             "kind":"permission", "tool":call.call.name, "arguments":arguments,
                             "mcp":access.mcp_detail(), "project_id":chat.project_id
                     })
                 });
-                record_request(&mut tx, run, call, detail).await?;
+                if matches!(call.call.name.as_str(), "run_command" | "exec_command") {
+                    detail["shell_argument"] = json!("command");
+                }
+                if matches!(access, ToolAccess::ExtraReview) {
+                    detail["review_override"] = super::review_override::binding(&mut tx, &call.call.name, arguments).await?;
+                }
+                permission_request(&mut tx, run, call, detail, arguments, &scope).await?;
                 self.commit(tx).await?;
                 return Ok(CallStart::NeedsApproval);
             }
@@ -203,6 +251,164 @@ impl Store {
                 super::credentials::disclosure::record_full_access(&mut tx, run, &call.id, grant)
                     .await?;
             }
+        }
+        let updated = sqlx::query(
+            "UPDATE calls SET state='running' WHERE id=? AND run_id=? AND state='pending'",
+        )
+        .bind(&call.id)
+        .bind(&run.id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            return Err(Fault::conflict("tool no longer pending"));
+        }
+        run_event(
+            &mut tx,
+            run,
+            "tool.started",
+            json!({"call_id":call.id,"provider_call_id":call.call.id,"name":call.call.name}),
+        )
+        .await?;
+        self.commit(tx).await?;
+        Ok(CallStart::Started)
+    }
+
+    /// Codex-mode call gate: evaluates Codex sandbox/approval policy + execpolicy
+    /// within the effective Subwake role, tier and task permission ceilings.
+    pub async fn start_codex_call(
+        &self,
+        run: &Run,
+        call: &PendingCall,
+        access: ToolAccess,
+        arguments: &Value,
+        sandbox: &crate::codex_mode::config::CodexSandboxMode,
+        approval: &crate::codex_mode::config::CodexApprovalPolicy,
+    ) -> Result<CallStart> {
+        use crate::codex_mode::config::{CodexApprovalPolicy, CodexSandboxMode};
+        let mut tx = self.write().await?;
+        assert_active(&mut tx, run).await?;
+        let chat = require_chat(&mut tx, &run.chat_id).await?;
+        let (policy, roles) = execution_policy(&mut tx, run).await?;
+
+        let decision = match &access {
+            ToolAccess::Write => {
+                if *sandbox == CodexSandboxMode::ReadOnly {
+                    Decision::Deny
+                } else if matches!(approval, CodexApprovalPolicy::Never | CodexApprovalPolicy::OnRequest)
+                    || roles.full_access
+                {
+                    Decision::Allow
+                } else {
+                    Decision::Ask
+                }
+            }
+            ToolAccess::Shell => {
+                let cmd = arguments["cmd"]
+                    .as_str()
+                    .or_else(|| arguments["command"].as_str())
+                    .unwrap_or_default();
+                let wants_escalated = arguments["sandbox_permissions"].as_str()
+                    == Some("require_escalated")
+                    || arguments["require_escalated"] == json!(true);
+                let execpolicy = super::execpolicy::read_in(&mut tx).await?;
+                if execpolicy.is_explicitly_denied(cmd) {
+                    Decision::Deny
+                } else if wants_escalated {
+                    match approval {
+                        CodexApprovalPolicy::Never => Decision::Deny,
+                        CodexApprovalPolicy::OnRequest | CodexApprovalPolicy::Untrusted => {
+                            Decision::Ask
+                        }
+                    }
+                } else {
+                    let base = match approval {
+                        CodexApprovalPolicy::Never | CodexApprovalPolicy::OnRequest => {
+                            Decision::Allow
+                        }
+                        CodexApprovalPolicy::Untrusted => Decision::Ask,
+                    };
+                    let mut evaluated = execpolicy.evaluate(cmd, base);
+                    if !roles.full_access && !roles.read_only && policy.write == Decision::Ask
+                        && *sandbox != CodexSandboxMode::ReadOnly && !execpolicy.automatically_readonly(cmd) {
+                        evaluated = evaluated.restrict(Decision::Ask);
+                    }
+                    if evaluated == Decision::Ask && *approval == CodexApprovalPolicy::Never {
+                        Decision::Deny
+                    } else {
+                        evaluated
+                    }
+                }
+            }
+            ToolAccess::Mcp(_) => {
+                if policy.mcp == Decision::Deny && !roles.full_access {
+                    Decision::Deny
+                } else if *approval == CodexApprovalPolicy::Untrusted && !roles.full_access {
+                    Decision::Ask
+                } else {
+                    Decision::Allow
+                }
+            }
+            _ => Decision::Allow,
+        };
+
+        let name = call.call.name.as_str();
+        let native_delegation = matches!(name, "spawn_agent" | "wait_agent" | "send_input" | "resume_agent" | "close_agent");
+        let tier = Tier::of(&chat);
+        let role_tool = match name {
+            "request_user_input" => "ask_user",
+            "wait_agent" => "wait_for_task",
+            "send_input" | "resume_agent" | "close_agent" => "follow_up_task",
+            _ => name,
+        };
+        let quick_root = tier == Tier::Quick && chat.parent_id.is_none();
+        if (native_delegation && chat.parent_id.is_some())
+            || (!(native_delegation && quick_root) && !roles.allows_tier(tier, role_tool))
+            || !access.allowed_by(&roles, role_tool)
+        {
+            return Ok(CallStart::Denied);
+        }
+        let mut decision = decision.restrict(access.decision(&policy, roles.full_access));
+        if name == "exec_command" && arguments["cmd"].as_str().is_some_and(|cmd|
+            crate::codex_mode::apply_patch::try_extract_shell_apply_patch(cmd).is_some()
+        ) {
+            if !roles.allows_tier(tier, "apply_patch") || !ToolAccess::Write.allowed_by(&roles, "apply_patch") {
+                return Ok(CallStart::Denied);
+            }
+            decision = decision.restrict(ToolAccess::Write.decision(&policy, roles.full_access));
+        }
+        if decision == Decision::Ask && *approval == CodexApprovalPolicy::Never {
+            return Ok(CallStart::Denied);
+        }
+        if decision == Decision::Deny {
+            return Ok(CallStart::Denied);
+        }
+        let scope = if call.approved || decision == Decision::Ask {
+            approval_scope(&mut tx, run, chat.project_id.as_deref(), arguments, json!([policy, roles, chat.settings, sandbox, approval, access.mcp_detail()])).await?
+        } else { String::new() };
+        if (call.approved || decision == Decision::Ask) && !grant_matches(&mut tx, run, call, arguments, &scope).await? {
+            let mut detail = json!({
+                "kind": "permission",
+                "tool": call.call.name,
+                "arguments": arguments,
+                "mcp": access.mcp_detail(),
+                "project_id": chat.project_id,
+            });
+            if call.call.name == "exec_command" { detail["shell_argument"] = json!("cmd"); }
+            if let Some(just) = arguments["justification"].as_str()
+                && !just.trim().is_empty()
+            {
+                detail["justification"] = json!(just);
+            }
+            permission_request(&mut tx, run, call, detail, arguments, &scope).await?;
+            self.commit(tx).await?;
+            return Ok(CallStart::NeedsApproval);
+        }
+        if name == "request_user_input" {
+            let detail = crate::codex_mode::tools::codex_question_detail(arguments)?;
+            record_request(&mut tx, run, call, detail).await?;
+            self.commit(tx).await?;
+            return Ok(CallStart::NeedsApproval);
         }
         let updated = sqlx::query(
             "UPDATE calls SET state='running' WHERE id=? AND run_id=? AND state='pending'",

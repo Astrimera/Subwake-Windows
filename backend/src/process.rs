@@ -1,3 +1,7 @@
+pub(crate) mod output_logs;
+pub(crate) mod interactive;
+pub(crate) mod terminal_grants;
+
 use crate::error::{Fault, Result};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -51,10 +55,20 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 }
 
 pub fn spawn(command: &mut Command) -> Result<(Child, ProcessTree)> {
+    spawn_confined(command, 0)
+}
+
+/// Spawn a child process attached to a kill-on-close process tree. On Windows,
+/// when `max_active_processes > 0`, also caps the Job Object's active process
+/// count to contain fork bombs inside sandboxed commands.
+pub fn spawn_confined(
+    command: &mut Command,
+    max_active_processes: u32,
+) -> Result<(Child, ProcessTree)> {
     let mut child = command
         .spawn()
         .map_err(|_| Fault::invalid("command could not be started"))?;
-    match ProcessTree::attach(&child) {
+    match ProcessTree::attach(&child, max_active_processes) {
         Ok(tree) => Ok((child, tree)),
         Err(error) => {
             let _ = child.start_kill();
@@ -65,14 +79,14 @@ pub fn spawn(command: &mut Command) -> Result<(Child, ProcessTree)> {
 
 impl ProcessTree {
     #[cfg(windows)]
-    fn attach(child: &Child) -> Result<Self> {
+    fn attach(child: &Child, max_active_processes: u32) -> Result<Self> {
         use std::mem::size_of;
         use std::os::windows::io::FromRawHandle;
         use std::ptr::null;
         use windows_sys::Win32::System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject,
         };
         let process = child
             .raw_handle()
@@ -87,6 +101,10 @@ impl ProcessTree {
         };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if max_active_processes > 0 {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            limits.BasicLimitInformation.ActiveProcessLimit = max_active_processes;
+        }
         let attached = unsafe {
             SetInformationJobObject(
                 job,
@@ -103,7 +121,7 @@ impl ProcessTree {
     }
 
     #[cfg(unix)]
-    fn attach(child: &Child) -> Result<Self> {
+    fn attach(child: &Child, _max_active_processes: u32) -> Result<Self> {
         Ok(Self {
             group: child
                 .id()
@@ -272,22 +290,69 @@ async fn observe_output(
     }
 }
 
-pub async fn shell(root: &Path, script: &str, seconds: u64) -> Result<Value> {
-    let child = spawn_shell(root, script)?;
-    let seconds = seconds.clamp(1, 600);
-    match observe_output(child, Duration::from_secs(seconds), 48 * 1024, true).await {
-        Ok(OutputOutcome::Exited(output)) => Ok(json!({
+pub(crate) async fn collect_shell_result(
+    child: (Child, ProcessTree),
+    timeout: Duration,
+    seconds: u64,
+    sandbox: Option<&str>,
+) -> Result<Value> {
+    let mut val = match observe_output(child, timeout, 48 * 1024, true).await {
+        Ok(OutputOutcome::Exited(output)) => json!({
             "ok":output.status.success(), "exit_code":output.status.code(),
             "stdout":String::from_utf8_lossy(&output.stdout), "stderr":String::from_utf8_lossy(&output.stderr),
             "output_truncated":output.truncated,
-        })),
-        Ok(OutputOutcome::TimedOut { stdout, stderr }) => Ok(json!({
+        }),
+        Ok(OutputOutcome::TimedOut { stdout, stderr }) => json!({
             "ok":false, "exit_code":null, "timed_out":true, "timeout_seconds":seconds,
             "error":"Command timed out and the shell exited. Check any partial effects before retrying.",
             "stdout":String::from_utf8_lossy(&stdout), "stderr":String::from_utf8_lossy(&stderr),
             "output_truncated":true,
-        })),
-        Err(_) => Ok(json!({"ok":false,"error":"could not observe command exit","outcome_unknown":true})),
+        }),
+        Err(_) => json!({"ok":false,"error":"could not observe command exit","outcome_unknown":true}),
+    };
+    if let (Some(mode), Some(obj)) = (sandbox, val.as_object_mut()) {
+        obj.insert("sandbox".into(), json!(mode));
+    }
+    Ok(val)
+}
+
+pub async fn shell(root: &Path, script: &str, seconds: u64) -> Result<Value> {
+    let child = spawn_shell(root, script)?;
+    let seconds = seconds.clamp(1, 600);
+    collect_shell_result(child, Duration::from_secs(seconds), seconds, None).await
+}
+
+/// If a command result's stdout/stderr is large or truncated, spill the full
+/// captured text to `<data_root>/tool_outputs/<run_id>/<call_id>.log` and
+/// tighten the inline preview so massive logs don't bloat prompt context.
+pub(crate) fn spill_oversized_output(
+    data_root: &Path,
+    run_id: &str,
+    call_id: &str,
+    result: &mut Value,
+) {
+    const INLINE_SPILL_TRIGGER: usize = 24 * 1024;
+    let Some(obj) = result.as_object_mut() else {
+        return;
+    };
+    let stdout = obj.get("stdout").and_then(Value::as_str).unwrap_or("");
+    let stderr = obj.get("stderr").and_then(Value::as_str).unwrap_or("");
+    let truncated = obj
+        .get("output_truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !truncated && stdout.len() + stderr.len() <= INLINE_SPILL_TRIGGER {
+        return;
+    }
+    let mut safe = b"=== STDOUT ===\n".to_vec();
+    safe.extend(output_logs::sanitized(stdout.as_bytes()));
+    safe.extend_from_slice(b"\n\n=== STDERR ===\n");
+    safe.extend(output_logs::sanitized(stderr.as_bytes()));
+    if let Ok(path) = output_logs::snapshot(data_root, run_id, call_id, &safe) {
+        obj.insert(
+            "output_file".into(),
+            json!(path.to_string_lossy().into_owned()),
+        );
     }
 }
 
@@ -401,12 +466,18 @@ async fn capture_into_head_tail(
     buffer: &mut HeadTailBuffer,
 ) -> std::io::Result<bool> {
     let mut chunk = [0u8; 4096];
+    let mut redactor = output_logs::LogRedactor::default();
+    let mut safe = Vec::new();
     loop {
         let size = stream.read(&mut chunk).await?;
+        safe.clear();
         if size == 0 {
+            redactor.flush(&mut safe);
+            buffer.push(&safe);
             break;
         }
-        buffer.push(&chunk[..size]);
+        redactor.push(&chunk[..size], &mut safe);
+        buffer.push(&safe);
     }
     Ok(buffer.truncated())
 }

@@ -113,6 +113,8 @@ impl NativeClient {
             .arg(root.join("wrapper.node"))
             .arg(&prepared.profile)
             .current_dir(root)
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

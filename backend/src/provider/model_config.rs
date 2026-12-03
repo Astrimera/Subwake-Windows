@@ -69,6 +69,15 @@ pub struct ModelSpec {
     pub api_key_env: Option<String>,
     #[serde(default = "stream_default")]
     pub stream: bool,
+    /// Optional per-model verbosity preference (`low` | `medium` | `high`) sent on Responses API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbosity: Option<String>,
+    /// Optional per-model tool output truncation ceiling in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_bytes: Option<usize>,
+    /// Optional per-model auto-compaction trigger token threshold override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_tokens: Option<usize>,
 }
 
 pub fn normalize_chatgpt_service_tier(raw: Option<&str>, model: &ModelSpec) -> Option<String> {

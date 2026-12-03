@@ -1,10 +1,7 @@
 use crate::error::{Fault, Result};
 use crate::store::Store;
 use crate::types::digest;
-use std::path::PathBuf;
-
-const SDK_SHA: &str = "69377a3bf19fd858d5b665c368abb2e31e0b836d0e2d55d77856501555cfe75f";
-const COPY_SHA: &str = "bb713a5734f60b27495fcade93f9a05cbde610373b9f266aa3fd87eba5547b8b";
+use std::path::{Path, PathBuf};
 
 pub(super) struct Prepared {
     pub directory: tempfile::TempDir,
@@ -15,19 +12,14 @@ pub(super) fn prepare(store: &Store) -> Result<Prepared> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err(Fault::invalid("原生 QQ 连接器目前支持 Windows x64"));
     }
-    let program_files = std::env::var_os("ProgramFiles")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("C:/Program Files"));
-    let source =
-        program_files.join("Tencent/QQNT/versions/9.9.19-35469/resources/app/wrapper.node");
-    let mut module = std::fs::read(&source)
-        .map_err(|_| Fault::invalid("未找到已验证的 QQ 9.9.19-35469 原生组件"))?;
-    if digest(&module) != SDK_SHA {
-        return Err(Fault::invalid("QQ 原生组件版本或哈希不匹配，已停止加载"));
-    }
-    let node = program_files.join("nodejs/node.exe");
-    let host = std::fs::read(&node)
-        .map_err(|_| Fault::invalid("未找到独立 Node.js 运行时，请安装 Node.js 20 x64"))?;
+    let manifest: RuntimeManifest = serde_json::from_str(include_str!("runtime.json"))?;
+    let source = RuntimeSource::locate(&manifest.qq_version)?;
+    let mut module = source.read_sdk(
+        "wrapper.node",
+        "resources/app/wrapper.node",
+        &manifest.wrapper_sha256,
+    )?;
+    let host = source.read_node(&manifest)?;
     verify_node_exports(&host)?;
     let pe = Pe::new(&module)?;
     let imports = pe.directory(1)?;
@@ -50,7 +42,7 @@ pub(super) fn prepare(store: &Store) -> Result<Prepared> {
         .get_mut(offset..offset + 9)
         .ok_or_else(|| Fault::invalid("QQ 导入表越界"))?
         .copy_from_slice(b"CYQQ.dll\0");
-    if digest(&module) != COPY_SHA {
+    if digest(&module) != manifest.adapted_wrapper_sha256 {
         return Err(Fault::invalid("QQ 适配副本的校验失败"));
     }
     let root = store.root.join("qq-bridge/native");
@@ -62,16 +54,9 @@ pub(super) fn prepare(store: &Store) -> Result<Prepared> {
     let output = directory.path();
     std::fs::write(output.join("wrapper.node"), module).map_err(Fault::internal)?;
     std::fs::write(output.join("node.exe"), host).map_err(Fault::internal)?;
-    let sdk_root = program_files.join("Tencent/QQNT/versions/9.9.19-35469");
     let dependencies: Vec<Dependency> = serde_json::from_str(include_str!("dependencies.json"))?;
     for dependency in dependencies {
-        let data = std::fs::read(sdk_root.join(&dependency.relative)).map_err(Fault::internal)?;
-        if digest(&data) != dependency.sha256 {
-            return Err(Fault::invalid(format!(
-                "QQ 原生依赖校验失败: {}",
-                dependency.name
-            )));
-        }
+        let data = source.read_sdk(&dependency.name, &dependency.relative, &dependency.sha256)?;
         std::fs::write(output.join(dependency.name), data).map_err(Fault::internal)?;
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -91,6 +76,84 @@ pub(super) fn prepare(store: &Store) -> Result<Prepared> {
     let profile = root.join("account");
     std::fs::create_dir_all(profile.join("downloads")).map_err(Fault::internal)?;
     Ok(Prepared { directory, profile })
+}
+
+#[derive(serde::Deserialize)]
+struct RuntimeManifest {
+    qq_version: String,
+    node_version: String,
+    wrapper_sha256: String,
+    adapted_wrapper_sha256: String,
+    node_sha256: String,
+}
+
+enum RuntimeSource {
+    Bundled(PathBuf),
+    System { sdk: PathBuf, node: PathBuf },
+}
+
+impl RuntimeSource {
+    fn locate(version: &str) -> Result<Self> {
+        let executable = std::env::current_exe().map_err(Fault::internal)?;
+        let bundle = executable
+            .parent()
+            .ok_or_else(|| Fault::internal("缺少后端程序目录"))?
+            .join("qq-runtime");
+        if bundle.try_exists().map_err(Fault::internal)? {
+            return Ok(Self::Bundled(bundle));
+        }
+        let program_files = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("C:/Program Files"));
+        Ok(Self::System {
+            sdk: program_files.join("Tencent/QQNT/versions").join(version),
+            node: program_files.join("nodejs/node.exe"),
+        })
+    }
+
+    fn read_sdk(&self, name: &str, relative: &str, sha256: &str) -> Result<Vec<u8>> {
+        match self {
+            Self::Bundled(root) => {
+                read_runtime_file(&root.join(name), name, Some(sha256), "安装包内置")
+            }
+            Self::System { sdk, .. } => {
+                read_runtime_file(&sdk.join(relative), name, Some(sha256), "本机 QQ 安装")
+            }
+        }
+    }
+
+    fn read_node(&self, manifest: &RuntimeManifest) -> Result<Vec<u8>> {
+        match self {
+            Self::Bundled(root) => read_runtime_file(
+                &root.join("node.exe"),
+                "node.exe",
+                Some(&manifest.node_sha256),
+                "安装包内置",
+            ),
+            Self::System { node, .. } => read_runtime_file(
+                node,
+                "node.exe",
+                None,
+                &format!("本机 Node.js {} x64", manifest.node_version),
+            ),
+        }
+    }
+}
+
+fn read_runtime_file(
+    path: &Path,
+    name: &str,
+    sha256: Option<&str>,
+    source: &str,
+) -> Result<Vec<u8>> {
+    let bytes = std::fs::read(path)
+        .map_err(|_| Fault::invalid(format!("无法读取{source}的 QQ 运行组件 {name}")))?;
+    if sha256.is_some_and(|expected| digest(&bytes) != expected) {
+        return Err(Fault::invalid(format!(
+            "{source}的 QQ 运行组件版本或哈希不匹配：{name}"
+        )));
+    }
+    Ok(bytes)
 }
 
 #[derive(serde::Deserialize)]

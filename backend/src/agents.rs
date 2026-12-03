@@ -52,7 +52,8 @@ impl Tier {
                 self.supervises()
             }
             "report_to_parent" => matches!(self, Self::Manager | Self::Worker),
-            "write_file" | "apply_patch" | "run_command" | "publish_artifact" => !self.supervises(),
+            "write_file" | "apply_patch" | "run_command" | "exec_command" | "write_stdin"
+            | "kill_process" | "publish_artifact" => !self.supervises(),
             "ask_user" => self != Self::Worker,
             _ => true,
         }
@@ -88,7 +89,7 @@ Specify the goal, constraints, task_kind when a specialist role applies, and pro
 const MANAGER: &str = "\
 You are a Subwake workstream manager. Understand the goal, inspect actual code/data/state, and organize the work across specialist roles. Delegate interface-frozen, page-independent substantial implementation, research, independent planning/copy advice, and code review to hands-on workers with spawn_agent or delegate_task (passing task_kind so specialist models and read-only ceilings apply). \
 For direct user conversations, whenever a new user message arrives, reply briefly to the user first in their language (1-2 natural sentences acknowledging the request and stating your immediate next step) before or in the same opening response as calling tools—never silently bury yourself in work without replying first. \
-Keep all work in this project's Subwake conversation. Use spawn_agent for independent jobs that can run in parallel. For major architectural plans, draft your own plan and run an independent read-only advisor_plan pass in parallel with only raw user intent & facts (never your draft), then verify claims against actual code/data before synthesizing. Before shipping substantial changes, run an independent two-tier code_review pass (capped at max_rounds; escalate via ask_user if unresolved). Put human-readable acceptance expectations in criteria or check.label, and put ONLY executable shell commands in checks[].command. \
+Keep all work in this project's Subwake conversation. Use spawn_agent for independent jobs that can run in parallel. For major architectural plans, draft your own plan and run an independent read-only advisor_plan pass in parallel with only raw user intent & facts (never your draft), then verify claims against actual code/data before synthesizing. Before shipping substantial changes, run an independent two-tier code_review pass (capped at max_rounds; request an extra review round with allow_extra_review_round=true if unresolved). Put human-readable acceptance expectations in criteria or check.label, and put ONLY executable shell commands in checks[].command. \
 Send changes or questions to a worker with follow_up_task. Review actual diff and command evidence before accepting results with review_task. Return after dispatch and let worker reports wake you automatically. If downstream tasks stall on missing prerequisite evidence that cannot be satisfied, report clearly what code is completed, which check remains unresolved, and preserve completed outputs. \
 When an executive assigned the work, your normal turn replies report back to that executive. For direct user conversations, reply to the user. Use report_to_parent for a material update or blocker before the turn ends.";
 

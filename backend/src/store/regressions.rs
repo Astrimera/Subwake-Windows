@@ -25,6 +25,7 @@ pub(super) fn prompt(key: &str, text: &str) -> Submission {
         model_id: None,
         effort: None,
         max_steps: None,
+        step_budget: None,
     }
 }
 
@@ -51,6 +52,8 @@ pub(super) fn task_spec(key: &str, target: &str) -> TaskSpec {
         checks: vec![],
         artifacts: vec![],
         depends_on: vec![],
+        isolation: None,
+        acp_worker_id: None,
     }
 }
 
@@ -228,6 +231,133 @@ async fn ready_dependency_cannot_displace_suspended_chat_owner() -> Result<()> {
             .iter()
             .any(|item| item.run_id == earlier.id && item.state == "applied")
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hook_rewrite_freezes_arguments_and_changed_scope_requires_fresh_approval() -> Result<()> {
+    let (_temp, store) = fresh().await?;
+    let chat = store
+        .create_chat(NewChat {
+            mode: super::ChatMode::Quick,
+            ..Default::default()
+        })
+        .await?;
+    store
+        .submit(&chat.id, prompt("hook-freeze", "fixture"))
+        .await?;
+    let run = claim(&store).await?;
+    store.apply_inputs(&run).await?;
+    assistant(&store, &run, Some("run_command")).await?;
+    let pending = store.next_call(&run).await?.unwrap();
+    let effective = json!({"command":"fixture","workdir":"initial"});
+    let ask = store
+        .start_call(
+            &run,
+            &pending,
+            ToolAccess::Shell,
+            &chat.settings,
+            &effective,
+            false,
+        )
+        .await?;
+    assert!(matches!(ask, CallStart::NeedsApproval));
+    let card = store.approvals(true).await?.remove(0);
+    assert_eq!(card["detail"]["arguments"], effective);
+    store.decide(card["id"].as_str().unwrap(), true).await?;
+    let resumed = claim(&store).await?;
+    let saved = store.next_call(&resumed).await?.unwrap();
+    assert!(saved.approved);
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved.call.arguments)?,
+        effective
+    );
+    store
+        .change_global_permissions(serde_json::from_value(json!({"mcp":"allow"}))?)
+        .await?;
+    let retry = store
+        .start_call(
+            &resumed,
+            &saved,
+            ToolAccess::Shell,
+            &chat.settings,
+            &effective,
+            false,
+        )
+        .await?;
+    assert!(matches!(retry, CallStart::NeedsApproval));
+    let next = store.approvals(true).await?.remove(0);
+    assert_ne!(card["id"], next["id"]);
+    store.decide(next["id"].as_str().unwrap(), true).await?;
+    let resumed = claim(&store).await?;
+    let saved = store.next_call(&resumed).await?.unwrap();
+    let changed = json!({"command":"fixture","workdir":"different"});
+    let retry = store
+        .start_call(
+            &resumed,
+            &saved,
+            ToolAccess::Shell,
+            &chat.settings,
+            &changed,
+            false,
+        )
+        .await?;
+    assert!(matches!(retry, CallStart::NeedsApproval));
+    assert_eq!(
+        store.approvals(true).await?[0]["detail"]["arguments"],
+        changed
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_approval_replays_the_frozen_hook_rewrite() -> Result<()> {
+    use crate::codex_mode::config::{CodexApprovalPolicy, CodexSandboxMode};
+    let (_temp, store) = fresh().await?;
+    let chat = store
+        .create_chat(NewChat {
+            mode: super::ChatMode::Quick,
+            ..Default::default()
+        })
+        .await?;
+    store
+        .submit(&chat.id, prompt("codex-frozen", "fixture"))
+        .await?;
+    let run = claim(&store).await?;
+    store.apply_inputs(&run).await?;
+    assistant(&store, &run, Some("exec_command")).await?;
+    let pending = store.next_call(&run).await?.unwrap();
+    let effective =
+        json!({"cmd":"echo fixture","workdir":"initial","prefix_rule":["git","status"]});
+    let sandbox = CodexSandboxMode::WorkspaceWrite;
+    let approval = CodexApprovalPolicy::Untrusted;
+    let ask = store
+        .start_codex_call(
+            &run,
+            &pending,
+            ToolAccess::Shell,
+            &effective,
+            &sandbox,
+            &approval,
+        )
+        .await?;
+    assert!(matches!(ask, CallStart::NeedsApproval));
+    let card = store.approvals(true).await?.remove(0);
+    store
+        .decide_with_options(card["id"].as_str().unwrap(), true, true)
+        .await?;
+    let remembered = store.execpolicy().await?;
+    assert_eq!(remembered.rules.len(), 1);
+    assert_eq!(remembered.rules[0].prefix, ["echo"]);
+    let run = claim(&store).await?;
+    let saved = store.next_call(&run).await?.unwrap();
+    assert!(saved.approved);
+    let args: Value = serde_json::from_str(&saved.call.arguments)?;
+    assert_eq!(args, effective);
+    let start = store
+        .start_codex_call(&run, &saved, ToolAccess::Shell, &args, &sandbox, &approval)
+        .await?;
+    assert!(matches!(start, CallStart::Started));
     Ok(())
 }
 

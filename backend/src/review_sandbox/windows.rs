@@ -1,6 +1,8 @@
 //! A capability-free Windows AppContainer runs against a separate read-only
 //! project snapshot. Only the per-check scratch directory is granted write access.
+mod changes;
 mod launch;
+mod stage;
 use crate::error::{Fault, Result};
 use crate::files::{Directory, workspace};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -12,6 +14,14 @@ use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use tokio_util::sync::CancellationToken;
+
+fn ensure_active(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() {
+        return Err(Fault::conflict("command cancelled"));
+    }
+    Ok(())
+}
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain(Some(0)).collect()
@@ -36,7 +46,13 @@ fn grant(dir: &Path, system: &Path, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn snapshot(root: &Path, target: &Path) -> Result<()> {
+fn snapshot(
+    root: &Path,
+    target: &Path,
+    track: bool,
+    cancel: &CancellationToken,
+) -> Result<changes::Manifest> {
+    let mut baseline = changes::Manifest::default();
     let mut todo = vec![PathBuf::new()];
     let mut entries = 0;
     let mut remaining = 512 * 1024 * 1024;
@@ -44,6 +60,7 @@ fn snapshot(root: &Path, target: &Path) -> Result<()> {
         let dir = root.join(&relative);
         let pinned = Directory::pin(root, &dir, false)?;
         for entry in std::fs::read_dir(&dir).map_err(Fault::internal)? {
+            ensure_active(cancel)?;
             let entry = entry.map_err(Fault::internal)?;
             entries += 1;
             if entries > 50_000 {
@@ -56,6 +73,9 @@ fn snapshot(root: &Path, target: &Path) -> Result<()> {
             let next = relative.join(entry.file_name());
             let dest = target.join(&next);
             if meta.is_dir() {
+                if track {
+                    baseline.directories.insert(next.clone());
+                }
                 std::fs::create_dir(dest).map_err(Fault::internal)?;
                 todo.push(next);
             } else if meta.is_file() {
@@ -64,12 +84,15 @@ fn snapshot(root: &Path, target: &Path) -> Result<()> {
                 }
                 let data = workspace::read_scoped(root, &entry.path(), remaining)?;
                 remaining -= data.len();
+                if track {
+                    baseline.files.insert(next, crate::types::digest(&data));
+                }
                 std::fs::write(dest, data).map_err(Fault::internal)?;
             }
         }
         pinned.verify()?;
     }
-    Ok(())
+    Ok(baseline)
 }
 
 fn capture(mut reader: std::io::PipeReader) -> io::Result<(Vec<u8>, bool)> {
@@ -87,10 +110,99 @@ fn capture(mut reader: std::io::PipeReader) -> io::Result<(Vec<u8>, bool)> {
     }
 }
 
+#[cfg(test)]
 pub(super) async fn check(root: &Path, script: &str, seconds: u64) -> Result<Value> {
-    let root = root.to_owned();
+    run(root, script, seconds, &[], false, CancellationToken::new()).await
+}
+
+struct Snapshot {
+    _source: Directory,
+    _pins: Directory,
+    _directory: stage::Stage,
+    _profile: launch::Profile,
+    work: PathBuf,
+    root: PathBuf,
+    baseline: changes::Manifest,
+}
+
+impl Snapshot {
+    fn commit(self, cancel: CancellationToken) -> Result<()> {
+        changes::commit(&self.root, &self.work, self.baseline, &cancel)
+    }
+
+    async fn publish(self, cancel: CancellationToken) -> Result<()> {
+        tokio::task::spawn_blocking(move || self.commit(cancel))
+            .await
+            .map_err(Fault::internal)?
+    }
+}
+
+pub(super) async fn interactive(
+    root: &Path,
+    script: &str,
+    writable: bool,
+    cancel: CancellationToken,
+) -> Result<super::InteractiveChild> {
+    use super::interactive::pipe_file;
+    let (reader, writer) = io::pipe().map_err(Fault::internal)?;
+    let (child, files) = prepare(
+        root,
+        script,
+        writable,
+        pipe_file(reader),
+        None,
+        cancel.clone(),
+    )
+    .await?;
+    let launch::Child {
+        job,
+        process,
+        stdout,
+        stderr,
+    } = child;
+    let stop = cancel.clone();
+    let wait = tokio::spawn(async move {
+        let mut exited = tokio::task::spawn_blocking(move || launch::wait(process, None));
+        let result = tokio::select! {
+            biased;
+            _ = stop.cancelled() => Err(Fault::conflict("terminal cancelled")),
+            status = &mut exited => status.map_err(Fault::internal)?,
+        };
+        // Freeze the entire tree before inspecting a private snapshot for publication.
+        tokio::task::spawn_blocking(move || launch::stop_tree(job))
+            .await
+            .map_err(Fault::internal)??;
+        let status = result?.ok_or_else(|| Fault::internal("unexpected terminal wait timeout"))?;
+        if stop.is_cancelled() {
+            return Err(Fault::conflict("terminal cancelled"));
+        }
+        if writable {
+            files.publish(stop).await?;
+        }
+        Ok(status as i32)
+    });
+    Ok(super::InteractiveChild {
+        stdin: tokio::fs::File::from_std(pipe_file(writer)),
+        stdout: tokio::fs::File::from_std(pipe_file(stdout)),
+        stderr: tokio::fs::File::from_std(pipe_file(stderr)),
+        wait,
+        cancel,
+    })
+}
+
+async fn prepare(
+    root: &Path,
+    script: &str,
+    writable: bool,
+    stdin: std::fs::File,
+    deadline: Option<std::time::Instant>,
+    cancel: CancellationToken,
+) -> Result<(launch::Child, Snapshot)> {
+    let source = Directory::pin(root, root, false)?;
+    let root = root.to_path_buf();
     let script = script.to_owned();
-    let (child, files) = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
+        ensure_active(&cancel)?;
         let (sid, profile) = launch::Sid::new()?;
         let profile_root = sid.folder()?;
         let packages = profile_root
@@ -100,27 +212,11 @@ pub(super) async fn check(root: &Path, script: &str, seconds: u64) -> Result<Val
                     .is_some_and(|v| v.eq_ignore_ascii_case("Packages"))
             })
             .ok_or_else(|| Fault::invalid("Windows did not return a package storage path"))?;
-        // A package can virtualize writes to its own profile. Keep the snapshot
-        // outside that profile, in an owner-only sibling with an explicit read grant.
-        let dir = tempfile::Builder::new()
-            .prefix("subwake-review-")
-            .tempdir_in(packages)
-            .map_err(Fault::internal)?;
-        let work = dir.path().join("workspace");
-        let scratch = profile_root.join("review-scratch");
         let system = crate::process::windows_system_dir()?;
         let sid_text = sid.text()?;
-        grant(
-            dir.path(),
-            &system,
-            &[
-                "/inheritance:r".into(),
-                "/grant:r".into(),
-                format!("*{}:(OI)(CI)F", launch::owner_sid()?),
-                "*S-1-5-18:(OI)(CI)F".into(),
-                format!("*{sid_text}:(OI)(CI)RX"),
-            ],
-        )?;
+        let dir = stage::Stage::create(packages, &launch::owner_sid()?, &sid_text)?;
+        let work = dir.path().join("workspace");
+        let scratch = profile_root.join("review-scratch");
         grant(
             dir.path(),
             &system,
@@ -138,12 +234,25 @@ pub(super) async fn check(root: &Path, script: &str, seconds: u64) -> Result<Val
             &system,
             &["/setintegritylevel".into(), "(OI)(CI)L".into()],
         )?;
-        snapshot(&root, &work)?;
+        if writable {
+            grant(
+                &work,
+                &system,
+                &["/grant".into(), format!("*{sid_text}:(OI)(CI)M")],
+            )?;
+            grant(
+                &work,
+                &system,
+                &["/setintegritylevel".into(), "(OI)(CI)L".into()],
+            )?;
+        }
+        let baseline = snapshot(&root, &work, writable, &cancel)?;
         let pins = Directory::pin(dir.path(), &work, false)?;
         let prefix = r#"$ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $OutputEncoding = [Console]::OutputEncoding
 $reviewRoot = [Environment]::CurrentDirectory
+$env:SUBWAKE_WORKSPACE_ROOT = $reviewRoot
 New-PSDrive -Name Review -PSProvider FileSystem -Root $reviewRoot -ErrorAction Stop | Out-Null
 Set-Location -LiteralPath 'Review:\' -ErrorAction Stop
 "#;
@@ -153,11 +262,48 @@ Set-Location -LiteralPath 'Review:\' -ErrorAction Stop
                 .flat_map(u16::to_le_bytes)
                 .collect::<Vec<_>>(),
         );
-        let child = launch::start(&sid, &work, &scratch, &system, &encoded)?;
-        Ok::<_, Fault>((child, (pins, dir, profile)))
+        if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+            return Err(Fault::invalid("sandbox setup exceeded its deadline"));
+        }
+        ensure_active(&cancel)?;
+        let child = launch::start(&sid, &work, &scratch, &system, writable, &encoded, stdin)?;
+        Ok((
+            child,
+            Snapshot {
+                _source: source,
+                _pins: pins,
+                _directory: dir,
+                _profile: profile,
+                work,
+                root,
+                baseline,
+            },
+        ))
     })
     .await
-    .map_err(Fault::internal)??;
+    .map_err(Fault::internal)?
+}
+
+pub(super) async fn run(
+    root: &Path,
+    script: &str,
+    seconds: u64,
+    input: &[u8],
+    writable: bool,
+    cancel: CancellationToken,
+) -> Result<Value> {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(seconds.clamp(1, 600));
+    let stdin = super::input_file(input)?;
+    let (child, files) = prepare(
+        root,
+        script,
+        writable,
+        stdin,
+        Some(deadline),
+        cancel.clone(),
+    )
+    .await?;
     let launch::Child {
         job,
         process,
@@ -166,23 +312,86 @@ Set-Location -LiteralPath 'Review:\' -ErrorAction Stop
     } = child;
     let out = tokio::task::spawn_blocking(move || capture(stdout));
     let err = tokio::task::spawn_blocking(move || capture(stderr));
-    let status = tokio::task::spawn_blocking(move || launch::wait(process, seconds)).await;
+    let mut exited = tokio::task::spawn_blocking(move || {
+        launch::wait(
+            process,
+            Some(deadline.saturating_duration_since(std::time::Instant::now())),
+        )
+    });
+    let status = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(Fault::conflict("command cancelled")),
+        status = &mut exited => status.map_err(Fault::internal)?,
+    };
     // Terminate remaining descendants before draining their pipe handles.
-    drop(job);
-    let status = status.map_err(Fault::internal)??;
+    tokio::task::spawn_blocking(move || launch::stop_tree(job))
+        .await
+        .map_err(Fault::internal)??;
+    let status = status?;
     let (out, err) = tokio::try_join!(out, err).map_err(Fault::internal)?;
     let (stdout, trunc_out) = out.map_err(Fault::internal)?;
     let (stderr, trunc_err) = err.map_err(Fault::internal)?;
-    drop(files);
+    let mode = if writable {
+        "workspace_write"
+    } else {
+        "read_only"
+    };
+    let Some(status) = status else {
+        return Ok(json!({
+            "ok": false, "exit_code": null, "timed_out": true, "timeout_seconds": seconds.clamp(1,600),
+            "error": "Command timed out. The process tree was stopped and its private workspace changes were discarded.",
+            "stdout": String::from_utf8_lossy(&stdout), "stderr": String::from_utf8_lossy(&stderr),
+            "output_truncated": true, "sandbox": mode
+        }));
+    };
+    if writable {
+        files.publish(cancel).await?;
+    }
     Ok(
         json!({"ok":status==0,"exit_code":status,"stdout":String::from_utf8_lossy(&stdout),
-        "stderr":String::from_utf8_lossy(&stderr),"output_truncated":trunc_out || trunc_err,"sandbox":"read_only"}),
+        "stderr":String::from_utf8_lossy(&stderr),"output_truncated":trunc_out || trunc_err,"sandbox":mode}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn workspace_changes_are_committed_from_an_isolated_process() -> anyhow::Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = dunce::canonicalize(project.path())?;
+        std::fs::write(root.join("previous.txt"), "before")?;
+        std::fs::create_dir(root.join("obsolete"))?;
+        let external = tempfile::tempdir()?;
+        let outside = external.path().join("outside.txt");
+        std::fs::write(&outside, "unchanged")?;
+        let outside = outside.display().to_string().replace('\'', "''");
+        let script = format!(
+            r#"$ErrorActionPreference='Stop'
+Set-Content -LiteralPath 'previous.txt' -Value 'after' -NoNewline
+New-Item -ItemType Directory -Path 'sub' | Out-Null
+New-Item -ItemType Directory -Path 'empty' | Out-Null
+Remove-Item -LiteralPath ([IO.Path]::Combine($env:SUBWAKE_WORKSPACE_ROOT,'obsolete')) -ErrorAction Stop
+Set-Content -LiteralPath 'sub/new.txt' -Value 'created' -NoNewline
+try {{ [IO.File]::WriteAllText('{outside}','wrong'); exit 1 }} catch [UnauthorizedAccessException] {{}}
+exit 0"#
+        );
+        let result = run(&root, &script, 30, &[], true, CancellationToken::new()).await?;
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert!(root.join("empty").is_dir());
+        assert!(!root.join("obsolete").exists());
+        assert_eq!(std::fs::read_to_string(root.join("previous.txt"))?, "after");
+        assert_eq!(
+            std::fs::read_to_string(root.join("sub/new.txt"))?,
+            "created"
+        );
+        assert_eq!(
+            std::fs::read_to_string(external.path().join("outside.txt"))?,
+            "unchanged"
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn project_is_readable_and_only_scratch_is_writable() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -184,7 +184,7 @@ async fn orchestration_roles_readonly_guards_and_review_round_cap() -> Result<()
                         );
                         st.round3_blocked_msg = out["error"].as_str().map(str::to_owned);
                         let rid = st.review_task_id.clone().unwrap();
-                        // Now simulate retrying AFTER user explicitly authorized an extra round
+                        // The model can request an override, but only the user can authorize the next round.
                         return chat_sse(call(
                             "followup-round3-override",
                             "follow_up_task",
@@ -389,6 +389,16 @@ async fn orchestration_roles_readonly_guards_and_review_round_cap() -> Result<()
         )
         .await?;
     let run_id = id(&run).to_owned();
+    let approvals = backend.poll("/approvals?pending_only=true", |v| {
+        array(&v["approvals"]).iter().any(|a| a["detail"]["review_override"]["round"] == 3)
+    }).await?;
+    let card = array(&approvals["approvals"]).iter()
+        .find(|a| a["detail"]["review_override"]["round"] == 3).unwrap();
+    let review_id = card["detail"]["review_override"]["task_id"].as_str().unwrap();
+    let before = backend.get(&format!("/tasks/{review_id}")).await?;
+    assert_eq!(array(&before["runs"]).len(), 2);
+    assert!(!state.lock().unwrap().round3_override_ok);
+    backend.post(&format!("/approvals/{}/resolve", id(card)), json!({"decision":"approve"})).await?;
     let final_run = backend
         .poll(&format!("/runs/{run_id}"), |r| r["state"] == "succeeded")
         .await?;
@@ -408,7 +418,7 @@ async fn orchestration_roles_readonly_guards_and_review_round_cap() -> Result<()
         .as_deref()
         .expect("round 3 follow_up_task must be rejected by 2-round review cap");
     assert!(blocked_msg.contains("cap of 2 rounds"));
-    assert!(blocked_msg.contains("ask_user"));
+    assert!(blocked_msg.contains("approval"));
     assert!(st.round3_override_ok, "round 3 with allow_extra_review_round=true must succeed");
 
     // Verify specialist model auto-routing, xhigh high-risk escalation, and prompt injection
