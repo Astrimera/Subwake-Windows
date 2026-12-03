@@ -79,7 +79,10 @@ struct ApprovalQuery {
 #[derive(Deserialize)]
 #[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
 enum Approval {
-    Approve,
+    Approve {
+        #[serde(default)]
+        remember_prefix: bool,
+    },
     Deny,
     Answer { answer: String },
 }
@@ -196,7 +199,11 @@ async fn resolve_approval(
     Body(body): Body<Approval>,
 ) -> Result<Json<Value>> {
     let run = match body {
-        Approval::Approve => s.store.decide(&id, true).await?,
+        Approval::Approve { remember_prefix } => {
+            s.store
+                .decide_with_options(&id, true, remember_prefix)
+                .await?
+        }
         Approval::Deny => s.store.decide(&id, false).await?,
         Approval::Answer { answer } => s.store.answer(&id, &answer).await?,
     };

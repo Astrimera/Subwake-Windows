@@ -1781,6 +1781,57 @@ describe("sent message visibility & monotonic timeline sync", () => {
     assert.equal(afterSync[1].id, "msg:11");
     assert.equal(afterSync[1].text, "Here is the complete answer.");
   });
+
+  it("renders live reasoning summary as an isolated streaming process block that clears on settlement", () => {
+    const runningRun = { id: "r2", state: "running" };
+    const thinking = v1Adapters.buildV1ConversationMessages({
+      chatId: "c1",
+      messages: [],
+      inputs: [],
+      filesById: new Map(),
+      streamingDelta: {
+        runId: "r2",
+        chatId: "c1",
+        step: 1,
+        text: "",
+        reasoning: "Inspecting Cargo.toml and verifying dependencies",
+        updatedAt: 3000,
+      },
+      activeRun: runningRun,
+      supervisor: true,
+    });
+    assert.equal(thinking.length, 1);
+    assert.equal(thinking[0].id, "reasoning:r2:1");
+    assert.equal(thinking[0].role, "progress");
+    assert.equal(thinking[0].status, "streaming");
+    const thinkingBlocks = formatMod.groupConversationMessages(thinking);
+    assert.equal(thinkingBlocks.length, 1);
+    assert.equal(thinkingBlocks[0].kind, "process");
+    assert.equal(thinkingBlocks[0].summary, "Inspecting Cargo.toml and verifying dependencies");
+
+    // Once settled, the live reasoning block disappears while the settled reply remains visible
+    const settled = v1Adapters.buildV1ConversationMessages({
+      chatId: "c1",
+      messages: [],
+      inputs: [],
+      filesById: new Map(),
+      streamingDelta: {
+        runId: "r2",
+        chatId: "c1",
+        step: 1,
+        text: "All checks passed.",
+        reasoning: "Inspecting Cargo.toml and verifying dependencies",
+        updatedAt: 4000,
+        settledMessageSeq: 20,
+        settledAt: 4001,
+      },
+      activeRun: { id: "r2", state: "succeeded" },
+      supervisor: true,
+    });
+    assert.equal(settled.length, 1);
+    assert.equal(settled[0].id, "stream:r2:1");
+    assert.equal(settled[0].text, "All checks passed.");
+  });
 });
 
 describe("prism background customization settings", () => {

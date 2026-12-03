@@ -71,6 +71,7 @@ pub fn apply_headers(
     if let Some(sid) = non_empty(session_id) {
         if let Ok(val) = HeaderValue::from_str(sid) {
             builder = builder
+                .header("session_id", val.clone())
                 .header("session-id", val.clone())
                 .header("thread-id", val.clone())
                 .header("x-client-request-id", val);
@@ -117,6 +118,38 @@ pub fn apply_headers(
     }
 
     builder
+}
+
+/// Record a turn-scoped `x-codex-turn-state` value discovered out-of-band
+/// (e.g., from a WebSocket handshake response or `response.metadata` event).
+pub fn observe_turn_state(
+    endpoint: &Url,
+    access: &ChatgptAccess,
+    turn_id: Option<&str>,
+    token: &str,
+) {
+    let Some(tid) = non_empty(turn_id) else {
+        return;
+    };
+    let token = token.trim();
+    if token.is_empty() || token.len() > MAX_TURN_STATE_BYTES {
+        return;
+    }
+    let scope = endpoint_scope(endpoint);
+    let now = Instant::now();
+    let state = STATE.get_or_init(Default::default);
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let key = AffinityKey {
+        id: tid.to_owned(),
+        account_id: access.account_id.clone(),
+        scope,
+    };
+    if !guard.turn_states.contains_key(&key) {
+        if guard.turn_states.len() >= MAX_ENTRIES {
+            evict_oldest(&mut guard.turn_states, |(_, ts)| *ts);
+        }
+        guard.turn_states.insert(key, (token.to_owned(), now));
+    }
 }
 
 /// Record sticky-routing cookies (`__oailb`, `__cflb`) and `x-codex-turn-state`

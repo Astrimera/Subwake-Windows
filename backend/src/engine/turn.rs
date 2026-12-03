@@ -22,10 +22,26 @@ impl Service {
             }
             let chat = self.store.chat(&run.chat_id).await?;
             let mut state = self.load_tools(&run, &chat, previous).await?;
-            if let Some(call) = self.store.next_call(&run).await? {
-                if self.tool(&run, &chat, &mut state.tools, call).await? {
-                    self.park_tools(&run, state).await?;
-                    return Ok(());
+            let pending = self.store.pending_calls(&run, 8).await?;
+            if !pending.is_empty() {
+                let parallel_count = pending
+                    .iter()
+                    .take_while(|call| {
+                        Tools::is_parallel_safe_readonly(&call.call.name)
+                            && state.tools.allowed(call)
+                    })
+                    .count();
+                if parallel_count >= 2 {
+                    let batch: Vec<PendingCall> = pending.into_iter().take(parallel_count).collect();
+                    if self.tools_parallel(&run, &chat, &state.tools, batch).await? {
+                        self.park_tools(&run, state).await?;
+                        return Ok(());
+                    }
+                } else if let Some(call) = pending.into_iter().next() {
+                    if self.tool(&run, &chat, &mut state.tools, call).await? {
+                        self.park_tools(&run, state).await?;
+                        return Ok(());
+                    }
                 }
             } else if run.answer_ready {
                 if self.store.finish_answer(&run).await? {
@@ -247,7 +263,7 @@ impl Service {
         let is_scheduled =
             crate::store::responsibilities::is_scheduled_wakeup_cause(run.wakeup_cause.as_deref());
         let delta_probe = Arc::new(std::sync::Mutex::new((String::new(), false)));
-        let response = match provider::generate_with_store(
+        let response = match provider::generate_stream(
             &self.client,
             Some(&self.store),
             &selected,
@@ -301,6 +317,14 @@ impl Service {
                             .await
                     }
                 }
+            },
+            |summary| async move {
+                if !is_scheduled && !summary.is_empty() {
+                    self.store
+                        .emit_run(run, "model.reasoning", json!({"step":step,"text":summary}))
+                        .await?;
+                }
+                Ok(())
             },
         )
         .await
@@ -409,6 +433,87 @@ impl Service {
         )
         .await?;
         Ok(reply.text)
+    }
+
+    /// Execute a batch of side-effect-free, read-only tool calls concurrently while
+    /// committing their outputs in strict original `seq` order so conversation history
+    /// and prompt cache prefixes remain deterministic.
+    async fn tools_parallel(
+        self: &Arc<Self>,
+        run: &Run,
+        chat: &Chat,
+        tools: &Tools,
+        batch: Vec<PendingCall>,
+    ) -> Result<bool> {
+        let mut started: Vec<(PendingCall, Value)> = Vec::new();
+        let mut needs_approval = false;
+        for call in batch {
+            let args: Value = match serde_json::from_str(&call.call.arguments) {
+                Ok(Value::Object(args)) => Value::Object(args),
+                _ => {
+                    if !started.is_empty() {
+                        break;
+                    }
+                    self.store
+                        .finish_call(
+                            run,
+                            &call,
+                            &json!({"ok":false,"error":"tool arguments must be a JSON object"}),
+                        )
+                        .await?;
+                    continue;
+                }
+            };
+            match self
+                .store
+                .start_call(
+                    run,
+                    &call,
+                    tools.access(&call.call.name, &args),
+                    &chat.settings,
+                    &args,
+                    tools.full_access,
+                )
+                .await?
+            {
+                CallStart::Reload => break,
+                CallStart::Denied => {
+                    if !started.is_empty() {
+                        // Finish already-started batch first; next turn iteration handles this call.
+                        break;
+                    }
+                    self.store
+                        .finish_call(
+                            run,
+                            &call,
+                            &json!({"ok":false,"error":"denied by tool permissions"}),
+                        )
+                        .await?;
+                }
+                CallStart::NeedsApproval => {
+                    needs_approval = true;
+                    break;
+                }
+                CallStart::Started => started.push((call, args)),
+            }
+        }
+        if started.is_empty() {
+            return Ok(needs_approval);
+        }
+        let futs = started.iter().map(|(call, args)| async {
+            let output = tools
+                .execute_readonly(&self.store, chat, call, args.clone())
+                .await;
+            match output {
+                Ok(value) => value,
+                Err(error) => json!({"ok":false,"error":error.message}),
+            }
+        });
+        let results = futures::future::join_all(futs).await;
+        for ((call, _), result) in started.into_iter().zip(results) {
+            self.store.finish_call(run, &call, &result).await?;
+        }
+        Ok(needs_approval)
     }
 
     async fn tool(

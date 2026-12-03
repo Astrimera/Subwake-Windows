@@ -7,6 +7,7 @@ mod chats;
 mod compat_models;
 mod compat_projects;
 mod credentials;
+mod execpolicy;
 mod files;
 mod oauth;
 mod responsibilities;
@@ -85,6 +86,7 @@ fn api_routes() -> Router<Arc<Service>> {
         .merge(work::routes())
         .merge(responsibilities::routes())
         .merge(agent_architecture::routes())
+        .merge(execpolicy::routes())
         .merge(autoloop::routes())
         .merge(credentials::routes())
         .merge(files::routes())

@@ -179,7 +179,7 @@ pub(crate) async fn collect_output(
     timeout: Duration,
     per_stream_limit: usize,
 ) -> std::io::Result<CapturedOutput> {
-    match observe_output(process, timeout, per_stream_limit).await? {
+    match observe_output(process, timeout, per_stream_limit, false).await? {
         OutputOutcome::Exited(output) => Ok(output),
         OutputOutcome::TimedOut { .. } => Err(std::io::ErrorKind::TimedOut.into()),
     }
@@ -194,10 +194,50 @@ async fn observe_output(
     (mut child, tree): (Child, ProcessTree),
     timeout: Duration,
     limit: usize,
+    head_tail: bool,
 ) -> std::io::Result<OutputOutcome> {
     let stdout = child.stdout.take().ok_or_else(|| std::io::Error::other("missing stdout pipe"))?;
     let stderr = child.stderr.take().ok_or_else(|| std::io::Error::other("missing stderr pipe"))?;
     let mut tree = Some(tree);
+    if head_tail {
+        let mut out = HeadTailBuffer::new(limit);
+        let mut err = HeadTailBuffer::new(limit);
+        let observation = async {
+            let wait = async {
+                let status = child.wait().await?;
+                // Descendants may still hold the pipes open after the shell exits.
+                drop(tree.take());
+                Ok::<_, std::io::Error>(status)
+            };
+            tokio::try_join!(
+                wait,
+                capture_into_head_tail(stdout, &mut out),
+                capture_into_head_tail(stderr, &mut err)
+            )
+        };
+        return match tokio::time::timeout(timeout, observation).await {
+            Ok(result) => {
+                let (status, out_truncated, err_truncated) = result?;
+                Ok(OutputOutcome::Exited(CapturedOutput {
+                    status,
+                    stdout: out.into_bytes(),
+                    stderr: err.into_bytes(),
+                    truncated: out_truncated || err_truncated,
+                }))
+            }
+            Err(_) => {
+                drop(tree.take());
+                tokio::time::timeout(Duration::from_secs(5), child.wait())
+                    .await
+                    .map_err(|_| std::io::Error::other("command termination unconfirmed"))??;
+                Ok(OutputOutcome::TimedOut {
+                    stdout: out.into_bytes(),
+                    stderr: err.into_bytes(),
+                })
+            }
+        };
+    }
+
     let mut out = Vec::new();
     let mut err = Vec::new();
     let observation = async {
@@ -207,7 +247,11 @@ async fn observe_output(
             drop(tree.take());
             Ok::<_, std::io::Error>(status)
         };
-        tokio::try_join!(wait, capture(stdout, limit, &mut out), capture(stderr, limit, &mut err))
+        tokio::try_join!(
+            wait,
+            capture(stdout, limit, &mut out),
+            capture(stderr, limit, &mut err)
+        )
     };
     match tokio::time::timeout(timeout, observation).await {
         Ok(result) => {
@@ -231,7 +275,7 @@ async fn observe_output(
 pub async fn shell(root: &Path, script: &str, seconds: u64) -> Result<Value> {
     let child = spawn_shell(root, script)?;
     let seconds = seconds.clamp(1, 600);
-    match observe_output(child, Duration::from_secs(seconds), 48 * 1024).await {
+    match observe_output(child, Duration::from_secs(seconds), 48 * 1024, true).await {
         Ok(OutputOutcome::Exited(output)) => Ok(json!({
             "ok":output.status.success(), "exit_code":output.status.code(),
             "stdout":String::from_utf8_lossy(&output.stdout), "stderr":String::from_utf8_lossy(&output.stderr),
@@ -266,6 +310,119 @@ async fn capture(
     Ok(truncated)
 }
 
+struct HeadTailBuffer {
+    limit: usize,
+    head_cap: usize,
+    tail_cap: usize,
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    total_bytes: usize,
+}
+
+impl HeadTailBuffer {
+    fn new(limit: usize) -> Self {
+        let head_cap = limit / 3;
+        let tail_cap = limit.saturating_sub(head_cap);
+        Self {
+            limit,
+            head_cap,
+            tail_cap,
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, mut slice: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(slice.len());
+        if self.limit == 0 {
+            return;
+        }
+        if self.head.len() < self.head_cap {
+            let take = slice.len().min(self.head_cap - self.head.len());
+            self.head.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+        }
+        if !slice.is_empty() && self.tail_cap > 0 {
+            if slice.len() >= self.tail_cap {
+                self.tail.clear();
+                self.tail.extend(&slice[slice.len() - self.tail_cap..]);
+            } else {
+                let overflow = (self.tail.len() + slice.len()).saturating_sub(self.tail_cap);
+                if overflow > 0 {
+                    self.tail.drain(..overflow);
+                }
+                self.tail.extend(slice);
+            }
+        }
+    }
+
+    fn truncated(&self) -> bool {
+        self.total_bytes > self.limit
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        if self.limit == 0 {
+            return Vec::new();
+        }
+        if self.total_bytes <= self.limit {
+            let mut assembled = Vec::with_capacity(self.head.len() + self.tail.len());
+            assembled.extend_from_slice(&self.head);
+            let (a, b) = self.tail.as_slices();
+            assembled.extend_from_slice(a);
+            assembled.extend_from_slice(b);
+            return assembled;
+        }
+        let omitted = self.total_bytes.saturating_sub(self.limit);
+        let marker = format!("\n...[{} bytes omitted]...\n", omitted);
+        let marker_bytes = marker.as_bytes();
+        let mut assembled = Vec::with_capacity(self.limit);
+        if marker_bytes.len() >= self.limit {
+            assembled.extend_from_slice(&marker_bytes[..self.limit]);
+        } else {
+            let head_keep = self
+                .head
+                .len()
+                .min(self.head_cap.min(self.limit - marker_bytes.len()));
+            let tail_keep = self.limit - head_keep - marker_bytes.len();
+            assembled.extend_from_slice(&self.head[..head_keep]);
+            assembled.extend_from_slice(marker_bytes);
+            let skip = self.tail.len().saturating_sub(tail_keep);
+            for &byte in self.tail.iter().skip(skip).take(tail_keep) {
+                assembled.push(byte);
+            }
+        }
+        assembled
+    }
+}
+
+async fn capture_into_head_tail(
+    mut stream: impl AsyncRead + Unpin,
+    buffer: &mut HeadTailBuffer,
+) -> std::io::Result<bool> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        let size = stream.read(&mut chunk).await?;
+        if size == 0 {
+            break;
+        }
+        buffer.push(&chunk[..size]);
+    }
+    Ok(buffer.truncated())
+}
+
+#[cfg(test)]
+async fn capture_head_tail(
+    stream: impl AsyncRead + Unpin,
+    limit: usize,
+    bytes: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    let mut buf = HeadTailBuffer::new(limit);
+    let truncated = capture_into_head_tail(stream, &mut buf).await?;
+    *bytes = buf.into_bytes();
+    Ok(truncated)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,6 +437,26 @@ mod tests {
         assert_eq!(input.limit(), 0);
         assert_eq!(bytes.len(), limit);
         assert_eq!(bytes.capacity(), limit);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn head_tail_capture_preserves_beginning_and_trailing_errors() -> std::io::Result<()> {
+        let mut log = String::from("HEADER: starting build\n");
+        for i in 0..4000 {
+            log.push_str(&format!("compiling module {i:04} with verbose diagnostics...\n"));
+        }
+        log.push_str("error[E0425]: cannot find value `foo` in this scope\nBUILD FAILED\n");
+
+        let mut bytes = Vec::new();
+        let limit = 4096;
+        let truncated = capture_head_tail(log.as_bytes(), limit, &mut bytes).await?;
+        assert!(truncated);
+        assert_eq!(bytes.len(), limit);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("HEADER: starting build\n"));
+        assert!(text.contains("bytes omitted"));
+        assert!(text.ends_with("error[E0425]: cannot find value `foo` in this scope\nBUILD FAILED\n"));
         Ok(())
     }
 }

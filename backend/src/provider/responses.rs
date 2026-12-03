@@ -3,29 +3,69 @@ use crate::error::{Fault, Result};
 use crate::types::Call;
 use serde_json::{Value, json};
 
+pub enum StreamEvent {
+    None,
+    Text(String),
+    Reasoning(String),
+    TurnState(String),
+}
+
 #[derive(Default)]
 pub struct ResponseEvents {
     text: String,
     items: Vec<Value>,
     completed: Option<Value>,
+    response_id: Option<String>,
 }
 
 impl ResponseEvents {
-    pub fn push(&mut self, value: Value) -> Result<Option<String>> {
+    pub fn push_event(&mut self, value: Value) -> Result<StreamEvent> {
         match value["type"].as_str() {
+            Some("response.created") => {
+                if let Some(id) = value["response"]["id"].as_str().filter(|s| !s.is_empty()) {
+                    self.response_id = Some(id.to_owned());
+                }
+            }
             Some("response.output_text.delta") => {
                 let text = value["delta"].as_str().unwrap_or_default();
                 self.text.push_str(text);
-                return Ok(Some(text.to_owned()));
+                return Ok(StreamEvent::Text(text.to_owned()));
+            }
+            Some("response.reasoning_summary_text.delta") => {
+                let text = value["delta"].as_str().unwrap_or_default();
+                if !text.is_empty() {
+                    return Ok(StreamEvent::Reasoning(text.to_owned()));
+                }
+            }
+            Some("response.reasoning_summary_part.done") => {
+                return Ok(StreamEvent::Reasoning("\n".to_owned()));
+            }
+            Some("response.metadata") => {
+                if let Some(token) = value["x_codex_turn_state"]
+                    .as_str()
+                    .or_else(|| value["turn_state"].as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Ok(StreamEvent::TurnState(token.to_owned()));
+                }
             }
             Some("response.output_item.done") => self.items.push(value["item"].clone()),
-            Some("response.completed") => self.completed = Some(value["response"].clone()),
+            Some("response.completed") => {
+                if let Some(id) = value["response"]["id"].as_str().filter(|s| !s.is_empty()) {
+                    self.response_id = Some(id.to_owned());
+                }
+                self.completed = Some(value["response"].clone());
+            }
             Some("error" | "response.failed" | "response.incomplete") => {
-                return Err(Fault::upstream("Responses request did not complete"));
+                let detail = value["error"]["message"]
+                    .as_str()
+                    .or_else(|| value["response"]["error"]["message"].as_str())
+                    .unwrap_or("Responses request did not complete");
+                return Err(Fault::upstream(detail));
             }
             _ => {}
         }
-        Ok(None)
+        Ok(StreamEvent::None)
     }
 
     pub fn done(&self) -> bool {
@@ -43,6 +83,9 @@ impl ResponseEvents {
         let mut reply = parse(&complete, items, model_id)?;
         if reply.text.is_empty() {
             reply.text = self.text;
+        }
+        if reply.response_id.is_none() {
+            reply.response_id = self.response_id;
         }
         Ok(reply)
     }
@@ -70,6 +113,10 @@ pub fn json_result(response: &Value, model: &str) -> Result<Reply> {
 fn parse(response: &Value, items: &[Value], binding: &str) -> Result<Reply> {
     let mut reply = Reply {
         usage: response["usage"].clone(),
+        response_id: response["id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         ..Reply::default()
     };
     let mut provider_output = Vec::new();

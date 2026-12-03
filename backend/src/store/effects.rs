@@ -37,7 +37,7 @@ pub enum ToolAccess {
 impl ToolAccess {
     pub(crate) fn classify(name: &str, arguments: &Value, mcp: Value) -> Self {
         match name {
-            "write_file" => Self::Write,
+            "write_file" | "apply_patch" => Self::Write,
             "run_command" => Self::Shell,
             "restart_subwake" if !arguments["staged_backend"].is_null() => Self::ConfirmInstall,
             "restart_subwake" => Self::Write,
@@ -49,6 +49,7 @@ impl ToolAccess {
             "subwake_app" => crate::http::agent_app::access(arguments),
             crate::computer::TOOL => crate::computer::access(arguments),
             crate::qq_bridge::TOOL => crate::qq_bridge::access(arguments),
+            "mcp_search_tools" => Self::Ordinary,
             name if name.starts_with("mcp_") => Self::Mcp(mcp),
             _ => Self::Ordinary,
         }
@@ -106,15 +107,25 @@ pub enum CallStart {
 }
 
 impl Store {
-    pub async fn next_call(&self, run: &Run) -> Result<Option<PendingCall>> {
-        let mut pending: Option<PendingCall> = sqlx::query_as("SELECT id,call,approved,protected_arguments FROM calls WHERE run_id=? AND state='pending' ORDER BY seq LIMIT 1")
-            .bind(&run.id).fetch_optional(&self.pool).await?;
-        if let Some(call) = &mut pending
-            && let Some(protected) = call.protected_arguments.take()
-        {
-            call.call.arguments = crate::provider::secret::unprotect(&protected)?;
+    pub async fn pending_calls(&self, run: &Run, limit: usize) -> Result<Vec<PendingCall>> {
+        let mut pending: Vec<PendingCall> = sqlx::query_as(
+            "SELECT id,call,approved,protected_arguments FROM calls WHERE run_id=? AND state='pending' ORDER BY seq LIMIT ?",
+        )
+        .bind(&run.id)
+        .bind(limit.clamp(1, 32) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        for call in &mut pending {
+            if let Some(protected) = call.protected_arguments.take() {
+                call.call.arguments = crate::provider::secret::unprotect(&protected)?;
+            }
         }
         Ok(pending)
+    }
+
+    #[cfg(test)]
+    pub async fn next_call(&self, run: &Run) -> Result<Option<PendingCall>> {
+        Ok(self.pending_calls(run, 1).await?.into_iter().next())
     }
 
     pub async fn start_call(
@@ -151,7 +162,14 @@ impl Store {
                 return Ok(CallStart::Reload);
             }
         }
-        let decision = access.decision(&policy, roles.full_access);
+        let mut decision = access.decision(&policy, roles.full_access);
+        if !roles.full_access
+            && matches!(access, ToolAccess::Shell)
+            && let Some(command) = arguments["command"].as_str()
+        {
+            let execpolicy = super::execpolicy::read_in(&mut tx).await?;
+            decision = execpolicy.evaluate(command, decision);
+        }
         if decision == Decision::Deny {
             return Ok(CallStart::Denied);
         }

@@ -51,7 +51,8 @@ impl RoleScope {
     pub fn allows(&self, name: &str, label: Option<&str>, server_id: Option<&str>) -> bool {
         if self.read_only && !(self.review_shell && name == "run_command") && !matches!(name,
             "list_models" | "set_model" | "search_projects" | "search_chats" | "read_chat"
-            | "read_project_instructions" | "list_files" | "read_file" | "read_attachment"
+            | "read_project_instructions" | "list_files" | "read_file" | "grep_files"
+            | "find_files" | "read_attachment"
             | "read_task_artifact" | "read_skill" | "list_tasks" | "task_status"
             | "wait_for_task" | "ask_user" | "report_to_parent" | "delegate_task" | "spawn_agent"
             | "follow_up_task" | "review_task"
@@ -134,11 +135,15 @@ pub(super) fn normalize(values: Vec<String>, deny: bool, report: &mut Vec<String
             "read" => &[
                 "read_file",
                 "list_files",
+                "grep_files",
+                "find_files",
                 "read_attachment",
                 "read_skill",
                 "read_project_instructions",
             ],
-            "write" | "edit" | "multiedit" | "apply_patch" => &["write_file"],
+            "grep" | "rg" | "search" => &["grep_files"],
+            "glob" | "find" => &["find_files"],
+            "write" | "edit" | "multiedit" | "apply_patch" => &["write_file", "apply_patch"],
             "skill" | "run_skill" => &["read_skill"],
             "task" | "agent" => &["delegate_task", "spawn_agent"],
             "askuserquestion" => &["ask_user"],

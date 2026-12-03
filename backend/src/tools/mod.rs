@@ -70,11 +70,23 @@ impl Tools {
             instructions.push_str(&format!("\n- MCP {} [{}]", server.spec.name, server.id));
         }
         let mut mcp = McpSet::load(store, catalog.servers, client, root.as_deref()).await;
+        if mcp.has_deferred() {
+            for (sid, sname, count) in mcp.deferred_summary() {
+                instructions.push_str(&format!(
+                    "\n- MCP deferred catalog {sname} [{sid}]: {count} tools available on demand via mcp_search_tools + mcp_call"
+                ));
+            }
+        }
         let mut definitions = definitions::builtins(
             root.is_some() || roles.full_access,
             !catalog.skills.is_empty(),
-            !mcp.definitions.is_empty() || instructions.contains("\n- MCP "),
+            !mcp.definitions.is_empty()
+                || mcp.has_deferred()
+                || instructions.contains("\n- MCP "),
         );
+        if mcp.has_deferred() {
+            definitions.extend(definitions::deferred_mcp_tools());
+        }
         if roles.full_access {
             definitions::enable_workspace_selection(&mut definitions);
         }
@@ -154,6 +166,104 @@ impl Tools {
 
     pub fn access(&self, name: &str, args: &Value) -> ToolAccess {
         ToolAccess::classify(name, args, self.mcp.approval_details(name, args))
+    }
+
+    pub fn is_parallel_safe_readonly(name: &str) -> bool {
+        matches!(
+            name,
+            "read_file"
+                | "list_files"
+                | "grep_files"
+                | "find_files"
+                | "read_project_instructions"
+                | "read_chat"
+                | "search_chats"
+                | "search_projects"
+                | "list_tasks"
+                | "task_status"
+                | "list_models"
+                | "read_skill"
+                | "read_attachment"
+                | "read_task_artifact"
+                | "mcp_search_tools"
+        )
+    }
+
+    /// Execute a side-effect-free, read-only built-in tool concurrently using `&self`.
+    pub async fn execute_readonly(
+        &self,
+        store: &Store,
+        chat: &Chat,
+        call: &PendingCall,
+        args: Value,
+    ) -> Result<Value> {
+        let name = call.call.name.as_str();
+        match name {
+            "list_models" => store.model_choices(&args).await,
+            "read_project_instructions" => {
+                let root = self.workspace_root(store, chat, &args).await?;
+                let directory = args["directory"].as_str().map(str::to_owned);
+                let sections = tokio::task::spawn_blocking(move || {
+                    project::instructions(&root, directory.as_deref())
+                })
+                .await
+                .map_err(Fault::internal)??;
+                Ok(json!({"ok":true,"instructions":sections}))
+            }
+            "search_projects" => {
+                let projects = store
+                    .search_projects(
+                        args["query"].as_str().unwrap_or_default(),
+                        if self.full_access { None } else { chat.project_id.as_deref() },
+                    )
+                    .await?;
+                Ok(json!({"ok":true,"projects":projects}))
+            }
+            "search_chats" => self.search(store, chat, &args).await,
+            "read_chat" => self.read_chat(store, chat, &args).await,
+            "list_tasks" => tasks::list(store, chat, &args).await,
+            "task_status" => {
+                let task = tasks::allowed_task(store, chat, required(&args, "task_id")?).await?;
+                let progress = if task.blocked_dependencies > 0 {
+                    "blocked"
+                } else {
+                    &task.state
+                };
+                Ok(
+                    json!({"ok":true,"task":task,"progress":progress,"evidence":store.task_evidence(&task.id).await?}),
+                )
+            }
+            "read_attachment" | "read_task_artifact" => {
+                attachments::read(store, chat, name, &args).await
+            }
+            "read_skill" => {
+                let id = required(&args, "skill_id")?;
+                let skill = self
+                    .skills
+                    .iter()
+                    .find(|s| s.id == id)
+                    .ok_or_else(|| Fault::missing("enabled skill"))?
+                    .clone();
+                let path = args["path"].as_str().map(str::to_owned);
+                let text = tokio::task::spawn_blocking(move || skill.file(path.as_deref()))
+                    .await
+                    .map_err(Fault::internal)??;
+                Ok(json!({"ok":true,"text":text}))
+            }
+            "mcp_search_tools" => Ok(self.mcp.search_deferred(
+                args["server_id"].as_str(),
+                args["query"].as_str().unwrap_or_default(),
+                args["limit"].as_u64().unwrap_or(10) as usize,
+            )),
+            "list_files" | "read_file" | "grep_files" | "find_files" => {
+                let root = self.workspace_root(store, chat, &args).await?;
+                let action = name.to_owned();
+                tokio::task::spawn_blocking(move || workspace::run_readonly(&root, &action, &args))
+                    .await
+                    .map_err(Fault::internal)?
+            }
+            _ => Err(Fault::invalid("tool is not parallel-safe read-only")),
+        }
     }
 
     pub async fn execute(
@@ -278,6 +388,22 @@ impl Tools {
                     .await
                     .map_err(Fault::internal)??;
                 Ok(json!({"ok":true,"text":text}))
+            }
+            "mcp_search_tools" => Ok(self.mcp.search_deferred(
+                args["server_id"].as_str(),
+                args["query"].as_str().unwrap_or_default(),
+                args["limit"].as_u64().unwrap_or(10) as usize,
+            )),
+            "mcp_call" => {
+                let server = required(&args, "server_id")?;
+                let tool = required(&args, "tool_name")?;
+                let tool_args = args
+                    .get("arguments")
+                    .filter(|v| v.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                let output = self.mcp.call_deferred(server, tool, tool_args).await?;
+                mcp_result::capture(store, run, output).await
             }
             "mcp_data" => {
                 let server = required(&args, "server_id")?;

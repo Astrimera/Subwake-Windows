@@ -52,7 +52,7 @@ impl Tier {
                 self.supervises()
             }
             "report_to_parent" => matches!(self, Self::Manager | Self::Worker),
-            "write_file" | "run_command" | "publish_artifact" => !self.supervises(),
+            "write_file" | "apply_patch" | "run_command" | "publish_artifact" => !self.supervises(),
             "ask_user" => self != Self::Worker,
             _ => true,
         }

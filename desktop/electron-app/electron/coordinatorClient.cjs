@@ -46,6 +46,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/intensity-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/orchestration-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/agent-architecture$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/execpolicy$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/events$/, methods: new Set(["GET"]) },
   { pattern: /^\/admin\/shutdown$/, methods: new Set(["POST"]) },
 

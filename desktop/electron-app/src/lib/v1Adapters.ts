@@ -680,6 +680,26 @@ function formatToolOutputBrief(name: string, output: unknown): string {
     if (typeof rec.error === "string" && rec.error) {
       return `${name} · ${rec.error.slice(0, 220)}`;
     }
+    if (name === "apply_patch" && Array.isArray(rec.files) && rec.files.length > 0) {
+      const summary = rec.files
+        .slice(0, 3)
+        .map((f) => {
+          const entry = f as Record<string, unknown>;
+          return `${entry.action || "patched"} ${entry.path || ""}`.trim();
+        })
+        .join(", ");
+      const extra = rec.files.length > 3 ? ` (+${rec.files.length - 3})` : "";
+      return `apply_patch · ${summary}${extra}`;
+    }
+    if (name === "grep_files" && Array.isArray(rec.matches)) {
+      return `grep_files · ${rec.matches.length} matches`;
+    }
+    if (name === "find_files" && Array.isArray(rec.files)) {
+      return `find_files · ${rec.files.length} files`;
+    }
+    if (name === "mcp_search_tools" && Array.isArray(rec.tools)) {
+      return `mcp_search_tools · ${rec.tools.length} tools`;
+    }
     if (typeof rec.exit_code === "number") {
       return `${name} (exit ${rec.exit_code})`;
     }
@@ -698,6 +718,7 @@ export interface StreamingDeltaState {
   chatId: string;
   step: number;
   text: string;
+  reasoning?: string | null;
   updatedAt: number;
   settledMessageSeq?: number | null;
   settledAt?: number | null;
@@ -1016,6 +1037,31 @@ export function buildV1ConversationMessages(params: {
     !activeRun ||
     (streamingDelta?.runId === activeRun.id &&
       (activeRun.state === "running" || deltaSettled));
+  // Append live reasoning summary as an isolated streaming process block while thinking
+  const liveReasoning = streamingDelta?.reasoning?.trim() || "";
+  if (
+    streamingDelta &&
+    !deltaSettled &&
+    streamingDelta.chatId === chatId &&
+    liveReasoning.length > 0 &&
+    (!activeRun || (streamingDelta.runId === activeRun.id && activeRun.state === "running"))
+  ) {
+    out.push({
+      id: `reasoning:${streamingDelta.runId}:${streamingDelta.step}`,
+      session_id: chatId,
+      thread_id: chatId,
+      role: "progress",
+      text: liveReasoning,
+      status: "streaming",
+      created: (streamingDelta.updatedAt - 1) / 1000,
+      phase: "commentary",
+      updated_revision: Number.MAX_SAFE_INTEGER - 2,
+      notification_sequence: 0,
+      run_id: streamingDelta.runId,
+      streaming: true,
+    });
+  }
+
   if (
     streamingDelta &&
     !deltaMaterialized &&

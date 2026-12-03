@@ -79,6 +79,7 @@ impl ChatEvents {
             provider_items: reasoning(&self.reason, model),
             usage: self.usage,
             streamed: false,
+            response_id: None,
         })
     }
 }
@@ -121,6 +122,7 @@ pub fn json_result(response: &Value, model: &str) -> Result<Reply> {
         ),
         usage: response["usage"].clone(),
         streamed: false,
+        response_id: None,
     })
 }
 

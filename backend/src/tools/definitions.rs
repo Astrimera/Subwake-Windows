@@ -233,7 +233,13 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
                 json!({"path":optional_string}),&[]),
             def("read_file","Read UTF-8 text by line number and return its SHA-256.",
                 json!({"path":string,"start_line":number,"line_count":number}),&["path"]),
-            def("write_file","Create a new UTF-8 file or replace an existing file when expected_sha256 matches.",
+            def("grep_files","Search UTF-8 workspace files for a text pattern (faster than shell; skips .git/target/node_modules). Returns relative paths, 1-based line numbers, and matching lines.",
+                json!({"pattern":string,"path":optional_string,"glob":optional_string,"case_sensitive":{"type":"boolean"},"max_results":number}),&["pattern"]),
+            def("find_files","Find workspace files by optional glob (e.g. '*.rs', 'src/**/*.ts') or path substring, skipping build/VCS directories.",
+                json!({"pattern":optional_string,"path":optional_string,"max_results":number}),&[]),
+            def("apply_patch","Apply a targeted unified patch in Codex '*** Begin Patch' / '*** End Patch' format (supports *** Update File:, *** Add File:, *** Delete File:, *** Move to:). Prefer apply_patch over write_file when editing existing files to save output tokens and avoid rewriting unchanged lines. Optional expected_sha256 accepts a sha256 string (single file) or {path: sha256} map.",
+                json!({"patch":string,"expected_sha256":{"type":["string","object","null"]}}),&["patch"]),
+            def("write_file","Create a new UTF-8 file or replace an existing file completely when expected_sha256 matches. For edits to existing files, prefer apply_patch.",
                 json!({"path":string,"text":string,"expected_sha256":optional_string}),&["path","text"]),
             def("run_command","Run a command from the project root in PowerShell (Windows) or sh. When verifying a required acceptance check on the current task, copy its registered command verbatim and pass its check_id so the backend binds this execution and its exit code to that check record.",
                 json!({"command":string,"timeout_seconds":number,"check_id":{"type":["string","null"],"description":"Optional acceptance check ID from the current task (e.g. 'check-1') verified by this command."}}),&["command"]),
@@ -257,6 +263,31 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     list
 }
 
+pub fn deferred_mcp_tools() -> [Definition; 2] {
+    [
+        def(
+            "mcp_search_tools",
+            "Search deferred tools on large enabled MCP servers by keyword (empty query lists available tool names). Returns exact tool names and JSON input schemas for use with mcp_call.",
+            json!({
+                "query":{"type":"string","description":"Space-separated keywords matching tool name or description, or empty string to browse."},
+                "server_id":{"type":["string","null"],"description":"Optional MCP server ID or name to restrict the search."},
+                "limit":{"type":"integer","minimum":1,"maximum":30}
+            }),
+            &["query"],
+        ),
+        def(
+            "mcp_call",
+            "Invoke a deferred tool on an enabled MCP server after discovering its name and input_schema via mcp_search_tools.",
+            json!({
+                "server_id":{"type":"string","description":"MCP server ID or name returned by mcp_search_tools."},
+                "tool_name":{"type":"string","description":"Exact MCP tool name returned by mcp_search_tools."},
+                "arguments":{"type":"object","description":"JSON object matching the tool's input_schema."}
+            }),
+            &["server_id", "tool_name", "arguments"],
+        ),
+    ]
+}
+
 pub(super) fn enable_workspace_selection(definitions: &mut [Definition]) {
     for tool in definitions.iter_mut().filter(|tool| {
         matches!(
@@ -264,6 +295,9 @@ pub(super) fn enable_workspace_selection(definitions: &mut [Definition]) {
             "read_project_instructions"
                 | "list_files"
                 | "read_file"
+                | "grep_files"
+                | "find_files"
+                | "apply_patch"
                 | "write_file"
                 | "run_command"
                 | "publish_artifact"

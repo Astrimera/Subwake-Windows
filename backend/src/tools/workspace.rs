@@ -99,6 +99,19 @@ impl Tools {
                 }
                 Ok(result)
             }
+            "apply_patch" => {
+                let guard = writes.lock_owned().await;
+                tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    crate::files::patch::apply(
+                        &root,
+                        required(&args, "patch")?,
+                        args.get("expected_sha256"),
+                    )
+                })
+                .await
+                .map_err(Fault::internal)?
+            }
             "write_file" => {
                 let guard = writes.lock_owned().await;
                 tokio::task::spawn_blocking(move || {
@@ -113,7 +126,7 @@ impl Tools {
                 .await
                 .map_err(Fault::internal)?
             }
-            "list_files" | "read_file" => {
+            "list_files" | "read_file" | "grep_files" | "find_files" => {
                 let action = name.to_owned();
                 tokio::task::spawn_blocking(move || workspace_read(&root, &action, &args))
                     .await
@@ -124,15 +137,32 @@ impl Tools {
     }
 }
 
+pub(super) fn run_readonly(root: &Path, name: &str, args: &Value) -> Result<Value> {
+    workspace_read(root, name, args)
+}
+
 fn workspace_read(root: &Path, name: &str, args: &Value) -> Result<Value> {
-    if name == "list_files" {
-        workspace::list(root, args["path"].as_str())
-    } else {
-        workspace::read_text(
+    match name {
+        "list_files" => workspace::list(root, args["path"].as_str()),
+        "grep_files" => crate::files::search::grep(
+            root,
+            required(args, "pattern")?,
+            args["path"].as_str(),
+            args["glob"].as_str(),
+            args["case_sensitive"].as_bool().unwrap_or(true),
+            args["max_results"].as_u64().unwrap_or(50) as usize,
+        ),
+        "find_files" => crate::files::search::find(
+            root,
+            args["pattern"].as_str(),
+            args["path"].as_str(),
+            args["max_results"].as_u64().unwrap_or(200) as usize,
+        ),
+        _ => workspace::read_text(
             root,
             required(args, "path")?,
             args["start_line"].as_u64().unwrap_or(1) as usize,
             args["line_count"].as_u64().unwrap_or(180) as usize,
-        )
+        ),
     }
 }

@@ -36,6 +36,18 @@ pub fn request(
         if let Some(key) = cache_key.filter(|key| !key.is_empty()) {
             body["prompt_cache_key"] = json!(key);
         }
+        let is_official_openai = !is_chatgpt
+            && selected
+                .model
+                .spec
+                .endpoint()
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .as_deref()
+                == Some("api.openai.com");
+        if is_official_openai {
+            body["prompt_cache_retention"] = json!("24h");
+        }
         if is_chatgpt {
             body["include"] = json!(["reasoning.encrypted_content"]);
             body["parallel_tool_calls"] = json!(true);
@@ -45,7 +57,11 @@ pub fn request(
             }
         }
         if let Some(level) = effort {
-            body["reasoning"] = json!({"effort":level});
+            let mut reasoning = json!({"effort":level});
+            if (is_chatgpt || is_official_openai) && !matches!(level, "none" | "minimal") {
+                reasoning["summary"] = json!("auto");
+            }
+            body["reasoning"] = reasoning;
         }
     } else {
         input.push(json!({"role":"system","content":instructions}));

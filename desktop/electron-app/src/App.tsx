@@ -1331,6 +1331,36 @@ export function App() {
       const activeId = activeChatIdRef.current;
 
       switch (ev.kind) {
+        case "model.reasoning": {
+          const runId = ev.run_id;
+          const chatId = ev.chat_id;
+          const step = typeof ev.data?.step === "number" ? ev.data.step : 0;
+          const summaryText = typeof ev.data?.text === "string" ? ev.data.text : "";
+          if (runId && chatId && summaryText) {
+            setStreamingDeltasByRun((prev) => {
+              const existing = prev[runId];
+              const sameStep =
+                existing && existing.step === step && existing.settledMessageSeq == null;
+              return {
+                ...prev,
+                [runId]: {
+                  runId,
+                  chatId,
+                  step,
+                  text: sameStep ? existing.text : "",
+                  reasoning: sameStep
+                    ? (existing.reasoning || "") + summaryText
+                    : summaryText,
+                  updatedAt: ev.created_at || Date.now(),
+                  settledMessageSeq: null,
+                  settledAt: null,
+                },
+              };
+            });
+          }
+          break;
+        }
+
         case "model.delta": {
           const runId = ev.run_id;
           const chatId = ev.chat_id;
@@ -1339,10 +1369,9 @@ export function App() {
           if (runId && chatId && deltaText) {
             setStreamingDeltasByRun((prev) => {
               const existing = prev[runId];
-              const nextText =
-                existing && existing.step === step && existing.settledMessageSeq == null
-                  ? existing.text + deltaText
-                  : deltaText;
+              const sameStep =
+                existing && existing.step === step && existing.settledMessageSeq == null;
+              const nextText = sameStep ? existing.text + deltaText : deltaText;
               return {
                 ...prev,
                 [runId]: {
@@ -1350,6 +1379,7 @@ export function App() {
                   chatId,
                   step,
                   text: nextText,
+                  reasoning: sameStep ? existing.reasoning ?? null : null,
                   updatedAt: ev.created_at || Date.now(),
                   settledMessageSeq: null,
                   settledAt: null,

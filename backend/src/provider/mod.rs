@@ -8,6 +8,7 @@ pub mod preferences;
 pub mod registry;
 mod requests;
 mod responses;
+mod responses_ws;
 pub mod secret;
 pub mod services;
 pub mod stream;
@@ -62,6 +63,7 @@ pub struct Reply {
     pub provider_items: Vec<Value>,
     pub usage: Value,
     pub streamed: bool,
+    pub response_id: Option<String>,
 }
 
 pub struct Prompt<'a> {
@@ -105,11 +107,31 @@ pub async fn generate_with_store<F, Fut>(
     store: Option<&Store>,
     selected: &RegistryReply,
     prompt: Prompt<'_>,
-    mut text: F,
+    text: F,
 ) -> Result<Reply>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<()>>,
+{
+    generate_stream(client, store, selected, prompt, text, |_| {
+        std::future::ready(Ok(()))
+    })
+    .await
+}
+
+pub async fn generate_stream<F, Fut, R, RFut>(
+    client: &reqwest::Client,
+    store: Option<&Store>,
+    selected: &RegistryReply,
+    prompt: Prompt<'_>,
+    mut text: F,
+    mut reasoning: R,
+) -> Result<Reply>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<()>>,
+    R: FnMut(String) -> RFut,
+    RFut: Future<Output = Result<()>>,
 {
     let endpoint = selected.model.spec.endpoint()?;
     let wire = selected.model.spec.wire;
@@ -136,11 +158,40 @@ where
         prompt.files,
         prompt.tools,
     );
+    if let Some(key) = prompt.cache_key.filter(|k| !k.is_empty()) {
+        observe_request_prefix(&format!("{binding}:{key}"), key, &request);
+    }
     if serde_json::to_vec(&request)?.len() > 28 * 1024 * 1024 {
         return Err(Fault::invalid("model input exceeds Subwake transport limit"));
     }
     tokio::time::timeout(MODEL_TIME_LIMIT, async {
         let mut active_chatgpt = selected.chatgpt.clone();
+        if responses_ws::should_use(selected, &endpoint) {
+            let ws_access = if is_chatgpt {
+                active_chatgpt.as_ref()
+            } else {
+                None
+            };
+            if !is_chatgpt || ws_access.is_some() {
+                match responses_ws::execute(
+                    &endpoint,
+                    selected,
+                    ws_access,
+                    &binding,
+                    &prompt,
+                    &request,
+                    &mut text,
+                    &mut reasoning,
+                )
+                .await?
+                {
+                    responses_ws::WsAttempt::Completed(reply) => return Ok(reply),
+                    responses_ws::WsAttempt::FallbackToHttp(reason) => {
+                        tracing::debug!(endpoint = %endpoint, reason = %reason, "Falling back from Responses WebSocket to HTTP SSE");
+                    }
+                }
+            }
+        }
         let mut refreshed_on_401 = false;
         let mut failed_over_on_429 = false;
         let mut attempt = 0;
@@ -184,10 +235,25 @@ where
                         }
                     }
                     let mut delivered_text = false;
-                    let result = read_reply(response, wire, is_chatgpt, &binding, &mut |delta| {
-                        delivered_text = true;
-                        text(delta)
-                    })
+                    let turn_access = if is_chatgpt {
+                        active_chatgpt.as_ref()
+                    } else {
+                        None
+                    };
+                    let result = read_reply(
+                        response,
+                        wire,
+                        is_chatgpt,
+                        &binding,
+                        &endpoint,
+                        turn_access,
+                        prompt.turn_id,
+                        &mut |delta| {
+                            delivered_text = true;
+                            text(delta)
+                        },
+                        &mut reasoning,
+                    )
                     .await;
                     match result {
                         Err(error) if error.is_transient_transport() && !delivered_text => error,
@@ -281,19 +347,26 @@ where
     .map_err(|_| Fault::upstream("model request exceeded its total time limit"))?
 }
 
-const DELTA_FLUSH_BYTES: usize = 64;
-const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(75);
+pub(super) const DELTA_FLUSH_BYTES: usize = 64;
+pub(super) const DELTA_FLUSH_INTERVAL: Duration = Duration::from_millis(75);
 
-async fn read_reply<F, Fut>(
+#[allow(clippy::too_many_arguments)]
+async fn read_reply<F, Fut, R, RFut>(
     response: reqwest::Response,
     wire: Wire,
     is_chatgpt: bool,
     binding: &str,
+    endpoint: &reqwest::Url,
+    access: Option<&chatgpt::ChatgptAccess>,
+    turn_id: Option<&str>,
     text: &mut F,
+    reasoning: &mut R,
 ) -> Result<Reply>
 where
     F: FnMut(String) -> Fut,
     Fut: Future<Output = Result<()>>,
+    R: FnMut(String) -> RFut,
+    RFut: Future<Output = Result<()>>,
 {
     let content_type = response
         .headers()
@@ -309,19 +382,35 @@ where
         let mut chat = chat::ChatEvents::default();
         let mut done = false;
         let mut pending = String::new();
+        let mut pending_reasoning = String::new();
         let mut received = 0usize;
         let mut last_flush = tokio::time::Instant::now();
+        let mut last_reasoning_flush = tokio::time::Instant::now();
         loop {
-            let frame = if pending.is_empty() {
+            let frame = if pending.is_empty() && pending_reasoning.is_empty() {
                 frames.next().await
             } else {
-                let deadline = last_flush + DELTA_FLUSH_INTERVAL;
+                let deadline = match (!pending.is_empty(), !pending_reasoning.is_empty()) {
+                    (true, true) => (last_flush + DELTA_FLUSH_INTERVAL)
+                        .min(last_reasoning_flush + DELTA_FLUSH_INTERVAL),
+                    (true, false) => last_flush + DELTA_FLUSH_INTERVAL,
+                    (false, true) => last_reasoning_flush + DELTA_FLUSH_INTERVAL,
+                    (false, false) => unreachable!(),
+                };
                 tokio::select! {
                     biased;
                     frame = frames.next() => frame,
                     _ = tokio::time::sleep_until(deadline) => {
-                        text(std::mem::take(&mut pending)).await?;
-                        last_flush = tokio::time::Instant::now();
+                        if !pending.is_empty() && last_flush.elapsed() >= DELTA_FLUSH_INTERVAL {
+                            text(std::mem::take(&mut pending)).await?;
+                            last_flush = tokio::time::Instant::now();
+                        }
+                        if !pending_reasoning.is_empty()
+                            && last_reasoning_flush.elapsed() >= DELTA_FLUSH_INTERVAL
+                        {
+                            reasoning(std::mem::take(&mut pending_reasoning)).await?;
+                            last_reasoning_flush = tokio::time::Instant::now();
+                        }
                         continue;
                     }
                 }
@@ -329,38 +418,69 @@ where
             let Some(frame) = frame else {
                 break;
             };
-            let next = match frame? {
+            let event = match frame? {
                 stream::Frame::Done => {
                     done = true;
                     break;
                 }
                 stream::Frame::Data(value) => match wire {
-                    Wire::Responses => responses.push(value)?,
-                    Wire::ChatCompletions => chat.push(value)?,
+                    Wire::Responses => responses.push_event(value)?,
+                    Wire::ChatCompletions => match chat.push(value)? {
+                        Some(delta) if !delta.is_empty() => responses::StreamEvent::Text(delta),
+                        _ => responses::StreamEvent::None,
+                    },
                 },
             };
-            if let Some(delta) = next.filter(|delta| !delta.is_empty()) {
-                received += delta.len();
-                if received > 1024 * 1024 {
-                    return Err(Fault::upstream("model output is too large"));
+            match event {
+                responses::StreamEvent::Text(delta) if !delta.is_empty() => {
+                    if !pending_reasoning.is_empty() {
+                        reasoning(std::mem::take(&mut pending_reasoning)).await?;
+                        last_reasoning_flush = tokio::time::Instant::now();
+                    }
+                    received += delta.len();
+                    if received > 1024 * 1024 {
+                        return Err(Fault::upstream("model output is too large"));
+                    }
+                    pending.push_str(&delta);
+                    if received == delta.len()
+                        || pending.len() >= DELTA_FLUSH_BYTES
+                        || last_flush.elapsed() >= DELTA_FLUSH_INTERVAL
+                    {
+                        text(std::mem::take(&mut pending)).await?;
+                        last_flush = tokio::time::Instant::now();
+                    }
                 }
-                pending.push_str(&delta);
-                if received == delta.len()
-                    || pending.len() >= DELTA_FLUSH_BYTES
-                    || last_flush.elapsed() >= DELTA_FLUSH_INTERVAL
-                {
-                    text(std::mem::take(&mut pending)).await?;
-                    last_flush = tokio::time::Instant::now();
+                responses::StreamEvent::Reasoning(delta) if !delta.is_empty() => {
+                    pending_reasoning.push_str(&delta);
+                    if pending_reasoning.len() >= DELTA_FLUSH_BYTES
+                        || last_reasoning_flush.elapsed() >= DELTA_FLUSH_INTERVAL
+                    {
+                        reasoning(std::mem::take(&mut pending_reasoning)).await?;
+                        last_reasoning_flush = tokio::time::Instant::now();
+                    }
                 }
-            } else if !pending.is_empty() {
-                // Flush trailing text immediately when transitioning to non-text SSE frames
-                // (e.g., output_text.done or tool-call argument deltas).
-                text(std::mem::take(&mut pending)).await?;
-                last_flush = tokio::time::Instant::now();
+                responses::StreamEvent::TurnState(token) => {
+                    if let Some(access) = access {
+                        chatgpt_affinity::observe_turn_state(endpoint, access, turn_id, &token);
+                    }
+                }
+                _ => {
+                    if !pending.is_empty() {
+                        text(std::mem::take(&mut pending)).await?;
+                        last_flush = tokio::time::Instant::now();
+                    }
+                    if !pending_reasoning.is_empty() {
+                        reasoning(std::mem::take(&mut pending_reasoning)).await?;
+                        last_reasoning_flush = tokio::time::Instant::now();
+                    }
+                }
             }
             if wire == Wire::Responses && responses.done() {
                 break;
             }
+        }
+        if !pending_reasoning.is_empty() {
+            reasoning(pending_reasoning).await?;
         }
         if !pending.is_empty() {
             text(pending).await?;
@@ -487,4 +607,79 @@ fn parse_retry_after_from_body(body: &str) -> Option<i64> {
         }
     }
     None
+}
+
+struct PrefixFingerprint {
+    instructions: String,
+    tools: String,
+    items: Vec<String>,
+}
+
+fn observe_request_prefix(scope_key: &str, cache_key: &str, request: &Value) {
+    use std::sync::{Mutex, OnceLock};
+    static PREV: OnceLock<Mutex<HashMap<String, PrefixFingerprint>>> = OnceLock::new();
+
+    let instructions = digest(
+        request
+            .get("instructions")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    let tools = digest(
+        request
+            .get("tools")
+            .map(Value::to_string)
+            .unwrap_or_default()
+            .as_bytes(),
+    );
+    let items: Vec<String> = request
+        .get("input")
+        .or_else(|| request.get("messages"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|entry| digest(entry.to_string().as_bytes()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let map = PREV.get_or_init(Default::default);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prev) = guard.get(scope_key) {
+        if prev.instructions != instructions {
+            tracing::info!(chat = %cache_key, "Subwake prompt prefix diverged at instructions");
+        } else if prev.tools != tools {
+            tracing::info!(chat = %cache_key, "Subwake prompt prefix diverged at tools");
+        } else {
+            let shared = prev.items.len().min(items.len());
+            if let Some(idx) = (0..shared).find(|&i| prev.items[i] != items[i]) {
+                tracing::info!(
+                    chat = %cache_key,
+                    diverged_index = idx,
+                    prev_items = prev.items.len(),
+                    curr_items = items.len(),
+                    "Subwake prompt prefix diverged at history item"
+                );
+            } else if items.len() < prev.items.len() {
+                tracing::info!(
+                    chat = %cache_key,
+                    prev_items = prev.items.len(),
+                    curr_items = items.len(),
+                    "Subwake prompt prefix shrank (compaction/reset)"
+                );
+            }
+        }
+    }
+    if guard.len() >= 256 && !guard.contains_key(scope_key) {
+        guard.clear();
+    }
+    guard.insert(
+        scope_key.to_owned(),
+        PrefixFingerprint {
+            instructions,
+            tools,
+            items,
+        },
+    );
 }

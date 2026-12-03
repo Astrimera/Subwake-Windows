@@ -33,8 +33,31 @@ impl Store {
     }
 
     pub async fn decide(&self, approval: &str, allow: bool) -> Result<Run> {
+        self.decide_with_options(approval, allow, false).await
+    }
+
+    pub async fn decide_with_options(
+        &self,
+        approval: &str,
+        allow: bool,
+        remember_prefix: bool,
+    ) -> Result<Run> {
         let mut tx = self.write().await?;
         let run = Self::decide_in(&mut tx, approval, allow).await?;
+        if allow && remember_prefix {
+            let detail: Option<String> =
+                sqlx::query_scalar("SELECT detail FROM approvals WHERE id=?")
+                    .bind(approval)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if let Some(raw) = detail
+                && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+                && parsed["tool"] == "run_command"
+                && let Some(command) = parsed["arguments"]["command"].as_str()
+            {
+                let _ = super::execpolicy::remember_prefix_in(&mut tx, command).await?;
+            }
+        }
         self.commit(tx).await?;
         Ok(run)
     }
