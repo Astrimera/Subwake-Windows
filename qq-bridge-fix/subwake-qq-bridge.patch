@@ -1,0 +1,245 @@
+diff --git a/backend/src/qq_bridge/native/driver.cjs b/backend/src/qq_bridge/native/driver.cjs
+index 5deaed4..594dabf 100644
+--- a/backend/src/qq_bridge/native/driver.cjs
++++ b/backend/src/qq_bridge/native/driver.cjs
+@@ -3,6 +3,8 @@
+ // The SDK is a N-API addon. This boundary contains SDK calls only; CodeY owns
+ // authorization, durable intake, queues, retries and user-facing state in Rust.
+ const { Kernel } = require("./sdk.cjs");
++const { createConnection } = require("node:net");
++const output = createConnection(process.argv[4]);
+ const kernel = new Kernel(require(process.argv[2]), process.argv[3], emit);
+ let buffered = "";
+ let active = 0;
+@@ -11,9 +13,10 @@ function emit(value) {
+   const line = JSON.stringify(value, (_, v) => typeof v === "bigint" ? String(v) : v) + "\n";
+   queuedBytes += Buffer.byteLength(line);
+   if (queuedBytes > 8 * 1024 * 1024) process.exit(72);
+-  process.stdout.write(line, () => { queuedBytes -= Buffer.byteLength(line); });
++  output.write(line, () => { queuedBytes -= Buffer.byteLength(line); });
+ }
+-process.stdout.on("error", () => process.exit(0));
++output.on("close", () => process.exit(0));
++output.on("error", () => process.exit(0));
+ process.stdin.setEncoding("utf8");
+ process.stdin.on("data", (chunk) => {
+   buffered += chunk;
+@@ -40,4 +43,4 @@ process.stdin.on("end", () => process.exit(0));
+ process.stdin.on("error", () => process.exit(0));
+ process.on("uncaughtException", () => process.exit(76));
+ process.on("unhandledRejection", () => process.exit(77));
+-emit({ type: "ready", protocol: 1, node: process.versions.node });
++output.once("connect", () => emit({ type: "ready", protocol: 1, node: process.versions.node }));
+diff --git a/backend/src/qq_bridge/native/mod.rs b/backend/src/qq_bridge/native/mod.rs
+index 398353a..60b1ce8 100644
+--- a/backend/src/qq_bridge/native/mod.rs
++++ b/backend/src/qq_bridge/native/mod.rs
+@@ -114,20 +114,10 @@ impl NativeClient {
+             .arg(&prepared.profile)
+             .current_dir(root)
+             .stdin(Stdio::piped())
+-            .stdout(Stdio::piped())
++            .stdout(Stdio::null())
+             .stderr(Stdio::null())
+             .kill_on_drop(true);
+-        #[cfg(windows)]
+-        command.creation_flags(0x0800_0000);
+-        let mut child = command.spawn().map_err(Fault::internal)?;
+-        let input = child
+-            .stdin
+-            .take()
+-            .ok_or_else(|| Fault::internal("QQ 输入管道不可用"))?;
+-        let output = child
+-            .stdout
+-            .take()
+-            .ok_or_else(|| Fault::internal("QQ 输出管道不可用"))?;
++        let (child, input, output) = spawn_worker(&mut command).await?;
+         let generation = self.inner.generation.load(Ordering::SeqCst);
+         {
+             let mut state = self.inner.state.lock().await;
+@@ -197,6 +187,46 @@ impl NativeClient {
+             .map_err(|_| Fault::upstream("原生 QQ 请求超时，发送结果需核对"))?
+     }
+ }
++
++#[cfg(windows)]
++async fn spawn_worker(
++    command: &mut Command,
++) -> Result<(Child, ChildStdin, tokio::net::windows::named_pipe::NamedPipeServer)> {
++    use tokio::net::windows::named_pipe::ServerOptions;
++
++    // The SDK can write its own logs to stdout. Only driver frames use this pipe.
++    let name = format!(r"\\.\pipe\Subwake.Qq.{}", uuid::Uuid::new_v4());
++    let output = ServerOptions::new()
++        .first_pipe_instance(true)
++        .reject_remote_clients(true)
++        .create(&name)
++        .map_err(Fault::internal)?;
++    command.arg(name).creation_flags(0x0800_0000);
++    let mut child = command.spawn().map_err(Fault::internal)?;
++    // Child::wait closes any stdin handle still owned by the child.
++    let input = child
++        .stdin
++        .take()
++        .ok_or_else(|| Fault::internal("QQ 输入管道不可用"))?;
++    tokio::select! {
++        connected = tokio::time::timeout(Duration::from_secs(10), output.connect()) => {
++            connected
++                .map_err(|_| Fault::upstream("原生 QQ 通信通道连接超时"))?
++                .map_err(Fault::internal)?;
++        }
++        exited = child.wait() => {
++            let status = exited.map_err(Fault::internal)?;
++            return Err(Fault::upstream(format!("原生 QQ 连接器在建立通信前退出：{status}")));
++        }
++    }
++    Ok((child, input, output))
++}
++
++#[cfg(not(windows))]
++async fn spawn_worker(_: &mut Command) -> Result<(Child, ChildStdin, tokio::io::Empty)> {
++    Err(Fault::invalid("原生 QQ 连接器目前支持 Windows x64"))
++}
++
+ struct PendingGuard {
+     id: u64,
+     pending: Pending,
+diff --git a/backend/src/qq_bridge/native/prepare.rs b/backend/src/qq_bridge/native/prepare.rs
+index 2df87d5..1255e53 100644
+--- a/backend/src/qq_bridge/native/prepare.rs
++++ b/backend/src/qq_bridge/native/prepare.rs
+@@ -18,14 +18,24 @@ pub(super) fn prepare(store: &Store) -> Result<Prepared> {
+     let program_files = std::env::var_os("ProgramFiles")
+         .map(PathBuf::from)
+         .unwrap_or_else(|| PathBuf::from("C:/Program Files"));
+-    let source =
+-        program_files.join("Tencent/QQNT/versions/9.9.19-35469/resources/app/wrapper.node");
++    let bundled = std::env::current_exe()
++        .ok()
++        .and_then(|exe| exe.parent().map(|directory| directory.join("qq-runtime")))
++        .filter(|directory| directory.is_dir());
++    let sdk_root = program_files.join("Tencent/QQNT/versions/9.9.19-35469");
++    let source = bundled.as_ref().map_or_else(
++        || sdk_root.join("resources/app/wrapper.node"),
++        |directory| directory.join("wrapper.node"),
++    );
+     let mut module = std::fs::read(&source)
+         .map_err(|_| Fault::invalid("未找到已验证的 QQ 9.9.19-35469 原生组件"))?;
+     if digest(&module) != SDK_SHA {
+         return Err(Fault::invalid("QQ 原生组件版本或哈希不匹配，已停止加载"));
+     }
+-    let node = program_files.join("nodejs/node.exe");
++    let node = bundled.as_ref().map_or_else(
++        || program_files.join("nodejs/node.exe"),
++        |directory| directory.join("node.exe"),
++    );
+     let host = std::fs::read(&node)
+         .map_err(|_| Fault::invalid("未找到独立 Node.js 运行时，请安装 Node.js 20 x64"))?;
+     verify_node_exports(&host)?;
+@@ -62,10 +72,13 @@ pub(super) fn prepare(store: &Store) -> Result<Prepared> {
+     let output = directory.path();
+     std::fs::write(output.join("wrapper.node"), module).map_err(Fault::internal)?;
+     std::fs::write(output.join("node.exe"), host).map_err(Fault::internal)?;
+-    let sdk_root = program_files.join("Tencent/QQNT/versions/9.9.19-35469");
+     let dependencies: Vec<Dependency> = serde_json::from_str(include_str!("dependencies.json"))?;
+     for dependency in dependencies {
+-        let data = std::fs::read(sdk_root.join(&dependency.relative)).map_err(Fault::internal)?;
++        let source = bundled.as_ref().map_or_else(
++            || sdk_root.join(&dependency.relative),
++            |directory| directory.join(&dependency.name),
++        );
++        let data = std::fs::read(source).map_err(Fault::internal)?;
+         if digest(&data) != dependency.sha256 {
+             return Err(Fault::invalid(format!(
+                 "QQ 原生依赖校验失败: {}",
+diff --git a/backend/src/qq_bridge/native/reader.rs b/backend/src/qq_bridge/native/reader.rs
+index 6d45372..b5cef54 100644
+--- a/backend/src/qq_bridge/native/reader.rs
++++ b/backend/src/qq_bridge/native/reader.rs
+@@ -6,8 +6,7 @@ use std::sync::{
+     atomic::{AtomicUsize, Ordering},
+ };
+ use tokio::{
+-    io::{AsyncBufRead, BufReader},
+-    process::ChildStdout,
++    io::{AsyncBufRead, AsyncRead, BufReader},
+     sync::mpsc,
+ };
+ 
+@@ -83,9 +82,9 @@ mod tests {
+ }
+ 
+ impl NativeClient {
+-    pub(super) fn spawn_reader(
++    pub(super) fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
+         &self,
+-        output: ChildStdout,
++        output: R,
+         service: Weak<Service>,
+         generation: u64,
+     ) {
+diff --git a/backend/src/qq_bridge/native/tests/lifecycle.test.cjs b/backend/src/qq_bridge/native/tests/lifecycle.test.cjs
+index d144fad..e91e073 100644
+--- a/backend/src/qq_bridge/native/tests/lifecycle.test.cjs
++++ b/backend/src/qq_bridge/native/tests/lifecycle.test.cjs
+@@ -4,6 +4,10 @@ const assert = require("node:assert/strict");
+ const os = require("node:os");
+ const fs = require("node:fs/promises");
+ const path = require("node:path");
++const { spawn } = require("node:child_process");
++const { once } = require("node:events");
++const net = require("node:net");
++const readline = require("node:readline");
+ const { Kernel } = require("../sdk.cjs");
+ const { initializeSession } = require("../session.cjs");
+ const { Transfers } = require("../transfers.cjs");
+@@ -74,3 +78,49 @@ test("private messages use their actual chat type for SDK message identifiers",
+     session: { getMsgService: () => service, getMSFService: () => ({ getServerTime: () => 1 }) } });
+   assert.equal((await transfers.sendText({ uin: "123456789", text: "test" })).message_id, "1234567890123456789");
+ });
++
++test("the native driver keeps SDK stdout out of the protocol", { timeout: 10000 }, async (t) => {
++  const root = await fs.mkdtemp(path.join(os.tmpdir(), "subwake-qq-pipe-test-"));
++  const name = path.basename(root);
++  const endpoint = process.platform === "win32"
++    ? "\\\\.\\pipe\\Subwake.Qq.Test." + name
++    : path.join(root, "protocol.sock");
++  const server = net.createServer();
++  const accepted = once(server, "connection", { signal: t.signal });
++  let worker;
++  let output;
++  let closed;
++  t.after(async () => {
++    output?.destroy();
++    worker?.kill();
++    if (closed) await closed;
++    if (server.listening) await new Promise(resolve => server.close(resolve));
++    const relative = path.relative(path.resolve(os.tmpdir()), path.resolve(root));
++    assert.ok(relative.startsWith("subwake-qq-pipe-test-") && !relative.includes(path.sep));
++    await fs.rm(root, { recursive: true, force: true });
++  });
++  server.listen(endpoint);
++  await once(server, "listening", { signal: t.signal });
++
++  const addon = path.join(root, "addon.cjs");
++  const noise = "QQ SDK: diagnostic output on standard output\n";
++  await fs.writeFile(addon, 'require("node:fs").writeSync(1, ' + JSON.stringify(noise) + ');');
++  worker = spawn(process.execPath, [path.join(__dirname, "../driver.cjs"), addon, root, endpoint], {
++    stdio: ["pipe", "pipe", "ignore"],
++    windowsHide: true,
++  });
++  closed = once(worker, "close");
++  const stdout = [];
++  worker.stdout.setEncoding("utf8");
++  worker.stdout.on("data", chunk => stdout.push(chunk));
++
++  [output] = await accepted;
++  const lines = readline.createInterface({ input: output, crlfDelay: Infinity })[Symbol.asyncIterator]();
++  assert.equal(JSON.parse((await lines.next()).value).type, "ready");
++  worker.stdin.write(JSON.stringify({ id: 1, method: "status", params: {} }) + "\n");
++  const response = JSON.parse((await lines.next()).value);
++  assert.deepEqual(response, { type: "response", id: 1, ok: true, result: { phase: "idle", online: false } });
++  worker.stdin.end();
++  assert.deepEqual(await closed, [0, null]);
++  assert.equal(stdout.join(""), noise);
++});
