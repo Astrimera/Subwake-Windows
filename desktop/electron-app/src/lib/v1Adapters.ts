@@ -839,6 +839,15 @@ export function mergeV1InputsMonotonic(
   return [...merged.values()].sort((a, b) => a.seq - b.seq);
 }
 
+function isInternalSystemNotice(text: string | null | undefined): boolean {
+  const trimmed = (text || "").trimStart();
+  return (
+    trimmed.startsWith("<system_context_update>") ||
+    trimmed.startsWith("<codex_compaction_summary>") ||
+    trimmed.startsWith("<turn_aborted>")
+  );
+}
+
 /**
  * Merges persisted v1 messages, accepted input receipts (deduplicating ONLY when the
  * corresponding message seq is actually present in `messages`), local optimistic user
@@ -877,11 +886,12 @@ export function buildV1ConversationMessages(params: {
   }
 
   const orderedMessages = [...messages].sort((a, b) => a.seq - b.seq);
+  let minMaterializedSeq = Infinity;
   let maxMaterializedSeq = -Infinity;
-  let awaitingOpeningReply = false;
 
   for (const msg of orderedMessages) {
     materializedMessageSeqs.add(msg.seq);
+    if (msg.seq < minMaterializedSeq) minMaterializedSeq = msg.seq;
     if (msg.seq > maxMaterializedSeq) maxMaterializedSeq = msg.seq;
     const item = msg.item;
     if (item.type === "user") {
@@ -890,10 +900,8 @@ export function buildV1ConversationMessages(params: {
         seenRequestIds.add(receipt.request_id);
       }
       if (supervisor && receipt?.user_authored === false) {
-        awaitingOpeningReply = false;
         continue;
       }
-      awaitingOpeningReply = true;
       const attachments =
         Array.isArray(item.files) && item.files.length > 0
           ? buildAttachmentsFromFileIds(item.files, filesById)
@@ -916,37 +924,46 @@ export function buildV1ConversationMessages(params: {
         attachments,
       });
     } else if (item.type === "assistant") {
-      const hasAnyCalls = Array.isArray(item.calls) && item.calls.length > 0;
       const trimmedText = (item.text || "").trim();
-      const isOpeningReply = awaitingOpeningReply && trimmedText.length > 0;
-      // In supervisor chats, keep empty-text tool calls hidden, while preserving non-empty
-      // mid-turn assistant text as collapsible commentary so streamed replies never vanish.
-      if (supervisor && hasAnyCalls && !trimmedText) continue;
       const calls = Array.isArray(item.calls)
         ? item.calls.filter((call) => call.name !== "propose_responsibility")
         : [];
       const hasCalls = calls.length > 0;
-      const callSummary = calls.map((c) => `${c.name}()`).join(" · ");
-      const text = isOpeningReply ? item.text : item.text || (hasCalls ? callSummary : "");
-      if (!text.trim() && !hasCalls) continue;
-      const phase = isOpeningReply || !hasCalls ? "final_answer" : "commentary";
-      if (phase === "final_answer") {
-        awaitingOpeningReply = false;
+      // Render every non-empty assistant prose reply as a top-level visible message in both
+      // supervisor chats (matching QQ bridge 1:1) and hands-on Codex/Quick chats.
+      if (trimmedText.length > 0) {
+        out.push({
+          id: `msg:${msg.seq}`,
+          session_id: chatId,
+          thread_id: chatId,
+          role: "assistant",
+          text: item.text,
+          status: "delivered",
+          created: msg.created_at / 1000,
+          phase: "final_answer",
+          updated_revision: msg.seq,
+          notification_sequence: msg.seq,
+          seq: msg.seq,
+          run_id: msg.run_id,
+        });
       }
-      out.push({
-        id: `msg:${msg.seq}`,
-        session_id: chatId,
-        thread_id: chatId,
-        role: "assistant",
-        text,
-        status: "delivered",
-        created: msg.created_at / 1000,
-        phase,
-        updated_revision: msg.seq,
-        notification_sequence: msg.seq,
-        seq: msg.seq,
-        run_id: msg.run_id,
-      });
+      if (!supervisor && hasCalls) {
+        const callSummary = calls.map((c) => `${c.name}()`).join(" · ");
+        out.push({
+          id: trimmedText.length > 0 ? `msg:${msg.seq}:calls` : `msg:${msg.seq}`,
+          session_id: chatId,
+          thread_id: chatId,
+          role: "progress",
+          text: callSummary,
+          status: "delivered",
+          created: msg.created_at / 1000,
+          phase: "commentary",
+          updated_revision: msg.seq,
+          notification_sequence: msg.seq,
+          seq: msg.seq,
+          run_id: msg.run_id,
+        });
+      }
     } else if (item.type === "tool") {
       const proposal = item.name === "propose_responsibility" ? readWorkProposal(item.output) : null;
       if (supervisor && !proposal) continue;
@@ -968,8 +985,8 @@ export function buildV1ConversationMessages(params: {
         tool_output: item.output,
       });
     } else if (item.type === "notice") {
+      if (isInternalSystemNotice(item.text)) continue;
       if (supervisor && isDelegationNotice(item.text)) {
-        awaitingOpeningReply = false;
         continue;
       }
       out.push({
@@ -989,15 +1006,19 @@ export function buildV1ConversationMessages(params: {
     }
   }
 
-  // Append any accepted input receipts whose message_seq is NOT YET present in `messages`.
-  // Previously this checked `appliedMessageSeqs` populated from `inputs` itself, which caused
-  // applied inputs to vanish whenever `inputs` refreshed slightly ahead of `messages`.
+  // Append any accepted input receipts whose message_seq is NOT YET present in `messages`,
+  // while skipping older already-materialized receipts before our loaded `messages` window so
+  // truncated history never renders a wall of unanswered user bubbles without assistant replies.
   const seenReceiptKeys = new Set<string>();
   for (const inp of inputs) {
     if (inp.request_id) {
       seenRequestIds.add(inp.request_id);
     }
-    if (typeof inp.message_seq === "number" && materializedMessageSeqs.has(inp.message_seq)) {
+    if (
+      typeof inp.message_seq === "number" &&
+      (materializedMessageSeqs.has(inp.message_seq) ||
+        (minMaterializedSeq !== Infinity && inp.message_seq < minMaterializedSeq))
+    ) {
       continue;
     }
     const dedupKey = `${inp.run_id}:${inp.request_id}`;

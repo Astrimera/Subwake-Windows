@@ -69,14 +69,16 @@ it("groups manager and worker tasks by assignment, retaining independent direct 
   assert.deepEqual(tree[1].children[0].dependencyTitles, ["Direct"]);
 });
 
-it("keeps internal delegation reports and empty tool calls out of the supervisor transcript while preserving text commentary as process steps", () => {
+it("keeps internal delegation reports, system context updates, and empty tool calls out of the supervisor transcript while showing every non-empty assistant reply consistently with QQ", () => {
   const notice = { type: "notice", text: "下属回报 · 核验文件 · 已回报\n已验证。\n任务 t1 · 对话 child · 执行 r1 · 消息 23" };
+  const sysNotice = { type: "notice", text: "<system_context_update>\n[active_plan]\n1. [completed] check\n</system_context_update>" };
   const messages = [
     { seq: 1, item: { type: "user", text: "Internal assignment", files: [] }, created_at: 1 },
     { seq: 2, item: notice, created_at: 2 },
     { seq: 3, item: { type: "assistant", text: "", calls: [{ name: "delegate_task" }] }, created_at: 3 },
     { seq: 4, item: { type: "assistant", text: "Running...", calls: [{ name: "delegate_task" }] }, created_at: 4 },
-    { seq: 5, item: { type: "assistant", text: "已验收。", calls: [] }, created_at: 5 },
+    { seq: 5, item: sysNotice, created_at: 5 },
+    { seq: 6, item: { type: "assistant", text: "已验收。", calls: [] }, created_at: 6 },
   ];
   const inputs = [
     { seq: 1, run_id: "parent", request_id: "task:t1", state: "applied", message_seq: 1,
@@ -94,18 +96,19 @@ it("keeps internal delegation reports and empty tool calls out of the supervisor
   assert.deepEqual(
     chat.map(({ text, phase }) => ({ text, phase })),
     [
-      { text: "Running...", phase: "commentary" },
+      { text: "Running...", phase: "final_answer" },
       { text: "已验收。", phase: "final_answer" },
     ]
   );
   const blocks = formatMod.groupConversationMessages(chat);
   assert.equal(blocks.length, 2);
-  assert.equal(blocks[0].kind, "process");
+  assert.equal(blocks[0].kind, "message");
+  assert.equal(blocks[0].message.text, "Running...");
   assert.equal(blocks[1].kind, "message");
   assert.equal(blocks[1].message.text, "已验收。");
 });
 
-it("keeps the opening reply visible alongside tool calls and folds later mid-turn assistant text into process blocks instead of dropping it", () => {
+it("keeps every non-empty assistant reply visible in supervisor and Quick chats while grouping tool calls cleanly in Quick Chat", () => {
   const messages = [
     { seq: 1, item: { type: "user", text: "帮我查一下项目构建", files: [] }, created_at: 1000 },
     {
@@ -152,23 +155,69 @@ it("keeps the opening reply visible alongside tool calls and folds later mid-tur
     [
       { role: "user", text: "帮我查一下项目构建", phase: null },
       { role: "assistant", text: "收到，我先定位项目并安排构建检查。", phase: "final_answer" },
-      { role: "assistant", text: "Calling delegate_task...", phase: "commentary" },
+      { role: "assistant", text: "Calling delegate_task...", phase: "final_answer" },
       { role: "assistant", text: "已派发给项目负责人执行，完成后第一时间同步你。", phase: "final_answer" },
     ]
   );
 
-  // In Quick Chat (non-supervisor), opening reply also stays a top-level message while tool outputs group into process blocks
+  // In Quick Chat / Codex hands-on chats (non-supervisor), every non-empty assistant commentary
+  // prose reply stays a top-level message outside collapsed tool-call process blocks, just like Codex.
   const quickChat = v1Adapters.buildV1ConversationMessages({
     chatId: "q1", messages, inputs, filesById: new Map(), supervisor: false,
   });
   const blocks = formatMod.groupConversationMessages(quickChat);
+  assert.equal(blocks.length, 6);
   assert.equal(blocks[0].kind, "message");
   assert.equal(blocks[0].message.role, "user");
   assert.equal(blocks[1].kind, "message");
   assert.equal(blocks[1].message.text, "收到，我先定位项目并安排构建检查。");
   assert.equal(blocks[2].kind, "process");
+  assert.deepEqual(
+    blocks[2].messages.map((m) => m.text),
+    ["search_projects()", "search_projects · ok", "read_file()"]
+  );
   assert.equal(blocks[3].kind, "message");
-  assert.equal(blocks[3].message.text, "已派发给项目负责人执行，完成后第一时间同步你。");
+  assert.equal(blocks[3].message.text, "Calling delegate_task...");
+  assert.equal(blocks[4].kind, "process");
+  assert.deepEqual(
+    blocks[4].messages.map((m) => m.text),
+    ["delegate_task()"]
+  );
+  assert.equal(blocks[5].kind, "message");
+  assert.equal(blocks[5].message.text, "已派发给项目负责人执行，完成后第一时间同步你。");
+});
+
+it("does not emit orphan user input receipts older than the loaded messages window", () => {
+  const messages = [
+    { seq: 500, item: { type: "user", text: "最新问题", files: [] }, created_at: 500000 },
+    { seq: 501, item: { type: "assistant", text: "最新回复", calls: [] }, created_at: 501000 },
+  ];
+  const inputs = [
+    // Older materialized inputs outside the loaded [500..501] window MUST NOT appear as unanswered user bubbles
+    { seq: 1, run_id: "r1", request_id: "old-1", state: "applied", message_seq: 100, user_authored: true, item: { type: "user", text: "很早以前的提问1", files: [] }, created_at: 100000 },
+    { seq: 2, run_id: "r1", request_id: "old-2", state: "applied", message_seq: 200, user_authored: true, item: { type: "user", text: "很早以前的提问2", files: [] }, created_at: 200000 },
+    // Already materialized inside window
+    { seq: 3, run_id: "r2", request_id: "cur-1", state: "applied", message_seq: 500, user_authored: true, item: { type: "user", text: "最新问题", files: [] }, created_at: 500000 },
+    // Newly applied ahead of messages refresh (seq > maxMaterializedSeq) and pending (message_seq: null) MUST still show
+    { seq: 4, run_id: "r2", request_id: "new-1", state: "applied", message_seq: 505, user_authored: true, item: { type: "user", text: "刚送达的追问", files: [] }, created_at: 505000 },
+    { seq: 5, run_id: "r2", request_id: "pend-1", state: "pending", message_seq: null, user_authored: true, item: { type: "user", text: "排队中的追问", files: [] }, created_at: 506000 },
+  ];
+  const timeline = v1Adapters.buildV1ConversationMessages({
+    chatId: "top",
+    messages,
+    inputs,
+    filesById: new Map(),
+    supervisor: true,
+  });
+  assert.deepEqual(
+    timeline.map(({ role, text }) => ({ role, text })),
+    [
+      { role: "user", text: "最新问题" },
+      { role: "assistant", text: "最新回复" },
+      { role: "user", text: "刚送达的追问" },
+      { role: "user", text: "排队中的追问" },
+    ]
+  );
 });
 
 it("formats structured TaskCheck objects and preserves human criteria in mapV1TaskToAgentTask", () => {

@@ -74,7 +74,7 @@ export function AgentGroups({
 }: AgentGroupsProps) {
   const { t } = useI18n();
   const [openCards, setOpenCards] = useState<Record<string, boolean>>({});
-  const [endedExpanded, setEndedExpanded] = useState(false);
+  const [endedExpanded, setEndedExpanded] = useState<boolean | null>(null);
   const [interrupting, setInterrupting] = useState<Record<string, boolean>>({});
 
   const { running, ended } = useMemo(() => {
@@ -340,6 +340,8 @@ export function AgentGroups({
     );
   };
 
+  const isEndedOpen = endedExpanded ?? running.length === 0;
+
   if (running.length === 0 && ended.length === 0) {
     return (
       <div className="cy-inspector-empty">
@@ -374,14 +376,14 @@ export function AgentGroups({
         <section
           className="cy-agent-group"
           data-subwake-agent-group="ended"
-          data-open={endedExpanded ? "true" : "false"}
+          data-open={isEndedOpen ? "true" : "false"}
         >
           <button
             type="button"
             className="cy-agent-group-toggle"
-            aria-expanded={endedExpanded}
+            aria-expanded={isEndedOpen}
             aria-controls="cy-ended-agents-list"
-            onClick={() => setEndedExpanded((v) => !v)}
+            onClick={() => setEndedExpanded(!isEndedOpen)}
           >
             <IconChevronDown
               size={13}
@@ -398,13 +400,13 @@ export function AgentGroups({
           <div
             id="cy-ended-agents-list"
             className="cy-accordion-body"
-            data-open={endedExpanded ? "true" : "false"}
-            aria-hidden={!endedExpanded}
+            data-open={isEndedOpen ? "true" : "false"}
+            aria-hidden={!isEndedOpen}
           >
             <div className="cy-accordion-inner">
               <div className="cy-agent-card-list cy-agent-card-list-ended">
                 {ended.map((agent) =>
-                  renderAgentCard(agent, endedExpanded, false)
+                  renderAgentCard(agent, isEndedOpen, false)
                 )}
               </div>
             </div>

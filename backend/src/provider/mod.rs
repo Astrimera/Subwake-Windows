@@ -25,9 +25,17 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const MODEL_TIME_LIMIT: Duration = Duration::from_secs(420);
+#[cfg(test)]
+pub(super) const MODEL_FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_millis(300);
+#[cfg(not(test))]
+pub(super) const MODEL_FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+#[cfg(test)]
+pub(super) const MODEL_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
+#[cfg(not(test))]
+pub(super) const MODEL_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MODEL_MAX_ATTEMPTS: u32 = 5;
 
 fn retry_backoff(attempt: u32, retry_after_ms: Option<i64>) -> Duration {
@@ -95,14 +103,104 @@ pub struct Prompt<'a> {
     pub tools: &'a [Definition],
 }
 
+struct ReplayGate {
+    text_prefix: String,
+    reasoning_prefix: String,
+    text_seen: String,
+    reasoning_seen: String,
+    text_done: bool,
+    reasoning_done: bool,
+    newly_emitted_text: String,
+    newly_emitted_reasoning: String,
+}
+
+impl ReplayGate {
+    fn new(text_prefix: &str, reasoning_prefix: &str) -> Self {
+        Self {
+            text_prefix: text_prefix.to_owned(),
+            reasoning_prefix: reasoning_prefix.to_owned(),
+            text_seen: String::new(),
+            reasoning_seen: String::new(),
+            text_done: text_prefix.is_empty(),
+            reasoning_done: reasoning_prefix.is_empty(),
+            newly_emitted_text: String::new(),
+            newly_emitted_reasoning: String::new(),
+        }
+    }
+
+    fn accept(
+        prefix: &str,
+        seen: &mut String,
+        done: &mut bool,
+        emitted: &mut String,
+        delta: String,
+    ) -> Result<Option<String>> {
+        if delta.is_empty() {
+            return Ok(None);
+        }
+        if *done {
+            emitted.push_str(&delta);
+            return Ok(Some(delta));
+        }
+        seen.push_str(&delta);
+        if prefix.starts_with(seen.as_str()) {
+            if seen == prefix {
+                *done = true;
+            }
+            return Ok(None);
+        }
+        if seen.starts_with(prefix) {
+            *done = true;
+            let suffix = seen[prefix.len()..].to_owned();
+            emitted.push_str(&suffix);
+            return Ok((!suffix.is_empty()).then_some(suffix));
+        }
+        Err(Fault::upstream(
+            "model retry produced inconsistent partial output; refusing to merge attempts",
+        ))
+    }
+
+    fn text(&mut self, delta: String) -> Result<Option<String>> {
+        Self::accept(
+            &self.text_prefix,
+            &mut self.text_seen,
+            &mut self.text_done,
+            &mut self.newly_emitted_text,
+            delta,
+        )
+    }
+
+    fn reasoning(&mut self, delta: String) -> Result<Option<String>> {
+        Self::accept(
+            &self.reasoning_prefix,
+            &mut self.reasoning_seen,
+            &mut self.reasoning_done,
+            &mut self.newly_emitted_reasoning,
+            delta,
+        )
+    }
+
+    fn finish(&self, reply: &Reply) -> Result<()> {
+        if !self.text_prefix.is_empty() && !reply.text.starts_with(&self.text_prefix) {
+            return Err(Fault::upstream(
+                "model retry did not reproduce the already delivered text prefix",
+            ));
+        }
+        if !self.reasoning_prefix.is_empty() && !self.reasoning_done {
+            return Err(Fault::upstream(
+                "model retry did not reproduce the already delivered reasoning prefix",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub fn client() -> anyhow::Result<reqwest::Client> {
     Ok(build_model_client(reqwest::Client::builder())?)
 }
 
 fn build_model_client(builder: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> {
     builder.connect_timeout(Duration::from_secs(12))
-        .read_timeout(Duration::from_secs(180))
-        .timeout(MODEL_TIME_LIMIT)
         .redirect(reqwest::redirect::Policy::none())
         .build()
 }
@@ -125,8 +223,8 @@ pub async fn generate<F, Fut>(
     text: F,
 ) -> Result<Reply>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<()>>,
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
 {
     generate_with_store(client, None, selected, prompt, text).await
 }
@@ -139,8 +237,8 @@ pub async fn generate_with_store<F, Fut>(
     text: F,
 ) -> Result<Reply>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<()>>,
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
 {
     generate_stream(client, store, selected, prompt, text, |_| {
         std::future::ready(Ok(()))
@@ -179,10 +277,10 @@ pub async fn generate_raw_stream<F, Fut, R, RFut>(
     reasoning: R,
 ) -> Result<Reply>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<()>>,
-    R: FnMut(String) -> RFut,
-    RFut: Future<Output = Result<()>>,
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+    R: FnMut(String) -> RFut + Send,
+    RFut: Future<Output = Result<()>> + Send,
 {
     let empty_files = HashMap::new();
     let prompt = Prompt {
@@ -208,10 +306,10 @@ pub async fn generate_stream<F, Fut, R, RFut>(
     reasoning: R,
 ) -> Result<Reply>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<()>>,
-    R: FnMut(String) -> RFut,
-    RFut: Future<Output = Result<()>>,
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+    R: FnMut(String) -> RFut + Send,
+    RFut: Future<Output = Result<()>> + Send,
 {
     let binding = model_binding(selected)?;
     let request = requests::request(
@@ -235,15 +333,17 @@ async fn execute_stream_request<F, Fut, R, RFut>(
     selected: &RegistryReply,
     prompt: &Prompt<'_>,
     request: Value,
-    mut text: F,
-    mut reasoning: R,
+    text: F,
+    reasoning: R,
 ) -> Result<Reply>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<()>>,
-    R: FnMut(String) -> RFut,
-    RFut: Future<Output = Result<()>>,
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+    R: FnMut(String) -> RFut + Send,
+    RFut: Future<Output = Result<()>> + Send,
 {
+    let text_callback = Arc::new(tokio::sync::Mutex::new(text));
+    let reasoning_callback = Arc::new(tokio::sync::Mutex::new(reasoning));
     let endpoint = selected.model.spec.endpoint()?;
     let wire = selected.model.spec.wire;
     let is_chatgpt = selected.is_chatgpt();
@@ -254,8 +354,10 @@ where
     if serde_json::to_vec(&request)?.len() > 28 * 1024 * 1024 {
         return Err(Fault::invalid("model input exceeds Subwake transport limit"));
     }
-    tokio::time::timeout(MODEL_TIME_LIMIT, async {
+    {
         let mut active_chatgpt = selected.chatgpt.clone();
+        let mut delivered_text = String::new();
+        let mut delivered_reasoning = String::new();
         if responses_ws::should_use(selected, &endpoint) {
             let ws_access = if is_chatgpt {
                 active_chatgpt.as_ref()
@@ -263,22 +365,72 @@ where
                 None
             };
             if !is_chatgpt || ws_access.is_some() {
-                match responses_ws::execute(
+                let replay = Arc::new(Mutex::new(ReplayGate::new(
+                    &delivered_text,
+                    &delivered_reasoning,
+                )));
+                let replay_text = Arc::clone(&replay);
+                let replay_reasoning = Arc::clone(&replay);
+                let text_callback = Arc::clone(&text_callback);
+                let reasoning_callback = Arc::clone(&reasoning_callback);
+                let ws_result = responses_ws::execute(
                     &endpoint,
                     selected,
                     ws_access,
                     &binding,
                     prompt,
                     &request,
-                    &mut text,
-                    &mut reasoning,
+                    &mut |delta| {
+                        let emitted = replay_text
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .text(delta);
+                        let callback = Arc::clone(&text_callback);
+                        async move {
+                            match emitted {
+                                Ok(Some(delta)) => {
+                                    let mut callback = callback.lock().await;
+                                    callback(delta).await
+                                }
+                                Ok(None) => Ok(()),
+                                Err(error) => Err(error),
+                            }
+                        }
+                    },
+                    &mut |delta| {
+                        let emitted = replay_reasoning
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .reasoning(delta);
+                        let callback = Arc::clone(&reasoning_callback);
+                        async move {
+                            match emitted {
+                                Ok(Some(delta)) => {
+                                    let mut callback = callback.lock().await;
+                                    callback(delta).await
+                                }
+                                Ok(None) => Ok(()),
+                                Err(error) => Err(error),
+                            }
+                        }
+                    },
                 )
-                .await?
-                {
-                    responses_ws::WsAttempt::Completed(reply) => return Ok(reply),
-                    responses_ws::WsAttempt::FallbackToHttp(reason) => {
+                .await;
+                let replay_guard = replay.lock().unwrap_or_else(|e| e.into_inner());
+                delivered_text.push_str(&replay_guard.newly_emitted_text);
+                delivered_reasoning.push_str(&replay_guard.newly_emitted_reasoning);
+                match ws_result {
+                    Ok(responses_ws::WsAttempt::Completed(reply)) => {
+                        replay_guard.finish(&reply)?;
+                        return Ok(reply);
+                    }
+                    Ok(responses_ws::WsAttempt::FallbackToHttp(reason)) => {
                         tracing::debug!(endpoint = %endpoint, reason = %reason, "Falling back from Responses WebSocket to HTTP SSE");
                     }
+                    Err(error) if error.is_transient_transport() => {
+                        tracing::warn!(reason = %error, "Responses WebSocket interrupted; retrying over HTTP SSE");
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
@@ -306,8 +458,11 @@ where
                 call = call.bearer_auth(key);
             }
 
-            let failure = match call.send().await {
-                Ok(response) if response.status().is_success() => {
+            let failure = match tokio::time::timeout(MODEL_FIRST_RESPONSE_TIMEOUT, call.send()).await {
+                Err(_) => Fault::upstream_transport(
+                    "model request timed out waiting for the first response",
+                ),
+                Ok(Ok(response)) if response.status().is_success() => {
                     if is_chatgpt
                         && let Some(access) = active_chatgpt.as_ref()
                     {
@@ -324,12 +479,19 @@ where
                                 .await;
                         }
                     }
-                    let mut delivered_text = false;
                     let turn_access = if is_chatgpt {
                         active_chatgpt.as_ref()
                     } else {
                         None
                     };
+                    let replay = Arc::new(Mutex::new(ReplayGate::new(
+                        &delivered_text,
+                        &delivered_reasoning,
+                    )));
+                    let replay_text = Arc::clone(&replay);
+                    let replay_reasoning = Arc::clone(&replay);
+                    let text_callback = Arc::clone(&text_callback);
+                    let reasoning_callback = Arc::clone(&reasoning_callback);
                     let result = read_reply(
                         response,
                         wire,
@@ -339,18 +501,54 @@ where
                         turn_access,
                         prompt.turn_id,
                         &mut |delta| {
-                            delivered_text = true;
-                            text(delta)
+                            let emitted = replay_text
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .text(delta);
+                            let callback = Arc::clone(&text_callback);
+                            async move {
+                                match emitted {
+                                    Ok(Some(delta)) => {
+                                        let mut callback = callback.lock().await;
+                                        callback(delta).await
+                                    }
+                                    Ok(None) => Ok(()),
+                                    Err(error) => Err(error),
+                                }
+                            }
                         },
-                        &mut reasoning,
+                        &mut |delta| {
+                            let emitted = replay_reasoning
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .reasoning(delta);
+                            let callback = Arc::clone(&reasoning_callback);
+                            async move {
+                                match emitted {
+                                    Ok(Some(delta)) => {
+                                        let mut callback = callback.lock().await;
+                                        callback(delta).await
+                                    }
+                                    Ok(None) => Ok(()),
+                                    Err(error) => Err(error),
+                                }
+                            }
+                        },
                     )
                     .await;
+                    let replay_guard = replay.lock().unwrap_or_else(|e| e.into_inner());
+                    delivered_text.push_str(&replay_guard.newly_emitted_text);
+                    delivered_reasoning.push_str(&replay_guard.newly_emitted_reasoning);
                     match result {
-                        Err(error) if error.is_transient_transport() && !delivered_text => error,
-                        result => return result,
+                        Ok(reply) => {
+                            replay_guard.finish(&reply)?;
+                            return Ok(reply);
+                        }
+                        Err(error) if error.is_transient_transport() => error,
+                        Err(error) => return Err(error),
                     }
                 }
-                Ok(response) => {
+                Ok(Ok(response)) => {
                     let status = response.status();
                     if is_chatgpt
                         && status == StatusCode::UNAUTHORIZED
@@ -420,7 +618,7 @@ where
                         error
                     }
                 }
-                Err(error) => Fault::upstream(if error.is_timeout() {
+                Ok(Err(error)) => Fault::upstream(if error.is_timeout() {
                     "model request timed out waiting for HTTP response headers"
                 } else {
                     "model request failed before receiving HTTP response headers"
@@ -433,9 +631,7 @@ where
             tracing::warn!(attempt, wait_ms = wait.as_millis() as u64, reason = %failure, "retrying model request");
             tokio::time::sleep(wait).await;
         }
-    })
-    .await
-    .map_err(|_| Fault::upstream("model request exceeded its total time limit"))?
+    }
 }
 
 pub(super) const DELTA_FLUSH_BYTES: usize = 64;
@@ -454,10 +650,10 @@ async fn read_reply<F, Fut, R, RFut>(
     reasoning: &mut R,
 ) -> Result<Reply>
 where
-    F: FnMut(String) -> Fut,
-    Fut: Future<Output = Result<()>>,
-    R: FnMut(String) -> RFut,
-    RFut: Future<Output = Result<()>>,
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+    R: FnMut(String) -> RFut + Send,
+    RFut: Future<Output = Result<()>> + Send,
 {
     let content_type = response
         .headers()
@@ -477,9 +673,19 @@ where
         let mut received = 0usize;
         let mut last_flush = tokio::time::Instant::now();
         let mut last_reasoning_flush = tokio::time::Instant::now();
+        let mut last_progress = tokio::time::Instant::now();
         loop {
+            let progress_deadline = last_progress + MODEL_IDLE_TIMEOUT;
             let frame = if pending.is_empty() && pending_reasoning.is_empty() {
-                frames.next().await
+                tokio::select! {
+                    biased;
+                    frame = frames.next() => frame,
+                    _ = tokio::time::sleep_until(progress_deadline) => {
+                        return Err(Fault::upstream_transport(
+                            "model stream made no semantic progress before its idle deadline",
+                        ));
+                    }
+                }
             } else {
                 let deadline = match (!pending.is_empty(), !pending_reasoning.is_empty()) {
                     (true, true) => (last_flush + DELTA_FLUSH_INTERVAL)
@@ -491,6 +697,11 @@ where
                 tokio::select! {
                     biased;
                     frame = frames.next() => frame,
+                    _ = tokio::time::sleep_until(progress_deadline) => {
+                        return Err(Fault::upstream_transport(
+                            "model stream made no semantic progress before its idle deadline",
+                        ));
+                    }
                     _ = tokio::time::sleep_until(deadline) => {
                         if !pending.is_empty() && last_flush.elapsed() >= DELTA_FLUSH_INTERVAL {
                             text(std::mem::take(&mut pending)).await?;
@@ -516,14 +727,12 @@ where
                 }
                 stream::Frame::Data(value) => match wire {
                     Wire::Responses => responses.push_event(value)?,
-                    Wire::ChatCompletions => match chat.push(value)? {
-                        Some(delta) if !delta.is_empty() => responses::StreamEvent::Text(delta),
-                        _ => responses::StreamEvent::None,
-                    },
+                    Wire::ChatCompletions => chat.push(value)?,
                 },
             };
             match event {
                 responses::StreamEvent::Text(delta) if !delta.is_empty() => {
+                    last_progress = tokio::time::Instant::now();
                     if !pending_reasoning.is_empty() {
                         reasoning(std::mem::take(&mut pending_reasoning)).await?;
                         last_reasoning_flush = tokio::time::Instant::now();
@@ -542,6 +751,7 @@ where
                     }
                 }
                 responses::StreamEvent::Reasoning(delta) if !delta.is_empty() => {
+                    last_progress = tokio::time::Instant::now();
                     pending_reasoning.push_str(&delta);
                     if pending_reasoning.len() >= DELTA_FLUSH_BYTES
                         || last_reasoning_flush.elapsed() >= DELTA_FLUSH_INTERVAL
@@ -549,6 +759,9 @@ where
                         reasoning(std::mem::take(&mut pending_reasoning)).await?;
                         last_reasoning_flush = tokio::time::Instant::now();
                     }
+                }
+                responses::StreamEvent::Progress => {
+                    last_progress = tokio::time::Instant::now();
                 }
                 responses::StreamEvent::TurnState(token) => {
                     if let Some(access) = access {
@@ -581,7 +794,13 @@ where
             Wire::ChatCompletions => chat.result(done, binding)?,
         }
     } else {
-        let body = stream::json_response(response).await?;
+        let body = tokio::time::timeout(MODEL_IDLE_TIMEOUT, stream::json_response(response))
+            .await
+            .map_err(|_| {
+                Fault::upstream_transport(
+                    "model response made no semantic progress before its idle deadline",
+                )
+            })??;
         match wire {
             Wire::Responses => responses::json_result(&body, binding)?,
             Wire::ChatCompletions => chat::json_result(&body, binding)?,

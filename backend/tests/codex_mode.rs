@@ -548,6 +548,26 @@ async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()
         next = backend.get(pending).await?["approvals"][0].clone();
     }
     backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "succeeded").await?;
+    // Verify Codex mode emits `model.started` on every sampling step so UI step timers reset
+    let ev_pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(tmp.path().join("data").join("subwake.sqlite3"))
+            .read_only(true),
+    )
+    .await?;
+    let started_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE run_id=? AND kind='model.started'")
+            .bind(id(&run))
+            .fetch_one(&ev_pool)
+            .await?;
+    let completed_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM events WHERE run_id=? AND kind='model.completed'")
+            .bind(id(&run))
+            .fetch_one(&ev_pool)
+            .await?;
+    assert_eq!(started_count, completed_count);
+    assert!(started_count >= 3, "expected model.started per step, got {started_count}");
+    ev_pool.close().await;
     let captured = seen_requests.lock().unwrap().clone();
     assert!(captured[0]["tools"].as_array().unwrap().iter().all(|t| t["name"] != "mcp__docs"));
     let reqs = &captured[1..];

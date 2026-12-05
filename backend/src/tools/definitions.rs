@@ -141,9 +141,32 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "read_chat",
-            "Read recent messages or a page before before_seq. Use message_seq to read the exact text or tool output of one authorized message: offset pages forward, tail=true reads the end, and pattern returns matching lines with context.",
-            json!({"chat_id":string,"before_seq":number,"message_seq":number,"offset":number,"tail":{"type":"boolean"},"pattern":string}),
+            "Read recent human-visible conversation messages (user prompts and non-empty assistant replies only, skipping tool logs) to stay ultra-light on context. Use before_seq to paginate older messages. Only pass message_seq when drilling into one specific message or tool output (with offset, tail=true, or pattern).",
+            json!({
+                "chat_id": string,
+                "before_seq": number,
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Number of human-visible messages to return (default 16)."},
+                "include_notices": {"type": "boolean", "description": "Include system/delegation notices (default false)."},
+                "message_seq": number,
+                "offset": number,
+                "tail": {"type": "boolean"},
+                "pattern": string
+            }),
             &[],
+        ),
+        def(
+            "follow_up_chat",
+            "PREFERRED for Coordinator project work: continue or start a persistent hands-on coding conversation (such as a Codex chat) just like a human replying in the same thread. Pass chat_id to follow up in an existing conversation, or project_id to automatically reuse that project's ongoing assistant chat (creating one on first use). Never opens a new chat unless new_chat=true. Automatically delivers all human-visible assistant replies from that turn back to you when done, without requiring review_task.",
+            json!({
+                "chat_id": optional_string,
+                "project_id": optional_string,
+                "text": {"type": "string", "description": "Natural follow-up message or instruction to send into the conversation."},
+                "title": optional_string,
+                "new_chat": {"type": "boolean", "description": "Default false (reuse existing project chat). Set true ONLY to start a separate parallel conversation for an unrelated workstream."},
+                "model_id": optional_string,
+                "effort": optional_string
+            }),
+            &["text"],
         ),
         def(
             "delegate_task",
@@ -171,8 +194,8 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "task_status",
-            "Read task and actual command/file evidence.",
-            json!({"task_id":string}),
+            "Read compact task status, human-visible replies, and check/artifact pass summary. Set include_evidence=true only when you explicitly need raw command stdout/stderr logs.",
+            json!({"task_id":string,"include_evidence":{"type":"boolean","description":"Include full raw command stdout/stderr logs (default false to keep context light)."}}),
             &["task_id"],
         ),
         def(

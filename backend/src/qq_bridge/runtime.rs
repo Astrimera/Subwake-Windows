@@ -1,16 +1,15 @@
 use super::config::{
     ImportRequest, OutgoingDraft, QqBridgeConfig, QqBridgeConfigPatch, allowed_send_roots,
     apply_patch, claim_next_outgoing, clear_uncertain_outgoing, enqueue_outgoing,
-    ensure_top_watermark, finish_outgoing_sent, finish_outgoing_uncertain,
-    import_config_from_path, load_config, read_napcat_webui_url, recent_incoming, recent_outgoing,
+    ensure_top_watermark, finish_outgoing_sent, finish_outgoing_uncertain, import_config_from_path,
+    load_config, read_napcat_webui_url, recent_incoming, recent_outgoing,
     recover_inflight_outgoing, retry_uncertain_outgoing, save_imported_config, set_enabled,
-    state_get, state_set, truncate_chars, uncertain_outgoing,
-    write_napcat_onebot_config,
+    state_get, state_set, truncate_chars, uncertain_outgoing, write_napcat_onebot_config,
 };
 use super::crypto::verify_event_auth;
 use super::media::{
-    MAX_TEXT_CHUNK_CHARS, chunk_text, detect_image_ext,
-    mirrored_reply_text, freeze_outbound_file, parse_incoming_message, safe_filename,
+    MAX_TEXT_CHUNK_CHARS, chunk_text, detect_image_ext, freeze_outbound_file, mirrored_reply_text,
+    parse_incoming_message, safe_filename,
 };
 use super::napcat::{
     InstallProgress, LoginSessionSnapshot, WebUiClient, clear_cached_qrcode,
@@ -278,10 +277,9 @@ impl QqBridge {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .ok_or_else(|| Fault::invalid("请选择要导入的配置目录或 JSON 文件"))?;
-        let mut imported =
-            tokio::task::spawn_blocking(move || import_config_from_path(&chosen))
-                .await
-                .map_err(Fault::internal)??;
+        let mut imported = tokio::task::spawn_blocking(move || import_config_from_path(&chosen))
+            .await
+            .map_err(Fault::internal)??;
         let saved = save_imported_config(&service.store, &mut imported).await?;
         state_set(&service.store, "transport", "onebot_legacy").await?;
         self.cancel_active_login().await;
@@ -315,37 +313,66 @@ impl QqBridge {
     ) -> Result<Value> {
         match req.action.as_str() {
             "send_file" | "send_image" => {
-                let path = req.path.as_deref().ok_or_else(|| Fault::invalid("缺少附件路径"))?;
-                self.proactive_send_media(&service.store,
-                    if req.action == "send_image" { "image" } else { "file" },
-                    req.user_id.as_deref(), path, req.text.as_deref()).await
+                let path = req
+                    .path
+                    .as_deref()
+                    .ok_or_else(|| Fault::invalid("缺少附件路径"))?;
+                self.proactive_send_media(
+                    &service.store,
+                    if req.action == "send_image" {
+                        "image"
+                    } else {
+                        "file"
+                    },
+                    req.user_id.as_deref(),
+                    path,
+                    req.text.as_deref(),
+                )
+                .await
             }
             "login_password" => {
-                if !cfg!(windows) { return Err(Fault::invalid("原生 QQ 登录目前支持 Windows")); }
-                let uin = req.user_id.ok_or_else(|| Fault::invalid("缺少登录 QQ 号"))?;
+                if !cfg!(windows) {
+                    return Err(Fault::invalid("原生 QQ 登录目前支持 Windows"));
+                }
+                let uin = req
+                    .user_id
+                    .ok_or_else(|| Fault::invalid("缺少登录 QQ 号"))?;
                 let password = req.password.ok_or_else(|| Fault::invalid("缺少登录密码"))?;
                 let login_cancel = CancellationToken::new();
                 {
                     let _login_apply = self.inner.login_apply_lock.lock().await;
                     let snapshot = self.inner.client.native.snapshot().await;
                     if !req.fresh && snapshot["phase"] == "logged_in" {
-                        if snapshot["uin"].as_str() == Some(uin.as_str()) { return Ok(json!({"ok":true,"login_result":{"accepted":true,"code":"0"}})); }
+                        if snapshot["uin"].as_str() == Some(uin.as_str()) {
+                            return Ok(
+                                json!({"ok":true,"login_result":{"accepted":true,"code":"0"}}),
+                            );
+                        }
                         return Err(Fault::conflict("切换 QQ 账号需要重新登录（fresh=true）"));
                     }
                     state_set(&service.store, "transport", "native_sdk").await?;
                     self.cancel_active_login().await;
                     self.inner.state.lock().await.login_cancel = Some(login_cancel.clone());
                     self.inner.login_session.lock().await.active = true;
-                    if req.fresh || matches!(snapshot["phase"].as_str(), Some("offline" | "error")) { self.inner.client.native.stop().await; }
+                    if req.fresh || matches!(snapshot["phase"].as_str(), Some("offline" | "error"))
+                    {
+                        self.inner.client.native.stop().await;
+                    }
                 }
                 let operation = async {
                     self.inner.client.native.start(service.clone()).await?;
-                    self.inner.client.native.call("login_password", json!({"uin":uin,"password":password})).await
+                    self.inner
+                        .client
+                        .native
+                        .call("login_password", json!({"uin":uin,"password":password}))
+                        .await
                 };
                 match operation.await {
                     Ok(result) => Ok(json!({"ok":result["accepted"],"login_result":result})),
                     Err(error) => {
-                        if !login_cancel.is_cancelled() { self.fail_login_session(&error.message).await; }
+                        if !login_cancel.is_cancelled() {
+                            self.fail_login_session(&error.message).await;
+                        }
                         Err(error)
                     }
                 }
@@ -353,7 +380,9 @@ impl QqBridge {
             "start" => {
                 let _login_apply = self.inner.login_apply_lock.lock().await;
                 let mut cfg = load_config(&service.store).await?;
-                if cfg.allowed_users.is_empty() { return Err(Fault::invalid("启动前请至少配置一个白名单 QQ 号")); }
+                if cfg.allowed_users.is_empty() {
+                    return Err(Fault::invalid("启动前请至少配置一个白名单 QQ 号"));
+                }
                 if !cfg.enabled {
                     cfg = set_enabled(&service.store, true).await?;
                 }
@@ -429,7 +458,9 @@ impl QqBridge {
             "cancel_login" => {
                 let _login_apply = self.inner.login_apply_lock.lock().await;
                 self.cancel_active_login().await;
-                if self.inner.client.native.selected() && self.inner.client.native.snapshot().await["phase"] != "logged_in" {
+                if self.inner.client.native.selected()
+                    && self.inner.client.native.snapshot().await["phase"] != "logged_in"
+                {
                     self.inner.client.native.stop().await;
                 }
                 self.status(&service.store).await
@@ -445,7 +476,9 @@ impl QqBridge {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("【Subwake QQ 总控桥接】连接测试成功！现在可以直接在这里给总控发消息。");
+                    .unwrap_or(
+                        "【Subwake QQ 总控桥接】连接测试成功！现在可以直接在这里给总控发消息。",
+                    );
                 let msg_id = self
                     .inner
                     .client
@@ -514,7 +547,10 @@ impl QqBridge {
     }
 
     pub(crate) async fn run_loop(self, service: Arc<Service>) {
-        tokio::join!(self.clone().run_bridge_loop(service.clone()), run_inbox(service));
+        tokio::join!(
+            self.clone().run_bridge_loop(service.clone()),
+            run_inbox(service)
+        );
     }
 
     async fn run_bridge_loop(self, service: Arc<Service>) {
@@ -525,27 +561,29 @@ impl QqBridge {
         }
 
         {
-        let _login_apply = self.inner.login_apply_lock.lock().await;
-        if self.wants_native(&service.store).await { self.inner.client.native.select(); }
-        if let Ok(cfg) = load_config(&service.store).await
-            && cfg.enabled
-            && cfg.auto_start
-            && cfg.is_ready_to_start()
-        {
+            let _login_apply = self.inner.login_apply_lock.lock().await;
             if self.wants_native(&service.store).await {
-                if let Err(err) = self.start_native_login(service.clone(), false).await {
+                self.inner.client.native.select();
+            }
+            if let Ok(cfg) = load_config(&service.store).await
+                && cfg.enabled
+                && cfg.auto_start
+                && cfg.is_ready_to_start()
+            {
+                if self.wants_native(&service.store).await {
+                    if let Err(err) = self.start_native_login(service.clone(), false).await {
+                        self.set_last_error(Some(err.message)).await;
+                    }
+                } else if cfg.auto_launch_napcat {
+                    if let Err(err) = self.launch_napcat_if_needed(&service.store, &cfg).await {
+                        tracing::warn!(%err, "qq-bridge auto-launch NapCat failed");
+                    }
+                }
+                if let Err(err) = self.start_listener(service.clone()).await {
+                    tracing::warn!(%err, "qq-bridge auto-start listener failed");
                     self.set_last_error(Some(err.message)).await;
                 }
-            } else if cfg.auto_launch_napcat {
-                if let Err(err) = self.launch_napcat_if_needed(&service.store, &cfg).await {
-                    tracing::warn!(%err, "qq-bridge auto-launch NapCat failed");
-                }
             }
-            if let Err(err) = self.start_listener(service.clone()).await {
-                tracing::warn!(%err, "qq-bridge auto-start listener failed");
-                self.set_last_error(Some(err.message)).await;
-            }
-        }
         }
 
         let mut last_reconcile = Instant::now() - HISTORY_RECONCILE_INTERVAL;
@@ -557,7 +595,9 @@ impl QqBridge {
                     && last_probe_tick.elapsed() >= PROBE_REFRESH_INTERVAL
                 {
                     last_probe_tick = Instant::now();
-                    if self.inner.client.native.selected() || is_onebot_port_listening(&cfg.onebot_url).await {
+                    if self.inner.client.native.selected()
+                        || is_onebot_port_listening(&cfg.onebot_url).await
+                    {
                         let snap = self
                             .inner
                             .client
@@ -566,7 +606,11 @@ impl QqBridge {
                         self.inner.state.lock().await.last_probe = Some(snap);
                     } else {
                         let mut st = self.inner.state.lock().await;
-                        if st.last_probe.as_ref().is_some_and(|p| p.reachable || p.online) {
+                        if st
+                            .last_probe
+                            .as_ref()
+                            .is_some_and(|p| p.reachable || p.online)
+                        {
                             st.last_probe = None;
                         }
                     }
@@ -613,10 +657,14 @@ impl QqBridge {
     pub(crate) async fn start_listener(&self, service: Arc<Service>) -> Result<()> {
         let cfg = load_config(&service.store).await?;
         if cfg.allowed_users.is_empty() {
-            return Err(Fault::invalid("启动前请至少配置一个白名单 QQ 号 (allowed_users)"));
+            return Err(Fault::invalid(
+                "启动前请至少配置一个白名单 QQ 号 (allowed_users)",
+            ));
         }
         if !self.inner.client.native.selected() && cfg.event_secret.trim().is_empty() {
-            return Err(Fault::invalid("启动前请先配置或生成事件签名密钥 (event_secret)"));
+            return Err(Fault::invalid(
+                "启动前请先配置或生成事件签名密钥 (event_secret)",
+            ));
         }
 
         ensure_top_watermark(&service.store).await?;
@@ -717,34 +765,65 @@ impl QqBridge {
     }
 
     async fn wants_native(&self, store: &Store) -> bool {
-        cfg!(windows) && state_get(store, "transport").await.ok().flatten().as_deref() != Some("onebot_legacy")
+        cfg!(windows)
+            && state_get(store, "transport")
+                .await
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some("onebot_legacy")
     }
 
     async fn start_native_login(&self, service: Arc<Service>, fresh: bool) -> Result<()> {
         state_set(&service.store, "transport", "native_sdk").await?;
         self.inner.client.native.select();
-        if !fresh && self.inner.client.native.snapshot().await["phase"] == "logged_in" { return Ok(()); }
-        if let Some(previous) = self.inner.state.lock().await.login_cancel.take() { previous.cancel(); }
+        if !fresh && self.inner.client.native.snapshot().await["phase"] == "logged_in" {
+            return Ok(());
+        }
+        if let Some(previous) = self.inner.state.lock().await.login_cancel.take() {
+            previous.cancel();
+        }
         let cancel = CancellationToken::new();
         self.inner.state.lock().await.login_cancel = Some(cancel.clone());
         {
             let mut session = self.inner.login_session.lock().await;
-            session.active = true; session.phase = "starting".into();
-            session.error = None; session.qr_data_url = None;
+            session.active = true;
+            session.phase = "starting".into();
+            session.error = None;
+            session.qr_data_url = None;
         }
         let bridge = self.clone();
         tokio::spawn(async move {
             let operation = async {
-                let phase = bridge.inner.client.native.snapshot().await["phase"].as_str().unwrap_or("idle").to_owned();
-                if fresh || matches!(phase.as_str(), "offline" | "error") { bridge.inner.client.native.stop().await; }
+                let phase = bridge.inner.client.native.snapshot().await["phase"]
+                    .as_str()
+                    .unwrap_or("idle")
+                    .to_owned();
+                if fresh || matches!(phase.as_str(), "offline" | "error") {
+                    bridge.inner.client.native.stop().await;
+                }
                 bridge.inner.client.native.start(service.clone()).await?;
-                if bridge.inner.client.native.snapshot().await["phase"] == "logged_in" { return Ok::<_, Fault>(()); }
+                if bridge.inner.client.native.snapshot().await["phase"] == "logged_in" {
+                    return Ok::<_, Fault>(());
+                }
                 let cfg = load_config(&service.store).await?;
                 if !fresh && !cfg.qq_account.is_empty() {
-                    let quick = bridge.inner.client.native.call("login_quick", json!({"uin":cfg.qq_account})).await?;
-                    if quick["available"] == true && quick["accepted"] == true { return Ok(()); }
+                    let quick = bridge
+                        .inner
+                        .client
+                        .native
+                        .call("login_quick", json!({"uin":cfg.qq_account}))
+                        .await?;
+                    if quick["available"] == true && quick["accepted"] == true {
+                        return Ok(());
+                    }
                 }
-                bridge.inner.client.native.call("login_qr", json!({})).await?;
+                bridge
+                    .inner
+                    .client
+                    .native
+                    .call("login_qr", json!({}))
+                    .await?;
                 Ok(())
             };
             tokio::select! {
@@ -902,10 +981,9 @@ impl QqBridge {
         // Pre-write onebot11_<qq>.json non-destructively if bot QQ is already known.
         if !cfg.qq_account.trim().is_empty() {
             let cfg_clone = cfg.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                write_napcat_onebot_config(&cfg_clone, false)
-            })
-            .await;
+            let _ =
+                tokio::task::spawn_blocking(move || write_napcat_onebot_config(&cfg_clone, false))
+                    .await;
         }
 
         {
@@ -929,8 +1007,8 @@ impl QqBridge {
         if !webui_alive {
             clear_cached_qrcode(&runtime_dir);
             // Only pass quick-login qq_account when NOT requesting a fresh QR scan and qq_account is non-empty.
-            let quick_uin = (!fresh && !cfg.qq_account.trim().is_empty())
-                .then_some(cfg.qq_account.trim());
+            let quick_uin =
+                (!fresh && !cfg.qq_account.trim().is_empty()).then_some(cfg.qq_account.trim());
             if let Err(err) = self.spawn_napcat_dir(&runtime_dir, quick_uin).await {
                 self.fail_login_session(&err.message).await;
                 return;
@@ -954,15 +1032,21 @@ impl QqBridge {
             }
 
             if let Some(cred) = cached_cred.as_deref() {
-                match self.inner.webui.check_login_status(&active_webui, cred).await {
+                match self
+                    .inner
+                    .webui
+                    .check_login_status(&active_webui, cred)
+                    .await
+                {
                     Ok(st) => {
                         if st.is_login {
                             self.finalize_logged_in_qq(&service, &runtime_dir, &active_webui, cred)
                                 .await;
                             return;
                         }
-                        let qr = read_qr_data_url(&runtime_dir, (!webui_alive).then_some(launch_time))
-                            .or_else(|| read_qr_data_url(&runtime_dir, None));
+                        let qr =
+                            read_qr_data_url(&runtime_dir, (!webui_alive).then_some(launch_time))
+                                .or_else(|| read_qr_data_url(&runtime_dir, None));
                         let mut sess = self.inner.login_session.lock().await;
                         sess.phase = if st.qr_login_accepted || st.login_phase == "qrcode_scanned" {
                             "qrcode_scanned".into()
@@ -985,9 +1069,7 @@ impl QqBridge {
                         cached_cred = None;
                     }
                 }
-            } else if let Some((data_url, ts)) =
-                read_qr_data_url(&runtime_dir, Some(launch_time))
-            {
+            } else if let Some((data_url, ts)) = read_qr_data_url(&runtime_dir, Some(launch_time)) {
                 let mut sess = self.inner.login_session.lock().await;
                 sess.phase = "waiting_qrcode".into();
                 sess.qr_data_url = Some(data_url);
@@ -1158,8 +1240,9 @@ impl QqBridge {
                 "message": "检测到 OneBot 端口已在监听，已直接复用现有 NapCat 实例"
             }));
         }
-        let dir = effective_napcat_dir(store, cfg)
-            .ok_or_else(|| Fault::invalid("尚未安装或配置 NapCat 目录，请点击「扫码登录小号」自动安装"))?;
+        let dir = effective_napcat_dir(store, cfg).ok_or_else(|| {
+            Fault::invalid("尚未安装或配置 NapCat 目录，请点击「扫码登录小号」自动安装")
+        })?;
         let quick_uin = (!cfg.qq_account.trim().is_empty()).then_some(cfg.qq_account.trim());
         let pid = self.spawn_napcat_dir(&dir, quick_uin).await?;
         Ok(json!({
@@ -1257,7 +1340,13 @@ impl QqBridge {
         let path_buf = PathBuf::from(raw_path.trim());
         let kind_owned = kind.to_owned();
         let spooled = tokio::task::spawn_blocking(move || {
-            freeze_outbound_file(&path_buf, &kind_owned, &allowed_roots, &spool_dir, max_bytes)
+            freeze_outbound_file(
+                &path_buf,
+                &kind_owned,
+                &allowed_roots,
+                &spool_dir,
+                max_bytes,
+            )
         })
         .await
         .map_err(Fault::internal)??;
@@ -1265,7 +1354,10 @@ impl QqBridge {
         let batch = id();
         let mut drafts = Vec::new();
         if let Some(cap) = caption.map(str::trim).filter(|s| !s.is_empty()) {
-            for (idx, part) in chunk_text(cap, MAX_TEXT_CHUNK_CHARS).into_iter().enumerate() {
+            for (idx, part) in chunk_text(cap, MAX_TEXT_CHUNK_CHARS)
+                .into_iter()
+                .enumerate()
+            {
                 drafts.push(OutgoingDraft {
                     dedup_key: format!("tool:{batch}:cap:{idx}"),
                     qq_user: target.clone(),
@@ -1318,12 +1410,11 @@ impl QqBridge {
         let mut last_seq = watermark;
         for msg in messages {
             if let Some(rid) = msg.run_id.as_deref() {
-                let run_meta: Option<(String, i64, Option<String>)> = sqlx::query_as(
-                    "SELECT state, silent, wakeup_cause FROM runs WHERE id = ?",
-                )
-                .bind(rid)
-                .fetch_optional(&store.pool)
-                .await?;
+                let run_meta: Option<(String, i64, Option<String>)> =
+                    sqlx::query_as("SELECT state, silent, wakeup_cause FROM runs WHERE id = ?")
+                        .bind(rid)
+                        .fetch_optional(&store.pool)
+                        .await?;
                 if let Some((state, silent, wakeup_cause)) = run_meta {
                     if silent != 0 {
                         last_seq = msg.seq;
@@ -1344,9 +1435,7 @@ impl QqBridge {
             let Item::Assistant { text, .. } = msg.item else {
                 continue;
             };
-            if text.trim().is_empty()
-                || crate::store::responsibilities::is_silent_reply(&text)
-            {
+            if text.trim().is_empty() || crate::store::responsibilities::is_silent_reply(&text) {
                 continue;
             }
             if !cfg.sync_all_replies
@@ -1448,8 +1537,12 @@ impl QqBridge {
                 continue;
             };
             let card_key = format!("approval_card:{approval_id}");
-            let enqueued: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM qq_bridge_outgoing WHERE dedup_key=?)")
-                .bind(&card_key).fetch_one(&store.pool).await?;
+            let enqueued: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM qq_bridge_outgoing WHERE dedup_key=?)",
+            )
+            .bind(&card_key)
+            .fetch_one(&store.pool)
+            .await?;
             if enqueued {
                 continue;
             }
@@ -1458,7 +1551,10 @@ impl QqBridge {
                 continue;
             };
             let detail = entry.get("detail").unwrap_or(&Value::Null);
-            let kind = detail.get("kind").and_then(Value::as_str).unwrap_or("permission");
+            let kind = detail
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("permission");
             let short_id = &approval_id[..approval_id.len().min(8)];
 
             let card = if kind == "question" {
@@ -1592,10 +1688,7 @@ impl QqBridge {
         Ok(())
     }
 
-    pub(crate) async fn drain_outgoing_queue(
-        &self,
-        store: &Store,
-    ) -> Result<DrainSummary> {
+    pub(crate) async fn drain_outgoing_queue(&self, store: &Store) -> Result<DrainSummary> {
         let _guard = self.inner.drain_lock.lock().await;
         let mut summary = DrainSummary::default();
         for _ in 0..32 {
@@ -1607,8 +1700,10 @@ impl QqBridge {
             }
             if self.inner.client.native.selected() {
                 let snapshot = self.inner.client.native.snapshot().await;
-                if snapshot["phase"] != "logged_in" ||
-                    (!cfg.qq_account.is_empty() && snapshot["uin"].as_str() != Some(cfg.qq_account.as_str())) {
+                if snapshot["phase"] != "logged_in"
+                    || (!cfg.qq_account.is_empty()
+                        && snapshot["uin"].as_str() != Some(cfg.qq_account.as_str()))
+                {
                     break;
                 }
             }
@@ -1627,12 +1722,7 @@ impl QqBridge {
                     let path = Path::new(item.file_path.as_deref().unwrap_or(""));
                     self.inner
                         .client
-                        .send_private_image(
-                            &cfg.onebot_url,
-                            &cfg.onebot_token,
-                            &item.qq_user,
-                            path,
-                        )
+                        .send_private_image(&cfg.onebot_url, &cfg.onebot_token, &item.qq_user, path)
                         .await
                 }
                 "file" => {
@@ -1693,7 +1783,9 @@ impl QqBridge {
             for mut event in messages {
                 let msg_time = event.get("time").and_then(Value::as_i64).unwrap_or(0);
                 if msg_time < since {
-                    let Some(mid) = json_id(event.get("message_id")) else { continue };
+                    let Some(mid) = json_id(event.get("message_id")) else {
+                        continue;
+                    };
                     if !super::inbox::is_pending_legacy(&service.store, qq_user, &mid).await? {
                         continue;
                     }
@@ -1742,12 +1834,8 @@ async fn handle_event_http(
     if !cfg.enabled {
         return StatusCode::SERVICE_UNAVAILABLE;
     }
-    let sig = headers
-        .get("x-signature")
-        .and_then(|v| v.to_str().ok());
-    let auth = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok());
+    let sig = headers.get("x-signature").and_then(|v| v.to_str().ok());
+    let auth = headers.get("authorization").and_then(|v| v.to_str().ok());
     if !verify_event_auth(&cfg.event_secret, &body, sig, auth) {
         return StatusCode::FORBIDDEN;
     }
@@ -1763,7 +1851,15 @@ async fn handle_event_http(
 
 pub(super) async fn native_state_changed(service: &Arc<Service>, state: &Value, generation: u64) {
     let _login_apply = service.qq_bridge.inner.login_apply_lock.lock().await;
-    if !service.qq_bridge.inner.client.native.matches_generation(generation) { return; }
+    if !service
+        .qq_bridge
+        .inner
+        .client
+        .native
+        .matches_generation(generation)
+    {
+        return;
+    }
     let phase = state["phase"].as_str().unwrap_or("error");
     let was_logging_in;
     {
@@ -1774,30 +1870,61 @@ pub(super) async fn native_state_changed(service: &Arc<Service>, state: &Value, 
         session.error = state["error"].as_str().map(str::to_owned);
         session.uin = state["uin"].as_str().map(str::to_owned);
         session.qr_data_url = state["qr_data_url"].as_str().map(str::to_owned);
-        if session.qr_data_url.is_some() { session.qr_updated_at = Some(now()); }
+        if session.qr_data_url.is_some() {
+            session.qr_updated_at = Some(now());
+        }
     }
     {
         let mut runtime = service.qq_bridge.inner.state.lock().await;
         runtime.last_error = state["error"].as_str().map(str::to_owned);
         runtime.last_probe = Some(ProbeSnapshot {
-            checked_at: now(), reachable: !matches!(phase, "error" | "idle"),
-            online: phase == "logged_in", good: phase == "logged_in",
+            checked_at: now(),
+            reachable: !matches!(phase, "error" | "idle"),
+            online: phase == "logged_in",
+            good: phase == "logged_in",
             login_user_id: state["uin"].as_str().map(str::to_owned),
-            login_nickname: None, error: state["error"].as_str().map(str::to_owned),
+            login_nickname: None,
+            error: state["error"].as_str().map(str::to_owned),
         });
     }
     if phase == "logged_in" && was_logging_in {
-        if !service.qq_bridge.inner.client.native.matches_generation(generation) { return; }
-        if !service.qq_bridge.inner.state.lock().await.login_cancel.as_ref().is_some_and(|cancel| !cancel.is_cancelled()) { return; }
+        if !service
+            .qq_bridge
+            .inner
+            .client
+            .native
+            .matches_generation(generation)
+        {
+            return;
+        }
+        if !service
+            .qq_bridge
+            .inner
+            .state
+            .lock()
+            .await
+            .login_cancel
+            .as_ref()
+            .is_some_and(|cancel| !cancel.is_cancelled())
+        {
+            return;
+        }
         if let Some(uin) = state["uin"].as_str() {
             if let Ok(cfg) = load_config(&service.store).await {
-                let saved = apply_patch(&service.store, QqBridgeConfigPatch {
-                    enabled: Some(!cfg.allowed_users.is_empty()), qq_account: Some(uin.to_owned()),
-                    regenerate_secrets: cfg.onebot_token.is_empty() || cfg.event_secret.is_empty(),
-                    ..Default::default()
-                }).await;
-                if let Err(error) = saved { service.qq_bridge.fail_login_session(&error.message).await; }
-                else if !cfg.allowed_users.is_empty() {
+                let saved = apply_patch(
+                    &service.store,
+                    QqBridgeConfigPatch {
+                        enabled: Some(!cfg.allowed_users.is_empty()),
+                        qq_account: Some(uin.to_owned()),
+                        regenerate_secrets: cfg.onebot_token.is_empty()
+                            || cfg.event_secret.is_empty(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+                if let Err(error) = saved {
+                    service.qq_bridge.fail_login_session(&error.message).await;
+                } else if !cfg.allowed_users.is_empty() {
                     if let Err(error) = service.qq_bridge.start_listener(service.clone()).await {
                         service.qq_bridge.set_last_error(Some(error.message)).await;
                     }
@@ -1806,8 +1933,18 @@ pub(super) async fn native_state_changed(service: &Arc<Service>, state: &Value, 
         }
     }
     service.qq_bridge.inner.wake.notify_one();
-    let mut tx = match service.store.pool.begin().await { Ok(tx) => tx, Err(_) => return };
-    if emit(&mut tx, "qq_bridge.changed", json!({"reason":"native_state","phase":phase})).await.is_ok() {
+    let mut tx = match service.store.pool.begin().await {
+        Ok(tx) => tx,
+        Err(_) => return,
+    };
+    if emit(
+        &mut tx,
+        "qq_bridge.changed",
+        json!({"reason":"native_state","phase":phase}),
+    )
+    .await
+    .is_ok()
+    {
         let _ = service.store.commit(tx).await;
     }
 }
@@ -1860,8 +1997,15 @@ pub(super) async fn ingest_onebot_event(
     let attachments_json = serde_json::to_string(&parsed.media)?;
 
     super::inbox::record(
-        &service.store, &dedup_key, &user_id, message_id.as_deref(), &preview, &attachments_json, &event,
-    ).await?;
+        &service.store,
+        &dedup_key,
+        &user_id,
+        message_id.as_deref(),
+        &preview,
+        &attachments_json,
+        &event,
+    )
+    .await?;
     service.qq_bridge.inner.inbox_wake.notify_one();
     Ok(())
 }
@@ -1899,11 +2043,17 @@ async fn drain_inbox(service: &Arc<Service>) -> Result<bool> {
         if !cfg.allowed_users.contains(&user)
             || (!cfg.qq_account.is_empty() && !account.is_empty() && cfg.qq_account != account)
         {
-            super::inbox::finish_reply(&service.store, &key, &user, "chat", "revoked", None, None).await?;
+            super::inbox::finish_reply(&service.store, &key, &user, "chat", "revoked", None, None)
+                .await?;
         } else {
             let parsed = parse_incoming_message(&event, &account);
-            let nick = event.pointer("/sender/card").or_else(|| event.pointer("/sender/nickname"))
-                .and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            let nick = event
+                .pointer("/sender/card")
+                .or_else(|| event.pointer("/sender/nickname"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             process_incoming_message(service, &cfg, &key, &user, &account, nick, parsed).await?;
         }
         drained = true;
@@ -1923,9 +2073,11 @@ async fn process_incoming_message(
     let store = &service.store;
 
     if parsed.media.is_empty()
-        && let Some((action, reply)) = try_handle_command_or_approval(service, cfg, qq_user, &parsed, dedup_key).await?
+        && let Some((action, reply)) =
+            try_handle_command_or_approval(service, cfg, qq_user, &parsed, dedup_key).await?
     {
-        super::inbox::finish_reply(store, dedup_key, qq_user, &action, "handled", None, reply).await?;
+        super::inbox::finish_reply(store, dedup_key, qq_user, &action, "handled", None, reply)
+            .await?;
         service.qq_bridge.inner.wake.notify_one();
         return Ok(());
     }
@@ -1946,7 +2098,9 @@ async fn process_incoming_message(
         .take(cfg.max_attachments as usize)
         .enumerate()
     {
-        match fetch_incoming_media(&service.qq_bridge.inner.client, cfg, item, max_bytes).await {
+        match fetch_incoming_media(store, &service.qq_bridge.inner.client, cfg, item, max_bytes)
+            .await
+        {
             Ok((bytes, raw_name)) => {
                 let mut name = safe_filename(
                     &raw_name,
@@ -1983,7 +2137,10 @@ async fn process_incoming_message(
                         }
                         Err(err) => {
                             disk_only_paths.push(disk_path.to_string_lossy().into_owned());
-                            media_notes.push(format!("附件 {name} 已保存到磁盘（未能内联: {}）", err.message));
+                            media_notes.push(format!(
+                                "附件 {name} 已保存到磁盘（未能内联: {}）",
+                                err.message
+                            ));
                         }
                     }
                 } else {
@@ -2019,13 +2176,25 @@ async fn process_incoming_message(
         }
     }
 
-    let input = Input { text: prompt_text, files: attached_file_ids };
+    let input = Input {
+        text: prompt_text,
+        files: attached_file_ids,
+    };
     match super::inbox::submit(store, dedup_key, qq_user, account, input).await {
         // Retain receipts for storage failures. Invalid or unserviceable submissions get a
         // durable failure receipt and a matching QQ reply in the same transaction.
         Err(err) if err.code != "internal" => {
             let reply = format!("Subwake 总控未能接收此消息：{}", err.message);
-            super::inbox::finish_reply(store, dedup_key, qq_user, "chat", "failed", Some(&err.message), Some(reply)).await
+            super::inbox::finish_reply(
+                store,
+                dedup_key,
+                qq_user,
+                "chat",
+                "failed",
+                Some(&err.message),
+                Some(reply),
+            )
+            .await
         }
         result => result,
     }
@@ -2067,7 +2236,8 @@ async fn try_handle_command_or_approval(
         .fetch_one(&service.store.pool)
         .await
         .unwrap_or(0);
-        let pending_approvals = super::approval_cards::pending_count(&service.store, qq_user).await?;
+        let pending_approvals =
+            super::approval_cards::pending_count(&service.store, qq_user).await?;
         let top_state: Option<String> = sqlx::query_scalar(
             "SELECT state FROM runs WHERE chat_id = 'top' ORDER BY seq DESC LIMIT 1",
         )
@@ -2092,7 +2262,13 @@ async fn try_handle_command_or_approval(
     }
 
     if matches!(lower.as_str(), "/cancel" | "/stop") {
-        let run_id = super::approval_cards::cancel_target(&service.store, qq_user, dedup_key, parsed.sent_at_upper_ms).await?;
+        let run_id = super::approval_cards::cancel_target(
+            &service.store,
+            qq_user,
+            dedup_key,
+            parsed.sent_at_upper_ms,
+        )
+        .await?;
         let reply = if let Some(id) = run_id {
             service.cancel(&id).await?;
             "已请求取消总控当前正在执行的回合。"
@@ -2102,10 +2278,19 @@ async fn try_handle_command_or_approval(
         return Ok(Some(("command".into(), Some(reply.into()))));
     }
 
-    super::approval_cards::handle(&service.store, qq_user, trimmed, &parsed.reply_ids, dedup_key, parsed.sent_at_upper_ms).await
+    super::approval_cards::handle(
+        &service.store,
+        qq_user,
+        trimmed,
+        &parsed.reply_ids,
+        dedup_key,
+        parsed.sent_at_upper_ms,
+    )
+    .await
 }
 
 async fn fetch_incoming_media(
+    store: &Store,
     client: &OneBotClient,
     cfg: &QqBridgeConfig,
     item: &super::media::IncomingSegmentMedia,
@@ -2146,12 +2331,24 @@ async fn fetch_incoming_media(
 
     if let Some(local) = local_path {
         let path = Path::new(&local);
-        if path.is_file() {
-            let meta = std::fs::metadata(path).map_err(Fault::internal)?;
-            if meta.len() as usize > max_bytes {
-                return Err(Fault::invalid("QQ 附件体积超过上限"));
+        let mut roots = vec![store.root.join("qq-bridge/onebot/downloads")];
+        if client.native.selected() {
+            roots = vec![store.root.join("qq-bridge/native/account/downloads")];
+        } else {
+            if let Some(dir) = effective_napcat_dir(store, cfg) {
+                roots.push(dir.join("napcat/cache"));
             }
-            let bytes = std::fs::read(path).map_err(Fault::internal)?;
+            if let Some(dir) = std::env::var_os("SUBWAKE_ONEBOT_DOWNLOAD_DIR")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                roots.push(dir);
+            }
+        }
+        for root in roots {
+            let Ok(bytes) = read_incoming_local_file(&root, path, max_bytes) else {
+                continue;
+            };
             if resolved_name.is_empty()
                 && let Some(n) = path.file_name().and_then(|s| s.to_str())
             {
@@ -2167,6 +2364,160 @@ async fn fetch_incoming_media(
     }
 
     Err(Fault::missing("OneBot 未返回可用本地路径或下载链接"))
+}
+
+fn read_incoming_local_file(root: &Path, path: &Path, limit: usize) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        if !root.is_absolute() || !path.is_absolute() {
+            return Err(Fault::invalid("QQ attachment path must be absolute"));
+        }
+        let root = incoming_windows_root_name(root, false)?;
+        let short = incoming_windows_root_name(&root, true).unwrap_or_else(|_| root.clone());
+        let roots: Vec<_> = root.components().collect();
+        let aliases: Vec<_> = short.components().collect();
+        let parts: Vec<_> = dunce::simplified(path).components().collect();
+        if roots.len() != aliases.len() || parts.len() <= roots.len() {
+            return Err(Fault::invalid(
+                "QQ attachment leaves its registered directory",
+            ));
+        }
+        let same = |first: Component<'_>, second: Component<'_>| {
+            first.as_os_str() == second.as_os_str()
+                || first
+                    .as_os_str()
+                    .to_str()
+                    .zip(second.as_os_str().to_str())
+                    .is_some_and(|(first, second)| first.eq_ignore_ascii_case(second))
+        };
+        for index in 0..roots.len() {
+            if !same(parts[index], roots[index]) && !same(parts[index], aliases[index]) {
+                return Err(Fault::invalid(
+                    "QQ attachment leaves its registered directory",
+                ));
+            }
+        }
+        let mut selected = root.clone();
+        for part in &parts[roots.len()..] {
+            let Component::Normal(name) = part else {
+                return Err(Fault::invalid("invalid QQ attachment directory component"));
+            };
+            selected.push(name);
+        }
+        crate::files::workspace::read_scoped(&root, &selected, limit)
+    }
+    #[cfg(not(windows))]
+    {
+        crate::files::workspace::read_scoped(root, path, limit)
+    }
+}
+
+#[cfg(windows)]
+fn incoming_windows_root_name(path: &Path, short: bool) -> Result<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::{GetLongPathNameW, GetShortPathNameW};
+    let mut input: Vec<u16> = dunce::simplified(path).as_os_str().encode_wide().collect();
+    if input.contains(&0) {
+        return Err(Fault::invalid("invalid QQ attachment root"));
+    }
+    input.push(0);
+    let mut output = vec![0u16; 32768];
+    let size = unsafe {
+        if short {
+            GetShortPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32)
+        } else {
+            GetLongPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32)
+        }
+    } as usize;
+    if size == 0 || size >= output.len() {
+        return Err(Fault::invalid("QQ attachment root cannot be normalized"));
+    }
+    let expanded = PathBuf::from(OsString::from_wide(&output[..size]));
+    Ok(dunce::simplified(&expanded).to_path_buf())
+}
+
+#[cfg(all(test, windows))]
+mod local_media_tests {
+    use super::*;
+
+    #[test]
+    fn local_media_accepts_long_and_short_registered_root_aliases() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let downloads = temp.path().join("trusted incoming downloads");
+        std::fs::create_dir(&downloads)?;
+        let long = dunce::canonicalize(&downloads)?;
+        let short = incoming_windows_root_name(&long, true)?;
+        std::fs::write(long.join("capture.png"), b"fixture")?;
+        for registered in [&long, &short] {
+            for returned in [&long, &short, &downloads] {
+                assert_eq!(
+                    read_incoming_local_file(registered, &returned.join("capture.png"), 64)?,
+                    b"fixture",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_media_rejects_outside_paths_directories_traversal_and_oversized_files()
+    -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = dunce::canonicalize(temp.path())?;
+        let root = base.join("downloads");
+        let neighbor = base.join("downloads-neighbor");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(&neighbor)?;
+        std::fs::write(root.join("capture.png"), b"fixture")?;
+        std::fs::write(neighbor.join("capture.png"), b"outside")?;
+        assert!(read_incoming_local_file(&root, &neighbor.join("capture.png"), 64).is_err());
+        assert!(
+            read_incoming_local_file(&root, &root.join("../downloads-neighbor/capture.png"), 64)
+                .is_err()
+        );
+        assert!(read_incoming_local_file(&root, &root.join("capture.png"), 3).is_err());
+        assert!(read_incoming_local_file(&root, &root, 64).is_err());
+        assert!(
+            read_incoming_local_file(
+                &root,
+                Path::new(r"\\unapproved.invalid\share\capture.png"),
+                64
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_media_rejects_reparse_roots_children_and_files() -> anyhow::Result<()> {
+        use std::os::windows::fs::{symlink_dir, symlink_file};
+        let temp = tempfile::tempdir()?;
+        let base = dunce::canonicalize(temp.path())?;
+        let root = base.join("downloads");
+        let outside = base.join("outside");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(&outside)?;
+        std::fs::write(outside.join("capture.png"), b"outside")?;
+        let linked_root = base.join("linked-root");
+        if symlink_dir(&outside, &linked_root).is_err() {
+            eprintln!(
+                "Windows symlink privilege unavailable; reparse-specific fixture not exercised"
+            );
+            return Ok(());
+        }
+        assert!(
+            read_incoming_local_file(&linked_root, &linked_root.join("capture.png"), 64).is_err()
+        );
+        symlink_dir(&outside, root.join("linked-child"))?;
+        assert!(
+            read_incoming_local_file(&root, &root.join("linked-child/capture.png"), 64).is_err()
+        );
+        symlink_file(outside.join("capture.png"), root.join("linked.png"))?;
+        assert!(read_incoming_local_file(&root, &root.join("linked.png"), 64).is_err());
+        Ok(())
+    }
 }
 
 fn json_id(val: Option<&Value>) -> Option<String> {

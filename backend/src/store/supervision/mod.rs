@@ -18,6 +18,14 @@ use crate::types::{Run, nonempty, now};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
+/// Minimum elapsed time since a supervised run started before automatic
+/// mid-run progress updates are forwarded to its supervisor.
+pub(crate) const AUTO_PROGRESS_MIN_RUN_AGE_MS: i64 = 60_000;
+/// Minimum cooldown between automatic mid-run progress reports for a single run.
+/// Milestones written during cooldown are buffered and flushed together once
+/// the cooldown elapses so important updates are never lost.
+pub(crate) const AUTO_PROGRESS_COOLDOWN_MS: i64 = 180_000;
+
 #[derive(Clone, Copy)]
 pub(super) enum ReportKind {
     Progress,
@@ -103,7 +111,8 @@ pub(super) async fn report(
     )
     .await?;
     let source = super::require_chat(db, &task.source_chat_id).await?;
-    if !Tier::of(&source).supervises() && task.supervisor_run_id.is_none() {
+    let can_receive = Tier::of(&source).supervises() || source.kind == "project";
+    if !can_receive && task.supervisor_run_id.is_none() {
         // Work saved by earlier releases can have a worker as its task source.
         delivery::show_only(db, &source.id, seq, report_text).await?;
     } else if !source.archived
@@ -146,6 +155,198 @@ pub(super) async fn last_reply(
     .bind(&run.id)
     .fetch_optional(db)
     .await?)
+}
+
+/// Collect all human-visible (non-empty) assistant replies produced during `run`
+/// in chronological order (progress commentary updates + final reply), keeping
+/// raw tool calls and tool outputs completely out of the supervisor's context.
+pub(super) async fn run_visible_replies(
+    db: &mut SqliteConnection,
+    run: &Run,
+) -> Result<Option<(i64, String)>> {
+    let mut rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT seq, substr(json_extract(item,'$.text'),1,4000) FROM messages
+         WHERE run_id=? AND json_extract(item,'$.type')='assistant'
+           AND trim(COALESCE(json_extract(item,'$.text'),''))!=''
+         ORDER BY seq DESC LIMIT 32",
+    )
+    .bind(&run.id)
+    .fetch_all(&mut *db)
+    .await?;
+    rows.reverse();
+    let cleaned: Vec<(i64, String)> = rows
+        .into_iter()
+        .map(|(seq, text)| (seq, text.trim().to_owned()))
+        .filter(|(_, text)| !text.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return last_reply(db, run).await;
+    }
+    let last_seq = cleaned.last().expect("non-empty").0;
+    if cleaned.len() == 1 {
+        return Ok(Some((last_seq, cleaned[0].1.clone())));
+    }
+    const BUDGET: usize = 3400;
+    let final_text = cleaned.last().expect("non-empty").1.clone();
+    let final_chars = final_text.chars().count();
+    if final_chars >= BUDGET {
+        return Ok(Some((last_seq, final_text)));
+    }
+    let remaining_budget = BUDGET.saturating_sub(final_chars + 4);
+    let mut prior: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    // Keep the most recent preceding progress replies (plus opening if it fits)
+    for (_, text) in cleaned[..cleaned.len() - 1].iter().rev() {
+        let len = text.chars().count() + 2;
+        if used + len > remaining_budget {
+            if prior.is_empty() && remaining_budget > 80 {
+                let clipped: String = text.chars().take(remaining_budget - 1).collect();
+                prior.push(format!("{clipped}…"));
+            }
+            break;
+        }
+        used += len;
+        prior.push(text.clone());
+    }
+    prior.reverse();
+    let mut parts = prior;
+    parts.push(final_text);
+    Ok(Some((last_seq, parts.join("\n\n"))))
+}
+
+/// Automatically forward mid-run human-visible assistant commentary from a
+/// supervised run (such as a Codex-mode project chat) to its supervisor as a
+/// throttled `ReportKind::Progress` update so the Coordinator can proactively
+/// brief the user during long-running tasks without waiting for completion.
+pub(super) async fn maybe_report_midrun_progress(
+    db: &mut SqliteConnection,
+    run: &Run,
+) -> Result<Option<i64>> {
+    maybe_report_midrun_progress_with_thresholds(
+        db,
+        run,
+        AUTO_PROGRESS_MIN_RUN_AGE_MS,
+        AUTO_PROGRESS_COOLDOWN_MS,
+    )
+    .await
+}
+
+pub(super) async fn maybe_report_midrun_progress_with_thresholds(
+    db: &mut SqliteConnection,
+    run: &Run,
+    min_run_age_ms: i64,
+    cooldown_ms: i64,
+) -> Result<Option<i64>> {
+    if run.task_id.is_none() || run.steps < 1 {
+        return Ok(None);
+    }
+    let now_ms = now();
+    let started = run.started_at.unwrap_or(run.created_at);
+    if now_ms.saturating_sub(started) < min_run_age_ms {
+        return Ok(None);
+    }
+    let last_progress: Option<(i64, String)> = sqlx::query_as(
+        "SELECT created_at, report_key FROM delegation_reports
+         WHERE child_run_id=? AND kind='progress'
+         ORDER BY seq DESC LIMIT 1",
+    )
+    .bind(&run.id)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some((last_at, _)) = &last_progress
+        && now_ms.saturating_sub(*last_at) < cooldown_ms
+    {
+        return Ok(None);
+    }
+    let after_seq: i64 = if let Some((last_at, key)) = &last_progress {
+        if let Some(parsed) = key
+            .strip_prefix("auto-progress:")
+            .or_else(|| key.strip_prefix("yield:"))
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            parsed
+        } else {
+            sqlx::query_scalar(
+                "SELECT COALESCE(MAX(seq), 0) FROM messages
+                 WHERE run_id=? AND created_at<=?",
+            )
+            .bind(&run.id)
+            .bind(*last_at)
+            .fetch_one(&mut *db)
+            .await?
+        }
+    } else {
+        let last_user_seq: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(seq), 0) FROM messages
+             WHERE run_id=? AND json_extract(item,'$.type')='user'",
+        )
+        .bind(&run.id)
+        .fetch_one(&mut *db)
+        .await?;
+        sqlx::query_scalar(
+            "SELECT COALESCE(MIN(seq), ?) FROM messages
+             WHERE run_id=? AND seq>? AND json_extract(item,'$.type')='assistant'",
+        )
+        .bind(last_user_seq)
+        .bind(&run.id)
+        .bind(last_user_seq)
+        .fetch_one(&mut *db)
+        .await?
+    };
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT seq, substr(json_extract(item,'$.text'),1,2000) FROM messages
+         WHERE run_id=? AND seq>? AND json_extract(item,'$.type')='assistant'
+           AND trim(COALESCE(json_extract(item,'$.text'),''))!=''
+         ORDER BY seq ASC LIMIT 16",
+    )
+    .bind(&run.id)
+    .bind(after_seq)
+    .fetch_all(&mut *db)
+    .await?;
+    let cleaned: Vec<(i64, String)> = rows
+        .into_iter()
+        .map(|(seq, text)| (seq, text.trim().to_owned()))
+        .filter(|(_, text)| text.chars().count() >= 12)
+        .collect();
+    let Some((latest_seq, latest_text)) = cleaned.last().cloned() else {
+        return Ok(None);
+    };
+    let summary = if cleaned.len() == 1 {
+        latest_text
+    } else {
+        const BUDGET: usize = 2200;
+        let latest_chars = latest_text.chars().count();
+        if latest_chars >= BUDGET {
+            latest_text
+        } else {
+            let remaining = BUDGET.saturating_sub(latest_chars + 4);
+            let mut prior = Vec::new();
+            let mut used = 0usize;
+            for (_, text) in cleaned[..cleaned.len() - 1].iter().rev() {
+                let len = text.chars().count() + 2;
+                if used + len > remaining {
+                    break;
+                }
+                used += len;
+                prior.push(text.clone());
+            }
+            prior.reverse();
+            prior.push(latest_text);
+            prior.join("\n\n")
+        }
+    };
+    report(
+        db,
+        run,
+        Report {
+            key: &format!("auto-progress:{latest_seq}"),
+            kind: ReportKind::Progress,
+            text: &summary,
+            message_seq: Some(latest_seq),
+            approval_id: None,
+        },
+    )
+    .await
 }
 
 pub(super) async fn suspend_if_pending(

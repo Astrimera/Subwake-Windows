@@ -39,6 +39,7 @@ export interface RightInspectorProps {
   session: SessionSummary | null;
   workspacePath: string;
   delegationEnabled?: boolean;
+  preferAgentsTab?: boolean;
   connections?: ModelConnections | null;
   onInterruptAgent: (threadId: string, turnId: string) => Promise<void>;
   onOpenSvg: (doc: SvgDocumentRef) => void;
@@ -60,6 +61,7 @@ export function RightInspector({
   session,
   workspacePath,
   delegationEnabled,
+  preferAgentsTab,
   connections,
   onInterruptAgent,
   onOpenSvg,
@@ -136,10 +138,15 @@ export function RightInspector({
     [nonRootAgents]
   );
 
+  const hasOutgoingTasks = useMemo(
+    () => tasks.some((tk) => tk.source_chat_id === sessionId),
+    [tasks, sessionId]
+  );
+
   const activeTab: InspectorTab =
     manualTab !== null
       ? manualTab
-      : tasks.length === 0 && nonRootAgents.length > 0
+      : nonRootAgents.length > 0 && (preferAgentsTab || !hasOutgoingTasks)
         ? "agents"
         : "tasks";
 

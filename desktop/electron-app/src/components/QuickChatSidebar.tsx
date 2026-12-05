@@ -75,6 +75,7 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
   const filteredSessions = useMemo(() => {
     return sessions
       .filter((s) => {
+        if (s.chat_kind === "agent") return false;
         if (!showArchived && s.archived) return false;
         if (projectFilter === "__standalone__") {
           if (s.project_id) return false;

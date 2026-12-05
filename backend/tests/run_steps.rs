@@ -16,13 +16,14 @@ async fn a_run_finishes_beyond_the_old_step_limit() -> Result<()> {
         "/v1/chat/completions",
         post({
             let calls = calls.clone();
-            move |Json(_): Json<Value>| {
-                let step = calls.fetch_add(1, Ordering::Relaxed);
+            move |Json(body): Json<Value>| {
+                let auxiliary = body["tools"].as_array().is_none_or(Vec::is_empty);
+                let step = (!auxiliary).then(|| calls.fetch_add(1, Ordering::Relaxed));
                 async move {
-                    chat_sse(if step < 97 {
-                        call("models", "list_models", json!({}))
-                    } else {
-                        Answer::Text("The fixture run finished.")
+                    chat_sse(match step {
+                        None => Answer::Text("Fixture context checkpoint."),
+                        Some(step) if step < 97 => call("models", "list_models", json!({})),
+                        Some(_) => Answer::Text("The fixture run finished."),
                     })
                 }
             }
@@ -52,6 +53,7 @@ async fn a_run_finishes_beyond_the_old_step_limit() -> Result<()> {
     assert_eq!(result["state"], "succeeded", "{result}");
     assert_eq!(result["steps"], 98);
     assert_eq!(result["max_steps"], 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 98);
     backend.stop().await?;
     Ok(())
 }

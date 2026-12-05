@@ -239,10 +239,17 @@ impl Service {
         match chat.settings.agent_mode.as_deref().map(str::trim) {
             Some(m) if m.eq_ignore_ascii_case("codex") => Ok(true),
             Some(m) if m.eq_ignore_ascii_case("subwake") => Ok(false),
-            _ => Ok(
-                self.store.agent_architecture().await?.architecture
-                    == crate::store::agent_architecture::AgentArchitecture::Codex,
-            ),
+            _ => {
+                // Keep the Global Coordinator (`top`) in Subwake Coordinator mode even when
+                // the global architecture is `Codex`, so it retains cross-project supervision,
+                // human-view `read_chat`, `follow_up_chat`, `subwake_app`, and memory while
+                // project and worker chats execute in 100% Codex mode.
+                if chat.kind == "top" {
+                    return Ok(false);
+                }
+                Ok(self.store.agent_architecture().await?.architecture
+                    == crate::store::agent_architecture::AgentArchitecture::Codex)
+            }
         }
     }
 }

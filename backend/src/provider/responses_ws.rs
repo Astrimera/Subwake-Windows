@@ -6,7 +6,7 @@
 //! the box with zero additional crate dependencies.
 
 use super::{
-    DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL, Prompt, RegistryReply, Reply, chatgpt,
+    DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL, MODEL_IDLE_TIMEOUT, Prompt, RegistryReply, Reply, chatgpt,
     chatgpt_affinity, responses, validate_reply,
 };
 use crate::error::{Fault, Result};
@@ -28,7 +28,6 @@ const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
 const POOL_MAX_CONNS: usize = 16;
 const UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
-const READ_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PoolKey {
@@ -400,11 +399,25 @@ where
     let mut emitted_any_text = false;
     let mut last_flush = tokio::time::Instant::now();
     let mut last_reasoning_flush = tokio::time::Instant::now();
+    let mut last_progress = tokio::time::Instant::now();
 
     loop {
-        let frame_fut = tokio::time::timeout(READ_TIMEOUT, read_ws_message(&mut stream));
+        let progress_deadline = last_progress + MODEL_IDLE_TIMEOUT;
         let msg = if pending_text.is_empty() && pending_reasoning.is_empty() {
-            frame_fut.await
+            tokio::select! {
+                biased;
+                msg = read_ws_message(&mut stream) => msg,
+                _ = tokio::time::sleep_until(progress_deadline) => {
+                    if !emitted_any_text {
+                        return Ok(WsAttempt::FallbackToHttp(
+                            "WebSocket made no semantic progress before its idle deadline".into(),
+                        ));
+                    }
+                    return Err(Fault::upstream_transport(
+                        "upstream WebSocket made no semantic progress before its idle deadline",
+                    ));
+                }
+            }
         } else {
             let next_deadline = match (!pending_text.is_empty(), !pending_reasoning.is_empty()) {
                 (true, true) => {
@@ -416,7 +429,17 @@ where
             };
             tokio::select! {
                 biased;
-                res = frame_fut => res,
+                msg = read_ws_message(&mut stream) => msg,
+                _ = tokio::time::sleep_until(progress_deadline) => {
+                    if !emitted_any_text {
+                        return Ok(WsAttempt::FallbackToHttp(
+                            "WebSocket made no semantic progress before its idle deadline".into(),
+                        ));
+                    }
+                    return Err(Fault::upstream_transport(
+                        "upstream WebSocket made no semantic progress before its idle deadline",
+                    ));
+                }
                 _ = tokio::time::sleep_until(next_deadline) => {
                     if !pending_text.is_empty() && last_flush.elapsed() >= DELTA_FLUSH_INTERVAL {
                         emitted_any_text = true;
@@ -433,8 +456,8 @@ where
         };
 
         let msg = match msg {
-            Ok(Ok(Some(text_frame))) => text_frame,
-            Ok(Ok(None)) => {
+            Ok(Some(text_frame)) => text_frame,
+            Ok(None) => {
                 if !emitted_any_text && !events.done() {
                     return Ok(WsAttempt::FallbackToHttp(
                         "WebSocket closed before response completed".into(),
@@ -442,7 +465,7 @@ where
                 }
                 break;
             }
-            Ok(Err(err)) => {
+            Err(err) if err.kind() != std::io::ErrorKind::Other => {
                 if !emitted_any_text {
                     return Ok(WsAttempt::FallbackToHttp(format!(
                         "WebSocket read error: {err}"
@@ -486,6 +509,7 @@ where
 
         match event {
             responses::StreamEvent::Text(delta) if !delta.is_empty() => {
+                last_progress = tokio::time::Instant::now();
                 if !pending_reasoning.is_empty() {
                     reasoning(std::mem::take(&mut pending_reasoning)).await?;
                     last_reasoning_flush = tokio::time::Instant::now();
@@ -505,6 +529,8 @@ where
                 }
             }
             responses::StreamEvent::Reasoning(delta) if !delta.is_empty() => {
+                emitted_any_text = true;
+                last_progress = tokio::time::Instant::now();
                 pending_reasoning.push_str(&delta);
                 if pending_reasoning.len() >= DELTA_FLUSH_BYTES
                     || last_reasoning_flush.elapsed() >= DELTA_FLUSH_INTERVAL
@@ -512,6 +538,10 @@ where
                     reasoning(std::mem::take(&mut pending_reasoning)).await?;
                     last_reasoning_flush = tokio::time::Instant::now();
                 }
+            }
+            responses::StreamEvent::Progress => {
+                emitted_any_text = true;
+                last_progress = tokio::time::Instant::now();
             }
             responses::StreamEvent::TurnState(token) => {
                 if let Some(access) = access {

@@ -54,6 +54,7 @@ pub(super) fn task_spec(key: &str, target: &str) -> TaskSpec {
         depends_on: vec![],
         isolation: None,
         acp_worker_id: None,
+        lightweight: false,
     }
 }
 

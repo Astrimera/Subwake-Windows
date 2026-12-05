@@ -226,9 +226,25 @@ impl Tools {
                 } else {
                     &task.state
                 };
-                Ok(
-                    json!({"ok":true,"task":task,"progress":progress,"evidence":store.task_evidence(&task.id).await?}),
-                )
+                let mut evidence = store.task_evidence(&task.id).await?;
+                let include_raw = args["include_evidence"].as_bool() == Some(true);
+                if !include_raw && let Some(obj) = evidence.as_object_mut() {
+                    if let Some(cmds) = obj.remove("command_results") {
+                        let count = cmds.as_array().map_or(0, Vec::len);
+                        obj.insert("command_count".into(), json!(count));
+                    }
+                }
+                let visible_replies = match task.active_run_id.as_deref() {
+                    Some(run_id) => store.run_visible_replies_text(run_id).await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                Ok(json!({
+                    "ok": true,
+                    "task": task,
+                    "progress": progress,
+                    "visible_replies": visible_replies,
+                    "evidence": evidence,
+                }))
             }
             "read_attachment" | "read_task_artifact" => {
                 attachments::read(store, chat, name, &args).await
@@ -327,12 +343,14 @@ impl Tools {
             "search_chats" => self.search(store, chat, &args).await,
             "read_chat" => self.read_chat(store, chat, &args).await,
             "propose_responsibility" => responsibilities::propose(store, run, &call.id, args).await,
-            "delegate_task" | "spawn_agent" | "start_manager" | "follow_up_task" => {
+            "delegate_task" | "spawn_agent" | "start_manager" | "follow_up_task" | "follow_up_chat" => {
                 if let Some(output) = store.prior_dispatch_output(run, call, &args).await? {
                     return Ok(output);
                 }
                 if name == "follow_up_task" {
                     tasks::follow_up(store, run, &call.id, &args).await
+                } else if name == "follow_up_chat" {
+                    tasks::follow_up_chat(store, run, &call.id, args).await
                 } else {
                     tasks::delegate(store, run, &call.id, name, args).await
                 }
@@ -355,9 +373,25 @@ impl Tools {
                 } else {
                     &task.state
                 };
-                Ok(
-                    json!({"ok":true,"task":task,"progress":progress,"evidence":store.task_evidence(&task.id).await?}),
-                )
+                let mut evidence = store.task_evidence(&task.id).await?;
+                let include_raw = args["include_evidence"].as_bool() == Some(true);
+                if !include_raw && let Some(obj) = evidence.as_object_mut() {
+                    if let Some(cmds) = obj.remove("command_results") {
+                        let count = cmds.as_array().map_or(0, Vec::len);
+                        obj.insert("command_count".into(), json!(count));
+                    }
+                }
+                let visible_replies = match task.active_run_id.as_deref() {
+                    Some(run_id) => store.run_visible_replies_text(run_id).await.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                Ok(json!({
+                    "ok": true,
+                    "task": task,
+                    "progress": progress,
+                    "visible_replies": visible_replies,
+                    "evidence": evidence,
+                }))
             }
             "review_task" => {
                 let task = store

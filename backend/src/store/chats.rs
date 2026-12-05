@@ -225,6 +225,7 @@ impl Store {
              FROM chats c LEFT JOIN projects p ON p.id=c.project_id
              WHERE (? OR c.archived=0) AND (? IS NULL OR c.id=? OR c.parent_id=?)
              AND (? IS NULL OR c.mode=?)
+             AND (? IS NULL OR ? != 'quick' OR ? IS NOT NULL OR c.kind != 'agent')
              AND (? IS NULL OR c.project_id=? OR p.root=? OR lower(p.title)=lower(?))
              AND (?='' OR instr(lower(c.title),lower(?))>0
                   OR instr(lower(p.title),lower(?))>0 OR instr(lower(p.root),lower(?))>0 OR EXISTS(
@@ -237,6 +238,7 @@ impl Store {
              ORDER BY priority DESC,c.updated_at DESC,c.id LIMIT ?"))
             .bind(archived).bind(scope).bind(scope).bind(scope)
             .bind(mode).bind(mode)
+            .bind(mode).bind(mode).bind(scope)
             .bind(project).bind(project).bind(project).bind(project)
             .bind(search).bind(search).bind(search).bind(search).bind(search).bind(search)
             .bind(cursor).bind(key.as_ref().map(|key|key.0)).bind(key.as_ref().map(|key|key.1))

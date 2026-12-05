@@ -1,6 +1,7 @@
 use super::Reply;
 use crate::error::{Fault, Result};
 use crate::types::Call;
+use super::responses::StreamEvent;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -21,7 +22,7 @@ pub struct ChatEvents {
 }
 
 impl ChatEvents {
-    pub fn push(&mut self, value: Value) -> Result<Option<String>> {
+    pub fn push(&mut self, value: Value) -> Result<StreamEvent> {
         if !value["error"].is_null() {
             return Err(Fault::upstream("Chat Completions returned an error"));
         }
@@ -32,7 +33,7 @@ impl ChatEvents {
             .as_array()
             .and_then(|choices| choices.first())
         else {
-            return Ok(None);
+            return Ok(StreamEvent::None);
         };
         self.finished |= finish(choice)?;
         let delta = &choice["delta"];
@@ -56,7 +57,22 @@ impl ChatEvents {
                     .push_str(call["function"]["arguments"].as_str().unwrap_or_default());
             }
         }
-        Ok((!text.is_empty()).then(|| text.to_owned()))
+        if !text.is_empty() {
+            Ok(StreamEvent::Text(text.to_owned()))
+        } else if !delta["reasoning_content"].as_str().unwrap_or_default().is_empty()
+            || delta["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().any(|call| {
+                    !call["function"]["arguments"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .is_empty()
+                }))
+        {
+            Ok(StreamEvent::Progress)
+        } else {
+            Ok(StreamEvent::None)
+        }
     }
 
     pub fn result(self, done: bool, model: &str) -> Result<Reply> {

@@ -161,6 +161,10 @@ pub struct TaskSpec {
     pub isolation: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_worker_id: Option<String>,
+    /// Lightweight conversational follow-up (auto-settles on turn end with visible replies,
+    /// no mandatory `review_task` ceremony unless explicit `checks`/`artifacts` are set).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lightweight: bool,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
@@ -281,7 +285,10 @@ impl Store {
             return require_task(&mut tx, &id).await;
         }
         let tier = Tier::of(&parent);
-        if !tier.supervises() && !full_access {
+        let can_spawn_worker = tier == Tier::Quick
+            && parent.kind != "agent"
+            && spec.target_tier.unwrap_or_default() == DelegationTarget::Worker;
+        if !tier.supervises() && !can_spawn_worker && !full_access {
             return Err(Fault::invalid(
                 "only a coordinator or manager can delegate work",
             ));
@@ -320,7 +327,7 @@ impl Store {
                     .and_then(|target| target.project_id.clone())
             })
             .or_else(|| parent.project_id.clone());
-        if !full_access && tier == Tier::Manager && project != parent.project_id {
+        if !full_access && matches!(tier, Tier::Manager | Tier::Quick) && project != parent.project_id {
             return Err(Fault::invalid("send project work to its Subwake manager"));
         }
         let orchestration = crate::orchestration::read_global(&mut tx).await?;
@@ -379,7 +386,7 @@ impl Store {
             {
                 return Err(Fault::invalid("the target chat has a different tier"));
             }
-            if !full_access && tier == Tier::Manager
+            if !full_access && matches!(tier, Tier::Manager | Tier::Quick)
                 && (target_tier != Tier::Worker || target.parent_id.as_deref() != Some(source))
             {
                 return Err(Fault::invalid("a manager can message its own worker chats"));
@@ -387,7 +394,7 @@ impl Store {
             target
         } else {
             let target_tier = spec.target_tier.unwrap_or_default();
-            if !full_access && tier == Tier::Manager && target_tier != DelegationTarget::Worker {
+            if !full_access && matches!(tier, Tier::Manager | Tier::Quick) && target_tier != DelegationTarget::Worker {
                 return Err(Fault::invalid("only the coordinator can start a manager"));
             }
             let ceiling = read_only_ceiling(spec.task_kind, spec.read_only);
@@ -543,12 +550,16 @@ impl Store {
                 format!(" [模式：{}{ro}{round}]", kind.label_zh())
             })
             .unwrap_or_default();
-        let description = format!(
-            "任务 {identifier}{kind_banner}\n{}\n\n{}{criteria_block}{checks_block}\n\n交付物\n{}",
-            spec.title,
-            spec.brief,
-            spec.artifacts.join("\n")
-        );
+        let description = if spec.lightweight {
+            spec.brief.clone()
+        } else {
+            format!(
+                "任务 {identifier}{kind_banner}\n{}\n\n{}{criteria_block}{checks_block}\n\n交付物\n{}",
+                spec.title,
+                spec.brief,
+                spec.artifacts.join("\n")
+            )
+        };
         // Consult specialist orchestration role bindings when task_kind is set and caller
         // did not pin an explicit model or role.
         let models = crate::provider::registry::select_models(&mut tx).await?;
@@ -755,7 +766,7 @@ fn read_only_ceiling(kind: Option<TaskKind>, read_only: bool) -> Option<Permissi
     })
 }
 
-async fn child_settings(
+pub(super) async fn child_settings(
     db: &mut SqliteConnection,
     parent: &crate::types::Chat,
     role: Option<&str>,

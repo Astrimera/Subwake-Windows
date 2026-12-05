@@ -119,6 +119,9 @@ export interface ChatWorkspaceProps {
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onOpenArtifactPreview: (preview: MediaPreview) => void;
   onRetryMessage: (sessionId: string, messageId: string) => Promise<void>;
+  hasOlderMessages?: boolean;
+  loadingOlderMessages?: boolean;
+  onLoadOlderMessages?: () => Promise<void> | void;
   onReplyRequest: (body: Record<string, unknown>) => Promise<void>;
   onChangeSettings: (patch: Record<string, unknown>) => Promise<void>;
   activeRun?: V1Run | null;
@@ -344,6 +347,9 @@ export function ChatWorkspace({
   onOpenSvg,
   onOpenArtifactPreview: _onOpenArtifactPreview,
   onRetryMessage,
+  hasOlderMessages,
+  loadingOlderMessages,
+  onLoadOlderMessages,
   onReplyRequest,
   onChangeSettings,
   activeRun,
@@ -1165,6 +1171,23 @@ export function ChatWorkspace({
     ]
   );
 
+  const handleLoadOlderClick = useCallback(async () => {
+    if (!onLoadOlderMessages || loadingOlderMessages) return;
+    const el = scrollRef.current;
+    const prevHeight = el?.scrollHeight ?? 0;
+    const prevTop = el?.scrollTop ?? 0;
+    stickToBottomRef.current = false;
+    await onLoadOlderMessages();
+    window.requestAnimationFrame(() => {
+      const node = scrollRef.current;
+      if (!node || prevHeight <= 0) return;
+      const delta = node.scrollHeight - prevHeight;
+      if (delta > 0) {
+        node.scrollTop = prevTop + delta;
+      }
+    });
+  }, [loadingOlderMessages, onLoadOlderMessages]);
+
   const handleOpenLightbox = useCallback((img: LightboxImage) => {
     setLightboxZoomed(false);
     setLightbox(img);
@@ -1385,11 +1408,11 @@ export function ChatWorkspace({
     const tasks = state?.tasks ?? [];
     const agents = state?.agents ?? [];
     const rootId = session?.thread_id ?? session?.id ?? null;
-    const activeAgents = agents.filter(
-      (a) =>
-        a.thread_id &&
-        a.thread_id !== rootId &&
-        (isV1RunActive(a.status) || ACTIVE_AGENT_STATUSES.has(a.status || ""))
+    const subagents = agents.filter(
+      (a) => a.thread_id && a.thread_id !== rootId
+    );
+    const activeAgents = subagents.filter(
+      (a) => isV1RunActive(a.status) || ACTIVE_AGENT_STATUSES.has(a.status || "")
     ).length;
     const activeTasks = tasks.filter(
       (tk) =>
@@ -1399,13 +1422,13 @@ export function ChatWorkspace({
     ).length;
     return {
       runningCount: Math.max(activeAgents, activeTasks),
-      totalTasks: tasks.length,
+      totalTasks: Math.max(tasks.length, subagents.length),
     };
   }, [session?.id, session?.thread_id, state?.agents, state?.tasks]);
 
   useEffect(() => {
     const onBack = hierarchyNav?.onNavigateParent;
-    if (!onBack || chatMode === "quick") return;
+    if (!onBack) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === "ArrowLeft") {
         if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
@@ -1415,11 +1438,10 @@ export function ChatWorkspace({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [chatMode, hierarchyNav?.onNavigateParent]);
+  }, [hierarchyNav?.onNavigateParent]);
 
   const showWorkerBack = Boolean(
     !isDraftingNew &&
-      chatMode !== "quick" &&
       hierarchyNav?.role === "worker" &&
       hierarchyNav.onNavigateParent
   );
@@ -1431,7 +1453,7 @@ export function ChatWorkspace({
       hierarchyNav.projectLabel.trim().toLowerCase() !== headerTitle.trim().toLowerCase()
   );
   const statusPillInteractive = Boolean(
-    waitingForReports && asideMode === "collapsed" && chatMode !== "quick"
+    waitingForReports && asideMode === "collapsed"
   );
   const effectiveStatusTone =
     waitingForReports && workspaceActivity.runningCount > 0 ? "active" : headerTone;
@@ -1564,17 +1586,10 @@ export function ChatWorkspace({
                 <IconSummary size={14} />
                 <span>{t("chat.openSummary")}</span>
               </button>
-              {isV1Active && activeRun && onCancelRun && (
-                <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm"
-                  disabled={cancellingRun} onClick={() => void handleCancelRun(activeRun.id)}>
-                  <IconX size={14} />
-                  <span>{t("v1.cancelRun")}</span>
-                </button>
-              )}
             </>
           ) : null}
 
-          {asideMode === "collapsed" && chatMode !== "quick" ? (
+          {asideMode === "collapsed" ? (
             <button
               type="button"
               className={cn(
@@ -1804,6 +1819,19 @@ export function ChatWorkspace({
             </section>
           ) : (
             <div key={streamKey} className="cy-chat-stream">
+              {hasOlderMessages && onLoadOlderMessages && !isDraftingNew && !trimmedSearch ? (
+                <div style={{ display: "flex", justifyContent: "center", padding: "6px 0 12px" }}>
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-ghost cy-btn-sm"
+                    disabled={loadingOlderMessages}
+                    onClick={() => void handleLoadOlderClick()}
+                  >
+                    {loadingOlderMessages ? <IconRefresh size={12} className="cy-spin" /> : null}
+                    <span>{t("history.loadOlder")}</span>
+                  </button>
+                </div>
+              ) : null}
               {(() => {
                 let lastDividerTimestamp: number | null = null;
                 return displayedBlocks.map((block) => {

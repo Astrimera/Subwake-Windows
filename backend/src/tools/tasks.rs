@@ -113,3 +113,24 @@ pub async fn follow_up(store: &Store, actor: &Run, call_id: &str, args: &Value) 
     }
     Ok(output)
 }
+
+pub async fn follow_up_chat(
+    store: &Store,
+    actor: &Run,
+    call_id: &str,
+    args: Value,
+) -> Result<Value> {
+    let mut request: crate::store::ChatFollowUp = serde_json::from_value(args)
+        .map_err(|e| Fault::invalid(format!("invalid follow_up_chat arguments: {e}")))?;
+    let adjusted =
+        use_default_effort(store, request.model_id.as_deref(), request.effort.as_deref()).await?;
+    if adjusted {
+        request.effort = None;
+    }
+    let mut output = store.follow_up_chat(actor, call_id, request).await?;
+    if adjusted {
+        output["effort_note"] =
+            json!("This model route uses its default effort; the requested effort was omitted.");
+    }
+    Ok(output)
+}

@@ -7,6 +7,7 @@ pub enum StreamEvent {
     None,
     Text(String),
     Reasoning(String),
+    Progress,
     TurnState(String),
 }
 
@@ -38,7 +39,12 @@ impl ResponseEvents {
                 }
             }
             Some("response.reasoning_summary_part.done") => {
-                return Ok(StreamEvent::Reasoning("\n".to_owned()));
+                return Ok(StreamEvent::Progress);
+            }
+            Some("response.function_call_arguments.delta" | "response.custom_tool_call_input.delta") => {
+                if value["delta"].as_str().is_some_and(|delta| !delta.is_empty()) {
+                    return Ok(StreamEvent::Progress);
+                }
             }
             Some("response.metadata") => {
                 if let Some(token) = value["x_codex_turn_state"]

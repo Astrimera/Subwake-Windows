@@ -27,6 +27,8 @@ enum FirstResponse {
     IncompleteResponsesSse,
     SilentJson,
     PartialText,
+    PartialTextRecover,
+    PartialToolCall,
     InvalidSse,
     AlwaysSilentSse,
 }
@@ -75,6 +77,13 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
         post(move || {
             let attempt = observed_attempts.fetch_add(1, Ordering::Relaxed);
             async move {
+                if attempt > 0 && matches!(first, FirstResponse::PartialToolCall) {
+                    return (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\\\"echo once\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                        .into_response();
+                }
                 if attempt > 0 && !matches!(first, FirstResponse::AlwaysSilentSse) {
                     return match (wire, streaming) {
                         (Wire::Responses, _) => (
@@ -84,7 +93,11 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
                             .into_response(),
                         (Wire::ChatCompletions, true) => (
                             [(CONTENT_TYPE, "text/event-stream")],
-                            "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                            if matches!(first, FirstResponse::PartialTextRecover) {
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"partialrecovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                            } else {
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                            },
                         )
                             .into_response(),
                         (Wire::ChatCompletions, false) => axum::Json(json!({
@@ -104,9 +117,13 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
                     )
                         .into_response(),
                     FirstResponse::SilentJson => stalled_body("application/json", b"{"),
-                    FirstResponse::PartialText => stalled_body(
+                    FirstResponse::PartialText | FirstResponse::PartialTextRecover => stalled_body(
                         "text/event-stream",
                         b"data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                    ),
+                    FirstResponse::PartialToolCall => stalled_body(
+                        "text/event-stream",
+                        b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":\"exec_command\",\"arguments\":\"{\\\"cmd\\\":\"}}]}}]}\n\n",
                     ),
                     FirstResponse::InvalidSse => (
                         [(CONTENT_TYPE, "text/event-stream")],
@@ -120,7 +137,7 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
     let client = reqwest::Client::builder()
         .no_proxy()
-        .read_timeout(Duration::from_millis(250))
+        .read_timeout(Duration::from_secs(5))
         .build()?;
     let mut deltas = Vec::new();
     let result = tokio::time::timeout(
@@ -173,8 +190,28 @@ async fn retries_transport_failures_until_a_reply_starts() -> anyhow::Result<()>
 async fn does_not_replay_partial_text_or_retry_invalid_stream_data() -> anyhow::Result<()> {
     let partial = probe(FirstResponse::PartialText).await?;
     assert!(partial.result.is_err());
-    assert_eq!(partial.attempts, 1);
+    assert_eq!(partial.attempts, 2);
     assert_eq!(partial.deltas, ["partial"]);
+    assert!(
+        partial
+            .result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.message.contains("inconsistent partial output"))
+    );
+
+    let recovered = probe(FirstResponse::PartialTextRecover).await?;
+    assert_eq!(recovered.attempts, 2);
+    assert_eq!(recovered.result?.text, "partialrecovered");
+    assert_eq!(recovered.deltas, ["partial", "recovered"]);
+
+    let tool = probe(FirstResponse::PartialToolCall).await?;
+    let attempts = tool.attempts;
+    let reply = tool.result?;
+    assert_eq!(attempts, 2);
+    assert_eq!(reply.calls.len(), 1);
+    assert_eq!(reply.calls[0].id, "call-1");
+    assert_eq!(reply.calls[0].arguments, "{\"cmd\":\"echo once\"}");
 
     let invalid = probe(FirstResponse::InvalidSse).await?;
     assert!(invalid.result.is_err());
@@ -191,7 +228,7 @@ async fn exhausts_the_retry_budget_for_a_silent_model_stream() -> anyhow::Result
         panic!("silent model stream unexpectedly completed");
     };
     assert_eq!(error.code, "provider_error");
-    assert!(error.message.contains("timed out"));
+    assert!(error.message.contains("idle deadline"));
     assert!(observation.deltas.is_empty());
     Ok(())
 }
@@ -281,6 +318,10 @@ async fn flushes_small_stream_deltas_on_time_and_before_tool_call_frames() -> an
     // Token 3 must have flushed on output_text.done, well before the 250ms tail pause finished.
     let total = started.elapsed();
     let third_at = observed[2].1;
+    assert!(
+        total > super::MODEL_IDLE_TIMEOUT,
+        "fixture should outlive one idle interval to prove there is no absolute total cutoff: {total:?}"
+    );
     assert!(
         total.saturating_sub(third_at) >= Duration::from_millis(120),
         "trailing text should flush before tool-call/completion delay (third_at={third_at:?}, total={total:?})"

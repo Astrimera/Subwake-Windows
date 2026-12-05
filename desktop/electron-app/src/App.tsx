@@ -153,6 +153,7 @@ const LS_SESSION = "subwake-dot-session";
 const LS_QUICK_SESSION = "subwake-quick-session";
 const LS_TARGET = "subwake-dot-target";
 const LS_ASIDE = "subwake-aside-mode";
+const LS_QUICK_ASIDE = "subwake-quick-aside-mode";
 const LS_THEME = "subwake-theme";
 const LS_SIDEBAR = "subwake-sidebar-open";
 const LS_PAGE = "subwake-active-page";
@@ -365,6 +366,10 @@ export function App() {
     const stored = readStringStorage(LS_ASIDE, "normal");
     return stored === "collapsed" || stored === "expanded" ? stored : "normal";
   });
+  const [quickAsideMode, setQuickAsideMode] = useState<AsideMode>(() => {
+    const stored = readStringStorage(LS_QUICK_ASIDE, "collapsed");
+    return stored === "normal" || stored === "expanded" ? stored : "collapsed";
+  });
   const [windowState, setWindowState] = useState<WindowStateInfo>({
     maximized: false,
     platform: "win32",
@@ -479,6 +484,10 @@ export function App() {
 
   // Per-chat caches (messages, input receipts, optimistic sends, files, streaming deltas, recovery calls, recent events)
   const [messagesByChat, setMessagesByChat] = useState<Record<string, V1Message[]>>({});
+  const messagesByChatRef = useRef<Record<string, V1Message[]>>({});
+  messagesByChatRef.current = messagesByChat;
+  const [hasOlderMessagesByChat, setHasOlderMessagesByChat] = useState<Record<string, boolean>>({});
+  const [loadingOlderChatId, setLoadingOlderChatId] = useState<string | null>(null);
   const [inputsByChat, setInputsByChat] = useState<Record<string, V1InputReceipt[]>>({});
   const [optimisticMessagesByChat, setOptimisticMessagesByChat] = useState<
     Record<string, OptimisticUserMessage[]>
@@ -709,6 +718,15 @@ export function App() {
     }
   }, []);
 
+  const handleChangeQuickAsideMode = useCallback((mode: AsideMode) => {
+    setQuickAsideMode(mode);
+    try {
+      localStorage.setItem(LS_QUICK_ASIDE, mode);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   // Persist selection & draft target
   useEffect(() => {
     try {
@@ -770,6 +788,8 @@ export function App() {
 
   // Window state & native Electron menu subscriptions
   const createProjectRef = useRef<(() => Promise<void>) | null>(null);
+  const activePageRef = useRef<AppPageId>(activePage);
+  activePageRef.current = activePage;
   useEffect(() => {
     if (!bridgeAvailable) return;
     let active = true;
@@ -797,15 +817,27 @@ export function App() {
       else if (cmd === "command-palette") setCommandOpen((v) => !v);
       else if (cmd === "toggle-sidebar") handleToggleSidebar();
       else if (cmd === "toggle-workspace") {
-        setAsideMode((prev) => {
-          const next: AsideMode = prev === "collapsed" ? "normal" : "collapsed";
-          try {
-            localStorage.setItem(LS_ASIDE, next);
-          } catch {
-            // ignore
-          }
-          return next;
-        });
+        if (activePageRef.current === "quick") {
+          setQuickAsideMode((prev) => {
+            const next: AsideMode = prev === "collapsed" ? "normal" : "collapsed";
+            try {
+              localStorage.setItem(LS_QUICK_ASIDE, next);
+            } catch {
+              // ignore
+            }
+            return next;
+          });
+        } else {
+          setAsideMode((prev) => {
+            const next: AsideMode = prev === "collapsed" ? "normal" : "collapsed";
+            try {
+              localStorage.setItem(LS_ASIDE, next);
+            } catch {
+              // ignore
+            }
+            return next;
+          });
+        }
       } else if (cmd === "new-project") {
         setActivePage("subwake");
         void createProjectRef.current?.();
@@ -972,19 +1004,59 @@ export function App() {
       if (!chatId) return;
       const gen = (chatTimelineGenRef.current.get(chatId) || 0) + 1;
       chatTimelineGenRef.current.set(chatId, gen);
+      const PAGE_SIZE = 300;
+      const countVisible = (list: V1Message[]) =>
+        list.reduce((acc, m) => {
+          if (m.item.type === "user") return acc + 1;
+          if (m.item.type === "assistant" && (m.item.text || "").trim().length > 0) return acc + 1;
+          return acc;
+        }, 0);
       try {
         const [msgRes, inpRes, fileRes, runRes] = await Promise.all([
-          v1Api.getChatMessages(chatId, { limit: 200 }),
+          v1Api.getChatMessages(chatId, { limit: PAGE_SIZE }),
           v1Api.getChatInputs(chatId, { limit: 200 }),
           v1Api.listChatFiles(chatId, { limit: 200 }),
           v1Api.getChatRuns(chatId, { limit: 30 }),
         ]);
-        const incomingMessages = msgRes.messages || [];
+        let collected = msgRes.messages || [];
+        let lastBatch = collected;
+        let visibleCount = countVisible(collected);
+        let pagesFetched = 1;
+        // Chats with dense tool/notice logs (e.g. Coordinator) can spend most of a 300-row
+        // page on invisible rows; prefetch up to 2 older pages so recent dialogue is rich.
+        while (
+          lastBatch.length >= PAGE_SIZE &&
+          visibleCount < 40 &&
+          pagesFetched < 3 &&
+          chatTimelineGenRef.current.get(chatId) === gen
+        ) {
+          const oldestSeq = collected[0]?.seq;
+          if (typeof oldestSeq !== "number" || oldestSeq <= 1) break;
+          const olderRes = await v1Api.getChatMessages(chatId, {
+            before: oldestSeq,
+            limit: PAGE_SIZE,
+          });
+          lastBatch = olderRes.messages || [];
+          if (lastBatch.length === 0) break;
+          collected = mergeV1MessagesMonotonic(collected, lastBatch);
+          visibleCount = countVisible(collected);
+          pagesFetched += 1;
+        }
+        const incomingMessages = collected;
         const incomingInputs = inpRes.inputs || [];
+        const prevOldest = messagesByChatRef.current[chatId]?.[0]?.seq;
+        const newOldest = incomingMessages[0]?.seq;
+        const hasMore = lastBatch.length >= PAGE_SIZE;
         setMessagesByChat((prev) => ({
           ...prev,
           [chatId]: mergeV1MessagesMonotonic(prev[chatId], incomingMessages),
         }));
+        setHasOlderMessagesByChat((prev) => {
+          if (prev[chatId] === false && typeof prevOldest === "number" && (typeof newOldest !== "number" || newOldest >= prevOldest)) {
+            return prev;
+          }
+          return { ...prev, [chatId]: hasMore };
+        });
         setInputsByChat((prev) => ({
           ...prev,
           [chatId]: mergeV1InputsMonotonic(prev[chatId], incomingInputs),
@@ -1016,11 +1088,68 @@ export function App() {
         }
         setPollError("");
       } catch (err) {
-        setPollError(err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error ? err.message : String(err);
+        if (/chat not found/i.test(message) && chatId !== "top" && chatId !== topChatId) {
+          setSelectedSessionId((prev) => (prev === chatId ? topChatId || "top" : prev));
+          setSelectedQuickChatId((prev) => (prev === chatId ? null : prev));
+          setPollError("");
+          return;
+        }
+        setPollError(message);
       }
     },
-    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas]
+    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas, topChatId]
   );
+
+  const handleLoadOlderMessages = useCallback(async (chatId: string) => {
+    if (!chatId || loadingOlderChatId === chatId) return;
+    const existing = messagesByChatRef.current[chatId] || [];
+    let cursor = existing[0]?.seq;
+    if (typeof cursor !== "number" || cursor <= 1) {
+      setHasOlderMessagesByChat((prev) => ({ ...prev, [chatId]: false }));
+      return;
+    }
+    setLoadingOlderChatId(chatId);
+    const PAGE_SIZE = 300;
+    try {
+      let added: V1Message[] = [];
+      let visibleAdded = 0;
+      let hasMore = false;
+      for (let page = 0; page < 3; page += 1) {
+        const res = await v1Api.getChatMessages(chatId, { before: cursor, limit: PAGE_SIZE });
+        const batch = res.messages || [];
+        hasMore = batch.length >= PAGE_SIZE;
+        if (batch.length === 0) {
+          hasMore = false;
+          break;
+        }
+        added = mergeV1MessagesMonotonic(added, batch);
+        visibleAdded += batch.filter(
+          (m) =>
+            m.item.type === "user" ||
+            (m.item.type === "assistant" && (m.item.text || "").trim().length > 0)
+        ).length;
+        const nextCursor = batch[0]?.seq;
+        if (typeof nextCursor !== "number" || nextCursor >= cursor || nextCursor <= 1) {
+          hasMore = false;
+          break;
+        }
+        cursor = nextCursor;
+        if (!hasMore || visibleAdded >= 20) break;
+      }
+      if (added.length > 0) {
+        setMessagesByChat((prev) => ({
+          ...prev,
+          [chatId]: mergeV1MessagesMonotonic(prev[chatId], added),
+        }));
+      }
+      setHasOlderMessagesByChat((prev) => ({ ...prev, [chatId]: hasMore }));
+    } catch (err) {
+      setPollError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingOlderChatId((prev) => (prev === chatId ? null : prev));
+    }
+  }, [loadingOlderChatId]);
 
   const refreshV1Snapshot = useCallback(
     async (options?: { startStream?: boolean }) => {
@@ -1057,7 +1186,15 @@ export function App() {
           const snapCursor = snap.cursor || 0;
           lastSeqRef.current = Math.max(prevSeq, snapCursor);
           setTopChatId(snap.top_chat_id || "top");
-          setV1Projects(snap.projects || []);
+          const nextProjects = snap.projects || [];
+          setV1Projects(nextProjects);
+          setNewTarget((prev) =>
+            prev?.kind === "project" &&
+            prev.projectId &&
+            !nextProjects.some((p) => p.id === prev.projectId)
+              ? { kind: "loose" }
+              : prev
+          );
           mergeV1ChatRows(snap.chats || []);
           setV1Tasks(snap.tasks || []);
           setV1Runs(snap.runs || []);
@@ -1265,10 +1402,21 @@ export function App() {
     void v1Api.getChat(restoredSelection).then(chat => {
       if (current) mergeV1ChatRows([{ ...chat, unread: 0, run_state: null }]);
     }).catch(error => {
-      if (current) setPollError(error instanceof Error ? error.message : String(error));
+      if (!current) return;
+      const message = error instanceof Error ? error.message : String(error);
+      if (/chat not found/i.test(message)) {
+        if (isQuickView) {
+          setSelectedQuickChatId(null);
+        } else {
+          setSelectedSessionId(topChatId || "top");
+        }
+        setPollError("");
+        return;
+      }
+      setPollError(message);
     });
     return () => { current = false; };
-  }, [backendReady, v1Capabilities, restoredSelection, activeChat?.id, mergeV1ChatRows]);
+  }, [backendReady, v1Capabilities, restoredSelection, activeChat?.id, isQuickView, topChatId, mergeV1ChatRows]);
 
   // Load messages/inputs/files whenever selected chat changes
   useEffect(() => {
@@ -1487,6 +1635,15 @@ export function App() {
         case "run.recovery_resolved":
         case "tool.started":
         case "tool.completed": {
+          if (
+            (ev.kind === "tool.started" || ev.kind === "tool.completed") &&
+            ev.run_id
+          ) {
+            setModelStartedByRun((prev) => ({
+              ...prev,
+              [ev.run_id!]: ev.created_at || Date.now(),
+            }));
+          }
           if (ev.kind === "run.state" && ev.run_id && ev.data.state !== "running") {
             const stoppedId = ev.run_id;
             setModelStartedByRun((prev) => {
@@ -1963,9 +2120,9 @@ export function App() {
     [allSessions, chatsById, projectsById, singleProjectManager]
   );
 
-  // Quick chats (mode="quick", archived toggle handled inside QuickChatSidebar)
+  // Quick chats (mode="quick", excluding spawned sub-agent worker chats)
   const quickSessions = useMemo<SessionSummary[]>(
-    () => allSessions.filter((s) => s.mode === "quick"),
+    () => allSessions.filter((s) => s.mode === "quick" && s.chat_kind !== "agent"),
     [allSessions]
   );
 
@@ -2119,10 +2276,25 @@ export function App() {
       : [];
 
     const scopedTaskById = new Map(scopedTasks.map((task) => [task.id, task]));
-    const visibleChatIds = new Set([cid, ...scopedTasks.map((task) => task.target_chat_id)]);
+    const agentScopeParentId =
+      isQuickView && activeChat?.kind === "agent" && activeChat.parent_id
+        ? activeChat.parent_id
+        : cid;
+    const childChats = agentScopeParentId
+      ? v1Chats.filter(
+          (ch) => ch.parent_id === agentScopeParentId && ch.id !== agentScopeParentId
+        )
+      : [];
+    const childChatIds = new Set(childChats.map((ch) => ch.id));
+    const visibleChatIds = new Set([
+      cid,
+      ...scopedTasks.map((task) => task.target_chat_id),
+      ...childChatIds,
+    ]);
     const scopedRuns = cid
       ? v1Runs.filter((r) => {
           if (r.chat_id === cid) return true;
+          if (childChatIds.has(r.chat_id)) return true;
           if (delegationSupported) return r.task_id != null && scopedTaskById.has(r.task_id);
           if (cid === topChatId) return true;
           const chat = chatsById.get(r.chat_id);
@@ -2131,6 +2303,27 @@ export function App() {
       : [];
 
     const agents = mapV1RunsToAgents(scopedRuns, chatsById, projectsById, tasksById);
+    const agentChatIds = new Set(agents.map((a) => a.chat_id || a.thread_id));
+    for (const ch of childChats) {
+      if (agentChatIds.has(ch.id)) continue;
+      const project = ch.project_id ? projectsById.get(ch.project_id) : undefined;
+      agents.push({
+        thread_id: ch.id,
+        chat_id: ch.id,
+        name: ch.title || ch.id,
+        cwd: project?.root || "",
+        model: ch.settings?.model_id || undefined,
+        effort: ch.settings?.effort || undefined,
+        reasoningEffort: ch.settings?.effort || undefined,
+        parentThreadId: ch.parent_id ?? undefined,
+        agentRole: ch.settings?.role_id ?? undefined,
+        status: ch.run_state || "succeeded",
+        activity: isV1RunActive(ch.run_state) ? ch.run_state : null,
+        started_at: ch.created_at / 1000,
+        updated_at: ch.updated_at / 1000,
+      });
+    }
+    agents.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
 
     const scopedApprovals = cid
       ? v1Approvals
@@ -2175,20 +2368,27 @@ export function App() {
               id: activeChatRun.id,
               status: activeChatRun.state,
               activity: activeChatRun.state,
-              started_at: (modelStartedByRun[activeChatRun.id] ??
-                activeChatRun.started_at ?? activeChatRun.created_at) / 1000,
+              started_at:
+                (modelStartedByRun[activeChatRun.id] ??
+                  (activeChatRun.steps > 0 ? activeChatRun.updated_at : null) ??
+                  activeChatRun.started_at ??
+                  activeChatRun.created_at) / 1000,
               updated_at: activeChatRun.updated_at / 1000,
             }
           : {},
       awaitingReplySince:
         canSteerV1Run(activeChatRun)
-          ? (activeChatRun.started_at ?? activeChatRun.created_at) / 1000
+          ? (modelStartedByRun[activeChatRun.id] ??
+              (activeChatRun.steps > 0 ? activeChatRun.updated_at : null) ??
+              activeChatRun.started_at ??
+              activeChatRun.created_at) / 1000
           : null,
     };
   }, [
     backendReady,
     activeChat,
     activeChatRun,
+    isQuickView,
     delegationSupported,
     singleProjectManager,
     messageJump,
@@ -2198,6 +2398,7 @@ export function App() {
     inputsByChat,
     optimisticMessagesByChat,
     filesMap,
+    v1Chats,
     v1Tasks,
     v1Runs,
     runsById,
@@ -3411,7 +3612,8 @@ export function App() {
   }, [chatsById, tasksById, v1Approvals, v1Projects, v1Runs]);
 
   const activeHierarchyNav = useMemo(() => {
-    if (isQuickView || isNewDraft || !activeChat) return null;
+    if ((isQuickView ? isNewQuickDraft : isNewDraft) || !activeChat) return null;
+    if (isQuickView && activeChat.kind !== "agent") return null;
     const role = delegationRole(activeChat);
     if (!role) return null;
     const projectLabel = activeChat.project_id
@@ -3458,6 +3660,7 @@ export function App() {
     coordinatorName,
     handleSelectSession,
     isNewDraft,
+    isNewQuickDraft,
     isQuickView,
     projectsById,
     t,
@@ -3707,6 +3910,11 @@ export function App() {
                   onRetryMessage={async () => {
                     if (activeChat?.id) await loadChatDetails(activeChat.id);
                   }}
+                  hasOlderMessages={Boolean(activeChat?.id && hasOlderMessagesByChat[activeChat.id])}
+                  loadingOlderMessages={Boolean(activeChat?.id && loadingOlderChatId === activeChat.id)}
+                  onLoadOlderMessages={
+                    activeChat?.id ? () => void handleLoadOlderMessages(activeChat.id) : undefined
+                  }
                   onReplyRequest={handleReplyRequest}
                   onChangeSettings={handleChangeSettings}
                   headerActions={managerMemory ? (
@@ -3831,11 +4039,22 @@ export function App() {
               <ErrorBoundary label="QuickChatSidebar">
                 <QuickChatSidebar
                   sessions={quickSearchQuery.trim()
-                    ? (quickMatches.key === quickQueryKey ? quickMatches.rows.map(row =>
-                      mapV1ChatToSessionSummary(chatsById.get(row.id) || row, projectsById, runsByChatId, v1Tasks)) : [])
+                    ? (quickMatches.key === quickQueryKey
+                      ? quickMatches.rows
+                          .filter((row) => row.kind !== "agent")
+                          .map((row) =>
+                            mapV1ChatToSessionSummary(chatsById.get(row.id) || row, projectsById, runsByChatId, v1Tasks)
+                          )
+                      : [])
                     : quickSessions}
                   projects={projects}
-                  selectedSessionId={isNewQuickDraft ? null : selectedQuickChatId}
+                  selectedSessionId={
+                    isNewQuickDraft
+                      ? null
+                      : activeChat?.kind === "agent" && activeChat.parent_id
+                        ? activeChat.parent_id
+                        : selectedQuickChatId
+                  }
                   isNewDraft={isNewQuickDraft}
                   searchQuery={quickSearchQuery}
                   onSearchQueryChange={setQuickSearchQuery}
@@ -3867,6 +4086,8 @@ export function App() {
                   <ChatWorkspace
                     chatMode="quick"
                     showTaskIntensity={true}
+                    hierarchyNav={isQuickView ? activeHierarchyNav : null}
+                    onOpenChat={handleOpenChatMessage}
                     state={coordState}
                     session={isQuickView ? activeSession : null}
                     selectedSessionId={
@@ -3877,7 +4098,7 @@ export function App() {
                     workspacePath={effectiveWorkspacePath}
                     connections={connections}
                     installedPlugins={installedPluginsForComposer}
-                    asideMode="collapsed"
+                    asideMode={quickAsideMode}
                     pollError={pollError}
                     operationError={operationError}
                     prefill={quickPrefill}
@@ -3899,7 +4120,7 @@ export function App() {
                     onConsumePrefill={() => setQuickPrefill(null)}
                     onToast={pushToast}
                     onClearError={() => setOperationError("")}
-                    onShowAside={() => {}}
+                    onShowAside={() => handleChangeQuickAsideMode("normal")}
                     onOpenSummary={handleOpenSummary}
                     onOpenImportChats={() => handleOpenHarnessImport("chats")}
                     onChangeNewChatTarget={(target) => handleStartNewQuickChat(target)}
@@ -3914,12 +4135,61 @@ export function App() {
                     onRetryMessage={async () => {
                       if (activeChat?.id) await loadChatDetails(activeChat.id);
                     }}
+                    hasOlderMessages={Boolean(isQuickView && activeChat?.id && hasOlderMessagesByChat[activeChat.id])}
+                    loadingOlderMessages={Boolean(isQuickView && activeChat?.id && loadingOlderChatId === activeChat.id)}
+                    onLoadOlderMessages={
+                      isQuickView && activeChat?.id
+                        ? () => void handleLoadOlderMessages(activeChat.id)
+                        : undefined
+                    }
                     onReplyRequest={handleReplyRequest}
                     onChangeSettings={handleChangeSettings}
                     onSendMessage={handleSendMessage}
                   />
                 </ErrorBoundary>
               </div>
+
+              {quickAsideMode === "normal" ? (
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label={t("inspector.title")}
+                  className={cn(
+                    "cy-resize-handle",
+                    draggingHandle === "inspector" && "is-dragging"
+                  )}
+                  onPointerDown={(e) => startPaneResize("inspector", e)}
+                  onDoubleClick={() => {
+                    setInspectorWidth(DEFAULT_INSPECTOR_W);
+                    try {
+                      localStorage.setItem(LS_INSPECTOR_W, String(DEFAULT_INSPECTOR_W));
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                />
+              ) : null}
+
+              <ErrorBoundary label="QuickRightInspector">
+                <RightInspector
+                  mode={quickAsideMode}
+                  onChangeMode={handleChangeQuickAsideMode}
+                  state={isQuickView ? coordState : null}
+                  session={isQuickView ? activeSession : null}
+                  connections={connections}
+                  workspacePath={effectiveWorkspacePath}
+                  delegationEnabled={delegationSupported}
+                  preferAgentsTab={true}
+                  onInterruptAgent={handleInterruptAgent}
+                  onOpenSvg={setSvgDocument}
+                  onOpenArtifact={handleOpenArtifact}
+                  onOpenChat={handleOpenChatMessage}
+                  onOpenV1File={(fileId, name) => void handleOpenV1File(fileId, name)}
+                  onFollowUpTask={handleFollowUpTask}
+                  onReviewTask={handleReviewTask}
+                  onReviewGitChanges={handleReviewGitChanges}
+                />
+              </ErrorBoundary>
             </div>
           ) : null}
 
@@ -4158,9 +4428,13 @@ export function App() {
         onOpenMonitor={() => setActivePage("monitor")}
         onOpenHarnessImport={() => handleOpenHarnessImport("chats")}
         onToggleSidebar={handleToggleSidebar}
-        onToggleInspector={() =>
-          changeActiveAside(activeAsideMode === "collapsed" ? "normal" : "collapsed")
-        }
+        onToggleInspector={() => {
+          if (isQuickView) {
+            handleChangeQuickAsideMode(quickAsideMode === "collapsed" ? "normal" : "collapsed");
+          } else {
+            changeActiveAside(activeAsideMode === "collapsed" ? "normal" : "collapsed");
+          }
+        }}
         onChangeTheme={setThemePref}
       />
 

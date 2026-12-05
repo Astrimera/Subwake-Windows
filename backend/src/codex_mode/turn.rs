@@ -464,7 +464,7 @@ impl Service {
         session_arc: &Arc<AsyncMutex<CodexSession>>,
     ) -> Result<()> {
         let is_responses = prep.selected.model.spec.wire == Wire::Responses;
-        let is_root = chat.parent_id.is_none();
+        let can_spawn_subagents = chat.kind == "project" || chat.parent_id.is_none();
 
         let (wire_input, wire_tools) = {
             let sess = session_arc.lock().await;
@@ -480,7 +480,7 @@ impl Service {
                 &prep.sandbox,
                 &prep.collaboration_mode,
                 chat.settings.web_search_enabled,
-                is_root,
+                can_spawn_subagents,
             );
             (input, tools)
         };
@@ -496,6 +496,9 @@ impl Service {
         );
 
         let step = run.steps + 1;
+        if !self.store.begin_model(run).await? {
+            return Ok(());
+        }
         let reply = provider::generate_raw_stream(
             &self.client,
             Some(&self.store),
@@ -1075,7 +1078,7 @@ impl Service {
                     &prep.sandbox,
                     &prep.collaboration_mode,
                     chat.settings.web_search_enabled,
-                    chat.parent_id.is_none(),
+                    chat.kind == "project" || chat.parent_id.is_none(),
                 );
                 (inp, tools)
             };

@@ -63,6 +63,7 @@ pub(crate) use requests::{insert_submission, steer};
 pub(crate) use runs::RunLane;
 pub use snapshots::{FileEditRecord, ForkRequest, RewindRequest};
 pub use summaries::{Summary, SummarySettings};
+pub use task_followup::ChatFollowUp;
 pub use tasks::{Task, TaskCheck, TaskSpec};
 pub(crate) use tasks::validate_check_id;
 

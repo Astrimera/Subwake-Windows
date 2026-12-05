@@ -2,7 +2,10 @@ use super::{
     Store,
     events::{append, run_event},
     inputs::{apply_inputs, preserve_notices},
-    supervision::{Report, ReportKind, SuspendDecision, report, suspend_if_pending},
+    supervision::{
+        Report, ReportKind, SuspendDecision, maybe_report_midrun_progress, report,
+        suspend_if_pending,
+    },
 };
 use crate::error::{Fault, Result};
 use crate::types::{Call, Item, Run, id, now};
@@ -257,6 +260,9 @@ impl Store {
             "model_id":run.model_id,"effort":run.effort,"usage":stored_usage}),
         )
         .await?;
+        if !calls.is_empty() && current.task_id.is_some() {
+            maybe_report_midrun_progress(&mut tx, &current).await?;
+        }
         self.commit(tx).await
     }
 
@@ -295,8 +301,8 @@ impl Store {
             }
             SuspendDecision::Finish => {}
         }
-        change_state(&mut tx, run, "succeeded", None).await?;
-        super::task_review::settle_task(&mut tx, run, "review").await?;
+        change_state(&mut tx, &current, "succeeded", None).await?;
+        super::task_review::settle_task(&mut tx, &current, "review").await?;
         self.commit(tx).await?;
         Ok(true)
     }

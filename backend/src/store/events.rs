@@ -107,12 +107,13 @@ pub(crate) async fn append(
 
 impl Store {
     pub async fn message(&self, chat: &str, sequence: i64) -> Result<Message> {
-        let mut message: Message = sqlx::query_as("SELECT * FROM messages WHERE chat_id=? AND seq=?")
-            .bind(chat)
-            .bind(sequence)
-            .fetch_optional(&self.pool)
-            .await?
-            .ok_or_else(|| Fault::missing("message in this chat"))?;
+        let mut message: Message =
+            sqlx::query_as("SELECT * FROM messages WHERE chat_id=? AND seq=?")
+                .bind(chat)
+                .bind(sequence)
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or_else(|| Fault::missing("message in this chat"))?;
         super::secret_history::redact_item(&mut message.item);
         Ok(message)
     }
@@ -188,6 +189,67 @@ impl Store {
         self.chat(chat).await?;
         self.message_range(chat, 0, before.unwrap_or(i64::MAX), limit.clamp(1, 300))
             .await
+    }
+
+    /// Fetch human-visible conversation turns (user messages and non-empty assistant replies,
+    /// optionally notices) directly in SQL, skipping tool rows and empty-text tool-call turns.
+    /// Returns `(messages_in_chronological_order, has_more)`.
+    pub async fn visible_messages(
+        &self,
+        chat: &str,
+        before: Option<i64>,
+        limit: i64,
+        include_notices: bool,
+    ) -> Result<(Vec<Message>, bool)> {
+        self.chat(chat).await?;
+        let cap = limit.clamp(1, 50);
+        let mut rows: Vec<Message> = sqlx::query_as(
+            "SELECT m.* FROM messages m
+             LEFT JOIN runs r ON r.id=m.run_id
+             WHERE m.chat_id=? AND m.seq<? AND COALESCE(r.silent, 0)=0
+               AND (
+                 (json_extract(m.item,'$.type')='user' AND trim(COALESCE(json_extract(m.item,'$.text'),''))!='')
+                 OR (json_extract(m.item,'$.type')='assistant' AND trim(COALESCE(json_extract(m.item,'$.text'),''))!='')
+                 OR (?=1 AND json_extract(m.item,'$.type')='notice' AND trim(COALESCE(json_extract(m.item,'$.text'),''))!='')
+               )
+             ORDER BY m.seq DESC LIMIT ?",
+        )
+        .bind(chat)
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(i64::from(include_notices))
+        .bind(cap + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        let has_more = rows.len() > cap as usize;
+        if has_more {
+            rows.truncate(cap as usize);
+        }
+        rows.reverse();
+        for message in &mut rows {
+            super::secret_history::redact_item(&mut message.item);
+        }
+        Ok((rows, has_more))
+    }
+
+    /// Fetch all non-empty human-visible assistant replies produced by a specific run.
+    pub async fn run_visible_replies_text(&self, run_id: &str) -> Result<Vec<String>> {
+        let mut rows: Vec<String> = sqlx::query_scalar(
+            "SELECT json_extract(item,'$.text') FROM messages
+             WHERE run_id=? AND json_extract(item,'$.type')='assistant'
+               AND trim(COALESCE(json_extract(item,'$.text'),''))!=''
+             ORDER BY seq DESC LIMIT 32",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.reverse();
+        Ok(rows
+            .into_iter()
+            .map(|t| {
+                let clean = super::secret_history::scrub_inline_secrets(&t).unwrap_or(t);
+                clean.trim().chars().take(2000).collect()
+            })
+            .collect())
     }
 
     pub(crate) async fn message_range(

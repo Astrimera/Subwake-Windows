@@ -73,26 +73,40 @@ impl Tools {
                 "offset":start,"next_offset":(end<text.len()).then_some(end),"total_bytes":text.len()}),
             );
         }
-        let messages = store
-            .messages(&target.id, args["before_seq"].as_i64(), 14)
+        let limit = args["limit"].as_i64().unwrap_or(16).clamp(1, 30);
+        let include_notices = args["include_notices"].as_bool().unwrap_or(false);
+        let (messages, has_more) = store
+            .visible_messages(&target.id, args["before_seq"].as_i64(), limit, include_notices)
             .await?;
+        let run_state = store.chat_run_state(&target.id).await?;
+        let oldest_seq = messages.first().map(|m| m.seq);
         let mut result = Vec::new();
         for message in messages {
             let item = match message.item {
                 crate::types::Item::User { text, .. } => {
-                    json!({"role":"user","text":clip(&text,2500)})
+                    json!({"role":"user","text":clip(text.trim(), 2500)})
                 }
                 crate::types::Item::Assistant { text, .. } => {
-                    json!({"role":"assistant","text":clip(&text,2500)})
+                    json!({"role":"assistant","text":clip(text.trim(), 2500)})
                 }
                 crate::types::Item::Notice { text } => {
-                    json!({"role":"notice","text":clip(&text,2500)})
+                    json!({"role":"notice","text":clip(text.trim(), 2500)})
                 }
                 _ => continue,
             };
             result.push(json!({"seq":message.seq,"item":item}));
         }
-        Ok(json!({"ok":true,"chat_id":target.id,"messages":result}))
+        Ok(json!({
+            "ok": true,
+            "chat_id": target.id,
+            "title": target.title,
+            "project_id": target.project_id,
+            "mode": target.mode,
+            "run_state": run_state,
+            "has_more": has_more,
+            "oldest_seq": oldest_seq,
+            "messages": result,
+        }))
     }
 }
 

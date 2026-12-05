@@ -42,7 +42,6 @@ pub(crate) fn client<'a>(default: &'a Client, url: &Url) -> Result<&'a Client> {
         .get_or_init(|| {
             direct_builder()
                 .connect_timeout(Duration::from_secs(12))
-                .read_timeout(Duration::from_secs(90))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
         })

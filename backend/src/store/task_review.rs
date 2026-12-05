@@ -1,7 +1,7 @@
 use super::{
     Store,
     events::event,
-    supervision::{Report, ReportKind, last_reply, report, report_failed_dependencies},
+    supervision::{Report, ReportKind, last_reply, report, report_failed_dependencies, run_visible_replies},
     tasks::{Task, require_task},
 };
 use crate::error::{Fault, Result};
@@ -370,14 +370,22 @@ pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &st
     if task.active_run_id.as_deref() != Some(&run.id) {
         return Ok(());
     }
-    let reply: Option<(i64, String)> = if state == "review" {
+    let final_reply: Option<(i64, String)> = if state == "review" {
         last_reply(db, run).await?
     } else {
         None
     };
-    let result_seq = reply.as_ref().map(|(seq, _)| *seq);
+    let visible_digest: Option<(i64, String)> = if state == "review" {
+        run_visible_replies(db, run).await?
+    } else {
+        None
+    };
+    let result_seq = final_reply
+        .as_ref()
+        .or(visible_digest.as_ref())
+        .map(|(seq, _)| *seq);
     if state == "review"
-        && let Some((_, reply_text)) = reply.as_ref()
+        && let Some((_, reply_text)) = final_reply.as_ref().or(visible_digest.as_ref())
     {
         let head = task_workspace_git_head(db, &task).await?;
         if task.spec.task_kind == Some(crate::orchestration::TaskKind::CodeReview) {
@@ -400,8 +408,18 @@ pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &st
         }
         let _ = super::findings::apply_resolutions_in_tx(db, id, reply_text, head.as_deref()).await?;
     }
+    let auto_complete_lightweight = state == "review"
+        && task.spec.lightweight
+        && task.spec.checks.is_empty()
+        && task.spec.artifacts.is_empty()
+        && task.spec.task_kind != Some(crate::orchestration::TaskKind::CodeReview);
+    let effective_state = if auto_complete_lightweight {
+        "completed"
+    } else {
+        state
+    };
     sqlx::query("UPDATE tasks SET state=?,updated_at=?,result_message_seq=? WHERE id=?")
-        .bind(state)
+        .bind(effective_state)
         .bind(now())
         .bind(result_seq)
         .bind(id)
@@ -410,8 +428,9 @@ pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &st
     let (kind, text) = match state {
         "review" => (
             ReportKind::Result,
-            reply
+            visible_digest
                 .as_ref()
+                .or(final_reply.as_ref())
                 .map(|(_, text)| text.clone())
                 .unwrap_or_default(),
         ),
@@ -442,7 +461,7 @@ pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &st
         Some(&task.source_chat_id),
         Some(&run.id),
         Some(id),
-        json!({"state":state,"target_chat_id":task.target_chat_id,"result_message_seq":result_seq}),
+        json!({"state":effective_state,"target_chat_id":task.target_chat_id,"result_message_seq":result_seq}),
     )
     .await?;
     if matches!(state, "failed" | "cancelled") {

@@ -361,9 +361,9 @@ impl Store {
             "send_input" | "resume_agent" | "close_agent" => "follow_up_task",
             _ => name,
         };
-        let quick_root = tier == Tier::Quick && chat.parent_id.is_none();
-        if (native_delegation && chat.parent_id.is_some())
-            || (!(native_delegation && quick_root) && !roles.allows_tier(tier, role_tool))
+        let codex_can_spawn = chat.kind == "project" || (tier == Tier::Quick && chat.parent_id.is_none());
+        if (native_delegation && !codex_can_spawn)
+            || (!(native_delegation && codex_can_spawn) && !roles.allows_tier(tier, role_tool))
             || !access.allowed_by(&roles, role_tool)
         {
             return Ok(CallStart::Denied);
