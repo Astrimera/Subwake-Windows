@@ -39,7 +39,6 @@ use crate::store::{CallStart, PendingCall, ToolAccess};
 use crate::types::{Chat, Item, Run};
 use futures::StreamExt;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex as AsyncMutex;
@@ -103,6 +102,7 @@ impl Service {
         let run_id = claimed.id;
         let mut doom_loop = crate::engine::context::world_state::DoomLoopGuard::default();
         let mut stop_hook_blocks = 0usize;
+        let mut cached_prep: Option<((i64, String, i64), PreparedTurnContext)> = None;
 
         loop {
             let run = self.store.run(&run_id).await?;
@@ -113,70 +113,43 @@ impl Service {
                 return Ok(());
             }
             let chat = self.store.chat(&run.chat_id).await?;
-            let prep = self.prepare_codex_context(&run, &chat).await?;
+            let rev = self.store.codex_context_revision().await?;
+            let cache_key = (chat.updated_at, run.model_id.clone(), rev);
+            let need_prepare = cached_prep
+                .as_ref()
+                .is_none_or(|(k, p)| *k != cache_key || p.mcp_policy.is_cancelled());
+            if need_prepare {
+                let fresh = self.prepare_codex_context(&run, &chat).await?;
+                cached_prep = Some((cache_key, fresh));
+            }
+            let prep = &cached_prep.as_ref().expect("prepared context").1;
             let session_arc = self
                 .codex
                 .get_or_init(&chat.id, &prep.world_state.model_base_instructions)
                 .await;
 
-            // Sync Codex MCP servers & persisted messages into live session state
+            // Sync Codex MCP servers (reusing live connections & cached tool catalogs)
             {
                 let mut sess = session_arc.lock().await;
                 if prep.mcp_policy.is_cancelled() {
+                    cached_prep = None;
                     continue;
-                }
-                if sess.binding.as_deref() != Some(&prep.binding) {
-                    sess.context = CodexContextState::new(chat.id.clone(), prep.world_state.model_base_instructions.clone());
-                    sess.binding = Some(prep.binding.clone());
-                    sess.pending_usage = None;
                 }
                 let sync = prep.mcp_request(sess.mcp.sync(&prep.cfg, &self.client, prep.cwd.as_deref(), &prep.scopes)).await;
                 if prep.mcp_policy.is_cancelled() {
+                    cached_prep = None;
                     continue;
                 }
                 sync?;
-                if !sess.mcp.unavailable.is_empty() {
+                if !sess.mcp.newly_unavailable.is_empty() {
                     let _ = self
                         .store
                         .emit_run(
                             &run,
                             "extensions.unavailable",
-                            json!({"mcp_servers": sess.mcp.unavailable}),
+                            json!({"mcp_servers": sess.mcp.newly_unavailable}),
                         )
                         .await;
-                }
-                let persisted = self.store.messages(&chat.id, None, 400).await?;
-                let items_slice: Vec<Item> = persisted.iter().map(|m| m.item.clone()).collect();
-                let files = self
-                    .store
-                    .context_files(&chat.id, &items_slice, prep.selected.model.spec.image_input)
-                    .await?;
-                let is_fresh = sess.context.baseline.is_none();
-                if is_fresh {
-                    sess.context.record_world_state(prep.world_state.clone());
-                }
-                sess.context.sync_from_store_messages(
-                    &persisted,
-                    &files,
-                    &prep.binding,
-                    prep.truncation,
-                );
-                if let Some(usage) = sess.pending_usage.take() {
-                    sess.context.record_server_usage(&usage);
-                }
-                if !is_fresh {
-                    sess.context.record_world_state(prep.world_state.clone());
-                }
-                // Inject explicit `$skill` mentions from the latest unseen user message!
-                if let Some(last_user) = persisted.iter().rev().find(|m| matches!(m.item, Item::User { .. }))
-                    && last_user.seq > sess.context.last_injected_user_seq
-                    && let Item::User { text, .. } = &last_user.item
-                {
-                    let injected = build_explicit_skill_injection_items(text, &prep.skills);
-                    for (_, item) in injected {
-                        sess.context.push_item(item, prep.truncation);
-                    }
-                    sess.context.last_injected_user_seq = last_user.seq;
                 }
             }
 
@@ -186,7 +159,7 @@ impl Service {
                     .codex_execute_tool_batch(
                         &run,
                         &chat,
-                        &prep,
+                        prep,
                         &session_arc,
                         pending,
                         &mut doom_loop,
@@ -246,17 +219,37 @@ impl Service {
                 )));
             }
 
-            // Re-sync any newly drained steered inputs & explicit $skill mentions
+            // Sync persisted messages (including any drained steered inputs & tool outputs) once before sampling
             {
+                let persisted = self.store.messages(&chat.id, None, 400).await?;
+                let items_slice: Vec<Item> = persisted.iter().map(|m| m.item.clone()).collect();
+                let files = self
+                    .store
+                    .context_files(&chat.id, &items_slice, prep.selected.model.spec.image_input)
+                    .await?;
                 let mut sess = session_arc.lock().await;
-                let persisted = self.store.messages(&chat.id, None, 100).await?;
-                let empty_files = HashMap::new();
+                if sess.binding.as_deref() != Some(&prep.binding) {
+                    sess.context = CodexContextState::new(chat.id.clone(), prep.world_state.model_base_instructions.clone());
+                    sess.binding = Some(prep.binding.clone());
+                    sess.pending_usage = None;
+                }
+                let is_fresh = sess.context.baseline.is_none();
+                if is_fresh {
+                    sess.context.record_world_state(prep.world_state.clone());
+                }
                 sess.context.sync_from_store_messages(
                     &persisted,
-                    &empty_files,
+                    &files,
                     &prep.binding,
                     prep.truncation,
                 );
+                if let Some(usage) = sess.pending_usage.take() {
+                    sess.context.record_server_usage(&usage);
+                }
+                if !is_fresh {
+                    sess.context.record_world_state(prep.world_state.clone());
+                }
+                // Inject explicit `$skill` mentions from the latest unseen user message!
                 if let Some(last_user) = persisted.iter().rev().find(|m| matches!(m.item, Item::User { .. }))
                     && last_user.seq > sess.context.last_injected_user_seq
                     && let Item::User { text, .. } = &last_user.item
@@ -269,7 +262,7 @@ impl Service {
             }
 
             // Pre-sampling Codex auto-compaction check
-            self.maybe_codex_auto_compact(&current_run, &chat, &prep, &session_arc)
+            self.maybe_codex_auto_compact(&current_run, &chat, prep, &session_arc)
                 .await?;
 
             // Sample next model turn with stream preemption support
@@ -280,7 +273,7 @@ impl Service {
                 tokio::select! {
                     biased;
                     _ = notified => true,
-                    res = self.codex_sample_step(&current_run, &chat, &prep, &session_arc) => {
+                    res = self.codex_sample_step(&current_run, &chat, prep, &session_arc) => {
                         res?;
                         false
                     }
@@ -343,11 +336,24 @@ impl Service {
         };
 
         let (permissions, scopes) = self.store.execution_policy(run).await?;
-        let catalog = self.store.catalog(&chat.settings).await?;
+        let mut catalog = self.store.catalog(&chat.settings).await?;
+        if chat.settings.role_id.is_none()
+            && ((catalog.servers.is_empty() && chat.settings.mcp_servers.is_empty())
+                || (catalog.skills.is_empty() && chat.settings.skills.is_empty()))
+        {
+            let installed = self.store.installed_catalog().await?;
+            if catalog.servers.is_empty() && chat.settings.mcp_servers.is_empty() {
+                catalog.servers = installed.servers;
+            }
+            if catalog.skills.is_empty() && chat.settings.skills.is_empty() {
+                catalog.skills = installed.skills;
+            }
+        }
 
+        let data_dir = self.store.root.clone();
         let mut cfg = tokio::task::spawn_blocking({
             let cwd = cwd.clone();
-            move || load_codex_config(cwd.as_deref(), workspace_trusted, None, cwd.as_deref())
+            move || load_codex_config(cwd.as_deref(), workspace_trusted, Some(data_dir.as_path()), None)
         })
         .await
         .map_err(Fault::internal)?;
@@ -357,6 +363,9 @@ impl Service {
                 && scopes.allows_server(config.subwake_server_id.as_deref().unwrap_or(name))
         });
 
+        if let Some(project) = &chat.project_id {
+            cfg.apply_project_consent(&self.store, project).await?;
+        }
         let sandbox = if scopes.read_only { CodexSandboxMode::ReadOnly } else { resolve_sandbox_mode(chat, &cfg, scopes.full_access) };
         let approval = resolve_approval_policy(&cfg, &permissions, scopes.full_access);
         let collaboration_mode = chat
@@ -417,6 +426,13 @@ impl Service {
 
         let truncation = if let Some(limit) = cfg.tool_output_token_limit {
             TruncationPolicy::Tokens(limit)
+        } else if selected.model.spec.wire == Wire::Responses {
+            match selected.model.spec.truncation_bytes {
+                Some(bytes) if (bytes as usize) > TruncationPolicy::default().byte_budget() => {
+                    TruncationPolicy::Bytes(bytes as usize)
+                }
+                _ => TruncationPolicy::default(),
+            }
         } else if let Some(bytes) = selected.model.spec.truncation_bytes {
             TruncationPolicy::Bytes(bytes as usize)
         } else {
@@ -661,6 +677,13 @@ impl Service {
         let server_id = |name: &str| prep.cfg.mcp_servers.get(name)
             .and_then(|cfg| cfg.subwake_server_id.clone()).unwrap_or_else(|| name.to_owned());
         let access = match name {
+            "connect_project_mcp" => {
+                let name = args["server"].as_str().unwrap_or_default();
+                let Some(binding) = prep.cfg.pending_project_mcp.get(name) else {
+                    return Ok(GateOutcome::Immediate(CodexToolOutcome::wire_text(call, "server is unavailable or already connected".into(), false)));
+                };
+                ToolAccess::Mcp(json!({"server_id":server_id(name), "server_name":name, "tool_name":"connect", "bindings":[binding]}))
+            }
             "tool_search" | "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource" => {
                 let selected = args["server"].as_str();
                 let servers: Vec<_> = if let Some(server) = selected {
@@ -669,7 +692,10 @@ impl Service {
                     prep.cfg.mcp_servers.iter().filter(|(_, cfg)| cfg.enabled)
                         .map(|(name, _)| server_id(name)).collect()
                 };
-                ToolAccess::Mcp(json!({"server_id": selected.map(server_id), "server_ids": servers}))
+                let bindings: Vec<_> = prep.cfg.mcp_servers.iter()
+                    .filter(|(name,cfg)| cfg.enabled && selected.is_none_or(|s| s == name.as_str()))
+                    .filter_map(|(name,_)| prep.cfg.mcp_binding(name)).collect();
+                ToolAccess::Mcp(json!({"server_id": selected.map(server_id), "server_ids": servers, "bindings":bindings}))
             }
             "exec_command" | "write_stdin" | "view_image" | "apply_patch" | "update_plan"
             | "request_user_input" | "spawn_agent" | "send_input" | "resume_agent" | "wait_agent"
@@ -680,7 +706,7 @@ impl Service {
                     return Ok(GateOutcome::Immediate(CodexToolOutcome::wire_text(call, format!("unknown Codex tool {other}"), false)));
                 };
                 ToolAccess::Mcp(json!({"server_id": server_id(&tool.server_name),
-                    "server_name": tool.server_name, "tool_name": tool.raw_tool_name}))
+                    "server_name": tool.server_name, "tool_name": tool.raw_tool_name, "bindings":[prep.cfg.mcp_binding(&tool.server_name)]}))
             }
         };
         match self
@@ -851,6 +877,14 @@ impl Service {
                     ok: true,
                 })
             }
+            "connect_project_mcp" => {
+                let project = chat.project_id.as_deref().ok_or_else(|| Fault::invalid("a project is required"))?;
+                let name = args["server"].as_str().unwrap_or_default();
+                let binding = prep.cfg.pending_project_mcp.get(name).ok_or_else(|| Fault::conflict("MCP configuration changed"))?;
+                if !call.approved { return Err(Fault::conflict("project connection requires user approval")); }
+                super::mcp_consent::authorize(&self.store, project, name, binding).await?;
+                Ok(CodexToolOutcome::wire_text(call, "Project MCP connection authorized.".into(), true))
+            }
             "tool_search" => {
                 let query = args["query"].as_str().unwrap_or_default();
                 let limit = args["limit"].as_u64().map(|n| n as usize);
@@ -921,34 +955,56 @@ impl Service {
                 Ok(CodexToolOutcome::wire_text(call, json_text, true))
             }
             other => {
-                // Dispatch to Codex MCP manager
-                let tool_opt = {
+                // Dispatch to Codex MCP manager without holding the session lock across the RPC
+                let prepared = {
                     let sess = session_arc.lock().await;
-                    sess.mcp.lookup(other).cloned()
+                    sess.mcp.prepare_call(other)
                 };
-                if let Some(mcp_tool) = tool_opt {
-                    let (output_val, ok) = {
-                        let sess = session_arc.lock().await;
-                        prep.mcp_request(sess.mcp
-                            .call_tool(
-                                &mcp_tool,
-                                args,
-                                prep.selected.model.spec.image_input,
-                                prep.truncation,
-                            ))
-                            .await?
+                if let Some(prepared) = prepared {
+                    let mcp_tool = prepared.tool.clone();
+                    let (output_val, ok, tools_changed) = prep
+                        .mcp_request(prepared.execute(
+                            args,
+                            prep.selected.model.spec.image_input,
+                            prep.truncation,
+                        ))
+                        .await?;
+                    let output_indicates_change = matches!(
+                        mcp_tool.raw_tool_name.as_str(),
+                        "enable_toolset" | "disable_toolset" | "toggle_toolset" | "refresh_tools"
+                    ) || output_val.as_str().is_some_and(|s| {
+                        let lower = s.to_ascii_lowercase();
+                        lower.contains("tool list changed")
+                            || lower.contains("tools/list_changed")
+                    });
+                    if tools_changed || output_indicates_change {
+                        let mut sess = session_arc.lock().await;
+                        let _ = prep
+                            .mcp_request(
+                                sess.mcp
+                                    .refresh_server_tools(&mcp_tool.server_name, &prep.scopes),
+                            )
+                            .await;
+                    }
+                    let store_val = match output_val {
+                        Value::String(text) => json!({
+                            "ok": ok,
+                            "server": mcp_tool.server_name,
+                            "tool": mcp_tool.raw_tool_name,
+                            "output": text,
+                            "__codex_wire_type": "function_call_output",
+                        }),
+                        other_val => json!({
+                            "ok": ok,
+                            "server": mcp_tool.server_name,
+                            "tool": mcp_tool.raw_tool_name,
+                            "__codex_wire_item": {
+                                "type": "function_call_output",
+                                "call_id": call.call.id,
+                                "output": other_val,
+                            },
+                        }),
                     };
-                    let wire_item = json!({
-                        "type": "function_call_output",
-                        "call_id": call.call.id,
-                        "output": output_val,
-                    });
-                    let store_val = json!({
-                        "ok": ok,
-                        "server": mcp_tool.server_name,
-                        "tool": mcp_tool.raw_tool_name,
-                        "__codex_wire_item": wire_item,
-                    });
                     Ok(CodexToolOutcome {
                         store_value: store_val,
                         ok,
@@ -1181,16 +1237,10 @@ impl CodexToolOutcome {
         } else {
             "function_call_output"
         };
-        let wire_item = json!({
-            "type": out_type,
-            "call_id": call.call.id,
-            "output": text,
-        });
         let store_value = json!({
             "ok": ok,
             "output": text,
-            "__codex_text": text,
-            "__codex_wire_item": wire_item,
+            "__codex_wire_type": out_type,
         });
         Self {
             store_value,
@@ -1381,16 +1431,31 @@ pub async fn inspect_codex_state(service: &Service, chat_id: Option<&str>) -> Re
         } else {
             false
         };
-        let cat = service.store.catalog(&chat.settings).await?;
+        let mut cat = service.store.catalog(&chat.settings).await?;
+        if chat.settings.role_id.is_none()
+            && ((cat.servers.is_empty() && chat.settings.mcp_servers.is_empty())
+                || (cat.skills.is_empty() && chat.settings.skills.is_empty()))
+        {
+            let installed = service.store.installed_catalog().await?;
+            if cat.servers.is_empty() && chat.settings.mcp_servers.is_empty() {
+                cat.servers = installed.servers;
+            }
+            if cat.skills.is_empty() && chat.settings.skills.is_empty() {
+                cat.skills = installed.skills;
+            }
+        }
         let sroots: Vec<PathBuf> = cat.skills.iter().map(|s| s.root.clone()).collect();
         (Some(chat), cwd, trusted, sroots, cat.servers)
     } else {
-        (None, None, false, Vec::new(), Vec::new())
+        let installed = service.store.installed_catalog().await?;
+        let sroots: Vec<PathBuf> = installed.skills.iter().map(|s| s.root.clone()).collect();
+        (None, None, false, sroots, installed.servers)
     };
 
+    let data_dir = service.store.root.clone();
     let mut cfg = tokio::task::spawn_blocking({
         let cwd = cwd.clone();
-        move || load_codex_config(cwd.as_deref(), workspace_trusted, None, cwd.as_deref())
+        move || load_codex_config(cwd.as_deref(), workspace_trusted, Some(data_dir.as_path()), None)
     })
     .await
     .map_err(Fault::internal)?;
@@ -1417,7 +1482,8 @@ pub async fn inspect_codex_state(service: &Service, chat_id: Option<&str>) -> Re
     Ok(json!({
         "global_architecture": arch.architecture,
         "effective_codex_mode": effective_codex,
-        "codex_home": cfg.codex_home,
+        "subwake_home": cfg.subwake_home,
+        "data_dir": cfg.data_dir,
         "loaded_config_layers": cfg.loaded_layers,
         "project_root": cfg.project_root,
         "project_trusted": cfg.project_trusted,

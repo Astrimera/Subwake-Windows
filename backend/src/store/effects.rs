@@ -343,7 +343,7 @@ impl Store {
             ToolAccess::Mcp(_) => {
                 if policy.mcp == Decision::Deny && !roles.full_access {
                     Decision::Deny
-                } else if *approval == CodexApprovalPolicy::Untrusted && !roles.full_access {
+                } else if call.call.name == "connect_project_mcp" || (*approval == CodexApprovalPolicy::Untrusted && !roles.full_access) {
                     Decision::Ask
                 } else {
                     Decision::Allow
@@ -377,7 +377,7 @@ impl Store {
             }
             decision = decision.restrict(ToolAccess::Write.decision(&policy, roles.full_access));
         }
-        if decision == Decision::Ask && *approval == CodexApprovalPolicy::Never {
+        if decision == Decision::Ask && *approval == CodexApprovalPolicy::Never && name != "connect_project_mcp" {
             return Ok(CallStart::Denied);
         }
         if decision == Decision::Deny {

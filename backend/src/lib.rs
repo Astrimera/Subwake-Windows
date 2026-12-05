@@ -51,8 +51,13 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
         (1..=32).contains(&config.workers),
         "workers must be in 1..=32"
     );
+    #[cfg(windows)]
+    let _data_directory_handles = store::private_windows::pin_data_directory(&config.data_dir)?;
+    #[cfg(not(windows))]
     std::fs::create_dir_all(&config.data_dir)?;
     let root = dunce::canonicalize(&config.data_dir)?;
+    #[cfg(windows)]
+    store::private_windows::prepare(&root)?;
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)

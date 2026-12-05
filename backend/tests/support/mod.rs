@@ -61,6 +61,7 @@ impl Backend {
         cmd.env_clear()
             .kill_on_drop(true)
             .env("CODEX_HOME", excluded_home)
+            .env("SUBWAKE_HOME", excluded_home)
             .arg("--data-dir")
             .arg(root)
             .args(["--workers", &workers.to_string()])

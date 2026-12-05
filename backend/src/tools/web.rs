@@ -12,37 +12,7 @@ const MAX_OUTPUT_CHARS: usize = 32 * 1024;
 pub async fn fetch(raw_url: &str, max_chars: usize) -> Result<Value> {
     let url = Url::parse(raw_url.trim())
         .map_err(|_| Fault::invalid("web_fetch requires a valid http:// or https:// URL"))?;
-    if !matches!(url.scheme(), "http" | "https") {
-        return Err(Fault::invalid(
-            "web_fetch supports only http and https URLs",
-        ));
-    }
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(Fault::invalid(
-            "web_fetch rejects URLs with embedded credentials",
-        ));
-    }
-    let host = url
-        .host_str()
-        .ok_or_else(|| Fault::invalid("URL is missing a host"))?;
-    if is_blocked_hostname(host) {
-        return Err(Fault::invalid(
-            "web_fetch blocks localhost and internal hostnames",
-        ));
-    }
-    let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<SocketAddr> = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
-        Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) => tokio::time::timeout(
-            Duration::from_secs(8),
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        .map_err(|_| Fault::upstream("web_fetch DNS lookup timed out"))?
-        .map_err(|_| Fault::upstream("could not resolve target hostname"))?
-        .collect(),
-    };
-    let client = public_client(host, &addrs)?;
+    let (client, addrs) = public_destination(&url).await?;
 
     let response = tokio::time::timeout(
         Duration::from_secs(25),
@@ -116,6 +86,22 @@ pub async fn fetch(raw_url: &str, max_chars: usize) -> Result<Value> {
         "truncated": truncated,
         "content": fenced,
     }))
+}
+
+pub(crate) async fn public_destination(url: &Url) -> Result<(reqwest::Client, Vec<SocketAddr>)> {
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+        return Err(Fault::invalid("expected a public HTTP(S) URL without credentials"));
+    }
+    let host = url.host_str().ok_or_else(|| Fault::invalid("URL is missing a host"))?;
+    if is_blocked_hostname(host) { return Err(Fault::invalid("internal hostnames are blocked")); }
+    let port = url.port_or_known_default().ok_or_else(|| Fault::invalid("invalid URL port"))?;
+    let addrs: Vec<SocketAddr> = match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => tokio::time::timeout(Duration::from_secs(8), tokio::net::lookup_host((host, port))).await
+            .map_err(|_| Fault::upstream("DNS lookup timed out"))?
+            .map_err(|_| Fault::upstream("could not resolve target hostname"))?.collect(),
+    };
+    Ok((public_client(host, &addrs)?, addrs))
 }
 
 fn public_client(host: &str, addrs: &[SocketAddr]) -> Result<reqwest::Client> {

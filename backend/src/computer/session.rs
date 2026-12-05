@@ -1,4 +1,6 @@
 mod exchange;
+mod policy;
+use policy::SavedPolicy;
 pub(super) use exchange::Identity;
 
 use super::{Mode, help, native};
@@ -37,8 +39,7 @@ pub(crate) struct ActionRecord {
 
 #[derive(Clone, Debug, Default)]
 struct ControlState {
-    paused: bool,
-    allow_foreground_fallback: bool,
+    policy: SavedPolicy,
     allowed_window_ids: Vec<String>,
     recent_actions: VecDeque<ActionRecord>,
 }
@@ -86,43 +87,55 @@ fn is_read_only_action(action: &str) -> bool {
 
 impl ComputerUse {
     pub(crate) fn new(root: &Path) -> Self {
+        let root = root.join("computer-use-ultra");
+        let mut policy = SavedPolicy::load(&root).unwrap_or_else(|_| SavedPolicy {
+            paused: true, restricted: true, ..Default::default()
+        });
+        // On restart HWNDs must be pinned again and any old helper requests must expire.
+        policy.revision = id();
+        if policy.save(&root).is_err() {
+            policy.paused = true;
+            policy.restricted = true;
+        }
         Self {
-            root: root.join("computer-use-ultra"),
+            root,
             foreground: Mutex::new(None),
             background: Mutex::new(None),
-            control: Mutex::new(ControlState::default()),
+            control: Mutex::new(ControlState { policy, ..Default::default() }),
         }
     }
 
     pub(crate) async fn policy_snapshot(&self) -> Value {
         let control = self.control.lock().await;
         json!({
-            "paused": control.paused,
-            "allow_foreground_fallback": control.allow_foreground_fallback,
+            "paused": control.policy.paused,
+            "restricted": control.policy.restricted,
+            "allow_foreground_fallback": control.policy.allow_foreground_fallback,
             "allowed_window_ids": control.allowed_window_ids,
-            "recent_actions": control.recent_actions,
+            "recent_actions": control.recent_actions.iter().filter(|action| !control.policy.restricted || action.window_id.as_ref().is_some_and(|id| control.allowed_window_ids.contains(id))).collect::<Vec<_>>(),
         })
     }
 
-    pub(crate) async fn set_paused(&self, paused: bool) -> Value {
+    pub(crate) async fn set_paused(&self, paused: bool) -> Result<()> {
         let mut control = self.control.lock().await;
-        control.paused = paused;
-        json!({
-            "paused": control.paused,
-            "allow_foreground_fallback": control.allow_foreground_fallback,
-            "allowed_window_ids": control.allowed_window_ids,
-            "recent_actions": control.recent_actions,
-        })
+        let mut policy = control.policy.clone();
+        policy.paused = paused;
+        policy.revision = id();
+        policy.save(&self.root)?;
+        control.policy = policy;
+        Ok(())
     }
 
     pub(crate) async fn update_policy(
         &self,
         allow_foreground_fallback: Option<bool>,
         allowed_window_ids: Option<Vec<String>>,
-    ) -> Value {
+    ) -> Result<()> {
         let mut control = self.control.lock().await;
+        let mut policy = control.policy.clone();
+        let mut windows = control.allowed_window_ids.clone();
         if let Some(val) = allow_foreground_fallback {
-            control.allow_foreground_fallback = val;
+            policy.allow_foreground_fallback = val;
         }
         if let Some(ids) = allowed_window_ids {
             let mut cleaned = Vec::new();
@@ -132,14 +145,14 @@ impl ComputerUse {
                     cleaned.push(trimmed.to_owned());
                 }
             }
-            control.allowed_window_ids = cleaned;
+            policy.restricted = !cleaned.is_empty();
+            windows = cleaned;
         }
-        json!({
-            "paused": control.paused,
-            "allow_foreground_fallback": control.allow_foreground_fallback,
-            "allowed_window_ids": control.allowed_window_ids,
-            "recent_actions": control.recent_actions,
-        })
+        policy.revision = id();
+        policy.save(&self.root)?;
+        control.policy = policy;
+        control.allowed_window_ids = windows;
+        Ok(())
     }
 
     async fn record_action(&self, record: ActionRecord) {
@@ -152,11 +165,11 @@ impl ComputerUse {
 
     pub(crate) async fn list_host_windows(&self) -> Result<Value> {
         let mut res = self
-            .perform(json!({"session": "background", "action": "list_windows"}))
+            .perform_internal(json!({"session": "background", "action": "list_windows"}), true, None)
             .await?;
         let policy = self.control.lock().await;
         if let Some(arr) = res.get_mut("windows").and_then(|v| v.as_array_mut()) {
-            let restricted = !policy.allowed_window_ids.is_empty();
+            let restricted = policy.policy.restricted;
             for item in arr.iter_mut() {
                 let pinned = {
                     let wid = item["window_id"].as_str().unwrap_or("");
@@ -167,21 +180,25 @@ impl ComputerUse {
                 item["pinned"] = json!(pinned);
             }
         }
-        res["restricted"] = json!(!policy.allowed_window_ids.is_empty());
+        res["restricted"] = json!(policy.policy.restricted);
         res["allowed_window_ids"] = json!(policy.allowed_window_ids);
         Ok(res)
     }
 
     pub(crate) async fn preview_host_window(&self, window_id: String) -> Result<Value> {
-        self.perform(json!({
+        self.perform_internal(json!({
             "session": "background",
             "action": "preview_window",
             "window_id": window_id
-        }))
+        }), true, None)
         .await
     }
 
-    pub(crate) async fn perform(&self, mut args: Value) -> Result<Value> {
+    pub(crate) async fn perform(&self, args: Value) -> Result<Value> {
+        self.perform_internal(args, false, None).await
+    }
+
+    async fn perform_internal(&self, mut args: Value, management: bool, expected: Option<&str>) -> Result<Value> {
         let action = args["action"]
             .as_str()
             .ok_or_else(|| Fault::invalid("supply a computer action"))?
@@ -220,24 +237,13 @@ impl ComputerUse {
         }
 
         let target_window_id = args["window_id"].as_str().map(str::to_owned);
-        let allow_fallback = {
+        let revision = {
             let control = self.control.lock().await;
-            if is_mutating_action(&action) {
-                if control.paused {
-                    return Err(Fault::conflict(
-                        "desktop background control is paused by the user; resume it in Computer Use Ultra settings first",
-                    ));
-                }
-                if let Some(ref wid) = target_window_id
-                    && !control.allowed_window_ids.is_empty()
-                    && !control.allowed_window_ids.iter().any(|allowed| allowed == wid)
-                {
-                    return Err(Fault::conflict(
-                        "this window is outside the user's allowed background control scope",
-                    ));
-                }
+            control.check(&action, &args, management)?;
+            if expected.is_some_and(|r| r != control.policy.revision) {
+                return Err(Fault::conflict("computer control policy changed"));
             }
-            control.allow_foreground_fallback
+            control.policy.revision.clone()
         };
 
         args.as_object_mut()
@@ -270,6 +276,11 @@ impl ComputerUse {
             selected.lock().await
         };
 
+        if !management {
+            let control = self.control.lock().await;
+            control.check(&action, &args, false)?;
+            if revision != control.policy.revision { return Err(Fault::conflict("computer control policy changed while queued")); }
+        }
         if action == "stop" {
             if let Some(session) = slot.as_mut() {
                 session.stop().await?;
@@ -334,9 +345,23 @@ impl ComputerUse {
             return Ok(out);
         }
 
-        let call_result = slot.as_ref().expect("open computer session").call(args.clone()).await;
+        let control = self.control.lock().await;
+        control.check(&action, &args, management)?;
+        if !management && revision != control.policy.revision {
+            return Err(Fault::conflict("computer control policy changed while queued"));
+        }
+        let allow_fallback = control.policy.allow_foreground_fallback;
+        let call_result = slot.as_ref().expect("open computer session").call(args.clone(), control, management).await;
         match call_result {
             Ok(mut result) => {
+                if !management {
+                    let control = self.control.lock().await;
+                    if revision != control.policy.revision { return Err(Fault::conflict("computer control policy changed")); }
+                    if action == "list_windows" && control.policy.restricted
+                        && let Some(windows) = result["windows"].as_array_mut() {
+                        windows.retain(|w| w["window_id"].as_str().is_some_and(|id| control.allowed_window_ids.iter().any(|allowed| allowed == id)));
+                    }
+                }
                 let ok = result["ok"].as_bool().unwrap_or(true);
                 // Optional focus-guarded foreground fallback when explicitly opted in by user.
                 if !ok
@@ -349,7 +374,7 @@ impl ComputerUse {
                     let mut fg_args = args;
                     fg_args["session"] = json!("foreground");
                     fg_args["restore_focus"] = json!(true);
-                    if let Ok(mut fg_res) = Box::pin(self.perform(fg_args)).await
+                    if let Ok(mut fg_res) = Box::pin(self.perform_internal(fg_args, false, Some(&revision))).await
                         && fg_res["ok"].as_bool().unwrap_or(false)
                     {
                         fg_res["fallback_used"] = json!(true);
@@ -522,17 +547,19 @@ impl Session {
         })
     }
 
-    async fn call(&self, args: Value) -> Result<Value> {
+    async fn call(&self, args: Value, policy: tokio::sync::MutexGuard<'_, ControlState>, management: bool) -> Result<Value> {
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let request = Request {
             token: self.token.clone(),
             sequence,
             args,
+            policy_revision: (!management).then(|| policy.policy.revision.clone()),
             expires_at: now() + CALL_TIMEOUT.as_millis() as i64,
         };
         let filename = format!("request-{sequence:016x}.json");
         let _pending = exchange::Pending(self.requests.join(&filename));
         write_json(&self.requests, &filename, &request).map_err(Fault::internal)?;
+        drop(policy);
         let deadline = Instant::now() + CALL_TIMEOUT;
         let reply_path = self.replies.join(format!("reply-{sequence:016x}.json"));
         loop {
@@ -613,7 +640,13 @@ fn run_session(requests: &Path, replies: &Path) -> anyhow::Result<()> {
             && request.token == boot.token
         {
             completed = sequence;
-            let output = if request.expires_at <= now() {
+            let current = request.policy_revision.as_ref().is_none_or(|revision| {
+                requests.parent().and_then(Path::parent).and_then(|root| SavedPolicy::load(root).ok())
+                    .is_some_and(|policy| policy.revision == *revision)
+            });
+            let output = if !current {
+                json!({"ok": false, "error": "computer control policy changed before dispatch"})
+            } else if request.expires_at <= now() {
                 json!({"ok": false, "error": "the computer action expired before execution"})
             } else {
                 desktop
@@ -639,10 +672,37 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn revoked_queued_input_never_starts_a_worker_and_restart_requires_repin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cu = ComputerUse::new(tmp.path());
+        let slot = cu.background.lock().await;
+        let action = cu.perform(json!({"session":"background","action":"click","window_id":"one"}));
+        tokio::pin!(action);
+        assert!(futures::poll!(&mut action).is_pending());
+        cu.set_paused(true).await.unwrap();
+        cu.set_paused(false).await.unwrap();
+        drop(slot);
+        assert!(action.await.unwrap_err().message.contains("policy changed"));
+        cu.update_policy(None, Some(vec!["one".into()])).await.unwrap();
+        for args in [json!({"action":"desktop_state"}), json!({"action":"preview_window","window_id":"other"}),
+                     json!({"action":"wait","window_id":"one","title_contains":"outside"})] {
+            let mut args = args; args["session"] = json!("background");
+            assert!(cu.perform(args).await.is_err());
+        }
+        cu.set_paused(true).await.unwrap();
+        let after = ComputerUse::new(tmp.path());
+        let state = after.policy_snapshot().await;
+        assert_eq!(state["paused"], true);
+        assert_eq!(state["restricted"], true);
+        assert_eq!(state["allowed_window_ids"], json!([]));
+        assert!(after.perform(json!({"session":"background","action":"window_state","window_id":"one"})).await.is_err());
+    }
+
+    #[tokio::test]
     async fn pause_and_window_allowlist_block_mutating_actions() {
         let dir = tempfile::tempdir().unwrap();
         let cu = ComputerUse::new(dir.path());
-        cu.set_paused(true).await;
+        cu.set_paused(true).await.unwrap();
         let err = cu
             .perform(json!({
                 "session": "background",
@@ -654,9 +714,9 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("paused"));
 
-        cu.set_paused(false).await;
+        cu.set_paused(false).await.unwrap();
         cu.update_policy(Some(true), Some(vec!["allowed-1".into()]))
-            .await;
+            .await.unwrap();
         let blocked = cu
             .perform(json!({
                 "session": "background",

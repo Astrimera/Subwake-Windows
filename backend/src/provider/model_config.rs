@@ -164,6 +164,9 @@ impl ModelSpec {
                 "model URL must be HTTP(S) without credentials, query or fragment",
             ));
         }
+        if !crate::extensions::http_endpoint::permits_credentials(&url) {
+            return Err(Fault::invalid("remote model endpoints require HTTPS; HTTP is supported on loopback"));
+        }
         let required = self.wire.path();
         let current = url.path().trim_end_matches('/').to_owned();
         if current.ends_with("/responses") || current.ends_with("/chat/completions") {

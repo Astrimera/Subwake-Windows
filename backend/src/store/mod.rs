@@ -11,6 +11,8 @@ pub(crate) mod execpolicy;
 pub(crate) mod findings;
 mod inputs;
 mod migrate;
+#[cfg(windows)]
+pub(crate) mod private_windows;
 pub(crate) mod paging;
 mod permissions;
 mod plans;

@@ -440,10 +440,11 @@ internal static class InstallEngine
         opts.DataDir = dataDir;
 
         progress(4, SubwakeI18n.T("StagePrepareEnv"));
+        bool newData = !Directory.Exists(dataDir);
+        SubwakeStorage.PrepareRoot(installDir, false);
+        SubwakeStorage.PrepareRoot(dataDir, true);
+        if (newData) SubwakeStorage.WriteText(Path.Combine(dataDir, ".subwake-owned-data"), SubwakeUninstallFiles.Normalize(dataDir));
         StopProcessesInInstallDir(installDir, dataDir, progress);
-
-        Directory.CreateDirectory(installDir);
-        SubwakeUninstallFiles.PrepareDataDirectory(dataDir);
 
         string tempZipPath = null;
         bool deleteTempZip = false;
@@ -510,7 +511,7 @@ internal static class InstallEngine
             fs.Seek(payloadStart, SeekOrigin.Begin);
 
             string tempZip = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "subwake-setup-" + Guid.NewGuid().ToString("N") + ".zip");
-            using (FileStream outStream = new FileStream(tempZip, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (FileStream outStream = new FileStream(tempZip, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 byte[] buffer = new byte[1024 * 1024];
                 long remaining = payloadLength;
@@ -544,12 +545,78 @@ internal static class InstallEngine
 
     internal static long ExtractZipSafely(string zipPath, string installDir, Action<int, string> progress)
     {
+        using (SubwakePinnedPath root = SubwakePinnedPath.Open(installDir, false))
+        {
+            string stage = Path.Combine(installDir, ".subwake-install-" + Guid.NewGuid().ToString("N"));
+            string incoming = Path.Combine(stage, "incoming"), previous = Path.Combine(stage, "previous");
+            SubwakeStorage.PrepareRoot(stage, false);
+            var installed = new List<string>();
+            var saved = new List<string>();
+            bool retain = false;
+            try
+            {
+                Directory.CreateDirectory(incoming);
+                Directory.CreateDirectory(previous);
+                long bytes = ExpandZip(zipPath, incoming, progress);
+                var files = new List<string>();
+                foreach (string file in Directory.EnumerateFiles(incoming, "*", SearchOption.AllDirectories))
+                {
+                    string name = file.Substring(incoming.Length + 1);
+                    string target = Path.Combine(installDir, name);
+                    SubwakeStorage.CheckPath(target);
+                    if (Directory.Exists(target)) throw new IOException("Installation file would replace a directory: " + target);
+                    files.Add(name);
+                }
+                foreach (string dir in Directory.EnumerateDirectories(incoming, "*", SearchOption.AllDirectories))
+                    using (SubwakePinnedPath.Open(Path.Combine(installDir, dir.Substring(incoming.Length + 1)), true)) {}
+                foreach (string name in files)
+                {
+                    string target = Path.Combine(installDir, name);
+                    using (SubwakePinnedPath pin = SubwakePinnedPath.Open(Path.GetDirectoryName(target), false))
+                    {
+                        SubwakeStorage.CheckPath(target);
+                        if (File.Exists(target))
+                        {
+                            string copy = Path.Combine(previous, name);
+                            Directory.CreateDirectory(Path.GetDirectoryName(copy));
+                            File.Move(target, copy);
+                            saved.Add(name);
+                        }
+                        File.Move(Path.Combine(incoming, name), target);
+                        installed.Add(name);
+                    }
+                }
+                return bytes;
+            }
+            catch
+            {
+                try
+                {
+                    for (int i=installed.Count-1; i>=0; i--) {
+                        string path = Path.Combine(installDir, installed[i]);
+                        using (SubwakePinnedPath.Open(Path.GetDirectoryName(path), false)) File.Delete(path);
+                    }
+                    for (int i=saved.Count-1; i>=0; i--) {
+                        string path = Path.Combine(installDir, saved[i]);
+                        using (SubwakePinnedPath.Open(Path.GetDirectoryName(path), false)) File.Move(Path.Combine(previous, saved[i]), path);
+                    }
+                }
+                catch (Exception ex) { retain = true; throw new IOException("Installation rollback backup: " + previous, ex); }
+                throw;
+            }
+            finally { if (!retain) SubwakeUninstallFiles.RemoveDataTree(stage); }
+        }
+    }
+
+    private static long ExpandZip(string zipPath, string installDir, Action<int, string> progress)
+    {
         string normalizedRoot = System.IO.Path.GetFullPath(installDir);
         if (!normalizedRoot.EndsWith(System.IO.Path.DirectorySeparatorChar.ToString()))
         {
             normalizedRoot += System.IO.Path.DirectorySeparatorChar;
         }
 
+        SubwakeStorage.CheckPath(installDir);
         long totalBytes = 0;
         using (ZipArchive archive = ZipFile.OpenRead(zipPath))
         {
@@ -559,10 +626,7 @@ internal static class InstallEngine
             {
                 index++;
                 string relative = entry.FullName.Replace('/', System.IO.Path.DirectorySeparatorChar);
-                while (relative.StartsWith(System.IO.Path.DirectorySeparatorChar.ToString()))
-                {
-                    relative = relative.Substring(1);
-                }
+                if (Path.IsPathRooted(relative)) throw new InvalidDataException("Absolute installation member name.");
                 if (relative.Length == 0) continue;
 
                 string destPath = System.IO.Path.GetFullPath(System.IO.Path.Combine(normalizedRoot, relative));
@@ -571,6 +635,9 @@ internal static class InstallEngine
                     throw new InvalidDataException(SubwakeI18n.F("ErrZipPathTraversalFmt", entry.FullName));
                 }
 
+                if (relative.Contains(":") || Array.IndexOf(relative.Split(Path.DirectorySeparatorChar), "..") >= 0)
+                    throw new InvalidDataException("Invalid installation member name.");
+                SubwakeStorage.CheckPath(destPath);
                 if (entry.FullName.EndsWith("/") || entry.FullName.EndsWith("\\") || string.IsNullOrEmpty(entry.Name))
                 {
                     Directory.CreateDirectory(destPath);
@@ -580,10 +647,7 @@ internal static class InstallEngine
                     string parent = System.IO.Path.GetDirectoryName(destPath);
                     if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                     using (Stream src = entry.Open())
-                    using (FileStream dst = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None))
-                    {
-                        src.CopyTo(dst);
-                    }
+                        SubwakeStorage.WriteFile(destPath, delegate(Stream dst) { src.CopyTo(dst); });
                     totalBytes += entry.Length;
                 }
 
@@ -608,7 +672,6 @@ internal static class InstallEngine
         long configuredAt)
     {
         var serializer = new JavaScriptSerializer();
-        var utf8NoBom = new UTF8Encoding(false);
 
         var installConfig = new Dictionary<string, object>
         {
@@ -621,10 +684,7 @@ internal static class InstallEngine
             { "install_dir", installDir },
             { "data_dir", dataDir }
         };
-        File.WriteAllText(
-            System.IO.Path.Combine(installDir, "install-config.json"),
-            serializer.Serialize(installConfig),
-            utf8NoBom);
+        SubwakeStorage.WriteText(Path.Combine(installDir, "install-config.json"), serializer.Serialize(installConfig));
 
         var coordinatorProfile = new Dictionary<string, object>
         {
@@ -633,10 +693,7 @@ internal static class InstallEngine
             { "configured_at", configuredAt },
             { "source", "installer" }
         };
-        File.WriteAllText(
-            System.IO.Path.Combine(dataDir, "coordinator-profile.json"),
-            serializer.Serialize(coordinatorProfile),
-            utf8NoBom);
+        SubwakeStorage.WriteText(Path.Combine(dataDir, "coordinator-profile.json"), serializer.Serialize(coordinatorProfile));
     }
 
     private static void TrySyncRunningBackendProfile(string dataDir, string coordinatorName)

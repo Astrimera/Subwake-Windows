@@ -2,7 +2,7 @@
 //!
 //! Mirrors `codex-rs/core/src/agents_md.rs`, `codex-home/src/instructions/mod.rs`,
 //! and `core/src/context/user_instructions.rs`:
-//! 1. Global user instructions: `$CODEX_HOME/AGENTS.override.md` -> `$CODEX_HOME/AGENTS.md`
+//! 1. Global user instructions: `~/.subwake/AGENTS.override.md` -> `~/.subwake/AGENTS.md` (and `<data_dir>/AGENTS*.md`)
 //!    (first non-empty regular file wins).
 //! 2. Project docs: walk `project_root -> cwd` inclusive (skip if untrusted or
 //!    `project_doc_max_bytes == 0`), picking at most ONE regular file per directory
@@ -12,7 +12,7 @@
 //! 4. Join user instructions and project docs with `\n\n--- project-doc ---\n\n`,
 //!    wrapped in `# AGENTS.md instructions for <cwd>\n\n<INSTRUCTIONS>\n...\n</INSTRUCTIONS>`.
 
-use super::config::{CodexConfig, ancestor_chain_root_to_cwd, find_project_root};
+use super::config::{CodexConfig, ancestor_chain_root_to_cwd};
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -73,14 +73,21 @@ pub fn format_removal_diff() -> String {
 pub fn discover_agents_md(cwd: Option<&Path>, cfg: &CodexConfig) -> DiscoveredAgentsMd {
     let mut out = DiscoveredAgentsMd::default();
 
-    // 1. User global instructions: $CODEX_HOME/AGENTS.override.md -> AGENTS.md
+    // 1. Subwake global user instructions: ~/.subwake/AGENTS(.override).md -> <data_dir>/AGENTS(.override).md
+    // Strictly decoupled from external `~/.codex`.
     let mut user_instructions: Option<String> = None;
-    for filename in [LOCAL_AGENTS_MD_FILENAME, DEFAULT_AGENTS_MD_FILENAME] {
-        let candidate = cfg.codex_home.join(filename);
-        if let Some(content) = read_nonempty_regular_file(&candidate) {
-            out.sources.push(candidate);
-            user_instructions = Some(content.trim().to_owned());
-            break;
+    let mut global_dirs = vec![cfg.subwake_home.clone()];
+    if let Some(data_dir) = &cfg.data_dir {
+        global_dirs.push(data_dir.clone());
+    }
+    'global: for dir in global_dirs {
+        for filename in [LOCAL_AGENTS_MD_FILENAME, DEFAULT_AGENTS_MD_FILENAME] {
+            let candidate = dir.join(filename);
+            if let Some(content) = read_nonempty_regular_file(&candidate) {
+                out.sources.push(candidate);
+                user_instructions = Some(content.trim().to_owned());
+                break 'global;
+            }
         }
     }
 
@@ -92,7 +99,7 @@ pub fn discover_agents_md(cwd: Option<&Path>, cfg: &CodexConfig) -> DiscoveredAg
         let root = cfg
             .project_root
             .clone()
-            .unwrap_or_else(|| find_project_root(cwd_path, &cfg.project_root_markers));
+            .unwrap_or_else(|| cwd_path.to_path_buf());
         let candidates = candidate_filenames(&cfg.project_doc_fallback_filenames);
         let mut remaining = cfg.project_doc_max_bytes.min(1024 * 1024);
 
@@ -207,8 +214,9 @@ mod tests {
     #[test]
     fn walks_root_to_cwd_with_override_priority_and_separator() {
         let tmp = tempfile::tempdir().unwrap();
-        let codex_home = tmp.path().join("home");
-        let repo = tmp.path().join("repo");
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let codex_home = root.join("home");
+        let repo = root.join("repo");
         let sub = repo.join("crates").join("api");
         std::fs::create_dir_all(&codex_home).unwrap();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -220,7 +228,7 @@ mod tests {
         std::fs::write(sub.join("AGENTS.md"), "sub rule").unwrap();
 
         let cfg = CodexConfig {
-            codex_home,
+            subwake_home: codex_home,
             project_root: Some(repo.clone()),
             project_trusted: true,
             ..CodexConfig::default()

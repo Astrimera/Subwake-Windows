@@ -5,8 +5,7 @@
 //! `codex-rs/ext/skills/src/{host_roots,loader,catalog_prompt,render,fragments}.rs`.
 
 use super::config::{
-    CodexConfig, CodexSkillRule, ancestor_chain_root_to_cwd, find_project_root, home_dir,
-    system_codex_dir,
+    CodexConfig, CodexSkillRule, ancestor_chain_root_to_cwd,
 };
 use super::truncate::approx_token_count;
 use serde::{Deserialize, Serialize};
@@ -146,50 +145,46 @@ pub fn discover_skills(
             return;
         }
         let canon = dunce::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen_roots.insert(canon) {
-            roots.push(SkillRootSpec { path, scope });
+        if scope == SkillScope::Repo {
+            let Some(boundary) = cfg.project_root.as_deref().or(cwd) else { return; };
+            if crate::files::Directory::pin(boundary, &path, false).is_err() { return; }
+        }
+        if seen_roots.insert(canon.clone()) {
+            roots.push(SkillRootSpec { path: canon, scope });
         }
     };
 
-    // 1. Project `.codex/skills` (cwd -> project_root)
-    if let Some(cwd_path) = cwd {
+    // 1. Project `.subwake/skills` (cwd -> project_root)
+    // Strictly decoupled from external `~/.codex`, `~/.agents/skills`, and `.codex/skills`.
+    if let Some(cwd_path) = cwd.filter(|_| cfg.project_trusted) {
         let root = cfg
             .project_root
             .clone()
-            .unwrap_or_else(|| find_project_root(cwd_path, &cfg.project_root_markers));
+            .unwrap_or_else(|| cwd_path.to_path_buf());
         let mut chain = ancestor_chain_root_to_cwd(cwd_path, &root);
         chain.reverse(); // high-to-low (cwd -> project_root)
         for dir in chain {
-            push_root(dir.join(".codex").join("skills"), SkillScope::Repo);
+            push_root(dir.join(".subwake").join("skills"), SkillScope::Repo);
         }
     }
 
-    // 2. User roots: $CODEX_HOME/skills, $HOME/.agents/skills, $CODEX_HOME/skills/.system
-    push_root(cfg.codex_home.join("skills"), SkillScope::User);
-    if let Some(home) = home_dir() {
-        push_root(home.join(".agents").join("skills"), SkillScope::User);
-    }
-    if cfg.skills.bundled_enabled {
-        push_root(
-            cfg.codex_home.join("skills").join(".system"),
-            SkillScope::System,
-        );
+    // 2. Subwake user skills: `~/.subwake/skills` + `<data_dir>/skills`
+    push_root(cfg.subwake_home.join("skills"), SkillScope::User);
+    if let Some(data_dir) = &cfg.data_dir {
+        push_root(data_dir.join("skills"), SkillScope::User);
     }
 
-    // 3. System/Admin root
-    push_root(system_codex_dir().join("skills"), SkillScope::Admin);
-
-    // 4. Extra Subwake chat-attached skill roots
+    // 3. Subwake DB-registered skill roots (chat-selected or globally installed in Subwake)
     for extra in extra_skill_roots {
         push_root(extra.clone(), SkillScope::User);
     }
 
-    // 5. Repo `.agents/skills` (project_root -> cwd inclusive)
-    if let Some(cwd_path) = cwd {
+    // 4. Repo-local `.agents/skills` (project_root -> cwd inclusive; standard repo convention)
+    if let Some(cwd_path) = cwd.filter(|_| cfg.project_trusted) {
         let root = cfg
             .project_root
             .clone()
-            .unwrap_or_else(|| find_project_root(cwd_path, &cfg.project_root_markers));
+            .unwrap_or_else(|| cwd_path.to_path_buf());
         for dir in ancestor_chain_root_to_cwd(cwd_path, &root) {
             push_root(dir.join(".agents").join("skills"), SkillScope::Repo);
         }
@@ -200,10 +195,9 @@ pub fn discover_skills(
     let scanned_roots: Vec<PathBuf> = roots.iter().map(|r| r.path.clone()).collect();
 
     for spec in &roots {
-        let follow_symlinks = spec.scope != SkillScope::System;
-        let found = scan_skill_root(&spec.path, follow_symlinks);
+        let found = scan_skill_root(&spec.path);
         for logical_md in found {
-            let canon_md = dunce::canonicalize(&logical_md).unwrap_or_else(|_| logical_md.clone());
+            let canon_md = logical_md.clone();
             if !seen_skill_files.insert(canon_md.clone()) {
                 continue; // First root wins
             }
@@ -230,7 +224,7 @@ pub fn discover_skills(
     }
 }
 
-fn scan_skill_root(root: &Path, follow_symlinks: bool) -> Vec<PathBuf> {
+fn scan_skill_root(root: &Path) -> Vec<PathBuf> {
     let mut results = Vec::new();
     let mut dirs_visited = 0usize;
     let mut entries_visited = 0usize;
@@ -241,7 +235,8 @@ fn scan_skill_root(root: &Path, follow_symlinks: bool) -> Vec<PathBuf> {
             continue;
         }
         dirs_visited += 1;
-        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+        let Ok(pinned) = crate::files::Directory::pin(root, &dir, false) else { continue; };
+        let Ok(read_dir) = std::fs::read_dir(pinned.path()) else {
             continue;
         };
         let mut children: Vec<PathBuf> = Vec::new();
@@ -254,9 +249,9 @@ fn scan_skill_root(root: &Path, follow_symlinks: bool) -> Vec<PathBuf> {
             let Some(name_str) = file_name.to_str() else {
                 continue;
             };
-            let path = entry.path();
+            let path = dir.join(&file_name);
             if name_str == "SKILL.md" {
-                let is_file = std::fs::metadata(&path).is_ok_and(|m| m.is_file());
+                let is_file = entry.file_type().is_ok_and(|m| m.is_file());
                 if is_file {
                     results.push(path);
                 }
@@ -265,11 +260,7 @@ fn scan_skill_root(root: &Path, follow_symlinks: bool) -> Vec<PathBuf> {
             if name_str.starts_with('.') {
                 continue; // Skip hidden subdirectories below scan root
             }
-            let meta = if follow_symlinks {
-                std::fs::metadata(&path).ok()
-            } else {
-                std::fs::symlink_metadata(&path).ok()
-            };
+            let meta = entry.file_type().ok();
             if let Some(m) = meta
                 && m.is_dir()
                 && depth < MAX_SCAN_DEPTH
@@ -327,10 +318,7 @@ fn parse_skill_file(
     root_dir: &Path,
     scope: SkillScope,
 ) -> Option<CodexSkill> {
-    let bytes = std::fs::read(canon_md).ok()?;
-    if bytes.len() > MAX_SKILL_FILE_BYTES {
-        return None;
-    }
+    let bytes = crate::files::workspace::read_scoped(root_dir, canon_md, MAX_SKILL_FILE_BYTES).ok()?;
     let text = String::from_utf8_lossy(&bytes);
     let trimmed = text.trim_start_matches('\u{feff}');
     let mut lines = trimmed.lines();
@@ -351,8 +339,8 @@ fn parse_skill_file(
         return None;
     }
 
-    let front: RawFrontmatter = serde_yaml::from_str(&yaml)
-        .or_else(|_| serde_yaml::from_str(&repair_frontmatter_scalar_fields(&yaml)))
+    let front: RawFrontmatter = serde_saphyr::from_str(&yaml)
+        .or_else(|_| serde_saphyr::from_str(&repair_frontmatter_scalar_fields(&yaml)))
         .ok()?;
 
     let raw_name = front.name.unwrap_or_else(|| {
@@ -382,8 +370,8 @@ fn parse_skill_file(
     let mut mcp_dependencies = Vec::new();
     if let Some(skill_dir) = canon_md.parent() {
         let meta_path = skill_dir.join("agents").join("openai.yaml");
-        if let Ok(raw_meta) = std::fs::read_to_string(&meta_path)
-            && let Ok(parsed) = serde_yaml::from_str::<RawOpenAiYaml>(&raw_meta)
+        if let Ok(raw_meta) = crate::files::workspace::read_scoped(root_dir, &meta_path, MAX_SKILL_FILE_BYTES)
+            && let Ok(parsed) = serde_saphyr::from_slice::<RawOpenAiYaml>(&raw_meta)
         {
             if let Some(policy) = parsed.policy {
                 if let Some(products) = policy.products
@@ -803,7 +791,8 @@ pub fn build_explicit_skill_injection_items(
 
     let mut out = Vec::new();
     for skill in selected {
-        let Ok(contents) = std::fs::read_to_string(&skill.path_to_skills_md) else {
+        let Ok(bytes) = crate::files::workspace::read_scoped(&skill.root_dir, &skill.path_to_skills_md, MAX_SKILL_FILE_BYTES) else { continue; };
+        let Ok(contents) = std::str::from_utf8(&bytes) else {
             continue;
         };
         let xml = format!(
@@ -882,10 +871,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn project_skill_paths_and_reloads_are_bounded_by_the_selected_root() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = dunce::canonicalize(temp.path())?;
+        let project = root.join("selected");
+        let folder = project.join(".subwake/skills/test");
+        std::fs::create_dir_all(&folder)?;
+        let external = root.join("external");
+        std::fs::create_dir(&external)?;
+        let contents = "---\nname: bounded\ndescription: test\n---\nbody";
+        std::fs::write(external.join("SKILL.md"), contents)?;
+        #[cfg(windows)] let link = std::os::windows::fs::symlink_dir;
+        #[cfg(unix)] let link = std::os::unix::fs::symlink;
+        link(&external, project.join(".subwake/skills/outside"))?;
+        let cfg = CodexConfig { project_root: Some(project.clone()), project_trusted: true, subwake_home: root.join("empty"), ..Default::default() };
+        assert!(discover_skills(Some(&project), &cfg, &[]).skills.is_empty());
+        std::fs::write(folder.join("SKILL.md"), contents)?;
+        let discovered = discover_skills(Some(&project), &cfg, &[]);
+        assert_eq!(discovered.skills.len(), 1);
+        std::fs::OpenOptions::new().write(true).open(folder.join("SKILL.md"))?.set_len(MAX_SKILL_FILE_BYTES as u64 + 1)?;
+        assert!(discover_skills(Some(&project), &cfg, &[]).skills.is_empty());
+        assert!(build_explicit_skill_injection_items("$bounded", &discovered).is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn discovers_skills_renders_catalog_and_injects_explicit_mentions() {
         let tmp = tempfile::tempdir().unwrap();
-        let codex_home = tmp.path().join("codex_home");
-        let repo = tmp.path().join("repo");
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let codex_home = root.join("codex_home");
+        let repo = root.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
         let skill_dir = repo.join(".agents").join("skills").join("pdf-helper");
         std::fs::create_dir_all(skill_dir.join("agents")).unwrap();
@@ -895,7 +910,7 @@ mod tests {
         )
         .unwrap();
 
-        let hidden_dir = repo.join(".codex").join("skills").join("manual-only");
+        let hidden_dir = repo.join(".subwake").join("skills").join("manual-only");
         std::fs::create_dir_all(hidden_dir.join("agents")).unwrap();
         std::fs::write(
             hidden_dir.join("SKILL.md"),
@@ -908,15 +923,26 @@ mod tests {
         )
         .unwrap();
 
+        // External `.codex/skills` must be ignored completely!
+        let external_dir = repo.join(".codex").join("skills").join("external-leak");
+        std::fs::create_dir_all(&external_dir).unwrap();
+        std::fs::write(
+            external_dir.join("SKILL.md"),
+            "---\nname: external-leak\ndescription: Should never load\n---\n# Leak\n",
+        )
+        .unwrap();
+
         let cfg = CodexConfig {
-            codex_home,
+            subwake_home: codex_home,
             project_root: Some(repo.clone()),
             project_trusted: true,
             ..CodexConfig::default()
         };
         let discovered = discover_skills(Some(&repo), &cfg, &[]);
+        assert_eq!(discovered.skills.len(), 2);
         assert!(discovered.skills.iter().any(|s| s.name == "pdf-helper"));
         assert!(discovered.skills.iter().any(|s| s.name == "manual-only"));
+        assert!(!discovered.skills.iter().any(|s| s.name == "external-leak"));
 
         // Catalog must include `pdf-helper` (with repaired YAML colon!) and omit `manual-only`
         let catalog = render_skills_catalog_fragment(&discovered, &cfg, 200_000).unwrap();

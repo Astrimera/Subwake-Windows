@@ -3,6 +3,8 @@
 // The SDK is a N-API addon. This boundary contains SDK calls only; CodeY owns
 // authorization, durable intake, queues, retries and user-facing state in Rust.
 const { Kernel } = require("./sdk.cjs");
+const { createConnection } = require("node:net");
+const output = createConnection(process.argv[4]);
 const kernel = new Kernel(require(process.argv[2]), process.argv[3], emit);
 let buffered = "";
 let active = 0;
@@ -11,9 +13,10 @@ function emit(value) {
   const line = JSON.stringify(value, (_, v) => typeof v === "bigint" ? String(v) : v) + "\n";
   queuedBytes += Buffer.byteLength(line);
   if (queuedBytes > 8 * 1024 * 1024) process.exit(72);
-  process.stdout.write(line, () => { queuedBytes -= Buffer.byteLength(line); });
+  output.write(line, () => { queuedBytes -= Buffer.byteLength(line); });
 }
-process.stdout.on("error", () => process.exit(0));
+output.on("close", () => process.exit(0));
+output.on("error", () => process.exit(0));
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
   buffered += chunk;
@@ -40,4 +43,4 @@ process.stdin.on("end", () => process.exit(0));
 process.stdin.on("error", () => process.exit(0));
 process.on("uncaughtException", () => process.exit(76));
 process.on("unhandledRejection", () => process.exit(77));
-emit({ type: "ready", protocol: 1, node: process.versions.node });
+output.once("connect", () => emit({ type: "ready", protocol: 1, node: process.versions.node }));

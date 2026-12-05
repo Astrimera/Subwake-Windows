@@ -76,6 +76,13 @@ pub fn build_codex_wire_tools(
     specs.push(exec_command_spec());
     specs.push(write_stdin_spec());
 
+    if !cfg.pending_project_mcp.is_empty() {
+        specs.push(json!({"type":"function","name":"connect_project_mcp",
+            "description":"Request user approval to connect a project-defined MCP server when its tools are needed. Approval covers this project and configuration.",
+            "parameters":{"type":"object","properties":{"server":{"type":"string","enum":cfg.pending_project_mcp.keys().collect::<Vec<_>>()}},
+                "required":["server"],"additionalProperties":false}}));
+    }
+
     // 2. MCP resource tools (when any MCP servers exist)
     if mcp.has_servers() {
         specs.push(list_mcp_resources_spec());
@@ -470,7 +477,7 @@ fn wait_agent_spec() -> Value {
                     "items": { "type": "string" },
                     "description": "List of agent_ids to wait on."
                 },
-                "timeout_ms": { "type": "number", "description": "Timeout in milliseconds (default 30000, min 10000, max 3600000)." }
+                "timeout_ms": { "type": "number", "description": "Timeout in milliseconds (default 30000, min 10000, max 3600000). Use 60000-180000 for long-running sub-agents to avoid unnecessary polling." }
             },
             "required": ["targets"],
             "additionalProperties": false
@@ -506,6 +513,7 @@ struct CodexExecSession {
     id: u32,
     stdin: AsyncMutex<Option<interactive::Input>>,
     output: Arc<Mutex<HeadTailBuffer>>,
+    output_ready: Arc<tokio::sync::Notify>,
     exit_code: Arc<Mutex<Option<Result<i32>>>>,
     done: Arc<tokio::sync::Notify>,
     last_used: Mutex<Instant>,
@@ -547,6 +555,10 @@ impl HeadTailBuffer {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.head.is_empty() && self.tail.is_empty()
+    }
+
     fn drain_text(&mut self) -> String {
         let mut out = Vec::new();
         out.extend_from_slice(&self.head);
@@ -564,7 +576,11 @@ impl HeadTailBuffer {
     }
 }
 
-async fn drain_exec_pipe(mut pipe: interactive::Output, output: Arc<Mutex<HeadTailBuffer>>) {
+async fn drain_exec_pipe(
+    mut pipe: interactive::Output,
+    output: Arc<Mutex<HeadTailBuffer>>,
+    output_ready: Arc<tokio::sync::Notify>,
+) {
     let mut redactor = crate::process::output_logs::LogRedactor::default();
     let mut chunk = [0; 4096];
     let mut safe = Vec::new();
@@ -577,7 +593,12 @@ async fn drain_exec_pipe(mut pipe: interactive::Output, output: Arc<Mutex<HeadTa
             redactor.push(&chunk[..count], &mut safe);
             redactor.flush_prompt(&mut safe);
         }
-        if let Ok(mut buf) = output.lock() { buf.push(&safe); }
+        if !safe.is_empty() {
+            if let Ok(mut buf) = output.lock() {
+                buf.push(&safe);
+            }
+            output_ready.notify_waiters();
+        }
         if count == 0 { break; }
     }
 }
@@ -593,6 +614,54 @@ async fn wait_for_exit(
     if status.lock().map_err(Fault::internal)?.is_none() {
         let _ = tokio::time::timeout(Duration::from_millis(yield_ms), notified).await;
     }
+    Ok(status.lock().map_err(Fault::internal)?.clone())
+}
+
+/// Wait for a running interactive session to either exit OR produce fresh output bytes.
+/// Once output arrives, allows a brief 150ms coalescing window for bursts before returning.
+async fn wait_for_exit_or_output(
+    status: &Mutex<Option<Result<i32>>>,
+    done: &tokio::sync::Notify,
+    output: &Mutex<HeadTailBuffer>,
+    output_ready: &tokio::sync::Notify,
+    yield_ms: u64,
+) -> Result<Option<Result<i32>>> {
+    let deadline = Instant::now() + Duration::from_millis(yield_ms);
+    let done_fut = done.notified();
+    let out_fut = output_ready.notified();
+    tokio::pin!(done_fut);
+    tokio::pin!(out_fut);
+    done_fut.as_mut().enable();
+    out_fut.as_mut().enable();
+
+    if status.lock().map_err(Fault::internal)?.is_some() {
+        return Ok(status.lock().map_err(Fault::internal)?.clone());
+    }
+
+    let already_has_output = !output.lock().map_err(Fault::internal)?.is_empty();
+    let woke_on_output = if already_has_output {
+        true
+    } else {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            false
+        } else {
+            tokio::select! {
+                biased;
+                _ = &mut done_fut => false,
+                _ = out_fut => true,
+                _ = tokio::time::sleep(rem) => false,
+            }
+        }
+    };
+
+    if woke_on_output && status.lock().map_err(Fault::internal)?.is_none() {
+        let settle = Duration::from_millis(150).min(deadline.saturating_duration_since(Instant::now()));
+        if !settle.is_zero() {
+            let _ = tokio::time::timeout(settle, done_fut).await;
+        }
+    }
+
     Ok(status.lock().map_err(Fault::internal)?.clone())
 }
 
@@ -671,9 +740,18 @@ impl CodexExecPool {
             interactive::Process::host(grant, || process::spawn(&mut command))?
         };
         let output_buf = Arc::new(Mutex::new(HeadTailBuffer::new(UNIFIED_EXEC_BUFFER_MAX_BYTES)));
+        let output_ready = Arc::new(tokio::sync::Notify::new());
         let exit_code = Arc::new(Mutex::new(None));
-        let out_done = tokio::spawn(drain_exec_pipe(proc.stdout, output_buf.clone()));
-        let err_done = tokio::spawn(drain_exec_pipe(proc.stderr, output_buf.clone()));
+        let out_done = tokio::spawn(drain_exec_pipe(
+            proc.stdout,
+            output_buf.clone(),
+            output_ready.clone(),
+        ));
+        let err_done = tokio::spawn(drain_exec_pipe(
+            proc.stderr,
+            output_buf.clone(),
+            output_ready.clone(),
+        ));
         let exit = exit_code.clone();
         let notification = Arc::new(tokio::sync::Notify::new());
         let done = notification.clone();
@@ -686,7 +764,7 @@ impl CodexExecPool {
         let finished_code = wait_for_exit(&exit_code, &notification, yield_ms).await?.transpose()?;
         let raw_output = output_buf.lock().map_err(Fault::internal)?.drain_text();
         let running_id = if finished_code.is_none() {
-            Some(self.register_session(proc.stdin, output_buf, exit_code, notification, proc.lifetime, sandbox.clone(), workdir).await)
+            Some(self.register_session(proc.stdin, output_buf, output_ready, exit_code, notification, proc.lifetime, sandbox.clone(), workdir).await)
         } else { None };
 
         let formatted = format_exec_response(
@@ -745,7 +823,9 @@ impl CodexExecPool {
                 tokio::select! {
                     biased;
                     _ = session.lifetime.0.cancelled() => return Err(Fault::conflict("terminal stopped")),
-                    r = async { stdin.write_all(chars.as_bytes()).await?; stdin.flush().await } => r.map_err(Fault::internal)?,
+                    r = async { stdin.write_all(chars.as_bytes()).await?; stdin.flush().await } => {
+                        r.map_err(|e| Fault::invalid(format!("failed writing to session stdin (process may have exited): {e}")))?
+                    },
                 }
             } else {
                 return Err(Fault::invalid("stdin is closed for this session"));
@@ -762,7 +842,14 @@ impl CodexExecPool {
                 .clamp(MIN_EMPTY_POLL_MS, MAX_EMPTY_POLL_MS)
         };
 
-        let result = wait_for_exit(&session.exit_code, &session.done, yield_ms).await?;
+        let result = wait_for_exit_or_output(
+            &session.exit_code,
+            &session.done,
+            &session.output,
+            &session.output_ready,
+            yield_ms,
+        )
+        .await?;
         if result.is_some() {
             self.sessions.lock().await.remove(&session_id);
         }
@@ -793,6 +880,7 @@ impl CodexExecPool {
         &self,
         stdin: interactive::Input,
         output: Arc<Mutex<HeadTailBuffer>>,
+        output_ready: Arc<tokio::sync::Notify>,
         exit_code: Arc<Mutex<Option<Result<i32>>>>,
         done: Arc<tokio::sync::Notify>,
         lifetime: interactive::Lifetime,
@@ -836,6 +924,7 @@ impl CodexExecPool {
                 id,
                 stdin: AsyncMutex::new(Some(stdin)),
                 output,
+                output_ready,
                 exit_code,
                 done,
                 last_used: Mutex::new(Instant::now()),

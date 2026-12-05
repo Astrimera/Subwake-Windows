@@ -8,6 +8,8 @@ mod interactive;
 mod unix;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{current_user_sid, sid_string};
 pub(crate) use interactive::{InteractiveChild, spawn_interactive};
 
 fn input_file(bytes: &[u8]) -> Result<std::fs::File> {

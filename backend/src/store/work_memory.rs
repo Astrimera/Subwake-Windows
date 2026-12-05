@@ -407,7 +407,7 @@ impl Store {
         let skill_key = format!("{key}:{}", draft.name);
         let source_run = draft.run_id;
         let header =
-            serde_yaml::to_string(&json!({"name":draft.name,"description":draft.description}))
+            serde_saphyr::to_string(&json!({"name":draft.name,"description":draft.description}))
                 .map_err(Fault::internal)?;
         let contents = format!(
             "---\n{}---\n\n{}\n\nSource Subwake run: {}\n",

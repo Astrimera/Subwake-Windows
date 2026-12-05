@@ -74,6 +74,14 @@ impl Store {
             .fetch_one(&self.pool).await?)
     }
 
+    pub async fn codex_context_revision(&self) -> Result<i64> {
+        Ok(sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM events WHERE kind IN
+            ('extensions.changed','extensions.authenticated','extensions.disconnected',
+             'roles.changed','permissions.changed','execpolicy.changed',
+             'model.created','model.updated','model.deleted','project.created','project.updated')")
+            .fetch_one(&self.pool).await?)
+    }
+
     pub async fn extensions(&self) -> Result<Value> {
         let skills: Vec<Skill> = all(self, "skills").await?;
         let servers: Vec<McpEntry> = all(self, "mcp_servers").await?;
@@ -231,6 +239,12 @@ impl Store {
             super::snapshot::retire(self, plugin.snapshot.as_deref()).await;
         }
         Ok(())
+    }
+
+    pub async fn installed_catalog(&self) -> Result<Catalog> {
+        let skills: Vec<Skill> = all(self, "skills").await?;
+        let servers: Vec<McpEntry> = all(self, "mcp_servers").await?;
+        Ok(Catalog { skills, servers })
     }
 
     pub async fn catalog(&self, settings: &ChatSettings) -> Result<Catalog> {

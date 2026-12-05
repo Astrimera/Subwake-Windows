@@ -199,6 +199,7 @@ impl Store {
         } else {
             None
         };
+        let stored_usage = compact_usage_for_storage(&usage);
         if let Some(summary) = silent_note {
             sqlx::query(
                 "UPDATE runs SET steps=steps+1,answer_ready=1,silent=1,updated_at=? WHERE id=?",
@@ -226,7 +227,7 @@ impl Store {
                 run,
                 "model.completed",
                 json!({"message_seq": Value::Null, "silent": true, "step": run.steps + 1,
-                "model_id": run.model_id, "effort": run.effort, "usage": usage}),
+                "model_id": run.model_id, "effort": run.effort, "usage": stored_usage}),
             )
             .await?;
             return self.commit(tx).await;
@@ -253,7 +254,7 @@ impl Store {
             run,
             "model.completed",
             json!({"message_seq":seq,"step":run.steps+1,
-            "model_id":run.model_id,"effort":run.effort,"usage":usage}),
+            "model_id":run.model_id,"effort":run.effort,"usage":stored_usage}),
         )
         .await?;
         self.commit(tx).await
@@ -341,5 +342,82 @@ impl Store {
             super::task_review::settle_task(&mut tx, &run, "failed").await?;
         }
         self.commit(tx).await
+    }
+}
+
+/// Strip oversized vendor metadata (such as ChatGPT backend's 40+ KiB `usage.attribution`)
+/// before persisting `model.completed` events to SQLite, preserving all token counters.
+pub(crate) fn compact_usage_for_storage(usage: &Value) -> Value {
+    const CORE_KEYS: &[&str] = &[
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "input_tokens_details",
+        "output_tokens_details",
+        "prompt_tokens_details",
+        "completion_tokens_details",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+        "cached_tokens",
+        "reasoning_tokens",
+    ];
+    let Some(map) = usage.as_object() else {
+        return usage.clone();
+    };
+    let mut out = serde_json::Map::new();
+    for (k, v) in map {
+        if k == "attribution" {
+            continue;
+        }
+        let cleaned = if let Some(sub) = v.as_object() {
+            if sub.contains_key("attribution") {
+                compact_usage_for_storage(v)
+            } else {
+                v.clone()
+            }
+        } else {
+            v.clone()
+        };
+        if !CORE_KEYS.contains(&k.as_str())
+            && matches!(cleaned, Value::Object(_) | Value::Array(_))
+            && serde_json::to_string(&cleaned).map_or(0, |s| s.len()) > 4096
+        {
+            continue;
+        }
+        out.insert(k.clone(), cleaned);
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::compact_usage_for_storage;
+    use serde_json::json;
+
+    #[test]
+    fn strips_usage_attribution_and_oversized_blobs_while_preserving_token_counts() {
+        let huge_attr = "x".repeat(50_000);
+        let huge_vendor = json!({"blob": "y".repeat(6_000)});
+        let usage = json!({
+            "input_tokens": 120_000,
+            "output_tokens": 1_500,
+            "total_tokens": 121_500,
+            "input_tokens_details": {"cached_tokens": 115_000},
+            "output_tokens_details": {"reasoning_tokens": 900},
+            "attribution": {"ranges": huge_attr},
+            "vendor_debug_dump": huge_vendor,
+            "small_extra": {"ok": true}
+        });
+        let compacted = compact_usage_for_storage(&usage);
+        assert!(compacted.get("attribution").is_none());
+        assert!(compacted.get("vendor_debug_dump").is_none());
+        assert_eq!(compacted["input_tokens"], 120_000);
+        assert_eq!(compacted["output_tokens"], 1_500);
+        assert_eq!(compacted["input_tokens_details"]["cached_tokens"], 115_000);
+        assert_eq!(compacted["output_tokens_details"]["reasoning_tokens"], 900);
+        assert_eq!(compacted["small_extra"]["ok"], true);
+        assert!(serde_json::to_string(&compacted).unwrap().len() < 512);
     }
 }

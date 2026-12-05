@@ -20,6 +20,7 @@ impl Service {
             return self.codex_turn(claimed, preempt).await;
         }
         let id = claimed.id;
+        let run_arch = self.store.agent_architecture().await?.architecture;
         let mut previous = self.suspended_tools.lock().await.remove(&id);
         let mut doom_loop = super::context::world_state::DoomLoopGuard::default();
         let mut stop_hook_blocks = 0usize;
@@ -124,7 +125,7 @@ impl Service {
                     tokio::select! {
                         biased;
                         _ = notified => true,
-                        res = self.model(&selected, &chat, &state.tools) => {
+                        res = self.model(&selected, &chat, &state.tools, run_arch) => {
                             res?;
                             false
                         }
@@ -143,7 +144,13 @@ impl Service {
         }
     }
 
-    async fn model(&self, run: &Run, chat: &Chat, tools: &Tools) -> Result<()> {
+    async fn model(
+        &self,
+        run: &Run,
+        chat: &Chat,
+        tools: &Tools,
+        run_arch: crate::store::agent_architecture::AgentArchitecture,
+    ) -> Result<()> {
         let mut selected = self
             .store
             .resolve_model(&self.client, &run.model_id)
@@ -385,7 +392,7 @@ impl Service {
         let budget = window
             .saturating_sub(instructions.len() + definitions + window / 5 + 320)
             .max(2048);
-        let mut history = self.history(chat, budget, &selected).await?;
+        let mut history = self.history(chat, budget, &selected, run_arch).await?;
         let history_bytes: usize = history
             .iter()
             .map(super::context::groups::item_content_bytes)

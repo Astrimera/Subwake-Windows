@@ -12,7 +12,7 @@
     "test": "node --test tests"
   },
   "dependencies": {
-    "dompurify": "3.4.17",
+    "dompurify": "3.5.1",
     "marked": "17.0.6",
     "react": "18.3.1",
     "react-dom": "18.3.1"
@@ -23,6 +23,6 @@
     "@types/react-dom": "^18.3.7",
     "electron": "45.2.1",
     "typescript": "5.9.3",
-    "vite": "6.4.3"
+    "vite": "6.4.6"
   }
 }

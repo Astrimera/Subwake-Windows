@@ -8,6 +8,7 @@ import { describe, it } from "@jest/globals";
 
 import { codexExecPath } from "./testCodex";
 
+const python = process.env.PYTHON ?? (process.platform === "win32" ? "python" : "python3");
 const conformanceTimeoutMs = 300_000;
 const reviewerRegressionTimeoutMs = 180_000;
 
@@ -54,7 +55,7 @@ describe("MCP client conformance", () => {
       const reportDirectory = process.env.RUNNER_TEMP ?? os.tmpdir();
       const reportPath = path.join(reportDirectory, `codex-mcp-conformance-${process.pid}.json`);
       const result = spawnSync(
-        "python3",
+        python,
         [
           path.join(directory, "run_codex_compliance.py"),
           codexBinary,
@@ -72,6 +73,7 @@ describe("MCP client conformance", () => {
         ],
         {
           encoding: "utf8",
+          env: { ...process.env, PYTHONUTF8: "1" },
           maxBuffer: 16 * 1024 * 1024,
           timeout: conformanceTimeoutMs - 10_000,
         },
@@ -115,7 +117,7 @@ describe("MCP client conformance", () => {
       const reportDirectory = process.env.RUNNER_TEMP ?? os.tmpdir();
       const reportPath = path.join(reportDirectory, `codex-mcp-review-${process.pid}.json`);
       const result = spawnSync(
-        "python3",
+        python,
         [
           reviewer,
           codexBinary,
@@ -128,6 +130,7 @@ describe("MCP client conformance", () => {
         ],
         {
           encoding: "utf8",
+          env: { ...process.env, PYTHONUTF8: "1" },
           maxBuffer: 16 * 1024 * 1024,
           timeout: reviewerRegressionTimeoutMs - 10_000,
         },

@@ -11,7 +11,6 @@ use std::time::Duration;
 pub(crate) struct OneBotClient {
     pub(crate) native: super::native::NativeClient,
     local: reqwest::Client,
-    media: reqwest::Client,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -35,12 +34,7 @@ impl OneBotClient {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .map_err(Fault::internal)?;
-        let media = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .connect_timeout(Duration::from_secs(8))
-            .build()
-            .map_err(Fault::internal)?;
-        Ok(Self { local, media, native: Default::default() })
+        Ok(Self { local, native: Default::default() })
     }
 
     pub(crate) async fn call_action(
@@ -315,16 +309,22 @@ impl OneBotClient {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(Fault::invalid("仅允许从 http/https 下载 QQ 附件"));
         }
-        let client = if matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "::1")) {
-            &self.local
-        } else {
-            &self.media
+        let mut target = url;
+        let mut redirects = 0;
+        let resp = loop {
+            let (client, addresses) = crate::tools::web::public_destination(&target).await?;
+            let resp = client.get(target.clone()).send().await
+                .map_err(|e| Fault::upstream(format!("QQ attachment download failed: {}", e.without_url())))?;
+            if !resp.remote_addr().is_some_and(|peer| addresses.contains(&peer)) {
+                return Err(Fault::invalid("QQ attachment destination changed"));
+            }
+            if !resp.status().is_redirection() { break resp; }
+            if redirects == 3 { return Err(Fault::invalid("too many QQ attachment redirects")); }
+            let location = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok())
+                .ok_or_else(|| Fault::invalid("invalid attachment redirect"))?;
+            target = target.join(location).map_err(|_| Fault::invalid("invalid attachment redirect"))?;
+            redirects += 1;
         };
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| Fault::upstream(format!("下载 QQ 附件失败: {e}")))?;
         if !resp.status().is_success() {
             return Err(Fault::upstream(format!(
                 "下载 QQ 附件返回 HTTP {}",

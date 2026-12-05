@@ -6,8 +6,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use tokio::{
-    io::{AsyncBufRead, BufReader},
-    process::ChildStdout,
+    io::{AsyncBufRead, AsyncRead, BufReader},
     sync::mpsc,
 };
 
@@ -83,9 +82,9 @@ mod tests {
 }
 
 impl NativeClient {
-    pub(super) fn spawn_reader(
+    pub(super) fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
         &self,
-        output: ChildStdout,
+        output: R,
         service: Weak<Service>,
         generation: u64,
     ) {

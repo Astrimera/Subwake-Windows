@@ -1021,7 +1021,7 @@ export const enUS: DeepString<I18nSchema> = {
       subtitle: "Saved settings apply to all native Subwake chats starting with their next model request.",
       mode: "Agent & context architecture",
       codex: "Codex Native Mode (100% Codex Parity)",
-      codexHint: "Full native re-implementation of the OpenAI Codex agent runtime: Codex prompts & WorldState diff context, Remote V2 / Local compaction, freeform Lark apply_patch, Unified Exec terminals, Codex config.toml MCP (namespaced tools, resource tools, BM25 tool_search), and progressive-disclosure Skills ($skill mentions).",
+      codexHint: "Full native re-implementation of the OpenAI Codex agent runtime localized to Subwake: Codex prompts & WorldState diff context, Remote V2 / Local compaction, freeform Lark apply_patch, Unified Exec terminals, Subwake MCP extensions & .subwake/config.toml (namespaced tools, resource tools, BM25 tool_search), and progressive-disclosure Skills ($skill mentions).",
       ledger: "Ledger compiler (staged, cache-preserving)",
       ledgerHint: "Compiles context in stages: digests large tool outputs (keeping head, tail, and error lines), batch-masks older tool results with recall handles, and folds older history into a sectioned ledger in the background without blocking turns.",
       checkpoint: "Checkpoint compaction",

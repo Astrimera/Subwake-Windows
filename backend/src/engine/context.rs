@@ -22,10 +22,21 @@ impl Service {
         chat: &Chat,
         budget: usize,
         selected: &RegistryReply,
+        fallback_arch: AgentArchitecture,
     ) -> Result<Vec<Item>> {
         loop {
             let settings = self.store.agent_architecture().await?;
-            let history = match settings.architecture {
+            let effective = match settings.architecture {
+                // `Service::turn` only runs Subwake native loops; if global architecture
+                // was switched to `codex` mid-run (or chat pinned `agent_mode = "subwake"`),
+                // keep the run's non-Codex architecture (or cache-friendly `Ledger`).
+                AgentArchitecture::Codex => match fallback_arch {
+                    AgentArchitecture::Codex => AgentArchitecture::Ledger,
+                    other => other,
+                },
+                other => other,
+            };
+            let history = match effective {
                 AgentArchitecture::Checkpoint => {
                     self.checkpoint_history(chat, budget, selected, settings)
                         .await
@@ -33,12 +44,8 @@ impl Service {
                 AgentArchitecture::RollingHistory => {
                     self.rolling_history(chat, budget, selected).await
                 }
-                AgentArchitecture::Ledger => {
+                AgentArchitecture::Ledger | AgentArchitecture::Codex => {
                     self.ledger_history(chat, budget, selected, settings).await
-                }
-                AgentArchitecture::Codex => {
-                    self.checkpoint_history(chat, budget, selected, settings)
-                        .await
                 }
             };
             // A settings save can race with the auxiliary model request.

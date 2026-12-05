@@ -3,6 +3,7 @@ mod events;
 mod prepare;
 mod protocol;
 mod reader;
+mod worker;
 
 use crate::engine::Service;
 use crate::error::{Fault, Result};
@@ -116,20 +117,10 @@ impl NativeClient {
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        command.creation_flags(0x0800_0000);
-        let mut child = command.spawn().map_err(Fault::internal)?;
-        let input = child
-            .stdin
-            .take()
-            .ok_or_else(|| Fault::internal("QQ 输入管道不可用"))?;
-        let output = child
-            .stdout
-            .take()
-            .ok_or_else(|| Fault::internal("QQ 输出管道不可用"))?;
+        let (child, input, output) = worker::spawn(&mut command).await?;
         let generation = self.inner.generation.load(Ordering::SeqCst);
         {
             let mut state = self.inner.state.lock().await;

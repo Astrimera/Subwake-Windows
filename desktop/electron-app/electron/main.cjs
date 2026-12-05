@@ -64,6 +64,7 @@ const {
 } = require("./localPathSafety.cjs");
 const { AutomationsManager } = require("./automationsManager.cjs");
 const { AccountsManager } = require("./accountsManager.cjs");
+const { APP_ID, APP_NAME, configureInstalledWindow } = require("./windowsAppIdentity.cjs");
 
 const DEV_ORIGIN = "http://127.0.0.1:5178";
 const DIST_DIR = path.resolve(__dirname, "..", "dist");
@@ -2890,6 +2891,7 @@ async function handlePickSingleFile(options) {
 
 function createMainWindow() {
   const initialState = loadWindowState(app, screen);
+  const iconPath = resolveAppIcon();
 
   mainWindow = new BrowserWindow({
     x: initialState.x,
@@ -2902,7 +2904,7 @@ function createMainWindow() {
     titleBarStyle: "hidden",
     backgroundColor: "#0b0c10",
     show: false,
-    icon: resolveAppIcon(),
+    icon: iconPath,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -2915,6 +2917,15 @@ function createMainWindow() {
     },
   });
 
+  if (process.platform === "win32") {
+    configureInstalledWindow(mainWindow, {
+      shell,
+      appData: app.getPath("appData"),
+      desktop: app.getPath("desktop"),
+      execPath: process.execPath,
+      iconPath,
+    });
+  }
   trackWindowState(mainWindow, app, initialState);
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -3098,8 +3109,8 @@ function createMainWindow() {
   }
 }
 
-app.setAppUserModelId("Subwake.Desktop");
-app.setName("Subwake");
+app.setAppUserModelId(APP_ID);
+app.setName(APP_NAME);
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {

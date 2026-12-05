@@ -18,11 +18,13 @@
 CodeY HTTP / qq_bridge 工具
   -> Rust：账号、白名单、发送根目录、冻结文件、收发队列
   -> Rust NativeClient：独立进程、请求关联、超时、状态
-  -> 私有 stdio：有界 JSON 消息
+  -> 私有 stdin 发送请求，通过独立 Windows 命名管道接收有界 JSON 响应和事件
   -> 普通 Node.js + CodeY N-API 兼容 DLL
   -> QQ 官方原生 wrapper.node 和必要媒体 DLL
   -> 正常 QQ 登录与消息服务
 ```
+
+QQ SDK 的标准输出可能包含诊断文本。后端通过独立管道读取协议消息，并核对连接进程是本次启动的 Node 进程。等待管道连接期间保留请求输入句柄。
 
 运行时不启动官方 QQ.exe，不启动 Electron 窗口，不调用 NapCat，不使用截图、OCR、键鼠或 UI Automation。普通 Node 路径和官方 QQ 客户端同时运行时已经实测接收消息。最初关闭官方 QQ 的测试结束后，QQ 已重新打开。
 
@@ -39,6 +41,7 @@ CodeY HTTP / qq_bridge 工具
 | `qq_bridge/native/prepare.rs` | 校验组件、检查 Node 导出、创建私有运行目录 |
 | `qq_bridge/native/dependencies.json` | 经过核对的 11 个原生依赖及 SHA-256 |
 | `qq_bridge/native/mod.rs` | 子进程所有权、异步请求关联、取消后清理、进程退出检测 |
+| `qq_bridge/native/worker.rs` | 命名管道连接、进程身份校验和启动超时 |
 | `qq_bridge/native/protocol.rs` | 限制 IPC 单条消息大小并拒绝截断消息 |
 | `qq_bridge/native/reader.rs` | 持续读取回执，将状态和收件处理放到有界顺序队列，避免配置或数据库锁阻塞发送回执 |
 | `qq_bridge/native/actions.rs` | 将现有桥接动作交给原生接口，重新检查当前权限 |

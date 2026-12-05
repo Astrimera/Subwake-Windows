@@ -2186,10 +2186,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 2
-        if os.access(conformance_cli, os.X_OK):
+        node = shutil.which("node")
+        if conformance_cli.suffix.lower() in {".js", ".mjs"} and node:
+            conformance_command = [node, str(conformance_cli)]
+        elif os.access(conformance_cli, os.X_OK):
             conformance_command = [str(conformance_cli)]
-        elif conformance_cli.suffix in {".js", ".mjs"} and shutil.which("node"):
-            conformance_command = [str(shutil.which("node")), str(conformance_cli)]
         else:
             print(
                 "error: --conformance-cli must be executable (or a JavaScript "

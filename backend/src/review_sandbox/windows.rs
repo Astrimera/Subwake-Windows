@@ -2,6 +2,7 @@
 //! project snapshot. Only the per-check scratch directory is granted write access.
 mod changes;
 mod launch;
+pub(crate) use launch::{owner_sid as current_user_sid, sid_text as sid_string};
 mod stage;
 use crate::error::{Fault, Result};
 use crate::files::{Directory, workspace};

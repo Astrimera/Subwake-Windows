@@ -68,12 +68,23 @@ impl Fault {
         self.retry_after_ms
     }
     pub fn internal(error: impl fmt::Display) -> Self {
-        tracing::error!(%error, "Subwake operation failed");
-        Self::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "Subwake operation failed",
-        )
+        let raw = error.to_string();
+        let clean = crate::store::secret_history::scrub_inline_secrets(&raw).unwrap_or(raw);
+        tracing::error!(error = %clean, "Subwake operation failed");
+        let summary: String = clean
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(240)
+            .collect();
+        let message = if summary.is_empty() {
+            "Subwake operation failed".to_owned()
+        } else {
+            format!("Subwake internal error: {summary}")
+        };
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", message)
     }
 }
 

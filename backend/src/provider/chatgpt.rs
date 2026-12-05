@@ -1475,10 +1475,9 @@ impl Store {
         target_row_id: Option<&str>,
         rejected: Option<&ChatgptAccess>,
     ) -> Result<ChatgptAccess> {
-        let lock_key = target_row_id
-            .map(|rid| format!("chatgpt:{rid}"))
-            .unwrap_or_else(|| "chatgpt".to_owned());
-        let lock = self.oauth_lock(&lock_key).await;
+        // Always serialize ChatGPT token reads/refreshes under a single lock so
+        // `target_row_id = None` and `Some(active_id)` cannot race on refresh-token rotation.
+        let lock = self.oauth_lock("chatgpt").await;
         let _serial = lock.lock().await;
 
         let loaded = match target_row_id {

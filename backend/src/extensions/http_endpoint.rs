@@ -7,7 +7,7 @@ use std::time::Duration;
 #[cfg(test)]
 mod tests;
 
-fn loopback_http(url: &Url) -> bool {
+pub(crate) fn loopback_http(url: &Url) -> bool {
     url.scheme() == "http"
         && url.host_str().is_some_and(|host| {
             host == "localhost"
@@ -16,6 +16,16 @@ fn loopback_http(url: &Url) -> bool {
                     .parse::<IpAddr>()
                     .is_ok_and(|address| address.is_loopback())
         })
+}
+
+pub(crate) fn direct_builder() -> reqwest::ClientBuilder {
+    Client::builder().no_proxy().resolve_to_addrs(
+        "localhost",
+        &[
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+        ],
+    )
 }
 
 pub(crate) fn permits_credentials(url: &Url) -> bool {
@@ -30,15 +40,7 @@ pub(crate) fn client<'a>(default: &'a Client, url: &Url) -> Result<&'a Client> {
     static DIRECT: OnceLock<reqwest::Result<Client>> = OnceLock::new();
     DIRECT
         .get_or_init(|| {
-            Client::builder()
-                .no_proxy()
-                .resolve_to_addrs(
-                    "localhost",
-                    &[
-                        SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                        SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
-                    ],
-                )
+            direct_builder()
                 .connect_timeout(Duration::from_secs(12))
                 .read_timeout(Duration::from_secs(90))
                 .redirect(reqwest::redirect::Policy::none())

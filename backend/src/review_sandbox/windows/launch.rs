@@ -83,7 +83,7 @@ impl Sid {
     }
 }
 
-fn sid_text(sid: PSID) -> Result<String> {
+pub(crate) fn sid_text(sid: PSID) -> Result<String> {
     let mut s = null_mut();
     if unsafe { ConvertSidToStringSidW(sid, &mut s) } == 0 {
         return Err(win_error("SID"));
@@ -103,7 +103,7 @@ fn sid_text(sid: PSID) -> Result<String> {
     Ok(out)
 }
 
-pub(super) fn owner_sid() -> Result<String> {
+pub(crate) fn owner_sid() -> Result<String> {
     let mut token = null_mut();
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(win_error("owner token"));

@@ -170,7 +170,7 @@ fn frontmatter(raw: &str) -> Result<(Value, String)> {
     let mut header = String::new();
     while let Some(line) = lines.next() {
         if line.trim_end() == "---" {
-            let value = serde_yaml::from_str(&header)
+            let value = serde_saphyr::from_str(&header)
                 .map_err(|_| Fault::invalid("invalid Claude agent YAML header"))?;
             return Ok((value, lines.collect()));
         }

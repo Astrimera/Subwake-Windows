@@ -32,6 +32,7 @@ internal static class SubwakeUpdate
                 throw new InvalidOperationException(SubwakeI18n.T("UpdVersionMismatch"));
 
             root = Path.GetFullPath(options.InstallDir);
+            SubwakeStorage.PrepareRoot(root, false);
             ready = Path.GetFullPath(options.UpdateReadyPath);
             cancel = ready + ".cancel";
             string configPath = Path.Combine(root, ConfigFile);
@@ -44,6 +45,7 @@ internal static class SubwakeUpdate
             }
             if (!Equals(Value(config, "app"), SubwakeSetupProgram.AppName) || !File.Exists(Path.Combine(root, "Subwake.exe")))
                 throw new InvalidOperationException(SubwakeI18n.T("UpdUnknownInstall"));
+            SubwakeStorage.CheckPath(Path.Combine(root, ".subwake-update.lock"));
             updateLock = new FileStream(Path.Combine(root, ".subwake-update.lock"),
                 FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
             string desktopExe = Path.Combine(root, "app", "SubwakeApp.exe");
@@ -54,6 +56,7 @@ internal static class SubwakeUpdate
 
                 ProtectData(root, options.DataDir);
                 ProtectData(root, Value(config, "data_dir") as string);
+                SubwakeStorage.PrepareRoot(Value(config, "data_dir") as string, true);
                 stage = Path.Combine(root, ".subwake-update-" + Guid.NewGuid().ToString("N"));
                 string incoming = Path.Combine(stage, "incoming");
                 string backup = Path.Combine(stage, "previous");

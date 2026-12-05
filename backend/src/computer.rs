@@ -192,16 +192,16 @@ impl ComputerUse {
         Err(Fault::invalid("Computer Use Ultra requires Windows"))
     }
 
-    pub(crate) async fn set_paused(&self, _: bool) -> Value {
-        json!({"ok": false, "available": false})
+    pub(crate) async fn set_paused(&self, _: bool) -> Result<()> {
+        Err(Fault::invalid("Computer Use Ultra requires Windows"))
     }
 
     pub(crate) async fn update_policy(
         &self,
         _: Option<bool>,
         _: Option<Vec<String>>,
-    ) -> Value {
-        json!({"ok": false, "available": false})
+    ) -> Result<()> {
+        Err(Fault::invalid("Computer Use Ultra requires Windows"))
     }
 
     pub(crate) async fn list_host_windows(&self) -> Result<Value> {

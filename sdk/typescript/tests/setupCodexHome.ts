@@ -23,6 +23,6 @@ afterEach(async () => {
   }
 
   if (codexHomeToDelete) {
-    await fs.rm(codexHomeToDelete, { recursive: true, force: true });
+    await fs.rm(codexHomeToDelete, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
   }
 });

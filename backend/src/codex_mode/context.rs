@@ -446,44 +446,58 @@ impl CodexContextState {
                     name,
                     output,
                 } => {
-                    // Check if stored tool output carries Codex raw wire item metadata.
-                    if let Some(wire_item) = output.get("__codex_wire_item") {
-                        let mut item = wire_item.clone();
-                        if let Some(lines) = output["hook_context"].as_array() {
-                            let context = lines.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
-                            if !context.is_empty() {
-                                match item.get_mut("output") {
-                                    Some(Value::String(text)) => { text.push_str("\nPostToolUse hook context:\n"); text.push_str(&context); }
-                                    Some(Value::Array(parts)) => parts.push(json!({"type":"input_text","text":format!("PostToolUse hook context:\n{context}")})),
-                                    _ => {}
-                                }
-                            }
-                        }
-                        self.push_item(item, policy);
+                    // Reconstruct Codex wire item from compact single-copy storage or legacy wire metadata.
+                    let mut item = if let Some(wire_item) = output.get("__codex_wire_item") {
+                        wire_item.clone()
+                    } else if let Some(wire_type) = output.get("__codex_wire_type").and_then(Value::as_str) {
+                        let out_val = output
+                            .get("output")
+                            .cloned()
+                            .unwrap_or_else(|| Value::String(String::new()));
+                        json!({
+                            "type": wire_type,
+                            "call_id": call_id,
+                            "output": out_val,
+                        })
                     } else if let Some(raw_text) = output.get("__codex_text").and_then(Value::as_str) {
                         let out_type = if name == "apply_patch" {
                             "custom_tool_call_output"
                         } else {
                             "function_call_output"
                         };
-                        self.push_item(
-                            json!({
-                                "type": out_type,
-                                "call_id": call_id,
-                                "output": raw_text,
-                            }),
-                            policy,
-                        );
+                        json!({
+                            "type": out_type,
+                            "call_id": call_id,
+                            "output": raw_text,
+                        })
                     } else {
-                        self.push_item(
-                            json!({
-                                "type": "function_call_output",
-                                "call_id": call_id,
-                                "output": output.to_string(),
-                            }),
-                            policy,
-                        );
+                        json!({
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": output.to_string(),
+                        })
+                    };
+                    if let Some(lines) = output["hook_context"].as_array() {
+                        let context = lines
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !context.is_empty() {
+                            match item.get_mut("output") {
+                                Some(Value::String(text)) => {
+                                    text.push_str("\nPostToolUse hook context:\n");
+                                    text.push_str(&context);
+                                }
+                                Some(Value::Array(parts)) => parts.push(json!({
+                                    "type": "input_text",
+                                    "text": format!("PostToolUse hook context:\n{context}"),
+                                })),
+                                _ => {}
+                            }
+                        }
                     }
+                    self.push_item(item, policy);
                 }
                 Item::Notice { text } => {
                     if text.starts_with("<codex_compaction_summary>") {

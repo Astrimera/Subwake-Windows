@@ -4,6 +4,10 @@ const assert = require("node:assert/strict");
 const os = require("node:os");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { spawn } = require("node:child_process");
+const { once } = require("node:events");
+const net = require("node:net");
+const readline = require("node:readline");
 const { Kernel } = require("../sdk.cjs");
 const { initializeSession } = require("../session.cjs");
 const { Transfers } = require("../transfers.cjs");
@@ -73,4 +77,50 @@ test("private messages use their actual chat type for SDK message identifiers", 
   const transfers = new Transfers({ listeners: [], resolveUin: async () => "u_test_peer",
     session: { getMsgService: () => service, getMSFService: () => ({ getServerTime: () => 1 }) } });
   assert.equal((await transfers.sendText({ uin: "123456789", text: "test" })).message_id, "1234567890123456789");
+});
+
+test("the native driver keeps SDK stdout out of the protocol", { timeout: 10000 }, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "subwake-qq-pipe-test-"));
+  const name = path.basename(root);
+  const endpoint = process.platform === "win32"
+    ? "\\\\.\\pipe\\Subwake.Qq.Test." + name
+    : path.join(root, "protocol.sock");
+  const server = net.createServer();
+  const accepted = once(server, "connection", { signal: t.signal });
+  let worker;
+  let output;
+  let closed;
+  t.after(async () => {
+    output?.destroy();
+    worker?.kill();
+    if (closed) await closed;
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+    const relative = path.relative(path.resolve(os.tmpdir()), path.resolve(root));
+    assert.ok(relative.startsWith("subwake-qq-pipe-test-") && !relative.includes(path.sep));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  server.listen(endpoint);
+  await once(server, "listening", { signal: t.signal });
+
+  const addon = path.join(root, "addon.cjs");
+  const noise = "QQ SDK: diagnostic output on standard output\n";
+  await fs.writeFile(addon, 'require("node:fs").writeSync(1, ' + JSON.stringify(noise) + ');');
+  worker = spawn(process.execPath, [path.join(__dirname, "../driver.cjs"), addon, root, endpoint], {
+    stdio: ["pipe", "pipe", "ignore"],
+    windowsHide: true,
+  });
+  closed = once(worker, "close");
+  const stdout = [];
+  worker.stdout.setEncoding("utf8");
+  worker.stdout.on("data", chunk => stdout.push(chunk));
+
+  [output] = await accepted;
+  const lines = readline.createInterface({ input: output, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  assert.equal(JSON.parse((await lines.next()).value).type, "ready");
+  worker.stdin.write(JSON.stringify({ id: 1, method: "status", params: {} }) + "\n");
+  const response = JSON.parse((await lines.next()).value);
+  assert.deepEqual(response, { type: "response", id: 1, ok: true, result: { phase: "idle", online: false } });
+  worker.stdin.end();
+  assert.deepEqual(await closed, [0, null]);
+  assert.equal(stdout.join(""), noise);
 });

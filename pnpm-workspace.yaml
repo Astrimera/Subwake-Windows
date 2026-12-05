@@ -7,7 +7,9 @@ ignoredBuiltDependencies:
   - esbuild
 
 minimumReleaseAge: 10080
-minimumReleaseAgeExclude: []
+# Patched Windows spawning behavior; scope the exception to the security release.
+minimumReleaseAgeExclude:
+  - cross-spawn@7.1.0
 
 blockExoticSubdeps: true
 strictDepBuilds: true

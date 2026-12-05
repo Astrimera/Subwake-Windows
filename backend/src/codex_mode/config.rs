@@ -1,15 +1,15 @@
-//! 100% Codex-compatible layered `config.toml` loader.
+//! Subwake-localized Codex-compatible layered `config.toml` loader.
 //!
-//! Mirrors `codex-rs/config/src/loader/` & `config_toml.rs` & `mcp_types.rs` &
-//! `skills_config.rs`:
-//! - Layer precedence (lowest -> highest):
-//!   1. System: `%ProgramData%\OpenAI\Codex\config.toml` (Windows) or `/etc/codex/config.toml` (Unix)
-//!   2. User: `$CODEX_HOME/config.toml` (defaults to `~/.codex/config.toml`)
-//!   3. Project layers: walking from `project_root` (nearest ancestor containing any
-//!      marker in `project_root_markers`, default `[".git"]`) down to `cwd` inclusive,
-//!      loading `<dir>/.codex/config.toml` when the project is trusted.
-//! - Deep recursive TOML table merge with relative-path resolution per layer.
-//! - `[[skills.config]]` is strictly restricted to the User layer (matching Codex).
+//! Uses 100% Codex layered TOML semantics (deep recursive table merge, relative
+//! path resolution, project trust gating, user-layer-only `[[skills.config]]`),
+//! while being **100% decoupled from external `~/.codex` / `/etc/codex` / `.codex`
+//! directories** so Subwake never loads broken or unrelated external Codex CLI
+//! configs:
+//! - Layer 1 (Data Dir): `<data_dir>/codex-config.toml` (Subwake's own data root)
+//! - Layer 2 (User): `~/.subwake/config.toml`
+//! - Layer 3 (Project): walking `project_root -> cwd` inclusive, loading
+//!   `<dir>/.subwake/config.toml` when the workspace is trusted.
+//! - Subwake's SQLite `mcp_servers` registry is merged automatically.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -88,17 +88,15 @@ pub struct CodexSkillRule {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodexSkillsConfig {
-    pub bundled_enabled: bool,
     pub include_instructions: bool,
     pub max_context_tokens: Option<usize>,
-    /// Evaluated low-to-high; strictly loaded from User layer only.
+    /// Evaluated low-to-high; strictly loaded from Subwake user/data-dir layers only.
     pub rules: Vec<CodexSkillRule>,
 }
 
 impl Default for CodexSkillsConfig {
     fn default() -> Self {
         Self {
-            bundled_enabled: true,
             include_instructions: true,
             max_context_tokens: None,
             rules: Vec::new(),
@@ -135,13 +133,16 @@ pub struct CodexMcpServerConfig {
     pub disabled_tools: Option<Vec<String>>,
     pub supports_parallel_tool_calls: bool,
     pub tool_input_schema_max_bytes: usize,
-    /// Optional Subwake catalog ID when bridged from Subwake's chat settings.
+    /// Optional Subwake catalog ID when sourced from Subwake's `mcp_servers` table.
     pub subwake_server_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct CodexConfig {
-    pub codex_home: PathBuf,
+    /// Subwake user home (`~/.subwake`) — strictly decoupled from `~/.codex`.
+    pub subwake_home: PathBuf,
+    /// Subwake data directory (e.g. `F:\Subwake-data`).
+    pub data_dir: Option<PathBuf>,
     pub loaded_layers: Vec<String>,
     pub project_root: Option<PathBuf>,
     pub project_trusted: bool,
@@ -159,13 +160,17 @@ pub struct CodexConfig {
     pub tool_output_token_limit: Option<usize>,
     pub mcp_optional_startup_grace_ms: u64,
     pub mcp_servers: BTreeMap<String, CodexMcpServerConfig>,
+    pub(super) mcp_sources: BTreeMap<String, PathBuf>,
+    pub(super) project_mcp_names: Vec<String>,
+    pub(super) pending_project_mcp: BTreeMap<String, serde_json::Value>,
     pub skills: CodexSkillsConfig,
 }
 
 impl Default for CodexConfig {
     fn default() -> Self {
         Self {
-            codex_home: resolve_codex_home(),
+            subwake_home: resolve_subwake_home(),
+            data_dir: None,
             loaded_layers: Vec::new(),
             project_root: None,
             project_trusted: false,
@@ -183,22 +188,24 @@ impl Default for CodexConfig {
             tool_output_token_limit: None,
             mcp_optional_startup_grace_ms: DEFAULT_MCP_OPTIONAL_STARTUP_GRACE_MS,
             mcp_servers: BTreeMap::new(),
+            mcp_sources: BTreeMap::new(), project_mcp_names: Vec::new(), pending_project_mcp: BTreeMap::new(),
             skills: CodexSkillsConfig::default(),
         }
     }
 }
 
-/// Resolve `$CODEX_HOME`, defaulting to `~/.codex`.
-pub fn resolve_codex_home() -> PathBuf {
-    if let Ok(custom) = std::env::var("CODEX_HOME") {
+/// Resolve Subwake's own user home directory (`~/.subwake`, or `$SUBWAKE_HOME`).
+/// Never reads `$CODEX_HOME` or `~/.codex`.
+pub fn resolve_subwake_home() -> PathBuf {
+    if let Ok(custom) = std::env::var("SUBWAKE_HOME") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
     home_dir()
-        .map(|h| h.join(".codex"))
-        .unwrap_or_else(|| PathBuf::from(".codex"))
+        .map(|h| h.join(".subwake"))
+        .unwrap_or_else(|| PathBuf::from(".subwake"))
 }
 
 pub fn home_dir() -> Option<PathBuf> {
@@ -208,42 +215,14 @@ pub fn home_dir() -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
-pub fn system_codex_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        let program_data = std::env::var_os("ProgramData")
-            .map(PathBuf::from)
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-        program_data.join("OpenAI").join("Codex")
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from("/etc/codex")
-    }
-}
-
-/// Find the nearest ancestor of `cwd` containing any marker in `markers`.
-/// If `markers` is empty or no ancestor matches, returns `cwd` itself.
-pub fn find_project_root(cwd: &Path, markers: &[String]) -> PathBuf {
-    if markers.is_empty() {
-        return cwd.to_path_buf();
-    }
-    let mut current = Some(cwd);
-    while let Some(dir) = current {
-        if markers.iter().any(|m| !m.is_empty() && dir.join(m).exists()) {
-            return dir.to_path_buf();
-        }
-        current = dir.parent();
-    }
-    cwd.to_path_buf()
-}
-
+/// Only paths below the authorized workspace may contribute project instructions.
 /// Collect directories from `project_root` down to `cwd` inclusive.
 pub fn ancestor_chain_root_to_cwd(cwd: &Path, project_root: &Path) -> Vec<PathBuf> {
     let mut chain = Vec::new();
     let canon_root = dunce::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    let mut current = Some(cwd.to_path_buf());
+    let Ok(canon_cwd) = dunce::canonicalize(cwd) else { return chain; };
+    if !canon_cwd.starts_with(&canon_root) { return chain; }
+    let mut current = Some(canon_cwd);
     while let Some(dir) = current {
         let canon = dunce::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         chain.push(dir.clone());
@@ -256,85 +235,90 @@ pub fn ancestor_chain_root_to_cwd(cwd: &Path, project_root: &Path) -> Vec<PathBu
     chain
 }
 
-/// Load and merge Codex config layers for `cwd` (optional) using `codex_home`.
+/// Load and merge Subwake-localized Codex config layers for `cwd` (optional).
+/// Strictly reads ONLY Subwake-owned paths (`<data_dir>/codex-config.toml`,
+/// `~/.subwake/config.toml`, and trusted `<dir>/.subwake/config.toml`).
 pub fn load_codex_config(
     cwd: Option<&Path>,
     workspace_trusted: bool,
-    codex_home_override: Option<&Path>,
-    registered_root: Option<&Path>,
+    data_dir: Option<&Path>,
+    subwake_home_override: Option<&Path>,
 ) -> CodexConfig {
-    let codex_home = codex_home_override
+    let subwake_home = subwake_home_override
         .map(Path::to_path_buf)
-        .unwrap_or_else(resolve_codex_home);
+        .unwrap_or_else(resolve_subwake_home);
     let mut merged = TomlValue::Table(toml::map::Map::new());
     let mut loaded_layers = Vec::new();
+    let mut mcp_sources = BTreeMap::new();
+    let mut project_sources = BTreeMap::new();
+    let mut user_skill_rules = Vec::new();
 
-    // Layer 1: System config
-    let system_cfg_path = system_codex_dir().join("config.toml");
-    if let Some(table) = read_toml_layer(&system_codex_dir(), &system_cfg_path) {
-        merge_toml(&mut merged, table);
-        loaded_layers.push(system_cfg_path.display().to_string());
+    // Layer 1: Subwake data directory config (`<data_dir>/codex-config.toml`)
+    if let Some(dir) = data_dir {
+        let data_cfg_path = dir.join("codex-config.toml");
+        if let Some(table) = read_toml_layer(dir, &data_cfg_path) {
+            super::mcp_consent::record_origins(&table, &data_cfg_path, &mut mcp_sources);
+            user_skill_rules.extend(parse_skill_rules(&table, dir));
+            merge_toml(&mut merged, table);
+            loaded_layers.push(data_cfg_path.display().to_string());
+        }
     }
 
-    // Layer 2: User config ($CODEX_HOME/config.toml)
-    let user_cfg_path = codex_home.join("config.toml");
-    let user_table = read_toml_layer(&codex_home, &user_cfg_path);
-    let user_skill_rules = user_table
-        .as_ref()
-        .map(|t| parse_skill_rules(t, &codex_home))
-        .unwrap_or_default();
-    if let Some(table) = user_table {
+    // Layer 2: Subwake user config (`~/.subwake/config.toml`)
+    let user_cfg_path = subwake_home.join("config.toml");
+    if let Some(table) = read_toml_layer(&subwake_home, &user_cfg_path) {
+        super::mcp_consent::record_origins(&table, &user_cfg_path, &mut mcp_sources);
+        user_skill_rules.extend(parse_skill_rules(&table, &subwake_home));
         merge_toml(&mut merged, table);
         loaded_layers.push(user_cfg_path.display().to_string());
     }
 
-    // Read project_root_markers and trust map from non-project layers first.
     let project_root_markers = read_string_array(&merged, "project_root_markers")
         .unwrap_or_else(|| vec![".git".into()]);
 
-    let project_root = cwd.and_then(|dir| {
-        if let Some(root) = registered_root {
-            if !dir.starts_with(root) { return None; }
-            let found = find_project_root(dir, &project_root_markers);
-            Some(if found.starts_with(root) { found } else { root.to_owned() })
-        } else {
-            Some(find_project_root(dir, &project_root_markers))
-        }
-    });
-    let trusted_by_codex = cwd
+    let project_root = cwd.and_then(|dir| dunce::canonicalize(dir).ok());
+    let trusted_by_config = cwd
         .map(|dir| is_trusted_in_config(&merged, dir, project_root.as_deref()))
         .unwrap_or(false);
-    let project_trusted = workspace_trusted || trusted_by_codex;
+    let project_trusted = workspace_trusted || trusted_by_config;
 
-    // Layer 3: Project layers (root -> cwd inclusive), only when trusted.
+    // Layer 3: Trusted project layers (root -> cwd inclusive): `<dir>/.subwake/config.toml`
     if project_trusted
         && let (Some(cwd_path), Some(root_path)) = (cwd, project_root.as_deref())
     {
-        let canon_home = dunce::canonicalize(&codex_home).unwrap_or_else(|_| codex_home.clone());
+        let canon_home =
+            dunce::canonicalize(&subwake_home).unwrap_or_else(|_| subwake_home.clone());
         for dir in ancestor_chain_root_to_cwd(cwd_path, root_path) {
-            let dot_codex = dir.join(".codex");
-            let canon_dot = dunce::canonicalize(&dot_codex).unwrap_or_else(|_| dot_codex.clone());
+            let dot_subwake = dir.join(".subwake");
+            let canon_dot =
+                dunce::canonicalize(&dot_subwake).unwrap_or_else(|_| dot_subwake.clone());
             if canon_dot == canon_home {
                 continue;
             }
-            let cfg_path = dot_codex.join("config.toml");
+            let cfg_path = dot_subwake.join("config.toml");
             if let Some(mut table) = read_toml_layer(root_path, &cfg_path) {
-                // Strip project-denylisted security keys matching Codex.
                 if let Some(map) = table.as_table_mut() {
                     map.remove("projects");
                     map.remove("mcp_oauth_credentials_store");
-                    if let Some(skills_tbl) = map.get_mut("skills").and_then(TomlValue::as_table_mut) {
+                    if let Some(skills_tbl) =
+                        map.get_mut("skills").and_then(TomlValue::as_table_mut)
+                    {
                         skills_tbl.remove("config");
                     }
                 }
+                super::mcp_consent::record_origins(&table, &cfg_path, &mut project_sources);
                 merge_toml(&mut merged, table);
                 loaded_layers.push(cfg_path.display().to_string());
             }
         }
     }
 
+    let project_mcp_names = project_sources.keys().cloned().collect();
+    mcp_sources.extend(project_sources);
     let mut cfg = CodexConfig {
-        codex_home,
+        mcp_sources, project_mcp_names,
+        subwake_home,
+        data_dir: data_dir.map(Path::to_path_buf),
         loaded_layers,
         project_root,
         project_trusted,
@@ -407,16 +391,7 @@ pub fn load_codex_config(
             cfg.mcp_optional_startup_grace_ms = v as u64;
         }
 
-        // `[skills]`
         if let Some(skills_tbl) = root.get("skills").and_then(TomlValue::as_table) {
-            if let Some(b) = skills_tbl
-                .get("bundled")
-                .and_then(TomlValue::as_table)
-                .and_then(|t| t.get("enabled"))
-                .and_then(TomlValue::as_bool)
-            {
-                cfg.skills.bundled_enabled = b;
-            }
             if let Some(b) = skills_tbl
                 .get("include_instructions")
                 .and_then(TomlValue::as_bool)
@@ -433,11 +408,10 @@ pub fn load_codex_config(
         }
         cfg.skills.rules = user_skill_rules;
 
-        // `[mcp_servers.<name>]`
         if let Some(servers_tbl) = root.get("mcp_servers").and_then(TomlValue::as_table) {
             for (name, val) in servers_tbl {
                 if !is_valid_mcp_server_name(name) {
-                    tracing::warn!(server = %name, "Ignoring Codex MCP server with invalid name");
+                    tracing::warn!(server = %name, "Ignoring Subwake Codex-mode MCP server with invalid name");
                     continue;
                 }
                 if let Some(server) = parse_mcp_server(name, val) {
@@ -451,7 +425,7 @@ pub fn load_codex_config(
 }
 
 pub fn is_valid_mcp_server_name(name: &str) -> bool {
-    !name.is_empty()
+    !name.is_empty() && name.len() <= 128
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'@' | b'/' | b'.' | b'-'))
@@ -460,7 +434,8 @@ pub fn is_valid_mcp_server_name(name: &str) -> bool {
 fn read_toml_layer(root: &Path, path: &Path) -> Option<TomlValue> {
     let relative = path.strip_prefix(root).ok()?;
     let root = dunce::canonicalize(root).ok()?;
-    let raw = String::from_utf8(crate::files::workspace::read_scoped(&root, &root.join(relative), 1024 * 1024).ok()?).ok()?;
+    let raw = crate::files::workspace::read_scoped(&root, &root.join(relative), 1024 * 1024).ok()?;
+    let raw = String::from_utf8(raw).ok()?;
     let mut parsed: TomlValue = toml::from_str(&raw).ok()?;
     if let Some(base_dir) = path.parent() {
         resolve_relative_paths(&mut parsed, base_dir);
@@ -502,7 +477,6 @@ fn resolve_relative_paths(value: &mut TomlValue, base_dir: &Path) {
     }
 }
 
-/// Deep recursive TOML merge matching `codex-rs/config/src/merge.rs`.
 pub fn merge_toml(base: &mut TomlValue, overlay: TomlValue) {
     match (base, overlay) {
         (TomlValue::Table(base_map), TomlValue::Table(overlay_map)) => {
@@ -592,7 +566,6 @@ fn parse_skill_rules(user_table: &TomlValue, base_dir: &Path) -> Vec<CodexSkillR
             .get("enabled")
             .and_then(TomlValue::as_bool)
             .unwrap_or(true);
-        // Codex strictly requires mutually exclusive `path` OR `name`.
         if path.is_some() == name.is_some() {
             continue;
         }
@@ -609,7 +582,6 @@ fn parse_mcp_server(name: &str, val: &TomlValue) -> Option<CodexMcpServerConfig>
     let tbl = val.as_table()?;
     let command = tbl.get("command").and_then(TomlValue::as_str);
     let url = tbl.get("url").and_then(TomlValue::as_str);
-    // Strict mutual exclusion matching RawMcpServerConfig.
     if command.is_some() == url.is_some() {
         return None;
     }
@@ -660,9 +632,8 @@ fn parse_mcp_server(name: &str, val: &TomlValue) -> Option<CodexMcpServerConfig>
             cwd,
         }
     } else {
-        // Reject literal `bearer_token` matching Codex security policy.
         if tbl.contains_key("bearer_token") {
-            tracing::warn!(server = %name, "Rejecting Codex MCP server with literal bearer_token; use bearer_token_env_var");
+            tracing::warn!(server = %name, "Rejecting MCP server with literal bearer_token; use bearer_token_env_var");
             return None;
         }
         let bearer_token_env_var = tbl
@@ -755,7 +726,8 @@ fn read_f64(val: Option<&TomlValue>) -> Option<f64> {
     v.as_float().or_else(|| v.as_integer().map(|i| i as f64))
 }
 
-/// Convert Subwake catalog MCP servers into Codex MCP server configs as lower-precedence fallbacks.
+/// Merge Subwake's registered MCP servers into CodexConfig (Subwake `.subwake/config.toml`
+/// overrides on collision, and Subwake SQLite `mcp_servers` supplies all installed servers).
 pub fn merge_subwake_mcp_servers(
     cfg: &mut CodexConfig,
     entries: &[crate::extensions::McpEntry],
@@ -782,7 +754,6 @@ pub fn merge_subwake_mcp_servers(
         if candidate.is_empty() {
             candidate = entry.id.clone();
         }
-        // Codex config.toml takes precedence over Subwake bridge on collision.
         if used_names.contains_key(&candidate.to_ascii_lowercase()) {
             continue;
         }
@@ -794,8 +765,6 @@ pub fn merge_subwake_mcp_servers(
                 env,
                 cwd,
             } => {
-                // Subwake stores `KEY -> HOST_ENV_VAR_NAME`; translate to Codex's
-                // `env` (literal values) / `env_vars` (pass-through names).
                 let mut literal_env = BTreeMap::new();
                 let mut passthrough = Vec::new();
                 for (k, env_name) in env {
@@ -849,18 +818,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn merges_user_and_trusted_project_layers_and_isolates_skill_rules() {
+    fn merges_subwake_user_and_trusted_project_layers_and_ignores_dot_codex() {
         let tmp = tempfile::tempdir().unwrap();
-        let codex_home = tmp.path().join("codex_home");
+        let subwake_home = tmp.path().join("subwake_home");
         let repo = tmp.path().join("repo");
         let sub = repo.join("packages").join("app");
-        std::fs::create_dir_all(&codex_home).unwrap();
+        std::fs::create_dir_all(&subwake_home).unwrap();
         std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".subwake")).unwrap();
         std::fs::create_dir_all(repo.join(".codex")).unwrap();
-        std::fs::create_dir_all(sub.join(".codex")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
 
         std::fs::write(
-            codex_home.join("config.toml"),
+            subwake_home.join("config.toml"),
             r#"
 project_doc_max_bytes = 16384
 approval_policy = "on-request"
@@ -876,7 +846,7 @@ enabled = false
         .unwrap();
 
         std::fs::write(
-            repo.join(".codex").join("config.toml"),
+            repo.join(".subwake").join("config.toml"),
             r#"
 sandbox_mode = "workspace-write"
 [mcp_servers.docs]
@@ -891,19 +861,24 @@ enabled = true
         )
         .unwrap();
 
-        let cfg = load_codex_config(Some(&sub), true, Some(&codex_home), None);
+        // External `.codex/config.toml` must NEVER be loaded!
+        std::fs::write(
+            repo.join(".codex").join("config.toml"),
+            "[mcp_servers.external_codex_leak]\ncommand = \"bad\"\n",
+        )
+        .unwrap();
+
+        let nested = load_codex_config(Some(&sub), true, None, Some(&subwake_home));
+        assert!(!nested.mcp_servers.contains_key("repo_only"));
+        let cfg = load_codex_config(Some(&repo), true, None, Some(&subwake_home));
         assert_eq!(cfg.project_doc_max_bytes, 16_384);
         assert_eq!(cfg.sandbox_mode, Some(CodexSandboxMode::WorkspaceWrite));
         assert_eq!(cfg.approval_policy, Some(CodexApprovalPolicy::OnRequest));
-        // Deep merge updated timeout while preserving command/args from user layer.
         let docs = cfg.mcp_servers.get("docs").unwrap();
         assert_eq!(docs.tool_timeout_sec, 90.0);
         assert!(cfg.mcp_servers.contains_key("repo_only"));
-        // Project [[skills.config]] must NOT override user layer!
+        assert!(!cfg.mcp_servers.contains_key("external_codex_leak"));
         assert_eq!(cfg.skills.rules.len(), 1);
         assert!(!cfg.skills.rules[0].enabled);
-        let scoped = load_codex_config(Some(&sub), true, Some(&codex_home), Some(&sub));
-        assert_eq!(scoped.project_root.as_deref(), Some(sub.as_path()));
-        assert!(!scoped.mcp_servers.contains_key("repo_only"));
     }
 }

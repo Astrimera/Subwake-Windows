@@ -161,7 +161,7 @@ async fn computer_session(
                 .await?,
         )),
         "pause" => {
-            s.computer.set_paused(true).await;
+            s.computer.set_paused(true).await?;
             Ok(Json(
                 s.computer
                     .perform(json!({"session": "background", "action": "status"}))
@@ -169,7 +169,7 @@ async fn computer_session(
             ))
         }
         "resume" => {
-            s.computer.set_paused(false).await;
+            s.computer.set_paused(false).await?;
             Ok(Json(
                 s.computer
                     .perform(json!({"session": "background", "action": "status"}))
@@ -179,7 +179,7 @@ async fn computer_session(
         "update_policy" => {
             s.computer
                 .update_policy(input.allow_foreground_fallback, input.allowed_window_ids)
-                .await;
+                .await?;
             Ok(Json(
                 s.computer
                     .perform(json!({"session": "background", "action": "status"}))

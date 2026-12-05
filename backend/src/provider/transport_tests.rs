@@ -125,10 +125,10 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
     let mut deltas = Vec::new();
     let result = tokio::time::timeout(
         Duration::from_secs(15),
-        generate(
-            &client,
+        super::execute_stream_request(
+            &client, None,
             &selected,
-            Prompt {
+            &Prompt {
                 effort: None,
                 service_tier: None,
                 cache_key: None,
@@ -137,11 +137,11 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
                 history: &[],
                 files: &HashMap::new(),
                 tools: &[],
-            },
+            }, json!({"stream":streaming}),
             |delta| {
                 deltas.push(delta);
                 ready(Ok(()))
-            },
+            }, |_| ready(Ok(())),
         ),
     )
     .await;

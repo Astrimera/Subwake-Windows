@@ -138,6 +138,12 @@ Copy-Item -Path $electronDist -Destination $stagedAppDir -Recurse -Force
 
 # Rename electron.exe -> SubwakeApp.exe and remove stock default_app.asar
 Rename-Item -Path (Join-Path $stagedAppDir 'electron.exe') -NewName 'SubwakeApp.exe'
+$iconEditor = Join-Path $buildWork 'ExecutableIcon.exe'
+$iconEditorSource = Join-Path $PSScriptRoot 'ExecutableIcon.cs'
+& $csc /nologo /target:exe /optimize+ "/out:$iconEditor" $iconEditorSource
+if ($LASTEXITCODE -ne 0) { throw 'Application icon editor compilation failed.' }
+& $iconEditor (Join-Path $stagedAppDir 'SubwakeApp.exe') $iconPath
+if ($LASTEXITCODE -ne 0) { throw 'Failed to embed the Subwake icon in the Electron executable.' }
 $defaultAsar = Join-Path $stagedAppDir 'resources\default_app.asar'
 if (Test-Path $defaultAsar) {
     Remove-Item -Path $defaultAsar -Force
@@ -228,7 +234,7 @@ $finalSetup = Join-Path $OutputDir 'Subwake-Setup.exe'
     "/win32icon:$iconPath" `
     "/resource:$versionFile,Subwake.ReleaseVersion" `
     "/out:$setupStub" `
-    $setupSrc $updateSrc $uninstallFilesSrc $i18nSrc
+    $setupSrc $updateSrc $uninstallFilesSrc $i18nSrc (Join-Path $PSScriptRoot 'SubwakeStorage.cs') (Join-Path $PSScriptRoot 'SubwakePinnedPath.cs')
 if ($LASTEXITCODE -ne 0) { throw 'SubwakeSetup.cs compilation failed.' }
 
 $outStream = [System.IO.File]::Open($stagedSetup, [IO.FileMode]::CreateNew)

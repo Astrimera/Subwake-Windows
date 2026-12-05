@@ -63,7 +63,56 @@ fn find_git_binary() -> PathBuf {
 }
 
 async fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
+    // Checkout/status can invoke user-defined clean, smudge or long-running filters.
+    // Read names only; never run filters or materialize external LFS content for an internal Git job.
+    let mut overrides = Vec::new();
+    if matches!(args.first(), Some(&"worktree" | &"status" | &"diff")) {
+        let keys = git_output(
+            cwd,
+            &[],
+            &["config", "--includes", "--null", "--name-only", "--list"],
+        )
+        .await?;
+        for key in keys.split('\0').filter(|key| key.starts_with("filter.")) {
+            if let Some((_, setting)) = key.rsplit_once('.') {
+                match setting {
+                    "smudge" | "clean" | "process" => overrides.push(format!("{key}=")),
+                    "required" => overrides.push(format!("{key}=false")),
+                    _ => {}
+                }
+            }
+        }
+        overrides.sort();
+        overrides.dedup();
+    }
+    git_output(cwd, &overrides, args).await
+}
+
+async fn git_output(cwd: &Path, overrides: &[String], args: &[&str]) -> Result<String> {
     let mut cmd = crate::process::command(find_git_binary());
+    cmd.args([
+        "--no-pager",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "diff.ignoreSubmodules=all",
+        "-c",
+        "gc.auto=0",
+        "-c",
+        "maintenance.auto=false",
+        "-c",
+        "core.useReplaceRefs=false",
+    ])
+    .env("GIT_ALLOW_PROTOCOL", "")
+    .env("GIT_NO_LAZY_FETCH", "1")
+    .env_remove("GIT_EXTERNAL_DIFF");
+    for item in overrides {
+        cmd.arg("-c").arg(item);
+    }
     cmd.args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -75,6 +124,9 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
         crate::process::collect_output(child, std::time::Duration::from_secs(90), 256 * 1024)
             .await
             .map_err(|e| Fault::conflict(format!("git worktree operation failed: {e}")))?;
+    if output.truncated {
+        return Err(Fault::conflict("internal Git output exceeded the limit"));
+    }
     if !output.status.success() {
         return Err(Fault::conflict(format!(
             "git worktree operation failed: {}",
@@ -82,6 +134,66 @@ async fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
         )));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn internal_worktrees_skip_checkout_hooks_and_external_filters() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("repo");
+        let checkout = temp.path().join("work");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("note.txt"), "fixture")?;
+        for args in [
+            vec!["init"],
+            vec!["add", "note.txt"],
+            vec![
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-m",
+                "fixture",
+            ],
+        ] {
+            run_git(&root, &args).await?;
+        }
+        let hook = root.join(".git/hooks/post-checkout");
+        // Both fixture helpers only return failure. Successful checkout proves neither is required or invoked.
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o700))?;
+        }
+        std::fs::write(
+            root.join(".git/info/attributes"),
+            "note.txt filter=fixture\n",
+        )?;
+        run_git(&root, &["config", "filter.fixture.smudge", "false"]).await?;
+        run_git(&root, &["config", "filter.fixture.required", "true"]).await?;
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                checkout.to_str().unwrap(),
+                "HEAD",
+            ],
+        )
+        .await?;
+        assert_eq!(std::fs::read(checkout.join("note.txt"))?, b"fixture");
+        assert!(
+            run_git(&checkout, &["status", "--porcelain"])
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
 }
 
 pub(crate) fn layout(data: &Path, task: &str) -> (PathBuf, String) {
@@ -260,7 +372,18 @@ impl Store {
             validate_checkout(&root, &path).await?;
             let head = run_git(&path, &["rev-parse", "--verify", "HEAD"]).await?;
             let status = run_git(&path, &["status", "--porcelain"]).await?;
-            let diff = run_git(&path, &["diff", "--stat", &row.base_commit]).await?;
+            let diff = run_git(
+                &path,
+                &[
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--ignore-submodules=all",
+                    "--stat",
+                    &row.base_commit,
+                ],
+            )
+            .await?;
             json!({"head":head,"base_commit":row.base_commit,"dirty_files":status.lines().count(),"status":status,"diff_stat":diff})
         } else {
             json!({"missing":true})

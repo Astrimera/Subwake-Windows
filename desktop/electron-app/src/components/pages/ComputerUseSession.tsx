@@ -38,6 +38,7 @@ interface SessionStatus {
   available: boolean;
   mode?: string;
   paused?: boolean;
+  restricted?: boolean;
   allow_foreground_fallback?: boolean;
   allowed_window_ids?: string[];
   recent_actions?: ActionRecord[];
@@ -437,7 +438,7 @@ export function ComputerUseSession() {
             </span>
           </div>
           <div className="cy-cu-subcard-tools">
-            {allowedIds.length > 0 ? (
+            {status?.restricted || allowedIds.length > 0 ? (
               <button
                 type="button"
                 className="cy-btn cy-btn-xs"
@@ -447,7 +448,7 @@ export function ComputerUseSession() {
               >
                 <span>
                   {zh
-                    ? `已锁定 ${allowedIds.length} 个 · 解锁全部`
+                    ? `已限定 ${allowedIds.length} 个窗口 · 解锁全部`
                     : `${allowedIds.length} pinned · Unlock all`}
                 </span>
               </button>
@@ -540,7 +541,7 @@ export function ComputerUseSession() {
                       title={
                         pinned
                           ? (zh ? "取消限定此窗口" : "Unpin window")
-                          : (zh ? "仅允许后台操控已钉选窗口" : "Pin to allowed background scope")
+                          : (zh ? "仅允许观察和操控已钉选窗口" : "Only pinned windows can be observed or controlled")
                       }
                       onClick={() => handleTogglePinWindow(win.window_id)}
                     >

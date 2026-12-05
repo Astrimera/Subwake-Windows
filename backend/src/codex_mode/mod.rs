@@ -16,6 +16,7 @@ pub mod config;
 pub mod context;
 pub mod environment;
 pub mod mcp;
+mod mcp_consent;
 pub mod prompts;
 pub mod skills;
 pub mod tools;

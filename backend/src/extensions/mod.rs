@@ -70,7 +70,7 @@ impl Skill {
                     "SKILL.md front matter has no closing delimiter",
                 ));
             }
-            header = serde_yaml::from_str(&yaml)
+            header = serde_saphyr::from_str(&yaml)
                 .map_err(|_| Fault::invalid("invalid SKILL.md front matter"))?;
         }
         let name = header.name.unwrap_or_else(|| {

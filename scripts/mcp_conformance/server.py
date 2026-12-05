@@ -1715,6 +1715,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
             flush=True,
         )
+        # MCP stdio uses UTF-8 even when the host's default text encoding differs.
+        sys.stdin.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(encoding="utf-8", newline="\n")
         run_stdio(fixture, sys.stdin, sys.stdout)
         return 0
 

@@ -35,6 +35,7 @@ pub(super) struct Request {
     pub token: String,
     pub sequence: u64,
     pub args: Value,
+    pub policy_revision: Option<String>,
     pub expires_at: i64,
 }
 

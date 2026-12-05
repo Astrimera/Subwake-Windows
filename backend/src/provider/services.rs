@@ -45,6 +45,9 @@ pub fn base_url(value: &str) -> Result<Url> {
             "model service URL requires an HTTP(S) base without credentials, query or fragment",
         ));
     }
+    if !crate::extensions::http_endpoint::permits_credentials(&url) {
+        return Err(Fault::invalid("remote model services require HTTPS; HTTP is supported on loopback"));
+    }
     let raw = url.path().trim_end_matches('/');
     let base = ["/responses", "/chat/completions", "/models"]
         .iter()
@@ -177,7 +180,7 @@ impl Store {
         let mut url = base_url(&base)?;
         let path = format!("{}/models", url.path().trim_end_matches('/'));
         url.set_path(&path);
-        let mut call = client.get(url).timeout(Duration::from_secs(20));
+        let mut call = crate::extensions::http_endpoint::client(client, &url)?.get(url).timeout(Duration::from_secs(20));
         if let Some(key) = environment_or_secret(env.as_deref(), stored)? {
             call = call.bearer_auth(key)
         }
@@ -274,6 +277,14 @@ pub(super) fn environment_or_secret(
 #[cfg(test)]
 mod discovery_tests {
     use super::*;
+
+    #[test]
+    fn only_local_models_can_use_plain_http() {
+        for url in ["http://localhost:8800/v1", "http://127.0.0.1:8800/v1", "http://[::1]:8800/v1", "https://example.org/v1"] {
+            assert!(base_url(url).is_ok());
+        }
+        assert!(base_url("http://example.org/v1").is_err());
+    }
 
     #[test]
     fn preserves_advertised_efforts_without_guessing_missing_metadata() {

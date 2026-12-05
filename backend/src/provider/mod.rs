@@ -96,12 +96,26 @@ pub struct Prompt<'a> {
 }
 
 pub fn client() -> anyhow::Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(12))
-        .read_timeout(Duration::from_secs(90))
+    Ok(build_model_client(reqwest::Client::builder())?)
+}
+
+fn build_model_client(builder: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> {
+    builder.connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(180))
         .timeout(MODEL_TIME_LIMIT)
         .redirect(reqwest::redirect::Policy::none())
-        .build()?)
+        .build()
+}
+
+fn model_endpoint_client<'a>(default: &'a reqwest::Client, endpoint: &reqwest::Url) -> Result<&'a reqwest::Client> {
+    use crate::extensions::http_endpoint;
+    if !http_endpoint::loopback_http(endpoint) {
+        return Ok(default);
+    }
+    static DIRECT: std::sync::OnceLock<reqwest::Result<reqwest::Client>> = std::sync::OnceLock::new();
+    DIRECT.get_or_init(|| build_model_client(http_endpoint::direct_builder()))
+        .as_ref()
+        .map_err(Fault::internal)
 }
 
 pub async fn generate<F, Fut>(
@@ -181,6 +195,7 @@ where
         files: &empty_files,
         tools: &[],
     };
+    let client = model_endpoint_client(client, &selected.model.spec.endpoint()?)?;
     execute_stream_request(client, store, selected, &prompt, request, text, reasoning).await
 }
 
@@ -210,6 +225,7 @@ where
         prompt.files,
         prompt.tools,
     );
+    let client = model_endpoint_client(client, &selected.model.spec.endpoint()?)?;
     execute_stream_request(client, store, selected, &prompt, request, text, reasoning).await
 }
 

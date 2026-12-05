@@ -28,7 +28,7 @@ const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
 const POOL_MAX_CONNS: usize = 16;
 const UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
-const READ_TIMEOUT: Duration = Duration::from_secs(90);
+const READ_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct PoolKey {
@@ -109,9 +109,14 @@ fn mark_cooldown(endpoint: &Url) {
     guard.insert(endpoint_key(endpoint), Instant::now() + UNSUPPORTED_COOLDOWN);
 }
 
-fn ws_http1_client() -> Result<&'static reqwest::Client> {
-    let cell = WS_CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+fn ws_http1_client(endpoint: &Url) -> Result<&'static reqwest::Client> {
+    use crate::extensions::http_endpoint;
+    static DIRECT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    let local = http_endpoint::loopback_http(endpoint);
+    let clients = if local { &DIRECT } else { &WS_CLIENT };
+    let cell = clients.get_or_init(|| {
+        let builder = if local { http_endpoint::direct_builder() } else { reqwest::Client::builder() };
+        builder
             .http1_only()
             .connect_timeout(HANDSHAKE_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -200,7 +205,8 @@ async fn connect_ws(
     access: Option<&chatgpt::ChatgptAccess>,
     prompt: &Prompt<'_>,
 ) -> std::result::Result<reqwest::Upgraded, (String, bool)> {
-    let client = ws_http1_client().map_err(|e| (e.message, false))?;
+    let client = ws_http1_client(endpoint)
+        .map_err(|e| (e.message, false))?;
     let key_bytes = *Uuid::new_v4().as_bytes();
     let ws_key = STANDARD.encode(key_bytes);
     let expected_accept = websocket_accept(&ws_key);

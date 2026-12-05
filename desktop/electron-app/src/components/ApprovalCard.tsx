@@ -96,7 +96,9 @@ function buildV1PermissionView(
       const act = typeof mcpExtra.action === "string" ? mcpExtra.action : detail.mcp.tool_name;
       mcpLabel = [detail.mcp.server_name, sess, act].filter(Boolean).join(" · ");
     } else {
-      mcpLabel = `${detail.mcp.server_name} · ${detail.mcp.tool_name}`;
+      const targets = Array.isArray(mcpExtra.bindings) ? mcpExtra.bindings.flatMap(binding =>
+        binding && typeof binding.destination === "string" ? [binding.destination] : []) : [];
+      mcpLabel = [detail.mcp.server_name, detail.mcp.tool_name, ...targets].filter(Boolean).join(" · ");
     }
   }
   return { tool, action, summary, command, path, argsText, mcpLabel };

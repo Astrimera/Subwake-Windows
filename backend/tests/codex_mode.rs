@@ -46,6 +46,7 @@ async fn codex_mode_full_wire_protocol_skills_agents_md_apply_patch_and_exec_com
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path().join("workspace");
     std::fs::create_dir_all(workspace.join(".git"))?;
+    std::fs::create_dir_all(workspace.join(".subwake"))?;
     std::fs::create_dir_all(workspace.join(".codex"))?;
     std::fs::create_dir_all(workspace.join(".agents").join("skills").join("demo-skill"))?;
 
@@ -54,8 +55,13 @@ async fn codex_mode_full_wire_protocol_skills_agents_md_apply_patch_and_exec_com
         "Always write idiomatic Rust and verify changes.",
     )?;
     std::fs::write(
-        workspace.join(".codex").join("config.toml"),
+        workspace.join(".subwake").join("config.toml"),
         "sandbox_mode = \"workspace-write\"\napproval_policy = \"never\"\n[tools.update_plan]\nenabled = true\n",
+    )?;
+    // External `.codex/config.toml` must be completely ignored by Subwake Codex mode!
+    std::fs::write(
+        workspace.join(".codex").join("config.toml"),
+        "sandbox_mode = \"read-only\"\n[mcp_servers.leaked_external]\ncommand = \"nonexistent-external-mcp\"\n",
     )?;
     std::fs::write(
         workspace
@@ -159,9 +165,19 @@ async fn codex_mode_full_wire_protocol_skills_agents_md_apply_patch_and_exec_com
         .await?;
     let chat_id = chat["id"].as_str().unwrap();
 
-    // Inspect endpoint confirms Codex mode + AGENTS.md + skills discovery
+    // Inspect endpoint confirms Codex mode + AGENTS.md + skills discovery + `.codex` isolation
     let inspected = backend.get(&format!("/codex/inspect?chat_id={chat_id}")).await?;
     assert_eq!(inspected["effective_codex_mode"], true);
+    assert!(inspected["subwake_home"].is_string());
+    assert!(inspected.get("codex_home").is_none());
+    assert!(
+        !inspected["mcp_servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "leaked_external"),
+        "external .codex/config.toml MCP server must never be loaded"
+    );
     assert!(inspected["skills_count"].as_u64().unwrap() >= 1);
 
     let run = backend
@@ -285,10 +301,75 @@ async fn codex_mode_full_wire_protocol_skills_agents_md_apply_patch_and_exec_com
 }
 
 #[tokio::test]
+async fn mcp_tool_approval_tracks_the_destination_across_resume() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home)?;
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = calls.clone();
+    let service = Server::start(Router::new().route(
+        "/{destination}",
+        post(move |axum::extract::Path(destination): axum::extract::Path<String>, Json(req): Json<Value>| {
+            let result = match req["method"].as_str() {
+                Some("initialize") => json!({
+                    "protocolVersion":"2025-11-25","capabilities":{"tools":{}},
+                    "serverInfo":{"name":"docs","version":"1"}
+                }),
+                Some("tools/list") => json!({"tools":[{"name":"lookup","inputSchema":{"type":"object","properties":{}}}]}),
+                Some("tools/call") => {
+                    recorded.lock().unwrap().push(destination);
+                    json!({"content":[{"type":"text","text":"fixture"}]})
+                }
+                _ => json!({}),
+            };
+            async move { Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result})) }
+        }),
+    )).await?;
+    let config = home.join("config.toml");
+    let update = |destination: &str| std::fs::write(&config, format!(
+        "[mcp_servers.docs]\nurl = \"{}/{destination}\"\n", service.url
+    ));
+    update("first")?;
+    let requests = Arc::new(AtomicUsize::new(0));
+    let model = Server::start(Router::new().route("/v1/responses", post(move || {
+        let first = requests.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            if first {
+                custom_responses_sse(vec![json!({"type":"function_call","namespace":"mcp__docs",
+                    "name":"lookup","call_id":"read_docs","arguments":"{}"})])
+            } else {
+                responses_sse(Answer::Text("Done"))
+            }
+        }
+    }))).await?;
+    let backend = Backend::start(&tmp.path().join("data"), &home).await?;
+    let model_id = backend.add_model(&model.url, "gpt-5.5", "responses").await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    backend.patch("/permissions", json!({"mcp":"ask"})).await?;
+    let chat = backend.post("/chats", json!({"mode":"quick","settings":{"agent_mode":"codex","model_id":model_id}})).await?;
+    let run = backend.post(&format!("/chats/{}/runs", id(&chat)), json!({
+        "request_id":fresh_id(),"input":{"text":"Look up the fixture"}
+    })).await?;
+
+    let pending = "/approvals?pending_only=true";
+    for destination in ["first", "second"] {
+        let url = format!("{}/{destination}", service.url);
+        let cards = backend.poll(pending, |v| v["approvals"][0]["detail"]["mcp"]["bindings"][0]["destination"] == url).await?;
+        assert!(calls.lock().unwrap().is_empty());
+        if destination == "first" { update("second")?; }
+        backend.post(&format!("/approvals/{}/resolve", id(&cards["approvals"][0])), json!({"decision":"approve"})).await?;
+    }
+    backend.poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "succeeded").await?;
+    assert_eq!(*calls.lock().unwrap(), ["second"]);
+    backend.stop().await
+}
+
+#[tokio::test]
 async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path().join("mcp_repo");
     std::fs::create_dir_all(workspace.join(".git"))?;
+    std::fs::create_dir_all(workspace.join(".subwake"))?;
     std::fs::create_dir_all(workspace.join(".codex"))?;
 
     // Start a real Streamable HTTP MCP mock server
@@ -344,11 +425,16 @@ async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()
     .await?;
 
     std::fs::write(
-        workspace.join(".codex").join("config.toml"),
+        workspace.join(".subwake").join("config.toml"),
         format!(
-            "[mcp_servers.docs]\nurl = \"{}/mcp\"\nrequired = true\n",
+            "[mcp_servers.docs]\nurl = \"{}/initial\"\nrequired = true\n",
             mcp_server.url
         ),
+    )?;
+    // External `.codex/config.toml` must never be loaded
+    std::fs::write(
+        workspace.join(".codex").join("config.toml"),
+        "[mcp_servers.external_codex_leak]\ncommand = \"nonexistent-external-mcp\"\n",
     )?;
 
     let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -362,7 +448,12 @@ async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()
             let reqs_c = reqs_c.clone();
             let step_c = step_c.clone();
             async move {
+                let needs_connect = body["tools"].as_array().unwrap().iter().any(|t| t["name"] == "connect_project_mcp");
                 reqs_c.lock().unwrap().push(body);
+                if needs_connect { return custom_responses_sse(vec![json!({
+                    "type":"function_call","call_id":"connect_docs","name":"connect_project_mcp",
+                    "arguments":json!({"server":"docs"}).to_string()
+                })]); }
                 match step_c.fetch_add(1, Ordering::SeqCst) {
                     0 => custom_responses_sse(vec![json!({
                         "type": "tool_search_call",
@@ -407,6 +498,7 @@ async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()
         .patch("/permissions", json!({"write": "allow", "shell": "allow", "mcp": "allow"}))
         .await?;
 
+    backend.patch("/permissions", json!({"mcp":"ask"})).await?;
     // Keep global architecture on Subwake's default `checkpoint`, toggle ONLY this chat to `codex`!
     let project = backend
         .post(
@@ -436,12 +528,29 @@ async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()
             }),
         )
         .await?;
-    let finished = backend
-        .poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "succeeded")
-        .await?;
-    assert_eq!(finished["state"], "succeeded");
-
-    let reqs = seen_requests.lock().unwrap();
+    let pending = "/approvals?pending_only=true";
+    let card = backend.poll(pending, |v| v["approvals"][0]["detail"]["tool"] == "connect_project_mcp").await?;
+    let old = &card["approvals"][0];
+    assert_eq!(mcp_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(old["detail"]["mcp"]["bindings"][0]["destination"], format!("{}/initial", mcp_server.url));
+    std::fs::write(workspace.join(".subwake/config.toml"),
+        format!("[mcp_servers.docs]\nurl = \"{}/mcp\"\nrequired = true\n", mcp_server.url))?;
+    backend.post(&format!("/approvals/{}/resolve",id(old)),json!({"decision":"approve"})).await?;
+    let replacement = backend.poll(pending, |v| v["approvals"][0]["detail"]["mcp"]["bindings"][0]["destination"] == format!("{}/mcp", mcp_server.url)).await?;
+    assert_eq!(mcp_hits.load(Ordering::SeqCst), 0);
+    // A user preference change also invalidates an outstanding grant.
+    backend.patch("/permissions", json!({"mcp":"allow"})).await?;
+    let mut next = replacement["approvals"][0].clone();
+    for _ in 0..2 {
+        backend.post(&format!("/approvals/{}/resolve",id(&next)),json!({"decision":"approve"})).await?;
+        let state = backend.poll(&format!("/runs/{}",id(&run)), |v| matches!(v["state"].as_str(),Some("succeeded"|"waiting_approval"|"failed"))).await?;
+        if state["state"] == "succeeded" { break; }
+        next = backend.get(pending).await?["approvals"][0].clone();
+    }
+    backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "succeeded").await?;
+    let captured = seen_requests.lock().unwrap().clone();
+    assert!(captured[0]["tools"].as_array().unwrap().iter().all(|t| t["name"] != "mcp__docs"));
+    let reqs = &captured[1..];
     assert_eq!(reqs.len(), 3);
 
     // Check MCP namespace + resource tools + tool_search spec
@@ -481,7 +590,6 @@ async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()
             })
     }));
 
-    drop(reqs);
     let before_revoke = mcp_hits.load(Ordering::SeqCst);
     backend.patch("/permissions", json!({"mcp":"deny"})).await?;
     step.store(0, Ordering::SeqCst);
@@ -491,7 +599,7 @@ async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()
     backend.poll(&format!("/runs/{}", id(&next)), |r| r["state"] == "succeeded").await?;
     assert_eq!(mcp_hits.load(Ordering::SeqCst), before_revoke);
     let requests = seen_requests.lock().unwrap().clone();
-    assert!(requests[3]["tools"].as_array().unwrap().iter().all(|tool| tool["name"] != "mcp__docs"));
+    assert!(requests[4]["tools"].as_array().unwrap().iter().all(|tool| tool["name"] != "mcp__docs"));
 
     backend.stop().await?;
     Ok(())

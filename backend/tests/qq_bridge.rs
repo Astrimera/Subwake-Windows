@@ -136,7 +136,9 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
     let excluded = tmp.path().join("unused");
 
     // Prepare incoming image returned by mock OneBot `get_image`
-    let inbound_img = tmp.path().join("qq_inbound.png");
+    let downloads = root.join("qq-bridge/onebot/downloads");
+    std::fs::create_dir_all(&downloads)?;
+    let inbound_img = downloads.join("qq_inbound.png");
     std::fs::write(&inbound_img, minimal_png_bytes())?;
 
     // Prepare outbound image & file inside outbox once backend creates data dir
