@@ -95,14 +95,14 @@ button:disabled {
 .cy-btn-primary {
   background: var(--accent);
   border-color: transparent;
-  color: #ffffff;
-  box-shadow: var(--shadow-xs);
+  color: var(--fg-user-bubble);
+  box-shadow: none;
 }
 .cy-btn-primary:hover:not(:disabled) {
   background: var(--accent-hover);
   border-color: transparent;
   transform: translateY(-1px);
-  box-shadow: var(--shadow-sm);
+  box-shadow: var(--shadow-glow-mint);
 }
 
 [data-theme="prism"] .cy-btn-primary,
@@ -111,6 +111,14 @@ button:disabled {
   border-color: rgba(244, 180, 255, 0.28);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26),
     0 6px 18px -6px rgba(139, 92, 246, 0.45);
+}
+[data-accent-custom="1"][data-theme="prism"] .cy-btn-primary,
+[data-accent-custom="1"][data-theme="prism-light"] .cy-btn-primary {
+  background: var(--accent-prism-grad);
+  color: var(--fg-user-bubble);
+  border-color: rgba(var(--accent-rgb), 0.34);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    0 6px 18px -6px rgba(var(--accent-rgb), 0.45);
 }
 [data-theme="prism"] .cy-btn-primary:hover:not(:disabled),
 [data-theme="prism-light"] .cy-btn-primary:hover:not(:disabled) {
@@ -168,9 +176,22 @@ button:disabled {
 
 .cy-btn-sm {
   height: 27px;
-  padding: 0 9px;
+  padding: 0 10px;
   font-size: 12px;
-  border-radius: 7px;
+  border-radius: 8px;
+}
+
+.cy-btn-icon {
+  width: 32px;
+  padding: 0;
+  color: var(--fg-secondary);
+}
+.cy-btn-icon:hover:not(:disabled) {
+  color: var(--fg-primary);
+}
+.cy-btn-sm.cy-btn-icon {
+  width: 27px;
+  padding: 0;
 }
 
 .cy-icon-btn {
@@ -222,6 +243,7 @@ button:disabled {
 .cy-input::placeholder,
 .cy-textarea::placeholder {
   color: var(--fg-muted);
+  opacity: 0.72;
 }
 
 /* Themed CustomSelect (replaces native OS <select> popups) */

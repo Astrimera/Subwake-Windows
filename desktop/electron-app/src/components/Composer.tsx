@@ -62,6 +62,7 @@ import {
   IconMic,
   IconMicOff,
   IconPaperclip,
+  IconPlus,
   IconPuzzle,
   IconRefresh,
   IconSearch,
@@ -87,6 +88,7 @@ export interface ComposerPrefill {
 
 export interface ComposerProps {
   mode: "coordinator" | "history" | "codex";
+  variant?: "default" | "dot";
   draftKey: string;
   disabled?: boolean;
   sending?: boolean;
@@ -418,6 +420,7 @@ export function Composer(props: ComposerProps) {
 
 function DraftComposer({
   mode,
+  variant = "default",
   draftKey,
   disabled = false,
   sending = false,
@@ -468,6 +471,8 @@ function DraftComposer({
   const { text, attachments, mentions } = content;
   const { setText, setAttachments } = store;
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
+  const isDot = variant === "dot";
+  const [dotToolsOpen, setDotToolsOpen] = useState(false);
   const [targetSearch, setTargetSearch] = useState("");
   const [focused, setFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -600,14 +605,28 @@ function DraftComposer({
     });
   }, [setText, onConsumePrefill, prefill]);
 
-  // Auto-grow textarea height smoothly
+  // Auto-grow textarea height smoothly without spurious single-line scrollbars
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
-    el.style.height = "auto";
-    const nextHeight = Math.max(42, Math.min(el.scrollHeight, 220));
+    const minHeight = isDot ? 34 : 42;
+    const maxHeight = 220;
+    if (!text) {
+      el.style.height = `${minHeight}px`;
+      el.style.overflowY = "hidden";
+      return;
+    }
+    el.style.overflowY = "hidden";
+    el.style.height = `${minHeight}px`;
+    const measured = el.scrollHeight;
+    const nextHeight = Math.max(minHeight, Math.min(measured, maxHeight));
     el.style.height = `${nextHeight}px`;
-  }, [text, draftKey]);
+    el.style.overflowY = measured > maxHeight ? "auto" : "hidden";
+  }, [text, draftKey, isDot]);
+
+  useEffect(() => {
+    setDotToolsOpen(false);
+  }, [draftKey]);
 
   // Deduplicate & sort registered projects for target project switcher
   const sortedProjects = useMemo(() => {
@@ -652,9 +671,9 @@ function DraftComposer({
     return () => window.cancelAnimationFrame(frame);
   }, [openMenu, showTargetSearch]);
 
-  // Close popovers & mention menu on outside click, Escape, or window blur
+  // Close popovers, dot tools tray & mention menu on outside click, Escape, or window blur
   useEffect(() => {
-    if (!openMenu && !showMentionPopover) return;
+    if (!openMenu && !showMentionPopover && !dotToolsOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       const el = target instanceof Element ? target : target?.parentElement ?? null;
@@ -662,6 +681,11 @@ function DraftComposer({
         const insideActive = el?.closest(`[data-cy-popover="${openMenu}"]`);
         if (!insideActive) {
           setOpenMenu(null);
+        }
+      } else if (dotToolsOpen) {
+        const insidePopover = Boolean(el?.closest("[data-cy-popover]"));
+        if (!insidePopover && shellRef.current && target && !shellRef.current.contains(target)) {
+          setDotToolsOpen(false);
         }
       }
       if (showMentionPopover && mentionKey) {
@@ -678,6 +702,8 @@ function DraftComposer({
           setMentionDismissedKey(mentionKey);
         } else if (openMenu) {
           setOpenMenu(null);
+        } else if (dotToolsOpen) {
+          setDotToolsOpen(false);
         }
       }
     };
@@ -692,7 +718,7 @@ function DraftComposer({
       document.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("blur", handleWindowBlur);
     };
-  }, [mentionKey, openMenu, showMentionPopover]);
+  }, [dotToolsOpen, mentionKey, openMenu, showMentionPopover]);
 
   // Debounced fuzzyFileSearch RPC for @file mentions
   useEffect(() => {
@@ -1634,6 +1660,8 @@ function DraftComposer({
       ref={shellRef}
       className={cn(
         "cy-composer-shell",
+        isDot && "is-dot",
+        isDot && dotToolsOpen && "is-dot-tools-open",
         focused && "is-focused",
         dragging && "is-dragging",
         disabled && "is-disabled",
@@ -2024,14 +2052,28 @@ function DraftComposer({
         </div>
       ) : null}
 
-      <div className="cy-composer-input-row">
+      <div className={cn("cy-composer-input-row", isDot && "is-dot-row")}>
+        {isDot ? (
+          <button
+            type="button"
+            className="cy-composer-dot-plus"
+            disabled={disabled || isBusy}
+            onClick={() => void handlePickFiles()}
+            title={t("chat.attachFiles")}
+            aria-label={t("chat.attachFiles")}
+          >
+            <IconPlus size={19} strokeWidth={1.85} />
+          </button>
+        ) : null}
+
         <textarea
           ref={textareaRef}
-          className="cy-composer-textarea"
+          className={cn("cy-composer-textarea", isDot && "is-dot-textarea")}
           rows={1}
           value={text}
           disabled={disabled || isBusy}
           placeholder={resolvedPlaceholder}
+          aria-label={resolvedPlaceholder}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
           onChange={(e) => {
@@ -2062,6 +2104,90 @@ function DraftComposer({
             syncMentionFromElement(e.currentTarget.value, e.currentTarget.selectionStart);
           }}
         />
+
+        {isDot ? (
+          <div className="cy-composer-dot-actions">
+            <button
+              type="button"
+              className={cn(
+                "cy-composer-dot-tune",
+                (dotToolsOpen || Boolean(openMenu)) && "is-active"
+              )}
+              disabled={disabled}
+              aria-expanded={dotToolsOpen}
+              onClick={() => {
+                setDotToolsOpen((prev) => {
+                  if (prev) setOpenMenu(null);
+                  return !prev;
+                });
+              }}
+              title={`${activeModelLabel}${selectedEffort ? ` · ${selectedEffort}` : ""} · ${activeSandboxLabel}`}
+              aria-label={`${activeModelLabel} · ${activeSandboxLabel}`}
+            >
+              <IconSliders size={15} />
+            </button>
+
+            <button
+              type="button"
+              className={cn(
+                "cy-composer-dot-mic",
+                isListening && "is-listening",
+                !voiceSupported && "is-unsupported"
+              )}
+              disabled={disabled || isBusy}
+              aria-pressed={isListening}
+              onClick={handleToggleVoice}
+              title={
+                !voiceSupported
+                  ? t("chat.voiceUnsupported")
+                  : isListening
+                    ? t("chat.voiceStop")
+                    : t("chat.voiceStart")
+              }
+              aria-label={
+                !voiceSupported
+                  ? t("chat.voiceUnsupported")
+                  : isListening
+                    ? t("chat.voiceStop")
+                    : t("chat.voiceStart")
+              }
+            >
+              {voiceSupported ? <IconMic size={17} /> : <IconMicOff size={17} />}
+            </button>
+
+            {isRunning && onInterrupt ? (
+              <button
+                type="button"
+                className="cy-composer-dot-stop"
+                disabled={disabled}
+                onClick={onInterrupt}
+                title={mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}
+                aria-label={mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}
+              >
+                <IconStop size={11} />
+              </button>
+            ) : null}
+
+            <button
+              type="button"
+              className={cn(
+                "cy-composer-send cy-composer-dot-send",
+                canSend && "is-ready",
+                sendLaunching && "is-launching"
+              )}
+              disabled={!canSend}
+              onClick={() => void doSubmit()}
+              title={isBusy ? t("chat.sending") : t("chat.sendButton")}
+              aria-label={isBusy ? t("chat.sending") : t("chat.sendButton")}
+            >
+              {isBusy ? (
+                <IconRefresh size={15} className="cy-spin" />
+              ) : (
+                <IconSend size={16} strokeWidth={2.05} />
+              )}
+            </button>
+          </div>
+        ) : null}
       </div>
 
       {isListening || voiceHint ? (
@@ -2086,46 +2212,53 @@ function DraftComposer({
         </div>
       ) : null}
 
-      <div className="cy-composer-toolbar">
+      {!isDot || dotToolsOpen ? (
+      <div className={cn("cy-composer-toolbar", isDot && "is-dot-tray")}>
         <div className="cy-composer-tools-left">
-          <button
-            type="button"
-            className="cy-icon-btn cy-composer-attach-btn"
-            disabled={disabled || isBusy}
-            onClick={() => void handlePickFiles()}
-            title={t("chat.attachFiles")}
-            aria-label={t("chat.attachFiles")}
-          >
-            <IconPaperclip size={15} />
-          </button>
+          {!isDot ? (
+            <>
+              <button
+                type="button"
+                className="cy-icon-btn cy-composer-attach-btn"
+                disabled={disabled || isBusy}
+                onClick={() => void handlePickFiles()}
+                title={t("chat.attachFiles")}
+                aria-label={t("chat.attachFiles")}
+              >
+                <IconPaperclip size={15} />
+              </button>
 
-          <button
-            type="button"
-            className={cn(
-              "cy-icon-btn cy-composer-mic-btn",
-              isListening && "is-listening",
-              !voiceSupported && "is-unsupported"
-            )}
-            disabled={disabled || isBusy}
-            aria-pressed={isListening}
-            onClick={handleToggleVoice}
-            title={
-              !voiceSupported
-                ? t("chat.voiceUnsupported")
-                : isListening
-                  ? t("chat.voiceStop")
-                  : t("chat.voiceStart")
-            }
-            aria-label={
-              !voiceSupported
-                ? t("chat.voiceUnsupported")
-                : isListening
-                  ? t("chat.voiceStop")
-                  : t("chat.voiceStart")
-            }
-          >
-            {voiceSupported ? <IconMic size={15} /> : <IconMicOff size={15} />}
-          </button>
+              <button
+                type="button"
+                className={cn(
+                  "cy-icon-btn cy-composer-mic-btn",
+                  isListening && "is-listening",
+                  !voiceSupported && "is-unsupported"
+                )}
+                disabled={disabled || isBusy}
+                aria-pressed={isListening}
+                onClick={handleToggleVoice}
+                title={
+                  !voiceSupported
+                    ? t("chat.voiceUnsupported")
+                    : isListening
+                      ? t("chat.voiceStop")
+                      : t("chat.voiceStart")
+                }
+                aria-label={
+                  !voiceSupported
+                    ? t("chat.voiceUnsupported")
+                    : isListening
+                      ? t("chat.voiceStop")
+                      : t("chat.voiceStart")
+                }
+              >
+                {voiceSupported ? <IconMic size={15} /> : <IconMicOff size={15} />}
+              </button>
+
+              <span className="cy-composer-tool-sep" aria-hidden="true" />
+            </>
+          ) : null}
 
           {/* Model selector */}
           <div className="cy-popover-anchor" data-cy-popover="model">
@@ -2993,7 +3126,7 @@ function DraftComposer({
             </span>
           ) : null}
 
-          {isRunning && onInterrupt ? (
+          {!isDot && isRunning && onInterrupt ? (
             <button
               type="button"
               className="cy-composer-interrupt-btn"
@@ -3007,26 +3140,29 @@ function DraftComposer({
             </button>
           ) : null}
 
-          <button
-            type="button"
-            className={cn(
-              "cy-composer-send",
-              canSend && "is-ready",
-              sendLaunching && "is-launching"
-            )}
-            disabled={!canSend}
-            onClick={() => void doSubmit()}
-            title={isBusy ? t("chat.sending") : t("chat.sendButton")}
-            aria-label={isBusy ? t("chat.sending") : t("chat.sendButton")}
-          >
-            {isBusy ? (
-              <IconRefresh size={15} className="cy-spin" />
-            ) : (
-              <IconSend size={15} />
-            )}
-          </button>
+          {!isDot ? (
+            <button
+              type="button"
+              className={cn(
+                "cy-composer-send",
+                canSend && "is-ready",
+                sendLaunching && "is-launching"
+              )}
+              disabled={!canSend}
+              onClick={() => void doSubmit()}
+              title={isBusy ? t("chat.sending") : t("chat.sendButton")}
+              aria-label={isBusy ? t("chat.sending") : t("chat.sendButton")}
+            >
+              {isBusy ? (
+                <IconRefresh size={15} className="cy-spin" />
+              ) : (
+                <IconSend size={15} />
+              )}
+            </button>
+          ) : null}
         </div>
       </div>
+      ) : null}
     </div>
   );
 }

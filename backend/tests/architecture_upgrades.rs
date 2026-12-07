@@ -80,11 +80,28 @@ async fn frozen_prefix_preserves_cache_while_emitting_dynamic_memory_delta() -> 
     );
 
     let msg_lists = seen_msgs.lock().unwrap();
-    let step1_text = serde_json::to_string(&msg_lists[1])?;
+    let has_advisory_memory = msg_lists[1].iter().any(|m| {
+        m["role"] == "user"
+            && m["content"].as_str().is_some_and(|c| {
+                c.contains("<reference_context_update authority=\"advisory_only\">")
+                    && c.contains("Always use snake_case in SQL tables.")
+            })
+    });
     assert!(
-        step1_text.contains("<system_context_update>")
-            && step1_text.contains("Always use snake_case in SQL tables."),
-        "step 1 must deliver changed memory via <system_context_update>: {step1_text}"
+        has_advisory_memory,
+        "step 1 must deliver changed memory via role=user advisory <reference_context_update>: {:?}",
+        msg_lists[1]
+    );
+    let has_developer_memory = msg_lists[1].iter().any(|m| {
+        m["role"] == "developer"
+            && m["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("Always use snake_case in SQL tables."))
+    });
+    assert!(
+        !has_developer_memory,
+        "memory delta must NEVER be elevated to role=developer: {:?}",
+        msg_lists[1]
     );
 
     backend.stop().await?;

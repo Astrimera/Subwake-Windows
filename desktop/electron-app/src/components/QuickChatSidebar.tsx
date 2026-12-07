@@ -275,6 +275,7 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
             value={searchQuery}
             onChange={(e) => onSearchQueryChange(e.target.value)}
             placeholder={t("v1.quickSearchPlaceholder")}
+            aria-label={t("v1.quickSearchPlaceholder")}
           />
           {searchQuery ? (
             <button

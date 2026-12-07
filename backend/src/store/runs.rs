@@ -45,16 +45,32 @@ pub(crate) async fn change_state(
 ) -> Result<i64> {
     let awaiting: bool = sqlx::query_scalar(
         "UPDATE runs SET state=?,error=?,updated_at=?,
-         awaiting_reports=CASE WHEN ? IN ('succeeded','failed','cancelled') THEN 0 ELSE awaiting_reports END
+         awaiting_reports=CASE WHEN ? IN ('succeeded','failed','cancelled') THEN 0 ELSE awaiting_reports END,
+         silent=CASE WHEN ? IN ('failed','needs_recovery','cancelled') THEN 0 ELSE silent END
          WHERE id=? RETURNING awaiting_reports",
     )
         .bind(state)
         .bind(error)
         .bind(now())
         .bind(state)
+        .bind(state)
         .bind(&run.id)
         .fetch_one(&mut *db)
         .await?;
+    if matches!(state, "failed" | "needs_recovery") {
+        sqlx::query(
+            "UPDATE responsibility_runs SET silent=0, error=COALESCE(?, error) WHERE run_id=?",
+        )
+        .bind(error)
+        .bind(&run.id)
+        .execute(&mut *db)
+        .await?;
+    } else if state == "cancelled" {
+        sqlx::query("UPDATE responsibility_runs SET silent=0 WHERE run_id=?")
+            .bind(&run.id)
+            .execute(&mut *db)
+            .await?;
+    }
     if matches!(state, "succeeded" | "failed" | "cancelled") {
         sqlx::query("UPDATE calls SET protected_arguments=NULL WHERE run_id=? AND protected_arguments IS NOT NULL")
             .bind(&run.id)
@@ -68,6 +84,132 @@ pub(crate) async fn change_state(
         json!({"state":state,"error":error,"awaiting_reports":awaiting}),
     )
     .await
+}
+
+async fn has_active_children(db: &mut SqliteConnection, run_id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM tasks t
+            JOIN runs child ON child.id = t.active_run_id
+            WHERE t.supervisor_run_id = ?
+              AND child.state NOT IN ('succeeded','failed','cancelled')
+        )",
+    )
+    .bind(run_id)
+    .fetch_one(db)
+    .await?)
+}
+
+/// Bridge a completed or failed run inside an isolated `kind = 'responsibility'`
+/// chat back to `top` as a concise notification card (1-4 sentences / links),
+/// leaving all patrol prompts, DOM snapshots, and tool logs isolated inside the
+/// responsibility chat. Silent runs (`silent = 1` or `[SILENT]`) write zero
+/// messages to `top`.
+async fn bridge_responsibility_outcome_to_top(
+    db: &mut SqliteConnection,
+    run: &Run,
+    failed_error: Option<&str>,
+) -> Result<()> {
+    let chat: Option<(bool, String)> =
+        sqlx::query_as("SELECT is_responsibility <> 0, title FROM chats WHERE id=?")
+            .bind(&run.chat_id)
+            .fetch_optional(&mut *db)
+            .await?;
+    let Some((is_responsibility, chat_title)) = chat else {
+        return Ok(());
+    };
+    if !is_responsibility {
+        return Ok(());
+    }
+
+    let title = run
+        .wakeup_cause
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v["title"].as_str().map(str::to_owned))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(chat_title);
+
+    if let Some(error) = failed_error {
+        let clipped_err: String = error.trim().chars().take(400).collect();
+        let bridge_text = format!("**[{title} · 执行受阻]**\n{clipped_err}");
+        let bridge_item = Item::Assistant {
+            text: bridge_text,
+            calls: Vec::new(),
+            provider_items: Vec::new(),
+        };
+        let _ = append(db, "top", None, &bridge_item).await?;
+        super::events::event(db, "chat.updated", Some("top"), None, None, json!({})).await?;
+        return Ok(());
+    }
+
+    let is_silent: bool = sqlx::query_scalar("SELECT silent <> 0 FROM runs WHERE id=?")
+        .bind(&run.id)
+        .fetch_optional(&mut *db)
+        .await?
+        .unwrap_or(false);
+    if is_silent {
+        return Ok(());
+    }
+
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT item FROM messages WHERE chat_id=? AND run_id=? ORDER BY seq DESC LIMIT 12",
+    )
+    .bind(&run.chat_id)
+    .bind(&run.id)
+    .fetch_all(&mut *db)
+    .await?;
+
+    let mut latest_text: Option<String> = None;
+    for raw in rows {
+        if let Ok(Item::Assistant { text, .. }) = serde_json::from_str::<Item>(&raw) {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if super::responsibilities::is_silent_reply(trimmed) {
+                    return Ok(());
+                }
+                latest_text = Some(trimmed.to_owned());
+                break;
+            }
+        }
+    }
+    let Some(body) = latest_text else {
+        return Ok(());
+    };
+
+    let summary_one_line: String = body
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(260)
+        .collect();
+    let _ = sqlx::query(
+        "UPDATE responsibility_runs
+         SET payload_summary = ?
+         WHERE run_id=?",
+    )
+    .bind(&summary_one_line)
+    .bind(&run.id)
+    .execute(&mut *db)
+    .await;
+
+    let clipped_body: String = if body.chars().count() > 1600 {
+        let mut s: String = body.chars().take(1600).collect();
+        s.push('…');
+        s
+    } else {
+        body
+    };
+    let bridge_text = format!("**[{title}]**\n{clipped_body}");
+    let bridge_item = Item::Assistant {
+        text: bridge_text,
+        calls: Vec::new(),
+        provider_items: Vec::new(),
+    };
+    let _ = append(db, "top", None, &bridge_item).await?;
+    super::events::event(db, "chat.updated", Some("top"), None, None, json!({})).await?;
+    Ok(())
 }
 
 impl Store {
@@ -102,6 +244,7 @@ impl Store {
         let selected: Option<ClaimedRun> = sqlx::query_as(
             "WITH candidates AS (
                 SELECT r.*, CASE WHEN c.kind='top' THEN 'coordinator'
+                  WHEN c.is_responsibility<>0 THEN 'manager'
                   WHEN c.kind='agent' OR c.mode='quick' THEN 'execution' ELSE 'manager' END AS lane
                 FROM runs r JOIN chats c ON c.id=r.chat_id
              )
@@ -204,20 +347,33 @@ impl Store {
         };
         let stored_usage = compact_usage_for_storage(&usage);
         if let Some(summary) = silent_note {
+            let waiting_children = has_active_children(&mut tx, &run.id).await?;
+            let final_silent = !waiting_children;
             sqlx::query(
-                "UPDATE runs SET steps=steps+1,answer_ready=1,silent=1,updated_at=? WHERE id=?",
+                "UPDATE runs SET steps=steps+1,answer_ready=1,silent=?,updated_at=? WHERE id=?",
             )
+            .bind(final_silent)
             .bind(now())
             .bind(&run.id)
             .execute(&mut *tx)
             .await?;
-            sqlx::query(
-                "UPDATE responsibility_runs SET silent=1,payload_summary=COALESCE(NULLIF(?,''),payload_summary) WHERE run_id=?",
-            )
-            .bind(&summary)
-            .bind(&run.id)
-            .execute(&mut *tx)
-            .await?;
+            if final_silent {
+                sqlx::query(
+                    "UPDATE responsibility_runs SET silent=1,error=NULL,payload_summary=COALESCE(NULLIF(?,''),payload_summary) WHERE run_id=?",
+                )
+                .bind(&summary)
+                .bind(&run.id)
+                .execute(&mut *tx)
+                .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE responsibility_runs SET silent=0,payload_summary=COALESCE(NULLIF(?,''),payload_summary) WHERE run_id=?",
+                )
+                .bind(&summary)
+                .bind(&run.id)
+                .execute(&mut *tx)
+                .await?;
+            }
             run_event(
                 &mut tx,
                 run,
@@ -246,12 +402,18 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        sqlx::query("UPDATE runs SET steps=steps+1,answer_ready=?,updated_at=? WHERE id=?")
+        sqlx::query("UPDATE runs SET steps=steps+1,answer_ready=?,silent=0,updated_at=? WHERE id=?")
             .bind(calls.is_empty())
             .bind(now())
             .bind(&run.id)
             .execute(&mut *tx)
             .await?;
+        if calls.is_empty() {
+            sqlx::query("UPDATE responsibility_runs SET silent=0,error=NULL WHERE run_id=?")
+                .bind(&run.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         run_event(
             &mut tx,
             run,
@@ -303,6 +465,7 @@ impl Store {
         }
         change_state(&mut tx, &current, "succeeded", None).await?;
         super::task_review::settle_task(&mut tx, &current, "review").await?;
+        bridge_responsibility_outcome_to_top(&mut tx, &current, None).await?;
         self.commit(tx).await?;
         Ok(true)
     }
@@ -346,6 +509,7 @@ impl Store {
             preserve_notices(&mut tx, &run).await?;
             change_state(&mut tx, &run, "failed", Some(message)).await?;
             super::task_review::settle_task(&mut tx, &run, "failed").await?;
+            bridge_responsibility_outcome_to_top(&mut tx, &run, Some(message)).await?;
         }
         self.commit(tx).await
     }
@@ -425,5 +589,132 @@ mod usage_tests {
         assert_eq!(compacted["output_tokens_details"]["reasoning_tokens"], 900);
         assert_eq!(compacted["small_extra"]["ok"], true);
         assert!(serde_json::to_string(&compacted).unwrap().len() < 512);
+    }
+
+    #[tokio::test]
+    async fn fail_run_clears_silent_and_syncs_responsibility_error() -> anyhow::Result<()> {
+        let (_dir, store) = crate::store::regressions::fresh().await?;
+        let _ = store
+            .submit("top", crate::store::regressions::prompt("sched-1", "check canvas"))
+            .await?;
+        let run = crate::store::regressions::claim(&store).await?;
+        let wakeup = json!({"trigger_rule": "responsibility", "cause": "schedule"}).to_string();
+        sqlx::query("UPDATE runs SET wakeup_cause=? WHERE id=?")
+            .bind(&wakeup)
+            .bind(&run.id)
+            .execute(&store.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO responsibilities(id,project_id,chat_id,create_key,create_hash,plan,paused,revision,created_at,updated_at)
+             VALUES('resp-1',NULL,'top','k1','h1','{}',0,1,1,1)",
+        )
+        .execute(&store.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO responsibility_runs(responsibility_id,trigger_key,cause,run_id,silent,created_at)
+             VALUES('resp-1','schedule:1','schedule',?,0,1)",
+        )
+        .bind(&run.id)
+        .execute(&store.pool)
+        .await?;
+
+        // First mark a silent reply, then fail the run on a subsequent step.
+        store
+            .record_reply(
+                &run,
+                &crate::types::Item::Assistant {
+                    text: "[SILENT] 巡检中".into(),
+                    calls: vec![],
+                    provider_items: vec![],
+                },
+                &[],
+                json!({}),
+            )
+            .await?;
+        store
+            .fail_run(&run.id, "model returned no text or tool calls")
+            .await?;
+
+        let (run_silent, run_error): (i64, Option<String>) =
+            sqlx::query_as("SELECT silent, error FROM runs WHERE id=?")
+                .bind(&run.id)
+                .fetch_one(&store.pool)
+                .await?;
+        assert_eq!(run_silent, 0);
+        assert_eq!(
+            run_error.as_deref(),
+            Some("model returned no text or tool calls")
+        );
+
+        let (rr_silent, rr_error): (i64, Option<String>) =
+            sqlx::query_as("SELECT silent, error FROM responsibility_runs WHERE run_id=?")
+                .bind(&run.id)
+                .fetch_one(&store.pool)
+                .await?;
+        assert_eq!(rr_silent, 0);
+        assert_eq!(
+            rr_error.as_deref(),
+            Some("model returned no text or tool calls")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn silent_yield_with_active_child_does_not_mark_final_silent_early() -> anyhow::Result<()> {
+        let (_dir, store) = crate::store::regressions::fresh().await?;
+        let _ = store
+            .submit("top", crate::store::regressions::prompt("sched-2", "check canvas"))
+            .await?;
+        let run = crate::store::regressions::claim(&store).await?;
+        let wakeup = json!({"trigger_rule": "responsibility", "cause": "schedule"}).to_string();
+        sqlx::query("UPDATE runs SET wakeup_cause=? WHERE id=?")
+            .bind(&wakeup)
+            .bind(&run.id)
+            .execute(&store.pool)
+            .await?;
+        sqlx::query(
+            "INSERT INTO responsibilities(id,project_id,chat_id,create_key,create_hash,plan,paused,revision,created_at,updated_at)
+             VALUES('resp-2',NULL,'top','k2','h2','{}',0,1,1,1)",
+        )
+        .execute(&store.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO responsibility_runs(responsibility_id,trigger_key,cause,run_id,silent,created_at)
+             VALUES('resp-2','schedule:2','schedule',?,0,1)",
+        )
+        .bind(&run.id)
+        .execute(&store.pool)
+        .await?;
+
+        // Delegate an active child worker from this scheduled run.
+        let mut spec = crate::store::regressions::task_spec("canvas-worker", "unused");
+        spec.target_chat_id = None;
+        spec.task_kind = Some(crate::orchestration::TaskKind::BrowserResearch);
+        let task = store.delegate("top", Some(&run), spec).await?;
+        let worker_chat = store.chat(&task.target_chat_id).await?;
+        assert_eq!(worker_chat.settings.agent_mode.as_deref(), Some("subwake"));
+
+        // Yield silently while child is active: must NOT mark final silent=1 prematurely.
+        store
+            .record_reply(
+                &run,
+                &crate::types::Item::Assistant {
+                    text: "[SILENT] 巡检中".into(),
+                    calls: vec![],
+                    provider_items: vec![],
+                },
+                &[],
+                json!({}),
+            )
+            .await?;
+        let (run_silent, rr_silent): (i64, i64) = sqlx::query_as(
+            "SELECT r.silent, rr.silent FROM runs r JOIN responsibility_runs rr ON rr.run_id=r.id WHERE r.id=?",
+        )
+        .bind(&run.id)
+        .fetch_one(&store.pool)
+        .await?;
+        assert_eq!(run_silent, 0);
+        assert_eq!(rr_silent, 0);
+        Ok(())
     }
 }

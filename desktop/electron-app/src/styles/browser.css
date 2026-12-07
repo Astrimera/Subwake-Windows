@@ -1,0 +1,571 @@
+/* Subwake Embedded Built-in Chromium Browser — Obsidian Mint / Alabaster Mint / Prism */
+
+.cy-browser-root {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--bg-main);
+  color: var(--fg-primary);
+  overflow: hidden;
+  position: relative;
+}
+
+.cy-browser-root.is-docked {
+  flex: 0 0 auto;
+  border-left: 1px solid var(--border-subtle);
+  background: var(--bg-main);
+  position: relative;
+}
+
+/* Resizable drag handle on left edge of docked split browser */
+.cy-browser-dock-resizer {
+  position: absolute;
+  top: 0;
+  left: -3px;
+  bottom: 0;
+  width: 6px;
+  cursor: col-resize;
+  z-index: 20;
+  background: transparent;
+  transition: background var(--dur-fast) ease;
+}
+
+.cy-browser-dock-resizer:hover,
+.cy-browser-dock-resizer.is-dragging {
+  background: var(--brand-mint-border);
+}
+
+/* ---------------- Tab Strip ---------------- */
+.cy-browser-tabstrip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 40px;
+  padding: 5px 10px 4px;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.cy-browser-tabs-scroll {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.cy-browser-tabs-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+.cy-browser-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 30px;
+  min-width: 104px;
+  max-width: 210px;
+  padding: 0 8px 0 10px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  flex: 0 1 180px;
+  transition:
+    background var(--dur-fast) ease,
+    color var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    box-shadow var(--dur-fast) ease;
+}
+
+.cy-browser-tab:hover {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cy-browser-tab.is-active {
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  border-color: var(--border-hairline);
+  box-shadow: var(--shadow-xs);
+}
+
+.cy-browser-tab.is-active::after {
+  display: none;
+}
+
+.cy-browser-tab-icon {
+  width: 15px;
+  height: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--fg-muted);
+}
+
+.cy-browser-tab.is-active .cy-browser-tab-icon {
+  color: var(--brand-mint);
+}
+
+.cy-browser-tab-favicon {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  object-fit: contain;
+}
+
+.cy-browser-tab-spinner {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.8px solid var(--border-strong);
+  border-top-color: var(--brand-mint);
+  animation: cy-browser-spin 0.7s linear infinite;
+}
+
+.cy-browser-tab-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+
+.cy-browser-tab-close {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: opacity var(--dur-fast) ease, background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.cy-browser-tab:hover .cy-browser-tab-close,
+.cy-browser-tab.is-active .cy-browser-tab-close,
+.cy-browser-tab-close:focus-visible {
+  opacity: 1;
+}
+
+.cy-browser-tab-close:hover {
+  background: var(--bg-surface-active);
+  color: var(--fg-primary);
+}
+
+.cy-browser-newtab-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease;
+}
+
+.cy-browser-newtab-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cy-browser-ai-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 23px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 500;
+  background: transparent;
+  color: var(--fg-muted);
+  border: 1px solid var(--border-hairline);
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.cy-browser-ai-pill.is-busy {
+  background: var(--brand-mint-dim);
+  color: var(--brand-mint);
+  border-color: var(--brand-mint-border);
+}
+
+.cy-browser-ai-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tone-done);
+  opacity: 0.82;
+}
+
+.cy-browser-ai-pill.is-busy .cy-browser-ai-dot {
+  background: var(--brand-mint);
+  box-shadow: 0 0 0 3px var(--brand-mint-dim);
+  animation: cy-browser-pulse 1.1s ease-in-out infinite;
+}
+
+/* ---------------- Navigation Toolbar ---------------- */
+.cy-browser-toolbar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 44px;
+  padding: 6px 10px;
+  background: var(--bg-main);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.cy-browser-nav-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.cy-browser-icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background var(--dur-fast) ease, color var(--dur-fast) ease, border-color var(--dur-fast) ease;
+}
+
+.cy-browser-icon-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cy-browser-icon-btn:active:not(:disabled) {
+  background: var(--bg-surface-active);
+}
+
+.cy-browser-icon-btn:disabled {
+  opacity: 0.34;
+  cursor: default;
+}
+
+.cy-browser-icon-btn.is-active {
+  background: var(--brand-mint-dim);
+  color: var(--brand-mint);
+  border-color: var(--brand-mint-border);
+}
+
+.cy-browser-omnibox {
+  flex: 1 1 auto;
+  min-width: 120px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-surface-hover);
+  border: 1px solid var(--border-hairline);
+  transition:
+    background var(--dur-fast) ease,
+    border-color var(--dur-fast) ease,
+    box-shadow var(--dur-fast) ease;
+}
+
+.cy-browser-omnibox:hover {
+  border-color: var(--border-subtle);
+}
+
+.cy-browser-omnibox:focus-within {
+  background: var(--bg-surface);
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-glow-accent);
+}
+
+.cy-browser-omnibox-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+
+.cy-browser-omnibox-icon.is-secure {
+  color: var(--tone-done);
+}
+
+.cy-browser-omnibox-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-primary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.cy-browser-omnibox-input::placeholder {
+  color: var(--fg-muted);
+  opacity: 0.72;
+}
+
+.cy-browser-zoom-chip {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cy-browser-zoom-chip:hover {
+  color: var(--fg-primary);
+  border-color: var(--border-strong);
+}
+
+.cy-browser-progress-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.cy-browser-progress-bar {
+  width: 38%;
+  height: 100%;
+  background: var(--prism-gradient);
+  border-radius: 2px;
+  animation: cy-browser-progress 1.15s var(--ease-smooth) infinite;
+}
+
+/* ---------------- Embedded Viewport Stage ---------------- */
+.cy-browser-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+}
+
+.cy-browser-root.is-docked .cy-browser-stage {
+  padding: 0;
+}
+
+.cy-browser-viewport-host {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 180px;
+  border-radius: 0;
+  border: 0;
+  background: transparent;
+  overflow: hidden;
+  box-shadow: none;
+}
+
+/* ---------------- Start Page (New Tab) ---------------- */
+.cy-browser-start {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 28px 24px 11vh;
+  overflow-y: auto;
+  background: transparent;
+}
+
+.cy-browser-start-inner {
+  width: 100%;
+  max-width: 560px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+
+.cy-browser-start-brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.cy-browser-start-emblem {
+  width: 48px;
+  height: 48px;
+  border-radius: 15px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent);
+  box-shadow: none;
+}
+
+.cy-browser-start-title {
+  font-size: 20px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--fg-primary);
+  margin: 0;
+}
+
+.cy-browser-start-sub {
+  font-size: 12.5px;
+  color: var(--fg-secondary);
+  margin: 0;
+}
+
+.cy-browser-start-search {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 50px;
+  padding: 0 8px 0 18px;
+  border-radius: 26px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-sm);
+  transition: border-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease;
+}
+
+.cy-browser-start-search:focus-within {
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-glow-accent), var(--shadow-sm);
+}
+
+.cy-browser-start-search input {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-primary);
+  font-size: 14px;
+  outline: none;
+}
+
+.cy-browser-start-search input::placeholder {
+  color: var(--fg-muted);
+  opacity: 0.78;
+}
+
+.cy-browser-start-search-icon {
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+
+.cy-browser-start-go {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 50%;
+  border: none;
+  background: var(--accent);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) ease, transform var(--dur-fast) ease;
+}
+
+.cy-browser-start-go:hover {
+  background: var(--accent-hover);
+  transform: translateX(1px);
+}
+
+/* ---------------- Occluded / Paused Placeholder ---------------- */
+.cy-browser-occluded {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  background: var(--bg-surface);
+  color: var(--fg-secondary);
+  font-size: 12.5px;
+}
+
+[data-theme="prism"] .cy-browser-root,
+[data-theme="prism-light"] .cy-browser-root,
+[data-theme="prism"] .cy-browser-stage,
+[data-theme="prism-light"] .cy-browser-stage {
+  background: transparent;
+}
+
+[data-theme="prism"] .cy-browser-tabstrip,
+[data-theme="prism-light"] .cy-browser-tabstrip,
+[data-theme="prism"] .cy-browser-toolbar,
+[data-theme="prism-light"] .cy-browser-toolbar {
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px);
+}
+
+@keyframes cy-browser-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes cy-browser-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes cy-browser-progress {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}

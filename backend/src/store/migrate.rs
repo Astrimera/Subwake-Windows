@@ -1,7 +1,7 @@
 use crate::error::{Fault, Result};
 use sqlx::SqliteConnection;
 
-pub const VERSION: i64 = 16;
+pub const VERSION: i64 = 17;
 
 pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -> Result<()> {
     let mut version: i64 = sqlx::query_scalar("PRAGMA user_version")
@@ -153,6 +153,15 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
             server TEXT NOT NULL, fingerprint TEXT NOT NULL, PRIMARY KEY(project_id,server))").execute(&mut *db).await?;
         sqlx::query("PRAGMA user_version=16").execute(&mut *db).await?;
         version = 16;
+    }
+    if version == 16 {
+        sqlx::raw_sql(include_str!("schema_v17.sql"))
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("PRAGMA user_version=17")
+            .execute(&mut *db)
+            .await?;
+        version = 17;
     }
     if version != VERSION {
         return Err(Fault::conflict(

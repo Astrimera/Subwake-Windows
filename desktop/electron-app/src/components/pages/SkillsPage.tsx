@@ -24,7 +24,6 @@ import {
   IconFileCode,
   IconFolder,
   IconFolderOpen,
-  IconFolderPlus,
   IconRefresh,
   IconSearch,
   IconTrash,
@@ -148,7 +147,7 @@ export function SkillsPage({
   // Project Context state (AGENTS.md / AGENTS.override.md + .agents/skills)
   const [v1Projects, setV1Projects] = useState<V1Project[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
-  const [contextOpen, setContextOpen] = useState(true);
+  const [contextOpen, setContextOpen] = useState(false);
   const [contextLoading, setContextLoading] = useState(false);
   const [contextError, setContextError] = useState<string | null>(null);
   const [projectContext, setProjectContext] = useState<V1ProjectContext | null>(null);
@@ -466,33 +465,30 @@ export function SkillsPage({
           </div>
         </div>
         <div className="cy-page-actions">
-          {supportsSkillImport && onOpenSkillImport ? (
-            <button
-              type="button"
-              className="cy-btn cy-btn-primary"
-              onClick={onOpenSkillImport}
-            >
-              <IconDownload size={14} />
-              <span>{t("v1.harnessSkillImportBtn")}</span>
-            </button>
-          ) : null}
           <button
             type="button"
             className="cy-btn cy-btn-mint"
-            onClick={() => void handleInstallSkill()}
+            onClick={() => {
+              if (supportsSkillImport && onOpenSkillImport) {
+                onOpenSkillImport();
+              } else {
+                void handleInstallSkill();
+              }
+            }}
             disabled={installing}
           >
-            <IconFolderPlus size={14} />
-            <span>{t("v1.extInstallSkill")}</span>
+            <IconDownload size={14} />
+            <span>{t("v1.harnessSkillImportBtn")}</span>
           </button>
           <button
             type="button"
-            className="cy-btn"
+            className="cy-btn cy-btn-icon"
             onClick={() => void handleRefreshAll()}
             disabled={refreshing || loading}
+            title={t("skills.refresh")}
+            aria-label={t("skills.refresh")}
           >
             <IconRefresh size={14} className={cn((refreshing || loading) && "cy-spin")} />
-            <span>{t("skills.refresh")}</span>
           </button>
         </div>
       </header>
@@ -796,11 +792,17 @@ export function SkillsPage({
               <button
                 type="button"
                 className="cy-btn cy-btn-mint cy-btn-sm"
-                onClick={() => void handleInstallSkill()}
+                onClick={() => {
+                  if (supportsSkillImport && onOpenSkillImport) {
+                    onOpenSkillImport();
+                  } else {
+                    void handleInstallSkill();
+                  }
+                }}
                 disabled={installing}
               >
-                <IconFolderPlus size={13} />
-                <span>{t("v1.extInstallSkill")}</span>
+                <IconDownload size={13} />
+                <span>{t("v1.harnessSkillImportBtn")}</span>
               </button>
             </div>
           ) : (
@@ -883,9 +885,6 @@ export function SkillsPage({
                           ? t("skills.scopeUser")
                           : selectedItem.projectTitle || t("skills.scopeRepo")}
                       </span>
-                      {selectedItem.skill.id ? (
-                        <span className="cy-tag cy-mono">{selectedItem.skill.id}</span>
-                      ) : null}
                     </div>
                     {selectedItem.skill.description ? (
                       <p className="cy-card-subtitle">{selectedItem.skill.description}</p>
@@ -922,23 +921,27 @@ export function SkillsPage({
                     <div className="cy-skill-path-actions">
                       <button
                         type="button"
-                        className="cy-btn cy-btn-sm"
+                        className="cy-btn cy-btn-ghost cy-btn-sm"
+                        title={t("skills.openFile")}
+                        aria-label={t("skills.openFile")}
                         onClick={() =>
                           void handleOpenPath(skillLocation(selectedItem.skill), false)
                         }
                       >
                         <IconExternalLink size={12} />
-                        <span>{t("skills.openFile")}</span>
+                        <span>{t("skills.openShort")}</span>
                       </button>
                       <button
                         type="button"
-                        className="cy-btn cy-btn-sm"
+                        className="cy-btn cy-btn-ghost cy-btn-sm"
+                        title={t("skills.revealFile")}
+                        aria-label={t("skills.revealFile")}
                         onClick={() =>
                           void handleOpenPath(skillLocation(selectedItem.skill), true)
                         }
                       >
                         <IconFolderOpen size={12} />
-                        <span>{t("skills.revealFile")}</span>
+                        <span>{t("skills.revealShort")}</span>
                       </button>
                     </div>
                   </div>

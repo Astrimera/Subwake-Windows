@@ -2,6 +2,8 @@ mod accessibility;
 mod apps;
 mod capture;
 mod input;
+mod overlay;
+mod virtual_desktop;
 mod windows;
 
 use super::{Mode, session::Identity};
@@ -18,10 +20,12 @@ use windows::Window;
 
 pub(super) use windows::identity;
 
+const MAX_BATCH_STEPS: usize = 16;
+
 pub(super) struct Desktop {
-    mode: Mode,
     snapshot: Option<Snapshot>,
     last_child: Option<(String, isize)>,
+    overlay: overlay::CursorOverlay,
     _com: Apartment,
 }
 
@@ -42,6 +46,7 @@ struct Snapshot {
     image_width: i32,
     image_height: i32,
     elements: Vec<::windows::Win32::UI::Accessibility::IUIAutomationElement>,
+    signature: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -64,7 +69,10 @@ enum Action {
     LaunchApp {
         app: String,
     },
-    DesktopState,
+    DesktopState {
+        #[serde(default)]
+        primary_only: bool,
+    },
     PreviewWindow {
         window_id: String,
     },
@@ -74,7 +82,19 @@ enum Action {
         include_screenshot: bool,
         #[serde(default)]
         include_text: bool,
+        #[serde(default)]
+        annotate: bool,
+        #[serde(default)]
+        text_offset: usize,
         crop: Option<Region>,
+    },
+    FindElements {
+        window_id: String,
+        name_contains: Option<String>,
+        control_type: Option<String>,
+        automation_id: Option<String>,
+        #[serde(default = "default_max_results")]
+        max_results: usize,
     },
     ActivateWindow {
         window_id: String,
@@ -86,6 +106,7 @@ enum Action {
         y: Option<i32>,
         width: Option<i32>,
         height: Option<i32>,
+        desktop_id: Option<String>,
         #[serde(default)]
         observe_after: bool,
     },
@@ -97,7 +118,7 @@ enum Action {
     },
     Hover {
         window_id: String,
-        snapshot_id: String,
+        snapshot_id: Option<String>,
         element_index: Option<usize>,
         x: Option<i32>,
         y: Option<i32>,
@@ -108,7 +129,7 @@ enum Action {
     },
     Click {
         window_id: String,
-        snapshot_id: String,
+        snapshot_id: Option<String>,
         element_index: Option<usize>,
         x: Option<i32>,
         y: Option<i32>,
@@ -122,7 +143,7 @@ enum Action {
     },
     Drag {
         window_id: String,
-        snapshot_id: String,
+        snapshot_id: Option<String>,
         x: i32,
         y: i32,
         to_x: i32,
@@ -150,7 +171,7 @@ enum Action {
     },
     Scroll {
         window_id: String,
-        snapshot_id: String,
+        snapshot_id: Option<String>,
         x: i32,
         y: i32,
         #[serde(default)]
@@ -164,7 +185,7 @@ enum Action {
     },
     SetValue {
         window_id: String,
-        snapshot_id: String,
+        snapshot_id: Option<String>,
         element_index: usize,
         value: String,
         #[serde(default)]
@@ -173,11 +194,21 @@ enum Action {
     #[serde(rename = "secondary_action")]
     PerformSecondary {
         window_id: String,
-        snapshot_id: String,
+        snapshot_id: Option<String>,
         element_index: usize,
         name: String,
         #[serde(default)]
         observe_after: bool,
+    },
+    Batch {
+        window_id: String,
+        steps: Vec<Value>,
+        #[serde(default = "yes")]
+        restore_focus: bool,
+        #[serde(default)]
+        observe_after: bool,
+        #[serde(default)]
+        annotate: bool,
     },
 }
 
@@ -189,17 +220,28 @@ fn default_wait_ms() -> u64 {
     600
 }
 
+fn default_max_results() -> usize {
+    40
+}
+
+struct MutationOutcome {
+    method: &'static str,
+    window_title: String,
+    observe_window_id: Option<String>,
+    pre_signature: Option<Vec<u8>>,
+}
+
 impl Desktop {
-    pub(super) fn open(mode: Mode) -> Result<Self> {
+    pub(super) fn open() -> Result<Self> {
         windows::require_interactive()?;
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             RoInitialize(RO_INIT_MULTITHREADED)?;
         }
         Ok(Self {
-            mode,
             snapshot: None,
             last_child: None,
+            overlay: overlay::CursorOverlay::spawn(),
             _com: Apartment,
         })
     }
@@ -217,20 +259,51 @@ impl Desktop {
         }
     }
 
-    pub(super) fn perform(&mut self, args: Value) -> Result<Value> {
-        windows::require_interactive()?;
-        let action: Action =
-            serde_json::from_value(args).context("invalid computer action arguments")?;
-        let is_bg = self.mode == Mode::Background;
+    fn pre_signature_for(&self, window: &Window, needed: bool) -> Option<Vec<u8>> {
+        if !needed {
+            return None;
+        }
+        if let Some(snap) = self.snapshot.as_ref()
+            && snap.window_id == window.id
+            && snap.rect == window.rect
+            && snap.time.elapsed() < Duration::from_secs(12)
+            && let Some(sig) = snap.signature.as_ref()
+        {
+            return Some(sig.clone());
+        }
+        capture::capture_signature(window)
+    }
 
-        let (method, window_title, observe_window_id) = match action {
+    pub(super) fn perform(&mut self, args: Value) -> Result<Value> {
+        self.perform_with_options(args, false)
+    }
+
+    fn perform_with_options(&mut self, mut args: Value, inside_batch: bool) -> Result<Value> {
+        windows::require_interactive()?;
+        let mode: Mode = args
+            .as_object_mut()
+            .and_then(|obj| obj.remove("session"))
+            .map(serde_json::from_value)
+            .transpose()
+            .map_err(|err| anyhow::anyhow!("invalid session mode: {err}"))?
+            .unwrap_or(Mode::Background);
+        let show_cursor = args
+            .as_object_mut()
+            .and_then(|obj| obj.remove("show_cursor"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let action: Action = serde_json::from_value(args)
+            .map_err(|err| anyhow::anyhow!("invalid computer action arguments: {err}"))?;
+        let is_bg = mode == Mode::Background;
+
+        let outcome = match action {
             Action::ListApps => return apps::list(),
             Action::ListWindows => return Ok(json!({"ok": true, "windows": windows::list()?})),
             Action::GetWindow { window_id } => {
                 return Ok(json!({"ok": true, "window": windows::get(&window_id)?}));
             }
-            Action::DesktopState => {
-                let frame = capture::desktop_screenshot()?;
+            Action::DesktopState { primary_only } => {
+                let frame = capture::desktop_screenshot(primary_only)?;
                 let list = windows::list()?;
                 return Ok(json!({
                     "ok": true,
@@ -259,16 +332,87 @@ impl Desktop {
                 window_id,
                 include_screenshot,
                 include_text,
+                annotate,
+                text_offset,
                 crop,
             } => {
-                return self.snapshot(&window_id, include_screenshot, include_text, crop);
+                return self.snapshot(
+                    &window_id,
+                    mode,
+                    include_screenshot,
+                    include_text,
+                    annotate,
+                    text_offset,
+                    crop,
+                );
+            }
+            Action::FindElements {
+                window_id,
+                name_contains,
+                control_type,
+                automation_id,
+                max_results,
+            } => {
+                let window = windows::get(&window_id)?;
+                let found = accessibility::find_elements(
+                    &window,
+                    name_contains.as_deref(),
+                    control_type.as_deref(),
+                    automation_id.as_deref(),
+                    max_results,
+                )?;
+                let rect = window.rect;
+                let (region, image_width, image_height, signature) = match self.snapshot.as_ref() {
+                    Some(prev) if prev.window_id == window.id && prev.rect == rect => (
+                        prev.region,
+                        prev.image_width,
+                        prev.image_height,
+                        prev.signature.clone(),
+                    ),
+                    _ => (
+                        Region {
+                            x: 0,
+                            y: 0,
+                            width: (rect.right - rect.left).max(1),
+                            height: (rect.bottom - rect.top).max(1),
+                        },
+                        (rect.right - rect.left).max(1),
+                        (rect.bottom - rect.top).max(1),
+                        None,
+                    ),
+                };
+                let id = crate::types::id();
+                self.snapshot = Some(Snapshot {
+                    id: id.clone(),
+                    window_id: window.id.clone(),
+                    time: Instant::now(),
+                    rect,
+                    region,
+                    image_width,
+                    image_height,
+                    elements: found.elements,
+                    signature,
+                });
+                let mut out = json!({
+                    "ok": true,
+                    "method": "uia_find_elements",
+                    "window": window,
+                    "window_title": window.title,
+                    "snapshot_id": id
+                });
+                if let Some(obj) = found.state.as_object() {
+                    for (k, v) in obj {
+                        out[k] = v.clone();
+                    }
+                }
+                return Ok(out);
             }
             Action::Wait {
                 ms,
                 title_contains,
                 window_id,
             } => {
-                let clamped = ms.clamp(100, 10_000);
+                let clamped = ms.clamp(50, 10_000);
                 let deadline = Instant::now() + Duration::from_millis(clamped);
                 if title_contains.is_none() && window_id.is_none() {
                     std::thread::sleep(Duration::from_millis(clamped));
@@ -279,7 +423,9 @@ impl Desktop {
                     if let Some(ref wid) = window_id
                         && let Ok(win) = windows::get(wid)
                     {
-                        return Ok(json!({"ok": true, "matched": true, "window": win, "method": "wait"}));
+                        return Ok(
+                            json!({"ok": true, "matched": true, "window": win, "method": "wait"}),
+                        );
                     }
                     if let Some(ref target) = needle {
                         let matches: Vec<_> = windows::list()?
@@ -287,11 +433,15 @@ impl Desktop {
                             .filter(|w| w.title.to_ascii_lowercase().contains(target))
                             .collect();
                         if !matches.is_empty() {
-                            return Ok(json!({"ok": true, "matched": true, "windows": matches, "method": "wait"}));
+                            return Ok(
+                                json!({"ok": true, "matched": true, "windows": matches, "method": "wait"}),
+                            );
                         }
                     }
                     if Instant::now() >= deadline {
-                        return Ok(json!({"ok": true, "matched": false, "waited_ms": clamped, "method": "wait"}));
+                        return Ok(
+                            json!({"ok": true, "matched": false, "waited_ms": clamped, "method": "wait"}),
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(150));
                 }
@@ -310,7 +460,9 @@ impl Desktop {
                     "background mode does not steal foreground focus; use foreground session only if you explicitly want to bring this window to the front"
                 );
                 input::activate(&window)?;
-                self.snapshot = None;
+                if !inside_batch {
+                    self.snapshot = None;
+                }
                 return Ok(json!({
                     "ok": true,
                     "method": "foreground_activate",
@@ -324,17 +476,30 @@ impl Desktop {
                 y,
                 width,
                 height,
+                desktop_id,
                 observe_after,
             } => {
                 let window = windows::get(&window_id)?;
                 let title = window.title.clone();
-                let m = windows::manage(&window, &operation, x, y, width, height, !is_bg)?;
-                (
-                    m,
-                    title,
-                    (observe_after && !operation.eq_ignore_ascii_case("close"))
-                        .then_some(window_id),
-                )
+                let should_observe =
+                    observe_after && !inside_batch && !operation.eq_ignore_ascii_case("close");
+                let pre_sig = self.pre_signature_for(&window, should_observe);
+                let m = windows::manage(
+                    &window,
+                    &operation,
+                    x,
+                    y,
+                    width,
+                    height,
+                    desktop_id.as_deref(),
+                    !is_bg,
+                )?;
+                MutationOutcome {
+                    method: m,
+                    window_title: title,
+                    observe_window_id: should_observe.then_some(window_id),
+                    pre_signature: pre_sig,
+                }
             }
             Action::Hover {
                 window_id,
@@ -347,8 +512,10 @@ impl Desktop {
             } => {
                 let window = windows::get(&window_id)?;
                 let title = window.title.clone();
+                let should_observe = observe_after && !inside_batch;
+                let pre_sig = self.pre_signature_for(&window, should_observe);
                 let point = {
-                    let snapshot = self.bound(&window, &snapshot_id)?;
+                    let snapshot = self.bound(&window, snapshot_id.as_deref())?;
                     match (element_index, x, y) {
                         (Some(index), None, None) => {
                             accessibility::click_point(snapshot.element(index)?)?
@@ -357,6 +524,9 @@ impl Desktop {
                         _ => bail!("supply either element_index or x and y"),
                     }
                 };
+                if show_cursor {
+                    self.overlay.show_at(point.0, point.1);
+                }
                 let m = if is_bg {
                     let child = input::bg_hover(&window, point)?;
                     self.remember_child(&window_id, child);
@@ -365,7 +535,12 @@ impl Desktop {
                     input::hover(&window, point, restore_focus)?;
                     "foreground_send_input"
                 };
-                (m, title, observe_after.then_some(window_id))
+                MutationOutcome {
+                    method: m,
+                    window_title: title,
+                    observe_window_id: should_observe.then_some(window_id),
+                    pre_signature: pre_sig,
+                }
             }
             Action::Click {
                 window_id,
@@ -382,22 +557,36 @@ impl Desktop {
                 let title = window.title.clone();
                 let count = click_count.unwrap_or(1);
                 ensure!((1..=3).contains(&count), "click count must be 1–3");
+                let should_observe = observe_after && !inside_batch;
+                let pre_sig = self.pre_signature_for(&window, should_observe);
                 let m = match (element_index, x, y) {
                     (Some(index), None, None) => {
-                        let (direct_method, child_opt, fallback_pt) = {
-                            let snapshot = self.bound(&window, &snapshot_id)?;
+                        let (direct_method, child_opt, visual_pt, fallback_pt) = {
+                            let snapshot = self.bound(&window, snapshot_id.as_deref())?;
                             let element = snapshot.element(index)?;
                             let child_opt = accessibility::native_hwnd(element);
+                            let pt_hint = accessibility::click_point(element).ok();
                             if count == 1 && button == input::Button::Left {
                                 if let Some(method) = accessibility::try_direct_click(element)? {
-                                    (Some(method), child_opt, None)
+                                    (Some(method), child_opt, pt_hint, None)
                                 } else {
-                                    (None, child_opt, Some(accessibility::click_point(element)?))
+                                    let pt = match pt_hint {
+                                        Some(p) => p,
+                                        None => accessibility::click_point(element)?,
+                                    };
+                                    (None, child_opt, Some(pt), Some(pt))
                                 }
                             } else {
-                                (None, child_opt, Some(accessibility::click_point(element)?))
+                                let pt = match pt_hint {
+                                    Some(p) => p,
+                                    None => accessibility::click_point(element)?,
+                                };
+                                (None, child_opt, Some(pt), Some(pt))
                             }
                         };
+                        if show_cursor && let Some(pt) = visual_pt {
+                            self.overlay.show_at(pt.0, pt.1);
+                        }
                         if let Some(child) = child_opt {
                             self.remember_child(&window_id, child);
                         }
@@ -416,7 +605,12 @@ impl Desktop {
                         }
                     }
                     (None, Some(ix), Some(iy)) => {
-                        let pt = self.bound(&window, &snapshot_id)?.position(ix, iy)?;
+                        let pt = self
+                            .bound(&window, snapshot_id.as_deref())?
+                            .position(ix, iy)?;
+                        if show_cursor {
+                            self.overlay.show_at(pt.0, pt.1);
+                        }
                         if is_bg {
                             let child = input::bg_click(&window, pt, button, count)?;
                             self.remember_child(&window_id, child);
@@ -428,7 +622,12 @@ impl Desktop {
                     }
                     _ => bail!("supply either element_index or x and y"),
                 };
-                (m, title, observe_after.then_some(window_id))
+                MutationOutcome {
+                    method: m,
+                    window_title: title,
+                    observe_window_id: should_observe.then_some(window_id),
+                    pre_signature: pre_sig,
+                }
             }
             Action::Drag {
                 window_id,
@@ -442,10 +641,15 @@ impl Desktop {
             } => {
                 let window = windows::get(&window_id)?;
                 let title = window.title.clone();
+                let should_observe = observe_after && !inside_batch;
+                let pre_sig = self.pre_signature_for(&window, should_observe);
                 let (from, to) = {
-                    let snapshot = self.bound(&window, &snapshot_id)?;
+                    let snapshot = self.bound(&window, snapshot_id.as_deref())?;
                     (snapshot.position(x, y)?, snapshot.position(to_x, to_y)?)
                 };
+                if show_cursor {
+                    self.overlay.show_at(from.0, from.1);
+                }
                 let m = if is_bg {
                     let child = input::bg_drag(&window, from, to)?;
                     self.remember_child(&window_id, child);
@@ -454,7 +658,15 @@ impl Desktop {
                     input::drag(&window, from, to, restore_focus)?;
                     "foreground_send_input"
                 };
-                (m, title, observe_after.then_some(window_id))
+                if show_cursor {
+                    self.overlay.show_at(to.0, to.1);
+                }
+                MutationOutcome {
+                    method: m,
+                    window_title: title,
+                    observe_window_id: should_observe.then_some(window_id),
+                    pre_signature: pre_sig,
+                }
             }
             Action::PressKey {
                 window_id,
@@ -464,15 +676,44 @@ impl Desktop {
             } => {
                 let window = windows::get(&window_id)?;
                 let title = window.title.clone();
+                // Honest Background Action Ladder: Chromium/Electron/WinUI ignore background
+                // PostMessageW modifier chords (Ctrl/Alt/Win). Report cleanly instead of faking ok=true.
+                if is_bg
+                    && input::chord_has_modifier(&key)
+                    && windows::is_host_ignoring_bg_chords(&window)
+                {
+                    return Ok(json!({
+                        "ok": false,
+                        "background_unavailable": true,
+                        "escalation_recommended": "foreground",
+                        "method": "background_blocked_modifier_chord",
+                        "window_title": title,
+                        "window_class": window.class_name,
+                        "error": format!(
+                            "background PostMessageW cannot deliver modifier chord '{}' to {} ({}); retry with session=\"foreground\" (with restore_focus=true) or use find_elements + UIA element click instead",
+                            key,
+                            window.app.as_deref().unwrap_or("this app"),
+                            window.class_name.as_deref().unwrap_or("modern host")
+                        )
+                    }));
+                }
+                let should_observe = observe_after && !inside_batch;
+                let pre_sig = self.pre_signature_for(&window, should_observe);
                 let m = if is_bg {
-                    let child = input::bg_press_key(&window, self.preferred_child(&window_id), &key)?;
+                    let child =
+                        input::bg_press_key(&window, self.preferred_child(&window_id), &key)?;
                     self.remember_child(&window_id, child);
                     "background_message"
                 } else {
                     input::press_key(&window, &key, restore_focus)?;
                     "foreground_send_input"
                 };
-                (m, title, observe_after.then_some(window_id))
+                MutationOutcome {
+                    method: m,
+                    window_title: title,
+                    observe_window_id: should_observe.then_some(window_id),
+                    pre_signature: pre_sig,
+                }
             }
             Action::TypeText {
                 window_id,
@@ -482,6 +723,8 @@ impl Desktop {
             } => {
                 let window = windows::get(&window_id)?;
                 let title = window.title.clone();
+                let should_observe = observe_after && !inside_batch;
+                let pre_sig = self.pre_signature_for(&window, should_observe);
                 let m = if is_bg {
                     let child =
                         input::bg_type_text(&window, self.preferred_child(&window_id), &text)?;
@@ -491,7 +734,12 @@ impl Desktop {
                     input::type_text(&window, &text, restore_focus)?;
                     "foreground_send_input"
                 };
-                (m, title, observe_after.then_some(window_id))
+                MutationOutcome {
+                    method: m,
+                    window_title: title,
+                    observe_window_id: should_observe.then_some(window_id),
+                    pre_signature: pre_sig,
+                }
             }
             Action::Scroll {
                 window_id,
@@ -505,7 +753,14 @@ impl Desktop {
             } => {
                 let window = windows::get(&window_id)?;
                 let title = window.title.clone();
-                let point = self.bound(&window, &snapshot_id)?.position(x, y)?;
+                let should_observe = observe_after && !inside_batch;
+                let pre_sig = self.pre_signature_for(&window, should_observe);
+                let point = self
+                    .bound(&window, snapshot_id.as_deref())?
+                    .position(x, y)?;
+                if show_cursor {
+                    self.overlay.show_at(point.0, point.1);
+                }
                 let m = if is_bg {
                     let child = input::bg_scroll(&window, point, scroll_x, scroll_y)?;
                     self.remember_child(&window_id, child);
@@ -514,7 +769,12 @@ impl Desktop {
                     input::scroll(&window, point, scroll_x, scroll_y, restore_focus)?;
                     "foreground_send_input"
                 };
-                (m, title, observe_after.then_some(window_id))
+                MutationOutcome {
+                    method: m,
+                    window_title: title,
+                    observe_window_id: should_observe.then_some(window_id),
+                    pre_signature: pre_sig,
+                }
             }
             Action::SetValue {
                 window_id,
@@ -525,11 +785,19 @@ impl Desktop {
             } => {
                 let window = windows::get(&window_id)?;
                 let title = window.title.clone();
+                let should_observe = observe_after && !inside_batch;
+                let pre_sig = self.pre_signature_for(&window, should_observe);
                 let m = accessibility::set_value(
-                    self.bound(&window, &snapshot_id)?.element(element_index)?,
+                    self.bound(&window, snapshot_id.as_deref())?
+                        .element(element_index)?,
                     &value,
                 )?;
-                (m, title, observe_after.then_some(window_id))
+                MutationOutcome {
+                    method: m,
+                    window_title: title,
+                    observe_window_id: should_observe.then_some(window_id),
+                    pre_signature: pre_sig,
+                }
             }
             Action::PerformSecondary {
                 window_id,
@@ -540,43 +808,294 @@ impl Desktop {
             } => {
                 let window = windows::get(&window_id)?;
                 let title = window.title.clone();
-                let element = self.bound(&window, &snapshot_id)?.element(element_index)?;
+                let should_observe = observe_after && !inside_batch;
+                let pre_sig = self.pre_signature_for(&window, should_observe);
+                let element = self
+                    .bound(&window, snapshot_id.as_deref())?
+                    .element(element_index)?;
                 let m = accessibility::action(&window, element, &name, !is_bg)?;
-                (m, title, observe_after.then_some(window_id))
+                MutationOutcome {
+                    method: m,
+                    window_title: title,
+                    observe_window_id: should_observe.then_some(window_id),
+                    pre_signature: pre_sig,
+                }
+            }
+            Action::Batch {
+                window_id,
+                steps,
+                restore_focus,
+                observe_after,
+                annotate,
+            } => {
+                ensure!(!inside_batch, "nested batch actions are not allowed");
+                return self.perform_batch(
+                    &window_id,
+                    mode,
+                    show_cursor,
+                    steps,
+                    restore_focus,
+                    observe_after,
+                    annotate,
+                );
             }
         };
 
-        self.snapshot = None;
+        if !inside_batch {
+            self.snapshot = None;
+        }
         let mut out = json!({
             "ok": true,
-            "method": method,
-            "window_title": window_title
+            "method": outcome.method,
+            "window_title": outcome.window_title
         });
-        if let Some(wid) = observe_window_id {
+        if let Some(wid) = outcome.observe_window_id {
             std::thread::sleep(Duration::from_millis(150));
-            if let Ok(mut observed) = self.snapshot(&wid, true, false, None) {
-                if let Some(obj) = observed.as_object_mut() {
-                    for key in ["snapshot_id", "screenshot", "image_png", "window"] {
-                        if let Some(val) = obj.remove(key) {
-                            out[key] = val;
-                        }
-                    }
-                }
-            }
+            self.attach_post_observation(
+                &mut out,
+                &wid,
+                mode,
+                false,
+                &outcome.window_title,
+                outcome.method,
+                outcome.pre_signature.as_deref(),
+            );
         }
         Ok(out)
     }
 
-    fn bound(&self, window: &Window, id: &str) -> Result<&Snapshot> {
+    #[allow(clippy::too_many_arguments)]
+    fn perform_batch(
+        &mut self,
+        window_id: &str,
+        mode: Mode,
+        show_cursor: bool,
+        steps: Vec<Value>,
+        restore_focus: bool,
+        observe_after: bool,
+        annotate: bool,
+    ) -> Result<Value> {
+        ensure!(
+            !steps.is_empty() && steps.len() <= MAX_BATCH_STEPS,
+            "batch must contain 1–{MAX_BATCH_STEPS} steps"
+        );
+        let is_bg = mode == Mode::Background;
+        let window = windows::get(window_id)?;
+        let pre_title = window.title.clone();
+        let pre_sig = self.pre_signature_for(&window, observe_after);
+
+        // In foreground mode, hold ONE FocusGuard across the entire batch so the user's
+        // focus never flickers between sub-steps and modifiers/text stay atomic.
+        let batch_guard = if !is_bg {
+            input::ensure_injectable(&window)?;
+            let guard = input::FocusGuard::capture_with_settle(restore_focus, window.hwnd, 65);
+            input::activate(&window)?;
+            Some(guard)
+        } else {
+            None
+        };
+
+        let mut step_results = Vec::with_capacity(steps.len());
+        let mut failure: Option<(usize, Value)> = None;
+
+        for (idx, mut step) in steps.into_iter().enumerate() {
+            let Some(obj) = step.as_object_mut() else {
+                failure = Some((
+                    idx,
+                    json!({"ok": false, "error": format!("batch step {idx} must be an object")}),
+                ));
+                break;
+            };
+            let sub_action = obj
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_owned();
+            if !matches!(
+                sub_action.as_str(),
+                "hover"
+                    | "click"
+                    | "drag"
+                    | "press_key"
+                    | "type_text"
+                    | "scroll"
+                    | "set_value"
+                    | "secondary_action"
+                    | "wait"
+                    | "manage_window"
+            ) {
+                failure = Some((
+                    idx,
+                    json!({
+                        "ok": false,
+                        "error": format!("action '{}' is not allowed inside batch", sub_action)
+                    }),
+                ));
+                break;
+            }
+            if sub_action != "wait" {
+                if let Some(existing_wid) = obj.get("window_id").and_then(|v| v.as_str())
+                    && existing_wid != window_id
+                {
+                    failure = Some((
+                        idx,
+                        json!({"ok": false, "error": "batch step window_id must match the batch window_id"}),
+                    ));
+                    break;
+                }
+                obj.insert("window_id".into(), json!(window_id));
+            }
+            obj.insert("session".into(), json!(mode));
+            obj.insert("show_cursor".into(), json!(show_cursor));
+            if matches!(
+                sub_action.as_str(),
+                "hover" | "click" | "drag" | "press_key" | "type_text" | "scroll"
+            ) {
+                obj.insert("restore_focus".into(), json!(false));
+            }
+            if sub_action != "wait" {
+                obj.insert("observe_after".into(), json!(false));
+            }
+
+            match self.perform_with_options(step, true) {
+                Ok(res) => {
+                    let ok = res["ok"].as_bool().unwrap_or(true);
+                    if !ok {
+                        failure = Some((idx, res));
+                        break;
+                    }
+                    step_results.push(json!({
+                        "index": idx,
+                        "action": sub_action,
+                        "method": res["method"]
+                    }));
+                }
+                Err(err) => {
+                    failure = Some((idx, json!({"ok": false, "error": err.to_string()})));
+                    break;
+                }
+            }
+            if sub_action != "wait" && idx + 1 < step_results.capacity() {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        // Release FocusGuard (settle + restore user focus) before post-observation capture.
+        drop(batch_guard);
+        self.snapshot = None;
+
+        if let Some((failed_idx, err_obj)) = failure {
+            let mut out = json!({
+                "ok": false,
+                "method": "batch",
+                "window_title": pre_title,
+                "completed_steps": step_results.len(),
+                "failed_step_index": failed_idx,
+                "steps": step_results,
+                "error": err_obj["error"].as_str().unwrap_or("batch step failed")
+            });
+            if err_obj["background_unavailable"].as_bool().unwrap_or(false) {
+                out["background_unavailable"] = json!(true);
+                out["escalation_recommended"] = err_obj["escalation_recommended"].clone();
+            }
+            return Ok(out);
+        }
+
+        let mut out = json!({
+            "ok": true,
+            "method": if is_bg { "batch_background" } else { "batch_foreground" },
+            "window_title": pre_title,
+            "completed_steps": step_results.len(),
+            "steps": step_results
+        });
+        if observe_after {
+            std::thread::sleep(Duration::from_millis(120));
+            let batch_method = if is_bg {
+                "batch_background"
+            } else {
+                "batch_foreground"
+            };
+            self.attach_post_observation(
+                &mut out,
+                window_id,
+                mode,
+                annotate,
+                &pre_title,
+                batch_method,
+                pre_sig.as_deref(),
+            );
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_post_observation(
+        &mut self,
+        out: &mut Value,
+        wid: &str,
+        mode: Mode,
+        annotate: bool,
+        pre_title: &str,
+        method: &str,
+        pre_sig: Option<&[u8]>,
+    ) {
+        if let Ok(mut observed) = self.snapshot(wid, mode, true, false, annotate, 0, None) {
+            let after_title = observed["window"]["title"]
+                .as_str()
+                .unwrap_or(pre_title)
+                .to_owned();
+            let title_changed = after_title != pre_title;
+            let after_sig = self
+                .snapshot
+                .as_ref()
+                .and_then(|snap| snap.signature.as_deref());
+            let changed_pct = match (pre_sig, after_sig) {
+                (Some(before), Some(after)) => Some(capture::diff_percent(before, after)),
+                _ => None,
+            };
+            let effect_verified = title_changed
+                || changed_pct.is_some_and(|pct| pct >= 0.15)
+                || method.starts_with("uia_");
+
+            out["title_changed"] = json!(title_changed);
+            if let Some(pct) = changed_pct {
+                out["changed_pixels_pct"] = json!(pct);
+            }
+            out["effect_verified"] = json!(effect_verified);
+            if mode == Mode::Background
+                && !effect_verified
+                && changed_pct.is_some()
+                && !method.starts_with("uia_")
+            {
+                out["verification_hint"] = json!(
+                    "Window pixels and title did not visibly change after background input. If this app ignores unfocused messages here, try find_elements + UIA click/set_value or retry with session=\"foreground\" (restore_focus=true)."
+                );
+            }
+
+            if let Some(obj) = observed.as_object_mut() {
+                for key in ["snapshot_id", "screenshot", "image_png", "window"] {
+                    if let Some(val) = obj.remove(key) {
+                        out[key] = val;
+                    }
+                }
+            }
+        }
+    }
+
+    fn bound(&self, window: &Window, id: Option<&str>) -> Result<&Snapshot> {
         let snapshot = self
             .snapshot
             .as_ref()
             .filter(|snapshot| {
-                snapshot.id == id
+                id.is_none_or(|expected| snapshot.id == expected)
                     && snapshot.window_id == window.id
                     && snapshot.time.elapsed() < Duration::from_secs(120)
             })
-            .context("snapshot expired; observe window_state again")?;
+            .context(if id.is_some() {
+                "snapshot expired or mismatched; observe window_state again"
+            } else {
+                "no active snapshot for this window; observe window_state or find_elements first"
+            })?;
         ensure!(
             snapshot.rect == window.rect,
             "window moved or resized; observe it again"
@@ -584,11 +1103,15 @@ impl Desktop {
         Ok(snapshot)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn snapshot(
         &mut self,
         window_id: &str,
+        mode: Mode,
         screenshot: bool,
         text: bool,
+        annotate: bool,
+        text_offset: usize,
         crop: Option<Region>,
     ) -> Result<Value> {
         ensure!(
@@ -596,7 +1119,7 @@ impl Desktop {
             "request a screenshot or accessibility text"
         );
         let mut window = windows::get(window_id)?;
-        if self.mode == Mode::Background && window.minimized && screenshot {
+        if mode == Mode::Background && window.minimized && screenshot {
             window = windows::ensure_renderable_in_background(&window)?;
         }
         let rect = window.rect;
@@ -617,14 +1140,21 @@ impl Desktop {
         );
         let mut result = json!({"ok": true, "window": window, "window_title": window.title});
         let mut elements = Vec::new();
+        let mut annotatable = Vec::new();
         let mut image_width = region.width;
         let mut image_height = region.height;
+        let mut signature = None;
 
-        if text {
-            match accessibility::inspect(&window) {
-                Ok((state, nodes)) => {
-                    result["accessibility"] = state;
-                    elements = nodes;
+        if text || (annotate && screenshot) {
+            match accessibility::inspect(&window, text_offset) {
+                Ok(inspected) => {
+                    if text {
+                        result["accessibility"] = inspected.state;
+                    }
+                    elements = inspected.elements;
+                    if annotate {
+                        annotatable = inspected.annotatable;
+                    }
                 }
                 Err(error) if screenshot => {
                     result["accessibility_error"] = json!(error.to_string())
@@ -633,10 +1163,11 @@ impl Desktop {
             }
         }
         if screenshot {
-            match capture::screenshot(&window, region) {
+            match capture::screenshot(&window, region, &annotatable) {
                 Ok(frame) => {
                     image_width = frame.image_width;
                     image_height = frame.image_height;
+                    signature = Some(frame.signature);
                     result["method"] = json!(frame.method);
                     result["screenshot"] = frame.details;
                     result["image_png"] = json!(frame.base64);
@@ -657,6 +1188,7 @@ impl Desktop {
             image_width,
             image_height,
             elements,
+            signature,
         });
         result["snapshot_id"] = json!(id);
         Ok(result)
@@ -717,6 +1249,7 @@ mod tests {
             image_width: 1600,
             image_height: 900,
             elements: Vec::new(),
+            signature: None,
         };
         // Center of scaled 1600x900 image -> center of 3200x1800 window at (100, 50)
         assert_eq!(snap.position(800, 450).unwrap(), (1700, 950));
@@ -735,5 +1268,20 @@ mod tests {
             ..snap
         };
         assert_eq!(cropped.position(100, 50).unwrap(), (600, 300));
+    }
+
+    #[test]
+    fn serde_error_reports_missing_or_unknown_fields_clearly() {
+        let err = serde_json::from_value::<Action>(json!({
+            "action": "click",
+            "bogus_param": 1
+        }))
+        .err()
+        .expect("expected invalid action error")
+        .to_string();
+        assert!(
+            err.contains("window_id") || err.contains("bogus_param"),
+            "expected specific serde error, got: {err}"
+        );
     }
 }

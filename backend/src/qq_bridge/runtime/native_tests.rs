@@ -100,3 +100,80 @@ async fn disconnected_native_runtime_leaves_file_delivery_pending() {
     .unwrap();
     assert_eq!(status, "queued");
 }
+
+#[tokio::test]
+async fn collect_top_replies_forwards_scheduled_followup_in_waiting_workers_without_blocking() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::open(directory.path().to_owned()).await.unwrap();
+    let bridge = QqBridge::new().unwrap();
+    apply_patch(
+        &store,
+        QqBridgeConfigPatch {
+            enabled: Some(true),
+            sync_all_replies: Some(true),
+            allowed_users: Some(vec!["749515429".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    state_set(&store, "top_watermark_seq", "0").await.unwrap();
+    let cfg = load_config(&store).await.unwrap();
+
+    // Insert a scheduled follow-up run on `top` that initially starts `running`, then yields to `waiting_workers`
+    let run_id = "followup-run-1";
+    let wakeup = json!({
+        "trigger_rule": "followup",
+        "cause": "later",
+        "followup_id": "f-1",
+        "responsibility_id": Value::Null,
+        "hop_count": 1
+    })
+    .to_string();
+    let ts = now();
+    sqlx::query(
+        "INSERT INTO runs(id,chat_id,request_key,request_hash,state,model_id,steps,max_steps,answer_ready,cancel_requested,created_at,updated_at,wakeup_cause,silent)
+         VALUES(?,'top','followup:f-1','hash','running','m1',1,0,0,0,?,?,?,0)",
+    )
+    .bind(run_id)
+    .bind(ts)
+    .bind(ts)
+    .bind(&wakeup)
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    let msg_item = serde_json::to_string(&Item::Assistant {
+        text: "诊断补强的相关回归已通过，正在进行独立审查。".into(),
+        calls: Vec::new(),
+        provider_items: Vec::new(),
+    })
+    .unwrap();
+    sqlx::query("INSERT INTO messages(chat_id,run_id,item,created_at) VALUES('top',?,?,?)")
+        .bind(run_id)
+        .bind(&msg_item)
+        .bind(ts)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+    // While `running`, scheduled run still pauses so silent heartbeats cannot leak intermediate text
+    bridge.collect_top_replies(&store, &cfg).await.unwrap();
+    assert_eq!(recent_outgoing(&store, 10).await.unwrap().len(), 0);
+
+    // Once the scheduled follow-up yields into `waiting_workers`, replies MUST flush to QQ immediately
+    sqlx::query("UPDATE runs SET state='waiting_workers' WHERE id=?")
+        .bind(run_id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    bridge.collect_top_replies(&store, &cfg).await.unwrap();
+    let outgoing = recent_outgoing(&store, 10).await.unwrap();
+    assert_eq!(outgoing.len(), 1);
+    assert!(
+        outgoing[0]
+            .text_content
+            .as_deref()
+            .unwrap_or("")
+            .contains("诊断补强的相关回归已通过")
+    );
+}

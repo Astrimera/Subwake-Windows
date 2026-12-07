@@ -225,7 +225,7 @@ pub(crate) fn format_identity_prompt(tier: Tier, coordinator_name: Option<&str>)
         Tier::Coordinator => format!(
             "\n<coordinator_identity>\nYour custom name chosen by the user is \"{name}\". Always identify yourself as \"{name}\" when introducing or referring to yourself, and respond naturally whenever the user calls you \"{name}\".\n</coordinator_identity>"
         ),
-        Tier::Manager | Tier::Worker => format!(
+        Tier::Manager | Tier::Worker | Tier::Responsibility => format!(
             "\n<coordinator_identity>\nThe user's top-level executive assistant is named \"{name}\". Refer to that top-level coordinator as \"{name}\" when mentioning them.\n</coordinator_identity>"
         ),
         Tier::Quick => String::new(),

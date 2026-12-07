@@ -1,6 +1,7 @@
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppPageId,
+  BuiltinBrowserStatus,
   ChatDensity,
   ChatMessageJump,
   ComposerAttachment,
@@ -110,7 +111,9 @@ import {
 } from "./components/HarnessImportModal";
 import { ArtifactPreviewModal } from "./components/ArtifactPreviewModal";
 import { SvgEditorModal } from "./components/svg/SvgEditorModal";
+import { BrowserPanel } from "./components/BrowserPanel";
 import { PrismAtmosphere } from "./components/PrismAtmosphere";
+import { SpatialRoomStage } from "./components/SpatialRoomStage";
 import {
   cloneDefaultPrismToneConfig,
   getActivePrismToneConfig,
@@ -122,6 +125,19 @@ import {
   type PrismTone,
   type PrismToneConfig,
 } from "./lib/prismSettings";
+import {
+  applyAccentToRoot,
+  loadAccentColor,
+  loadUi3dMode,
+  normalizeAccentHex,
+  saveAccentColor,
+  saveUi3dMode,
+} from "./lib/appearanceSettings";
+import {
+  createSpatialCameraController,
+  type SpatialCameraController,
+  type SpatialCameraPreset,
+} from "./lib/ui3dTilt";
 import { ErrorBoundary, ToastStack, type ToastItem, type ToastTone } from "./components/ErrorBoundary";
 import { SubwakeMarkLarge, IconAlert, IconCalendar, IconDatabase, IconKey, IconRefresh } from "./components/Icons";
 
@@ -136,9 +152,6 @@ const McpPage = React.lazy(() =>
 );
 const AgentsHooksPage = React.lazy(() =>
   import("./components/pages/AgentsHooksPage").then((m) => ({ default: m.AgentsHooksPage }))
-);
-const AutomationsPage = React.lazy(() =>
-  import("./components/pages/AutomationsPage").then((m) => ({ default: m.AutomationsPage }))
 );
 const MonitorPage = React.lazy(() =>
   import("./components/pages/MonitorPage").then((m) => ({ default: m.MonitorPage }))
@@ -159,11 +172,13 @@ const LS_SIDEBAR = "subwake-sidebar-open";
 const LS_PAGE = "subwake-active-page";
 const LS_SIDEBAR_W = "subwake-sidebar-w";
 const LS_INSPECTOR_W = "subwake-inspector-w";
+const LS_BROWSER_DOCK_W = "subwake-browser-dock-w";
 const LS_UI_SCALE = "subwake-ui-scale";
 const LS_CHAT_DENSITY = "subwake-chat-density";
 
 const DEFAULT_SIDEBAR_W = 268;
 const DEFAULT_INSPECTOR_W = 356;
+const DEFAULT_BROWSER_DOCK_W = 540;
 
 const VALID_PAGES = new Set<AppPageId>([
   "subwake",
@@ -174,6 +189,7 @@ const VALID_PAGES = new Set<AppPageId>([
   "agents",
   "automations",
   "monitor",
+  "browser",
   "settings",
 ]);
 
@@ -186,6 +202,7 @@ const NUMBER_SHORTCUT_PAGES: AppPageId[] = [
   "agents",
   "automations",
   "monitor",
+  "browser",
 ];
 
 function readStorage<T>(key: string, fallback: T): T {
@@ -236,6 +253,33 @@ function formatEventText(ev: V1Event): string {
 
 export function App() {
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus | null>(null);
+  const [builtinBrowserStatus, setBuiltinBrowserStatus] = useState<BuiltinBrowserStatus | null>(null);
+  const [browserDockOpen, setBrowserDockOpen] = useState(false);
+  const browserDockDismissedRef = useRef(false);
+  const closeBrowserDock = useCallback(() => {
+    browserDockDismissedRef.current = true;
+    setBrowserDockOpen(false);
+    if (hasDesktopBridge()) {
+      void desktopBridge.setBuiltinBrowserViewport({ visible: false }).catch(() => {});
+    }
+  }, []);
+  const openBrowserDock = useCallback(() => {
+    browserDockDismissedRef.current = false;
+    setBrowserDockOpen(true);
+  }, []);
+  const [browserDockWidth, setBrowserDockWidth] = useState<number>(() => {
+    const n = Number(readStringStorage(LS_BROWSER_DOCK_W, String(DEFAULT_BROWSER_DOCK_W)));
+    return Number.isFinite(n) && n >= 360 && n <= 1200 ? n : DEFAULT_BROWSER_DOCK_W;
+  });
+  const [titlebarPopoverOpen, setTitlebarPopoverOpen] = useState(false);
+  const handleChangeBrowserDockWidth = useCallback((nextWidth: number) => {
+    setBrowserDockWidth(nextWidth);
+    try {
+      localStorage.setItem(LS_BROWSER_DOCK_W, String(nextWidth));
+    } catch {
+      // ignore
+    }
+  }, []);
   useEffect(() => {
     if (!hasDesktopBridge()) return;
     let active = true;
@@ -247,9 +291,51 @@ export function App() {
     void desktopBridge.getUpdateStatus().then((status) => {
       if (active && !receivedEvent) setDesktopUpdate(status);
     }).catch(() => {});
+    let receivedBrowserEvent = false;
+    const unsubscribeBrowser = desktopBridge.onBuiltinBrowserStatus((status) => {
+      receivedBrowserEvent = true;
+      if (active) setBuiltinBrowserStatus(status);
+    });
+    const unsubscribeBrowserReveal = desktopBridge.onBuiltinBrowserReveal((req) => {
+      if (!active) return;
+      if (req.hide) {
+        browserDockDismissedRef.current = true;
+        setBrowserDockOpen(false);
+        setActivePage((prev) => (prev === "browser" ? "subwake" : prev));
+        void desktopBridge.setBuiltinBrowserViewport({ visible: false }).catch(() => {});
+        return;
+      }
+      if (req.mode === "page") {
+        browserDockDismissedRef.current = false;
+        setBrowserDockOpen(false);
+        setActivePage("browser");
+        return;
+      }
+      // Respect the user's explicit sidebar collapse during background/automatic AI navigation.
+      if (req.mode === "auto" && !req.focus && browserDockDismissedRef.current) {
+        return;
+      }
+      if (req.mode === "user" || req.focus) {
+        browserDockDismissedRef.current = false;
+      }
+      setActivePage((curr) => {
+        if (curr === "browser") return curr;
+        if (curr === "subwake" || curr === "quick") {
+          setBrowserDockOpen(true);
+          return curr;
+        }
+        setBrowserDockOpen(false);
+        return "browser";
+      });
+    });
+    void desktopBridge.getBuiltinBrowserStatus().then((status) => {
+      if (active && !receivedBrowserEvent && status) setBuiltinBrowserStatus(status);
+    }).catch(() => {});
     return () => {
       active = false;
       unsubscribe();
+      unsubscribeBrowser();
+      unsubscribeBrowserReveal();
     };
   }, []);
   const { t } = useI18n();
@@ -276,6 +362,15 @@ export function App() {
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
     resolveTheme(themePref, prismSettings.tone)
   );
+  const [accentColor, setAccentColor] = useState<string>(() => loadAccentColor());
+  const [ui3dMode, setUi3dMode] = useState<boolean>(() => loadUi3dMode());
+  const [ui3dAnimPhase, setUi3dAnimPhase] = useState<"idle" | "entering" | "leaving">("idle");
+  const [spatialPreset, setSpatialPreset] = useState<SpatialCameraPreset | null>("spatial");
+  const [spatialCam, setSpatialCam] = useState<SpatialCameraController | null>(null);
+  const ui3dAnimTimerRef = useRef<number | null>(null);
+  const spatialCamRef = useRef<SpatialCameraController | null>(null);
+  const spatialViewportRef = useRef<HTMLDivElement | null>(null);
+  const spatialAnimateEnterRef = useRef<boolean>(false);
   const [uiScale, setUiScale] = useState<UiScale>(() => {
     const stored = readStringStorage(LS_UI_SCALE, "default");
     return stored === "compact" || stored === "comfortable" ? stored : "default";
@@ -329,6 +424,53 @@ export function App() {
       ...prev,
       [prev.tone]: cloneDefaultPrismToneConfig(prev.tone),
     }));
+  }, []);
+
+  const handleChangeAccentColor = useCallback((nextHex: string) => {
+    const normalized = normalizeAccentHex(nextHex);
+    setAccentColor(normalized);
+    saveAccentColor(normalized);
+  }, []);
+
+  const handleToggleUi3dMode = useCallback((next?: boolean) => {
+    setUi3dMode((prev) => {
+      const target = typeof next === "boolean" ? next : !prev;
+      if (target === prev) return prev;
+      saveUi3dMode(target);
+      const nextPhase = target ? "entering" : "leaving";
+      if (target) {
+        spatialAnimateEnterRef.current = true;
+        setSpatialPreset("spatial");
+      } else {
+        spatialCamRef.current?.startLeave(520);
+      }
+      setUi3dAnimPhase(nextPhase);
+      if (typeof document !== "undefined") {
+        if (ui3dAnimTimerRef.current !== null) {
+          window.clearTimeout(ui3dAnimTimerRef.current);
+          ui3dAnimTimerRef.current = null;
+        }
+        document.documentElement.setAttribute("data-ui-3d-animating", nextPhase);
+        ui3dAnimTimerRef.current = window.setTimeout(
+          () => {
+            document.documentElement.removeAttribute("data-ui-3d-animating");
+            setUi3dAnimPhase("idle");
+            ui3dAnimTimerRef.current = null;
+          },
+          target ? 860 : 540
+        );
+      }
+      return target;
+    });
+  }, []);
+
+  const handleSelectSpatialPreset = useCallback((preset: SpatialCameraPreset) => {
+    setSpatialPreset(preset);
+    spatialCamRef.current?.setPreset(preset);
+  }, []);
+
+  const handleZoomSpatialRoom = useCallback((deltaZ: number) => {
+    spatialCamRef.current?.nudgeZoom(deltaZ);
   }, []);
 
   const handleOpenAppearanceSettings = useCallback(() => {
@@ -421,6 +563,7 @@ export function App() {
   const singleProjectManager = hasV1Feature(v1Capabilities, "project_manager_chat");
   const unlimitedRunSteps = hasV1Feature(v1Capabilities, "unlimited_run_steps");
   const [workPanel, setWorkPanel] = useState<{ tab: WorkPanelTab; proposal?: WorkProposal } | null>(null);
+  const [automationsWorkTab, setAutomationsWorkTab] = useState<WorkPanelTab>("work");
   const workPanelOpener = useRef<HTMLElement | null>(null);
   const [coordinatorAsideMode, setCoordinatorAsideMode] = useState<AsideMode>("collapsed");
   const [topChatId, setTopChatId] = useState<string>("top");
@@ -631,6 +774,49 @@ export function App() {
     mq.addEventListener("change", apply);
     return () => mq.removeEventListener("change", apply);
   }, [themePref, prismSettings.tone]);
+
+  useEffect(() => {
+    applyAccentToRoot(accentColor, resolvedTheme);
+  }, [accentColor, resolvedTheme]);
+
+  const showSpatialRoom = ui3dMode || ui3dAnimPhase === "leaving";
+
+  useEffect(() => {
+    if (showSpatialRoom) {
+      document.documentElement.setAttribute("data-ui-3d", "on");
+    } else {
+      document.documentElement.removeAttribute("data-ui-3d");
+    }
+  }, [showSpatialRoom]);
+
+  useEffect(() => {
+    if (!showSpatialRoom) {
+      spatialCamRef.current = null;
+      setSpatialCam(null);
+      return;
+    }
+    const animateEnter = spatialAnimateEnterRef.current;
+    spatialAnimateEnterRef.current = false;
+    const ctrl = createSpatialCameraController(true, animateEnter, (preset) => {
+      setSpatialPreset(preset);
+    });
+    spatialCamRef.current = ctrl;
+    setSpatialCam(ctrl);
+    return () => {
+      ctrl.dispose();
+      if (spatialCamRef.current === ctrl) {
+        spatialCamRef.current = null;
+      }
+    };
+  }, [showSpatialRoom]);
+
+  useEffect(() => {
+    return () => {
+      if (ui3dAnimTimerRef.current !== null) {
+        window.clearTimeout(ui3dAnimTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (uiScale === "default") delete document.documentElement.dataset.scale;
@@ -1518,6 +1704,15 @@ export function App() {
         case "model.delta": {
           const runId = ev.run_id;
           const chatId = ev.chat_id;
+          if (runId && ev.data?.reset === true) {
+            setStreamingDeltasByRun((prev) => {
+              if (!prev[runId]) return prev;
+              const next = { ...prev };
+              delete next[runId];
+              return next;
+            });
+            break;
+          }
           const step = typeof ev.data?.step === "number" ? ev.data.step : 0;
           const deltaText = typeof ev.data?.text === "string" ? ev.data.text : "";
           if (runId && chatId && deltaText) {
@@ -1716,7 +1911,7 @@ export function App() {
                       ev.data.state === "succeeded"
                     ) {
                       void v1Api.getChat(run.chat_id).then((chat) => {
-                        if (chat.kind === "agent") return;
+                        if (chat.kind === "agent" || chat.is_responsibility) return;
                         const notifyTitle =
                           chat.kind === "top" && coordDisplay
                             ? t("notifications.completedTitleNamed", { name: coordDisplay })
@@ -2115,14 +2310,19 @@ export function App() {
       allSessions.filter((s) =>
         (s.mode || "workspace") !== "quick" && !s.archived &&
         chatsById.get(s.id)?.kind !== "agent" &&
+        !chatsById.get(s.id)?.is_responsibility &&
+        !s.is_responsibility &&
         (!singleProjectManager || !s.project_id || projectsById.get(s.project_id)?.manager_chat_id === s.id)
       ),
     [allSessions, chatsById, projectsById, singleProjectManager]
   );
 
-  // Quick chats (mode="quick", excluding spawned sub-agent worker chats)
+  // Quick chats (mode="quick", excluding spawned sub-agent and background responsibility chats)
   const quickSessions = useMemo<SessionSummary[]>(
-    () => allSessions.filter((s) => s.mode === "quick" && s.chat_kind !== "agent"),
+    () =>
+      allSessions.filter(
+        (s) => s.mode === "quick" && s.chat_kind !== "agent" && !s.is_responsibility
+      ),
     [allSessions]
   );
 
@@ -2142,7 +2342,15 @@ export function App() {
     isCoordinatorChat || (managerMemory && (workPanel?.tab === "memory" || workPanel?.tab === "credentials"))
       ? workPanel
       : null;
-  const workOverview = useResponsibilities(isCoordinatorChat);
+  const workOverview = useResponsibilities(responsibilitiesSupported && backendReady);
+  const runningResponsibilitiesCount = useMemo(
+    () =>
+      workOverview.items.filter((item) => {
+        const st = item.runs[0]?.run_state;
+        return st === "queued" || st === "running" || st === "waiting_approval" || st === "waiting_answer";
+      }).length,
+    [workOverview.items]
+  );
   const activeAsideMode = openWorkPanel ? "collapsed" : globalChatActive ? coordinatorAsideMode : asideMode;
 
   useEffect(() => {
@@ -3688,6 +3896,26 @@ export function App() {
 
   const isPrismTheme = resolvedTheme === "prism" || resolvedTheme === "prism-light";
 
+  const browserOccluded =
+    !backendReady ||
+    commandOpen ||
+    modelsOpen ||
+    historyOpen ||
+    harnessImportOpen ||
+    Boolean(summarySessionId) ||
+    Boolean(renameSession) ||
+    Boolean(svgDocument) ||
+    Boolean(artifactPreview) ||
+    titlebarPopoverOpen;
+
+  const browserPaneMounted = backendReady && (activePage === "browser" || browserDockOpen);
+  useEffect(() => {
+    if (!bridgeAvailable) return;
+    if (!browserPaneMounted) {
+      void desktopBridge.setBuiltinBrowserViewport({ visible: false }).catch(() => {});
+    }
+  }, [bridgeAvailable, browserPaneMounted]);
+
   return (
     <div className="cy-app-root">
       {isPrismTheme ? (
@@ -3708,6 +3936,19 @@ export function App() {
           }
         }}
         onOpenCommandPalette={() => setCommandOpen(true)}
+        onToggleBrowserDock={() => {
+          if (activePage === "browser") {
+            browserDockDismissedRef.current = false;
+            setActivePage("subwake");
+            setBrowserDockOpen(true);
+          } else if (browserDockOpen) {
+            closeBrowserDock();
+          } else {
+            openBrowserDock();
+          }
+        }}
+        browserDockActive={activePage === "browser" || browserDockOpen}
+        onPopoverOpenChange={setTitlebarPopoverOpen}
         onOpenMonitor={() =>
           setActivePage((prev) => (prev === "monitor" ? "subwake" : "monitor"))
         }
@@ -3720,6 +3961,10 @@ export function App() {
         themePref={themePref}
         resolvedTheme={resolvedTheme}
         onChangeTheme={setThemePref}
+        accentColor={accentColor}
+        onChangeAccentColor={handleChangeAccentColor}
+        ui3dMode={ui3dMode}
+        onToggleUi3dMode={handleToggleUi3dMode}
         prismSettings={prismSettings}
         onUpdatePrismSettings={handleUpdatePrismSettings}
         onResetPrismSettings={handleResetPrismSettings}
@@ -3728,6 +3973,18 @@ export function App() {
         onWindowAction={handleWindowAction}
         backendStatus={backendStatus}
       />
+
+      <div className="cy-spatial-viewport" ref={spatialViewportRef}>
+        {showSpatialRoom ? (
+          <SpatialRoomStage
+            phase={ui3dAnimPhase}
+            cameraController={spatialCam}
+            viewportRef={spatialViewportRef}
+            activePreset={spatialPreset}
+            onSelectPreset={handleSelectSpatialPreset}
+            onZoomDelta={handleZoomSpatialRoom}
+          />
+        ) : null}
 
       {!backendReady ? (
         <main className="cy-boot-screen">
@@ -3782,7 +4039,12 @@ export function App() {
             quickSupported={quickSupported}
             coordinatorName={coordinatorName}
             activePage={activePage}
-            onSelectPage={setActivePage}
+            onSelectPage={(page) => {
+              if (page === "browser") {
+                browserDockDismissedRef.current = false;
+              }
+              setActivePage(page);
+            }}
             nativeStatus={{
               state: backendReady
                 ? "ready"
@@ -3797,9 +4059,10 @@ export function App() {
             onReconnectNative={() => void refreshV1Snapshot({ startStream: true })}
             activeAgentsCount={activeAgentsCount}
             pendingApprovalsCount={totalPendingApprovals}
-            runningAutomationsCount={runningAutomationsCount}
+            runningAutomationsCount={runningAutomationsCount + runningResponsibilitiesCount}
             unreadSubwakeCount={unreadSubwakeCount}
             unreadQuickCount={unreadQuickCount}
+            builtinBrowserStatus={builtinBrowserStatus}
           />
 
           {/* Keep-Alive: Your Subwake Rust v1 workspace */}
@@ -4041,7 +4304,7 @@ export function App() {
                   sessions={quickSearchQuery.trim()
                     ? (quickMatches.key === quickQueryKey
                       ? quickMatches.rows
-                          .filter((row) => row.kind !== "agent")
+                          .filter((row) => row.kind !== "agent" && !row.is_responsibility)
                           .map((row) =>
                             mapV1ChatToSessionSummary(chatsById.get(row.id) || row, projectsById, runsByChatId, v1Tasks)
                           )
@@ -4293,12 +4556,36 @@ export function App() {
                   activePage !== "automations" && "is-hidden"
                 )}
               >
-                <ErrorBoundary label="AutomationsPage">
-                  <AutomationsPage
-                    projects={projects}
-                    defaultWorkspace={effectiveWorkspacePath}
-                    onOpenChat={handleSelectSession}
-                    onNotify={handlePageNotify}
+                <ErrorBoundary label="ScheduledWorkPage">
+                  <WorkPanel
+                    variant="page"
+                    tab={automationsWorkTab}
+                    onSelectTab={setAutomationsWorkTab}
+                    coordinatorName={coordinatorName}
+                    items={workOverview.items}
+                    workLoading={workOverview.loading}
+                    workError={workOverview.error}
+                    projects={v1Projects}
+                    models={v1Models}
+                    approvals={v1Approvals}
+                    chats={v1Chats}
+                    onPickProject={async () => (await handleCreateProject("work"))?.id}
+                    onOpenChat={(id) => {
+                      handleSelectSession(id);
+                      setActivePage("subwake");
+                    }}
+                    onClose={() => setActivePage("subwake")}
+                    onPlanInChat={
+                      proposalsSupported
+                        ? () => {
+                            handleSelectSession(topChatId);
+                            setActivePage("subwake");
+                            planWorkInChat();
+                          }
+                        : undefined
+                    }
+                    onCreated={workOverview.created}
+                    onRefreshWork={workOverview.refresh}
                   />
                 </ErrorBoundary>
               </div>
@@ -4340,6 +4627,10 @@ export function App() {
                     desktopUpdate={desktopUpdate}
                     themePref={themePref}
                     onChangeTheme={setThemePref}
+                    accentColor={accentColor}
+                    onChangeAccentColor={handleChangeAccentColor}
+                    ui3dMode={ui3dMode}
+                    onToggleUi3dMode={handleToggleUi3dMode}
                     prismSettings={prismSettings}
                     onUpdatePrismSettings={handleUpdatePrismSettings}
                     onResetPrismSettings={handleResetPrismSettings}
@@ -4381,8 +4672,49 @@ export function App() {
               </div>
             ) : null}
           </Suspense>
+
+          {activePage === "browser" ? (
+            <div className="cy-keepalive-pane cy-page-stage">
+              <ErrorBoundary label="BrowserPanel">
+                <BrowserPanel
+                  active={true}
+                  occluded={browserOccluded}
+                  mode="page"
+                  coordinatorName={coordinatorName}
+                  status={builtinBrowserStatus}
+                  onStatusChange={setBuiltinBrowserStatus}
+                  onSwitchMode={() => {
+                    setActivePage("subwake");
+                    setBrowserDockOpen(true);
+                  }}
+                />
+              </ErrorBoundary>
+            </div>
+          ) : null}
+
+          {activePage !== "browser" && browserDockOpen ? (
+            <ErrorBoundary label="BrowserDock">
+              <BrowserPanel
+                active={true}
+                occluded={browserOccluded}
+                mode="dock"
+                coordinatorName={coordinatorName}
+                dockWidth={browserDockWidth}
+                onChangeDockWidth={handleChangeBrowserDockWidth}
+                status={builtinBrowserStatus}
+                onStatusChange={setBuiltinBrowserStatus}
+                onSwitchMode={() => {
+                  browserDockDismissedRef.current = false;
+                  setBrowserDockOpen(false);
+                  setActivePage("browser");
+                }}
+                onCloseDock={closeBrowserDock}
+              />
+            </ErrorBoundary>
+          ) : null}
         </div>
       )}
+      </div>
 
       {/* Modals */}
       <SummaryModal

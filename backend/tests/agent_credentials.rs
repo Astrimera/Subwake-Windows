@@ -28,12 +28,18 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
                 if let Some(sys) = body["messages"][0]["content"].as_str() {
                     obs_prompt.lock().unwrap().push(sys.to_owned());
                 }
+                let is_human_turn_msg = |m: &&Value| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| !c.starts_with("<reference_context_update"))
+                };
                 let latest_user = body["messages"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .rev()
-                    .find(|m| m["role"] == "user")
+                    .find(|m| is_human_turn_msg(&m))
                     .and_then(|m| m["content"].as_str())
                     .unwrap_or_default()
                     .to_owned();
@@ -41,7 +47,7 @@ async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_h
                 let messages = array(&body["messages"]);
                 let current = messages
                     .iter()
-                    .rposition(|m| m["role"] == "user")
+                    .rposition(|m| is_human_turn_msg(&m))
                     .unwrap_or(0);
                 let current_turn = json!({"messages":&messages[current..]});
                 let last_tool = last_chat_tool(&current_turn);
@@ -396,4 +402,171 @@ async fn project_plans_bind_only_eligible_credential_ids() -> Result<()> {
         .await?;
     assert_eq!(chosen["plan"]["credential_ids"], json!([pairs[0].1]));
     back.stop().await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn rejects_redacted_placeholder_and_clarifies_save_masking() -> Result<()> {
+    let real_secret = "real-canvas-secret-99";
+    let save_output = Arc::new(Mutex::new(None::<Value>));
+    let rejected_output = Arc::new(Mutex::new(None::<Value>));
+    let observed_secret = Arc::new(Mutex::new(None::<String>));
+
+    let save_sink = save_output.clone();
+    let reject_sink = rejected_output.clone();
+    let secret_sink = observed_secret.clone();
+    let mock = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let save_sink = save_sink.clone();
+            let reject_sink = reject_sink.clone();
+            let secret_sink = secret_sink.clone();
+            async move {
+                let is_human_turn_msg = |m: &&Value| {
+                    m["role"] == "user"
+                        && m["content"]
+                            .as_str()
+                            .is_some_and(|c| !c.starts_with("<reference_context_update"))
+                };
+                let messages = array(&body["messages"]);
+                let current = messages
+                    .iter()
+                    .rposition(|m| is_human_turn_msg(&m))
+                    .unwrap_or(0);
+                let current_turn = json!({"messages": &messages[current..]});
+                let last_tool = last_chat_tool(&current_turn);
+                let answer = match last_tool {
+                    None => call(
+                        "save_real",
+                        "agent_credentials",
+                        json!({
+                            "action": "save",
+                            "key": "canvas-guard",
+                            "label": "Canvas Guard",
+                            "kind": "login",
+                            "username": "student",
+                            "secret": real_secret
+                        }),
+                    ),
+                    Some(("save_real", parsed)) => {
+                        *save_sink.lock().unwrap() = Some(parsed);
+                        call(
+                            "save_redacted",
+                            "agent_credentials",
+                            json!({
+                                "action": "save",
+                                "key": "canvas-guard",
+                                "label": "Canvas Guard",
+                                "kind": "login",
+                                "username": "student",
+                                "secret": "[REDACTED]"
+                            }),
+                        )
+                    }
+                    Some(("save_redacted", parsed)) => {
+                        *reject_sink.lock().unwrap() = Some(parsed);
+                        call(
+                            "get_after",
+                            "agent_credentials",
+                            json!({"action": "get", "key": "canvas-guard"}),
+                        )
+                    }
+                    Some(("get_after", parsed)) => {
+                        if let Some(sec) = parsed["credential"]["secret"].as_str() {
+                            *secret_sink.lock().unwrap() = Some(sec.to_owned());
+                        }
+                        Answer::Text("Verified guard.")
+                    }
+                    _ => Answer::Text("Done."),
+                };
+                chat_sse(answer)
+            }
+        }),
+    ))
+    .await?;
+
+    let tmp = tempfile::tempdir()?;
+    let back = Backend::start(&tmp.path().join("data"), &tmp.path().join("unused")).await?;
+    let model_id = back
+        .add_model(&mock.url, "guard-test", "chat_completions")
+        .await?;
+    back.put("/summary-settings", json!({"automatic": false}))
+        .await?;
+    back.patch("/permissions", json!({"full_access": true}))
+        .await?;
+
+    let run = back
+        .post(
+            "/chats/top/runs",
+            json!({
+                "request_id": "req-redacted-guard",
+                "input": {"text": "Save and verify", "files": []},
+                "model_id": model_id
+            }),
+        )
+        .await?;
+    back.poll(&format!("/runs/{}", id(&run)), |r| {
+        r["state"] == "succeeded"
+    })
+    .await?;
+
+    let saved = save_output
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("save_real output");
+    assert_eq!(saved["secret_status"], "encrypted_and_stored");
+    assert!(
+        saved["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[REDACTED]"),
+        "save note must explain [REDACTED] history masking: {saved}"
+    );
+
+    let rejected = rejected_output
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("save_redacted output");
+    assert_eq!(rejected["ok"], false);
+    assert!(
+        rejected["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("[REDACTED]"),
+        "saving literal [REDACTED] must be rejected with clear error: {rejected}"
+    );
+
+    // Original encrypted secret must remain intact after the rejected [REDACTED] save.
+    assert_eq!(
+        observed_secret.lock().unwrap().as_deref(),
+        Some(real_secret)
+    );
+
+    // HTTP POST /credentials and PUT /credentials/{id} must also reject literal [REDACTED].
+    let http_create_err = back
+        .post(
+            "/credentials",
+            json!({"key": "http-redacted", "secret": "[REDACTED]"}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(http_create_err.contains("[REDACTED]"), "{http_create_err}");
+
+    let creds = back.get("/credentials").await?;
+    let cred_id = creds["items"][0]["id"].as_str().unwrap();
+    let http_update_err = back
+        .put(
+            &format!("/credentials/{cred_id}"),
+            json!({"secret": " [redacted] "}),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(http_update_err.contains("[REDACTED]"), "{http_update_err}");
+
+    back.stop().await?;
+    Ok(())
 }

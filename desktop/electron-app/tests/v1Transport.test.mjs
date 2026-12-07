@@ -202,6 +202,7 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/responsibilities/keep-alive"],
       ["POST", "/responsibilities"],
       ["PUT", "/responsibilities/resp1"],
+      ["DELETE", "/responsibilities/resp1"],
       ["POST", "/responsibilities/resp1/runs"],
       ["POST", "/responsibilities/resp1/trial"],
       ["POST", "/responsibilities/resp1/probe-decision"],

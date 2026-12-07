@@ -472,15 +472,16 @@ export function PluginsPage({
 
             <button
               type="button"
-              className="cy-btn cy-btn-sm"
+              className="cy-btn cy-btn-sm cy-btn-icon"
               disabled={refreshing || loading}
               onClick={() => void loadCatalog(true)}
+              title={t("plugins.refresh")}
+              aria-label={t("plugins.refresh")}
             >
               <IconRefresh
                 size={13}
                 className={cn((refreshing || loading) && "cy-spin")}
               />
-              <span>{t("plugins.refresh")}</span>
             </button>
           </div>
         </div>
@@ -828,29 +829,31 @@ export function PluginsPage({
                       ) : null}
                     </div>
 
-                    <div className="cy-plugin-card-footer">
-                      <span className="cy-plugin-card-source">
-                        {plugin.format === "builtin" ? t("plugins.builtinBadge") : t("plugins.installedBadge")}
-                      </span>
-                      {plugin.format !== "builtin" && <div className="cy-plugin-card-actions">
-                        <button
-                          type="button"
-                          className={cn(
-                            "cy-btn cy-btn-sm",
-                            isConfirming ? "cy-btn-danger" : ""
-                          )}
-                          disabled={deletingId === plugin.id}
-                          onClick={(e) => void handleDeletePlugin(plugin, e)}
-                        >
-                          <IconTrash size={12} />
-                          <span>
-                            {isConfirming
-                              ? t("models.confirmDelete")
-                              : t("app.delete")}
-                          </span>
-                        </button>
-                      </div>}
-                    </div>
+                    {plugin.format !== "builtin" ? (
+                      <div className="cy-plugin-card-footer">
+                        <span className="cy-plugin-card-source">
+                          {t("plugins.installedBadge")}
+                        </span>
+                        <div className="cy-plugin-card-actions">
+                          <button
+                            type="button"
+                            className={cn(
+                              "cy-btn cy-btn-sm",
+                              isConfirming ? "cy-btn-danger" : ""
+                            )}
+                            disabled={deletingId === plugin.id}
+                            onClick={(e) => void handleDeletePlugin(plugin, e)}
+                          >
+                            <IconTrash size={12} />
+                            <span>
+                              {isConfirming
+                                ? t("models.confirmDelete")
+                                : t("app.delete")}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 );
               })}

@@ -726,8 +726,10 @@ export function AgentsHooksPage({
 
           <button
             type="button"
-            className="cy-btn"
+            className="cy-btn cy-btn-icon"
             disabled={activeTab === "v1Roles" ? rolesLoading : localLoading}
+            title={t("agentsPage.refresh")}
+            aria-label={t("agentsPage.refresh")}
             onClick={() => {
               if (activeTab === "v1Roles") void loadV1Roles();
               else void loadLocalRoles();
@@ -739,7 +741,6 @@ export function AgentsHooksPage({
                 (activeTab === "v1Roles" ? rolesLoading : localLoading) && "cy-spin"
               )}
             />
-            <span>{t("agentsPage.refresh")}</span>
           </button>
         </div>
       </header>

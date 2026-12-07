@@ -398,8 +398,9 @@ impl Store {
                 return Err(Fault::invalid("only the coordinator can start a manager"));
             }
             let ceiling = read_only_ceiling(spec.task_kind, spec.read_only);
-            let settings =
+            let mut settings =
                 child_settings(&mut tx, &parent, spec.role_id.as_deref(), ceiling).await?;
+            apply_worker_runtime_mode(&mut settings, &parent, project.as_deref(), &spec);
             insert_chat(
                 &mut tx,
                 NewChat {
@@ -788,6 +789,40 @@ pub(super) async fn child_settings(
     Ok(settings)
 }
 
+fn requires_subwake_native_tools(brief: &str) -> bool {
+    let lower = brief.to_ascii_lowercase();
+    lower.contains("computer_use_ultra") || lower.contains("agent_credentials")
+}
+
+/// Pin delegated workers that need Subwake-native desktop/credential/browser tools
+/// (such as `computer_use_ultra` and `agent_credentials`) to `"subwake"` mode so
+/// global `agent_architecture = "codex"` does not strip those tools.
+/// Project coding workers without explicit Subwake-tool needs stay in default/Codex mode.
+fn apply_worker_runtime_mode(
+    settings: &mut crate::types::ChatSettings,
+    parent: &crate::types::Chat,
+    project: Option<&str>,
+    spec: &TaskSpec,
+) {
+    let needs_native_tools = requires_subwake_native_tools(&spec.brief);
+    let is_browser_research = spec.task_kind == Some(TaskKind::BrowserResearch);
+    let is_coordinator_non_project =
+        (parent.kind == "top" || parent.is_responsibility) && project.is_none();
+    if settings.agent_mode.is_none()
+        && (is_browser_research || is_coordinator_non_project || needs_native_tools)
+    {
+        settings.agent_mode = Some("subwake".into());
+    }
+    if cfg!(windows)
+        && parent.kind == "top"
+        && (is_browser_research
+            || spec.brief.to_ascii_lowercase().contains("computer_use_ultra"))
+        && !settings.plugins.iter().any(|p| p == crate::computer::ID)
+    {
+        settings.plugins.push(crate::computer::ID.to_owned());
+    }
+}
+
 fn validate(spec: &TaskSpec, full_access: bool) -> Result<()> {
     nonempty(&spec.request_id, 160, "request_id")?;
     crate::intensity::ModelIntensity::parse_optional(spec.model_intensity.as_deref())?;
@@ -842,4 +877,108 @@ fn validate(spec: &TaskSpec, full_access: bool) -> Result<()> {
         nonempty(&check.command, 1024, "check command")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod worker_mode_tests {
+    use super::*;
+    use crate::types::{Chat, ChatSettings};
+
+    fn dummy_chat(kind: &str, project_id: Option<&str>, agent_mode: Option<&str>) -> Chat {
+        Chat {
+            id: kind.into(),
+            kind: kind.into(),
+            mode: "workspace".into(),
+            title: kind.into(),
+            project_id: project_id.map(str::to_owned),
+            parent_id: None,
+            depth: 0,
+            read_seq: 0,
+            archived: false,
+            pinned: false,
+            is_responsibility: false,
+            settings: ChatSettings {
+                agent_mode: agent_mode.map(str::to_owned),
+                ..ChatSettings::default()
+            },
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn dummy_spec(task_kind: Option<TaskKind>, brief: &str) -> TaskSpec {
+        TaskSpec {
+            request_id: "req-1".into(),
+            title: "Task".into(),
+            brief: brief.into(),
+            target_chat_id: None,
+            project_id: None,
+            model_id: None,
+            effort: None,
+            target_tier: Some(DelegationTarget::Worker),
+            role_id: None,
+            model_intensity: None,
+            task_precision: None,
+            task_kind,
+            read_only: false,
+            review_round: None,
+            high_risk_paths: vec![],
+            allow_extra_review_round: false,
+            required_capabilities: vec![],
+            criteria: vec![],
+            checks: vec![],
+            artifacts: vec![],
+            depends_on: vec![],
+            isolation: None,
+            acp_worker_id: None,
+            lightweight: false,
+        }
+    }
+
+    #[test]
+    fn browser_research_and_top_non_project_workers_pin_subwake_mode() {
+        let top = dummy_chat("top", None, None);
+        let mut settings = ChatSettings::default();
+        let spec = dummy_spec(
+            Some(TaskKind::BrowserResearch),
+            "Inspect Canvas via computer_use_ultra in Microsoft Edge",
+        );
+        apply_worker_runtime_mode(&mut settings, &top, None, &spec);
+        assert_eq!(settings.agent_mode.as_deref(), Some("subwake"));
+        if cfg!(windows) {
+            assert!(settings.plugins.iter().any(|p| p == crate::computer::ID));
+        }
+
+        // Plain non-project worker spawned from Coordinator also uses Subwake native runtime.
+        let mut non_project_settings = ChatSettings::default();
+        let plain_spec = dummy_spec(None, "Check desktop app status");
+        apply_worker_runtime_mode(&mut non_project_settings, &top, None, &plain_spec);
+        assert_eq!(non_project_settings.agent_mode.as_deref(), Some("subwake"));
+    }
+
+    #[test]
+    fn project_coding_workers_keep_default_codex_mode_unless_native_tools_requested() {
+        let manager = dummy_chat("project", Some("proj-1"), None);
+        let mut coding_settings = ChatSettings::default();
+        let coding_spec = dummy_spec(Some(TaskKind::Implementation), "Fix parser edge case");
+        apply_worker_runtime_mode(&mut coding_settings, &manager, Some("proj-1"), &coding_spec);
+        assert_eq!(coding_settings.agent_mode, None);
+
+        let mut desktop_settings = ChatSettings::default();
+        let desktop_spec = dummy_spec(
+            Some(TaskKind::Implementation),
+            "Verify login flow with computer_use_ultra and agent_credentials",
+        );
+        apply_worker_runtime_mode(&mut desktop_settings, &manager, Some("proj-1"), &desktop_spec);
+        assert_eq!(desktop_settings.agent_mode.as_deref(), Some("subwake"));
+    }
+
+    #[test]
+    fn explicit_parent_codex_mode_is_preserved() {
+        let pinned_codex = dummy_chat("project", Some("proj-1"), Some("codex"));
+        let mut settings = pinned_codex.settings.clone();
+        let spec = dummy_spec(Some(TaskKind::BrowserResearch), "Research web docs");
+        apply_worker_runtime_mode(&mut settings, &pinned_codex, Some("proj-1"), &spec);
+        assert_eq!(settings.agent_mode.as_deref(), Some("codex"));
+    }
 }

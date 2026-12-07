@@ -18,7 +18,7 @@ import type {
   V1Project,
 } from "../../types/protocol";
 import { CustomSelect } from "../CustomSelect";
-import { IconChat, IconEye, IconEyeOff, IconKey, IconPlus, IconShield, IconX } from "../Icons";
+import { IconCalendar, IconChat, IconDatabase, IconEye, IconEyeOff, IconKey, IconPlus, IconShield, IconTrash, IconX } from "../Icons";
 
 const en = {
   work: "Responsibilities", memory: "Long-term memory", credentials: "Credentials",
@@ -48,7 +48,9 @@ const en = {
   ongoing: "In progress", waiting: "Needs your attention", delivered: "Delivered", empty: "None",
   paused: "Paused", planned: "Scheduled", ready: "Ready", active: "Running", failed: "Failed", stopped: "Stopped",
   next: "Next check", open: "Open conversation", openResult: "Open result", openSource: "Open source",
-  run: "Run once", pause: "Pause triggers", resume: "Resume triggers", edit: "Edit", note: "Update instructions",
+  run: "Run once", pause: "Pause", resume: "Resume", edit: "Edit", note: "Update instructions",
+  removeWork: "Delete", confirmDeleteWork: "Delete this scheduled task? Its future triggers and scoped patrol memories will be removed.", deletedWork: "Deleted",
+  pageTitle: "Scheduled tasks & responsibilities",
   more: "More", history: "Recent runs", pendingApproval: "Approval requested", pendingQuestion: "Question from Subwake",
   noteTitle: "Update this responsibility", noteHint: "Applies to upcoming model steps and runs for this responsibility.",
   notePlaceholder: "This week, follow backend changes only.", noteExpiry: "Apply until", autoExpiry: "Use the time in the instruction",
@@ -109,7 +111,9 @@ const zh: Copy = {
   ongoing: "进行中", waiting: "等你确认", delivered: "已交付", empty: "暂无",
   paused: "已暂停", planned: "已安排", ready: "待运行", active: "正在运行", failed: "失败", stopped: "已停止",
   next: "下次检查", open: "打开会话", openResult: "打开结果", openSource: "查看来源",
-  run: "运行一次", pause: "暂停后续触发", resume: "恢复触发", edit: "编辑", note: "补充要求",
+  run: "运行一次", pause: "暂停", resume: "恢复", edit: "编辑", note: "补充要求",
+  removeWork: "删除", confirmDeleteWork: "确定删除该定时任务？其后续触发计划及专属巡检记忆将被一并清除。", deletedWork: "已删除",
+  pageTitle: "定时任务与长期事项",
   more: "更多", history: "最近的运行", pendingApproval: "需要批准", pendingQuestion: "Subwake 有问题要问",
   noteTitle: "补充这个事项的要求", noteHint: "新要求会用于这个事项接下来的模型步骤和运行。",
   notePlaceholder: "这周只看后端。", noteExpiry: "生效期限", autoExpiry: "按这句话里的期限",
@@ -167,6 +171,8 @@ export type WorkPanelTab = "work" | "memory" | "credentials";
 
 interface Props {
   tab: WorkPanelTab;
+  variant?: "panel" | "page";
+  onSelectTab?: (tab: WorkPanelTab) => void;
   coordinatorName?: string | null;
   memoryChat?: Pick<V1Chat, "id" | "project_id">;
   proposal?: WorkProposal;
@@ -331,9 +337,10 @@ function localDateInput(milliseconds: number | null) {
 }
 
 export function WorkPanel({
-  tab, coordinatorName = null, memoryChat, proposal, items, workLoading, workError, projects, models, approvals, chats,
+  tab, variant = "panel", onSelectTab, coordinatorName = null, memoryChat, proposal, items, workLoading, workError, projects, models, approvals, chats,
   onPickProject, onOpenChat, onClose, onPlanInChat, onCreated, onRefreshWork,
 }: Props) {
+  const isPage = variant === "page";
   const { locale } = useI18n();
   const chinese = locale === "zh-CN";
   const displayName = coordinatorName?.trim() || "Subwake";
@@ -425,7 +432,7 @@ export function WorkPanel({
   }, []);
 
   useEffect(() => {
-    headingRef.current?.focus();
+    if (!isPage) headingRef.current?.focus();
     if (tab === "memory") {
       void refreshMemory();
     } else {
@@ -753,12 +760,26 @@ export function WorkPanel({
               await workApi.run(item.id, key);
               manualKeys.current.delete(item.id);
             })}>{copy.run}</button>
-          <button type="button" className="cy-btn cy-btn-sm" disabled={busy || isRunning}
-            onClick={() => void perform(async () => {
-              await workApi.trial(item.id, makeRequestId());
-            }, chinese ? "试跑已开始" : "Trial run started")}>{copy.trialRun}</button>
+          <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
+            onClick={() => void perform(async () => { await workApi.update(item, { paused: !item.paused }); }, copy.saved)}>
+            {item.paused ? copy.resume : copy.pause}
+          </button>
           <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() =>
-            setEditor({ type: "note", item, key: makeRequestId(), text: "", expiry: "auto" })}>{copy.note}</button>
+            setEditor({ type: "plan", item, key: makeRequestId(), projectId: item.project_id || "", plan: item.plan, extraKeysText: "" })}>{copy.edit}</button>
+          <button
+            type="button"
+            className="cy-btn cy-btn-sm cy-work-btn-danger"
+            disabled={busy}
+            onClick={() => {
+              if (window.confirm(`${copy.confirmDeleteWork}\n\n${item.plan.title}`)) {
+                void perform(async () => {
+                  await workApi.remove(item.id);
+                }, copy.deletedWork);
+              }
+            }}
+          >
+            <IconTrash size={12} />{copy.removeWork}
+          </button>
         </div>
         {rotatedSecretInfo?.responsibilityId === item.id && (
           <div className="cy-work-secret-box">
@@ -772,12 +793,12 @@ export function WorkPanel({
         <details className="cy-work-details">
           <summary>{copy.more}</summary>
           <div className="cy-work-actions">
-            <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
-              onClick={() => void perform(async () => { await workApi.update(item, { paused: !item.paused }); }, copy.saved)}>
-              {item.paused ? copy.resume : copy.pause}
-            </button>
+            <button type="button" className="cy-btn cy-btn-sm" disabled={busy || isRunning}
+              onClick={() => void perform(async () => {
+                await workApi.trial(item.id, makeRequestId());
+              }, chinese ? "试跑已开始" : "Trial run started")}>{copy.trialRun}</button>
             <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() =>
-              setEditor({ type: "plan", item, key: makeRequestId(), projectId: item.project_id || "", plan: item.plan, extraKeysText: "" })}>{copy.edit}</button>
+              setEditor({ type: "note", item, key: makeRequestId(), text: "", expiry: "auto" })}>{copy.note}</button>
             {item.plan.trigger.kind === "webhook" && (
               <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => void perform(async () => {
                 const res = await workApi.rotateWebhookSecret(item.id);
@@ -838,19 +859,60 @@ export function WorkPanel({
   }
 
   return (
-    <aside className="cy-work-panel" id="cy-coordinator-work-panel" aria-labelledby="cy-work-heading"
+    <aside
+      className={isPage ? "cy-work-panel is-page" : "cy-work-panel"}
+      id={isPage ? "cy-automations-work-page" : "cy-coordinator-work-panel"}
+      aria-labelledby={isPage ? "cy-work-page-heading" : "cy-work-heading"}
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.defaultPrevented) {
+        if (!isPage && event.key === "Escape" && !event.defaultPrevented) {
           event.preventDefault();
           event.stopPropagation();
           onClose();
         }
-      }}>
+      }}
+    >
       <header className="cy-work-header">
-        <h2 ref={headingRef} id="cy-work-heading" tabIndex={-1}>{copy[tab]}</h2>
-        <button type="button" className="cy-icon-btn" onClick={onClose} aria-label={copy.dismiss} title={copy.dismiss}>
-          <IconX size={16} />
-        </button>
+        <div className="cy-work-header-title">
+          <h2 ref={headingRef} id={isPage ? "cy-work-page-heading" : "cy-work-heading"} tabIndex={-1}>
+            {isPage ? copy.pageTitle : copy[tab]}
+          </h2>
+          {isPage && onSelectTab && (
+            <div className="cy-coordinator-tools cy-work-page-tabs" role="tablist" aria-label={copy.pageTitle}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "work"}
+                className={tab === "work" ? "cy-btn cy-btn-ghost cy-btn-sm is-active" : "cy-btn cy-btn-ghost cy-btn-sm"}
+                onClick={() => { setEditor(null); onSelectTab("work"); }}
+              >
+                <IconCalendar size={14} /><span>{copy.work} ({items.length})</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "memory"}
+                className={tab === "memory" ? "cy-btn cy-btn-ghost cy-btn-sm is-active" : "cy-btn cy-btn-ghost cy-btn-sm"}
+                onClick={() => { setEditor(null); onSelectTab("memory"); }}
+              >
+                <IconDatabase size={14} /><span>{copy.memory}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "credentials"}
+                className={tab === "credentials" ? "cy-btn cy-btn-ghost cy-btn-sm is-active" : "cy-btn cy-btn-ghost cy-btn-sm"}
+                onClick={() => { setEditor(null); onSelectTab("credentials"); }}
+              >
+                <IconKey size={14} /><span>{copy.credentials}</span>
+              </button>
+            </div>
+          )}
+        </div>
+        {!isPage && (
+          <button type="button" className="cy-icon-btn" onClick={onClose} aria-label={copy.dismiss} title={copy.dismiss}>
+            <IconX size={16} />
+          </button>
+        )}
       </header>
       <div className="cy-work-inner">
         {(error || (tab === "work" && workError)) && <div className="cy-work-banner cy-work-error" role="alert">
@@ -1304,34 +1366,36 @@ export function WorkPanel({
             {(["ongoing", "waiting", "delivered"] as const).map((group) => (
               <section key={group} className="cy-work-group" aria-label={copy[group]}>
                 <h2>{copy[group]}</h2>
-                {group === "waiting" && approvals.filter((approval) => approval.state === "pending").map((approval) =>
-                  <article className="cy-work-card cy-work-approval" key={approval.id}>
-                    <h3>{approval.detail?.title || (approval.detail?.kind === "question" ? copy.pendingQuestion : copy.pendingApproval)}</h3>
-                    <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(approval.chat_id)}>{copy.open}</button>
-                  </article>)}
-                {group === "waiting" && notices.map((notice) =>
-                  <article className="cy-work-card cy-work-notice" key={notice.id}>
-                    <header>
-                      <h3>{notice.title}</h3>
-                      <span className="cy-work-mini-badge is-accent">{notice.kind}</span>
-                    </header>
-                    <p className="cy-work-result">{notice.text}</p>
-                    <div className="cy-work-actions">
-                      {notice.chat_id && (
-                        <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(notice.chat_id!)}>
-                          {copy.open}
+                <div className={isPage ? "cy-work-group-grid" : "cy-work-group-stack"}>
+                  {group === "waiting" && approvals.filter((approval) => approval.state === "pending").map((approval) =>
+                    <article className="cy-work-card cy-work-approval" key={approval.id}>
+                      <h3>{approval.detail?.title || (approval.detail?.kind === "question" ? copy.pendingQuestion : copy.pendingApproval)}</h3>
+                      <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(approval.chat_id)}>{copy.open}</button>
+                    </article>)}
+                  {group === "waiting" && notices.map((notice) =>
+                    <article className="cy-work-card cy-work-notice" key={notice.id}>
+                      <header>
+                        <h3>{notice.title}</h3>
+                        <span className="cy-work-mini-badge is-accent">{notice.kind}</span>
+                      </header>
+                      <p className="cy-work-result">{notice.text}</p>
+                      <div className="cy-work-actions">
+                        {notice.chat_id && (
+                          <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(notice.chat_id!)}>
+                            {copy.open}
+                          </button>
+                        )}
+                        <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
+                          onClick={() => void perform(async () => {
+                            await workApi.ackNotice(notice.id);
+                            await refreshWorkExtras();
+                          })}>
+                          {copy.ackNotice}
                         </button>
-                      )}
-                      <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
-                        onClick={() => void perform(async () => {
-                          await workApi.ackNotice(notice.id);
-                          await refreshWorkExtras();
-                        })}>
-                        {copy.ackNotice}
-                      </button>
-                    </div>
-                  </article>)}
-                {grouped[group].map(card)}
+                      </div>
+                    </article>)}
+                  {grouped[group].map(card)}
+                </div>
                 {grouped[group].length === 0 && !(group === "waiting" && (approvals.some((a) => a.state === "pending") || notices.length > 0))
                   && <p className="cy-work-empty">{copy.empty}</p>}
               </section>

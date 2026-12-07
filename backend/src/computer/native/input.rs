@@ -71,20 +71,24 @@ fn build_key_lparam(key: VIRTUAL_KEY, is_up: bool, alt_down: bool) -> LPARAM {
 }
 
 /// RAII focus & cursor guard for optional foreground actions.
-/// Restores the user's previous cursor position and foreground window when dropped.
+/// Waits `settle_ms` before restoring the user's previous cursor position and
+/// foreground window so async `SendInput` events are fully dequeued by the target
+/// window (especially Chromium/Electron/WinUI) instead of leaking or dropping.
 pub(super) struct FocusGuard {
     prev_fg: HWND,
     prev_cursor: Option<POINT>,
     active: bool,
+    settle_ms: u64,
 }
 
 impl FocusGuard {
-    pub(super) fn capture(enabled: bool, target: HWND) -> Self {
+    pub(super) fn capture_with_settle(enabled: bool, target: HWND, settle_ms: u64) -> Self {
         if !enabled {
             return Self {
                 prev_fg: HWND::default(),
                 prev_cursor: None,
                 active: false,
+                settle_ms: 0,
             };
         }
         let prev_fg = unsafe { GetForegroundWindow() };
@@ -94,12 +98,16 @@ impl FocusGuard {
             prev_fg,
             prev_cursor,
             active: !prev_fg.0.is_null() && !owns(target, prev_fg),
+            settle_ms,
         }
     }
 }
 
 impl Drop for FocusGuard {
     fn drop(&mut self) {
+        if (self.active || self.prev_cursor.is_some()) && self.settle_ms > 0 {
+            std::thread::sleep(Duration::from_millis(self.settle_ms));
+        }
         if let Some(pt) = self.prev_cursor {
             unsafe {
                 let _ = SetCursorPos(pt.x, pt.y);
@@ -121,6 +129,24 @@ impl Drop for FocusGuard {
             }
         }
     }
+}
+
+pub(super) fn ensure_injectable(window: &Window) -> Result<()> {
+    ensure!(
+        !window.uipi_blocked,
+        "target window '{}' runs at a higher Windows integrity level (UIPI blocked); Subwake cannot inject input into elevated administrator windows",
+        window.title
+    );
+    Ok(())
+}
+
+pub(super) fn chord_has_modifier(chord: &str) -> bool {
+    chord.split('+').map(str::trim).any(|part| {
+        matches!(
+            part.to_ascii_lowercase().as_str(),
+            "ctrl" | "control" | "control_l" | "control_r" | "alt" | "alt_l" | "alt_r" | "win" | "super" | "super_l" | "super_r" | "meta"
+        )
+    })
 }
 
 /// Check whether `child_or_owned` belongs to `target` (same HWND, descendant, or owned popup).
@@ -199,6 +225,7 @@ pub(super) fn resolve_keyboard_target(window: &Window, preferred: Option<HWND>) 
 // ============================================================================
 
 pub(super) fn bg_hover(window: &Window, screen_pt: (i32, i32)) -> Result<HWND> {
+    ensure_injectable(window)?;
     let (target, cx, cy) = resolve_point_target(window.hwnd, screen_pt);
     unsafe {
         PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), make_lparam(cx, cy))?;
@@ -212,6 +239,7 @@ pub(super) fn bg_click(
     button: Button,
     count: u8,
 ) -> Result<HWND> {
+    ensure_injectable(window)?;
     let (target, cx, cy) = resolve_point_target(window.hwnd, screen_pt);
     let lp = make_lparam(cx, cy);
     let (down_msg, up_msg, dbl_msg, mk_flag) = match button {
@@ -240,6 +268,7 @@ pub(super) fn bg_drag(
     from_screen: (i32, i32),
     to_screen: (i32, i32),
 ) -> Result<HWND> {
+    ensure_injectable(window)?;
     let (target, sx, sy) = resolve_point_target(window.hwnd, from_screen);
     let mut end_pt = POINT {
         x: to_screen.0,
@@ -280,6 +309,7 @@ pub(super) fn bg_scroll(
     scroll_x: i32,
     scroll_y: i32,
 ) -> Result<HWND> {
+    ensure_injectable(window)?;
     ensure!(
         (-50..=50).contains(&scroll_x)
             && (-50..=50).contains(&scroll_y)
@@ -310,6 +340,7 @@ pub(super) fn bg_type_text(
     preferred: Option<HWND>,
     text: &str,
 ) -> Result<HWND> {
+    ensure_injectable(window)?;
     ensure!(
         !text.is_empty() && text.len() <= 16 * 1024 && !text.contains('\0'),
         "type 1–16384 bytes of text"
@@ -364,6 +395,7 @@ pub(super) fn bg_press_key(
     preferred: Option<HWND>,
     chord: &str,
 ) -> Result<HWND> {
+    ensure_injectable(window)?;
     let names: Vec<_> = chord.split('+').map(str::trim).collect();
     ensure!(
         (1..=6).contains(&names.len()),
@@ -547,7 +579,9 @@ fn send(window: &Window, events: &[INPUT]) -> Result<()> {
 }
 
 pub(super) fn hover(window: &Window, point: (i32, i32), restore_focus: bool) -> Result<()> {
-    let _guard = FocusGuard::capture(restore_focus, window.hwnd);
+    ensure_injectable(window)?;
+    // Tooltips and hover menus typically require ~100ms dwell before focus returns.
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 120);
     activate(window)?;
     let movement = at(window, point)?;
     send(window, &[movement])
@@ -560,7 +594,8 @@ pub(super) fn click(
     count: u8,
     restore_focus: bool,
 ) -> Result<()> {
-    let _guard = FocusGuard::capture(restore_focus, window.hwnd);
+    ensure_injectable(window)?;
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55);
     activate(window)?;
     let movement = at(window, point)?;
     let (down, up) = match button {
@@ -568,11 +603,17 @@ pub(super) fn click(
         Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
-    let mut events = vec![movement];
-    for _ in 0..count {
-        events.extend([pointer(down, 0, 0, 0), pointer(up, 0, 0, 0)]);
+    send(window, &[movement])?;
+    std::thread::sleep(Duration::from_millis(10));
+    for i in 0..count {
+        send(window, &[pointer(down, 0, 0, 0)])?;
+        std::thread::sleep(Duration::from_millis(16));
+        send(window, &[pointer(up, 0, 0, 0)])?;
+        if i + 1 < count {
+            std::thread::sleep(Duration::from_millis(24));
+        }
     }
-    send(window, &events)
+    Ok(())
 }
 
 pub(super) fn drag(
@@ -581,7 +622,8 @@ pub(super) fn drag(
     to: (i32, i32),
     restore_focus: bool,
 ) -> Result<()> {
-    let _guard = FocusGuard::capture(restore_focus, window.hwnd);
+    ensure_injectable(window)?;
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55);
     activate(window)?;
     let start = at(window, from)?;
     let _ = at(window, to)?;
@@ -604,11 +646,12 @@ pub(super) fn scroll(
     y: i32,
     restore_focus: bool,
 ) -> Result<()> {
+    ensure_injectable(window)?;
     ensure!(
         (-50..=50).contains(&x) && (-50..=50).contains(&y) && (x != 0 || y != 0),
         "scroll delta must be within 50 wheel steps"
     );
-    let _guard = FocusGuard::capture(restore_focus, window.hwnd);
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55);
     activate(window)?;
     let mut events = vec![at(window, point)?];
     if y != 0 {
@@ -621,28 +664,41 @@ pub(super) fn scroll(
 }
 
 pub(super) fn type_text(window: &Window, text: &str, restore_focus: bool) -> Result<()> {
+    ensure_injectable(window)?;
     ensure!(
         !text.is_empty() && text.len() <= 16 * 1024 && !text.contains('\0'),
         "type 1–16384 bytes of text"
     );
-    let _guard = FocusGuard::capture(restore_focus, window.hwnd);
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 65);
     activate(window)?;
-    let mut events = Vec::new();
-    for unit in text
-        .replace("\r\n", "\n")
-        .replace('\n', "\r")
-        .encode_utf16()
-    {
-        let zero = VIRTUAL_KEY(0);
-        events.extend([
-            keyboard(zero, unit, KEYEVENTF_UNICODE),
-            keyboard(zero, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
-        ]);
+    let normalized = text.replace("\r\n", "\n").replace('\n', "\r");
+    let units: Vec<u16> = normalized.encode_utf16().collect();
+    let zero = VIRTUAL_KEY(0);
+    for (idx, chunk) in units.chunks(32).enumerate() {
+        let mut events = Vec::with_capacity(chunk.len() * 2);
+        for &unit in chunk {
+            events.extend([
+                keyboard(zero, unit, KEYEVENTF_UNICODE),
+                keyboard(zero, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+            ]);
+        }
+        send(window, &events)?;
+        if idx + 1 < units.len().div_ceil(32) {
+            std::thread::sleep(Duration::from_millis(8));
+        }
     }
-    send(window, &events)
+    Ok(())
+}
+
+fn is_modifier_vk(vk: VIRTUAL_KEY) -> bool {
+    matches!(
+        vk,
+        VK_CONTROL | VK_RCONTROL | VK_SHIFT | VK_RSHIFT | VK_MENU | VK_RMENU | VK_LWIN | VK_RWIN
+    )
 }
 
 pub(super) fn press_key(window: &Window, chord: &str, restore_focus: bool) -> Result<()> {
+    ensure_injectable(window)?;
     let names: Vec<_> = chord.split('+').map(str::trim).collect();
     ensure!(
         (1..=6).contains(&names.len()),
@@ -659,14 +715,37 @@ pub(super) fn press_key(window: &Window, chord: &str, restore_focus: bool) -> Re
             keys.push(key);
         }
     }
-    let _guard = FocusGuard::capture(restore_focus, window.hwnd);
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 65);
     activate(window)?;
-    let events: Vec<_> = keys
+
+    // Phase modifier keys down before main keys so Chromium/Electron/WinUI
+    // reliably observe GetKeyState(modifier) < 0 when handling the shortcut.
+    let modifiers: Vec<VIRTUAL_KEY> = keys.iter().copied().filter(|k| is_modifier_vk(*k)).collect();
+    let primaries: Vec<VIRTUAL_KEY> = keys
         .iter()
-        .map(|key| key_event(*key, false))
-        .chain(keys.iter().rev().map(|key| key_event(*key, true)))
+        .copied()
+        .filter(|k| !is_modifier_vk(*k))
         .collect();
-    send(window, &events)
+    if !modifiers.is_empty() && !primaries.is_empty() {
+        let mod_down: Vec<_> = modifiers.iter().map(|k| key_event(*k, false)).collect();
+        send(window, &mod_down)?;
+        std::thread::sleep(Duration::from_millis(12));
+        let pri_down: Vec<_> = primaries.iter().map(|k| key_event(*k, false)).collect();
+        send(window, &pri_down)?;
+        std::thread::sleep(Duration::from_millis(16));
+        let pri_up: Vec<_> = primaries.iter().rev().map(|k| key_event(*k, true)).collect();
+        send(window, &pri_up)?;
+        std::thread::sleep(Duration::from_millis(12));
+        let mod_up: Vec<_> = modifiers.iter().rev().map(|k| key_event(*k, true)).collect();
+        send(window, &mod_up)?;
+    } else {
+        let down: Vec<_> = keys.iter().map(|k| key_event(*k, false)).collect();
+        let up: Vec<_> = keys.iter().rev().map(|k| key_event(*k, true)).collect();
+        send(window, &down)?;
+        std::thread::sleep(Duration::from_millis(12));
+        send(window, &up)?;
+    }
+    Ok(())
 }
 
 fn key_event(key: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -742,4 +821,20 @@ fn virtual_key(name: &str) -> Option<(VIRTUAL_KEY, bool)> {
         }
     };
     Some((key, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chord_has_modifier_detects_ctrl_alt_win_chords() {
+        assert!(chord_has_modifier("Control+f"));
+        assert!(chord_has_modifier("ctrl+shift+i"));
+        assert!(chord_has_modifier("Alt+Left"));
+        assert!(chord_has_modifier("Win+d"));
+        assert!(!chord_has_modifier("Enter"));
+        assert!(!chord_has_modifier("Shift+Tab"));
+        assert!(!chord_has_modifier("F5"));
+    }
 }

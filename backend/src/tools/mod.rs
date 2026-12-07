@@ -92,6 +92,7 @@ impl Tools {
             definitions.push(definitions::restart_subwake(&launcher));
         }
         definitions.push(definitions::agent_credentials());
+        definitions.push(crate::browser::definition());
         if roles.allows_tier(tier, "long_term_memory") {
             definitions.push(definitions::long_term_memory());
             definitions.push(definitions::schedule_followup());
@@ -102,7 +103,8 @@ impl Tools {
             definitions.extend(definitions::project_registration());
         }
         if cfg!(windows)
-            && (roles.full_access || tier == Tier::Coordinator
+            && (roles.full_access
+                || matches!(tier, Tier::Coordinator | Tier::Responsibility)
                 || chat
                     .settings
                     .plugins

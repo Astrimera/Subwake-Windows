@@ -536,6 +536,7 @@ export function mapV1ChatToSessionSummary(
     prompt_summary: null,
     mode: chat.mode === "quick" ? "quick" : "workspace",
     chat_kind: chat.kind,
+    is_responsibility: Boolean(chat.is_responsibility),
     project_id: chat.project_id ?? null,
     archived: Boolean(chat.archived),
   };

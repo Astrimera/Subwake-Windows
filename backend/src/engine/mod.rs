@@ -1,5 +1,6 @@
 pub(crate) mod context;
 mod context_summary;
+pub(crate) mod dream;
 mod prompt_summary;
 mod responsibilities;
 pub(crate) mod restart;
@@ -92,6 +93,7 @@ impl Service {
             }
         });
         let summaries = tokio::spawn(self.clone().summaries());
+        let dream = tokio::spawn(self.clone().dream_loop());
         let responsibilities = tokio::spawn(self.clone().schedule_responsibilities());
         let qq_bridge = tokio::spawn(self.qq_bridge.clone().run_loop(self.clone()));
         let mut running = JoinSet::new();
@@ -136,6 +138,7 @@ impl Service {
         self.computer.shutdown().await;
         self.qq_bridge.shutdown().await;
         summaries.await?;
+        dream.await?;
         responsibilities.await?;
         qq_bridge.await?;
         failure
@@ -240,11 +243,12 @@ impl Service {
             Some(m) if m.eq_ignore_ascii_case("codex") => Ok(true),
             Some(m) if m.eq_ignore_ascii_case("subwake") => Ok(false),
             _ => {
-                // Keep the Global Coordinator (`top`) in Subwake Coordinator mode even when
-                // the global architecture is `Codex`, so it retains cross-project supervision,
-                // human-view `read_chat`, `follow_up_chat`, `subwake_app`, and memory while
-                // project and worker chats execute in 100% Codex mode.
-                if chat.kind == "top" {
+                // Keep the Global Coordinator (`top`) and isolated background responsibility
+                // runners (`responsibility`) in native Subwake runtime even when the global
+                // architecture is `Codex`, so they retain cross-project supervision, browser/
+                // desktop automation, encrypted credentials, and scoped memory while project
+                // and worker chats execute in 100% Codex mode.
+                if chat.kind == "top" || chat.is_responsibility {
                     return Ok(false);
                 }
                 Ok(self.store.agent_architecture().await?.architecture

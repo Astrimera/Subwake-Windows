@@ -1250,15 +1250,16 @@ export function MonitorPage({
             <div className="cy-monitor-header-actions">
               <button
                 type="button"
-                className="cy-btn cy-btn-sm"
+                className="cy-btn cy-btn-sm cy-btn-icon"
                 disabled={refreshing}
+                title={t("agentsPage.refresh")}
+                aria-label={t("agentsPage.refresh")}
                 onClick={() => void handleRefreshAll()}
               >
                 <IconRefresh
                   size={13}
                   className={refreshing ? "cy-spin" : undefined}
                 />
-                <span>{t("agentsPage.refresh")}</span>
               </button>
             </div>
           </div>

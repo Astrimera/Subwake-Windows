@@ -114,14 +114,26 @@ async fn assert_global_invariants(store: &Store, seed: u64, tick: usize) -> anyh
         }
     }
 
-    // 5. Direct-to-Coordinator binding: every newly created responsibility routes to `top`
-    let non_top: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM responsibilities WHERE chat_id <> 'top'")
+    // 5. P1 Responsibility Isolation: every newly created responsibility runs in its own isolated
+    // non-`top` chat flagged `is_responsibility = 1` so patrol prompts never pollute `top`.
+    let leaked_to_top: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM responsibilities WHERE chat_id = 'top'")
             .fetch_one(&store.pool)
             .await?;
     assert_eq!(
-        non_top, 0,
-        "seed={seed} tick={tick}: responsibility spawned non-top chat"
+        leaked_to_top, 0,
+        "seed={seed} tick={tick}: responsibility bound directly to top chat"
+    );
+    let untagged_chats: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM responsibilities r
+         LEFT JOIN chats c ON c.id = r.chat_id
+         WHERE c.id IS NULL OR c.is_responsibility = 0",
+    )
+    .fetch_one(&store.pool)
+    .await?;
+    assert_eq!(
+        untagged_chats, 0,
+        "seed={seed} tick={tick}: responsibility chat missing is_responsibility=1 flag"
     );
 
     Ok(())
@@ -328,10 +340,13 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
         // Drain coalesced events
         let _ = store.drain_coalesced_responsibilities(vclock).await;
 
-        // Simulate executing queued runs on Coordinator lane
+        // Simulate executing queued runs on Coordinator and Manager (isolated responsibility) lanes
         for _ in 0..4 {
             let Some(claimed) = store
-                .claim(std::iter::empty(), &[super::RunLane::Coordinator])
+                .claim(
+                    std::iter::empty(),
+                    &[super::RunLane::Coordinator, super::RunLane::Manager],
+                )
                 .await
                 .map_err(|e| anyhow::anyhow!("seed={seed} tick={tick} claim: {e:?}"))?
             else {

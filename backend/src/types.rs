@@ -124,6 +124,9 @@ pub struct Chat {
     pub settings: ChatSettings,
     pub archived: bool,
     pub pinned: bool,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub is_responsibility: bool,
     pub read_seq: i64,
     pub created_at: i64,
     pub updated_at: i64,

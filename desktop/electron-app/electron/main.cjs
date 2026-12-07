@@ -64,6 +64,7 @@ const {
 } = require("./localPathSafety.cjs");
 const { AutomationsManager } = require("./automationsManager.cjs");
 const { AccountsManager } = require("./accountsManager.cjs");
+const { createBuiltinBrowserManager } = require("./builtinBrowser.cjs");
 const { APP_ID, APP_NAME, configureInstalledWindow } = require("./windowsAppIdentity.cjs");
 
 const DEV_ORIGIN = "http://127.0.0.1:5178";
@@ -236,6 +237,7 @@ const ALLOWED_NOTIFICATION_PAGES = new Set([
   "agents",
   "automations",
   "monitor",
+  "browser",
   "settings",
 ]);
 const ALLOWED_OPEN_APP_TARGETS = new Set([
@@ -266,6 +268,31 @@ let desktopPreferences = {
 let automationsManager = null;
 /** @type {AccountsManager | null} */
 let accountsManager = null;
+/** @type {ReturnType<typeof createBuiltinBrowserManager> | null} */
+let builtinBrowser = null;
+
+function getBuiltinBrowser() {
+  if (!builtinBrowser) {
+    builtinBrowser = createBuiltinBrowserManager({
+      electron: require("electron"),
+      getDataDir: getV1DataDir,
+      getHostWindow: () => mainWindow,
+      onStatusChanged: (status) => {
+        const contents = mainWindow?.webContents;
+        if (contents && !contents.isDestroyed()) {
+          contents.send("subwake:browser-status", status);
+        }
+      },
+      onRevealRequested: (req) => {
+        const contents = mainWindow?.webContents;
+        if (contents && !contents.isDestroyed()) {
+          contents.send("subwake:browser-reveal", req || {});
+        }
+      },
+    });
+  }
+  return builtinBrowser;
+}
 /** @type {Set<import("electron").Notification>} */
 const activeNotifications = new Set();
 
@@ -2617,6 +2644,28 @@ function registerIpcHandlers() {
     assertTrustedSender(event);
     return handlePickSingleFile(options);
   });
+
+  ipcMain.handle("subwake:browser-open", async (event, url) => {
+    assertTrustedSender(event);
+    return getBuiltinBrowser().openForUser(
+      typeof url === "string" && url.trim().length > 0 ? url.trim() : undefined
+    );
+  });
+
+  ipcMain.handle("subwake:browser-status", async (event) => {
+    assertTrustedSender(event);
+    return getBuiltinBrowser().getStatus();
+  });
+
+  ipcMain.handle("subwake:browser-action", async (event, payload) => {
+    assertTrustedSender(event);
+    return getBuiltinBrowser().runAction(payload);
+  });
+
+  ipcMain.handle("subwake:browser-set-viewport", async (event, rect) => {
+    assertTrustedSender(event);
+    return getBuiltinBrowser().setViewport(rect);
+  });
 }
 
 function assertValidV1OpaqueId(raw, label) {
@@ -3167,6 +3216,9 @@ if (!gotSingleInstanceLock) {
     abortAllRequests();
     clearLoginExpiryTimer();
     clearLoginPollTimer();
+    if (builtinBrowser) {
+      void builtinBrowser.shutdown().catch(() => {});
+    }
     if (accountsManager) {
       accountsManager.stopAutoMonitor();
     }
@@ -3209,6 +3261,9 @@ if (!gotSingleInstanceLock) {
           isQuitting = true;
           backendShutdownDone = true; // The originating backend owns its graceful shutdown.
           automationsManager?.stop();
+          if (builtinBrowser) {
+            void builtinBrowser.shutdown().catch(() => {});
+          }
           // A renderer's beforeunload handler can veto app.quit(). The helper
           // already has a committed restart and is waiting for this exact desktop.
           setTimeout(() => app.exit(0), 8000).unref();
@@ -3230,6 +3285,13 @@ if (!gotSingleInstanceLock) {
     await desktopUpdater.start();
     installApplicationMenu();
     registerIpcHandlers();
+    await getBuiltinBrowser()
+      .startRpcServer()
+      .catch((err) => {
+        appendUiLogLine(
+          `[WARN] Built-in browser RPC startup failed: ${err instanceof Error ? err.message : String(err)}`
+        );
+      });
     installSystemTray();
     getAutomationsManager().start();
     await getAccountsManager().init().catch(() => {});

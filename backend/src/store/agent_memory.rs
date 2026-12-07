@@ -20,6 +20,7 @@ enum Action {
         text: String,
         scope: Option<Scope>,
         project_id: Option<String>,
+        responsibility_id: Option<String>,
     },
     Recall {
         query: Option<String>,
@@ -37,6 +38,7 @@ enum Scope {
     Global,
     Project,
     Chat,
+    Responsibility,
 }
 
 impl Store {
@@ -77,6 +79,7 @@ impl Store {
                 text,
                 scope,
                 project_id,
+                responsibility_id,
             } => {
                 nonempty(&key, 100, "memory key")?;
                 if !key
@@ -87,32 +90,86 @@ impl Store {
                         "memory key must use lowercase letters, digits or hyphens",
                     ));
                 }
-                let scope = scope.unwrap_or(
-                    match (tier, chat.project_id.is_some(), project_id.is_some()) {
-                        (Tier::Coordinator, _, false) => Scope::Global,
-                        (_, true, _) | (Tier::Coordinator, _, true) => Scope::Project,
-                        _ => Scope::Chat,
-                    },
-                );
-                let (project_id, scope_chat_id) = match scope {
-                    Scope::Global if (tier == Tier::Coordinator || full_access) && project_id.is_none() => {
-                        (None, None)
+                let active_resp_id: Option<String> = sqlx::query_scalar(
+                    "SELECT responsibility_id FROM responsibility_run_context WHERE run_id=?",
+                )
+                .bind(&run.id)
+                .fetch_optional(&self.pool)
+                .await?;
+                let effective_chat_resp: Option<String> = if active_resp_id.is_some() {
+                    active_resp_id
+                } else if chat.is_responsibility {
+                    sqlx::query_scalar("SELECT id FROM responsibilities WHERE chat_id=? LIMIT 1")
+                        .bind(&chat.id)
+                        .fetch_optional(&self.pool)
+                        .await?
+                } else {
+                    None
+                };
+                // Guardrail against self-editing memory poisoning: operational
+                // procedures/adjustments written during a responsibility run must stay
+                // scoped to that responsibility instead of leaking into global scope.
+                let mut resolved_resp_id = responsibility_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let in_responsibility = effective_chat_resp.is_some();
+                let requested_scope = scope.unwrap_or_else(|| {
+                    if resolved_resp_id.is_some()
+                        || (in_responsibility
+                            && matches!(kind, MemoryKind::Procedure | MemoryKind::Adjustment))
+                    {
+                        Scope::Responsibility
+                    } else {
+                        match (tier, chat.project_id.is_some(), project_id.is_some()) {
+                            (Tier::Coordinator, _, false) => Scope::Global,
+                            (_, true, _) | (Tier::Coordinator, _, true) => Scope::Project,
+                            _ => Scope::Chat,
+                        }
+                    }
+                });
+                let effective_scope = if in_responsibility
+                    && matches!(requested_scope, Scope::Global)
+                    && matches!(kind, MemoryKind::Procedure | MemoryKind::Adjustment)
+                {
+                    Scope::Responsibility
+                } else {
+                    requested_scope
+                };
+                let (project_id, scope_chat_id, responsibility_id) = match effective_scope {
+                    Scope::Responsibility => {
+                        let rid = resolved_resp_id
+                            .take()
+                            .or(effective_chat_resp.clone())
+                            .ok_or_else(|| {
+                                Fault::invalid("a responsibility memory needs a responsibility_id")
+                            })?;
+                        (None, None, Some(rid))
+                    }
+                    Scope::Global
+                        if (tier == Tier::Coordinator || full_access)
+                            && project_id.is_none()
+                            && resolved_resp_id.is_none() =>
+                    {
+                        (None, None, None)
                     }
                     Scope::Chat if project_id.is_none() => {
-                        (chat.project_id.clone(), Some(chat.id.clone()))
+                        (chat.project_id.clone(), Some(chat.id.clone()), None)
                     }
                     Scope::Project => {
                         let project_id = project_id
                             .or_else(|| chat.project_id.clone())
                             .ok_or_else(|| Fault::invalid("a project memory needs a project ID"))?;
-                        if !full_access && tier != Tier::Coordinator
+                        if !full_access
+                            && tier != Tier::Coordinator
                             && Some(&project_id) != chat.project_id.as_ref()
                         {
                             return Err(Fault::invalid(
                                 "memory project is outside this manager's scope",
                             ));
                         }
-                        (Some(project_id), None)
+                        (Some(project_id), None, None)
                     }
                     _ => return Err(Fault::invalid("invalid memory scope for this conversation")),
                 };
@@ -121,9 +178,10 @@ impl Store {
                     text,
                     project_id,
                     scope_chat_id,
-                    responsibility_id: None,
+                    responsibility_id,
                     source: match tier {
                         Tier::Coordinator => "Subwake coordinator",
+                        Tier::Responsibility => "Subwake responsibility",
                         Tier::Manager => "Subwake manager",
                         Tier::Worker => "Subwake worker",
                         Tier::Quick => "Subwake quick chat",
@@ -139,18 +197,33 @@ impl Store {
                 let memory_id = id();
                 let time = now();
                 let record: WorkMemory = sqlx::query_as(
-                    "INSERT INTO work_memories(id,request_key,create_hash,kind,text,project_id,scope_chat_id,
-                     agent_key,source,source_chat_id,source_run_id,created_at,updated_at)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    "INSERT INTO work_memories(id,request_key,create_hash,kind,text,project_id,
+                     responsibility_id,scope_chat_id,agent_key,source,source_chat_id,source_run_id,
+                     created_at,updated_at)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                      ON CONFLICT(COALESCE(scope_chat_id,''),COALESCE(project_id,''),agent_key)
-                     WHERE agent_key IS NOT NULL DO UPDATE SET kind=excluded.kind,text=excluded.text,
+                     WHERE agent_key IS NOT NULL DO UPDATE SET kind=excluded.kind,
+                     text=excluded.text,responsibility_id=excluded.responsibility_id,
                      source=excluded.source,source_chat_id=excluded.source_chat_id,
                      source_run_id=excluded.source_run_id,updated_at=excluded.updated_at
                      RETURNING *",
-                ).bind(&memory_id).bind(format!("agent-memory:{memory_id}")).bind("")
-                    .bind(kind.name()).bind(draft.text.trim()).bind(draft.project_id).bind(draft.scope_chat_id)
-                    .bind(key).bind(&draft.source).bind(draft.source_chat_id).bind(draft.source_run_id)
-                    .bind(time).bind(time).fetch_one(&mut *tx).await?;
+                )
+                .bind(&memory_id)
+                .bind(format!("agent-memory:{memory_id}"))
+                .bind("")
+                .bind(kind.name())
+                .bind(draft.text.trim())
+                .bind(&draft.project_id)
+                .bind(&draft.responsibility_id)
+                .bind(&draft.scope_chat_id)
+                .bind(&key)
+                .bind(&draft.source)
+                .bind(&draft.source_chat_id)
+                .bind(&draft.source_run_id)
+                .bind(time)
+                .bind(time)
+                .fetch_one(&mut *tx)
+                .await?;
                 super::work_memory::sync_fts_upsert(&mut tx, &record.id, &record.kind, &record.text, &record.source).await?;
                 emit(&mut tx, "work.memory_changed", json!({"id":record.id})).await?;
                 self.commit(tx).await?;
@@ -217,6 +290,33 @@ impl Store {
                 .push_bind(&chat.id).push("))");
         }
         if let Some(query) = trimmed_query {
+            let terms = super::episodes::extract_query_terms(query);
+            if !terms.is_empty() {
+                sql.push(" ORDER BY (m.scope_chat_id=")
+                    .push_bind(&chat.id)
+                    .push(") DESC,m.updated_at DESC,m.id LIMIT 120");
+                let candidates: Vec<WorkMemory> =
+                    sql.build_query_as().fetch_all(&self.pool).await?;
+                let mut scored: Vec<(f64, WorkMemory)> = candidates
+                    .into_iter()
+                    .filter_map(|m| {
+                        let hay = format!(
+                            "{} {}",
+                            m.agent_key.as_deref().unwrap_or(""),
+                            m.text
+                        );
+                        let score = super::episodes::score_text_match(&terms, &hay);
+                        (score > 0.0).then_some((score, m))
+                    })
+                    .collect();
+                scored.sort_by(|a, b| {
+                    b.0.partial_cmp(&a.0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+                });
+                let max = limit.unwrap_or(6) as usize;
+                return Ok(scored.into_iter().take(max).map(|(_, m)| m).collect());
+            }
             for word in query.split_whitespace().take(6) {
                 sql.push(" AND instr(lower(m.text || ' ' || COALESCE(m.agent_key,'')),lower(")
                     .push_bind(word)

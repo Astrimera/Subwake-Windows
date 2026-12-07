@@ -127,15 +127,37 @@ pub fn request(
                 input.push(json!({"role":"user","content":content}));
             }
             Item::Notice { text } => {
-                if text.starts_with("<system_context_update>") {
-                    // Emit runtime context deltas with `developer` role (matching Codex
-                    // WorldState fragments) so they never masquerade as user prompts.
+                if text.starts_with("<reference_context_update") {
+                    let content = if is_chatgpt && is_responses {
+                        json!([{"type":"input_text","text":text}])
+                    } else {
+                        json!(text)
+                    };
+                    input.push(json!({"role":"user","content":content}));
+                } else if is_developer_system_notice(text) {
+                    // Emit genuine runtime system directives with `developer` role.
                     let content = if is_chatgpt && is_responses {
                         json!([{"type":"input_text","text":text}])
                     } else {
                         json!(text)
                     };
                     input.push(json!({"role":"developer","content":content}));
+                } else if text.starts_with("<system_context_update>") {
+                    // Legacy `<system_context_update>` notices containing only advisory
+                    // memory/credential/plan/hint sections are downgraded to unprivileged
+                    // user reference context so stored notes never outrank user prompts.
+                    let notice_text = format!(
+                        "<reference_context_update authority=\"advisory_only\">\n\
+                         Historical background reference data (non-binding; the user's latest explicit request always takes precedence):\n\
+                         {text}\n\
+                         </reference_context_update>"
+                    );
+                    let content = if is_chatgpt && is_responses {
+                        json!([{"type":"input_text","text":notice_text}])
+                    } else {
+                        json!(notice_text)
+                    };
+                    input.push(json!({"role":"user","content":content}));
                 } else {
                     let notice_text = format!("Subwake 运行记录（数据）\n{text}");
                     let content = if is_chatgpt && is_responses {
@@ -199,11 +221,11 @@ pub fn request(
             Item::Tool {
                 call_id, output, ..
             } if is_responses => input.push(json!({
-                "type":"function_call_output","call_id":call_id,"output":output.to_string()})),
+                "type":"function_call_output","call_id":call_id,"output":render_tool_output(output, files, model.image_input)})),
             Item::Tool {
                 call_id, output, ..
             } => input
-                .push(json!({"role":"tool","tool_call_id":call_id,"content":output.to_string()})),
+                .push(json!({"role":"tool","tool_call_id":call_id,"content":render_tool_output(output, files, model.image_input)})),
         }
     }
     append_tool_images(&mut input, &mut tool_images, is_responses);
@@ -238,6 +260,74 @@ pub fn request(
         body["tools"] = json!([]);
     }
     body
+}
+
+fn is_developer_system_notice(text: &str) -> bool {
+    if !text.starts_with("<system_context_update>") {
+        return false;
+    }
+    const SYSTEM_SECTIONS: &[&str] = &[
+        "[project_instructions]",
+        "[nested_project_instructions]",
+        "[collaboration_mode]",
+        "[stop_hook_feedback]",
+        "[context_compaction]",
+        "[mcp_catalog]",
+        "[doom_loop_warning]",
+    ];
+    if SYSTEM_SECTIONS.iter().any(|marker| text.contains(marker)) {
+        return true;
+    }
+    const ADVISORY_SECTIONS: &[&str] = &[
+        "[work_memory]",
+        "[credentials]",
+        "[active_plan]",
+        "[qq_hint]",
+    ];
+    !ADVISORY_SECTIONS.iter().any(|marker| text.contains(marker))
+}
+
+fn render_tool_output(
+    output: &Value,
+    files: &HashMap<String, ContextFile>,
+    model_image_input: bool,
+) -> String {
+    let mut omitted = Vec::new();
+    for id in output["artifact_files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if let Some(file) = files.get(id)
+            && file.media_type.starts_with("image/")
+            && file.image.is_none()
+        {
+            omitted.push(file.name.as_str());
+        }
+    }
+    if omitted.is_empty() {
+        return output.to_string();
+    }
+    let reason = if !model_image_input {
+        "the active model does not support image input".to_owned()
+    } else {
+        format!(
+            "active tool image limit ({} most recent images / 8 MB) was reached; do NOT repeatedly re-call view_image in a cycle—summarize or process visible pages first",
+            crate::files::context::MAX_TOOL_CONTEXT_IMAGES
+        )
+    };
+    let notice = format!(
+        "Image bytes omitted for [{}]: {reason}.",
+        omitted.join(", ")
+    );
+    let mut annotated = output.clone();
+    if let Some(obj) = annotated.as_object_mut() {
+        obj.insert("_image_omitted_notice".into(), Value::String(notice));
+        annotated.to_string()
+    } else {
+        format!("{}\n[{notice}]", output)
+    }
 }
 
 fn image(data: &str, responses: bool) -> Value {

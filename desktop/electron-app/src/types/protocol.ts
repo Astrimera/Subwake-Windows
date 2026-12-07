@@ -78,6 +78,7 @@ export interface SessionSummary {
   prompt_summary: PromptSummary | null;
   mode?: V1ChatMode;
   chat_kind?: V1ChatKind | string;
+  is_responsibility?: boolean;
   project_id?: string | null;
   archived?: boolean;
 }
@@ -496,6 +497,47 @@ export interface WindowStateInfo {
   platform: string;
 }
 
+export interface BuiltinBrowserTabSummary {
+  id: string;
+  title: string;
+  url: string;
+  favicon?: string;
+  is_secure?: boolean;
+  active: boolean;
+  loading: boolean;
+  can_go_back: boolean;
+  can_go_forward: boolean;
+  zoom_factor?: number;
+}
+
+export interface BuiltinBrowserStatus {
+  ok: boolean;
+  embedded?: boolean;
+  window_open: boolean;
+  window_visible: boolean;
+  active_tab_id: string | null;
+  tab_count: number;
+  tabs: BuiltinBrowserTabSummary[];
+  cursor: { x: number; y: number };
+  ai_busy: boolean;
+  ai_action: string;
+  rpc_port: number;
+}
+
+export interface BuiltinBrowserViewportRect {
+  visible: boolean;
+  x?: number;
+  y?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface BuiltinBrowserRevealPayload {
+  focus?: boolean;
+  hide?: boolean;
+  mode?: "auto" | "page" | "user";
+}
+
 /* -------------------------------------------------------------------------- */
 /* Multi-Page Navigation & Native Codex JSON-RPC v2 Protocol Types            */
 /* -------------------------------------------------------------------------- */
@@ -509,6 +551,7 @@ export type AppPageId =
   | "agents"
   | "automations"
   | "monitor"
+  | "browser"
   | "settings";
 
 export type UiScale = "compact" | "default" | "comfortable";
@@ -1358,6 +1401,7 @@ export interface V1Chat {
   settings: V1ChatSettings;
   archived: boolean;
   pinned: boolean;
+  is_responsibility?: boolean;
   read_seq: number;
   created_at: number;
   updated_at: number;
@@ -2290,6 +2334,13 @@ export interface SubwakeDesktopBridge {
   v1StartMcpOAuth?(serverId: string): Promise<{ ok: boolean; expires_at?: number }>;
   v1StartChatgptLogin?(): Promise<{ ok: boolean; expires_at?: number; callback_port?: number }>;
   pickSingleFile?(options?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }): Promise<{ canceled: boolean; path?: string; name?: string }>;
+  // Subwake Built-in Chromium Browser (embedded WebContentsView)
+  openBuiltinBrowser?(url?: string): Promise<BuiltinBrowserStatus>;
+  getBuiltinBrowserStatus?(): Promise<BuiltinBrowserStatus>;
+  runBuiltinBrowserAction?(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
+  setBuiltinBrowserViewport?(rect: BuiltinBrowserViewportRect): Promise<BuiltinBrowserStatus>;
+  onBuiltinBrowserStatus?(listener: (status: BuiltinBrowserStatus) => void): () => void;
+  onBuiltinBrowserReveal?(listener: (req: BuiltinBrowserRevealPayload) => void): () => void;
 }
 
 declare global {

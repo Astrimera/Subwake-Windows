@@ -71,12 +71,19 @@ import {
   type PrismToneConfig,
 } from "../../lib/prismSettings";
 import {
+  ACCENT_COLOR_PRESETS,
+  DEFAULT_ACCENT_COLOR,
+  isDefaultAccentColor,
+  matchingAccentPresetId,
+} from "../../lib/appearanceSettings";
+import {
   IconActivity,
   IconAlert,
   IconArrowDown,
   IconArrowUp,
   IconBell,
   IconBook,
+  IconBox3d,
   IconCheck,
   IconChevronDown,
   IconChevronRight,
@@ -129,6 +136,10 @@ export interface SettingsPageProps {
   desktopUpdate?: DesktopUpdateStatus | null;
   themePref: ThemePreference;
   onChangeTheme: (theme: ThemePreference) => void;
+  accentColor?: string;
+  onChangeAccentColor?: (hex: string) => void;
+  ui3dMode?: boolean;
+  onToggleUi3dMode?: (next?: boolean) => void;
   prismSettings?: PrismSettings;
   onUpdatePrismSettings?: (patch: {
     tone?: PrismTone;
@@ -679,6 +690,10 @@ export function SettingsPage({
   desktopUpdate,
   themePref,
   onChangeTheme,
+  accentColor = DEFAULT_ACCENT_COLOR,
+  onChangeAccentColor,
+  ui3dMode = false,
+  onToggleUi3dMode,
   prismSettings,
   onUpdatePrismSettings,
   onResetPrismSettings,
@@ -4189,6 +4204,7 @@ export function SettingsPage({
                               type="text"
                               className="cy-input cy-input-with-icon"
                               placeholder={t("monitor.filterPlaceholder")}
+                              aria-label={t("monitor.filterPlaceholder")}
                               value={svcDiscoverFilter}
                               onChange={(e) => setSvcDiscoverFilter(e.target.value)}
                             />
@@ -5550,6 +5566,110 @@ export function SettingsPage({
           })()}
 
           <div className="cy-setting-list cy-settings-appearance-rows">
+            {onChangeAccentColor && (() => {
+              const activePresetId = matchingAccentPresetId(accentColor);
+              const isCustom = activePresetId === null;
+              const isDefault = isDefaultAccentColor(accentColor);
+              return (
+                <div className="cy-setting-row cy-settings-accent-row">
+                  <div className="cy-settings-accent-top">
+                    <div className="cy-setting-info">
+                      <span className="cy-setting-label">
+                        {t("settings.accentColorLabel")}
+                      </span>
+                      <span className="cy-setting-desc">
+                        {t("settings.accentColorDesc")}
+                      </span>
+                    </div>
+                    <div className="cy-settings-accent-meta">
+                      <span className="cy-settings-accent-hex-chip cy-tabular">
+                        <span className="cy-settings-accent-preview-dot" />
+                        <span>{accentColor.toUpperCase()}</span>
+                      </span>
+                      {!isDefault && (
+                        <button
+                          type="button"
+                          className="cy-btn cy-btn-ghost cy-btn-sm"
+                          onClick={() => onChangeAccentColor(DEFAULT_ACCENT_COLOR)}
+                        >
+                          <IconRefresh size={12} />
+                          <span>{t("settings.accentReset")}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div
+                    className="cy-settings-accent-swatches"
+                    role="radiogroup"
+                    aria-label={t("settings.accentColorLabel")}
+                  >
+                    {ACCENT_COLOR_PRESETS.map((preset) => {
+                      const active = activePresetId === preset.id;
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          className={cn("cy-accent-dot", active && "is-active")}
+                          style={{ backgroundColor: preset.hex }}
+                          title={t(preset.labelKey)}
+                          aria-label={t(preset.labelKey)}
+                          onClick={() => onChangeAccentColor(preset.hex)}
+                        />
+                      );
+                    })}
+                    <label
+                      className={cn(
+                        "cy-accent-dot cy-accent-dot-custom",
+                        isCustom && "is-active"
+                      )}
+                      title={`${t("settings.accentCustom")} (${accentColor.toUpperCase()})`}
+                    >
+                      <input
+                        type="color"
+                        value={accentColor}
+                        className="cy-accent-color-input"
+                        aria-label={t("settings.accentCustom")}
+                        onChange={(e) => onChangeAccentColor(e.target.value)}
+                      />
+                    </label>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {onToggleUi3dMode && (
+              <div className="cy-setting-row">
+                <div className="cy-setting-info">
+                  <span className="cy-setting-label">
+                    {t("settings.ui3dModeLabel")}
+                  </span>
+                  <span className="cy-setting-desc">
+                    {t("settings.ui3dModeDesc")}
+                  </span>
+                </div>
+                <div className="cy-settings-3d-controls">
+                  <span className={cn("cy-settings-3d-badge", ui3dMode && "is-on")}>
+                    <IconBox3d size={12} />
+                    <span>
+                      {ui3dMode ? t("settings.ui3dModeOn") : t("settings.ui3dModeOff")}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={ui3dMode}
+                    aria-label={t("settings.ui3dModeLabel")}
+                    className="cy-switch"
+                    onClick={() => onToggleUi3dMode(!ui3dMode)}
+                  >
+                    <span className="cy-switch-thumb" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="cy-setting-row">
               <div className="cy-setting-info">
                 <span className="cy-setting-label">
@@ -6617,7 +6737,7 @@ export function SettingsPage({
             {t("settings.navMemory")}
           </h1>
           <p className="cy-settings-section-subtitle">
-            {t("v1.backendStatusDesc")}
+            {t("settings.memorySubtitle")}
           </p>
         </div>
         {hasV1Bridge && (

@@ -1,5 +1,5 @@
 mod blobs;
-mod context;
+pub(crate) mod context;
 pub mod diff;
 mod guard;
 pub(crate) use guard::Directory;

@@ -79,6 +79,12 @@ fn api_routes() -> Router<Arc<Service>> {
             "/coordinator-profile",
             get(coordinator_profile).put(update_coordinator_profile),
         )
+        .route("/memory/episodes", get(personal_episodes))
+        .route(
+            "/memory/dream-settings",
+            get(dream_settings).put(update_dream_settings),
+        )
+        .route("/memory/consolidate", post(consolidate_memory))
         .route("/events", get(events))
         .route("/codex/inspect", get(codex_inspect))
         .route("/admin/shutdown", post(shutdown))
@@ -178,6 +184,9 @@ async fn capabilities() -> Json<Value> {
         "acp_orchestration",
         "execpolicy",
         "lifecycle_hooks",
+        "isolated_responsibilities",
+        "personal_context_pipeline",
+        "sleep_time_memory_consolidation",
         "project_hook_permissions",
         "workspace_sandbox",
         "persistent_terminals",
@@ -190,6 +199,7 @@ async fn capabilities() -> Json<Value> {
         "mcp_session_pool",
         "steer_preempt",
         "codex_agent_mode",
+        "subwake_browser",
     ];
     if cfg!(windows) {
         features.push("computer_use_ultra");
@@ -412,4 +422,44 @@ async fn events(
             .interval(Duration::from_secs(15))
             .text("keepalive"),
     )
+}
+
+#[derive(Deserialize)]
+struct EpisodesQuery {
+    chat_id: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn personal_episodes(
+    State(service): State<Arc<Service>>,
+    Query(query): Query<EpisodesQuery>,
+) -> Result<Json<Value>> {
+    let chat_id = query.chat_id.as_deref().unwrap_or("top");
+    let episodes = service
+        .store
+        .personal_episodes(chat_id, query.limit.unwrap_or(32))
+        .await?;
+    let dream = service.store.dream_settings().await?;
+    Ok(Json(json!({
+        "episodes": episodes,
+        "dream_settings": dream,
+    })))
+}
+
+async fn dream_settings(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
+    let settings = service.store.dream_settings().await?;
+    Ok(Json(serde_json::to_value(settings)?))
+}
+
+async fn update_dream_settings(
+    State(service): State<Arc<Service>>,
+    Body(update): Body<crate::store::episodes::DreamSettingsUpdate>,
+) -> Result<Json<Value>> {
+    let settings = service.store.update_dream_settings(update).await?;
+    Ok(Json(serde_json::to_value(settings)?))
+}
+
+async fn consolidate_memory(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
+    let outcome = service.consolidate_personal_memory(true).await?;
+    Ok(Json(serde_json::to_value(outcome)?))
 }

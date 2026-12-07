@@ -654,6 +654,65 @@ const subwakeBridge = Object.freeze({
         : undefined;
     return ipcRenderer.invoke("subwake:pick-single-file", cleanOptions);
   },
+
+  openBuiltinBrowser(url) {
+    return ipcRenderer.invoke(
+      "subwake:browser-open",
+      typeof url === "string" ? url : undefined
+    );
+  },
+
+  getBuiltinBrowserStatus() {
+    return ipcRenderer.invoke("subwake:browser-status");
+  },
+
+  runBuiltinBrowserAction(payload) {
+    return ipcRenderer.invoke("subwake:browser-action", payload);
+  },
+
+  setBuiltinBrowserViewport(rect) {
+    const clean =
+      rect && typeof rect === "object"
+        ? {
+            visible: Boolean(rect.visible),
+            x: typeof rect.x === "number" && Number.isFinite(rect.x) ? rect.x : undefined,
+            y: typeof rect.y === "number" && Number.isFinite(rect.y) ? rect.y : undefined,
+            width: typeof rect.width === "number" && Number.isFinite(rect.width) ? rect.width : undefined,
+            height: typeof rect.height === "number" && Number.isFinite(rect.height) ? rect.height : undefined,
+          }
+        : { visible: false };
+    return ipcRenderer.invoke("subwake:browser-set-viewport", clean);
+  },
+
+  onBuiltinBrowserStatus(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, status) => {
+      if (status && typeof status === "object") {
+        listener(status);
+      }
+    };
+    ipcRenderer.on("subwake:browser-status", handler);
+    return () => {
+      ipcRenderer.removeListener("subwake:browser-status", handler);
+    };
+  },
+
+  onBuiltinBrowserReveal(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = (_event, req) => {
+      if (req && typeof req === "object") {
+        listener(req);
+      }
+    };
+    ipcRenderer.on("subwake:browser-reveal", handler);
+    return () => {
+      ipcRenderer.removeListener("subwake:browser-reveal", handler);
+    };
+  },
 });
 
 contextBridge.exposeInMainWorld("subwake", subwakeBridge);

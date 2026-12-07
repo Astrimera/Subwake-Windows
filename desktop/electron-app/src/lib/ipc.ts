@@ -4,6 +4,9 @@ import type {
   AutomationItem,
   AutomationRunRecord,
   AutomationSchedule,
+  BuiltinBrowserRevealPayload,
+  BuiltinBrowserStatus,
+  BuiltinBrowserViewportRect,
   CodexRawConfigFile,
   SubwakeAgentRoleEntry,
   SubwakeDesktopBridge,
@@ -369,4 +372,28 @@ export const desktopBridge = {
     getBridge().pickSingleFile
       ? getBridge().pickSingleFile!(options)
       : Promise.resolve({ canceled: true }),
+  openBuiltinBrowser: (url?: string): Promise<BuiltinBrowserStatus | null> =>
+    getBridge().openBuiltinBrowser
+      ? getBridge().openBuiltinBrowser!(url)
+      : Promise.resolve(null),
+  getBuiltinBrowserStatus: (): Promise<BuiltinBrowserStatus | null> =>
+    getBridge().getBuiltinBrowserStatus
+      ? getBridge().getBuiltinBrowserStatus!()
+      : Promise.resolve(null),
+  runBuiltinBrowserAction: (payload: Record<string, unknown>): Promise<Record<string, unknown>> =>
+    getBridge().runBuiltinBrowserAction
+      ? getBridge().runBuiltinBrowserAction!(payload)
+      : Promise.reject(new Error("Built-in browser bridge unavailable")),
+  setBuiltinBrowserViewport: (rect: BuiltinBrowserViewportRect): Promise<BuiltinBrowserStatus | null> =>
+    getBridge().setBuiltinBrowserViewport
+      ? getBridge().setBuiltinBrowserViewport!(rect)
+      : Promise.resolve(null),
+  onBuiltinBrowserStatus: (listener: (status: BuiltinBrowserStatus) => void) =>
+    getBridge().onBuiltinBrowserStatus
+      ? getBridge().onBuiltinBrowserStatus!(listener)
+      : () => {},
+  onBuiltinBrowserReveal: (listener: (req: BuiltinBrowserRevealPayload) => void) =>
+    getBridge().onBuiltinBrowserReveal
+      ? getBridge().onBuiltinBrowserReveal!(listener)
+      : () => {},
 };

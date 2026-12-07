@@ -15,7 +15,7 @@
   min-width: 52px;
   height: 100%;
   padding: 10px 0 12px;
-  background: var(--bg-titlebar);
+  background: var(--bg-sidebar);
   border-right: 1px solid var(--border-hairline);
   flex-shrink: 0;
   user-select: none;
@@ -278,16 +278,16 @@
   animation: cy-icon-pop 260ms var(--ease-spring);
 }
 
-/* Crisp Left Mint Active Bar Pill */
+/* Crisp Left Accent Active Bar Pill */
 .cy-navrail-active-bar {
   position: absolute;
   left: -8px;
   top: 50%;
   width: 3px;
-  height: 20px;
+  height: 18px;
   border-radius: 0 var(--radius-pill) var(--radius-pill) 0;
   background: var(--brand-mint);
-  box-shadow: var(--shadow-glow-mint);
+  box-shadow: none;
   opacity: 0;
   transform: translateY(-50%) scaleY(0.28);
   transition:
@@ -369,8 +369,8 @@
 }
 
 .cy-navrail-native-dot[data-state="ready"] {
-  background: var(--brand-mint);
-  box-shadow: 0 0 0 3px var(--brand-mint-dim);
+  background: var(--tone-done);
+  box-shadow: 0 0 0 3px var(--tone-done-soft);
 }
 
 .cy-navrail-native-dot[data-state="starting"] {

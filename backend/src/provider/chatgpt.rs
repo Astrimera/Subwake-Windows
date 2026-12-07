@@ -1397,20 +1397,57 @@ impl Store {
     }
 
     /// Switches active ChatGPT account to another connected account when the current account
-    /// hits HTTP 429 rate-limit / quota exhaustion. Returns `Ok(Some(summary))` if switched.
+    /// Switches active ChatGPT account to another connected account when the current account
+    /// hits HTTP 429 rate-limit / quota exhaustion. Never downgrades a paid account (pro/plus/team/enterprise)
+    /// to a `free` account whose Codex model entitlements would reject Pro/Plus models.
     pub async fn try_failover_chatgpt_account(
         &self,
         failed_row_id: &str,
     ) -> Result<Option<ChatgptAccountSummary>> {
+        self.failover_chatgpt_account_inner(failed_row_id, false).await
+    }
+
+    /// Switches away from a ChatGPT account (typically `free`) that rejected the requested Codex model
+    /// to any available paid ChatGPT account.
+    pub async fn try_failover_to_paid_chatgpt_account(
+        &self,
+        failed_row_id: &str,
+    ) -> Result<Option<ChatgptAccountSummary>> {
+        self.failover_chatgpt_account_inner(failed_row_id, true).await
+    }
+
+    async fn failover_chatgpt_account_inner(
+        &self,
+        failed_row_id: &str,
+        require_paid: bool,
+    ) -> Result<Option<ChatgptAccountSummary>> {
         let mut tx = self.write().await?;
+        let failed_plan: Option<String> = sqlx::query_scalar(
+            "SELECT plan_type FROM chatgpt_accounts WHERE id = ?",
+        )
+        .bind(failed_row_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .flatten();
+        let failed_is_paid = failed_plan
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|p| !p.is_empty() && !p.eq_ignore_ascii_case("free"));
+        let must_be_paid = require_paid || failed_is_paid;
         let candidate: Option<AccountRow> = sqlx::query_as(
             "SELECT id,account_id,email,plan_type,user_id,source,tokens,expires_at,quota,quota_updated_at,updated_at,is_active
              FROM chatgpt_accounts
              WHERE id <> ?
-             ORDER BY COALESCE(json_extract(quota, '$.limit_reached'), 0) ASC, updated_at DESC, id DESC
+               AND (? = 0 OR (trim(COALESCE(plan_type, '')) <> '' AND lower(trim(COALESCE(plan_type, ''))) <> 'free'))
+             ORDER BY
+               CASE WHEN lower(trim(COALESCE(plan_type, ''))) = 'free' THEN 1 ELSE 0 END ASC,
+               COALESCE(json_extract(quota, '$.limit_reached'), 0) ASC,
+               updated_at DESC,
+               id DESC
              LIMIT 1",
         )
         .bind(failed_row_id)
+        .bind(i64::from(must_be_paid))
         .fetch_optional(&mut *tx)
         .await?;
         let Some((

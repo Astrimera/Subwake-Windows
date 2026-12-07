@@ -25,6 +25,8 @@ enum FirstResponse {
     NoHeaders,
     SilentSse,
     IncompleteResponsesSse,
+    ReasoningOnlyResponsesSse,
+    AlwaysReasoningOnlyResponsesSse,
     SilentJson,
     PartialText,
     PartialTextRecover,
@@ -46,7 +48,12 @@ fn stalled_body(content_type: &'static str, first_chunk: &'static [u8]) -> Respo
 }
 
 async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
-    let wire = if matches!(first, FirstResponse::IncompleteResponsesSse) {
+    let wire = if matches!(
+        first,
+        FirstResponse::IncompleteResponsesSse
+            | FirstResponse::ReasoningOnlyResponsesSse
+            | FirstResponse::AlwaysReasoningOnlyResponsesSse
+    ) {
         Wire::Responses
     } else {
         Wire::ChatCompletions
@@ -84,7 +91,13 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
                     )
                         .into_response();
                 }
-                if attempt > 0 && !matches!(first, FirstResponse::AlwaysSilentSse) {
+                if attempt > 0
+                    && !matches!(
+                        first,
+                        FirstResponse::AlwaysSilentSse
+                            | FirstResponse::AlwaysReasoningOnlyResponsesSse
+                    )
+                {
                     return match (wire, streaming) {
                         (Wire::Responses, _) => (
                             [(CONTENT_TYPE, "text/event-stream")],
@@ -114,6 +127,12 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
                     FirstResponse::IncompleteResponsesSse => (
                         [(CONTENT_TYPE, "text/event-stream")],
                         "data: {\"type\":\"response.created\"}\n\n",
+                    )
+                        .into_response(),
+                    FirstResponse::ReasoningOnlyResponsesSse
+                    | FirstResponse::AlwaysReasoningOnlyResponsesSse => (
+                        [(CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_empty\",\"output\":[{\"type\":\"reasoning\",\"encrypted_content\":\"enc_blob\"}],\"usage\":{\"output_tokens\":42}}}\n\n",
                     )
                         .into_response(),
                     FirstResponse::SilentJson => stalled_body("application/json", b"{"),
@@ -187,23 +206,18 @@ async fn retries_transport_failures_until_a_reply_starts() -> anyhow::Result<()>
 }
 
 #[tokio::test]
-async fn does_not_replay_partial_text_or_retry_invalid_stream_data() -> anyhow::Result<()> {
+async fn retries_after_partial_text_cleanly_without_merging_and_does_not_retry_invalid_stream_data() -> anyhow::Result<()> {
+    // Stochastic LLM retry after a dropped partial stream MUST succeed cleanly with attempt 2's
+    // full reply instead of aborting with "inconsistent partial output".
     let partial = probe(FirstResponse::PartialText).await?;
-    assert!(partial.result.is_err());
     assert_eq!(partial.attempts, 2);
-    assert_eq!(partial.deltas, ["partial"]);
-    assert!(
-        partial
-            .result
-            .as_ref()
-            .err()
-            .is_some_and(|error| error.message.contains("inconsistent partial output"))
-    );
+    assert_eq!(partial.result?.text, "recovered");
+    assert_eq!(partial.deltas, ["partial", "recovered"]);
 
     let recovered = probe(FirstResponse::PartialTextRecover).await?;
     assert_eq!(recovered.attempts, 2);
     assert_eq!(recovered.result?.text, "partialrecovered");
-    assert_eq!(recovered.deltas, ["partial", "recovered"]);
+    assert_eq!(recovered.deltas, ["partial", "partialrecovered"]);
 
     let tool = probe(FirstResponse::PartialToolCall).await?;
     let attempts = tool.attempts;
@@ -230,6 +244,25 @@ async fn exhausts_the_retry_budget_for_a_silent_model_stream() -> anyhow::Result
     assert_eq!(error.code, "provider_error");
     assert!(error.message.contains("idle deadline"));
     assert!(observation.deltas.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retries_reasoning_only_empty_responses_up_to_cap() -> anyhow::Result<()> {
+    let recovered = probe(FirstResponse::ReasoningOnlyResponsesSse).await?;
+    assert_eq!(recovered.attempts, 2);
+    assert_eq!(recovered.result?.text, "recovered");
+
+    let exhausted = probe(FirstResponse::AlwaysReasoningOnlyResponsesSse).await?;
+    assert_eq!(
+        exhausted.attempts,
+        (super::EMPTY_REPLY_MAX_RETRIES + 1) as usize
+    );
+    let Err(error) = exhausted.result else {
+        panic!("permanently empty reasoning-only stream unexpectedly succeeded");
+    };
+    assert_eq!(error.code, "provider_error");
+    assert_eq!(error.message, super::EMPTY_REPLY_MESSAGE);
     Ok(())
 }
 

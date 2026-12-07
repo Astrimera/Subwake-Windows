@@ -49,9 +49,14 @@ interface HostWindow {
   title: string;
   app?: string | null;
   executable?: string | null;
+  class_name?: string | null;
   process_id: number;
   minimized: boolean;
   is_foreground?: boolean;
+  elevated?: boolean;
+  uipi_blocked?: boolean;
+  on_current_desktop?: boolean | null;
+  desktop_id?: string | null;
   allowed?: boolean;
   pinned?: boolean;
   bounds?: { x: number; y: number; width: number; height: number };
@@ -76,11 +81,14 @@ interface PreviewState {
 function formatMethodLabel(method: string | null | undefined, zh: boolean): string {
   if (!method) return zh ? "后台" : "Background";
   if (method.startsWith("uia_")) return zh ? "UIA 直调" : "UIA Direct";
+  if (method === "background_blocked_modifier_chord") return zh ? "需前台快捷键" : "Needs FG Chord";
   if (method === "background_message") return zh ? "后台消息" : "BG Message";
+  if (method === "batch_background") return zh ? "后台批处理" : "BG Batch";
+  if (method === "batch_foreground") return zh ? "前台批处理" : "FG Batch";
   if (method.startsWith("foreground_")) return zh ? "前台归位" : "FG Guarded";
   if (method === "windows_graphics_capture") return "WGC";
   if (method === "print_window") return "PrintWindow";
-  if (method === "desktop_bitblt") return zh ? "整屏截图" : "Desktop";
+  if (method.startsWith("desktop_bitblt")) return zh ? "整屏截图" : "Desktop";
   if (method.startsWith("window_")) return zh ? "窗口管理" : "Window";
   if (method.startsWith("launch_")) return zh ? "启动应用" : "Launch";
   return method;
@@ -89,6 +97,7 @@ function formatMethodLabel(method: string | null | undefined, zh: boolean): stri
 function formatActionLabel(action: string, zh: boolean): string {
   const map: Record<string, [string, string]> = {
     window_state: ["截窗观察", "Observe window"],
+    find_elements: ["检索控件", "Find elements"],
     desktop_state: ["桌面观察", "Observe desktop"],
     click: ["点击", "Click"],
     hover: ["悬停", "Hover"],
@@ -98,6 +107,7 @@ function formatActionLabel(action: string, zh: boolean): string {
     scroll: ["滚动", "Scroll"],
     set_value: ["写入控件", "Set value"],
     secondary_action: ["控件动作", "Control action"],
+    batch: ["批量动作", "Batch"],
     manage_window: ["窗口管理", "Manage window"],
     launch_app: ["启动应用", "Launch app"],
     wait: ["等待", "Wait"],
@@ -517,6 +527,24 @@ export function ComputerUseSession() {
                       {win.is_foreground && (
                         <span className="cy-tag" data-tone="active">
                           {zh ? "当前前台" : "Active"}
+                        </span>
+                      )}
+                      {win.uipi_blocked && (
+                        <span
+                          className="cy-tag"
+                          data-tone="warn"
+                          title={
+                            zh
+                              ? "该窗口以管理员高权限运行，Windows UIPI 禁止普通进程注入键鼠输入"
+                              : "Elevated administrator window (UIPI blocks input injection)"
+                          }
+                        >
+                          {zh ? "管理员(UIPI)" : "Elevated"}
+                        </span>
+                      )}
+                      {win.on_current_desktop === false && (
+                        <span className="cy-tag" data-tone="idle">
+                          {zh ? "其他虚拟桌面" : "Other desktop"}
                         </span>
                       )}
                     </div>

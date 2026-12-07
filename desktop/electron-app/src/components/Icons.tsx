@@ -68,6 +68,7 @@ export const IconChevronRight = (p: IconProps) => <Svg {...p}><path d="m9 18 6-6
 export const IconChevronDown = (p: IconProps) => <Svg {...p}><path d="m6 9 6 6 6-6" /></Svg>;
 export const IconSidebarLeft = (p: IconProps) => <Svg {...p}><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M9 4v16" /></Svg>;
 export const IconSidebarRight = (p: IconProps) => <Svg {...p}><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M15 4v16" /></Svg>;
+export const IconPanelRightClose = (p: IconProps) => <Svg {...p}><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="M15 4v16" /><path d="m8 9.5 2.5 2.5L8 14.5" /></Svg>;
 export const IconMaximize = (p: IconProps) => <Svg {...p}><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" /></Svg>;
 export const IconMinimize = (p: IconProps) => <Svg {...p}><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" /></Svg>;
 export const IconX = (p: IconProps) => <Svg {...p}><path d="M18 6 6 18M6 6l12 12" /></Svg>;
@@ -108,6 +109,7 @@ export const IconZoomIn = (p: IconProps) => <Svg {...p}><circle cx="11" cy="11" 
 export const IconZoomOut = (p: IconProps) => <Svg {...p}><circle cx="11" cy="11" r="7.5" /><path d="m20 20-3.8-3.8M8 11h6" /></Svg>;
 export const IconArrowDown = (p: IconProps) => <Svg {...p}><path d="M12 5v14M5 12l7 7 7-7" /></Svg>;
 export const IconArrowLeft = (p: IconProps) => <Svg {...p}><path d="M19 12H5M12 19l-7-7 7-7" /></Svg>;
+export const IconArrowRight = (p: IconProps) => <Svg {...p}><path d="M5 12h14M12 5l7 7-7 7" /></Svg>;
 export const IconCommand = (p: IconProps) => <Svg {...p}><path d="M18 3a3 3 0 0 0-3 3v12a3 3 0 0 0 3 3 3 3 0 0 0 3-3 3 3 0 0 0-3-3H6a3 3 0 0 0-3 3 3 3 0 0 0 3 3 3 3 0 0 0 3-3V6a3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3h12a3 3 0 0 0 3-3 3 3 0 0 0-3-3Z" /></Svg>;
 export const IconWinMin = (p: IconProps) => <Svg {...p} strokeWidth={1.6}><path d="M5 12h14" /></Svg>;
 export const IconWinMax = (p: IconProps) => <Svg {...p} strokeWidth={1.6}><rect x="5" y="5" width="14" height="14" rx="1.5" /></Svg>;
@@ -141,3 +143,10 @@ export const IconCalendar = (p: IconProps) => <Svg {...p}><rect x="3" y="4" widt
 export const IconGripVertical = (p: IconProps) => <Svg {...p}><circle cx="9" cy="6" r="1.25" fill="currentColor" stroke="none" /><circle cx="15" cy="6" r="1.25" fill="currentColor" stroke="none" /><circle cx="9" cy="12" r="1.25" fill="currentColor" stroke="none" /><circle cx="15" cy="12" r="1.25" fill="currentColor" stroke="none" /><circle cx="9" cy="18" r="1.25" fill="currentColor" stroke="none" /><circle cx="15" cy="18" r="1.25" fill="currentColor" stroke="none" /></Svg>;
 export const IconArrowUp = (p: IconProps) => <Svg {...p}><path d="M12 19V5M5 12l7-7 7 7" /></Svg>;
 export const IconMonitor = (p: IconProps) => <Svg {...p}><rect x="2.5" y="4" width="19" height="13" rx="2.2" /><path d="M8 21h8M12 17v4" /></Svg>;
+export const IconMinus = (p: IconProps) => <Svg {...p}><path d="M5 12h14" /></Svg>;
+export const IconBox3d = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 2.8 20 7.4v9.2L12 21.2 4 16.6V7.4L12 2.8Z" />
+    <path d="M12 12 20 7.4M12 12 4 7.4M12 12v9.2" />
+  </Svg>
+);

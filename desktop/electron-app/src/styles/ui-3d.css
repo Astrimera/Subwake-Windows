@@ -1,0 +1,965 @@
+/* ============================================================================
+   Subwake Real WebGL2 3D Modeled Spatial UI + Dynamic Accent Color Controls
+   ============================================================================
+   - Completely independent of Dark / Light / Prism / Prism-Light themes.
+   - WebGL2 renders REAL 3D beveled-solid polygon models (rounded corners, 45°
+     chamfered rims, solid extruded side/top/bottom walls, Blinn-Phong + Fresnel
+     lighting, real Z-buffer occlusion, SDF soft shadows, perspective grid floor)
+     synchronized pixel-for-pixel with `.cy-workspace-shell` under ONE shared
+     pinhole camera (`perspective: 1180px`, `--cam-z`, `--cam-pitch`, `--cam-yaw`).
+   ============================================================================ */
+
+/* ============================================================================
+   1. Shared Spatial Viewport & WebGL2 Canvas Layer
+   ============================================================================ */
+
+.cy-spatial-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.cy-webgl-stage {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  pointer-events: none;
+  display: block;
+}
+
+[data-ui-3d="on"] .cy-app-root {
+  position: relative;
+  background: radial-gradient(
+      960px 580px at 50% 42%,
+      rgba(var(--accent-rgb), 0.08) 0%,
+      transparent 72%
+    ),
+    linear-gradient(180deg, #0b0e18 0%, #060810 100%);
+}
+
+[data-theme="light"][data-ui-3d="on"] .cy-app-root {
+  background: radial-gradient(
+      960px 580px at 50% 42%,
+      rgba(255, 255, 255, 0.72) 0%,
+      transparent 74%
+    ),
+    linear-gradient(180deg, #e5ebf5 0%, #d3dceb 100%);
+}
+
+[data-theme="prism"][data-ui-3d="on"] .cy-app-root,
+[data-theme="prism-light"][data-ui-3d="on"] .cy-app-root {
+  background: transparent;
+}
+
+[data-ui-3d="on"] .cy-spatial-viewport {
+  perspective: 1180px;
+  perspective-origin: calc(50% + var(--cam-px, 0px)) calc(50% + var(--cam-py, 0px));
+  cursor: grab;
+}
+
+[data-ui-3d="on"][data-ui-3d-orbiting="1"] .cy-spatial-viewport {
+  cursor: grabbing;
+}
+
+[data-ui-3d="on"] .cy-navrail,
+[data-ui-3d="on"] .cy-sidebar,
+[data-ui-3d="on"] .cy-thread-stage,
+[data-ui-3d="on"] .cy-page-stage,
+[data-ui-3d="on"] .cy-inspector,
+[data-ui-3d="on"] .cy-browser-dock,
+[data-ui-3d="on"] .cy-spatial-hud {
+  cursor: default;
+}
+
+/* ============================================================================
+   2. Spatial HUD & TitleBar
+   ============================================================================ */
+
+[data-ui-3d="on"] {
+  --d3-hud-bg: rgba(12, 16, 26, 0.74);
+  --d3-rim-top: rgba(255, 255, 255, 0.2);
+  --d3-rim-border: rgba(255, 255, 255, 0.14);
+  --d3-shadow-well:
+    inset 0 2px 6px rgba(0, 0, 0, 0.5),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.08);
+  --d3-shadow-keycap:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.42),
+    0 3px 8px -2px rgba(0, 0, 0, 0.5);
+  --d3-shadow-float:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.4),
+    0 22px 54px -12px rgba(0, 0, 0, 0.82);
+}
+
+[data-theme="light"][data-ui-3d="on"] {
+  --d3-hud-bg: rgba(248, 250, 255, 0.82);
+  --d3-rim-top: #ffffff;
+  --d3-rim-border: rgba(15, 23, 42, 0.12);
+  --d3-shadow-well:
+    inset 0 2px 5px rgba(15, 23, 42, 0.11),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.9);
+  --d3-shadow-keycap:
+    inset 0 1.5px 0 #ffffff,
+    inset 0 -2px 0 rgba(15, 23, 42, 0.09),
+    0 3px 8px -2px rgba(15, 23, 42, 0.16);
+  --d3-shadow-float:
+    inset 0 1.5px 0 #ffffff,
+    inset 0 -2px 0 rgba(15, 23, 42, 0.08),
+    0 22px 50px -12px rgba(15, 23, 42, 0.24);
+}
+
+[data-ui-3d="on"] .cy-titlebar {
+  position: relative;
+  z-index: 40;
+  background: var(--d3-hud-bg);
+  backdrop-filter: blur(22px) saturate(140%);
+  border-bottom-color: var(--d3-rim-border);
+  box-shadow: inset 0 1px 0 var(--d3-rim-top), 0 6px 20px -10px rgba(0, 0, 0, 0.35);
+}
+
+[data-ui-3d="on"] .cy-tb-cmd {
+  box-shadow: var(--d3-shadow-well);
+}
+
+[data-ui-3d="on"] .cy-tb-model-pill {
+  box-shadow: var(--d3-shadow-keycap);
+}
+
+/* ============================================================================
+   3. Exact 0.0px Lockstep Transform Sync: HTML Front Faces <-> WebGL 3D Solids
+   ============================================================================ */
+
+[data-ui-3d="on"] .cy-workspace-shell {
+  position: relative;
+  z-index: 2;
+  width: 100%;
+  height: 100%;
+  background: transparent !important;
+  padding: calc(34px * var(--cam-depth, 1))
+    calc(52px * var(--cam-depth, 1))
+    calc(56px * var(--cam-depth, 1))
+    calc(42px * var(--cam-depth, 1));
+  gap: calc(22px * var(--cam-depth, 1));
+  overflow: visible;
+  transform-style: preserve-3d;
+  transform-origin: 50% 50%;
+  transform: translateZ(var(--cam-z, -165px))
+    rotateX(var(--cam-pitch, -6.5deg))
+    rotateY(var(--cam-yaw, -14deg));
+  will-change: transform;
+}
+
+[data-ui-3d="on"] .cy-keepalive-pane:not(.cy-page-stage) {
+  background: transparent !important;
+  overflow: visible;
+  gap: calc(20px * var(--cam-depth, 1));
+  transform-style: preserve-3d;
+}
+
+[data-ui-3d="on"] .cy-resize-handle {
+  width: 8px;
+  margin: 0 -10px;
+}
+
+[data-ui-3d="on"] .cy-resize-handle::after {
+  opacity: 0;
+  transition: opacity var(--dur-fast) var(--ease-smooth);
+}
+
+[data-ui-3d="on"] .cy-resize-handle:hover::after,
+[data-ui-3d="on"] .cy-resize-handle.is-dragging::after {
+  opacity: 1;
+}
+
+/* ---- TIER 1: NavRail Pillar (Z = +26px) + Extruded NavRail Keycaps (+40/+50px) ---- */
+[data-ui-3d="on"] .cy-navrail {
+  align-self: stretch;
+  height: auto;
+  border-radius: 20px;
+  overflow: visible;
+  transform-style: preserve-3d;
+  transform: translateZ(calc(26px * var(--cam-depth, 1)));
+}
+
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-navrail {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+[data-ui-3d="on"] .cy-navrail-top,
+[data-ui-3d="on"] .cy-navrail-bottom {
+  transform-style: preserve-3d;
+}
+
+[data-ui-3d="on"] .cy-navrail-btn {
+  transform-style: preserve-3d;
+  transform: translateZ(calc(7px * var(--cam-depth, 1)));
+  transition: transform 200ms var(--ease-spring), color 160ms var(--ease-smooth);
+}
+
+[data-ui-3d="on"] .cy-navrail-btn:hover:not(.is-active) {
+  transform: translateZ(calc(14px * var(--cam-depth, 1)));
+}
+
+[data-ui-3d="on"] .cy-navrail-btn.is-active {
+  transform: translateZ(calc(24px * var(--cam-depth, 1)));
+  color: var(--fg-user-bubble);
+}
+
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-navrail-btn,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-navrail-btn.is-active,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-navrail-btn:hover {
+  background: transparent !important;
+  box-shadow: none !important;
+}
+
+[data-ui-3d="on"] .cy-navrail-btn.is-active .cy-navrail-icon {
+  color: var(--fg-user-bubble);
+}
+
+[data-ui-3d="on"] .cy-navrail-btn.is-active .cy-navrail-active-bar {
+  opacity: 0;
+}
+
+/* ---- TIER 1 & 2: Sidebar Chassis (WebGL at -22..-44px, HTML inner scroll at Z = 0, Chrome at +24px) ---- */
+[data-ui-3d="on"] .cy-sidebar {
+  border-radius: 22px;
+  overflow: visible;
+  transform-style: preserve-3d;
+  transform: translateZ(0px);
+}
+
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-sidebar {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+[data-ui-3d="on"] .cy-sidebar.is-collapsed {
+  overflow: hidden;
+}
+
+[data-ui-3d="on"] .cy-sb-top {
+  margin: 10px 10px 4px;
+  padding: 6px 8px;
+  border-radius: 14px;
+  transform-style: preserve-3d;
+  transform: translateZ(calc(24px * var(--cam-depth, 1)));
+}
+
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-sb-top {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+[data-ui-3d="on"] .cy-sb-footer {
+  border-top: 0;
+  padding: 8px 10px 10px;
+  background: transparent;
+  transform-style: preserve-3d;
+  transform: translateZ(calc(24px * var(--cam-depth, 1)));
+}
+
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-sb-models-card,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-sb-global-card,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-sb-row.is-active {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+/* ---- TIER 1: Main Stage Monolith (WebGL at -44..-68px, HTML at Z = 0) ---- */
+[data-ui-3d="on"] .cy-thread-stage,
+[data-ui-3d="on"] .cy-keepalive-pane.cy-page-stage {
+  border-radius: 22px;
+  overflow: visible;
+  transform-style: preserve-3d;
+  transform: translateZ(0px);
+}
+
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-thread-stage,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-keepalive-pane.cy-page-stage,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-inspector {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+[data-ui-3d="on"] .cy-chat-pane,
+[data-ui-3d="on"] .cy-chat-bubbles,
+[data-ui-3d="on"] .cy-page,
+[data-ui-3d="on"] .cy-eco-page,
+[data-ui-3d="on"] .cy-mp-page,
+[data-ui-3d="on"] .cy-settings-page,
+[data-ui-3d="on"] .cy-quick-page,
+[data-ui-3d="on"] .cy-settings-body,
+[data-ui-3d="on"] .cy-page-split {
+  background: transparent !important;
+  overflow: visible;
+  transform-style: preserve-3d;
+}
+
+/* Keep scroll panes transparent in WebGL 3D mode so real 3D solid cards shine through! */
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-settings-content,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-page-body,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-eco-body,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-mp-body,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-page-list-scroll,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-sb-scroll {
+  background: transparent !important;
+}
+
+[data-ui-3d="on"] .cy-browser-dock {
+  border-radius: 22px;
+  border: 1px solid var(--d3-rim-border);
+  overflow: hidden;
+  box-shadow: var(--d3-shadow-float);
+}
+
+/* ---- TIER 2 & 4: Floating Chat Header (+30px), Tools (+48px), Composer (+48/+56px), Send Orb (+64..+78px) ---- */
+[data-ui-3d="on"] .cy-chat-bubbles .cy-chat-header,
+[data-ui-3d="on"] .cy-page-header,
+[data-ui-3d="on"] .cy-eco-header,
+[data-ui-3d="on"] .cy-mp-header {
+  margin: 12px 14px 4px;
+  border-radius: 16px;
+  transform-style: preserve-3d;
+  transform: translateZ(calc(30px * var(--cam-depth, 1)));
+}
+
+/* Keep chat title crisp and never hidden behind header tools in 3D view */
+[data-ui-3d="on"] .cy-chat-header {
+  gap: 8px;
+  padding-left: 14px;
+  padding-right: 12px;
+  container-type: normal;
+}
+
+[data-ui-3d="on"] .cy-chat-header-left {
+  flex: 1 0 auto;
+  min-width: 126px;
+}
+
+[data-ui-3d="on"] .cy-chat-header-actions {
+  gap: 4px;
+}
+
+[data-ui-3d="on"] .cy-coordinator-tools {
+  transform-style: preserve-3d;
+  transform: translateZ(calc(8px * var(--cam-depth, 1)));
+}
+
+[data-ui-3d="on"] .cy-coordinator-tools .cy-btn {
+  padding: 0 8px;
+  gap: 4px;
+  font-size: 11.5px;
+}
+
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-chat-bubbles .cy-chat-header,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-page-header,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-eco-header,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-mp-header,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-coordinator-tools,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-page-toolbar,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-page-tabs,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-settings-rail,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-page-list-col,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-mcp-list-pane,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-quick-sb {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+[data-ui-3d="on"] .cy-page-toolbar,
+[data-ui-3d="on"] .cy-page-tabs {
+  margin: 4px 14px 4px;
+  border-radius: 14px;
+  transform-style: preserve-3d;
+  transform: translateZ(calc(18px * var(--cam-depth, 1)));
+}
+
+[data-ui-3d="on"] .cy-settings-rail,
+[data-ui-3d="on"] .cy-page-list-col,
+[data-ui-3d="on"] .cy-mcp-list-pane,
+[data-ui-3d="on"] .cy-quick-sb {
+  margin: 10px 0 12px 12px;
+  border-radius: 16px;
+  transform: translateZ(calc(16px * var(--cam-depth, 1)));
+}
+
+/* Composer Capsule (+48px / +56px focused) & Cylindrical Send Orb (+64..+78px) */
+[data-ui-3d="on"] .cy-chat-bubbles .cy-composer-dock {
+  background: transparent !important;
+  padding: 6px 26px 18px;
+  transform-style: preserve-3d;
+}
+
+[data-ui-3d="on"] .cy-chat-bubbles .cy-composer-dock-inner,
+[data-ui-3d="on"] .cy-composer-input-row.is-dot-row,
+[data-ui-3d="on"] .cy-composer-dot-actions {
+  transform-style: preserve-3d;
+}
+
+[data-ui-3d="on"] .cy-composer-shell.is-dot,
+[data-ui-3d="on"] .cy-composer-shell {
+  border-radius: 26px;
+  transform-style: preserve-3d;
+  transform: translateZ(calc(48px * var(--cam-depth, 1)));
+  transition: transform 220ms var(--ease-out-expo);
+}
+
+[data-ui-3d="on"] .cy-composer-shell.is-dot.is-focused,
+[data-ui-3d="on"] .cy-composer-shell.is-focused {
+  transform: translateZ(calc(56px * var(--cam-depth, 1)));
+}
+
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-composer-shell.is-dot,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-composer-shell {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+[data-ui-3d="on"] .cy-composer-send.cy-composer-dot-send,
+[data-ui-3d="on"] .cy-composer-send {
+  transform: translateZ(calc(16px * var(--cam-depth, 1)));
+  color: var(--fg-user-bubble);
+  transition: transform 180ms var(--ease-spring);
+}
+
+[data-ui-3d="on"] .cy-composer-send.cy-composer-dot-send.is-ready,
+[data-ui-3d="on"] .cy-composer-send.is-ready {
+  transform: translateZ(calc(20px * var(--cam-depth, 1)));
+  color: var(--fg-user-bubble);
+}
+
+[data-ui-3d="on"] .cy-composer-send.is-ready:active:not(:disabled) {
+  transform: translateZ(calc(8px * var(--cam-depth, 1))) scale(0.95);
+}
+
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-composer-send.cy-composer-dot-send,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-composer-send {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+}
+
+/* ---- TIER 3: Scrolled Chat Bubbles & Page Cards (HTML text locked at Z = 0 over WebGL 3D Solid Meshes!) ---- */
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-chat-bubbles .cy-msg-assistant-bubble,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-chat-bubbles .cy-msg-user-content,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-process-group,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-chat-work-proposal,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-plugin-card,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-mp-kpi-card,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-mp-thread-row,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-work-card,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-cu-session-card,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-page-card,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-card,
+[data-ui-3d="on"][data-ui-3d-webgl="1"] .cy-hook-row {
+  background: transparent !important;
+  border-color: transparent !important;
+  box-shadow: none !important;
+  backdrop-filter: none !important;
+}
+
+/* Keep crisp contrast on user bubbles & interactive controls */
+[data-ui-3d="on"] .cy-chat-bubbles .cy-msg-user-content {
+  color: var(--fg-user-bubble);
+}
+
+/* Tactile controls inside cards */
+[data-ui-3d="on"] .cy-eco-tabs,
+[data-ui-3d="on"] .cy-mp-tabs,
+[data-ui-3d="on"] .cy-settings-segmented,
+[data-ui-3d="on"] .cy-eco-search-input,
+[data-ui-3d="on"] .cy-page-search .cy-input,
+[data-ui-3d="on"] .cy-cu-window-search input,
+[data-ui-3d="on"] .cy-quick-sb-search,
+[data-ui-3d="on"] .cy-switch {
+  box-shadow: var(--d3-shadow-well);
+}
+
+[data-ui-3d="on"] .cy-switch[aria-checked="true"] {
+  background: linear-gradient(180deg, var(--accent-3d-bottom) 0%, var(--bg-user-bubble) 100%);
+  box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.34), 0 2px 10px -2px rgba(var(--accent-rgb), 0.5);
+}
+
+[data-ui-3d="on"] .cy-switch-thumb {
+  background: linear-gradient(180deg, #ffffff 0%, #d5dae6 100%);
+  box-shadow: inset 0 1px 0 #ffffff, inset 0 -1.5px 0 rgba(0, 0, 0, 0.22), 0 2px 5px rgba(0, 0, 0, 0.42);
+}
+
+[data-ui-3d="on"] .cy-btn:not(:disabled) {
+  box-shadow: var(--d3-shadow-keycap);
+  transition: transform 140ms var(--ease-spring), box-shadow 140ms var(--ease-smooth);
+}
+
+[data-ui-3d="on"] .cy-btn:disabled {
+  box-shadow: none;
+}
+
+[data-ui-3d="on"] .cy-btn-primary:not(:disabled),
+[data-ui-3d="on"] .cy-btn-mint:not(:disabled) {
+  background: linear-gradient(
+    165deg,
+    var(--accent-3d-top) 0%,
+    var(--bg-user-bubble) 55%,
+    var(--accent-3d-bottom) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  box-shadow:
+    inset 0 1.5px 0 rgba(255, 255, 255, 0.4),
+    inset 0 -2.5px 0 rgba(0, 0, 0, 0.26),
+    0 6px 16px -4px rgba(var(--accent-rgb), 0.56);
+}
+
+[data-ui-3d="on"] .cy-btn-primary:disabled,
+[data-ui-3d="on"] .cy-btn-mint:disabled {
+  background: rgba(255, 255, 255, 0.085);
+  border-color: transparent;
+  color: rgba(255, 255, 255, 0.42);
+  box-shadow: none;
+}
+
+[data-theme="light"][data-ui-3d="on"] .cy-btn-primary:disabled,
+[data-theme="light"][data-ui-3d="on"] .cy-btn-mint:disabled {
+  background: rgba(15, 23, 42, 0.075);
+  border-color: transparent;
+  color: rgba(15, 23, 42, 0.42);
+  box-shadow: none;
+}
+
+[data-ui-3d="on"] .cy-btn-ghost,
+[data-ui-3d="on"] .cy-coordinator-tools .cy-btn:not(.is-active) {
+  box-shadow: none;
+}
+
+[data-ui-3d="on"] .cy-tb-popover,
+[data-ui-3d="on"] .cy-composer-toolbar.is-dot-tray,
+[data-ui-3d="on"] .cy-modal {
+  box-shadow: var(--d3-shadow-float);
+}
+
+/* ============================================================================
+   4. Floating 2D Bottom Spatial Camera HUD Bar (Orbit Presets & Zoom)
+   ============================================================================ */
+
+@keyframes cy-spatial-hud-in {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, 14px) scale(0.95);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+.cy-spatial-hud {
+  position: absolute;
+  left: 50%;
+  bottom: 12px;
+  z-index: 35;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--d3-rim-border);
+  background: var(--d3-hud-bg);
+  backdrop-filter: blur(20px) saturate(140%);
+  box-shadow:
+    inset 0 1px 0 var(--d3-rim-top),
+    0 10px 28px -8px rgba(0, 0, 0, 0.45);
+  user-select: none;
+  animation: cy-spatial-hud-in 420ms var(--ease-out-expo) 180ms both;
+}
+
+.cy-spatial-hud-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 7px;
+  height: 20px;
+  border-radius: var(--radius-pill);
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 680;
+  letter-spacing: 0.03em;
+}
+
+.cy-spatial-hud-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.cy-spatial-hud-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 0;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-spatial-hud-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  color: var(--fg-primary);
+}
+
+[data-theme="light"] .cy-spatial-hud-btn:hover {
+  background: rgba(15, 23, 42, 0.07);
+}
+
+.cy-spatial-hud-btn.is-active {
+  background: var(--bg-user-bubble);
+  color: var(--fg-user-bubble);
+  font-weight: 600;
+  box-shadow: 0 2px 8px -2px rgba(var(--accent-rgb), 0.55);
+}
+
+.cy-spatial-hud-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-subtle);
+}
+
+.cy-spatial-hud-zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.cy-spatial-hud-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: var(--fg-secondary);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-smooth), color var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-spatial-hud-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: var(--fg-primary);
+}
+
+[data-theme="light"] .cy-spatial-hud-icon-btn:hover {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.cy-spatial-hud-hint {
+  font-size: 10.5px;
+  color: var(--fg-muted);
+  padding-left: 2px;
+  white-space: nowrap;
+}
+
+@media (max-width: 780px) {
+  .cy-spatial-hud-hint {
+    display: none;
+  }
+}
+
+/* ============================================================================
+   5. Accent Color & 3D Mode Controls (TitleBar Quick Controls & Settings UI)
+   ============================================================================ */
+
+.cy-tb-3d-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 640;
+  letter-spacing: 0.02em;
+  -webkit-app-region: no-drag;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    box-shadow var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.cy-tb-3d-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cy-tb-3d-btn:active {
+  transform: scale(0.94);
+}
+
+.cy-tb-3d-btn.is-active {
+  background: rgba(var(--accent-rgb), 0.18);
+  border-color: rgba(var(--accent-rgb), 0.42);
+  color: var(--accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.22),
+    0 2px 10px -2px rgba(var(--accent-rgb), 0.44);
+}
+
+[data-theme="light"] .cy-tb-3d-btn.is-active {
+  background: linear-gradient(180deg, #ffffff 0%, rgba(var(--accent-rgb), 0.1) 100%);
+  border-color: rgba(var(--accent-rgb), 0.36);
+  color: var(--accent);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    inset 0 -1.5px 0 rgba(var(--accent-rgb), 0.2),
+    0 2px 8px -2px rgba(var(--accent-rgb), 0.26);
+}
+
+.cy-tb-3d-btn svg {
+  transition: transform 320ms var(--ease-spring);
+}
+
+.cy-tb-3d-btn.is-active svg {
+  transform: rotate(12deg) scale(1.06);
+}
+
+.cy-tb-popover-theme {
+  min-width: 224px;
+}
+
+.cy-tb-appearance-sec {
+  margin-top: 6px;
+  padding: 8px 8px 4px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cy-tb-appearance-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--fg-muted);
+}
+
+.cy-tb-accent-swatches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cy-accent-dot {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform var(--dur-fast) var(--ease-spring),
+    box-shadow var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth);
+}
+
+[data-theme="light"] .cy-accent-dot {
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+.cy-accent-dot:hover {
+  transform: scale(1.14);
+}
+
+.cy-accent-dot.is-active {
+  transform: scale(1.12);
+  border-color: #ffffff;
+  box-shadow:
+    0 0 0 2px var(--bg-elevated),
+    0 0 0 3.8px var(--accent);
+}
+
+[data-theme="light"] .cy-accent-dot.is-active {
+  border-color: #ffffff;
+  box-shadow:
+    0 0 0 2px #ffffff,
+    0 0 0 3.8px var(--accent);
+}
+
+.cy-accent-dot-custom {
+  overflow: hidden;
+  background: conic-gradient(
+    from 0deg,
+    #ef4444,
+    #f59e0b,
+    #10b981,
+    #06b6d4,
+    #3b82f6,
+    #8b5cf6,
+    #ec4899,
+    #ef4444
+  );
+}
+
+.cy-accent-dot-custom::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  pointer-events: none;
+}
+
+.cy-accent-color-input {
+  position: absolute;
+  inset: -4px;
+  width: calc(100% + 8px);
+  height: calc(100% + 8px);
+  opacity: 0;
+  cursor: pointer;
+}
+
+.cy-tb-3d-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 0;
+}
+
+.cy-tb-3d-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 520;
+  color: var(--fg-primary);
+}
+
+.cy-tb-3d-row-label svg {
+  color: var(--accent);
+}
+
+/* Settings Page: Accent Color & 3D Mode Rows */
+.cy-settings-accent-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 11px;
+}
+
+.cy-settings-accent-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+}
+
+.cy-settings-accent-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cy-settings-accent-swatches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.cy-settings-accent-swatches .cy-accent-dot {
+  width: 24px;
+  height: 24px;
+}
+
+.cy-settings-accent-hex-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cy-settings-accent-preview-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--bg-user-bubble);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+
+.cy-settings-3d-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cy-settings-3d-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fg-muted);
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    box-shadow var(--dur-fast) var(--ease-smooth);
+}
+
+[data-theme="light"] .cy-settings-3d-badge {
+  background: rgba(15, 23, 42, 0.055);
+}
+
+.cy-settings-3d-badge.is-on {
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent);
+  box-shadow: 0 2px 10px -3px rgba(var(--accent-rgb), 0.4);
+}

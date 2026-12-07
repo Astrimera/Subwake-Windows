@@ -21,7 +21,8 @@ use tokio::{
 };
 
 const START_TIMEOUT: Duration = Duration::from_secs(15);
-const CALL_TIMEOUT: Duration = Duration::from_secs(24);
+const CALL_TIMEOUT: Duration = Duration::from_secs(28);
+const IDLE_EXIT_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(30);
 const MAX_RECENT_ACTIONS: usize = 20;
 
@@ -46,8 +47,9 @@ struct ControlState {
 
 pub(crate) struct ComputerUse {
     root: PathBuf,
-    foreground: Mutex<Option<Session>>,
-    background: Mutex<Option<Session>>,
+    /// Unified desktop helper worker shared across `background` and `foreground` calls
+    /// so snapshots, element caches, and child-HWND history seamlessly survive mode switches.
+    worker: Mutex<Option<Session>>,
     control: Mutex<ControlState>,
 }
 
@@ -75,13 +77,21 @@ fn is_mutating_action(action: &str) -> bool {
             | "scroll"
             | "set_value"
             | "secondary_action"
+            | "batch"
     )
 }
 
 fn is_read_only_action(action: &str) -> bool {
     matches!(
         action,
-        "list_apps" | "list_windows" | "get_window" | "window_state" | "desktop_state" | "preview_window" | "wait"
+        "list_apps"
+            | "list_windows"
+            | "get_window"
+            | "window_state"
+            | "find_elements"
+            | "desktop_state"
+            | "preview_window"
+            | "wait"
     )
 }
 
@@ -99,8 +109,7 @@ impl ComputerUse {
         }
         Self {
             root,
-            foreground: Mutex::new(None),
-            background: Mutex::new(None),
+            worker: Mutex::new(None),
             control: Mutex::new(ControlState { policy, ..Default::default() }),
         }
     }
@@ -216,6 +225,7 @@ impl ComputerUse {
                 | "desktop_state"
                 | "preview_window"
                 | "window_state"
+                | "find_elements"
                 | "activate_window"
                 | "manage_window"
                 | "wait"
@@ -227,6 +237,7 @@ impl ComputerUse {
                 | "scroll"
                 | "set_value"
                 | "secondary_action"
+                | "batch"
         ) {
             return Err(Fault::invalid("unknown computer action"));
         }
@@ -246,21 +257,15 @@ impl ComputerUse {
             control.policy.revision.clone()
         };
 
-        args.as_object_mut()
-            .expect("tool arguments object")
-            .remove("session");
-        let selected = match mode {
-            Mode::Foreground => &self.foreground,
-            Mode::Background => &self.background,
-        };
         let mut slot = if action == "status" {
-            match selected.try_lock() {
+            match self.worker.try_lock() {
                 Ok(slot) => slot,
                 Err(_) => {
                     let mut out = json!({
                         "ok": true,
                         "session": mode,
                         "mode": "host_background",
+                        "worker_shared": true,
                         "state": "busy",
                         "available": true
                     });
@@ -273,7 +278,7 @@ impl ComputerUse {
                 }
             }
         } else {
-            selected.lock().await
+            self.worker.lock().await
         };
 
         if !management {
@@ -290,6 +295,7 @@ impl ComputerUse {
                 "ok": true,
                 "session": mode,
                 "mode": "host_background",
+                "worker_shared": true,
                 "state": "stopped",
                 "available": true
             });
@@ -309,11 +315,12 @@ impl ComputerUse {
 
         if action == "status" {
             let mut out = match slot.as_ref() {
-                Some(session) => session.status(),
+                Some(session) => session.status(mode),
                 None => json!({
                     "ok": true,
                     "session": mode,
                     "mode": "host_background",
+                    "worker_shared": true,
                     "state": "stopped",
                     "available": true
                 }),
@@ -332,11 +339,11 @@ impl ComputerUse {
                     "computer session restarted; observe window_state again before acting",
                 ));
             }
-            *slot = Some(Session::start(&self.root, mode).await?);
+            *slot = Some(Session::start(&self.root).await?);
         }
 
         if action == "start" {
-            let mut out = slot.as_ref().expect("open computer session").status();
+            let mut out = slot.as_ref().expect("open computer session").status(mode);
             if let Some(obj) = self.policy_snapshot().await.as_object() {
                 for (k, v) in obj {
                     out[k] = v.clone();
@@ -345,6 +352,8 @@ impl ComputerUse {
             return Ok(out);
         }
 
+        // Keep `session` in `args` so the unified helper dispatches background vs foreground per call.
+        args["session"] = json!(mode);
         let control = self.control.lock().await;
         control.check(&action, &args, management)?;
         if !management && revision != control.policy.revision {
@@ -363,12 +372,15 @@ impl ComputerUse {
                     }
                 }
                 let ok = result["ok"].as_bool().unwrap_or(true);
+                let partial_batch = action == "batch"
+                    && result["completed_steps"].as_u64().unwrap_or(0) > 0;
                 // Optional focus-guarded foreground fallback when explicitly opted in by user.
+                // Works even when snapshot_id was supplied because the unified worker shares snapshots.
                 if !ok
                     && mode == Mode::Background
                     && allow_fallback
                     && is_mutating_action(&action)
-                    && args["snapshot_id"].is_null()
+                    && !partial_batch
                 {
                     drop(slot);
                     let mut fg_args = args;
@@ -433,18 +445,17 @@ impl ComputerUse {
     }
 
     pub(crate) async fn shutdown(&self) {
-        for slot in [&self.foreground, &self.background] {
-            if let Some(mut session) = slot.lock().await.take()
-                && let Err(error) = session.stop().await
-            {
-                tracing::warn!(%error, "Computer Use Ultra session could not stop");
-            }
+        if let Some(mut session) = self.worker.lock().await.take()
+            && let Err(error) = session.stop().await
+        {
+            tracing::warn!(%error, "Computer Use Ultra session could not stop");
         }
     }
 }
 
 impl Session {
-    async fn start(root: &Path, mode: Mode) -> Result<Self> {
+    async fn start(root: &Path) -> Result<Self> {
+        let mode = Mode::Background;
         tokio::fs::create_dir_all(root)
             .await
             .map_err(Fault::internal)?;
@@ -535,12 +546,13 @@ impl Session {
             .is_some_and(|age| age < CALL_TIMEOUT + Duration::from_secs(6))
     }
 
-    fn status(&self) -> Value {
+    fn status(&self, mode: Mode) -> Value {
         json!({
             "ok": true,
             "available": true,
-            "session": self.hello.mode,
+            "session": mode,
             "mode": "host_background",
+            "worker_shared": true,
             "state": "ready",
             "machine": self.hello.identity.machine,
             "windows_session_id": self.hello.identity.session
@@ -611,7 +623,7 @@ fn run_session(requests: &Path, replies: &Path) -> anyhow::Result<()> {
             "computer worker is outside the host desktop session"
         ))
     } else {
-        native::Desktop::open(boot.mode)
+        native::Desktop::open()
     };
     let hello = Hello {
         mode: boot.mode,
@@ -626,8 +638,9 @@ fn run_session(requests: &Path, replies: &Path) -> anyhow::Result<()> {
     let bootstrap_path = requests.join("bootstrap.json");
     let mut completed = 0;
     let mut heartbeat = std::time::Instant::now();
+    let mut last_activity = std::time::Instant::now();
     loop {
-        if !bootstrap_path.is_file() {
+        if !bootstrap_path.is_file() || last_activity.elapsed() >= IDLE_EXIT_TIMEOUT {
             return Ok(());
         }
         if heartbeat.elapsed() >= Duration::from_secs(2) {
@@ -635,11 +648,12 @@ fn run_session(requests: &Path, replies: &Path) -> anyhow::Result<()> {
             heartbeat = std::time::Instant::now();
         }
         if let Some((sequence, path)) = exchange::next_request(requests, completed)?
-            && let Some(request) = read_json::<Request>(&path, 64 * 1024)?
+            && let Some(request) = read_json::<Request>(&path, 256 * 1024)?
             && request.sequence == sequence
             && request.token == boot.token
         {
             completed = sequence;
+            last_activity = std::time::Instant::now();
             let current = request.policy_revision.as_ref().is_none_or(|revision| {
                 requests.parent().and_then(Path::parent).and_then(|root| SavedPolicy::load(root).ok())
                     .is_some_and(|policy| policy.revision == *revision)
@@ -675,7 +689,7 @@ mod tests {
     async fn revoked_queued_input_never_starts_a_worker_and_restart_requires_repin() {
         let tmp = tempfile::tempdir().unwrap();
         let cu = ComputerUse::new(tmp.path());
-        let slot = cu.background.lock().await;
+        let slot = cu.worker.lock().await;
         let action = cu.perform(json!({"session":"background","action":"click","window_id":"one"}));
         tokio::pin!(action);
         assert!(futures::poll!(&mut action).is_pending());
@@ -731,5 +745,61 @@ mod tests {
         let snap = cu.policy_snapshot().await;
         assert_eq!(snap["allow_foreground_fallback"], json!(true));
         assert_eq!(snap["allowed_window_ids"], json!(["allowed-1"]));
+    }
+
+    #[tokio::test]
+    async fn batch_and_find_elements_enforce_policy_and_prevent_nesting() {
+        let dir = tempfile::tempdir().unwrap();
+        let cu = ComputerUse::new(dir.path());
+        cu.set_paused(true).await.unwrap();
+        let paused_err = cu
+            .perform(json!({
+                "session": "background",
+                "action": "batch",
+                "window_id": "win-1",
+                "steps": [{"action": "press_key", "key": "Enter"}]
+            }))
+            .await
+            .unwrap_err();
+        assert!(paused_err.message.contains("paused"));
+
+        cu.set_paused(false).await.unwrap();
+        cu.update_policy(None, Some(vec!["win-1".into()])).await.unwrap();
+
+        // Nested batch is rejected before touching worker
+        let nested_err = cu
+            .perform(json!({
+                "session": "background",
+                "action": "batch",
+                "window_id": "win-1",
+                "steps": [{"action": "batch", "window_id": "win-1", "steps": []}]
+            }))
+            .await
+            .unwrap_err();
+        assert!(nested_err.message.contains("nested batch"));
+
+        // Sub-step attempting to target a different window is rejected
+        let escape_err = cu
+            .perform(json!({
+                "session": "background",
+                "action": "batch",
+                "window_id": "win-1",
+                "steps": [{"action": "press_key", "window_id": "win-2", "key": "Enter"}]
+            }))
+            .await
+            .unwrap_err();
+        assert!(escape_err.message.contains("must match"));
+
+        // find_elements is blocked for unpinned window when restricted
+        let find_err = cu
+            .perform(json!({
+                "session": "background",
+                "action": "find_elements",
+                "window_id": "win-2",
+                "name_contains": "Save"
+            }))
+            .await
+            .unwrap_err();
+        assert!(find_err.message.contains("allowed background control scope"));
     }
 }

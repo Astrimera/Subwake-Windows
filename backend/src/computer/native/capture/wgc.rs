@@ -19,13 +19,68 @@ use ::windows::{
     core::{Interface, factory},
 };
 use anyhow::{Context, Result, ensure};
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
+
+#[derive(Clone)]
+struct CachedWgc {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt_device: IDirect3DDevice,
+}
+
+thread_local! {
+    static WGC_DEVICE: RefCell<Option<CachedWgc>> = const { RefCell::new(None) };
+}
+
+fn acquire_cached_device() -> Result<CachedWgc> {
+    if let Some(cached) = WGC_DEVICE.with(|cell| {
+        let guard = cell.borrow();
+        guard.as_ref().and_then(|entry| {
+            let healthy = unsafe { entry.device.GetDeviceRemovedReason().is_ok() };
+            healthy.then(|| entry.clone())
+        })
+    }) {
+        return Ok(cached);
+    }
+
+    let (device, context) = create_d3d11_device()?;
+    let dxgi: IDXGIDevice = device.cast()?;
+    let interop = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
+    let winrt_device: IDirect3DDevice = interop.cast()?;
+    let fresh = CachedWgc {
+        device,
+        context,
+        winrt_device,
+    };
+    WGC_DEVICE.with(|cell| {
+        *cell.borrow_mut() = Some(fresh.clone());
+    });
+    Ok(fresh)
+}
+
+fn invalidate_cached_device() {
+    WGC_DEVICE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
 
 pub(super) fn capture(window: &Window) -> Result<Bitmap> {
     ensure!(
         GraphicsCaptureSession::IsSupported()?,
         "Windows Graphics Capture is unavailable"
     );
+    match capture_once(window) {
+        Ok(bitmap) => Ok(bitmap),
+        Err(first_err) => {
+            // Reinitialize the cached D3D11 device once in case the GPU reset or RDP reconnected.
+            invalidate_cached_device();
+            capture_once(window).or(Err(first_err))
+        }
+    }
+}
+
+fn capture_once(window: &Window) -> Result<Bitmap> {
     let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
     let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(window.hwnd)? };
     let size = item.Size()?;
@@ -35,12 +90,9 @@ pub(super) fn capture(window: &Window) -> Result<Bitmap> {
             && i64::from(size.Width) * i64::from(size.Height) <= 18_000_000,
         "window capture size is unsupported"
     );
-    let (device, context) = device()?;
-    let dxgi: IDXGIDevice = device.cast()?;
-    let interop = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? };
-    let controls: IDirect3DDevice = interop.cast()?;
+    let wgc = acquire_cached_device()?;
     let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &controls,
+        &wgc.winrt_device,
         DirectXPixelFormat::B8G8R8A8UIntNormalized,
         2,
         size,
@@ -48,7 +100,7 @@ pub(super) fn capture(window: &Window) -> Result<Bitmap> {
     let session = pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsCursorCaptureEnabled(false);
     let _ = session.SetIsBorderRequired(false);
-    let result = capture_frame(&device, &context, &pool, &session);
+    let result = capture_frame(&wgc.device, &wgc.context, &pool, &session);
     let _ = session.Close();
     let _ = pool.Close();
     result
@@ -67,7 +119,7 @@ fn capture_frame(
             break frame;
         }
         ensure!(Instant::now() < until, "no frame was delivered");
-        std::thread::sleep(Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(8));
     };
     let content = frame.ContentSize()?;
     let pixels = frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?;
@@ -109,7 +161,7 @@ fn capture_frame(
     }
 }
 
-fn device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+fn create_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
         let (mut device, mut context) = (None, None);
         unsafe {

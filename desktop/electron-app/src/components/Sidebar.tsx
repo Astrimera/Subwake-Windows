@@ -27,6 +27,7 @@ import {
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
 import {
   IconAlert,
+  IconChat,
   IconChevronRight,
   IconCode,
   IconCompose,
@@ -1056,7 +1057,7 @@ export function Sidebar({
       aria-hidden={!open}
     >
       <div className="cy-sidebar-inner">
-        {/* Top 4-button compact action cluster */}
+        {/* Top 4-button compact icon toolbar */}
         <div className="cy-sb-actions">
           <button
             type="button"
@@ -1068,8 +1069,7 @@ export function Sidebar({
             title={t("sidebar.newChatTip")}
             aria-label={t("sidebar.newChat")}
           >
-            <IconCompose size={15} />
-            <span className="cy-sb-action-label">{t("sidebar.newChat")}</span>
+            <IconCompose size={18} />
           </button>
 
           <button
@@ -1079,8 +1079,7 @@ export function Sidebar({
             title={t("sidebar.newProjectTip")}
             aria-label={t("sidebar.newProject")}
           >
-            <IconFolderPlus size={15} />
-            <span className="cy-sb-action-label">{t("sidebar.newProject")}</span>
+            <IconFolderPlus size={18} />
           </button>
 
           <button
@@ -1095,12 +1094,11 @@ export function Sidebar({
             aria-pressed={filterOpen}
           >
             <span className="cy-sb-action-icon-wrap">
-              <IconSearch size={15} />
+              <IconSearch size={18} />
               {hasActiveFilter && (
                 <span className="cy-sb-filter-dot" aria-hidden="true" />
               )}
             </span>
-            <span className="cy-sb-action-label">{t("sidebar.search")}</span>
           </button>
 
           <button
@@ -1110,8 +1108,7 @@ export function Sidebar({
             title={t("sidebar.historyTip")}
             aria-label={t("sidebar.history")}
           >
-            <IconHistory size={15} />
-            <span className="cy-sb-action-label">{t("sidebar.history")}</span>
+            <IconHistory size={18} />
           </button>
         </div>
 
@@ -1238,8 +1235,13 @@ export function Sidebar({
                 <IconGlobe size={15} />
               </span>
               <span className="cy-sb-global-text">
-                <span className="cy-sb-global-title">
-                  {coordinatorName?.trim() || globalSession?.title || t("sidebar.globalSubwake")}
+                <span className="cy-sb-global-title-row">
+                  <span className="cy-sb-global-title">
+                    {coordinatorName?.trim() || globalSession?.title || t("sidebar.globalSubwake")}
+                  </span>
+                  <span className="cy-sb-global-badge">
+                    {t("sidebar.coordinatorBadge")}
+                  </span>
                 </span>
                 {globalStatus && globalStatus.visible ? (
                   <span
@@ -1258,11 +1260,7 @@ export function Sidebar({
                       {t(globalStatus.key)}
                     </span>
                   </span>
-                ) : (
-                  <span className="cy-sb-global-desc">
-                    {t("sidebar.globalSubwakeDesc")}
-                  </span>
-                )}
+                ) : null}
               </span>
               {globalSession && globalSession.unread_count > 0 && (
                 <span
@@ -1510,10 +1508,6 @@ export function Sidebar({
                                     <span className="cy-sb-project-card-sub">
                                       {managerTitle}
                                     </span>
-                                  ) : !managerSession ? (
-                                    <span className="cy-sb-project-card-sub is-empty">
-                                      {t("sidebar.projectManagerEmpty")}
-                                    </span>
                                   ) : null}
                                 </span>
 
@@ -1534,6 +1528,14 @@ export function Sidebar({
                                     })}
                                   >
                                     {unreadCount > 99 ? "99+" : unreadCount}
+                                  </span>
+                                ) : !managerSession && !isDraftingHere ? (
+                                  <span
+                                    className="cy-sb-project-idle-icon"
+                                    title={t("sidebar.projectManagerEmpty")}
+                                    aria-label={t("sidebar.projectManagerEmpty")}
+                                  >
+                                    <IconChat size={13} />
                                   </span>
                                 ) : null}
                               </button>

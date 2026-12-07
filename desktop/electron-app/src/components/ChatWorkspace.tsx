@@ -1462,7 +1462,7 @@ export function ChatWorkspace({
     <main
       className={cn(
         "cy-chat-workspace",
-        chatMode === "workspace" && "cy-chat-bubbles",
+        "cy-chat-bubbles",
         workConversation && "cy-coordinator-conversation"
       )}
     >
@@ -1582,6 +1582,7 @@ export function ChatWorkspace({
                 className="cy-btn cy-btn-ghost cy-btn-sm"
                 onClick={() => onOpenSummary(session)}
                 title={t("sidebar.summaryTitle")}
+                aria-label={t("sidebar.summaryTitle")}
               >
                 <IconSummary size={14} />
                 <span>{t("chat.openSummary")}</span>
@@ -1590,37 +1591,42 @@ export function ChatWorkspace({
           ) : null}
 
           {asideMode === "collapsed" ? (
-            <button
-              type="button"
-              className={cn(
-                "cy-btn cy-btn-ghost cy-btn-sm cy-workspace-toggle-btn",
-                workspaceActivity.runningCount > 0 && "has-live"
-              )}
-              onClick={onShowAside}
-              title={t("chat.showWorkspace")}
-            >
-              <IconSidebarRight size={14} />
-              <span>{t("chat.showWorkspace")}</span>
-              {workspaceActivity.runningCount > 0 ? (
-                <span
-                  className="cy-workspace-live-pill cy-tabular"
-                  aria-label={t("delegation.workspaceRunning", {
-                    count: workspaceActivity.runningCount,
-                  })}
-                >
-                  <span
-                    className="cy-status-dot is-breathing"
-                    data-tone="active"
-                    aria-hidden="true"
-                  />
-                  <span>{workspaceActivity.runningCount}</span>
-                </span>
-              ) : workspaceActivity.totalTasks > 0 ? (
-                <span className="cy-workspace-count-pill cy-tabular">
-                  {workspaceActivity.totalTasks}
-                </span>
+            <>
+              {!isDraftingNew && session ? (
+                <span className="cy-chat-header-sep" aria-hidden="true" />
               ) : null}
-            </button>
+              <button
+                type="button"
+                className={cn(
+                  "cy-btn cy-btn-ghost cy-btn-sm cy-workspace-toggle-btn",
+                  workspaceActivity.runningCount > 0 && "has-live"
+                )}
+                onClick={onShowAside}
+                title={t("chat.showWorkspace")}
+                aria-label={t("chat.showWorkspace")}
+              >
+                <IconSidebarRight size={15} />
+                {workspaceActivity.runningCount > 0 ? (
+                  <span
+                    className="cy-workspace-live-pill cy-tabular"
+                    aria-label={t("delegation.workspaceRunning", {
+                      count: workspaceActivity.runningCount,
+                    })}
+                  >
+                    <span
+                      className="cy-status-dot is-breathing"
+                      data-tone="active"
+                      aria-hidden="true"
+                    />
+                    <span>{workspaceActivity.runningCount}</span>
+                  </span>
+                ) : workspaceActivity.totalTasks > 0 ? (
+                  <span className="cy-workspace-count-pill cy-tabular">
+                    {workspaceActivity.totalTasks}
+                  </span>
+                ) : null}
+              </button>
+            </>
           ) : null}
         </div>
       </header>
@@ -1769,7 +1775,7 @@ export function ChatWorkspace({
             >
               <div className="cy-empty-emblem">
                 <div className="cy-empty-halo" aria-hidden="true" />
-                <SubwakeMarkLarge size={74} className="cy-empty-mark" />
+                <SubwakeMarkLarge size={54} className="cy-empty-mark" />
               </div>
               <h2 className="cy-empty-title">
                 {chatMode === "quick"
@@ -2067,6 +2073,7 @@ export function ChatWorkspace({
 
           <Composer
             mode="coordinator"
+            variant="dot"
             draftKey={draftKey}
             sending={sending}
             connections={connections}

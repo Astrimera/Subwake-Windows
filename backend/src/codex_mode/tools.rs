@@ -105,6 +105,7 @@ pub fn build_codex_wire_tools(
     if supports_images {
         specs.push(view_image_spec());
     }
+    specs.push(crate::browser::codex_wire_spec());
 
     // 4. Multi-agent V1 tools (`multi_agent_v1` namespace sorted alphabetically)
     if is_root_thread {
@@ -178,6 +179,7 @@ pub fn supports_parallel_tool_calls(name: &str, mcp: &CodexMcpManager) -> bool {
         | "list_mcp_resource_templates"
         | "read_mcp_resource" => true,
         "apply_patch"
+        | "subwake_browser"
         | "update_plan"
         | "request_user_input"
         | "spawn_agent"
@@ -1412,6 +1414,7 @@ mod tests {
                 "request_user_input",
                 "apply_patch",
                 "view_image",
+                "subwake_browser",
                 "multi_agent_v1",
                 "web_search",
             ]

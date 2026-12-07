@@ -727,31 +727,49 @@ pub(crate) fn format_orchestration_prompt(
                 .unwrap_or_else(|| "auto (follows intensity/preferences)".to_owned());
             roster_lines.push(format!("- {} ({}): {assigned}", role.as_str(), role.label_en()));
         }
-        sections.push(format!(
-            "Specialist role roster (pass task_kind on delegate_task/spawn_agent to auto-route and enforce read-only guards):\n{}",
-            roster_lines.join("\n")
-        ));
-
-        let max_rounds = settings.review_gate.max_rounds;
-        let blocking = settings.review_gate.blocking_categories.join("; ");
-        let high_risk = settings.review_gate.high_risk_patterns.join(", ");
-        let review_line = if settings.review_gate.enabled {
-            format!(
-                "- Independent two-tier code review (task_kind=\"code_review\", read-only): Before shipping substantial changes, run a dedicated review pass. Only concrete, reproducible defects in [{blocking}] block shipping; advisory notes never block. Cap review loops at {max_rounds} rounds—if still unresolved after round {max_rounds}, request approval with allow_extra_review_round=true before continuing. Pass high_risk_paths when touching sensitive areas ({high_risk}) to escalate review effort from {} to {}.",
-                settings.review_gate.default_effort, settings.review_gate.high_risk_effort
-            )
+        if tier == Tier::Coordinator {
+            sections.push(format!(
+                "Specialist role roster (pass task_kind on delegate_task/spawn_agent to auto-route and enforce read-only guards):\n{}",
+                roster_lines.join("\n")
+            ));
+            sections.push(
+                "Delegation routing:\n\
+                 - Prefer follow_up_chat to continue a project's ongoing assistant thread.\n\
+                 - Use spawn_agent / delegate_task with task_kind when dispatching independent research (`browser_research`), planning (`advisor_plan`), copy (`advisor_copy`), code review (`code_review`), or substantial implementation (`implementation`)."
+                    .to_owned(),
+            );
+        } else if tier == Tier::Responsibility {
+            sections.push(format!(
+                "Specialist role roster (pass task_kind on delegate_task/spawn_agent if delegating):\n{}",
+                roster_lines.join("\n")
+            ));
         } else {
-            "- Code review gate is currently disabled by user settings.".to_owned()
-        };
+            sections.push(format!(
+                "Specialist role roster (pass task_kind on delegate_task/spawn_agent to auto-route and enforce read-only guards):\n{}",
+                roster_lines.join("\n")
+            ));
 
-        sections.push(format!(
-            "Multi-model collaboration workflow:\n\
-             - Major plans & architecture (task_kind=\"advisor_plan\", read-only): Draft your own plan AND dispatch an independent advisor_plan task in parallel containing ONLY the user's raw requirements and factual context (never your own draft or bias). Verify advisor claims (especially [推测/SPECULATION]) against real code/data, then present one unified proposal clearly marking agreements, adopted advisor ideas, rejected ideas with reasons, and unresolved trade-offs for the user to decide.\n\
-             - UI copy & interaction polish (task_kind=\"advisor_copy\", read-only): After drafting substantial UI copy/UX (skip trivial few-word edits), consult advisor_copy with the target user, page goal, and current copy/UX; verify suggestions against actual behavior before adopting.\n\
-             - Delegation cost discipline (task_kind=\"implementation\"): Delegate ONLY interface-frozen, page-independent substantial modules (chunked backend, algorithms, data processing, performance) with explicit interfaces, criteria, executable checks, and sibling touchpoints. Do small edits (tens of lines), review fixes, visual tweaks, or page-coupled wiring directly instead of paying handoff overhead.\n\
-             {review_line}\n\
-             - Multi-step browser or wide multi-source research (task_kind=\"browser_research\"): Hand off once with clear URLs/questions/scope; do not spawn duplicate parallel searches for the same topic."
-        ));
+            let max_rounds = settings.review_gate.max_rounds;
+            let blocking = settings.review_gate.blocking_categories.join("; ");
+            let high_risk = settings.review_gate.high_risk_patterns.join(", ");
+            let review_line = if settings.review_gate.enabled {
+                format!(
+                    "- Independent two-tier code review (task_kind=\"code_review\", read-only): Before shipping substantial changes, run a dedicated review pass. Only concrete, reproducible defects in [{blocking}] block shipping; advisory notes never block. Cap review loops at {max_rounds} rounds—if still unresolved after round {max_rounds}, request approval with allow_extra_review_round=true before continuing. Pass high_risk_paths when touching sensitive areas ({high_risk}) to escalate review effort from {} to {}.",
+                    settings.review_gate.default_effort, settings.review_gate.high_risk_effort
+                )
+            } else {
+                "- Code review gate is currently disabled by user settings.".to_owned()
+            };
+
+            sections.push(format!(
+                "Multi-model collaboration workflow:\n\
+                 - Major plans & architecture (task_kind=\"advisor_plan\", read-only): Draft your own plan AND dispatch an independent advisor_plan task in parallel containing ONLY the user's raw requirements and factual context (never your own draft or bias). Verify advisor claims (especially [推测/SPECULATION]) against real code/data, then present one unified proposal clearly marking agreements, adopted advisor ideas, rejected ideas with reasons, and unresolved trade-offs for the user to decide.\n\
+                 - UI copy & interaction polish (task_kind=\"advisor_copy\", read-only): After drafting substantial UI copy/UX (skip trivial few-word edits), consult advisor_copy with the target user, page goal, and current copy/UX; verify suggestions against actual behavior before adopting.\n\
+                 - Delegation cost discipline (task_kind=\"implementation\"): Delegate ONLY interface-frozen, page-independent substantial modules (chunked backend, algorithms, data processing, performance) with explicit interfaces, criteria, executable checks, and sibling touchpoints. Do small edits (tens of lines), review fixes, visual tweaks, or page-coupled wiring directly instead of paying handoff overhead.\n\
+                 {review_line}\n\
+                 - Multi-step browser or wide multi-source research (task_kind=\"browser_research\"): Hand off once with clear URLs/questions/scope; do not spawn duplicate parallel searches for the same topic."
+            ));
+        }
     }
 
     if tier.supervises() || tier == Tier::Quick {
@@ -768,22 +786,26 @@ pub(crate) fn format_orchestration_prompt(
         ));
     }
 
-    sections.push(
-        "Completeness, verification & guardrail discipline:\n\
-         - Enumerate all touchpoints before editing and update siblings together (code, UI copy, docs, tests, config, mobile/desktop, light/dark modes). Search for superseded phrasing, counts, or \"not supported\" statements after changes.\n\
-         - For \"upgrade A to X\" or \"add B alongside A\", grep every occurrence of A across repo, config, and data to ensure B has full parity.\n\
-         - Verify via the real user entry path (UI state, API responses, real tests) before claiming done. When the user points out one omission, audit and fix the whole sibling class in one pass.\n\
-         - Guardrail-first rule: whenever corrected by the user or rejected in review, prevent that entire bug class in the same change—prefer a mechanical check (type constraint, guard test, or structural API/directory constraint with a clear fix error) over prose rules; existing debt may only shrink, zero new violations.\n\
-         - Stay minimal and clean: replace internal implementations directly without leftover toggles, dual-writes, or speculative fallback layers unless backed by a real incident or contract; avoid one-off summary docs."
-            .to_owned(),
-    );
+    if !matches!(tier, Tier::Coordinator | Tier::Responsibility) {
+        sections.push(
+            "Completeness, verification & guardrail discipline:\n\
+             - Enumerate all touchpoints before editing and update siblings together (code, UI copy, docs, tests, config, mobile/desktop, light/dark modes). Search for superseded phrasing, counts, or \"not supported\" statements after changes.\n\
+             - For \"upgrade A to X\" or \"add B alongside A\", grep every occurrence of A across repo, config, and data to ensure B has full parity.\n\
+             - Verify via the real user entry path (UI state, API responses, real tests) before claiming done. When the user points out one omission, audit and fix the whole sibling class in one pass.\n\
+             - Guardrail-first rule: whenever corrected by the user or rejected in review, prevent that entire bug class in the same change—prefer a mechanical check (type constraint, guard test, or structural API/directory constraint with a clear fix error) over prose rules; existing debt may only shrink, zero new violations.\n\
+             - Stay minimal and clean: replace internal implementations directly without leftover toggles, dual-writes, or speculative fallback layers unless backed by a real incident or contract; avoid one-off summary docs."
+                .to_owned(),
+        );
+    }
 
     if let Some(global_rules) = settings.global_rules.as_deref() {
         sections.push(format!("User global orchestration rules:\n{global_rules}"));
     }
 
     let active_role = match tier {
-        Tier::Coordinator | Tier::Manager | Tier::Quick => OrchestrationRole::Lead,
+        Tier::Coordinator | Tier::Responsibility | Tier::Manager | Tier::Quick => {
+            OrchestrationRole::Lead
+        }
         Tier::Worker => task_kind
             .map(TaskKind::orchestration_role)
             .unwrap_or(OrchestrationRole::Worker),

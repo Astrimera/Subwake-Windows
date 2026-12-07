@@ -237,9 +237,9 @@ impl Store {
         super::effects::assert_active(&mut tx, actor).await?;
         let source = require_chat(&mut tx, &actor.chat_id).await?;
         let full_access = super::permissions::full_access(&mut tx).await?;
-        if Tier::of(&source) != Tier::Coordinator && !full_access {
+        if !matches!(Tier::of(&source), Tier::Coordinator | Tier::Responsibility) && !full_access {
             return Err(Fault::invalid(
-                "only the global coordinator can use follow_up_chat",
+                "only the global coordinator or a responsibility runner can use follow_up_chat",
             ));
         }
         let child_hop = actor.hop_count + 1;

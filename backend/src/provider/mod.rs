@@ -25,7 +25,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(test)]
@@ -37,6 +38,12 @@ pub(super) const MODEL_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
 #[cfg(not(test))]
 pub(super) const MODEL_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MODEL_MAX_ATTEMPTS: u32 = 5;
+const EMPTY_REPLY_MESSAGE: &str = "model returned no text or tool calls";
+const EMPTY_REPLY_MAX_RETRIES: u32 = 2;
+
+pub(super) fn is_empty_reply_error(error: &Fault) -> bool {
+    error.code == "provider_error" && error.message == EMPTY_REPLY_MESSAGE
+}
 
 fn retry_backoff(attempt: u32, retry_after_ms: Option<i64>) -> Duration {
     let base_ms: u64 = if let Some(ms) = retry_after_ms.filter(|&m| m > 0) {
@@ -103,95 +110,23 @@ pub struct Prompt<'a> {
     pub tools: &'a [Definition],
 }
 
-struct ReplayGate {
-    text_prefix: String,
-    reasoning_prefix: String,
-    text_seen: String,
-    reasoning_seen: String,
-    text_done: bool,
-    reasoning_done: bool,
-    newly_emitted_text: String,
-    newly_emitted_reasoning: String,
+fn is_chatgpt_model_unsupported_error(error: &Fault) -> bool {
+    error
+        .message
+        .to_ascii_lowercase()
+        .contains("not supported when using codex with a chatgpt account")
 }
 
-impl ReplayGate {
-    fn new(text_prefix: &str, reasoning_prefix: &str) -> Self {
-        Self {
-            text_prefix: text_prefix.to_owned(),
-            reasoning_prefix: reasoning_prefix.to_owned(),
-            text_seen: String::new(),
-            reasoning_seen: String::new(),
-            text_done: text_prefix.is_empty(),
-            reasoning_done: reasoning_prefix.is_empty(),
-            newly_emitted_text: String::new(),
-            newly_emitted_reasoning: String::new(),
-        }
-    }
-
-    fn accept(
-        prefix: &str,
-        seen: &mut String,
-        done: &mut bool,
-        emitted: &mut String,
-        delta: String,
-    ) -> Result<Option<String>> {
-        if delta.is_empty() {
-            return Ok(None);
-        }
-        if *done {
-            emitted.push_str(&delta);
-            return Ok(Some(delta));
-        }
-        seen.push_str(&delta);
-        if prefix.starts_with(seen.as_str()) {
-            if seen == prefix {
-                *done = true;
-            }
-            return Ok(None);
-        }
-        if seen.starts_with(prefix) {
-            *done = true;
-            let suffix = seen[prefix.len()..].to_owned();
-            emitted.push_str(&suffix);
-            return Ok((!suffix.is_empty()).then_some(suffix));
-        }
-        Err(Fault::upstream(
-            "model retry produced inconsistent partial output; refusing to merge attempts",
-        ))
-    }
-
-    fn text(&mut self, delta: String) -> Result<Option<String>> {
-        Self::accept(
-            &self.text_prefix,
-            &mut self.text_seen,
-            &mut self.text_done,
-            &mut self.newly_emitted_text,
-            delta,
-        )
-    }
-
-    fn reasoning(&mut self, delta: String) -> Result<Option<String>> {
-        Self::accept(
-            &self.reasoning_prefix,
-            &mut self.reasoning_seen,
-            &mut self.reasoning_done,
-            &mut self.newly_emitted_reasoning,
-            delta,
-        )
-    }
-
-    fn finish(&self, reply: &Reply) -> Result<()> {
-        if !self.text_prefix.is_empty() && !reply.text.starts_with(&self.text_prefix) {
-            return Err(Fault::upstream(
-                "model retry did not reproduce the already delivered text prefix",
-            ));
-        }
-        if !self.reasoning_prefix.is_empty() && !self.reasoning_done {
-            return Err(Fault::upstream(
-                "model retry did not reproduce the already delivered reasoning prefix",
-            ));
-        }
-        Ok(())
+fn emit_stream_retry_reset(store: Option<&Store>, prompt: &Prompt<'_>) {
+    if let Some(store) = store
+        && (prompt.cache_key.is_some() || prompt.turn_id.is_some())
+    {
+        store.emit_ephemeral_ids(
+            prompt.cache_key,
+            prompt.turn_id,
+            "model.delta",
+            json!({"reset": true}),
+        );
     }
 }
 
@@ -356,8 +291,9 @@ where
     }
     {
         let mut active_chatgpt = selected.chatgpt.clone();
-        let mut delivered_text = String::new();
-        let mut delivered_reasoning = String::new();
+        let mut need_ui_reset = false;
+        let mut upgraded_from_free = false;
+        let mut empty_reply_retries: u32 = 0;
         if responses_ws::should_use(selected, &endpoint) {
             let ws_access = if is_chatgpt {
                 active_chatgpt.as_ref()
@@ -365,12 +301,9 @@ where
                 None
             };
             if !is_chatgpt || ws_access.is_some() {
-                let replay = Arc::new(Mutex::new(ReplayGate::new(
-                    &delivered_text,
-                    &delivered_reasoning,
-                )));
-                let replay_text = Arc::clone(&replay);
-                let replay_reasoning = Arc::clone(&replay);
+                let emitted_any = Arc::new(AtomicBool::new(false));
+                let emitted_text = Arc::clone(&emitted_any);
+                let emitted_reasoning = Arc::clone(&emitted_any);
                 let text_callback = Arc::clone(&text_callback);
                 let reasoning_callback = Arc::clone(&reasoning_callback);
                 let ws_result = responses_ws::execute(
@@ -381,54 +314,74 @@ where
                     prompt,
                     &request,
                     &mut |delta| {
-                        let emitted = replay_text
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .text(delta);
+                        let emitted_flag = Arc::clone(&emitted_text);
                         let callback = Arc::clone(&text_callback);
                         async move {
-                            match emitted {
-                                Ok(Some(delta)) => {
-                                    let mut callback = callback.lock().await;
-                                    callback(delta).await
-                                }
-                                Ok(None) => Ok(()),
-                                Err(error) => Err(error),
+                            if delta.is_empty() {
+                                return Ok(());
                             }
+                            emitted_flag.store(true, Ordering::Relaxed);
+                            let mut callback = callback.lock().await;
+                            callback(delta).await
                         }
                     },
                     &mut |delta| {
-                        let emitted = replay_reasoning
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .reasoning(delta);
+                        let emitted_flag = Arc::clone(&emitted_reasoning);
                         let callback = Arc::clone(&reasoning_callback);
                         async move {
-                            match emitted {
-                                Ok(Some(delta)) => {
-                                    let mut callback = callback.lock().await;
-                                    callback(delta).await
-                                }
-                                Ok(None) => Ok(()),
-                                Err(error) => Err(error),
+                            if delta.is_empty() {
+                                return Ok(());
                             }
+                            emitted_flag.store(true, Ordering::Relaxed);
+                            let mut callback = callback.lock().await;
+                            callback(delta).await
                         }
                     },
                 )
                 .await;
-                let replay_guard = replay.lock().unwrap_or_else(|e| e.into_inner());
-                delivered_text.push_str(&replay_guard.newly_emitted_text);
-                delivered_reasoning.push_str(&replay_guard.newly_emitted_reasoning);
+                if emitted_any.load(Ordering::Relaxed) {
+                    need_ui_reset = true;
+                }
                 match ws_result {
                     Ok(responses_ws::WsAttempt::Completed(reply)) => {
-                        replay_guard.finish(&reply)?;
                         return Ok(reply);
                     }
                     Ok(responses_ws::WsAttempt::FallbackToHttp(reason)) => {
-                        tracing::debug!(endpoint = %endpoint, reason = %reason, "Falling back from Responses WebSocket to HTTP SSE");
+                        if reason == EMPTY_REPLY_MESSAGE {
+                            empty_reply_retries += 1;
+                            tracing::warn!(
+                                endpoint = %endpoint,
+                                empty_reply_retries,
+                                "Responses WebSocket returned empty reply; retrying over HTTP SSE"
+                            );
+                        } else {
+                            tracing::debug!(endpoint = %endpoint, reason = %reason, "Falling back from Responses WebSocket to HTTP SSE");
+                        }
                     }
                     Err(error) if error.is_transient_transport() => {
                         tracing::warn!(reason = %error, "Responses WebSocket interrupted; retrying over HTTP SSE");
+                    }
+                    Err(error)
+                        if is_chatgpt
+                            && !upgraded_from_free
+                            && is_chatgpt_model_unsupported_error(&error) =>
+                    {
+                        if let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
+                            && let Ok(Some(switched)) =
+                                store.try_failover_to_paid_chatgpt_account(&access.row_id).await
+                            && let Ok(next_access) =
+                                store.chatgpt_access_token(client, None).await
+                        {
+                            upgraded_from_free = true;
+                            tracing::warn!(
+                                from = %access.row_id,
+                                to = %switched.id,
+                                "ChatGPT account rejected Codex model; switched to paid account and retrying"
+                            );
+                            active_chatgpt = Some(next_access);
+                        } else {
+                            return Err(error);
+                        }
                     }
                     Err(error) => return Err(error),
                 }
@@ -436,9 +389,13 @@ where
         }
         let mut refreshed_on_401 = false;
         let mut failed_over_on_429 = false;
-        let mut attempt = 0;
+        let mut attempt: u32 = 0;
         loop {
             attempt += 1;
+            if need_ui_reset {
+                emit_stream_retry_reset(store, prompt);
+                need_ui_reset = false;
+            }
             let mut call = client.post(endpoint.clone()).json(&request);
             if is_chatgpt {
                 let access = active_chatgpt.as_ref().ok_or_else(|| {
@@ -484,12 +441,9 @@ where
                     } else {
                         None
                     };
-                    let replay = Arc::new(Mutex::new(ReplayGate::new(
-                        &delivered_text,
-                        &delivered_reasoning,
-                    )));
-                    let replay_text = Arc::clone(&replay);
-                    let replay_reasoning = Arc::clone(&replay);
+                    let emitted_any = Arc::new(AtomicBool::new(false));
+                    let emitted_text = Arc::clone(&emitted_any);
+                    let emitted_reasoning = Arc::clone(&emitted_any);
                     let text_callback = Arc::clone(&text_callback);
                     let reasoning_callback = Arc::clone(&reasoning_callback);
                     let result = read_reply(
@@ -501,50 +455,70 @@ where
                         turn_access,
                         prompt.turn_id,
                         &mut |delta| {
-                            let emitted = replay_text
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .text(delta);
+                            let emitted_flag = Arc::clone(&emitted_text);
                             let callback = Arc::clone(&text_callback);
                             async move {
-                                match emitted {
-                                    Ok(Some(delta)) => {
-                                        let mut callback = callback.lock().await;
-                                        callback(delta).await
-                                    }
-                                    Ok(None) => Ok(()),
-                                    Err(error) => Err(error),
+                                if delta.is_empty() {
+                                    return Ok(());
                                 }
+                                emitted_flag.store(true, Ordering::Relaxed);
+                                let mut callback = callback.lock().await;
+                                callback(delta).await
                             }
                         },
                         &mut |delta| {
-                            let emitted = replay_reasoning
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .reasoning(delta);
+                            let emitted_flag = Arc::clone(&emitted_reasoning);
                             let callback = Arc::clone(&reasoning_callback);
                             async move {
-                                match emitted {
-                                    Ok(Some(delta)) => {
-                                        let mut callback = callback.lock().await;
-                                        callback(delta).await
-                                    }
-                                    Ok(None) => Ok(()),
-                                    Err(error) => Err(error),
+                                if delta.is_empty() {
+                                    return Ok(());
                                 }
+                                emitted_flag.store(true, Ordering::Relaxed);
+                                let mut callback = callback.lock().await;
+                                callback(delta).await
                             }
                         },
                     )
                     .await;
-                    let replay_guard = replay.lock().unwrap_or_else(|e| e.into_inner());
-                    delivered_text.push_str(&replay_guard.newly_emitted_text);
-                    delivered_reasoning.push_str(&replay_guard.newly_emitted_reasoning);
+                    if emitted_any.load(Ordering::Relaxed) {
+                        need_ui_reset = true;
+                    }
                     match result {
                         Ok(reply) => {
-                            replay_guard.finish(&reply)?;
                             return Ok(reply);
                         }
                         Err(error) if error.is_transient_transport() => error,
+                        Err(error) if is_empty_reply_error(&error) => {
+                            if empty_reply_retries >= EMPTY_REPLY_MAX_RETRIES {
+                                return Err(error);
+                            }
+                            empty_reply_retries += 1;
+                            error
+                        }
+                        Err(error)
+                            if is_chatgpt
+                                && !upgraded_from_free
+                                && is_chatgpt_model_unsupported_error(&error) =>
+                        {
+                            if let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
+                                && let Ok(Some(switched)) = store
+                                    .try_failover_to_paid_chatgpt_account(&access.row_id)
+                                    .await
+                                && let Ok(next_access) =
+                                    store.chatgpt_access_token(client, None).await
+                            {
+                                upgraded_from_free = true;
+                                tracing::warn!(
+                                    from = %access.row_id,
+                                    to = %switched.id,
+                                    "ChatGPT account rejected Codex model over SSE; switched to paid account and retrying"
+                                );
+                                active_chatgpt = Some(next_access);
+                                attempt = attempt.saturating_sub(1);
+                                continue;
+                            }
+                            return Err(error);
+                        }
                         Err(error) => return Err(error),
                     }
                 }
@@ -608,10 +582,44 @@ where
                         }
                         error
                     } else {
-                        let error = Fault::upstream(format!(
-                            "model service returned HTTP {}",
-                            status.as_u16()
-                        ));
+                        let body_detail = if is_chatgpt && status == StatusCode::BAD_REQUEST {
+                            response.text().await.ok().and_then(|body| {
+                                serde_json::from_str::<Value>(&body)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v["error"]["message"]
+                                            .as_str()
+                                            .or_else(|| v["detail"].as_str())
+                                            .map(str::to_owned)
+                                    })
+                                    .or_else(|| (!body.trim().is_empty()).then_some(body))
+                            })
+                        } else {
+                            None
+                        };
+                        let error = Fault::upstream(body_detail.unwrap_or_else(|| {
+                            format!("model service returned HTTP {}", status.as_u16())
+                        }));
+                        if is_chatgpt
+                            && !upgraded_from_free
+                            && is_chatgpt_model_unsupported_error(&error)
+                            && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
+                            && let Ok(Some(switched)) = store
+                                .try_failover_to_paid_chatgpt_account(&access.row_id)
+                                .await
+                            && let Ok(next_access) =
+                                store.chatgpt_access_token(client, None).await
+                        {
+                            upgraded_from_free = true;
+                            tracing::warn!(
+                                from = %access.row_id,
+                                to = %switched.id,
+                                "ChatGPT account rejected Codex model (HTTP 400); switched to paid account and retrying"
+                            );
+                            active_chatgpt = Some(next_access);
+                            attempt = attempt.saturating_sub(1);
+                            continue;
+                        }
                         if !status.is_server_error() {
                             return Err(error);
                         }
@@ -819,7 +827,21 @@ fn validate_reply(reply: &Reply) -> Result<()> {
         })
     });
     if reply.text.is_empty() && reply.calls.is_empty() && !has_compaction {
-        return Err(Fault::upstream("model returned no text or tool calls"));
+        let item_types: Vec<&str> = reply
+            .provider_items
+            .iter()
+            .filter_map(|p| p["items"].as_array())
+            .flatten()
+            .filter_map(|it| it["type"].as_str())
+            .collect();
+        tracing::warn!(
+            streamed = reply.streamed,
+            response_id = ?reply.response_id,
+            item_types = ?item_types,
+            usage = %reply.usage,
+            "model returned no text or tool calls"
+        );
+        return Err(Fault::upstream(EMPTY_REPLY_MESSAGE));
     }
     if reply.text.len() > 1024 * 1024
         || reply.calls.len() > 24

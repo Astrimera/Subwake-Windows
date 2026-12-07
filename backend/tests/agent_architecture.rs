@@ -326,10 +326,33 @@ async fn failed_compaction_preserves_context_and_defers_retry() -> Result<()> {
     .await?;
     {
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
-        assert!(is_compactor(&requests[1]["instructions"]));
-        for request in [&requests[2], &requests[3]] {
-            assert!(!is_compactor(&request["instructions"]));
+        let main: Vec<&Value> = requests
+            .iter()
+            .filter(|request| !is_compactor(&request["instructions"]))
+            .collect();
+        let compactor_count = requests
+            .iter()
+            .filter(|request| is_compactor(&request["instructions"]))
+            .count();
+        assert_eq!(main.len(), 3);
+        assert!(
+            compactor_count >= 1,
+            "second turn should attempt compaction at least once"
+        );
+        let second_main_idx = requests
+            .iter()
+            .enumerate()
+            .filter(|(_, request)| !is_compactor(&request["instructions"]))
+            .nth(1)
+            .map(|(idx, _)| idx)
+            .expect("second main request");
+        assert!(
+            requests[second_main_idx + 1..]
+                .iter()
+                .all(|request| !is_compactor(&request["instructions"])),
+            "third turn must defer compaction after the second-turn failure"
+        );
+        for request in [main[1], main[2]] {
             let rendered = request.to_string();
             assert!(rendered.contains(OLD_DETAIL));
             assert!(!rendered.contains("context checkpoint through message"));

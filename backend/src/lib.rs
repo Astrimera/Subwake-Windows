@@ -1,6 +1,7 @@
 mod review_sandbox;
 mod acp;
 mod agents;
+pub(crate) mod browser;
 pub(crate) mod codex_mode;
 mod computer;
 mod coordinator_profile;

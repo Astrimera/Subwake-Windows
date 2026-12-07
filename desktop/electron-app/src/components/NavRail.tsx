@@ -2,13 +2,19 @@ import React from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 import { desktopBridge } from "../lib/ipc";
-import type { AppPageId, DesktopUpdateStatus, NativeBackendStatus } from "../types/protocol";
+import type {
+  AppPageId,
+  BuiltinBrowserStatus,
+  DesktopUpdateStatus,
+  NativeBackendStatus,
+} from "../types/protocol";
 import {
   SubwakeMarkSmall,
   IconActivity,
   IconArrowUp,
   IconBook,
   IconCalendar,
+  IconGlobe,
   IconPlug,
   IconPuzzle,
   IconRefresh,
@@ -31,6 +37,7 @@ export interface NavRailProps {
   unreadQuickCount?: number;
   runningAutomationsCount?: number;
   desktopUpdate?: DesktopUpdateStatus | null;
+  builtinBrowserStatus?: BuiltinBrowserStatus | null;
 }
 
 interface TopNavItem {
@@ -89,6 +96,12 @@ const TOP_NAV_ITEMS: TopNavItem[] = [
     shortcut: "Ctrl+8",
     renderIcon: () => <IconActivity size={17} />,
   },
+  {
+    id: "browser",
+    labelKey: "nav.browser",
+    shortcut: "Ctrl+9",
+    renderIcon: () => <IconGlobe size={17} />,
+  },
 ];
 
 function formatBadgeCount(count: number): string {
@@ -108,6 +121,7 @@ export const NavRail = React.memo(function NavRail({
   unreadQuickCount = 0,
   runningAutomationsCount = 0,
   desktopUpdate,
+  builtinBrowserStatus = null,
 }: NavRailProps) {
   const { t } = useI18n();
 
@@ -149,8 +163,13 @@ export const NavRail = React.memo(function NavRail({
           const showApprovals = item.id === "monitor" && pendingApprovalsCount > 0;
           const showAgentPulse = item.id === "monitor" && activeAgentsCount > 0;
           const showAutomationPulse = item.id === "automations" && runningAutomationsCount > 0;
-          const showPulse = showAgentPulse || showAutomationPulse;
-          const pulseCount = showAgentPulse ? activeAgentsCount : runningAutomationsCount;
+          const showBrowserPulse = item.id === "browser" && Boolean(builtinBrowserStatus?.ai_busy);
+          const showPulse = showAgentPulse || showAutomationPulse || showBrowserPulse;
+          const pulseCount = showAgentPulse
+            ? activeAgentsCount
+            : showBrowserPulse
+              ? (builtinBrowserStatus?.tab_count || 1)
+              : runningAutomationsCount;
 
           const ariaLabel = showUnread
             ? `${label} (${t("sidebar.unreadLabel", { count: unreadForItem })})`

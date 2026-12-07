@@ -58,6 +58,7 @@ impl ToolAccess {
             "create_project" => Self::ConfirmWrite,
             "find_project_folders" if !arguments["within"].is_null() => Self::Confirm,
             "subwake_app" => crate::http::agent_app::access(arguments),
+            crate::browser::TOOL => crate::browser::access(arguments),
             crate::computer::TOOL => crate::computer::access(arguments),
             crate::qq_bridge::TOOL => crate::qq_bridge::access(arguments),
             "mcp_search_tools" => Self::Ordinary,

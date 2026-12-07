@@ -349,7 +349,13 @@ fn latest_input(body: &Value) -> &str {
     array(&body["messages"])
         .iter()
         .rev()
-        .find(|message| message["role"] == "user")
+        .find(|message| {
+            message["role"] == "user"
+                && message["content"].as_str().is_some_and(|c| {
+                    !c.starts_with("<reference_context_update")
+                        && !c.starts_with("Subwake 运行记录")
+                })
+        })
         .and_then(|message| message["content"].as_str())
         .unwrap_or_default()
 }

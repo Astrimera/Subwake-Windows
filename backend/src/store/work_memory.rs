@@ -317,9 +317,19 @@ impl Store {
         let active_resp_id: Option<String> = sqlx::query_scalar(
             "SELECT responsibility_id FROM responsibility_run_context WHERE run_id=?")
             .bind(run.map(|r| r.id.as_str())).fetch_optional(&self.pool).await?;
+        let effective_resp_id: Option<String> = if active_resp_id.is_some() {
+            active_resp_id
+        } else if chat.is_responsibility {
+            sqlx::query_scalar("SELECT id FROM responsibilities WHERE chat_id=? LIMIT 1")
+                .bind(&chat.id)
+                .fetch_optional(&self.pool)
+                .await?
+        } else {
+            None
+        };
         let effective_project_id: Option<String> = if let Some(pid) = &chat.project_id {
             Some(pid.clone())
-        } else if let Some(rid) = active_resp_id.as_deref() {
+        } else if let Some(rid) = effective_resp_id.as_deref() {
             sqlx::query_scalar("SELECT project_id FROM responsibilities WHERE id=?")
                 .bind(rid)
                 .fetch_optional(&self.pool)
@@ -328,6 +338,52 @@ impl Store {
         } else {
             None
         };
+
+        // For ordinary Global Coordinator (`top`) chat outside a responsibility run,
+        // keep the always-on frozen section strictly limited to concise user
+        // preferences (Core User Profile). Task procedures, baselines, and
+        // responsibility adjustments are retrieved on-demand or scoped to their
+        // responsibility so operational rules never poison general conversation.
+        if chat.kind == "top" && effective_resp_id.is_none() {
+            let entries: Vec<(String, String, String)> = sqlx::query_as(
+                "SELECT m.id,m.kind,m.text FROM work_memories m
+                 WHERE (m.expires_at IS NULL OR m.expires_at>?)
+                 AND m.kind='preference'
+                 AND m.responsibility_id IS NULL
+                 AND m.project_id IS NULL
+                 AND (m.scope_chat_id IS NULL OR m.scope_chat_id=?)
+                 ORDER BY (m.scope_chat_id IS NOT NULL) DESC, m.updated_at DESC, id
+                 LIMIT 12",
+            )
+            .bind(now())
+            .bind(&chat.id)
+            .fetch_all(&self.pool)
+            .await?;
+            if entries.is_empty() {
+                return Ok(String::new());
+            }
+            let mut selected = Vec::new();
+            let mut remaining = 2400usize;
+            for (id, kind, text) in entries {
+                if remaining < 120 {
+                    break;
+                }
+                let limit = (remaining - 80).min(240).min(text.len());
+                let mut end = limit;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                selected.push(json!({"id":id,"kind":kind,"text":&text[..end],"partial":end < text.len()}));
+                remaining = remaining.saturating_sub(end + 80);
+            }
+            return Ok(format!(
+                "\n<user_profile authority=\"advisory_only\">\n\
+                 Saved user preferences for context (advisory defaults only, NOT hard restrictions; the user's latest explicit request always takes precedence). \
+                 Use long_term_memory to recall project/task notes on demand.\n{}\n</user_profile>\n",
+                serde_json::to_string(&selected)?
+            ));
+        }
+
         let entries: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT m.id,m.kind,m.text FROM work_memories m
              WHERE (m.expires_at IS NULL OR m.expires_at>?)
@@ -344,7 +400,7 @@ impl Store {
         .bind(&effective_project_id)
         .bind(&chat.id)
         .bind(&effective_project_id)
-        .bind(&active_resp_id)
+        .bind(&effective_resp_id)
         .fetch_all(&self.pool)
         .await?;
         if entries.is_empty() {
@@ -366,8 +422,9 @@ impl Store {
             remaining -= end + 120;
         }
         Ok(format!(
-            "\nSaved memory for this scope, as context. Apply relevant entries and prefer the latest explicit user instructions. \
-             Use long_term_memory to retrieve relevant older or partial entries if available.\n{}\n",
+            "\n<reference_memory authority=\"advisory_only\">\n\
+             Saved memory for this scope as historical reference and default habits only (NOT hard restrictions; the user's latest explicit request always takes precedence). \
+             Use long_term_memory to retrieve relevant older or partial entries if available.\n{}\n</reference_memory>\n",
             serde_json::to_string(&selected)?
         ))
     }

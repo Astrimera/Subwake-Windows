@@ -1424,9 +1424,14 @@ impl QqBridge {
                         wakeup_cause.as_deref(),
                     ) && !matches!(
                         state.as_str(),
-                        "succeeded" | "failed" | "cancelled" | "waiting_approval"
+                        "succeeded"
+                            | "failed"
+                            | "cancelled"
+                            | "waiting_approval"
+                            | "waiting_workers"
+                            | "needs_recovery"
                     ) {
-                        // Wait until scheduled run finishes so silent heartbeats never leak intermediate text.
+                        // Wait until the active scheduled step yields or finishes so silent heartbeats never leak intermediate text.
                         break;
                     }
                 }

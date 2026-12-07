@@ -4,6 +4,7 @@ mod digest;
 pub(crate) mod groups;
 mod jobs;
 mod ledger;
+mod personal;
 mod transcript;
 pub(crate) mod world_state;
 
@@ -11,7 +12,7 @@ use super::Service;
 use crate::error::{Fault, Result};
 use crate::provider::RegistryReply;
 use crate::store::agent_architecture::AgentArchitecture;
-use crate::types::{Chat, Item, Message};
+use crate::types::{Chat, Item, Message, Run};
 use groups::{Group, group_messages};
 
 const HISTORY_PAGE: i64 = 300;
@@ -20,12 +21,20 @@ impl Service {
     pub(super) async fn history(
         &self,
         chat: &Chat,
+        run: &Run,
         budget: usize,
         selected: &RegistryReply,
         fallback_arch: AgentArchitecture,
     ) -> Result<Vec<Item>> {
         loop {
             let settings = self.store.agent_architecture().await?;
+            if chat.kind == "top" && settings.architecture == AgentArchitecture::Codex {
+                let history = self.personal_history(chat, run, budget).await;
+                if self.store.agent_architecture().await? == settings {
+                    return history;
+                }
+                continue;
+            }
             let effective = match settings.architecture {
                 // `Service::turn` only runs Subwake native loops; if global architecture
                 // was switched to `codex` mid-run (or chat pinned `agent_mode = "subwake"`),

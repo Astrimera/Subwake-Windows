@@ -20,10 +20,18 @@ import {
   type PrismToneConfig,
 } from "../lib/prismSettings";
 import {
+  ACCENT_COLOR_PRESETS,
+  DEFAULT_ACCENT_COLOR,
+  isDefaultAccentColor,
+  matchingAccentPresetId,
+} from "../lib/appearanceSettings";
+import {
   SubwakeMarkSmall,
   IconActivity,
+  IconBox3d,
   IconCheck,
   IconCpu,
+  IconGlobe,
   IconLanguages,
   IconMoon,
   IconSearch,
@@ -42,11 +50,18 @@ export interface TitleBarProps {
   onToggleSidebar: () => void;
   onOpenCommandPalette: () => void;
   onOpenMonitor: () => void;
+  onToggleBrowserDock?: () => void;
+  browserDockActive?: boolean;
   onOpenModels: () => void;
+  onPopoverOpenChange?: (open: boolean) => void;
   connections: ModelConnections | null;
   themePref: ThemePreference;
   resolvedTheme: ResolvedTheme;
   onChangeTheme: (pref: ThemePreference) => void;
+  accentColor?: string;
+  onChangeAccentColor?: (hex: string) => void;
+  ui3dMode?: boolean;
+  onToggleUi3dMode?: (next?: boolean) => void;
   prismSettings?: PrismSettings;
   onUpdatePrismSettings?: (patch: {
     tone?: PrismTone;
@@ -98,11 +113,18 @@ export function TitleBar({
   onToggleSidebar,
   onOpenCommandPalette,
   onOpenMonitor,
+  onToggleBrowserDock,
+  browserDockActive = false,
   onOpenModels,
+  onPopoverOpenChange,
   connections,
   themePref,
   resolvedTheme,
   onChangeTheme,
+  accentColor = DEFAULT_ACCENT_COLOR,
+  onChangeAccentColor,
+  ui3dMode = false,
+  onToggleUi3dMode,
   prismSettings,
   onUpdatePrismSettings,
   onResetPrismSettings,
@@ -114,6 +136,10 @@ export function TitleBar({
   const { preference: localePref, setPreference: setLocalePref, t } = useI18n();
   const [openPopover, setOpenPopover] = useState<PopoverKind>(null);
   const popoverHostRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    onPopoverOpenChange?.(openPopover !== null);
+  }, [openPopover, onPopoverOpenChange]);
 
   useEffect(() => {
     if (!openPopover) return;
@@ -170,10 +196,6 @@ export function TitleBar({
   }, [connections, t]);
 
   const commandPaletteFullLabel = t("titlebar.commandPalette");
-  const commandPaletteShortLabel = useMemo(
-    () => commandPaletteFullLabel.replace(/\s*\(Ctrl\+K\)\s*$/i, "").trim(),
-    [commandPaletteFullLabel]
-  );
 
   const localeOptions: Array<{ value: LocalePreference; label: string }> = [
     { value: "system", label: t("app.langSystem") },
@@ -243,7 +265,7 @@ export function TitleBar({
           aria-label={commandPaletteFullLabel}
         >
           <IconSearch size={13} className="cy-tb-cmd-icon" />
-          <span className="cy-tb-cmd-label">{commandPaletteShortLabel}</span>
+          <span className="cy-tb-cmd-label">{t("app.searchPlaceholder")}</span>
           <kbd className="cy-kbd cy-tb-cmd-kbd">{t("app.shortcutHint")}</kbd>
         </button>
       </div>
@@ -273,6 +295,19 @@ export function TitleBar({
           <span className="cy-tb-model-text cy-tabular">{modelStatus.label}</span>
         </button>
 
+        {onToggleBrowserDock ? (
+          <button
+            type="button"
+            className={cn("cy-tb-icon-btn", browserDockActive && "is-active")}
+            onClick={onToggleBrowserDock}
+            title={t("titlebar.toggleBrowserDock")}
+            aria-label={t("titlebar.toggleBrowserDock")}
+            aria-pressed={browserDockActive}
+          >
+            <IconGlobe size={15} />
+          </button>
+        ) : null}
+
         <button
           type="button"
           className="cy-tb-icon-btn"
@@ -282,6 +317,20 @@ export function TitleBar({
         >
           <IconActivity size={15} />
         </button>
+
+        {onToggleUi3dMode ? (
+          <button
+            type="button"
+            className={cn("cy-tb-3d-btn", ui3dMode && "is-active")}
+            onClick={() => onToggleUi3dMode(!ui3dMode)}
+            title={t("titlebar.toggle3dMode")}
+            aria-label={t("titlebar.toggle3dMode")}
+            aria-pressed={ui3dMode}
+          >
+            <IconBox3d size={13} />
+            <span>3D</span>
+          </button>
+        ) : null}
 
         <div className="cy-tb-popover-host" ref={popoverHostRef}>
           <div className="cy-tb-popover-wrap">
@@ -349,7 +398,7 @@ export function TitleBar({
             {openPopover === "theme" && (
               <div
                 className={cn(
-                  "cy-tb-popover",
+                  "cy-tb-popover cy-tb-popover-theme",
                   themePref === "prism" && prismSettings && "cy-tb-popover-prism"
                 )}
                 role="menu"
@@ -367,9 +416,6 @@ export function TitleBar({
                       className={cn("cy-tb-popover-item", selected && "is-selected")}
                       onClick={() => {
                         onChangeTheme(opt.value);
-                        if (opt.value !== "prism") {
-                          setOpenPopover(null);
-                        }
                       }}
                     >
                       <span className="cy-tb-popover-item-icon">{opt.icon}</span>
@@ -378,6 +424,90 @@ export function TitleBar({
                     </button>
                   );
                 })}
+                {onChangeAccentColor && (() => {
+                  const activePresetId = matchingAccentPresetId(accentColor);
+                  const isCustom = activePresetId === null;
+                  const isDefault = isDefaultAccentColor(accentColor);
+                  return (
+                    <div
+                      className="cy-tb-appearance-sec"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="cy-tb-appearance-head">
+                        <span>{t("settings.accentColorLabel")}</span>
+                        {!isDefault && (
+                          <button
+                            type="button"
+                            className="cy-tb-prism-link"
+                            onClick={() => onChangeAccentColor(DEFAULT_ACCENT_COLOR)}
+                          >
+                            {t("settings.accentReset")}
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        className="cy-tb-accent-swatches"
+                        role="radiogroup"
+                        aria-label={t("settings.accentColorLabel")}
+                      >
+                        {ACCENT_COLOR_PRESETS.map((preset) => {
+                          const active = activePresetId === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              className={cn("cy-accent-dot", active && "is-active")}
+                              style={{ backgroundColor: preset.hex }}
+                              title={t(preset.labelKey)}
+                              aria-label={t(preset.labelKey)}
+                              onClick={() => onChangeAccentColor(preset.hex)}
+                            />
+                          );
+                        })}
+                        <label
+                          className={cn(
+                            "cy-accent-dot cy-accent-dot-custom",
+                            isCustom && "is-active"
+                          )}
+                          title={`${t("settings.accentCustom")} (${accentColor.toUpperCase()})`}
+                        >
+                          <input
+                            type="color"
+                            value={accentColor}
+                            className="cy-accent-color-input"
+                            aria-label={t("settings.accentCustom")}
+                            onChange={(e) => onChangeAccentColor(e.target.value)}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })()}
+                {onToggleUi3dMode && (
+                  <div
+                    className="cy-tb-appearance-sec"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="cy-tb-3d-row">
+                      <span className="cy-tb-3d-row-label">
+                        <IconBox3d size={14} />
+                        <span>{t("settings.ui3dModeLabel")}</span>
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={ui3dMode}
+                        aria-label={t("settings.ui3dModeLabel")}
+                        className="cy-switch cy-switch-sm"
+                        onClick={() => onToggleUi3dMode(!ui3dMode)}
+                      >
+                        <span className="cy-switch-thumb" />
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {themePref === "prism" &&
                   prismSettings &&
                   onUpdatePrismSettings && (() => {

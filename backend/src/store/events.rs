@@ -149,6 +149,24 @@ impl Store {
         });
     }
 
+    pub fn emit_ephemeral_ids(
+        &self,
+        chat_id: Option<&str>,
+        run_id: Option<&str>,
+        kind: &str,
+        data: Value,
+    ) {
+        let _ = self.live_events.send(EphemeralEvent {
+            kind: kind.to_owned(),
+            chat_id: chat_id.map(str::to_owned),
+            run_id: run_id.map(str::to_owned),
+            task_id: None,
+            data,
+            created_at: now(),
+            ephemeral: true,
+        });
+    }
+
     /// Retain at most `keep` most recent durable events to prevent unbounded DB growth.
     pub(crate) async fn prune_old_events(&self, keep: i64) -> Result<u64> {
         let keep = keep.max(1_000);
@@ -189,6 +207,26 @@ impl Store {
         self.chat(chat).await?;
         self.message_range(chat, 0, before.unwrap_or(i64::MAX), limit.clamp(1, 300))
             .await
+    }
+
+    /// Fetch the first user-authored message belonging to `run_id`, used to keep
+    /// the original turn objective visible even if a long active run exceeds the
+    /// 300-row recent window.
+    pub async fn first_run_user_message(
+        &self,
+        chat: &str,
+        run_id: &str,
+    ) -> Result<Option<Message>> {
+        let row: Option<Message> = sqlx::query_as(
+            "SELECT * FROM messages
+             WHERE chat_id=? AND run_id=? AND json_extract(item, '$.type')='user'
+             ORDER BY seq ASC LIMIT 1",
+        )
+        .bind(chat)
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
     }
 
     /// Fetch human-visible conversation turns (user messages and non-empty assistant replies,

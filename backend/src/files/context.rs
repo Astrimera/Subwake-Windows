@@ -6,7 +6,7 @@ use crate::types::Item;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::HashMap;
 
-const MAX_TOOL_CONTEXT_IMAGES: usize = 3;
+pub(crate) const MAX_TOOL_CONTEXT_IMAGES: usize = 12;
 
 impl Store {
     pub async fn context_files(
@@ -104,7 +104,7 @@ mod tests {
     ];
 
     #[tokio::test]
-    async fn caps_tool_screenshot_images_to_most_recent_three_while_preserving_user_images() {
+    async fn caps_tool_screenshot_images_to_most_recent_limit_while_preserving_user_images() {
         let dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(dir.path()).unwrap();
         let store = Store::open(root).await.unwrap();
@@ -113,8 +113,9 @@ mod tests {
             .store_file("top", None, "user.png".into(), None, PNG_BYTES.to_vec())
             .await
             .unwrap();
+        let total = MAX_TOOL_CONTEXT_IMAGES + 2;
         let mut tool_imgs = Vec::new();
-        for i in 0..5 {
+        for i in 0..total {
             let f = store
                 .store_file("top", None, format!("shot-{i}.png"), None, PNG_BYTES.to_vec())
                 .await
@@ -140,9 +141,9 @@ mod tests {
         // Oldest 2 tool screenshots are omitted from inline image bytes
         assert!(files[&tool_imgs[0]].image.is_none());
         assert!(files[&tool_imgs[1]].image.is_none());
-        // Most recent 3 tool screenshots are attached
-        assert!(files[&tool_imgs[2]].image.is_some());
-        assert!(files[&tool_imgs[3]].image.is_some());
-        assert!(files[&tool_imgs[4]].image.is_some());
+        // Most recent MAX_TOOL_CONTEXT_IMAGES tool screenshots are attached
+        for fid in &tool_imgs[2..] {
+            assert!(files[fid].image.is_some());
+        }
     }
 }

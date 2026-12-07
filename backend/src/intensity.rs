@@ -511,7 +511,7 @@ fn model_role_guidance(tier: Tier, level: ModelIntensity) -> &'static str {
                 "When delegating with delegate_task, spawn_agent, or start_manager, actively choose strong/top-tier model_id and high reasoning effort from the catalog above or list_models for planning, implementation, and review rather than leaving high-stakes work on a weak entry."
             }
         },
-        Tier::Manager => match level {
+        Tier::Manager | Tier::Responsibility => match level {
             ModelIntensity::UltraLow | ModelIntensity::Low => {
                 "When dispatching subagents via spawn_agent or follow_up_task, pick the most cost-effective capable model_id and low effort from the catalog above or list_models, keeping agent fan-out lean."
             }
@@ -552,7 +552,7 @@ fn precision_role_guidance(tier: Tier, level: TaskPrecision) -> &'static str {
                 "Do not settle for a minimal literal first pass. Instruct project leads and subagents to verify the baseline thoroughly, brainstorm high-value unstated scenario details, and iterate before returning. On review, critically evaluate whether another follow_up_task refinement pass would meaningfully elevate quality, resilience, or ergonomics before accepting."
             }
         },
-        Tier::Manager => match level {
+        Tier::Manager | Tier::Responsibility => match level {
             TaskPrecision::Rapid | TaskPrecision::Quick => {
                 "Organize minimal direct execution without spawning extra review subagents; return as soon as the core requirement is completed."
             }

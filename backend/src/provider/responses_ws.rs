@@ -579,7 +579,12 @@ where
         Err(err) => return Err(err),
     };
     reply.streamed = true;
-    validate_reply(&reply)?;
+    if let Err(err) = validate_reply(&reply) {
+        if super::is_empty_reply_error(&err) {
+            return Ok(WsAttempt::FallbackToHttp(err.message));
+        }
+        return Err(err);
+    }
 
     // Save the live connection & exact next-step prefix hashes for `previous_response_id` reuse.
     if let Some(key) = pool_key {

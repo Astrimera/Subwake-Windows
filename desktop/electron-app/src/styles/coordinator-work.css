@@ -106,8 +106,8 @@
   border-radius: 9999px;
   background: radial-gradient(
     ellipse at center,
-    rgba(116, 152, 240, 0.14) 0%,
-    rgba(52, 224, 161, 0.08) 48%,
+    rgba(var(--accent-rgb), 0.14) 0%,
+    rgba(var(--accent-rgb), 0.06) 48%,
     transparent 76%
   );
   filter: blur(26px);
@@ -1195,6 +1195,82 @@
 
 .cy-work-notice {
   border-left: 3px solid var(--accent);
+}
+
+/* Unified full-page mode for the left-nav Scheduled Tasks / Responsibilities view */
+.cy-work-panel.is-page {
+  position: relative;
+  inset: auto;
+  z-index: auto;
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  border-inline-start: 0;
+  background: var(--bg-main);
+  box-shadow: none;
+  animation: none;
+}
+
+.cy-work-panel.is-page > .cy-work-header {
+  padding-inline: 28px;
+  min-height: 58px;
+}
+
+.cy-work-header-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px;
+  min-width: 0;
+}
+
+.cy-work-panel.is-page > .cy-work-header h2 {
+  font-size: 16px;
+}
+
+.cy-work-page-tabs {
+  margin-right: 0;
+}
+
+.cy-work-panel.is-page > .cy-work-inner {
+  width: 100%;
+  max-width: 1120px;
+  margin-inline: auto;
+  padding: 22px 28px 40px;
+}
+
+.cy-work-group-stack {
+  display: grid;
+  gap: 10px;
+}
+
+.cy-work-group-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.cy-work-panel.is-page .cy-work-memory-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.cy-work-panel.is-page .cy-work-memory-list > .cy-work-empty {
+  grid-column: 1 / -1;
+}
+
+.cy-work-btn-danger {
+  color: var(--danger, #e5484d);
+  border-color: rgba(229, 72, 77, 0.28);
+}
+
+.cy-work-btn-danger:hover:not(:disabled) {
+  background: rgba(229, 72, 77, 0.12);
+  border-color: rgba(229, 72, 77, 0.48);
+  color: var(--danger, #e5484d);
 }
 
 @media (prefers-reduced-motion: reduce) {

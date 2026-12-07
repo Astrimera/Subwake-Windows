@@ -176,6 +176,8 @@ export const workApi = {
     v1Call<Responsibility>("POST", "/responsibilities", { request_id: requestId, project_id: projectId, plan }),
   update: (item: Responsibility, change: { plan?: WorkPlan; paused?: boolean }) =>
     v1Call<Responsibility>("PUT", responsibility(item.id), { revision: item.revision, ...change }),
+  remove: (id: string) =>
+    v1Call<{ ok: boolean }>("DELETE", responsibility(id)),
   decideProbe: (id: string, revision: number, dueAt: number, allow: boolean) =>
     v1Call<unknown>("POST", `${responsibility(id)}/probe-decision`, { revision, due_at: dueAt, allow }),
   run: (id: string, requestId: string) =>

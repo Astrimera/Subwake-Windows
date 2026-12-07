@@ -6,6 +6,7 @@ pub(crate) mod credentials;
 mod database_path;
 mod dispatch_receipts;
 mod effects;
+pub(crate) mod episodes;
 mod events;
 pub(crate) mod execpolicy;
 pub(crate) mod findings;

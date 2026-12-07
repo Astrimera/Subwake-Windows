@@ -789,15 +789,16 @@ export function McpPage({
 
             <button
               type="button"
-              className="cy-btn cy-btn-sm"
+              className="cy-btn cy-btn-sm cy-btn-icon"
               disabled={refreshing || loading}
               onClick={() => void loadServers(true)}
+              title={t("skills.refresh")}
+              aria-label={t("skills.refresh")}
             >
               <IconRefresh
                 size={13}
                 className={cn((refreshing || loading) && "cy-spin")}
               />
-              <span>{t("skills.refresh")}</span>
             </button>
           </div>
         </div>

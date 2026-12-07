@@ -45,10 +45,11 @@ async fn standalone_responsibility_uses_one_chat_for_manual_and_scheduled_runs()
     );
     assert_eq!(work["project_id"], Value::Null);
     let chat_id = work["chat_id"].as_str().unwrap();
-    assert_eq!(chat_id, "top");
+    assert_ne!(chat_id, "top");
     let chat = backend.get(&format!("/chats/{chat_id}")).await?;
     assert_eq!(chat["project_id"], Value::Null);
-    assert_eq!(chat["kind"], "top");
+    assert_eq!(chat["kind"], "standalone");
+    assert_eq!(chat["is_responsibility"], true);
     let path = format!("/responsibilities/{}", id(&work));
     let note = backend
         .post(
@@ -160,9 +161,10 @@ async fn work_continues_in_one_chat_with_scoped_memory_and_durable_triggers() ->
     );
     let path = format!("/responsibilities/{}", id(&work));
     let chat = work["chat_id"].as_str().unwrap();
-    assert_eq!(chat, "top");
+    assert_ne!(chat, "top");
     let detail = backend.get(&format!("/chats/{chat}")).await?;
-    assert_eq!(detail["kind"], "top");
+    assert_eq!(detail["kind"], "standalone");
+    assert_eq!(detail["is_responsibility"], true);
     assert_eq!(detail["settings"]["permissions"]["shell"], "ask");
     assert_eq!(
         backend.get("/responsibilities/keep-alive").await?["needed"],
@@ -472,7 +474,7 @@ async fn coordinator_model_proposes_work_and_only_confirmation_creates_it() -> R
     let refreshed = backend.get("/responsibilities").await?;
     assert_eq!(refreshed["items"][0]["request_id"], proposal["request_id"]);
 
-    assert_eq!(work["chat_id"], "top");
+    assert_ne!(work["chat_id"], "top");
     let project_chat = backend
         .post("/chats", json!({"project_id": project["id"]}))
         .await?;
@@ -538,7 +540,7 @@ async fn scheduled_responsibility_silent_reply_suppresses_chat_clutter_and_recor
             }),
         )
         .await?;
-    assert_eq!(work["chat_id"], "top");
+    assert_ne!(work["chat_id"], "top");
 
     // 1. Trigger a scheduled run that returns [SILENT]
     let pool = SqlitePool::connect_with(
@@ -667,5 +669,73 @@ async fn a_due_command_probe_waits_for_its_slot_and_obeys_live_revocation() -> R
         .await
         .is_err()
     );
+    back.stop().await
+}
+
+#[tokio::test]
+async fn delete_responsibility_cleans_up_runs_memories_and_archives_isolated_chat() -> Result<()> {
+    let provider = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(_): Json<Value>| async { chat_sse(Answer::Text("Checked once.")) }),
+    ))
+    .await?;
+
+    let temp = tempfile::tempdir()?;
+    let back = Backend::start(&temp.path().join("data"), &temp.path().join("excluded")).await?;
+    back.add_model(&provider.url, "fixture", "chat_completions")
+        .await?;
+
+    let created = back
+        .post(
+            "/responsibilities",
+            json!({
+                "request_id": "del-work-1",
+                "project_id": null,
+                "plan": {
+                    "title": "Temporary Patrol",
+                    "objective": "Check temporary source.",
+                    "deliverable": "Summarize findings.",
+                    "trigger": {"kind": "manual"}
+                }
+            }),
+        )
+        .await?;
+    let work_id = id(&created).to_owned();
+    let chat_id = created["chat_id"].as_str().unwrap().to_owned();
+    assert_ne!(chat_id, "top");
+
+    // Add a scoped work note and trigger one run so dependent tables are populated.
+    back.post(
+        &format!("/responsibilities/{work_id}/notes"),
+        json!({"request_id": "del-note-1", "text": "Only inspect page one."}),
+    )
+    .await?;
+    let run = back
+        .post(
+            &format!("/responsibilities/{work_id}/runs"),
+            json!({"request_id": "del-run-1"}),
+        )
+        .await?;
+    let run_id = run["run_id"].as_str().unwrap();
+    back.poll(&format!("/runs/{run_id}"), |r| r["state"] == "succeeded")
+        .await?;
+
+    assert_eq!(array(&back.get("/responsibilities").await?["items"]).len(), 1);
+    assert_eq!(array(&back.get("/work-memories").await?["items"]).len(), 1);
+
+    // Delete the responsibility via DELETE /api/v1/responsibilities/{id}
+    let deleted = back
+        .delete(&format!("/responsibilities/{work_id}"))
+        .await?;
+    assert_eq!(deleted["ok"], true);
+
+    assert!(array(&back.get("/responsibilities").await?["items"]).is_empty());
+    assert!(array(&back.get("/work-memories").await?["items"]).is_empty());
+    let archived_chat = back.get(&format!("/chats/{chat_id}")).await?;
+    assert_eq!(archived_chat["archived"], true);
+
+    // Deleting a second time returns 404 not_found.
+    assert!(back.delete(&format!("/responsibilities/{work_id}")).await.is_err());
+
     back.stop().await
 }

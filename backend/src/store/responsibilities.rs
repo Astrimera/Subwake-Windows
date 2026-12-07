@@ -611,10 +611,21 @@ impl Store {
         let settings = input.plan.settings(ChatSettings::default());
         requests::validate_chat_settings(&mut tx, &settings).await?;
 
-        // Responsibilities alert the Global Coordinator (`top`) directly—no separate chat created!
+        // Each responsibility executes inside its own isolated background chat
+        // (`kind = 'responsibility'`) so patrol prompts, DOM snapshots, and tool logs
+        // never pollute `top`. Non-silent conclusions are bridged back to `top` as a
+        // concise notification card upon completion.
         let _top = require_chat(&mut tx, "top").await?;
         let key = id();
         let ts = now();
+        let resp_chat = insert_responsibility_chat(
+            &mut tx,
+            input.project_id.as_deref(),
+            &input.plan.title,
+            &settings,
+            ts,
+        )
+        .await?;
         let webhook_blob = if matches!(input.plan.trigger, WorkTrigger::Webhook { .. }) {
             let secret = format!("{}{}", id(), id());
             Some(protect_optional_secret(&secret)?)
@@ -624,10 +635,11 @@ impl Store {
         let result = sqlx::query_as(
             "INSERT INTO responsibilities
              (id,project_id,chat_id,create_key,create_hash,plan,next_at,webhook_secret_blob,created_at,updated_at)
-             VALUES(?,?,'top',?,?,?,?,?,?,?) RETURNING *",
+             VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING *",
         )
         .bind(&key)
         .bind(input.project_id)
+        .bind(&resp_chat.id)
         .bind(input.request_id)
         .bind(hash)
         .bind(serde_json::to_string(&input.plan)?)
@@ -717,7 +729,7 @@ impl Store {
                     .await?;
             }
         }
-        let result = sqlx::query_as(
+        let result: Responsibility = sqlx::query_as(
             "UPDATE responsibilities
              SET plan=?,paused=?,revision=revision+1,next_at=?,github_head=?,probe_fingerprint=?,
                  limited_until=?,webhook_secret_blob=?,last_error=?,updated_at=?
@@ -735,9 +747,89 @@ impl Store {
         .bind(key)
         .fetch_one(&mut *tx)
         .await?;
+        if result.chat_id != "top" && plan.title != old.plan.title {
+            let _ = sqlx::query("UPDATE chats SET title=?, updated_at=? WHERE id=? AND is_responsibility=1")
+                .bind(&plan.title)
+                .bind(ts)
+                .bind(&result.chat_id)
+                .execute(&mut *tx)
+                .await;
+        }
         emit(&mut tx, "responsibility.changed", json!({"id":key})).await?;
         self.commit(tx).await?;
         Ok(result)
+    }
+
+    pub async fn delete_responsibility(&self, key: &str) -> Result<()> {
+        let mut tx = self.write().await?;
+        let old = require(&mut tx, key).await?;
+        let ts = now();
+
+        // Cancel any queued or in-flight runs tied to this responsibility.
+        sqlx::query(
+            "UPDATE runs
+             SET state='cancelled', cancel_requested=1, updated_at=?
+             WHERE state='queued'
+               AND id IN (SELECT run_id FROM responsibility_runs WHERE responsibility_id=? AND run_id IS NOT NULL)",
+        )
+        .bind(ts)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "UPDATE runs
+             SET cancel_requested=1, updated_at=?
+             WHERE state NOT IN ('succeeded','failed','cancelled')
+               AND id IN (SELECT run_id FROM responsibility_runs WHERE responsibility_id=? AND run_id IS NOT NULL)",
+        )
+        .bind(ts)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+
+        // Clean up dependent rows explicitly so foreign keys stay valid cleanly.
+        for sql in [
+            "DELETE FROM responsibility_run_context WHERE responsibility_id=?",
+            "DELETE FROM responsibility_probe_slots WHERE responsibility_id=?",
+            "DELETE FROM responsibility_webhook_receipts WHERE responsibility_id=?",
+            "DELETE FROM responsibility_followups WHERE responsibility_id=?",
+            "DELETE FROM agent_notices WHERE responsibility_id=?",
+            "DELETE FROM work_memories WHERE responsibility_id=?",
+            "DELETE FROM responsibility_runs WHERE responsibility_id=?",
+        ] {
+            sqlx::query(sql).bind(key).execute(&mut *tx).await?;
+        }
+        sqlx::query("DELETE FROM responsibilities WHERE id=?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+
+        // Archive the dedicated isolated responsibility chat (never `top`) so
+        // historical messages remain auditable while staying out of active views.
+        if old.chat_id != "top" {
+            sqlx::query(
+                "UPDATE chats SET archived=1, updated_at=? WHERE id=? AND is_responsibility=1",
+            )
+            .bind(ts)
+            .bind(&old.chat_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        emit(
+            &mut tx,
+            "responsibility.changed",
+            json!({"id": key, "deleted": true}),
+        )
+        .await?;
+        emit(
+            &mut tx,
+            "work.memory_changed",
+            json!({"responsibility_id": key}),
+        )
+        .await?;
+        self.commit(tx).await?;
+        Ok(())
     }
 
     pub async fn rotate_responsibility_webhook_secret(&self, key: &str) -> Result<String> {
@@ -1833,7 +1925,7 @@ async fn enqueue_responsibility_input(
         )));
     }
     let mut savepoint = db.begin().await?;
-    let chat = require_chat(&mut savepoint, "top").await?;
+    let chat = ensure_responsibility_chat(&mut savepoint, item, ts).await?;
 
     let cause_json = json!({
         "trigger_rule": "responsibility",
@@ -1913,6 +2005,70 @@ async fn enqueue_responsibility_input(
         .ok_or_else(|| Fault::internal("missing responsibility receipt"))
 }
 
+async fn insert_responsibility_chat(
+    db: &mut SqliteConnection,
+    project_id: Option<&str>,
+    title: &str,
+    settings: &ChatSettings,
+    ts: i64,
+) -> Result<crate::types::Chat> {
+    let chat_id = id();
+    sqlx::query(
+        "INSERT INTO chats(id,kind,title,project_id,parent_id,depth,settings,created_at,updated_at,mode,is_responsibility)
+         VALUES(?,'standalone',?,?,'top',1,?,?,?,'workspace',1)",
+    )
+    .bind(&chat_id)
+    .bind(title)
+    .bind(project_id)
+    .bind(serde_json::to_string(settings)?)
+    .bind(ts)
+    .bind(ts)
+    .execute(&mut *db)
+    .await?;
+    super::events::event(db, "chat.created", Some(&chat_id), None, None, json!({})).await?;
+    require_chat(db, &chat_id).await
+}
+
+async fn ensure_responsibility_chat(
+    db: &mut SqliteConnection,
+    item: &Responsibility,
+    ts: i64,
+) -> Result<crate::types::Chat> {
+    let settings = item.plan.settings(ChatSettings::default());
+    if item.chat_id != "top"
+        && let Ok(existing) = require_chat(db, &item.chat_id).await
+    {
+        if existing.is_responsibility {
+            return Ok(existing);
+        }
+        if existing.kind == "standalone" {
+            sqlx::query(
+                "UPDATE chats SET is_responsibility=1, parent_id='top', depth=1, updated_at=? WHERE id=?",
+            )
+            .bind(ts)
+            .bind(&existing.id)
+            .execute(&mut *db)
+            .await?;
+            return require_chat(db, &existing.id).await;
+        }
+    }
+    let chat = insert_responsibility_chat(
+        db,
+        item.project_id.as_deref(),
+        &item.plan.title,
+        &settings,
+        ts,
+    )
+    .await?;
+    sqlx::query("UPDATE responsibilities SET chat_id=?, updated_at=? WHERE id=?")
+        .bind(&chat.id)
+        .bind(ts)
+        .bind(&item.id)
+        .execute(&mut *db)
+        .await?;
+    Ok(chat)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1972,7 +2128,8 @@ mod tests {
                 },
             })
             .await?;
-        assert_eq!(work.chat_id, "top");
+        assert_ne!(work.chat_id, "top");
+        assert!(store.chat(&work.chat_id).await?.is_responsibility);
         let mut ts = now();
         let initial = "a".repeat(40);
         let updated = "b".repeat(40);

@@ -27,7 +27,7 @@ use super::tools::{
     execute_codex_update_plan, execute_view_image,
     supports_parallel_tool_calls,
 };
-use super::truncate::TruncationPolicy;
+use super::truncate::{TruncationPolicy, formatted_truncate_text};
 use crate::engine::Service;
 use crate::error::{Fault, Result};
 use crate::extensions::hooks::HookEvent;
@@ -700,9 +700,11 @@ impl Service {
                     .filter_map(|(name,_)| prep.cfg.mcp_binding(name)).collect();
                 ToolAccess::Mcp(json!({"server_id": selected.map(server_id), "server_ids": servers, "bindings":bindings}))
             }
-            "exec_command" | "write_stdin" | "view_image" | "apply_patch" | "update_plan"
-            | "request_user_input" | "spawn_agent" | "send_input" | "resume_agent" | "wait_agent"
-            | "close_agent" => ToolAccess::classify(name, &args, Value::Null),
+            "exec_command" | "write_stdin" | "view_image" | "subwake_browser" | "apply_patch"
+            | "update_plan" | "request_user_input" | "spawn_agent" | "send_input"
+            | "resume_agent" | "wait_agent" | "close_agent" => {
+                ToolAccess::classify(name, &args, Value::Null)
+            }
             other => {
                 let sess = session_arc.lock().await;
                 let Some(tool) = sess.mcp.lookup(other) else {
@@ -875,6 +877,42 @@ impl Service {
                     "path": args["path"],
                     "__codex_wire_item": wire_item,
                 });
+                Ok(CodexToolOutcome {
+                    store_value: store_val,
+                    ok: true,
+                })
+            }
+            "subwake_browser" => {
+                let res = crate::browser::execute_with_media(&self.store, run, args).await?;
+                let raw_json = serde_json::to_string(&res.value)
+                    .unwrap_or_else(|_| "{\"ok\":true}".to_owned());
+                let (compact_text, _) = formatted_truncate_text(&raw_json, prep.truncation);
+                let wire_output = if let Some(data_url) = res.screenshot_data_url
+                    && prep.selected.model.spec.image_input
+                {
+                    json!([
+                        {
+                            "type": "input_text",
+                            "text": compact_text,
+                        },
+                        {
+                            "type": "input_image",
+                            "image_url": data_url,
+                            "detail": "auto",
+                        }
+                    ])
+                } else {
+                    Value::String(compact_text)
+                };
+                let wire_item = json!({
+                    "type": "function_call_output",
+                    "call_id": call.call.id,
+                    "output": wire_output,
+                });
+                let mut store_val = res.value;
+                if let Some(obj) = store_val.as_object_mut() {
+                    obj.insert("__codex_wire_item".into(), wire_item);
+                }
                 Ok(CodexToolOutcome {
                     store_value: store_val,
                     ok: true,

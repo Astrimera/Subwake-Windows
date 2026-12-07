@@ -21,7 +21,7 @@ pub fn routes() -> Router<Arc<Service>> {
     Router::new()
         .route("/responsibilities", get(list).post(create))
         .route("/responsibilities/keep-alive", get(keep_alive))
-        .route("/responsibilities/{id}", put(update))
+        .route("/responsibilities/{id}", put(update).delete(remove))
         .route("/responsibilities/{id}/probe-decision", post(decide_probe))
         .route("/responsibilities/{id}/runs", post(run_now))
         .route("/responsibilities/{id}/trial", post(run_trial))
@@ -60,6 +60,11 @@ async fn update(
     Body(input): Body<UpdateResponsibility>,
 ) -> Result<Json<Responsibility>> {
     Ok(Json(s.store.update_responsibility(&id, input).await?))
+}
+
+async fn remove(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    s.store.delete_responsibility(&id).await?;
+    Ok(Json(json!({"ok": true})))
 }
 
 async fn keep_alive(State(s): State<Arc<Service>>) -> Result<Json<Value>> {

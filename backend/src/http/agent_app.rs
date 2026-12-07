@@ -87,9 +87,11 @@ pub(crate) fn access(args: &Value) -> ToolAccess {
 }
 
 pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value, approved: bool) -> Result<Value> {
-    if Tier::of(chat) != Tier::Coordinator && !service.store.global_permissions().await?.full_access {
+    if !matches!(Tier::of(chat), Tier::Coordinator | Tier::Responsibility)
+        && !service.store.global_permissions().await?.full_access
+    {
         return Err(Fault::invalid(
-            "application control requires the Global Coordinator",
+            "application control requires the Global Coordinator or a responsibility runner",
         ));
     }
     let args: AppRequest = serde_json::from_value(args)

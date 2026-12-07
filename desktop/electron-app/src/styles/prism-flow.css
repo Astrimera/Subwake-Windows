@@ -166,28 +166,36 @@
 
 [data-theme="prism"] .cy-sidebar,
 [data-theme="prism"] .cy-inspector,
-[data-theme="prism"] .cy-work-panel,
-[data-theme="prism"] .cy-plugin-detail {
+[data-theme="prism"] .cy-work-panel {
   background: rgba(15, 11, 35, 0.56);
   backdrop-filter: blur(22px) saturate(1.25);
 }
 
+[data-theme="prism"] .cy-plugin-detail {
+  background: rgba(15, 11, 35, 0.92);
+  backdrop-filter: blur(24px) saturate(1.25);
+}
+
 [data-theme="prism-light"] .cy-sidebar,
 [data-theme="prism-light"] .cy-inspector,
-[data-theme="prism-light"] .cy-work-panel,
-[data-theme="prism-light"] .cy-plugin-detail {
+[data-theme="prism-light"] .cy-work-panel {
   background: rgba(255, 255, 255, 0.52);
   backdrop-filter: blur(22px) saturate(1.28);
 }
 
+[data-theme="prism-light"] .cy-plugin-detail {
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(24px) saturate(1.28);
+}
+
 [data-theme="prism"] .cy-work-header,
 [data-theme="prism"] .cy-plugin-detail-head {
-  background: rgba(18, 13, 42, 0.62);
+  background: rgba(18, 13, 42, 0.92);
 }
 
 [data-theme="prism-light"] .cy-work-header,
 [data-theme="prism-light"] .cy-plugin-detail-head {
-  background: rgba(255, 255, 255, 0.66);
+  background: rgba(255, 255, 255, 0.96);
 }
 
 [data-theme="prism"] .cy-titlebar {
@@ -213,15 +221,13 @@
 /* Pure Dynamic Light mode: slightly crisper frosted glass so ambient glow halos stay subtle */
 [data-prism-effect="glow"][data-theme="prism"] .cy-sidebar,
 [data-prism-effect="glow"][data-theme="prism"] .cy-inspector,
-[data-prism-effect="glow"][data-theme="prism"] .cy-work-panel,
-[data-prism-effect="glow"][data-theme="prism"] .cy-plugin-detail {
+[data-prism-effect="glow"][data-theme="prism"] .cy-work-panel {
   background: rgba(13, 10, 30, 0.72);
 }
 
 [data-prism-effect="glow"][data-theme="prism-light"] .cy-sidebar,
 [data-prism-effect="glow"][data-theme="prism-light"] .cy-inspector,
-[data-prism-effect="glow"][data-theme="prism-light"] .cy-work-panel,
-[data-prism-effect="glow"][data-theme="prism-light"] .cy-plugin-detail {
+[data-prism-effect="glow"][data-theme="prism-light"] .cy-work-panel {
   background: rgba(255, 255, 255, 0.7);
 }
 

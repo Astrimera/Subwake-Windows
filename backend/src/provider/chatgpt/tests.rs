@@ -82,3 +82,56 @@ async fn in_flight_refresh_cannot_restore_or_replace_an_explicit_account() -> an
     server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn chatgpt_failover_never_downgrades_paid_to_free_and_upgrades_free_to_paid()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let store = Store::open(temp.path().to_path_buf()).await?;
+    let mk_tokens = |id: &str, plan: &str| StoredTokens {
+        account_id: id.into(),
+        access_token: format!("access-{id}"),
+        refresh_token: format!("refresh-{id}"),
+        expires_at: now() / 1000 + 3600,
+        email: Some(format!("{id}@example.test")),
+        plan_type: Some(plan.into()),
+        user_id: Some(format!("user-{id}")),
+        id_token: None,
+        client_id: "local-test".into(),
+        issuer: DEFAULT_ISSUER.into(),
+    };
+
+    let free_acct = store
+        .save_chatgpt_tokens(mk_tokens("acct-free", "free"), "oauth")
+        .await?;
+    let pro_acct = store
+        .save_chatgpt_tokens(mk_tokens("acct-pro", "pro"), "oauth")
+        .await?;
+
+    // Active account is Pro; failover must NOT downgrade Pro -> Free.
+    let downgrade = store.try_failover_chatgpt_account(&pro_acct.id).await?;
+    assert!(
+        downgrade.is_none(),
+        "failover should refuse downgrading a paid account to a free account"
+    );
+
+    // If the Free account hits an unsupported model error, paid recovery must upgrade to Pro.
+    let upgraded = store
+        .try_failover_to_paid_chatgpt_account(&free_acct.id)
+        .await?;
+    assert_eq!(
+        upgraded.as_ref().map(|a| a.id.as_str()),
+        Some(pro_acct.id.as_str())
+    );
+
+    // With a second paid account (Plus), Pro can fail over to Plus (never Free).
+    let plus_acct = store
+        .save_chatgpt_tokens(mk_tokens("acct-plus", "plus"), "oauth")
+        .await?;
+    let switched = store.try_failover_chatgpt_account(&pro_acct.id).await?;
+    assert_eq!(
+        switched.as_ref().map(|a| a.id.as_str()),
+        Some(plus_acct.id.as_str())
+    );
+    Ok(())
+}
