@@ -1,222 +1,159 @@
-import React, { useEffect, useRef } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
-import { cn } from "../lib/format";
-import {
-  SPATIAL_PERSPECTIVE_PX,
-  type SpatialCameraController,
-  type SpatialCameraPreset,
-  type SpatialLivePose,
-} from "../lib/ui3dTilt";
-import { SpatialWebGLRenderer } from "../lib/spatialWebGL";
-import {
-  collectSpatialUiMeshes,
-  readSpatialThemePalette,
-} from "../lib/spatialMeshCollector";
-import { IconBox3d, IconMinus, IconPlus } from "./Icons";
+import type { AppPageId } from "../types/protocol";
+import { focalLength, STATIONS, WALLS, type RoomSize, type RoomWall } from "../lib/roomGeometry";
+import { RoomArchitecture } from "./room/RoomArchitecture";
+import { StudioContext } from "./room/RoomStation";
+import { useRoomCamera } from "./room/useRoomCamera";
+import { IconSidebarLeft, IconArrowLeft, IconBox3d } from "./Icons";
 
-export interface SpatialRoomStageProps {
-  phase: "idle" | "entering" | "leaving";
-  cameraController: SpatialCameraController | null;
-  viewportRef: React.RefObject<HTMLDivElement | null>;
-  activePreset: SpatialCameraPreset | null;
-  onSelectPreset: (preset: SpatialCameraPreset) => void;
-  onZoomDelta: (deltaZ: number) => void;
+interface Props {
+  enabled: boolean;
+  focus: AppPageId | null;
+  settled: AppPageId | null;
+  onSettle: (page: AppPageId | null) => void;
+  onSelect: (page: AppPageId) => void;
+  onOverview: () => void;
+  navOpen: boolean;
+  onToggleNav: () => void;
+  children: React.ReactNode;
 }
 
-/**
- * Hosts the live WebGL2 3D Volumetric UI Mesh Canvas synchronized pixel-for-pixel
- * with `.cy-workspace-shell`, plus the sleek 2D bottom Spatial Camera HUD bar.
- */
-export function SpatialRoomStage({
-  phase,
-  cameraController,
-  viewportRef,
-  activePreset,
-  onSelectPreset,
-  onZoomDelta,
-}: SpatialRoomStageProps) {
+export function SpatialRoomStage({ enabled, focus, settled, onSettle, onSelect, onOverview, navOpen, onToggleNav, children }: Props) {
   const { t } = useI18n();
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lens = useRef<HTMLDivElement>(null);
+  const world = useRef<HTMLDivElement>(null);
+  const [size, setSize] = useState<RoomSize>({ width: 0, height: 0 });
+  const [wall, setWall] = useState<RoomWall>("conversation");
+  const gesture = useRef<{ id: number; x: number; y: number; moved: boolean } | null>(null);
+  const ignoreClick = useRef(false);
+  const returnTarget = useRef<AppPageId | null>(null);
+
+  useLayoutEffect(() => {
+    const node = lens.current;
+    if (!enabled || !node) return;
+    const measure = () => {
+      const width = node.clientWidth, height = node.clientHeight;
+      setSize(old => old.width === width && old.height === height ? old : { width, height });
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [enabled]);
 
   useEffect(() => {
-    const canvas = canvasRef.current;
-    const viewport = viewportRef.current;
-    if (!canvas || !viewport) return;
-
-    const renderer = SpatialWebGLRenderer.create(canvas);
-    if (!renderer) return;
-
-    document.documentElement.setAttribute("data-ui-3d-webgl", "1");
-
-    let rafId = 0;
-    let disposed = false;
-    let latestPose: SpatialLivePose = cameraController?.getCurrentPose() ?? {
-      yawDeg: -14,
-      pitchDeg: -6.5,
-      camZ: -165,
-      panX: 0,
-      panY: 0,
-      depthScale: 1,
-      opacity: 1,
+    if (!enabled || !navOpen) return;
+    const dismiss = (e: PointerEvent) => {
+      if (!(e.target instanceof Element) || !e.target.closest(".cy-navrail, .cy-room-nav-toggle")) onToggleNav();
     };
-
-    const renderNow = () => {
-      rafId = 0;
-      if (disposed) return;
-      const shell = viewport.querySelector<HTMLElement>(".cy-workspace-shell");
-      const cssW = viewport.clientWidth;
-      const cssH = viewport.clientHeight;
-      if (!shell || cssW < 20 || cssH < 20) return;
-
-      const palette = readSpatialThemePalette();
-      const meshes = collectSpatialUiMeshes(shell, palette, latestPose.depthScale);
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
-
-      renderer.render(
-        cssW,
-        cssH,
-        dpr,
-        {
-          perspective: SPATIAL_PERSPECTIVE_PX,
-          yawDeg: latestPose.yawDeg,
-          pitchDeg: latestPose.pitchDeg,
-          camZ: latestPose.camZ,
-          panX: latestPose.panX,
-          panY: latestPose.panY,
-          opacity: latestPose.opacity,
-        },
-        palette,
-        meshes
-      );
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") { e.preventDefault(); onToggleNav(); }
     };
-
-    const scheduleRender = () => {
-      if (!rafId && !disposed) {
-        rafId = window.requestAnimationFrame(renderNow);
-      }
-    };
-
-    // Subscribe to live 60fps camera & enter/leave animation frames
-    const unsubCam = cameraController?.subscribe((pose) => {
-      latestPose = pose;
-      scheduleRender();
-    });
-
-    // Redraw whenever content scrolls, resizes, focuses, hovers, or switches theme/accent/page
-    const onScrollOrUi = () => scheduleRender();
-    viewport.addEventListener("scroll", onScrollOrUi, true);
-    viewport.addEventListener("pointerover", onScrollOrUi, true);
-    viewport.addEventListener("pointerout", onScrollOrUi, true);
-    viewport.addEventListener("focusin", onScrollOrUi, true);
-    viewport.addEventListener("focusout", onScrollOrUi, true);
-    viewport.addEventListener("input", onScrollOrUi, true);
-    viewport.addEventListener("click", onScrollOrUi, true);
-    window.addEventListener("resize", onScrollOrUi);
-
-    const ro = new ResizeObserver(() => scheduleRender());
-    ro.observe(viewport);
-
-    const mo = new MutationObserver(() => scheduleRender());
-    mo.observe(viewport, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["class", "style", "open", "aria-checked"],
-    });
-    const rootMo = new MutationObserver(() => scheduleRender());
-    rootMo.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme", "data-accent-custom", "style"],
-    });
-
-    scheduleRender();
-
+    document.addEventListener("pointerdown", dismiss, true);
+    document.addEventListener("keydown", escape);
     return () => {
-      disposed = true;
-      unsubCam?.();
-      viewport.removeEventListener("scroll", onScrollOrUi, true);
-      viewport.removeEventListener("pointerover", onScrollOrUi, true);
-      viewport.removeEventListener("pointerout", onScrollOrUi, true);
-      viewport.removeEventListener("focusin", onScrollOrUi, true);
-      viewport.removeEventListener("focusout", onScrollOrUi, true);
-      viewport.removeEventListener("input", onScrollOrUi, true);
-      viewport.removeEventListener("click", onScrollOrUi, true);
-      window.removeEventListener("resize", onScrollOrUi);
-      ro.disconnect();
-      mo.disconnect();
-      rootMo.disconnect();
-      if (rafId) window.cancelAnimationFrame(rafId);
-      renderer.dispose();
-      document.documentElement.removeAttribute("data-ui-3d-webgl");
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("keydown", escape);
     };
-  }, [cameraController, viewportRef]);
+  }, [enabled, navOpen, onToggleNav]);
 
-  const presets: { id: SpatialCameraPreset; label: string }[] = [
-    { id: "spatial", label: t("settings.roomViewSpatial") },
-    { id: "front", label: t("settings.roomViewFront") },
-    { id: "left", label: t("settings.roomViewLeft") },
-    { id: "right", label: t("settings.roomViewRight") },
-    { id: "overview", label: t("settings.roomViewOverview") },
-  ];
+  const camera = useRoomCamera(world, size, enabled, focus, onSettle, setWall);
+  const studio = useMemo(() => enabled && size.width && size.height
+    ? { size, wall, page: focus, settled, select: onSelect } : null,
+    [enabled, size, wall, focus, settled, onSelect]);
+  const chooseWall = (next: RoomWall) => {
+    camera.turnToWall(next);
+    if (focus) {
+      returnTarget.current = STATIONS[focus].wall === next ? focus : null;
+      onOverview();
+    }
+  };
+  useLayoutEffect(() => {
+    if (!focus && returnTarget.current) {
+      if (enabled && document.activeElement === document.body) {
+        world.current?.querySelector<HTMLElement>('[data-room-target="' + returnTarget.current + '"]')?.focus({ preventScroll: true });
+      }
+      returnTarget.current = null;
+    }
+  }, [enabled, focus]);
+  const dragEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (gesture.current?.id !== e.pointerId) return;
+    gesture.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+    delete e.currentTarget.dataset.dragging;
+  }, []);
+  const previousSettled = useRef<AppPageId | null>(null);
+  useLayoutEffect(() => {
+    if (enabled && settled && settled === focus && previousSettled.current !== settled) {
+      world.current?.querySelector<HTMLElement>('[data-room-screen="' + settled + '"]')?.focus({ preventScroll: true });
+    }
+    previousSettled.current = settled;
+  }, [enabled, settled, focus]);
 
-  return (
-    <>
-      <canvas
-        ref={canvasRef}
-        className="cy-webgl-stage"
-        data-phase={phase}
-        aria-hidden="true"
-      />
-
-      {phase !== "leaving" ? (
-        <div
-          className="cy-spatial-hud"
-          role="toolbar"
-          aria-label={t("settings.roomCameraBar")}
-        >
-          <span className="cy-spatial-hud-badge">
-            <IconBox3d size={12} />
-            <span>3D</span>
-          </span>
-          <div className="cy-spatial-hud-presets">
-            {presets.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                className={cn(
-                  "cy-spatial-hud-btn",
-                  activePreset === p.id && "is-active"
-                )}
-                onClick={() => onSelectPreset(p.id)}
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
-          <span className="cy-spatial-hud-sep" aria-hidden="true" />
-          <div className="cy-spatial-hud-zoom">
-            <button
-              type="button"
-              className="cy-spatial-hud-icon-btn"
-              onClick={() => onZoomDelta(-55)}
-              title={t("settings.roomZoomOut")}
-              aria-label={t("settings.roomZoomOut")}
-            >
-              <IconMinus size={12} />
-            </button>
-            <button
-              type="button"
-              className="cy-spatial-hud-icon-btn"
-              onClick={() => onZoomDelta(55)}
-              title={t("settings.roomZoomIn")}
-              aria-label={t("settings.roomZoomIn")}
-            >
-              <IconPlus size={12} />
-            </button>
-          </div>
-          <span className="cy-spatial-hud-hint">{t("settings.roomDragHint")}</span>
+  return <StudioContext.Provider value={studio}>
+    <div className="cy-room-bay" data-studio={enabled || undefined} data-focus={enabled && focus || undefined}
+      onKeyDown={e => {
+        if (!enabled || e.defaultPrevented || e.nativeEvent.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+        const el = e.target as HTMLElement;
+        if (el.closest("input,textarea,select,[contenteditable=true],[role=dialog],[role=menu],[role=listbox]")) return;
+        if (navOpen) return;
+        if (e.key === "Escape" && focus &&
+            !document.querySelector('[aria-modal=true],.cy-popover-menu,.cy-select-menu,.cy-ctx-menu,.cy-tb-popover,.cy-target-popover')) {
+          e.preventDefault(); chooseWall(STATIONS[focus].wall); return;
+        }
+        if (!focus && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+          e.preventDefault();
+          const next = WALLS[(WALLS.indexOf(wall) + (e.key === "ArrowRight" ? 1 : 3)) % WALLS.length];
+          chooseWall(next);
+          e.currentTarget.querySelector<HTMLElement>('[data-wall-link="' + next + '"]')?.focus({ preventScroll: true });
+        }
+      }}>
+      <div className="cy-room-lens" ref={lens}
+        style={enabled && size.width ? { perspective: focalLength(size) } : undefined}
+        onPointerDownCapture={e => {
+          ignoreClick.current = false;
+          if (!enabled || focus || !e.isPrimary || e.button !== 0) return;
+          gesture.current = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+        }}
+        onPointerMoveCapture={e => {
+          const g = gesture.current;
+          if (!g || g.id !== e.pointerId || focus || !enabled) return;
+          if (e.buttons === 0) { dragEnd(e); return; }
+          const dx = e.clientX - g.x, dy = e.clientY - g.y;
+          if (!g.moved && Math.hypot(dx, dy) < 5) return;
+          if (!g.moved) {
+            g.moved = true;
+            ignoreClick.current = true;
+            e.currentTarget.setPointerCapture(e.pointerId);
+            e.currentTarget.dataset.dragging = "true";
+          }
+          g.x = e.clientX; g.y = e.clientY;
+          camera.drag(dx, dy);
+          e.preventDefault();
+        }}
+        onPointerUpCapture={dragEnd} onPointerCancelCapture={dragEnd} onLostPointerCapture={dragEnd}
+        onClickCapture={e => {
+          if (ignoreClick.current) { ignoreClick.current = false; e.preventDefault(); e.stopPropagation(); }
+        }}>
+        <div className="cy-room-world" ref={world}>
+          {enabled && <RoomArchitecture />}
+          {children}
         </div>
-      ) : null}
-    </>
-  );
+      </div>
+      {enabled && <nav className="cy-room-controls" aria-label={t("settings.roomCameraBar")}>
+        <button type="button" className="cy-room-nav-toggle" aria-label={t("room.navigation")}
+          title={t("room.navigation")} aria-expanded={navOpen} onClick={onToggleNav}><IconSidebarLeft size={17} /></button>
+        {focus ? <button className="cy-room-back" type="button" onClick={() => chooseWall(STATIONS[focus].wall)}>
+          <IconArrowLeft size={16} />{t("room.overview")}
+        </button> : <span className="cy-room-compass" title={t("room.dragHint")}><IconBox3d size={16} /></span>}
+        <div className="cy-room-directions">
+          {WALLS.map(id => <button key={id} type="button" data-wall-link={id}
+            className={wall === id ? "is-current" : undefined} aria-pressed={wall === id}
+            onClick={() => chooseWall(id)}>{t("room." + id)}</button>)}
+        </div>
+      </nav>}
+    </div>
+  </StudioContext.Provider>;
 }
+

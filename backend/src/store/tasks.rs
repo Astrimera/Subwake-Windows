@@ -159,6 +159,11 @@ pub struct TaskSpec {
     pub depends_on: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<String>,
+    /// Shorthand CLI selector (e.g. `"claude"`, `"codex"`, `"gemini"`, `"opencode"`,
+    /// `"aider"`, `"qwen"`, `"kilo"`, `"cline"`, `"copilot"`, `"amp"`, `"droid"`, `"vibe"`,
+    /// `"goose"`, `"kimi"`, or a registered worker's name/ID). Resolved into `acp_worker_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_worker_id: Option<String>,
     /// Lightweight conversational follow-up (auto-settles on turn end with visible replies,
@@ -253,6 +258,29 @@ impl Store {
         actor: Option<&Run>,
         mut spec: TaskSpec,
     ) -> Result<Task> {
+        // Resolve shorthand `cli` (e.g. "claude", "gemini", "opencode", "aider") or non-UUID
+        // worker reference before acquiring the SQLite write lock (may auto-register detected CLI).
+        let requested_cli = spec
+            .cli
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if spec.acp_worker_id.is_none()
+            && let Some(cli_ref) = requested_cli.as_deref()
+        {
+            let worker = self.resolve_cli_worker_ref(cli_ref).await?;
+            spec.acp_worker_id = Some(worker.id);
+        } else if let Some(raw_ref) = spec
+            .acp_worker_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        {
+            let worker = self.resolve_cli_worker_ref(&raw_ref).await?;
+            spec.acp_worker_id = Some(worker.id);
+        }
         let mut tx = self.write().await?;
         let full_access = super::permissions::full_access(&mut tx).await?;
         validate(&spec, full_access)?;
@@ -349,6 +377,7 @@ impl Store {
             }
         }
         let routes_to_manager = project.is_some()
+            && spec.acp_worker_id.is_none()
             && if full_access {
                 requested.is_none()
                     && (spec.target_tier == Some(DelegationTarget::Manager)
@@ -808,6 +837,10 @@ fn apply_worker_runtime_mode(
     let is_browser_research = spec.task_kind == Some(TaskKind::BrowserResearch);
     let is_coordinator_non_project =
         (parent.kind == "top" || parent.is_responsibility) && project.is_none();
+    if let Some(worker_id) = &spec.acp_worker_id {
+        settings.acp_worker_id = Some(worker_id.clone());
+        settings.agent_mode = Some("subwake".into());
+    }
     if settings.agent_mode.is_none()
         && (is_browser_research || is_coordinator_non_project || needs_native_tools)
     {
@@ -930,6 +963,7 @@ mod worker_mode_tests {
             artifacts: vec![],
             depends_on: vec![],
             isolation: None,
+            cli: None,
             acp_worker_id: None,
             lightweight: false,
         }

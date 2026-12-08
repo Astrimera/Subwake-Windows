@@ -24,6 +24,12 @@ import {
 } from "../lib/intensity";
 import { loadChatExport } from "../lib/v1Client";
 import { readWorkProposal, type WorkProposal } from "../lib/responsibilities";
+import { normalizePresentedPathKey, readPresentedChatFiles } from "../lib/chatFiles";
+import {
+  applyDroppedFilesToDraft,
+  isExternalFileDrag,
+  resolveDroppedFiles,
+} from "../lib/droppedFiles";
 import {
   buildV1ConversationMessages,
   canSteerV1Run,
@@ -345,7 +351,7 @@ export function ChatWorkspace({
   onOpenSummary,
   onOpenModels,
   onOpenSvg,
-  onOpenArtifactPreview: _onOpenArtifactPreview,
+  onOpenArtifactPreview,
   onRetryMessage,
   hasOlderMessages,
   loadingOlderMessages,
@@ -413,6 +419,10 @@ export function ChatWorkspace({
   const [resolvingRecoveryIds, setResolvingRecoveryIds] = useState<Record<string, boolean>>({});
   const [cancellingRun, setCancellingRun] = useState(false);
   const [localError, setLocalError] = useState("");
+  const [paneDragging, setPaneDragging] = useState(false);
+  const [dropNotice, setDropNotice] = useState("");
+  const paneDragDepthRef = useRef(0);
+  const dropNoticeTimerRef = useRef<number | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [hasNewBelow, setHasNewBelow] = useState(false);
@@ -1458,13 +1468,93 @@ export function ChatWorkspace({
   const effectiveStatusTone =
     waitingForReports && workspaceActivity.runningCount > 0 ? "active" : headerTone;
 
+  const flashDropNotice = useCallback((message: string) => {
+    if (!message) return;
+    setDropNotice(message);
+    if (dropNoticeTimerRef.current !== null) {
+      window.clearTimeout(dropNoticeTimerRef.current);
+    }
+    dropNoticeTimerRef.current = window.setTimeout(() => {
+      setDropNotice("");
+      dropNoticeTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  useEffect(() => {
+    const resetPaneDrag = () => {
+      paneDragDepthRef.current = 0;
+      setPaneDragging(false);
+    };
+    window.addEventListener("drop", resetPaneDrag, true);
+    window.addEventListener("dragend", resetPaneDrag, true);
+    window.addEventListener("blur", resetPaneDrag);
+    return () => {
+      window.removeEventListener("drop", resetPaneDrag, true);
+      window.removeEventListener("dragend", resetPaneDrag, true);
+      window.removeEventListener("blur", resetPaneDrag);
+      if (dropNoticeTimerRef.current !== null) {
+        window.clearTimeout(dropNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handlePaneDragEnter = useCallback((event: React.DragEvent<HTMLElement>) => {
+    if (!isExternalFileDrag(event)) return;
+    event.preventDefault();
+    paneDragDepthRef.current += 1;
+    setPaneDragging(true);
+  }, []);
+
+  const handlePaneDragOver = useCallback((event: React.DragEvent<HTMLElement>) => {
+    if (!isExternalFileDrag(event)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  }, []);
+
+  const handlePaneDragLeave = useCallback((event: React.DragEvent<HTMLElement>) => {
+    if (!isExternalFileDrag(event)) return;
+    event.preventDefault();
+    paneDragDepthRef.current = Math.max(0, paneDragDepthRef.current - 1);
+    if (paneDragDepthRef.current === 0) {
+      setPaneDragging(false);
+    }
+  }, []);
+
+  const handlePaneDrop = useCallback(
+    (event: React.DragEvent<HTMLElement>) => {
+      if (!isExternalFileDrag(event)) return;
+      event.preventDefault();
+      paneDragDepthRef.current = 0;
+      setPaneDragging(false);
+      const files = Array.from(event.dataTransfer?.files || []);
+      if (files.length === 0) return;
+
+      void resolveDroppedFiles(files)
+        .then((outcome) => {
+          const applied = applyDroppedFilesToDraft(draftKey, outcome);
+          if (applied.notice) {
+            flashDropNotice(applied.notice);
+          }
+        })
+        .catch(() => {
+          setLocalError("读取拖入的文件失败，请重试或点击输入框 + 号选择");
+        });
+    },
+    [draftKey, flashDropNotice]
+  );
+
   return (
     <main
       className={cn(
         "cy-chat-workspace",
         "cy-chat-bubbles",
+        paneDragging && "is-file-dragging",
         workConversation && "cy-coordinator-conversation"
       )}
+      onDragEnter={handlePaneDragEnter}
+      onDragOver={handlePaneDragOver}
+      onDragLeave={handlePaneDragLeave}
+      onDrop={handlePaneDrop}
     >
       <header className="cy-chat-header">
         <div className="cy-chat-header-left">
@@ -1840,6 +1930,21 @@ export function ChatWorkspace({
               ) : null}
               {(() => {
                 let lastDividerTimestamp: number | null = null;
+                const presentedPathsByRun = new Map<string, Set<string>>();
+                for (const blk of displayedBlocks) {
+                  if (blk.kind !== "message" || blk.message.tool_name !== "present_files") continue;
+                  const payload = readPresentedChatFiles(blk.message.tool_output);
+                  if (!payload) continue;
+                  const runKey = blk.message.run_id || "__global__";
+                  let set = presentedPathsByRun.get(runKey);
+                  if (!set) {
+                    set = new Set<string>();
+                    presentedPathsByRun.set(runKey, set);
+                  }
+                  for (const item of payload.items) {
+                    set.add(normalizePresentedPathKey(item.path));
+                  }
+                }
                 return displayedBlocks.map((block) => {
                   const blockTimestamp =
                     block.kind === "process"
@@ -1906,6 +2011,13 @@ export function ChatWorkspace({
                             searchActive={isSearchActive}
                             onOpenSvg={onOpenSvg}
                             onOpenImageLightbox={handleOpenLightbox}
+                            onPreviewArtifact={onOpenArtifactPreview}
+                            excludeAutoPaths={
+                              block.message.role === "assistant" &&
+                              block.message.tool_name !== "present_files"
+                                ? presentedPathsByRun.get(block.message.run_id || "__global__")
+                                : undefined
+                            }
                             onError={setLocalError}
                           />
                           {block.message.role === "user" && block.message.input_state ? (
@@ -2071,6 +2183,13 @@ export function ChatWorkspace({
             </section>
           ) : null}
 
+          {dropNotice ? (
+            <div className="cy-chat-drop-toast" role="status">
+              <IconCheck size={13} />
+              <span>{dropNotice}</span>
+            </div>
+          ) : null}
+
           <Composer
             mode="coordinator"
             variant="dot"
@@ -2127,6 +2246,18 @@ export function ChatWorkspace({
           />
         </div>
       </div>
+
+      {paneDragging ? (
+        <div className="cy-chat-drop-overlay" aria-hidden="true">
+          <div className="cy-chat-drop-card">
+            <span className="cy-chat-drop-icon">
+              <IconFolderOpen size={26} />
+            </span>
+            <div className="cy-chat-drop-title">松开鼠标添加附件</div>
+            <div className="cy-chat-drop-sub">支持图片、文档、压缩包、代码或文件夹</div>
+          </div>
+        </div>
+      ) : null}
 
       {lightbox ? (
         <div

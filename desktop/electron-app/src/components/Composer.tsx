@@ -1,3 +1,4 @@
+import { useRoomDisclosure } from "../lib/useRoomDisclosure";
 import React, {
   useCallback,
   useEffect,
@@ -9,6 +10,11 @@ import React, {
 } from "react";
 import { useI18n } from "../i18n";
 import { getComposerDraft } from "../lib/composerDraft";
+import {
+  applyDroppedFilesToDraft,
+  isExternalFileDrag,
+  resolveDroppedFiles,
+} from "../lib/droppedFiles";
 import {
   basename,
   cn,
@@ -26,6 +32,7 @@ import {
   pairToLegacyIntensity,
 } from "../lib/intensity";
 import { normalizeChatgptServiceTier } from "../lib/v1Adapters";
+import { workApi } from "../lib/responsibilities";
 import { CustomSelect } from "./CustomSelect";
 import { IntensitySliders } from "./IntensitySliders";
 import { PermissionMatrix } from "./PermissionMatrix";
@@ -40,6 +47,7 @@ import type {
   PermissionSelection,
   TaskIntensity,
   TaskPrecision,
+  V1AcpWorker,
   V1ChatSettings,
   V1ExtensionsCatalog,
   V1GlobalPermissionPatch,
@@ -71,6 +79,7 @@ import {
   IconSliders,
   IconSparkles,
   IconStop,
+  IconTerminal,
   IconX,
   IconZap,
 } from "./Icons";
@@ -471,11 +480,13 @@ function DraftComposer({
   const { text, attachments, mentions } = content;
   const { setText, setAttachments } = store;
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
+  const { shown: paintedMenu, closingProps } = useRoomDisclosure(openMenu);
   const isDot = variant === "dot";
   const [dotToolsOpen, setDotToolsOpen] = useState(false);
   const [targetSearch, setTargetSearch] = useState("");
   const [focused, setFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [dropHint, setDropHint] = useState("");
   const [sendLaunching, setSendLaunching] = useState(false);
 
   // @file mention autocomplete state
@@ -506,6 +517,7 @@ function DraftComposer({
   const mentionReqSeqRef = useRef(0);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const voiceHintTimerRef = useRef<number | null>(null);
+  const dropHintTimerRef = useRef<number | null>(null);
   const sendLaunchTimerRef = useRef<number | null>(null);
 
   const effectiveWorkspaceRoot = useMemo(() => {
@@ -562,12 +574,27 @@ function DraftComposer({
     }, 4200);
   }, []);
 
+  const flashDropHint = useCallback((message: string) => {
+    if (!message) return;
+    setDropHint(message);
+    if (dropHintTimerRef.current !== null) {
+      window.clearTimeout(dropHintTimerRef.current);
+    }
+    dropHintTimerRef.current = window.setTimeout(() => {
+      setDropHint("");
+      dropHintTimerRef.current = null;
+    }, 3200);
+  }, []);
+
   // Cleanup voice recognition & timers on unmount
   useEffect(() => {
     return () => {
       stopVoiceRecognition(true);
       if (voiceHintTimerRef.current !== null) {
         window.clearTimeout(voiceHintTimerRef.current);
+      }
+      if (dropHintTimerRef.current !== null) {
+        window.clearTimeout(dropHintTimerRef.current);
       }
       if (sendLaunchTimerRef.current !== null) {
         window.clearTimeout(sendLaunchTimerRef.current);
@@ -1077,6 +1104,37 @@ function DraftComposer({
   const fullAccess = globalPermissions?.full_access;
   const permissionLabel = t(globalPermissions ? "v1.permGlobal" : "chat.permissionsLabel");
 
+  const [cliWorkers, setCliWorkers] = useState<V1AcpWorker[]>([]);
+  const [detectedCliCount, setDetectedCliCount] = useState(0);
+  const loadCliWorkers = useCallback(() => {
+    if (!isV1PermMode || !hasDesktopBridge()) return;
+    void workApi
+      .acpWorkers()
+      .then((res) => {
+        setCliWorkers((res?.items || []).filter((w) => w.enabled));
+        setDetectedCliCount(
+          (res?.detected || []).filter((d) => d.available).length
+        );
+      })
+      .catch(() => {});
+  }, [isV1PermMode]);
+
+  useEffect(() => {
+    loadCliWorkers();
+  }, [loadCliWorkers, v1ChatSettings?.acp_worker_id]);
+
+  useEffect(() => {
+    if (openMenu === "agentMode") {
+      loadCliWorkers();
+    }
+  }, [loadCliWorkers, openMenu]);
+
+  const activeCliWorker = useMemo(() => {
+    const boundId = v1ChatSettings?.acp_worker_id;
+    if (!boundId) return null;
+    return cliWorkers.find((w) => w.id === boundId) || null;
+  }, [cliWorkers, v1ChatSettings?.acp_worker_id]);
+
   const emitV1Settings = useCallback(
     (updater: (current: V1ChatSettings) => V1ChatSettings) => {
       if (!v1ChatSettings || !onChangeV1Settings) return;
@@ -1089,6 +1147,8 @@ function DraftComposer({
         model_intensity: v1ChatSettings.model_intensity ?? activeModelIntensity,
         task_precision: v1ChatSettings.task_precision ?? activeTaskPrecision,
         permission_ceiling: v1ChatSettings.permission_ceiling,
+        agent_mode: v1ChatSettings.agent_mode ?? null,
+        acp_worker_id: v1ChatSettings.acp_worker_id ?? null,
         permissions: {
           write: v1ChatSettings.permissions?.write ?? "ask",
           shell: v1ChatSettings.permissions?.shell ?? "ask",
@@ -1381,9 +1441,8 @@ function DraftComposer({
   const handleDragEnter = useCallback(
     (event: React.DragEvent<HTMLDivElement>) => {
       if (disabled || isUnconfigured) return;
-      if (!event.dataTransfer?.types?.includes("Files")) return;
+      if (!isExternalFileDrag(event)) return;
       event.preventDefault();
-      event.stopPropagation();
       dragDepthRef.current += 1;
       setDragging(true);
     },
@@ -1393,17 +1452,16 @@ function DraftComposer({
   const handleDragOver = useCallback(
     (event: React.DragEvent<HTMLDivElement>) => {
       if (disabled || isUnconfigured) return;
-      if (!event.dataTransfer?.types?.includes("Files")) return;
+      if (!isExternalFileDrag(event)) return;
       event.preventDefault();
-      event.stopPropagation();
       event.dataTransfer.dropEffect = "copy";
     },
     [disabled, isUnconfigured]
   );
 
   const handleDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!isExternalFileDrag(event)) return;
     event.preventDefault();
-    event.stopPropagation();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) {
       setDragging(false);
@@ -1412,53 +1470,29 @@ function DraftComposer({
 
   const handleDrop = useCallback(
     (event: React.DragEvent<HTMLDivElement>) => {
+      if (!isExternalFileDrag(event)) return;
       event.preventDefault();
       event.stopPropagation();
       dragDepthRef.current = 0;
       setDragging(false);
-      if (disabled || isBusy || isUnconfigured) return;
+      if (disabled || isUnconfigured) return;
 
       const files = Array.from(event.dataTransfer?.files || []);
       if (files.length === 0) return;
 
-      void Promise.all(
-        files.map(async (file): Promise<ComposerAttachment | null> => {
-          const fileWithPath = file as File & { path?: string };
-          const nativePath =
-            typeof fileWithPath.path === "string" && fileWithPath.path.trim()
-              ? fileWithPath.path.trim()
-              : undefined;
-          const image = isImageFile(file);
-          if (nativePath) {
-            return {
-              id: makeRequestId(),
-              path: nativePath,
-              name: file.name,
-              size: file.size,
-              kind: image ? "image" : "file",
-            };
+      void resolveDroppedFiles(files)
+        .then((outcome) => {
+          const applied = applyDroppedFilesToDraft(draftKey, outcome);
+          if (applied.notice) {
+            flashDropHint(applied.notice);
           }
-          if (image) {
-            const dataUrl = await readFileAsDataUrl(file);
-            return {
-              id: makeRequestId(),
-              name: file.name || "image.png",
-              size: file.size,
-              kind: "image",
-              dataUrl,
-            };
-          }
-          return null;
-        })
-      )
-        .then((list) => {
-          const valid = list.filter((item): item is ComposerAttachment => item !== null);
-          appendAttachments(valid);
           textareaRef.current?.focus();
         })
-        .catch(() => {});
+        .catch(() => {
+          flashDropHint("读取拖入的文件失败，请重试或点击 + 号选择");
+        });
     },
-    [appendAttachments, disabled, isBusy, isUnconfigured]
+    [disabled, draftKey, flashDropHint, isUnconfigured]
   );
 
   const handleRemoveAttachment = useCallback((id: string) => {
@@ -1811,8 +1845,9 @@ function DraftComposer({
               </span>
             </button>
 
-            {openMenu === "target" ? (
+            {paintedMenu === "target" ? (
               <div
+                {...closingProps}
                 className="cy-target-popover"
                 role="listbox"
                 aria-label={t("chat.changeTargetProject")}
@@ -2008,6 +2043,18 @@ function DraftComposer({
           <span className="cy-composer-steer-text">
             {mode === "coordinator" ? t("v1.steerHint") : t("codex.steerHint")}
           </span>
+        </div>
+      ) : null}
+
+      {dragging ? (
+        <div className="cy-composer-drop-cue" role="status">
+          <IconPaperclip size={13} />
+          <span>松开鼠标即可添加为附件</span>
+        </div>
+      ) : dropHint ? (
+        <div className="cy-composer-drop-hint" role="status">
+          <IconCheck size={12} />
+          <span>{dropHint}</span>
         </div>
       ) : null}
 
@@ -2276,8 +2323,9 @@ function DraftComposer({
               <IconChevronDown size={12} className="cy-composer-trigger-caret" />
             </button>
 
-            {openMenu === "model" ? (
+            {paintedMenu === "model" ? (
               <div
+                {...closingProps}
                 className="cy-popover-menu cy-popover-models"
                 role="listbox"
                 aria-label={t("chat.modelDefault")}
@@ -2385,8 +2433,9 @@ function DraftComposer({
               <IconChevronDown size={12} className="cy-composer-trigger-caret" />
             </button>
 
-            {openMenu === "effort" ? (
+            {paintedMenu === "effort" ? (
               <div
+                {...closingProps}
                 className="cy-popover-menu cy-popover-compact"
                 role="listbox"
                 aria-label={t("chat.effortLabel")}
@@ -2460,8 +2509,9 @@ function DraftComposer({
                 <IconChevronDown size={12} className="cy-composer-trigger-caret" />
               </button>
 
-              {openMenu === "speed" ? (
+              {paintedMenu === "speed" ? (
                 <div
+                  {...closingProps}
                   className="cy-popover-menu cy-popover-speed"
                   role="listbox"
                   aria-label={t("chat.speedTierLabel")}
@@ -2554,8 +2604,9 @@ function DraftComposer({
                 <IconChevronDown size={12} className="cy-composer-trigger-caret" />
               </button>
 
-              {openMenu === "intensity" ? (
+              {paintedMenu === "intensity" ? (
                 <div
+                  {...closingProps}
                   className="cy-popover-menu cy-popover-intensity cy-popover-intensity-dual"
                   role="dialog"
                   aria-label={t("intensity.popoverTitle")}
@@ -2617,7 +2668,7 @@ function DraftComposer({
             </div>
           ) : null}
 
-          {/* Per-chat Agent Runtime Mode selector (Subwake vs 100% Codex Native) */}
+          {/* Per-chat Agent Runtime Mode & External CLI selector */}
           {isV1PermMode && v1ChatSettings && onChangeV1Settings ? (
             <div className="cy-popover-anchor" data-cy-popover="agentMode">
               <button
@@ -2625,30 +2676,44 @@ function DraftComposer({
                 className={cn(
                   "cy-composer-trigger",
                   openMenu === "agentMode" && "is-open",
-                  v1ChatSettings.agent_mode === "codex" && "is-accent"
+                  (Boolean(v1ChatSettings.acp_worker_id) ||
+                    v1ChatSettings.agent_mode === "codex") &&
+                    "is-accent"
                 )}
                 disabled={disabled}
                 aria-haspopup="listbox"
                 aria-expanded={openMenu === "agentMode"}
                 onClick={() => toggleMenu("agentMode")}
-                title="Agent Runtime Mode (Subwake / Codex)"
+                title={
+                  v1ChatSettings.acp_worker_id
+                    ? `外部 CLI 代理: ${activeCliWorker?.name || v1ChatSettings.acp_worker_id}`
+                    : "Agent Runtime Mode (Subwake / Codex / External CLI)"
+                }
               >
-                <IconBot size={13} />
+                {v1ChatSettings.acp_worker_id ? (
+                  <IconTerminal size={13} />
+                ) : (
+                  <IconBot size={13} />
+                )}
                 <span className="cy-composer-trigger-label">
-                  {v1ChatSettings.agent_mode === "codex"
-                    ? "Codex"
-                    : v1ChatSettings.agent_mode === "subwake"
-                      ? "Subwake"
-                      : "Auto"}
+                  {v1ChatSettings.acp_worker_id
+                    ? activeCliWorker?.name || v1ChatSettings.acp_worker_id
+                    : v1ChatSettings.agent_mode === "codex"
+                      ? "Codex"
+                      : v1ChatSettings.agent_mode === "subwake"
+                        ? "Subwake"
+                        : "Auto"}
                 </span>
                 <IconChevronDown size={12} className="cy-composer-trigger-caret" />
               </button>
 
-              {openMenu === "agentMode" ? (
+              {paintedMenu === "agentMode" ? (
                 <div
+                  {...closingProps}
                   className="cy-popover-menu cy-popover-compact"
                   role="listbox"
                   aria-label="Agent Runtime Mode"
+                  style={{ minWidth: 270 }}
                 >
                   <div className="cy-popover-section-label">Agent Mode</div>
                   {(
@@ -2671,7 +2736,8 @@ function DraftComposer({
                     ]
                   ).map((opt) => {
                     const current = v1ChatSettings.agent_mode || null;
-                    const isSelected = current === opt.value;
+                    const isSelected =
+                      !v1ChatSettings.acp_worker_id && current === opt.value;
                     return (
                       <button
                         key={opt.value ?? "auto"}
@@ -2682,6 +2748,7 @@ function DraftComposer({
                         onClick={() => {
                           emitV1Settings((prev) => {
                             const next: V1ChatSettings = { ...prev };
+                            delete next.acp_worker_id;
                             if (opt.value) {
                               next.agent_mode = opt.value;
                             } else {
@@ -2700,6 +2767,74 @@ function DraftComposer({
                       </button>
                     );
                   })}
+
+                  <div
+                    className="cy-popover-section-label"
+                    style={{
+                      marginTop: 6,
+                      paddingTop: 6,
+                      borderTop: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    外部 CLI 代理 ({cliWorkers.length})
+                  </div>
+                  {cliWorkers.length === 0 ? (
+                    <div
+                      style={{
+                        padding: "6px 10px 8px",
+                        fontSize: 11.5,
+                        color: "var(--text-tertiary)",
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {detectedCliCount > 0
+                        ? `本机已检测到 ${detectedCliCount} 个 CLI，前往「代理 → 外部 CLI」一键接入。`
+                        : "暂无已接入的 CLI。前往「代理 → 外部 CLI」一键扫描接入 Claude / Codex / Gemini 等。"}
+                    </div>
+                  ) : (
+                    <div style={{ maxHeight: 220, overflowY: "auto" }}>
+                      {cliWorkers.map((worker) => {
+                        const isSelected = v1ChatSettings.acp_worker_id === worker.id;
+                        const protoTag = (worker.protocol || "cli").toUpperCase();
+                        const descParts = [worker.kind, protoTag];
+                        if (worker.model) descParts.push(worker.model);
+                        return (
+                          <button
+                            key={worker.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            className={cn("cy-popover-item", isSelected && "is-selected")}
+                            onClick={() => {
+                              emitV1Settings((prev) => {
+                                const next: V1ChatSettings = { ...prev };
+                                next.acp_worker_id = worker.id;
+                                next.agent_mode = "subwake";
+                                return next;
+                              });
+                              setOpenMenu(null);
+                            }}
+                          >
+                            <div className="cy-popover-item-main">
+                              <span
+                                className="cy-popover-item-title"
+                                style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                              >
+                                <IconTerminal size={12} />
+                                {worker.name}
+                              </span>
+                              <span className="cy-popover-item-desc">
+                                {descParts.join(" · ")}
+                              </span>
+                            </div>
+                            {isSelected ? (
+                              <IconCheck size={13} className="cy-popover-check" />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
               ) : null}
             </div>
@@ -2780,8 +2915,9 @@ function DraftComposer({
                 <IconChevronDown size={12} className="cy-composer-trigger-caret" />
               </button>
 
-              {openMenu === "permissions" ? (
+              {paintedMenu === "permissions" ? (
                 <div
+                  {...closingProps}
                   className="cy-popover-menu cy-popover-permissions cy-perm-popover"
                   role="menu"
                   aria-label={permissionLabel}

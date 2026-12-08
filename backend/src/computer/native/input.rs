@@ -1,4 +1,8 @@
-use super::windows::Window;
+use super::{
+    overlay::CursorOverlay,
+    trajectory::{self, Bounds, PathOptions},
+    windows::Window,
+};
 use ::windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, WPARAM},
     Graphics::Gdi::ScreenToClient,
@@ -7,7 +11,105 @@ use ::windows::Win32::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy)]
+pub(super) struct PointerCtx<'a> {
+    pub from: Option<(i32, i32)>,
+    pub prev_angle: Option<f64>,
+    pub target_rect: Option<(i32, i32, i32, i32)>,
+    pub humanize: bool,
+    pub overlay: Option<&'a CursorOverlay>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PointerOutcome {
+    pub hwnd: HWND,
+    pub end_pt: (i32, i32),
+    pub last_angle: Option<f64>,
+}
+
+fn window_bounds(window: &Window) -> Bounds {
+    Bounds {
+        left: window.rect.left,
+        top: window.rect.top,
+        right: window.rect.right.max(window.rect.left + 1),
+        bottom: window.rect.bottom.max(window.rect.top + 1),
+    }
+}
+
+fn virtual_screen_bounds() -> Bounds {
+    unsafe {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        Bounds {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+}
+
+pub(super) fn current_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt).is_ok() }.then_some((pt.x, pt.y))
+}
+
+fn default_bg_start(window: &Window, to: (i32, i32)) -> (i32, i32) {
+    let w = (window.rect.right - window.rect.left).max(1);
+    let h = (window.rect.bottom - window.rect.top).max(1);
+    let cx = window.rect.left + (w * 2) / 5;
+    let cy = window.rect.top + (h * 2) / 5;
+    if (cx - to.0).abs() + (cy - to.1).abs() < 32 {
+        (
+            (window.rect.left + (w * 3) / 5).clamp(window.rect.left, window.rect.right - 1),
+            (window.rect.top + (h * 3) / 5).clamp(window.rect.top, window.rect.bottom - 1),
+        )
+    } else {
+        (cx, cy)
+    }
+}
+
+fn compute_angle(from: (i32, i32), to: (i32, i32)) -> Option<f64> {
+    let dx = (to.0 - from.0) as f64;
+    let dy = (to.1 - from.1) as f64;
+    (dx.hypot(dy) > 4.0).then(|| dy.atan2(dx))
+}
+
+fn sleep_until_deadline(t0: Instant, scheduled_ms: u64) {
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    if scheduled_ms > elapsed_ms + 1 {
+        std::thread::sleep(Duration::from_millis(scheduled_ms - elapsed_ms));
+    }
+}
+
+fn safe_slip_point(
+    click_pt: (i32, i32),
+    slip: (i32, i32),
+    target_rect: Option<(i32, i32, i32, i32)>,
+    bounds: Bounds,
+) -> Option<(i32, i32)> {
+    if slip == (0, 0) {
+        return None;
+    }
+    let cand = (
+        bounds.clamp_i32_x(click_pt.0 + slip.0),
+        bounds.clamp_i32_y(click_pt.1 + slip.1),
+    );
+    if let Some((rl, rt, rw, rh)) = target_rect {
+        let inside = cand.0 >= rl + 3
+            && cand.0 <= rl + rw - 3
+            && cand.1 >= rt + 3
+            && cand.1 <= rt + rh - 3;
+        if !inside {
+            return None;
+        }
+    }
+    Some(cand)
+}
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -224,13 +326,71 @@ pub(super) fn resolve_keyboard_target(window: &Window, preferred: Option<HWND>) 
 // Tier-2 Universal Zero-Focus Background Input (PostMessageW, NO cursor/focus)
 // ============================================================================
 
-pub(super) fn bg_hover(window: &Window, screen_pt: (i32, i32)) -> Result<HWND> {
-    ensure_injectable(window)?;
-    let (target, cx, cy) = resolve_point_target(window.hwnd, screen_pt);
-    unsafe {
-        PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), make_lparam(cx, cy))?;
+fn bg_move_along_path(
+    window: &Window,
+    target: HWND,
+    from: (i32, i32),
+    to: (i32, i32),
+    drag_mode: bool,
+    wparam_flags: usize,
+    ctx: &PointerCtx<'_>,
+) -> Result<(i32, i32)> {
+    let bounds = window_bounds(window);
+    let path = trajectory::build_human_mouse_path(PathOptions {
+        from,
+        to,
+        bounds,
+        target_size: ctx.target_rect.map(|(_, _, w, h)| (w, h)),
+        prev_angle: ctx.prev_angle,
+        humanize: ctx.humanize,
+        drag_mode,
+        overshoot: if drag_mode { Some(false) } else { None },
+        seed: None,
+    });
+    let t0 = Instant::now();
+    let mut scheduled_ms = 0u64;
+    let mut last_overlay = Instant::now() - Duration::from_millis(50);
+    let total = path.len();
+    for (i, pt) in path.iter().enumerate() {
+        let mut client_pt = POINT { x: pt.x, y: pt.y };
+        let _ = unsafe { ScreenToClient(target, &mut client_pt) };
+        unsafe {
+            PostMessageW(
+                Some(target),
+                WM_MOUSEMOVE,
+                WPARAM(wparam_flags),
+                make_lparam(client_pt.x, client_pt.y),
+            )?;
+        }
+        if let Some(overlay) = ctx.overlay
+            && (i == 0 || i + 3 >= total || last_overlay.elapsed() >= Duration::from_millis(12))
+        {
+            last_overlay = Instant::now();
+            overlay.show_at(pt.x, pt.y);
+        }
+        if pt.delay_ms > 0 {
+            scheduled_ms += pt.delay_ms;
+            sleep_until_deadline(t0, scheduled_ms);
+        }
     }
-    Ok(target)
+    let last = path.last().map(|p| (p.x, p.y)).unwrap_or(to);
+    Ok(last)
+}
+
+pub(super) fn bg_hover(
+    window: &Window,
+    screen_pt: (i32, i32),
+    ctx: &PointerCtx<'_>,
+) -> Result<PointerOutcome> {
+    ensure_injectable(window)?;
+    let (target, _, _) = resolve_point_target(window.hwnd, screen_pt);
+    let from = ctx.from.unwrap_or_else(|| default_bg_start(window, screen_pt));
+    let end_pt = bg_move_along_path(window, target, from, screen_pt, false, 0, ctx)?;
+    Ok(PointerOutcome {
+        hwnd: target,
+        end_pt,
+        last_angle: compute_angle(from, end_pt),
+    })
 }
 
 pub(super) fn bg_click(
@@ -238,69 +398,178 @@ pub(super) fn bg_click(
     screen_pt: (i32, i32),
     button: Button,
     count: u8,
-) -> Result<HWND> {
+    ctx: &PointerCtx<'_>,
+) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
-    let (target, cx, cy) = resolve_point_target(window.hwnd, screen_pt);
-    let lp = make_lparam(cx, cy);
+    let (target, _, _) = resolve_point_target(window.hwnd, screen_pt);
+    let from = ctx.from.unwrap_or_else(|| default_bg_start(window, screen_pt));
+    let mut cur_pt = bg_move_along_path(window, target, from, screen_pt, false, 0, ctx)?;
+
     let (down_msg, up_msg, dbl_msg, mk_flag) = match button {
         Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON_U),
         Button::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, MK_RBUTTON_U),
         Button::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON_U),
     };
+    let bounds = window_bounds(window);
+    let timings = if ctx.humanize {
+        trajectory::sample_human_click_timings(
+            ctx.target_rect.map(|(_, _, w, h)| (w, h)),
+            count,
+            None,
+        )
+    } else {
+        trajectory::ClickTimings {
+            pre_click_ms: 8,
+            presses: (0..count)
+                .map(|i| trajectory::ClickPressTiming {
+                    hold_ms: 18,
+                    after_ms: if i + 1 < count { 24 } else { 0 },
+                    slip_x: 0,
+                    slip_y: 0,
+                })
+                .collect(),
+        }
+    };
+
+    if timings.pre_click_ms > 0 {
+        std::thread::sleep(Duration::from_millis(timings.pre_click_ms));
+    }
     unsafe {
-        PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), lp)?;
-        std::thread::sleep(Duration::from_millis(8));
-        for i in 0..count {
+        for (i, press) in timings.presses.iter().enumerate() {
+            let mut down_c = POINT {
+                x: cur_pt.0,
+                y: cur_pt.1,
+            };
+            let _ = ScreenToClient(target, &mut down_c);
             let msg = if i == 1 { dbl_msg } else { down_msg };
-            PostMessageW(Some(target), msg, WPARAM(mk_flag), lp)?;
-            std::thread::sleep(Duration::from_millis(18));
-            PostMessageW(Some(target), up_msg, WPARAM(0), lp)?;
-            if i + 1 < count {
-                std::thread::sleep(Duration::from_millis(24));
+            PostMessageW(Some(target), msg, WPARAM(mk_flag), make_lparam(down_c.x, down_c.y))?;
+
+            let mut release_pt = cur_pt;
+            if ctx.humanize
+                && let Some(slipped) = safe_slip_point(
+                    cur_pt,
+                    (press.slip_x, press.slip_y),
+                    ctx.target_rect,
+                    bounds,
+                )
+            {
+                let first_half = (press.hold_ms * 55 / 100).max(12);
+                std::thread::sleep(Duration::from_millis(first_half));
+                let mut slip_c = POINT {
+                    x: slipped.0,
+                    y: slipped.1,
+                };
+                let _ = ScreenToClient(target, &mut slip_c);
+                let _ = PostMessageW(
+                    Some(target),
+                    WM_MOUSEMOVE,
+                    WPARAM(mk_flag),
+                    make_lparam(slip_c.x, slip_c.y),
+                );
+                if let Some(overlay) = ctx.overlay {
+                    overlay.show_at(slipped.0, slipped.1);
+                }
+                release_pt = slipped;
+                std::thread::sleep(Duration::from_millis(press.hold_ms.saturating_sub(first_half).max(10)));
+            } else {
+                std::thread::sleep(Duration::from_millis(press.hold_ms));
+            }
+
+            let mut up_c = POINT {
+                x: release_pt.0,
+                y: release_pt.1,
+            };
+            let _ = ScreenToClient(target, &mut up_c);
+            PostMessageW(Some(target), up_msg, WPARAM(0), make_lparam(up_c.x, up_c.y))?;
+            cur_pt = release_pt;
+            if press.after_ms > 0 {
+                std::thread::sleep(Duration::from_millis(press.after_ms));
             }
         }
     }
-    Ok(target)
+    Ok(PointerOutcome {
+        hwnd: target,
+        end_pt: cur_pt,
+        last_angle: compute_angle(from, cur_pt),
+    })
 }
 
 pub(super) fn bg_drag(
     window: &Window,
     from_screen: (i32, i32),
     to_screen: (i32, i32),
-) -> Result<HWND> {
+    ctx: &PointerCtx<'_>,
+) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
-    let (target, sx, sy) = resolve_point_target(window.hwnd, from_screen);
-    let mut end_pt = POINT {
-        x: to_screen.0,
-        y: to_screen.1,
-    };
-    let _ = unsafe { ScreenToClient(target, &mut end_pt) };
-    let (ex, ey) = (end_pt.x, end_pt.y);
-    let steps = 14i32;
-    unsafe {
-        PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(0), make_lparam(sx, sy))?;
+    let (target, _, _) = resolve_point_target(window.hwnd, from_screen);
+    let approach_from = ctx
+        .from
+        .unwrap_or_else(|| default_bg_start(window, from_screen));
+    let _ = bg_move_along_path(window, target, approach_from, from_screen, false, 0, ctx)?;
+    if ctx.humanize {
+        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+            48.0, 22.0, 115.0, None,
+        )));
+    } else {
         std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut start_c = POINT {
+        x: from_screen.0,
+        y: from_screen.1,
+    };
+    let _ = unsafe { ScreenToClient(target, &mut start_c) };
+    unsafe {
         PostMessageW(
             Some(target),
             WM_LBUTTONDOWN,
             WPARAM(MK_LBUTTON_U),
-            make_lparam(sx, sy),
+            make_lparam(start_c.x, start_c.y),
         )?;
-        for step in 1..=steps {
-            let cur_x = sx + ((ex - sx) * step) / steps;
-            let cur_y = sy + ((ey - sy) * step) / steps;
-            std::thread::sleep(Duration::from_millis(10));
-            PostMessageW(
-                Some(target),
-                WM_MOUSEMOVE,
-                WPARAM(MK_LBUTTON_U),
-                make_lparam(cur_x, cur_y),
-            )?;
-        }
-        std::thread::sleep(Duration::from_millis(12));
-        PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), make_lparam(ex, ey))?;
     }
-    Ok(target)
+    if ctx.humanize {
+        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+            78.0, 40.0, 150.0, None,
+        )));
+    }
+
+    let drag_ctx = PointerCtx {
+        from: Some(from_screen),
+        prev_angle: None,
+        target_rect: None,
+        humanize: ctx.humanize,
+        overlay: ctx.overlay,
+    };
+    let end_pt = bg_move_along_path(
+        window,
+        target,
+        from_screen,
+        to_screen,
+        true,
+        MK_LBUTTON_U,
+        &drag_ctx,
+    )?;
+
+    if ctx.humanize {
+        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+            62.0, 28.0, 130.0, None,
+        )));
+    } else {
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    let mut end_c = POINT {
+        x: end_pt.0,
+        y: end_pt.1,
+    };
+    let _ = unsafe { ScreenToClient(target, &mut end_c) };
+    unsafe {
+        PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), make_lparam(end_c.x, end_c.y))?;
+    }
+    Ok(PointerOutcome {
+        hwnd: target,
+        end_pt,
+        last_angle: compute_angle(from_screen, end_pt),
+    })
 }
 
 pub(super) fn bg_scroll(
@@ -308,7 +577,8 @@ pub(super) fn bg_scroll(
     screen_pt: (i32, i32),
     scroll_x: i32,
     scroll_y: i32,
-) -> Result<HWND> {
+    ctx: &PointerCtx<'_>,
+) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
     ensure!(
         (-50..=50).contains(&scroll_x)
@@ -317,22 +587,37 @@ pub(super) fn bg_scroll(
         "scroll delta must be within 50 wheel steps"
     );
     let (target, _, _) = resolve_point_target(window.hwnd, screen_pt);
+    let from = ctx.from.unwrap_or_else(|| default_bg_start(window, screen_pt));
+    let end_pt = bg_move_along_path(window, target, from, screen_pt, false, 0, ctx)?;
     // Win32 spec: WM_MOUSEWHEEL / WM_MOUSEHWHEEL lParam uses SCREEN coordinates.
-    let lp = make_lparam(screen_pt.0, screen_pt.1);
+    let lp = make_lparam(end_pt.0, end_pt.1);
+    let chunks = trajectory::build_human_scroll_chunks(scroll_x, scroll_y, ctx.humanize, None);
+    let t0 = Instant::now();
+    let mut scheduled_ms = 0u64;
     unsafe {
-        if scroll_y != 0 {
-            PostMessageW(Some(target), WM_MOUSEWHEEL, make_wheel_wparam(-scroll_y), lp)?;
-        }
-        if scroll_x != 0 {
-            PostMessageW(
-                Some(target),
-                WM_MOUSEHWHEEL,
-                make_wheel_wparam(scroll_x),
-                lp,
-            )?;
+        for chunk in chunks {
+            if chunk.delta_y != 0 {
+                PostMessageW(Some(target), WM_MOUSEWHEEL, make_wheel_wparam(-chunk.delta_y), lp)?;
+            }
+            if chunk.delta_x != 0 {
+                PostMessageW(
+                    Some(target),
+                    WM_MOUSEHWHEEL,
+                    make_wheel_wparam(chunk.delta_x),
+                    lp,
+                )?;
+            }
+            if chunk.delay_ms > 0 {
+                scheduled_ms += chunk.delay_ms;
+                sleep_until_deadline(t0, scheduled_ms);
+            }
         }
     }
-    Ok(target)
+    Ok(PointerOutcome {
+        hwnd: target,
+        end_pt,
+        last_angle: compute_angle(from, end_pt),
+    })
 }
 
 pub(super) fn bg_type_text(
@@ -578,13 +863,65 @@ fn send(window: &Window, events: &[INPUT]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn hover(window: &Window, point: (i32, i32), restore_focus: bool) -> Result<()> {
+fn fg_move_along_path(
+    window: &Window,
+    from: (i32, i32),
+    to: (i32, i32),
+    drag_mode: bool,
+    ctx: &PointerCtx<'_>,
+) -> Result<(i32, i32)> {
+    let bounds = virtual_screen_bounds();
+    let path = trajectory::build_human_mouse_path(PathOptions {
+        from,
+        to,
+        bounds,
+        target_size: ctx.target_rect.map(|(_, _, w, h)| (w, h)),
+        prev_angle: ctx.prev_angle,
+        humanize: ctx.humanize,
+        drag_mode,
+        overshoot: if drag_mode { Some(false) } else { None },
+        seed: None,
+    });
+    let t0 = Instant::now();
+    let mut scheduled_ms = 0u64;
+    let mut last_overlay = Instant::now() - Duration::from_millis(50);
+    let total = path.len();
+    for (i, pt) in path.iter().enumerate() {
+        send(window, &[virtual_desktop_move(pt.x, pt.y)?])?;
+        if let Some(overlay) = ctx.overlay
+            && (i == 0 || i + 3 >= total || last_overlay.elapsed() >= Duration::from_millis(12))
+        {
+            last_overlay = Instant::now();
+            overlay.show_at(pt.x, pt.y);
+        }
+        if pt.delay_ms > 0 {
+            scheduled_ms += pt.delay_ms;
+            sleep_until_deadline(t0, scheduled_ms);
+        }
+    }
+    Ok(path.last().map(|p| (p.x, p.y)).unwrap_or(to))
+}
+
+pub(super) fn hover(
+    window: &Window,
+    point: (i32, i32),
+    restore_focus: bool,
+    ctx: &PointerCtx<'_>,
+) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
     // Tooltips and hover menus typically require ~100ms dwell before focus returns.
     let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 120);
     activate(window)?;
-    let movement = at(window, point)?;
-    send(window, &[movement])
+    let _ = at(window, point)?;
+    let from = current_cursor_pos()
+        .or(ctx.from)
+        .unwrap_or_else(|| default_bg_start(window, point));
+    let end_pt = fg_move_along_path(window, from, point, false, ctx)?;
+    Ok(PointerOutcome {
+        hwnd: window.hwnd,
+        end_pt,
+        last_angle: compute_angle(from, end_pt),
+    })
 }
 
 pub(super) fn click(
@@ -593,27 +930,75 @@ pub(super) fn click(
     button: Button,
     count: u8,
     restore_focus: bool,
-) -> Result<()> {
+    ctx: &PointerCtx<'_>,
+) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
     let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55);
     activate(window)?;
-    let movement = at(window, point)?;
+    let _ = at(window, point)?;
+    let from = current_cursor_pos()
+        .or(ctx.from)
+        .unwrap_or_else(|| default_bg_start(window, point));
+    let mut cur_pt = fg_move_along_path(window, from, point, false, ctx)?;
     let (down, up) = match button {
         Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
         Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
-    send(window, &[movement])?;
-    std::thread::sleep(Duration::from_millis(10));
-    for i in 0..count {
+    let bounds = virtual_screen_bounds();
+    let timings = if ctx.humanize {
+        trajectory::sample_human_click_timings(
+            ctx.target_rect.map(|(_, _, w, h)| (w, h)),
+            count,
+            None,
+        )
+    } else {
+        trajectory::ClickTimings {
+            pre_click_ms: 10,
+            presses: (0..count)
+                .map(|i| trajectory::ClickPressTiming {
+                    hold_ms: 16,
+                    after_ms: if i + 1 < count { 24 } else { 0 },
+                    slip_x: 0,
+                    slip_y: 0,
+                })
+                .collect(),
+        }
+    };
+    if timings.pre_click_ms > 0 {
+        std::thread::sleep(Duration::from_millis(timings.pre_click_ms));
+    }
+    for press in &timings.presses {
         send(window, &[pointer(down, 0, 0, 0)])?;
-        std::thread::sleep(Duration::from_millis(16));
+        if ctx.humanize
+            && let Some(slipped) = safe_slip_point(
+                cur_pt,
+                (press.slip_x, press.slip_y),
+                ctx.target_rect,
+                bounds,
+            )
+        {
+            let first_half = (press.hold_ms * 55 / 100).max(12);
+            std::thread::sleep(Duration::from_millis(first_half));
+            send(window, &[virtual_desktop_move(slipped.0, slipped.1)?])?;
+            if let Some(overlay) = ctx.overlay {
+                overlay.show_at(slipped.0, slipped.1);
+            }
+            cur_pt = slipped;
+            std::thread::sleep(Duration::from_millis(press.hold_ms.saturating_sub(first_half).max(10)));
+        } else {
+            std::thread::sleep(Duration::from_millis(press.hold_ms));
+        }
         send(window, &[pointer(up, 0, 0, 0)])?;
-        if i + 1 < count {
-            std::thread::sleep(Duration::from_millis(24));
+        if press.after_ms > 0 {
+            std::thread::sleep(Duration::from_millis(press.after_ms));
         }
     }
-    Ok(())
+    Ok(PointerOutcome {
+        hwnd: window.hwnd,
+        end_pt: cur_pt,
+        last_angle: compute_angle(from, cur_pt),
+    })
 }
 
 pub(super) fn drag(
@@ -621,22 +1006,49 @@ pub(super) fn drag(
     from: (i32, i32),
     to: (i32, i32),
     restore_focus: bool,
-) -> Result<()> {
+    ctx: &PointerCtx<'_>,
+) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
     let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55);
     activate(window)?;
-    let start = at(window, from)?;
+    let _ = at(window, from)?;
     let _ = at(window, to)?;
-    send(window, &[start, pointer(MOUSEEVENTF_LEFTDOWN, 0, 0, 0)])?;
-    let steps = 12i32;
-    for step in 1..=steps {
-        let cx = from.0 + ((to.0 - from.0) * step) / steps;
-        let cy = from.1 + ((to.1 - from.1) * step) / steps;
-        std::thread::sleep(Duration::from_millis(10));
-        send(window, &[virtual_desktop_move(cx, cy)?])?;
+    let approach_from = current_cursor_pos()
+        .or(ctx.from)
+        .unwrap_or_else(|| default_bg_start(window, from));
+    let _ = fg_move_along_path(window, approach_from, from, false, ctx)?;
+    if ctx.humanize {
+        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+            48.0, 22.0, 115.0, None,
+        )));
     }
-    std::thread::sleep(Duration::from_millis(10));
-    send(window, &[pointer(MOUSEEVENTF_LEFTUP, 0, 0, 0)])
+    send(window, &[pointer(MOUSEEVENTF_LEFTDOWN, 0, 0, 0)])?;
+    if ctx.humanize {
+        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+            78.0, 40.0, 150.0, None,
+        )));
+    }
+    let drag_ctx = PointerCtx {
+        from: Some(from),
+        prev_angle: None,
+        target_rect: None,
+        humanize: ctx.humanize,
+        overlay: ctx.overlay,
+    };
+    let end_pt = fg_move_along_path(window, from, to, true, &drag_ctx)?;
+    if ctx.humanize {
+        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+            62.0, 28.0, 130.0, None,
+        )));
+    } else {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    send(window, &[pointer(MOUSEEVENTF_LEFTUP, 0, 0, 0)])?;
+    Ok(PointerOutcome {
+        hwnd: window.hwnd,
+        end_pt,
+        last_angle: compute_angle(from, end_pt),
+    })
 }
 
 pub(super) fn scroll(
@@ -645,7 +1057,8 @@ pub(super) fn scroll(
     x: i32,
     y: i32,
     restore_focus: bool,
-) -> Result<()> {
+    ctx: &PointerCtx<'_>,
+) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
     ensure!(
         (-50..=50).contains(&x) && (-50..=50).contains(&y) && (x != 0 || y != 0),
@@ -653,14 +1066,35 @@ pub(super) fn scroll(
     );
     let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55);
     activate(window)?;
-    let mut events = vec![at(window, point)?];
-    if y != 0 {
-        events.push(pointer(MOUSEEVENTF_WHEEL, (-y * 120) as u32, 0, 0));
+    let _ = at(window, point)?;
+    let from = current_cursor_pos()
+        .or(ctx.from)
+        .unwrap_or_else(|| default_bg_start(window, point));
+    let end_pt = fg_move_along_path(window, from, point, false, ctx)?;
+    let chunks = trajectory::build_human_scroll_chunks(x, y, ctx.humanize, None);
+    let t0 = Instant::now();
+    let mut scheduled_ms = 0u64;
+    for chunk in chunks {
+        let mut events = Vec::with_capacity(2);
+        if chunk.delta_y != 0 {
+            events.push(pointer(MOUSEEVENTF_WHEEL, (-chunk.delta_y * 120) as u32, 0, 0));
+        }
+        if chunk.delta_x != 0 {
+            events.push(pointer(MOUSEEVENTF_HWHEEL, (chunk.delta_x * 120) as u32, 0, 0));
+        }
+        if !events.is_empty() {
+            send(window, &events)?;
+        }
+        if chunk.delay_ms > 0 {
+            scheduled_ms += chunk.delay_ms;
+            sleep_until_deadline(t0, scheduled_ms);
+        }
     }
-    if x != 0 {
-        events.push(pointer(MOUSEEVENTF_HWHEEL, (x * 120) as u32, 0, 0));
-    }
-    send(window, &events)
+    Ok(PointerOutcome {
+        hwnd: window.hwnd,
+        end_pt,
+        last_angle: compute_angle(from, end_pt),
+    })
 }
 
 pub(super) fn type_text(window: &Window, text: &str, restore_focus: bool) -> Result<()> {

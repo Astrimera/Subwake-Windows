@@ -82,6 +82,7 @@ pub(crate) fn definition() -> Definition {
         "text_offset": {"type": "integer"},
         "primary_only": {"type": "boolean"},
         "show_cursor": {"type": "boolean"},
+        "humanize": {"type": "boolean"},
         "observe_after": {"type": "boolean"},
         "restore_focus": {"type": "boolean"},
         "steps": {
@@ -106,7 +107,7 @@ pub(crate) fn definition() -> Definition {
     }
     Definition {
         name: TOOL.into(),
-        description: "Operate host Windows apps directly via Computer Use Ultra (no VM). Default to session=\"background\" to inspect and control open apps silently without stealing focus or moving the user's cursor. Use session=\"foreground\" only when an app refuses unfocused input or when background returns background_unavailable=true (e.g. modifier shortcuts like Control+f/Control+l on Chromium/Electron/WinUI; focus & cursor auto-restore after settle dwell unless restore_focus=false). Start with list_windows, list_apps, or desktop_state. Call window_state (optional annotate=true for numbered Set-of-Mark boxes, text_offset for long document pagination) or find_elements (fast full-tree UIA search by name_contains/control_type/automation_id). snapshot_id is optional on hover/click/drag/scroll/set_value/secondary_action (auto-reuses the latest valid snapshot for that window across both modes). Use action=\"batch\" to run up to 16 atomic sub-steps inside one focus guard and one observe_after screenshot. Pass observe_after=true to capture the updated window with automatic visual diff verification (effect_verified, changed_pixels_pct, title_changed).".into(),
+        description: "Operate host Windows apps directly via Computer Use Ultra (no VM). Pointer actions (hover/click/drag/scroll) use a first-principles physical human mouse trajectory by default (humanize=true: muscle lag, mousepad friction, hand instability, high-probability natural overshoot & micro-adjustments; pass humanize=false for instant jump). Default to session=\"background\" to inspect and control open apps silently without stealing focus or moving the user's cursor. Use session=\"foreground\" only when an app refuses unfocused input or when background returns background_unavailable=true (e.g. modifier shortcuts like Control+f/Control+l on Chromium/Electron/WinUI; focus & cursor auto-restore after settle dwell unless restore_focus=false). Start with list_windows, list_apps, or desktop_state. Call window_state (optional annotate=true for numbered Set-of-Mark boxes, text_offset for long document pagination) or find_elements (fast full-tree UIA search by name_contains/control_type/automation_id). snapshot_id is optional on hover/click/drag/scroll/set_value/secondary_action (auto-reuses the latest valid snapshot for that window across both modes). Use action=\"batch\" to run up to 16 atomic sub-steps inside one focus guard and one observe_after screenshot. Pass observe_after=true to capture the updated window with automatic visual diff verification (effect_verified, changed_pixels_pct, title_changed).".into(),
         parameters: json!({
             "type": "object",
             "additionalProperties": false,

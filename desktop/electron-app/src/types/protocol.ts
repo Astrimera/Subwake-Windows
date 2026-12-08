@@ -1362,6 +1362,7 @@ export interface V1ChatSettings {
   model_intensity?: ModelIntensity | null;
   task_precision?: TaskPrecision | null;
   agent_mode?: "default" | "subwake" | "codex" | null;
+  acp_worker_id?: string | null;
   sandbox_mode?: string | null;
   collaboration_mode?: "default" | "plan" | null;
   web_search_enabled?: boolean;
@@ -1575,6 +1576,9 @@ export interface V1TaskSpec {
   checks: Array<string | V1TaskCheck>;
   artifacts: string[];
   depends_on: string[];
+  isolation?: "shared" | "worktree" | null;
+  cli?: string | null;
+  acp_worker_id?: string | null;
 }
 
 export type V1TaskState = "open" | "review" | "completed" | "failed" | "cancelled";
@@ -1759,18 +1763,38 @@ export interface V1WakeupAudit {
 export interface V1AcpWorker {
   id: string;
   name: string;
-  kind: "claude" | "codex" | "gemini" | "opencode" | "custom" | string;
+  kind: string;
   command: string;
   args_json: string;
   enabled: boolean;
+  protocol: "auto" | "cli" | "acp" | string;
+  model?: string | null;
+  env_json?: string;
+  read_only_supported?: boolean;
   updated_at: number;
 }
 
 export interface V1DetectedCliAgent {
   kind: string;
   name: string;
+  vendor?: string;
+  description?: string;
   command: string;
   available: boolean;
+  default_protocol?: string;
+  supports_acp?: boolean;
+  supports_stream_json?: boolean;
+  supports_resume?: boolean;
+  supports_read_only?: boolean;
+  install_hint?: string;
+}
+
+export interface V1CliProbeResult {
+  ok: boolean;
+  resolved_command: string | null;
+  version: string | null;
+  effective_protocol: string;
+  error: string | null;
 }
 
 export interface V1Approval {
@@ -2235,6 +2259,89 @@ export interface V1Snapshot {
   summary_settings: V1SummarySettings;
 }
 
+export type ChatFileCategory =
+  | "folder"
+  | "image"
+  | "svg"
+  | "pdf"
+  | "document"
+  | "spreadsheet"
+  | "presentation"
+  | "archive"
+  | "audio"
+  | "video"
+  | "code"
+  | "file";
+
+export interface LocalFileChildInfo {
+  path: string;
+  name: string;
+  isDir: boolean;
+  exists: boolean;
+  bytes?: number | null;
+  modifiedAt?: number | null;
+  ext?: string;
+  category?: ChatFileCategory;
+  childCount?: number | null;
+  thumbnailUrl?: string | null;
+}
+
+export interface LocalFileInspectResult {
+  path: string;
+  name?: string;
+  isDir?: boolean;
+  exists: boolean;
+  bytes?: number | null;
+  modifiedAt?: number | null;
+  ext?: string;
+  category?: ChatFileCategory;
+  thumbnailUrl?: string | null;
+  childCount?: number | null;
+  dirCount?: number | null;
+  fileCount?: number | null;
+  children?: LocalFileChildInfo[] | null;
+}
+
+export interface LocalFilePreviewResult extends MediaPreview {
+  previewable: boolean;
+  truncated?: boolean;
+}
+
+export interface PresentedChatFileItem {
+  path: string;
+  name: string;
+  label?: string | null;
+  description?: string | null;
+  is_dir: boolean;
+  exists: boolean;
+  bytes?: number | null;
+  modified_at?: number | null;
+  ext?: string;
+  category?: ChatFileCategory;
+  child_count?: number | null;
+  dir_count?: number | null;
+  file_count?: number | null;
+  children?: Array<{
+    path: string;
+    name: string;
+    is_dir: boolean;
+    exists?: boolean;
+    bytes?: number | null;
+    ext?: string;
+    category?: ChatFileCategory;
+    child_count?: number | null;
+  }> | null;
+}
+
+export interface PresentedChatFilesPayload {
+  ok?: boolean;
+  kind: "chat_files";
+  title?: string | null;
+  count?: number;
+  items: PresentedChatFileItem[];
+  missing?: string[];
+}
+
 export interface SubwakeDesktopBridge {
   request<T = unknown>(
     path: string,
@@ -2253,6 +2360,17 @@ export interface SubwakeDesktopBridge {
   listProjects(): Promise<LocalProject[]>;
   saveProjects(projects: LocalProject[]): Promise<LocalProject[]>;
   openPathSafe(targetPath: string, revealOnly?: boolean): Promise<{ ok: boolean; revealed?: boolean; opened?: boolean }>;
+  inspectLocalPaths?(
+    paths: string[],
+    options?: {
+      includeThumbnails?: boolean;
+      includeChildren?: boolean;
+      maxChildren?: number;
+    }
+  ): Promise<LocalFileInspectResult[]>;
+  previewLocalFile?(targetPath: string): Promise<LocalFilePreviewResult>;
+  startFileDrag?(targetPath: string): void;
+  getPathForFile?(file: File): string;
   openExternal(url: string): Promise<{ ok: boolean }>;
   windowAction(action: "minimize" | "maximize" | "close" | "getState"): Promise<WindowStateInfo>;
   onWindowState(listener: (state: WindowStateInfo) => void): () => void;
@@ -2337,6 +2455,7 @@ export interface SubwakeDesktopBridge {
   // Subwake Built-in Chromium Browser (embedded WebContentsView)
   openBuiltinBrowser?(url?: string): Promise<BuiltinBrowserStatus>;
   getBuiltinBrowserStatus?(): Promise<BuiltinBrowserStatus>;
+  previewBuiltinBrowserTab?(id: string, url: string): Promise<string | null>;
   runBuiltinBrowserAction?(payload: Record<string, unknown>): Promise<Record<string, unknown>>;
   setBuiltinBrowserViewport?(rect: BuiltinBrowserViewportRect): Promise<BuiltinBrowserStatus>;
   onBuiltinBrowserStatus?(listener: (status: BuiltinBrowserStatus) => void): () => void;

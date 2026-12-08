@@ -798,6 +798,17 @@ pub(super) fn try_direct_click(element: &IUIAutomationElement) -> Result<Option<
     Ok(None)
 }
 
+pub(super) fn bounding_rect(element: &IUIAutomationElement) -> Option<(i32, i32, i32, i32)> {
+    let rect = unsafe { element.CurrentBoundingRectangle().ok()? };
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w > 0 && h > 0 {
+        Some((rect.left, rect.top, w, h))
+    } else {
+        None
+    }
+}
+
 pub(super) fn click_point(element: &IUIAutomationElement) -> Result<(i32, i32)> {
     let mut point = POINT::default();
     unsafe {

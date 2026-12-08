@@ -2,6 +2,7 @@ mod attachments;
 mod chat;
 mod definitions;
 mod mcp_result;
+pub(crate) mod present_files;
 mod responsibilities;
 mod tasks;
 pub(crate) mod web;
@@ -73,6 +74,18 @@ impl Tools {
                     "\n- MCP deferred catalog {sname} [{sid}]: {count} tools available on demand via mcp_search_tools + mcp_call"
                 ));
             }
+        }
+        let cli_workers = store.acp_workers().await.unwrap_or_default();
+        let enabled_clis: Vec<String> = cli_workers
+            .iter()
+            .filter(|w| w.enabled)
+            .map(|w| format!("{} ({})", w.kind, w.name))
+            .collect();
+        if !enabled_clis.is_empty() {
+            instructions.push_str(&format!(
+                "\n- External CLIs ready for agent dispatch (`cli=...` on spawn_agent/delegate_task/follow_up_chat): {}",
+                enabled_clis.join(", ")
+            ));
         }
         let mut definitions = definitions::builtins(
             root.is_some() || roles.full_access,
@@ -181,9 +194,11 @@ impl Tools {
                 | "list_tasks"
                 | "task_status"
                 | "list_models"
+                | "list_cli_workers"
                 | "read_skill"
                 | "read_attachment"
                 | "read_task_artifact"
+                | "present_files"
                 | "mcp_search_tools"
         )
     }
@@ -199,6 +214,7 @@ impl Tools {
         let name = call.call.name.as_str();
         match name {
             "list_models" => store.model_choices(&args).await,
+            "list_cli_workers" => list_cli_workers_output(store).await,
             "read_project_instructions" => {
                 let root = self.workspace_root(store, chat, &args).await?;
                 let directory = args["directory"].as_str().map(str::to_owned);
@@ -251,6 +267,14 @@ impl Tools {
             "read_attachment" | "read_task_artifact" => {
                 attachments::read(store, chat, name, &args).await
             }
+            "present_files" => {
+                let root = self.root.clone();
+                tokio::task::spawn_blocking(move || {
+                    present_files::execute_sync(root.as_deref(), &args)
+                })
+                .await
+                .map_err(Fault::internal)?
+            }
             "read_skill" => {
                 let id = required(&args, "skill_id")?;
                 let skill = self
@@ -297,6 +321,7 @@ impl Tools {
             "schedule_followup" => store.schedule_followup(run, args).await,
             "agent_credentials" => store.agent_credentials(run, &call.id, args).await,
             "list_models" => store.model_choices(&args).await,
+            "list_cli_workers" => list_cli_workers_output(store).await,
             "read_project_instructions" => {
                 let root = self.workspace_root(store, chat, &args).await?;
                 let directory = args["directory"].as_str().map(str::to_owned);
@@ -409,6 +434,14 @@ impl Tools {
             "read_attachment" | "read_task_artifact" => {
                 attachments::read(store, chat, name, &args).await
             }
+            "present_files" => {
+                let root = self.root.clone();
+                tokio::task::spawn_blocking(move || {
+                    present_files::execute_sync(root.as_deref(), &args)
+                })
+                .await
+                .map_err(Fault::internal)?
+            }
             "read_skill" => {
                 let id = required(&args, "skill_id")?;
                 let skill = self
@@ -468,4 +501,18 @@ pub(crate) fn tool_alias(detail: &Value) -> Option<String> {
     let server = detail["server_name"].as_str()?;
     let tool = detail["tool_name"].as_str()?;
     Some(format!("mcp__{server}__{tool}"))
+}
+
+async fn list_cli_workers_output(store: &Store) -> Result<Value> {
+    let workers = store.acp_workers().await?;
+    let detected = tokio::task::spawn_blocking(crate::acp::detect_local_cli_agents)
+        .await
+        .map_err(Fault::internal)?;
+    let available: Vec<_> = detected.into_iter().filter(|d| d.available).collect();
+    Ok(json!({
+        "ok": true,
+        "workers": workers,
+        "detected_available": available,
+        "usage": "Pass `cli` (e.g. 'claude', 'codex', 'gemini', 'opencode', 'kilo', 'qwen', 'cline', 'copilot', 'amp', 'auggie', 'droid', 'pi', 'iflow', 'crush', 'aider', 'vibe', 'kimi', 'goose', 'cursor', 'kiro') or `acp_worker_id` to spawn_agent / delegate_task / follow_up_chat."
+    }))
 }

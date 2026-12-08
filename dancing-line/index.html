@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>DIE FOR YOU · 为卿赴死 — 无畏契约原声 3D 立体台阶跳舞的线</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <canvas id="game-canvas"></canvas>
+
+  <!-- Minimalist In-Game HUD -->
+  <div id="hud" class="hud hidden">
+    <div class="hud-left">
+      <div class="pct-row">
+        <span id="hud-pct" class="pct-num">0%</span>
+        <div class="eq-bars" id="eq-bars" aria-hidden="true">
+          <span></span><span></span><span></span><span></span>
+        </div>
+      </div>
+      <div class="progress-track">
+        <div id="hud-progress-fill" class="progress-fill"></div>
+        <span class="cp-tick" style="left: 13.2%" title="第一存档点 · 硝烟迷城"></span>
+        <span class="cp-tick" style="left: 42.1%" title="第二存档点 · 烈焰迷宫"></span>
+        <span class="cp-tick" style="left: 63.8%" title="第三存档点 · 翡翠圣林"></span>
+        <span class="cp-tick" style="left: 76.6%" title="第四存档点 · 冠军破晓"></span>
+      </div>
+    </div>
+
+    <div class="hud-right">
+      <div class="stat-pill"><span class="icon-dia">◆</span><span id="hud-dia">0/10</span></div>
+      <div class="stat-pill"><span class="icon-crn">♛</span><span id="hud-crn">0/3</span></div>
+      <button id="btn-hud-guide" class="icon-btn active" title="节拍引导线 (G)">引</button>
+      <button id="btn-hud-auto" class="icon-btn" title="自动演示模式 (A)">演</button>
+      <button id="btn-hud-mute" class="icon-btn" title="静音开关 (M)">♪</button>
+      <button id="btn-hud-pause" class="icon-btn" title="暂停 (Esc / P)">❚❚</button>
+    </div>
+  </div>
+
+  <!-- Act / Checkpoint Cinematic Toast Banner -->
+  <div id="act-banner" class="act-banner hidden">
+    <div id="act-banner-zh" class="act-zh">第一幕 · 霓虹裂谷</div>
+    <div id="act-banner-en" class="act-en">SPLIT RETAKE</div>
+  </div>
+
+  <!-- Subtle Control Hint (fades out after intro) -->
+  <div id="play-hint" class="play-hint hidden">
+    <span>点击屏幕 / 按 <kbd>Space</kbd> 随音乐节拍转向</span>
+  </div>
+
+  <!-- Title Screen Overlay -->
+  <div id="screen-title" class="overlay-center">
+    <div class="title-card">
+      <div class="title-badge">VALORANT CHAMPIONS × CUSTOM WEBGL2 3D TERRAIN ENGINE</div>
+      <h1 class="game-title">DIE FOR YOU</h1>
+      <div class="game-subtitle">为卿赴死 · 95 BPM E♭ MINOR</div>
+      <p class="game-desc">
+        纯平立体错层台阶、8 处弹跳飞跃与 6 处悬崖下坠切换高低地形，致敬《Die For You》原版音轨与 MV 五幕：<br />
+        霓虹裂谷 · Brimstone 硝烟 · Phoenix 烈焰 · Sage 翡翠圣林 · 冠军破晓。
+      </p>
+
+      <div class="best-strip">
+        <div class="best-item">
+          <span class="best-label">最高进度</span>
+          <strong id="title-best-pct">0%</strong>
+        </div>
+        <div class="best-item">
+          <span class="best-label">棱镜钻石</span>
+          <strong id="title-best-dia">0 / 10</strong>
+        </div>
+        <div class="best-item">
+          <span class="best-label">金冠收集</span>
+          <strong id="title-best-crn">0 / 3</strong>
+        </div>
+      </div>
+
+      <div class="act-chips" title="选择任意篇章直接体验">
+        <button class="act-chip" data-act="1"><span>I</span>霓虹裂谷</button>
+        <button class="act-chip" data-act="2"><span>II</span>硝烟迷城</button>
+        <button class="act-chip" data-act="3"><span>III</span>烈焰迷宫</button>
+        <button class="act-chip" data-act="4"><span>IV</span>翡翠圣林</button>
+        <button class="act-chip" data-act="5"><span>V</span>冠军破晓</button>
+      </div>
+
+      <div class="audio-custom-row">
+        <label class="audio-upload-btn" for="inp-custom-audio">
+          <span>♪ 导入本地原曲 MP3/WAV</span>
+          <input type="file" id="inp-custom-audio" accept="audio/*" hidden />
+        </label>
+        <span id="custom-audio-name" class="custom-audio-name">当前：正在连接官方原版音频《Die For You》…</span>
+        <div id="offset-wrap" class="offset-wrap">
+          <label for="rng-audio-offset">微调对齐 <b id="lbl-audio-offset">0.00s</b></label>
+          <input type="range" id="rng-audio-offset" min="-5" max="5" step="0.05" value="0" />
+        </div>
+      </div>
+
+      <div class="toggle-row">
+        <label class="toggle-pill">
+          <input type="checkbox" id="chk-guide" checked />
+          <span>节拍引导线</span>
+        </label>
+        <label class="toggle-pill">
+          <input type="checkbox" id="chk-auto" />
+          <span>自动演示观赏</span>
+        </label>
+      </div>
+
+      <div class="btn-row">
+        <button id="btn-play" class="btn-primary">开始演奏</button>
+        <button id="btn-watch" class="btn-secondary">自动观赏全程</button>
+      </div>
+
+      <div class="hotkey-tip">
+        <a href="./editor.html" style="color:#ffd854; text-decoration:none; font-weight:700;">✦ 打开 3D 地图建模工作室</a> &nbsp;·&nbsp; <kbd>鼠标点击</kbd> / <kbd>Space</kbd> 转向 &nbsp;·&nbsp; <kbd>G</kbd> 引导线 &nbsp;·&nbsp; <kbd>A</kbd> 自动演示 &nbsp;·&nbsp; <kbd>R</kbd> 重来
+      </div>
+    </div>
+  </div>
+
+  <!-- Audio Synthesis Loading Overlay -->
+  <div id="screen-loading" class="overlay-center hidden">
+    <div class="modal-card compact">
+      <div class="spinner"></div>
+      <div id="loading-text" class="loading-text">正在合成《Die For You》电音摇滚交响音轨…</div>
+    </div>
+  </div>
+
+  <!-- Pause Overlay -->
+  <div id="screen-pause" class="overlay-center hidden">
+    <div class="modal-card">
+      <h2>已暂停</h2>
+      <p class="modal-sub">随时调整节奏辅助，或跳转至任意篇章练习</p>
+      <div class="act-chips">
+        <button class="act-chip" data-act="1"><span>I</span>霓虹裂谷</button>
+        <button class="act-chip" data-act="2"><span>II</span>硝烟迷城</button>
+        <button class="act-chip" data-act="3"><span>III</span>烈焰迷宫</button>
+        <button class="act-chip" data-act="4"><span>IV</span>翡翠圣林</button>
+        <button class="act-chip" data-act="5"><span>V</span>冠军破晓</button>
+      </div>
+      <div class="btn-col">
+        <button id="btn-resume" class="btn-primary">继续演奏</button>
+        <button id="btn-pause-restart" class="btn-secondary">从 0% 重新开始</button>
+        <button id="btn-pause-title" class="btn-ghost">返回主界面</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Crash / Retry Overlay -->
+  <div id="screen-dead" class="overlay-center hidden">
+    <div class="modal-card">
+      <div class="dead-pct" id="dead-pct">0%</div>
+      <div class="dead-label">旋律中断</div>
+      <div class="mini-stats">
+        <span><i class="icon-dia">◆</i> <b id="dead-dia">0/10</b></span>
+        <span><i class="icon-crn">♛</i> <b id="dead-crn">0/3</b></span>
+        <span>最高 <b id="dead-best">0%</b></span>
+      </div>
+      <div class="btn-col">
+        <button id="btn-retry-cp" class="btn-primary hidden">从存档点继续</button>
+        <button id="btn-retry-full" class="btn-primary">重新挑战 (0%)</button>
+        <button id="btn-retry-auto" class="btn-secondary">开启自动演示</button>
+        <button id="btn-dead-title" class="btn-ghost">返回主界面</button>
+      </div>
+      <div class="hotkey-tip">按 <kbd>Space</kbd> 或 <kbd>R</kbd> 快速重来</div>
+    </div>
+  </div>
+
+  <!-- Victory Overlay -->
+  <div id="screen-victory" class="overlay-center hidden">
+    <div class="modal-card victory-card">
+      <div class="title-badge">CHAMPIONS FRACTURE · COMPLETE</div>
+      <div class="victory-pct">100%</div>
+      <h2 id="victory-heading">完美通关 · DIE FOR YOU</h2>
+      <div class="mini-stats">
+        <span><i class="icon-dia">◆</i> <b id="vic-dia">10/10</b></span>
+        <span><i class="icon-crn">♛</i> <b id="vic-crn">3/3</b></span>
+      </div>
+      <div class="btn-col">
+        <button id="btn-vic-replay" class="btn-primary">再次演奏</button>
+        <button id="btn-vic-title" class="btn-ghost">返回主界面</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Original Audio Mini-Player Dock (bottom-left) -->
+  <div id="yt-dock" class="yt-dock">
+    <div class="yt-dock-head">
+      <span id="yt-status" class="yt-status">♪ 原版音频加载中…</span>
+      <div class="yt-dock-btns">
+        <button id="btn-yt-source" class="yt-mini-btn" title="切换官方纯享版 / MV 版">切MV</button>
+        <button id="btn-yt-toggle" class="yt-mini-btn" title="展开/收起播放器">收起</button>
+      </div>
+    </div>
+    <div id="yt-frame-wrap" class="yt-frame-wrap">
+      <div id="yt-player-mount"></div>
+    </div>
+  </div>
+
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>

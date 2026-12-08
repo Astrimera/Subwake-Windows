@@ -115,12 +115,19 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         "checks":{"type":"array","items":check_item,"description":"Machine-verifiable shell command checks. Put human-readable prose in criteria or check.label, and put ONLY executable commands in command. Leave empty when no command verification is required."},
         "artifacts":names,"depends_on":names,
         "isolation":{"type":["string","null"],"enum":["shared","worktree",null],"description":"Workspace isolation mode for parallel workers. Use 'worktree' to provision an isolated git worktree and branch for this worker so concurrent edits and builds cannot collide."},
-        "acp_worker_id":{"type":["string","null"],"description":"Optional registered ACP external worker ID (e.g. local Claude Code / Codex / Gemini CLI) to execute this delegated task."}});
+        "cli":{"type":["string","null"],"description":"Optional external coding CLI to run this dispatched agent (e.g. 'claude', 'codex', 'gemini', 'opencode', 'kilo', 'qwen', 'cline', 'copilot', 'amp', 'auggie', 'droid', 'pi', 'iflow', 'crush', 'aider', 'vibe', 'kimi', 'goose', 'cursor', 'kiro', or a registered worker name/ID). Call list_cli_workers to inspect available CLIs."},
+        "acp_worker_id":{"type":["string","null"],"description":"Optional registered external CLI / ACP worker ID (or CLI name/alias) to execute this delegated task."}});
     let mut list = vec![
         def(
             "list_models",
             "List configured models in saved preference order with pricing, auth source, efforts, and tested capabilities. Optionally require capabilities such as vision or tools.",
             json!({"requires":names}),
+            &[],
+        ),
+        def(
+            "list_cli_workers",
+            "List registered external coding CLI / ACP workers and locally installed market CLIs (Claude Code, Codex, Gemini, OpenCode, Kilo, Qwen, Cline, Copilot, Amp, Auggie, Droid, Pi, iFlow, Crush, Aider, Mistral Vibe, Kimi, Goose, Cursor, Kiro, etc.) that can be specified via `cli` or `acp_worker_id` when dispatching agents.",
+            json!({}),
             &[],
         ),
         def(
@@ -166,7 +173,9 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
                 "title": optional_string,
                 "new_chat": {"type": "boolean", "description": "Default false (reuse existing project chat). Set true ONLY to start a separate parallel conversation for an unrelated workstream."},
                 "model_id": optional_string,
-                "effort": optional_string
+                "effort": optional_string,
+                "cli": {"type": ["string", "null"], "description": "Optional external coding CLI (e.g. 'claude', 'codex', 'gemini', 'opencode', 'aider', etc.) to run this project conversation."},
+                "acp_worker_id": optional_string
             }),
             &["text"],
         ),
@@ -280,6 +289,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             }),
             &["url"],
         ),
+        crate::tools::present_files::definition(),
     ];
     if workspace {
         list.extend([

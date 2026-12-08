@@ -7,6 +7,7 @@ import {
   resolveChatIntensityPair,
 } from "./intensity";
 import { readWorkProposal } from "./responsibilities";
+import { readPresentedChatFiles } from "./chatFiles";
 import { isDelegationNotice } from "./v1Delegation";
 import { policyPermissions } from "../../electron/permissions.mjs";
 import type {
@@ -735,6 +736,10 @@ function formatToolOutputBrief(name: string, output: unknown): string {
     if (name === "view_image" && typeof rec.path === "string") {
       return `view_image · ${rec.path}`;
     }
+    if (name === "present_files" && Array.isArray(rec.items)) {
+      const title = typeof rec.title === "string" && rec.title.trim() ? rec.title.trim() : "";
+      return title ? `${title} (${rec.items.length} 项)` : `已展示 ${rec.items.length} 个文件`;
+    }
     if (name === "web_fetch" && typeof rec.url === "string") {
       const status = typeof rec.status === "number" ? ` (${rec.status})` : "";
       return `web_fetch${status} · ${rec.url.slice(0, 120)}`;
@@ -927,7 +932,9 @@ export function buildV1ConversationMessages(params: {
     } else if (item.type === "assistant") {
       const trimmedText = (item.text || "").trim();
       const calls = Array.isArray(item.calls)
-        ? item.calls.filter((call) => call.name !== "propose_responsibility")
+        ? item.calls.filter(
+            (call) => call.name !== "propose_responsibility" && call.name !== "present_files"
+          )
         : [];
       const hasCalls = calls.length > 0;
       // Render every non-empty assistant prose reply as a top-level visible message in both
@@ -967,16 +974,24 @@ export function buildV1ConversationMessages(params: {
       }
     } else if (item.type === "tool") {
       const proposal = item.name === "propose_responsibility" ? readWorkProposal(item.output) : null;
-      if (supervisor && !proposal) continue;
+      const presentedFiles =
+        item.name === "present_files" ? readPresentedChatFiles(item.output) : null;
+      if (supervisor && !proposal && !presentedFiles) continue;
+      const promoteToAssistant = Boolean(proposal || presentedFiles);
       out.push({
         id: `msg:${msg.seq}`,
         session_id: chatId,
         thread_id: chatId,
-        role: proposal ? "assistant" : "progress",
-        text: proposal?.plan.title || formatToolOutputBrief(item.name, item.output),
+        role: promoteToAssistant ? "assistant" : "progress",
+        text:
+          proposal?.plan.title ||
+          (presentedFiles
+            ? presentedFiles.title ||
+              presentedFiles.items.map((f) => f.label || f.name).join(" · ")
+            : formatToolOutputBrief(item.name, item.output)),
         status: "delivered",
         created: msg.created_at / 1000,
-        phase: proposal ? "final_answer" : "commentary",
+        phase: promoteToAssistant ? "final_answer" : "commentary",
         updated_revision: msg.seq,
         notification_sequence: msg.seq,
         seq: msg.seq,

@@ -812,6 +812,198 @@ rl.on("line", (line) => {
     backend.stop().await
 }
 
+/// Verifies native streaming CLI adaptation (Claude stream-json + session resume + PUT update +
+/// probe + shorthand `cli: "claude"` dispatch even under Codex global architecture and zero HTTP models).
+#[tokio::test]
+async fn native_cli_worker_stream_json_resume_and_shorthand_dispatch() -> Result<()> {
+    let node_bin = std::env::var_os("PATH")
+        .and_then(|path_var| {
+            std::env::split_paths(&path_var).find_map(|dir| {
+                for ext in ["", ".exe"] {
+                    let cand = dir.join(format!("node{ext}"));
+                    if cand.is_file() {
+                        return Some(cand.to_string_lossy().into_owned());
+                    }
+                }
+                None
+            })
+        })
+        .expect("node executable must be on PATH");
+
+    let temp = tempfile::tempdir()?;
+    let project_dir = temp.path().join("proj");
+    tokio::fs::create_dir(&project_dir).await?;
+    let mock_cli = project_dir.join("mock_claude.js");
+    std::fs::write(
+        &mock_cli,
+        r#"
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("mock-claude 2.9.9");
+  process.exit(0);
+}
+let stdinData = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { stdinData += c; });
+process.stdin.on("end", () => {
+  const resumeIdx = args.indexOf("--resume");
+  const sid = resumeIdx >= 0 ? args[resumeIdx + 1] : "cl-session-777";
+  const permIdx = args.indexOf("--permission-mode");
+  const mode = permIdx >= 0 ? args[permIdx + 1] : "default";
+  console.log(JSON.stringify({ type: "system", subtype: "init", session_id: sid }));
+  console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "thinking", thinking: "analyzing" }, { type: "text", text: `CLI(${sid}|${mode}): ${stdinData.trim()}` }] } }));
+  console.log(JSON.stringify({ type: "result", subtype: "success", session_id: sid, result: `CLI(${sid}|${mode}): ${stdinData.trim()}` }));
+});
+"#,
+    )?;
+    // On Windows create a tiny .cmd wrapper so `--version` probe also hits mock_claude.js cleanly
+    #[cfg(windows)]
+    let wrapper_cmd = {
+        let cmd_path = project_dir.join("mock-claude.cmd");
+        std::fs::write(
+            &cmd_path,
+            format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node_bin, mock_cli.display()),
+        )?;
+        cmd_path.to_string_lossy().into_owned()
+    };
+    #[cfg(not(windows))]
+    let wrapper_cmd = {
+        let sh_path = project_dir.join("mock-claude.sh");
+        std::fs::write(
+            &sh_path,
+            format!("#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n", node_bin, mock_cli.display()),
+        )?;
+        sh_path.to_string_lossy().into_owned()
+    };
+
+    let backend = Backend::start(&temp.path().join("data"), &temp.path().join("ex")).await?;
+    let project = backend
+        .post("/projects", json!({"title": "CliProj", "root": project_dir}))
+        .await?;
+
+    // Register a `claude` worker (auto protocol -> native CLI stream-json!)
+    let worker = backend
+        .post(
+            "/acp-workers",
+            json!({
+                "name": "Mock Claude Code",
+                "kind": "claude",
+                "command": wrapper_cmd,
+                "protocol": "auto",
+                "model": "claude-sonnet-4-6"
+            }),
+        )
+        .await?;
+    let worker_id = id(&worker).to_owned();
+    assert_eq!(worker["kind"], "claude");
+    assert_eq!(worker["protocol"], "auto");
+
+    // Probe checks binary resolution + version extraction
+    let probe = backend
+        .post(&format!("/acp-workers/{worker_id}/probe"), json!({}))
+        .await?;
+    assert_eq!(probe["probe"]["ok"], true);
+    assert_eq!(probe["probe"]["effective_protocol"], "cli");
+    assert!(
+        probe["probe"]["version"]
+            .as_str()
+            .unwrap_or("")
+            .contains("mock-claude 2.9.9")
+    );
+
+    // Update worker via PUT
+    let updated = backend
+        .put(
+            &format!("/acp-workers/{worker_id}"),
+            json!({"name": "Claude Code Verified", "enabled": true}),
+        )
+        .await?;
+    assert_eq!(updated["name"], "Claude Code Verified");
+
+    // Turn 1: fresh session with read_only=true -> `--permission-mode plan`
+    let t1 = backend
+        .post(
+            &format!("/acp-workers/{worker_id}/run"),
+            json!({
+                "project_id": id(&project),
+                "task_id": "cli-task-1",
+                "prompt": "inspect code",
+                "read_only": true
+            }),
+        )
+        .await?;
+    assert_eq!(t1["outcome"]["external_session_id"], "cl-session-777");
+    assert_eq!(t1["outcome"]["resumed_existing_session"], false);
+    assert_eq!(t1["outcome"]["protocol_used"], "cli");
+    assert_eq!(t1["outcome"]["output_text"], "CLI(cl-session-777|plan): inspect code");
+
+    // Turn 2: resumes `cl-session-777` via `--resume cl-session-777`!
+    let t2 = backend
+        .post(
+            &format!("/acp-workers/{worker_id}/run"),
+            json!({
+                "project_id": id(&project),
+                "task_id": "cli-task-1",
+                "prompt": "follow up"
+            }),
+        )
+        .await?;
+    assert_eq!(t2["outcome"]["external_session_id"], "cl-session-777");
+    assert_eq!(t2["outcome"]["resumed_existing_session"], true);
+    assert_eq!(t2["outcome"]["output_text"], "CLI(cl-session-777|acceptEdits): follow up");
+
+    // Switch global architecture to Codex and dispatch an agent task using shorthand `cli: "claude"`
+    // with ZERO configured HTTP models!
+    let _ = backend
+        .put(
+            "/agent-architecture",
+            json!({
+                "architecture": "codex",
+                "compact_after_tokens": 32768,
+                "retain_recent_tokens": 8192
+            }),
+        )
+        .await?;
+    let manager = backend
+        .post("/chats", json!({"title": "Supervisor", "project_id": id(&project)}))
+        .await?;
+    let task = backend
+        .post(
+            &format!("/chats/{}/tasks", id(&manager)),
+            json!({
+                "request_id": "dispatch-claude-cli",
+                "title": "Run on Claude CLI",
+                "brief": "summarize repo",
+                "project_id": id(&project),
+                "cli": "claude"
+            }),
+        )
+        .await?;
+    assert_eq!(task["spec"]["acp_worker_id"], worker_id);
+    let target_chat_id = task["target_chat_id"].as_str().expect("target chat id").to_owned();
+
+    // Poll briefly until the background CLI worker finishes the run and records the reply
+    let mut final_reply = String::new();
+    for _ in 0..40 {
+        let msgs = backend.get(&format!("/chats/{target_chat_id}/messages")).await?;
+        if let Some(arr) = msgs["messages"].as_array() {
+            if let Some(text) = arr.iter().rev().find_map(|m| {
+                (m["item"]["type"] == "assistant").then(|| m["item"]["text"].as_str()).flatten()
+            }) {
+                final_reply = text.to_owned();
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        final_reply.contains("CLI(cl-session-777|acceptEdits):"),
+        "expected dispatched CLI worker reply, got: {final_reply:?}"
+    );
+
+    backend.stop().await
+}
+
 #[tokio::test]
 async fn im_channel_masks_the_destination_and_honors_remote_receipts() -> Result<()> {
     let sink = Server::start(

@@ -17,6 +17,8 @@ import "./styles/delegation.css";
 import "./styles/chat-unified.css";
 import "./styles/prism-flow.css";
 import "./styles/ui-3d.css";
+import "./styles/room-architecture.css";
+import "./styles/room-workspace.css";
 import { I18nProvider } from "./i18n";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { App } from "./App";

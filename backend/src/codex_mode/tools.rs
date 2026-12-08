@@ -106,6 +106,7 @@ pub fn build_codex_wire_tools(
         specs.push(view_image_spec());
     }
     specs.push(crate::browser::codex_wire_spec());
+    specs.push(crate::tools::present_files::codex_wire_spec());
 
     // 4. Multi-agent V1 tools (`multi_agent_v1` namespace sorted alphabetically)
     if is_root_thread {
@@ -177,7 +178,8 @@ pub fn supports_parallel_tool_calls(name: &str, mcp: &CodexMcpManager) -> bool {
         | "tool_search"
         | "list_mcp_resources"
         | "list_mcp_resource_templates"
-        | "read_mcp_resource" => true,
+        | "read_mcp_resource"
+        | "present_files" => true,
         "apply_patch"
         | "subwake_browser"
         | "update_plan"
@@ -422,7 +424,9 @@ fn spawn_agent_spec() -> Value {
                 "fork_context": { "type": "boolean", "description": "If true, forks parent conversation history into the sub-agent." },
                 "message": { "type": "string", "description": "Initial instructions for the sub-agent." },
                 "model": { "type": "string", "description": "Configured model ID or unique model name. Defaults to the parent run model." },
-                "reasoning_effort": { "type": "string", "description": "Optional reasoning effort override." }
+                "reasoning_effort": { "type": "string", "description": "Optional reasoning effort override." },
+                "cli": { "type": "string", "description": "Optional external coding CLI to run this sub-agent (e.g. 'claude', 'codex', 'gemini', 'opencode', 'kilo', 'qwen', 'cline', 'copilot', 'amp', 'auggie', 'droid', 'pi', 'iflow', 'crush', 'aider', 'vibe', 'kimi', 'goose', 'cursor', 'kiro', or a registered worker ID/name)." },
+                "acp_worker_id": { "type": "string", "description": "Optional registered external CLI/ACP worker ID." }
             },
             "additionalProperties": false
         }
@@ -1167,6 +1171,20 @@ pub async fn execute_codex_multi_agent(
             let fork_context = args["fork_context"].as_bool().unwrap_or(false);
             let mut settings = parent_chat.settings.clone();
             settings.agent_mode = Some("codex".into());
+            let requested_cli = args["acp_worker_id"]
+                .as_str()
+                .or_else(|| args["cli"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut bound_cli: Option<(String, String)> = None;
+            if let Some(cli_ref) = requested_cli {
+                let worker = service.store.resolve_cli_worker_ref(cli_ref).await?;
+                bound_cli = Some((worker.id.clone(), worker.kind.clone()));
+                settings.acp_worker_id = Some(worker.id);
+                settings.agent_mode = Some("subwake".into());
+            } else {
+                settings.acp_worker_id = None;
+            }
             let model = if let Some(selected) = args["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 let configured = service.store.models().await?;
                 if configured.iter().any(|m| m.id == selected) {
@@ -1186,9 +1204,13 @@ pub async fn execute_codex_multi_agent(
                 .filter(|s| !s.is_empty()).map(str::to_owned)
                 .or_else(|| if model == parent_run.model_id { parent_run.effort.clone() } else { None });
             settings.model_id = Some(model);
-            let title = nickname
-                .clone()
-                .unwrap_or_else(|| "Codex sub-agent".to_owned());
+            let title = nickname.clone().unwrap_or_else(|| {
+                if let Some((_, ref kind)) = bound_cli {
+                    format!("{kind} CLI sub-agent")
+                } else {
+                    "Codex sub-agent".to_owned()
+                }
+            });
 
             let req = crate::store::Submission {
                 request_id: crate::types::id(),
@@ -1206,11 +1228,15 @@ pub async fn execute_codex_multi_agent(
                 crate::store::ForkRequest { at_message_seq: None, title: Some(title) },
                 Some((settings, req)), fork_context,
             ).await?;
-            Ok(json!({
+            let mut resp = json!({
                 "agent_id": child_chat.id,
                 "nickname": nickname,
-            })
-            .to_string())
+            });
+            if let Some((wid, kind)) = bound_cli {
+                resp["acp_worker_id"] = json!(wid);
+                resp["cli"] = json!(kind);
+            }
+            Ok(resp.to_string())
         }
         "send_input" => {
             let target = args["target"]
@@ -1415,6 +1441,7 @@ mod tests {
                 "apply_patch",
                 "view_image",
                 "subwake_browser",
+                "present_files",
                 "multi_agent_v1",
                 "web_search",
             ]

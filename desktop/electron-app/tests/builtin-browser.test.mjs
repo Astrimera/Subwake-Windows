@@ -14,6 +14,9 @@ const {
   buildHumanDragPath,
   buildHumanScrollChunks,
   buildHumanTypingDelays,
+  pickHumanPointInRect,
+  sampleHumanClickTimings,
+  humanVelocityProgress,
 } = require(path.join(appRoot, "electron", "humanTrajectory.cjs"));
 
 const {
@@ -111,6 +114,219 @@ describe("electron/humanTrajectory.cjs", () => {
     const delays = buildHumanTypingDelays(text, { humanize: true });
     assert.equal(delays.length, Array.from(text).length);
     assert.ok(delays.every((d) => Number.isFinite(d) && d >= 10 && d <= 400));
+  });
+
+  it("uses an asymmetric human velocity profile (early peak acceleration, extended homing tail)", () => {
+    const dt = 0.01;
+    let peakT = 0;
+    let peakV = -1;
+    for (let i = 1; i < 100; i += 1) {
+      const t = i * dt;
+      const v = (humanVelocityProgress(t + dt * 0.5, 1.35) - humanVelocityProgress(t - dt * 0.5, 1.35)) / dt;
+      if (v > peakV) {
+        peakV = v;
+        peakT = t;
+      }
+    }
+    assert.ok(peakT > 0.25 && peakT < 0.46, `expected early human speed peak (<0.46), got t=${peakT}`);
+    assert.equal(humanVelocityProgress(0, 1.35), 0);
+    assert.equal(humanVelocityProgress(1, 1.35), 1);
+  });
+
+  it("scales duration by Fitts's Law (smaller targets take longer than large targets)", () => {
+    let smallTotal = 0;
+    let largeTotal = 0;
+    const trials = 12;
+    for (let s = 1; s <= trials; s += 1) {
+      const pSmall = buildHumanMousePath({
+        fromX: 80,
+        fromY: 120,
+        toX: 780,
+        toY: 520,
+        targetWidth: 14,
+        targetHeight: 14,
+        seed: 1000 + s,
+      });
+      const pLarge = buildHumanMousePath({
+        fromX: 80,
+        fromY: 120,
+        toX: 780,
+        toY: 520,
+        targetWidth: 180,
+        targetHeight: 120,
+        seed: 1000 + s,
+      });
+      smallTotal += pSmall.reduce((acc, p) => acc + p.delayMs, 0);
+      largeTotal += pLarge.reduce((acc, p) => acc + p.delayMs, 0);
+    }
+    assert.ok(
+      smallTotal > largeTotal,
+      `expected smaller target to take longer under Fitts's Law: small=${smallTotal}ms vs large=${largeTotal}ms`
+    );
+  });
+
+  it("blends departure direction smoothly from prevAngle and avoids white-noise reversals", () => {
+    const pts = buildHumanMousePath({
+      fromX: 200,
+      fromY: 400,
+      toX: 760,
+      toY: 400,
+      prevAngle: -Math.PI / 3, // came in moving up-right
+      arcFactor: 0.1,
+      overshoot: false,
+      seed: 42,
+    });
+    assert.ok(pts.length >= 16, `expected high-frequency smooth trajectory, got ${pts.length}`);
+    assert.equal(pts[pts.length - 1].x, 760);
+    assert.equal(pts[pts.length - 1].y, 400);
+    // Departure momentum from up-right should lift early points upward (y < 400)
+    const earlyMinY = Math.min(...pts.slice(0, Math.floor(pts.length * 0.35)).map((p) => p.y));
+    assert.ok(earlyMinY < 395, `expected departure momentum upward lift, got minY=${earlyMinY}`);
+    // Mid-flight horizontal motion should progress forward smoothly without noisy backward zig-zags
+    const mid = pts.slice(2, pts.length - 2);
+    const backwardSteps = mid.filter((p) => p.movementX < -2).length;
+    assert.equal(backwardSteps, 0, `unexpected noisy backward zig-zags: ${backwardSteps}`);
+  });
+
+  it("picks organic 2D Gaussian landing points safely inside element bounds", () => {
+    const rect = [100, 200, 220, 48];
+    const xs = new Set();
+    const ys = new Set();
+    for (let s = 1; s <= 40; s += 1) {
+      const pt = pickHumanPointInRect(rect, {
+        fromX: 40,
+        fromY: 220,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        seed: 500 + s,
+      });
+      assert.ok(pt.x >= 104 && pt.x <= 316, `x=${pt.x} outside safe rect bounds`);
+      assert.ok(pt.y >= 204 && pt.y <= 244, `y=${pt.y} outside safe rect bounds`);
+      xs.add(pt.x);
+      ys.add(pt.y);
+    }
+    assert.ok(xs.size >= 10, `expected natural X dispersion inside button, got ${xs.size} unique X`);
+    assert.ok(ys.size >= 5, `expected natural Y dispersion inside button, got ${ys.size} unique Y`);
+
+    // Tiny icon must stay tightly centered inside bounds
+    const tiny = pickHumanPointInRect([300, 300, 10, 10], { seed: 7 });
+    assert.ok(tiny.x >= 302 && tiny.x <= 308);
+    assert.ok(tiny.y >= 302 && tiny.y <= 308);
+  });
+
+  it("generates realistic lognormal click timings and safe micro-slip only on larger targets", () => {
+    const single = sampleHumanClickTimings({ targetWidth: 120, targetHeight: 40, clickCount: 1, seed: 11 });
+    assert.ok(single.preClickMs >= 20 && single.preClickMs <= 145);
+    assert.equal(single.presses.length, 1);
+    assert.ok(single.presses[0].holdMs >= 36 && single.presses[0].holdMs <= 155);
+
+    const dbl = sampleHumanClickTimings({ targetWidth: 14, targetHeight: 14, clickCount: 2, seed: 12 });
+    assert.equal(dbl.presses.length, 2);
+    assert.ok(dbl.presses[0].afterMs >= 48 && dbl.presses[0].afterMs <= 165);
+    // Tiny targets must never slip during press
+    assert.equal(dbl.presses[0].slipX, 0);
+    assert.equal(dbl.presses[0].slipY, 0);
+  });
+
+  it("models wheel scroll inertia decay with increasing inter-tick cadence", () => {
+    const chunks = buildHumanScrollChunks({ deltaY: 900, smooth: true, seed: 77 });
+    assert.ok(chunks.length >= 6);
+    assert.equal(chunks.reduce((a, c) => a + c.deltaY, 0), 900);
+    const firstThirdAvgDelay =
+      chunks.slice(0, 3).reduce((a, c) => a + c.delayMs, 0) / 3;
+    const lastThirdAvgDelay =
+      chunks.slice(-3).reduce((a, c) => a + c.delayMs, 0) / 3;
+    assert.ok(
+      lastThirdAvgDelay >= firstThirdAvgDelay,
+      `expected scroll cadence to slow as inertia decays: start=${firstThirdAvgDelay}ms, end=${lastThirdAvgDelay}ms`
+    );
+  });
+
+  it("exhibits high-probability bounded physical overshoot and pullback reversal on medium/long moves", () => {
+    const trials = 36;
+    let overshootCount = 0;
+    let reversalCount = 0;
+    let maxOvershootPx = 0;
+    const dx = 420;
+    const dy = 140;
+    const dist = Math.hypot(dx, dy);
+    const ux = dx / dist;
+    const uy = dy / dist;
+
+    for (let s = 1; s <= trials; s += 1) {
+      const pts = buildHumanMousePath({
+        fromX: 140,
+        fromY: 180,
+        toX: 560,
+        toY: 320,
+        viewportWidth: 1280,
+        viewportHeight: 820,
+        seed: 2000 + s,
+      });
+      const last = pts[pts.length - 1];
+      assert.equal(last.x, 560);
+      assert.equal(last.y, 320);
+
+      let maxOver = 0;
+      let reversed = false;
+      for (const p of pts) {
+        const proj = (p.x - 140) * ux + (p.y - 180) * uy;
+        if (proj - dist > maxOver) maxOver = proj - dist;
+        if (maxOver > 2 && p.movementX * ux + p.movementY * uy < 0) reversed = true;
+      }
+      if (maxOver > 1.5) overshootCount += 1;
+      if (reversed) reversalCount += 1;
+      if (maxOver > maxOvershootPx) maxOvershootPx = maxOver;
+    }
+
+    assert.ok(
+      overshootCount / trials >= 0.65,
+      `expected high-probability overshoot (>=65%), got ${overshootCount}/${trials}`
+    );
+    assert.ok(
+      reversalCount / trials >= 0.55,
+      `expected genuine pullback reversals after overshoot, got ${reversalCount}/${trials}`
+    );
+    assert.ok(
+      maxOvershootPx <= 45,
+      `expected bounded realistic human overshoot (<=45px), got ${maxOvershootPx.toFixed(1)}px`
+    );
+  });
+
+  it("performs continuous fine homing micro-adjustments and organic hand-instability variation across seeds", () => {
+    const signatures = new Set();
+    for (let s = 1; s <= 12; s += 1) {
+      const pts = buildHumanMousePath({
+        fromX: 120,
+        fromY: 220,
+        toX: 540,
+        toY: 380,
+        viewportWidth: 1280,
+        viewportHeight: 820,
+        seed: 3100 + s,
+      });
+      assert.ok(pts.length >= 16);
+      assert.equal(pts[pts.length - 1].x, 540);
+      assert.equal(pts[pts.length - 1].y, 380);
+
+      // Verify cumulative tMs matches emitted delayMs sum accurately
+      const delaySum = pts.reduce((acc, p) => acc + p.delayMs, 0);
+      assert.equal(pts[pts.length - 1].tMs, delaySum);
+
+      // Verify fine homing tail: final 25% of steps are delicate micro-adjustments
+      const tail = pts.slice(Math.floor(pts.length * 0.75));
+      const avgTailStep =
+        tail.reduce((acc, p) => acc + Math.hypot(p.movementX, p.movementY), 0) / tail.length;
+      assert.ok(
+        avgTailStep <= 6.5,
+        `expected delicate micro-adjustment homing tail (<=6.5px/step), got ${avgTailStep.toFixed(2)}`
+      );
+
+      // Record midpoint signature to confirm hand instability yields unique paths per seed
+      const mid = pts[Math.floor(pts.length * 0.5)];
+      signatures.add(`${mid.x},${mid.y},${pts.length}`);
+    }
+    assert.ok(signatures.size >= 8, `expected unique organic trajectories across seeds, got ${signatures.size}`);
   });
 });
 

@@ -88,7 +88,7 @@ function isAllowedHref(href: string): boolean {
 function extractLocalFilePath(rawText: string): string | null {
   const trimmed = rawText.trim();
   if (!trimmed || trimmed.length > MAX_LOCAL_PATH_LENGTH) return null;
-  if (/\s/.test(trimmed)) return null;
+  if (/[\r\n\t]/.test(trimmed)) return null;
   if (/^(?:https?|ftp|mailto|file|data|javascript|vbscript|blob|about|ws|wss):/i.test(trimmed)) {
     return null;
   }
@@ -100,10 +100,12 @@ function extractLocalFilePath(rawText: string): string | null {
   const stripped = trimmed.replace(LINE_SUFFIX_RE, "");
   if (!stripped || stripped.length < 2) return null;
 
-  // 1. Windows absolute path: e.g. F:\subwake\src\App.tsx or C:/proj/file.ts
-  if (/^[A-Za-z]:[\\/][^\s<>"|?*:]+$/.test(stripped)) {
+  // 1. Windows absolute path (supports spaces inside folder/file names, e.g. F:\dir\My Report.docx)
+  if (/^[A-Za-z]:[\\/][^\r\n<>"|?*:]+$/.test(stripped) && !/\s{2,}/.test(stripped)) {
     return trimmed;
   }
+
+  if (/\s/.test(trimmed)) return null;
 
   // Non-Windows paths must not contain extra colons after stripping :line(:col)
   if (stripped.includes(":")) return null;

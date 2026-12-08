@@ -1,6 +1,6 @@
 "use strict";
 
-const { contextBridge, ipcRenderer } = require("electron");
+const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
 const subwakeBridge = Object.freeze({
   request(routePath, body, options) {
@@ -73,6 +73,43 @@ const subwakeBridge = Object.freeze({
       targetPath,
       Boolean(revealOnly)
     );
+  },
+
+  inspectLocalPaths(paths, options) {
+    const cleanPaths = Array.isArray(paths)
+      ? paths.filter((p) => typeof p === "string").slice(0, 32)
+      : [];
+    const cleanOptions =
+      options && typeof options === "object"
+        ? {
+            includeThumbnails: Boolean(options.includeThumbnails),
+            includeChildren: options.includeChildren !== false,
+            maxChildren:
+              typeof options.maxChildren === "number" ? options.maxChildren : undefined,
+          }
+        : undefined;
+    return ipcRenderer.invoke("subwake:inspect-local-paths", cleanPaths, cleanOptions);
+  },
+
+  previewLocalFile(targetPath) {
+    return ipcRenderer.invoke("subwake:preview-local-file", targetPath);
+  },
+
+  startFileDrag(targetPath) {
+    if (typeof targetPath !== "string" || !targetPath.trim()) return;
+    ipcRenderer.send("subwake:start-file-drag", targetPath);
+  },
+
+  getPathForFile(file) {
+    try {
+      if (webUtils && typeof webUtils.getPathForFile === "function") {
+        const resolved = webUtils.getPathForFile(file);
+        return typeof resolved === "string" && resolved.trim() ? resolved.trim() : "";
+      }
+    } catch {
+      // Non-native File objects (e.g. pasted blobs) have no disk path
+    }
+    return "";
   },
 
   openExternal(url) {
@@ -664,6 +701,10 @@ const subwakeBridge = Object.freeze({
 
   getBuiltinBrowserStatus() {
     return ipcRenderer.invoke("subwake:browser-status");
+  },
+
+  previewBuiltinBrowserTab(id, url) {
+    return ipcRenderer.invoke("subwake:browser-tab-preview", id, url);
   },
 
   runBuiltinBrowserAction(payload) {

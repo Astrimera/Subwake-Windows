@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DIE FOR YOU · 3D 地图场景建模工作室</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #0b0e18; font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; color: #eef2ff; }
+    #studio-canvas { display: block; width: 100%; height: 100%; cursor: grab; }
+    #studio-canvas:active { cursor: grabbing; }
+
+    .studio-top {
+      position: fixed; top: 12px; left: 12px; right: 326px; z-index: 20;
+      display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+      padding: 10px 14px; border-radius: 14px;
+      background: rgba(12, 16, 28, 0.82); border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(12px);
+    }
+    .brand-tag {
+      font-size: 12px; font-weight: 800; letter-spacing: 1px; color: #ffd854;
+      padding: 4px 10px; border-radius: 8px; background: rgba(255, 216, 84, 0.14);
+      border: 1px solid rgba(255, 216, 84, 0.35);
+    }
+    .act-btn, .mode-btn, .pill-btn {
+      padding: 5px 10px; border-radius: 8px; font-size: 12px; font-weight: 600; cursor: pointer;
+      border: 1px solid rgba(255, 255, 255, 0.16); background: rgba(255, 255, 255, 0.06); color: #dce4ff;
+      transition: all 0.15s ease; text-decoration: none;
+    }
+    .act-btn:hover, .mode-btn:hover, .pill-btn:hover { background: rgba(255, 216, 84, 0.18); border-color: rgba(255, 216, 84, 0.5); }
+    .mode-btn.active, .pill-btn.active { background: rgba(62, 242, 255, 0.2); border-color: #3ef2ff; color: #fff; }
+    select.preset-sel {
+      padding: 5px 8px; border-radius: 8px; background: #151b2e; color: #eef2ff;
+      border: 1px solid rgba(255, 255, 255, 0.2); font-size: 12px; max-width: 240px;
+    }
+
+    .studio-stats {
+      margin-left: auto; display: flex; gap: 10px; align-items: center; font-size: 12px; color: #b8c6eb;
+    }
+    .topo-badge {
+      padding: 3px 9px; border-radius: 999px; font-weight: 700; font-size: 11px;
+      background: rgba(255, 56, 92, 0.22); border: 1px solid rgba(255, 56, 92, 0.5); color: #ffd6de;
+    }
+
+    .studio-right {
+      position: fixed; top: 12px; right: 12px; bottom: 76px; width: 302px; z-index: 20;
+      display: flex; flex-direction: column; gap: 10px; padding: 14px; border-radius: 14px;
+      background: rgba(12, 16, 28, 0.86); border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(14px); overflow-y: auto;
+    }
+    .panel-title { font-size: 13px; font-weight: 700; color: #ffe285; letter-spacing: 0.5px; }
+    .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #c7d2f0; }
+    .field-row { display: flex; justify-content: space-between; align-items: center; }
+    .field select, .field input[type="range"] { width: 100%; accent-color: #ff4764; }
+    .field select {
+      padding: 6px 8px; border-radius: 8px; background: #161c30; color: #fff;
+      border: 1px solid rgba(255, 255, 255, 0.2); font-size: 12px;
+    }
+    .clear-status {
+      padding: 6px 10px; border-radius: 8px; font-size: 12px; font-weight: 600; text-align: center;
+    }
+    .clear-ok { background: rgba(48, 255, 186, 0.14); border: 1px solid rgba(48, 255, 186, 0.45); color: #8affdc; }
+    .clear-warn { background: rgba(255, 56, 92, 0.18); border: 1px solid rgba(255, 56, 92, 0.5); color: #ff9cb0; }
+
+    .btn-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
+    .btn-accent {
+      grid-column: span 2; padding: 9px 12px; border-radius: 10px; border: none; font-weight: 700; font-size: 13px;
+      cursor: pointer; color: #141826; background: linear-gradient(135deg, #ffe285, #ff5468);
+    }
+    .btn-save {
+      grid-column: span 2; padding: 9px 12px; border-radius: 10px; border: 1px solid rgba(62, 242, 255, 0.55);
+      background: rgba(62, 242, 255, 0.18); color: #d6fbff; font-weight: 700; font-size: 13px; cursor: pointer;
+    }
+    .custom-list {
+      margin-top: 4px; max-height: 150px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px;
+      font-size: 11px; color: #aebce0;
+    }
+    .custom-item {
+      display: flex; justify-content: space-between; align-items: center;
+      padding: 4px 8px; border-radius: 6px; background: rgba(255, 255, 255, 0.05);
+    }
+
+    .studio-bottom {
+      position: fixed; left: 12px; right: 12px; bottom: 12px; z-index: 20;
+      padding: 10px 14px; border-radius: 14px;
+      background: rgba(12, 16, 28, 0.86); border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(12px); display: flex; flex-direction: column; gap: 6px;
+    }
+    .zone-strip {
+      display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: rgba(255,255,255,0.08);
+    }
+    .zone-seg { height: 100%; opacity: 0.9; }
+    .scrubber-row { display: flex; align-items: center; gap: 12px; font-size: 12px; }
+    .scrubber-row input[type="range"] { flex: 1; accent-color: #ffd854; }
+
+    .ui-hidden .studio-top, .ui-hidden .studio-right, .ui-hidden .studio-bottom { display: none; }
+    #btn-restore-ui {
+      position: fixed; top: 12px; right: 12px; z-index: 30; display: none;
+    }
+    .ui-hidden #btn-restore-ui { display: inline-block; }
+    #gallery-canvas {
+      position: fixed; inset: 0; width: 100%; height: 100%; z-index: 25; display: none; background: #090c14;
+    }
+    .gallery-mode #gallery-canvas { display: block; }
+    .gallery-mode .studio-right, .gallery-mode .studio-bottom { display: none; }
+    .gallery-mode .studio-top { right: 12px; }
+  </style>
+</head>
+<body>
+  <canvas id="studio-canvas"></canvas>
+  <canvas id="gallery-canvas"></canvas>
+
+  <button id="btn-restore-ui" class="pill-btn">显示面板 (H)</button>
+
+  <div class="studio-top">
+    <span class="brand-tag">3D 地图建模工作室</span>
+    <button class="act-btn" data-beat="8">I 霓虹街区</button>
+    <button class="act-btn" data-beat="56">II 隐匿石径</button>
+    <button class="act-btn" data-beat="150">III 熔岩暗道</button>
+    <button class="act-btn" data-beat="202">IV 翡翠庭院</button>
+    <button class="act-btn" data-beat="272">V 星镜广场</button>
+
+    <select id="sel-preset" class="preset-sel" title="预设机位快速检验"></select>
+
+    <button id="btn-cam-game" class="mode-btn active">实机视角</button>
+    <button id="btn-cam-orbit" class="mode-btn">自由环绕</button>
+    <button id="btn-cam-top" class="mode-btn">蓝图俯视</button>
+    <button id="btn-toggle-guide" class="pill-btn active">引导线与安全走廊</button>
+    <button id="btn-gallery" class="pill-btn">📸 六幕全景画廊</button>
+    <button id="btn-hide-ui" class="pill-btn">纯视图 (H)</button>
+    <a class="pill-btn" href="./index.html">▶ 进入试玩</a>
+
+    <div class="studio-stats">
+      <span id="stat-beat">Beat 0.0</span>
+      <span id="stat-elev">Y 0.0</span>
+      <span id="stat-zone" class="topo-badge">open_plaza</span>
+      <span id="stat-tris">Tris 0</span>
+    </div>
+  </div>
+
+  <aside class="studio-right">
+    <div class="panel-title">沿引导线参数化建模放置</div>
+    <div class="field">
+      <div class="field-row"><span>预制构件 (24种多部件3D)</span></div>
+      <select id="sel-prefab"></select>
+    </div>
+
+    <div class="field">
+      <div class="field-row"><span>横移偏移 (Lat)</span><b id="val-lat">-5.5u</b></div>
+      <input id="rng-lat" type="range" min="-20" max="20" step="0.5" value="-5.5" />
+    </div>
+
+    <div class="field">
+      <div class="field-row"><span>垂直高度 (dY)</span><b id="val-dy">0.0u</b></div>
+      <input id="rng-dy" type="range" min="-6" max="8" step="0.2" value="0" />
+    </div>
+
+    <div class="field">
+      <div class="field-row"><span>局部朝向 (Rot)</span><b id="val-rot">0°</b></div>
+      <input id="rng-rot" type="range" min="-180" max="180" step="15" value="0" />
+    </div>
+
+    <div class="field">
+      <div class="field-row"><span>比例缩放 (Scale)</span><b id="val-scale">1.00x</b></div>
+      <input id="rng-scale" type="range" min="0.5" max="2.2" step="0.05" value="1.0" />
+    </div>
+
+    <div id="clear-indicator" class="clear-status clear-ok">安全可放置（不阻塞主线走廊）</div>
+
+    <div class="btn-grid">
+      <button id="btn-place-prop" class="btn-accent">＋ 在当前引导线放置模型</button>
+      <button id="btn-undo-prop" class="pill-btn">撤销上一个</button>
+      <button id="btn-clear-props" class="pill-btn">清空自定义</button>
+      <button id="btn-save-bp" class="btn-save">保存到关卡蓝图 (同步至游戏)</button>
+      <button id="btn-export-bp" class="pill-btn" style="grid-column: span 2;">导出蓝图 JSON</button>
+    </div>
+
+    <div id="save-msg" style="font-size:11px; color:#8affdc; min-height:16px;"></div>
+
+    <div class="panel-title">自定义放置列表 (<span id="custom-count">0</span>)</div>
+    <div id="custom-list" class="custom-list"></div>
+
+    <div style="font-size:11px; color:#8c9bc2; line-height:1.5; margin-top:auto;">
+      操作提示：<br />
+      · 自由环绕模式：左键拖拽旋转视角，滚轮缩放。<br />
+      · 下方滑块实时沿 308 拍引导线漫游，查看不同拓扑（青：平地广场；橙：隐匿地形暗道；紫：深巷战壕；灰：高架天桥；金：天界浮桥）。
+    </div>
+  </aside>
+
+  <div class="studio-bottom">
+    <div id="zone-strip" class="zone-strip"></div>
+    <div class="scrubber-row">
+      <span style="color:#ffd854; font-weight:700;">Beat 引导线进度</span>
+      <input id="rng-beat" type="range" min="0" max="306" step="0.25" value="10" />
+      <span id="zone-desc" style="color:#d6fbff; min-width:240px; text-align:right;"></span>
+    </div>
+  </div>
+
+  <script type="module" src="./src/editor/studio.js"></script>
+</body>
+</html>

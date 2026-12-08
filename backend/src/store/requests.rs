@@ -66,6 +66,20 @@ pub(crate) async fn validate_chat_settings(
             return Err(Fault::invalid("unsupported collaboration_mode (use default or plan)"));
         }
     }
+    if let Some(worker_id) = settings.acp_worker_id.as_deref() {
+        let trimmed = worker_id.trim();
+        if !trimmed.is_empty() {
+            let enabled: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM acp_workers WHERE id=? AND enabled=1)",
+            )
+            .bind(trimmed)
+            .fetch_one(&mut *db)
+            .await?;
+            if !enabled {
+                return Err(Fault::missing("enabled ACP worker"));
+            }
+        }
+    }
     if settings.model_id.is_some() || settings.effort.is_some() {
         let base_model = settings
             .model_id
@@ -210,14 +224,39 @@ async fn insert_run(
         return Err(Fault::conflict("unarchive the chat before sending"));
     }
     validate_input(db, &chat.id, &request.input).await?;
-    let (chosen, effort) = choose_run_model(
+    let mut cli_worker_id = chat.settings.acp_worker_id.clone();
+    if cli_worker_id.is_none()
+        && let Some(tid) = task_id
+        && let Ok(task) = super::tasks::require_task(db, tid).await
+    {
+        cli_worker_id = task.spec.acp_worker_id;
+    }
+    let (chosen_model_id, effort) = match choose_run_model(
         db,
         chat,
         task_id,
         request.model_id.as_deref(),
         request.effort.as_deref(),
     )
-    .await?;
+    .await
+    {
+        Ok((chosen, eff)) => (chosen.id, eff),
+        Err(err) => {
+            if let Some(wid) = cli_worker_id {
+                let kind: Option<String> =
+                    sqlx::query_scalar("SELECT kind FROM acp_workers WHERE id=?")
+                        .bind(&wid)
+                        .fetch_optional(&mut *db)
+                        .await?;
+                (
+                    format!("cli:{}", kind.unwrap_or(wid)),
+                    request.effort.clone(),
+                )
+            } else {
+                return Err(err);
+            }
+        }
+    };
     let identifier = id();
     let enforced_steps = request
         .step_budget
@@ -234,7 +273,7 @@ async fn insert_run(
     .bind(task_id)
     .bind(&request.request_id)
     .bind(hash)
-    .bind(&chosen.id)
+    .bind(&chosen_model_id)
     .bind(effort)
     .bind(enforced_steps)
     .bind(now())

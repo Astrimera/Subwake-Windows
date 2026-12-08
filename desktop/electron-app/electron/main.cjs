@@ -15,6 +15,7 @@ const {
   clipboard,
   dialog,
   ipcMain,
+  nativeImage,
   nativeTheme,
   net,
   safeStorage,
@@ -62,6 +63,10 @@ const {
 const {
   WINDOWS_RESERVED_DEVICE_RE, assertSafeLocalPathString, openLocalPath, openResolvedLocalPath,
 } = require("./localPathSafety.cjs");
+const {
+  inspectLocalPaths,
+  previewLocalFile,
+} = require("./chatFileInspector.cjs");
 const { AutomationsManager } = require("./automationsManager.cjs");
 const { AccountsManager } = require("./accountsManager.cjs");
 const { createBuiltinBrowserManager } = require("./builtinBrowser.cjs");
@@ -2244,6 +2249,43 @@ function registerIpcHandlers() {
     return safeOpenLocalPath(targetPath, Boolean(revealOnly));
   });
 
+  ipcMain.handle("subwake:inspect-local-paths", async (event, paths, options) => {
+    assertTrustedSender(event);
+    return inspectLocalPaths(paths, options && typeof options === "object" ? options : {}, nativeImage);
+  });
+
+  ipcMain.handle("subwake:preview-local-file", async (event, targetPath) => {
+    assertTrustedSender(event);
+    return previewLocalFile(targetPath, nativeImage);
+  });
+
+  ipcMain.on("subwake:start-file-drag", async (event, targetPath) => {
+    try {
+      assertTrustedSender(event);
+      const clean = path.resolve(assertSafeLocalPathString(targetPath));
+      const realPath = await fs.promises.realpath(clean);
+      const stat = await fs.promises.stat(realPath);
+      if (!stat.isFile()) return;
+      let icon = null;
+      try {
+        icon = await app.getFileIcon(realPath, { size: "normal" });
+      } catch {
+        icon = null;
+      }
+      if (!icon || icon.isEmpty()) {
+        // Fallback 16x16 solid slate square PNG so Electron startDrag always gets a valid NativeImage
+        icon = nativeImage.createFromDataURL(
+          "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAJElEQVR4nGP8//8/AyWYgYGBgZGR8T8DMmBkZGRgYmIiQwMABa4DAQ8mC0MAAAAASUVORK5CYII="
+        );
+      }
+      if (!event.sender.isDestroyed()) {
+        event.sender.startDrag({ file: realPath, icon });
+      }
+    } catch {
+      // Ignore invalid or inaccessible drag targets safely
+    }
+  });
+
   ipcMain.handle("subwake:open-external", async (event, rawUrl) => {
     assertTrustedSender(event);
     if (typeof rawUrl !== "string" || rawUrl.length === 0 || rawUrl.length > 4096) {
@@ -2655,6 +2697,11 @@ function registerIpcHandlers() {
   ipcMain.handle("subwake:browser-status", async (event) => {
     assertTrustedSender(event);
     return getBuiltinBrowser().getStatus();
+  });
+
+  ipcMain.handle("subwake:browser-tab-preview", (event, id, url) => {
+    assertTrustedSender(event);
+    return getBuiltinBrowser().captureTabPreview(id, url);
   });
 
   ipcMain.handle("subwake:browser-action", async (event, payload) => {

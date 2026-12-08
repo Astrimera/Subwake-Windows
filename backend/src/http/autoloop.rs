@@ -1,5 +1,7 @@
 use super::Body;
-use crate::acp::{AcpWorker, AcpWorkerInput, detect_local_cli_agents};
+use crate::acp::{
+    AcpWorker, AcpWorkerInput, AcpWorkerUpdate, CliTurnOptions, detect_local_cli_agents,
+};
 use crate::engine::Service;
 use crate::error::{Fault, Result};
 use crate::im_channels::{AgentNotice, ImChannelSummary, ImChannelUpsert};
@@ -10,7 +12,7 @@ use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, header},
-    routing::{delete, get, post, put},
+    routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,7 +33,12 @@ pub fn routes() -> Router<Arc<Service>> {
         )
         .route("/im-channels/{id}/test", post(test_im_channel))
         .route("/acp-workers", get(list_acp_workers).post(create_acp_worker))
-        .route("/acp-workers/{id}", delete(delete_acp_worker))
+        .route("/acp-workers/sync-detected", post(sync_detected_acp_workers))
+        .route(
+            "/acp-workers/{id}",
+            put(update_acp_worker).delete(delete_acp_worker),
+        )
+        .route("/acp-workers/{id}/probe", post(probe_acp_worker))
         .route("/acp-workers/{id}/run", post(run_acp_worker))
         .route("/tasks/{id}/findings", get(task_findings))
 }
@@ -145,12 +152,46 @@ async fn create_acp_worker(
     Ok(Json(s.store.save_acp_worker(input).await?))
 }
 
+async fn update_acp_worker(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(input): Body<AcpWorkerUpdate>,
+) -> Result<Json<AcpWorker>> {
+    Ok(Json(s.store.update_acp_worker(&id, input).await?))
+}
+
 async fn delete_acp_worker(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     s.store.delete_acp_worker(&id).await?;
     Ok(Json(json!({"ok": true})))
+}
+
+async fn probe_acp_worker(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let result = s.store.probe_acp_worker(&id).await?;
+    Ok(Json(json!({
+        "worker_id": id,
+        "probe": result
+    })))
+}
+
+async fn sync_detected_acp_workers(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
+    let created = s.store.sync_detected_cli_workers().await?;
+    let items = s.store.acp_workers().await?;
+    let detected = tokio::task::spawn_blocking(detect_local_cli_agents)
+        .await
+        .map_err(Fault::internal)?;
+    Ok(Json(json!({
+        "ok": true,
+        "added_count": created.len(),
+        "added": created,
+        "items": items,
+        "detected": detected
+    })))
 }
 
 #[derive(Deserialize)]
@@ -162,6 +203,9 @@ struct AcpRunRequest {
     timeout_seconds: Option<u64>,
     #[serde(default)]
     resume_after_interruption: bool,
+    #[serde(default)]
+    read_only: bool,
+    model_override: Option<String>,
 }
 
 async fn run_acp_worker(
@@ -173,15 +217,23 @@ async fn run_acp_worker(
     let root = s.store.project_root(&input.project_id).await?;
     let task_id = input.task_id.unwrap_or_else(crate::types::id);
     let timeout = Duration::from_secs(input.timeout_seconds.unwrap_or(120).clamp(5, 600));
-    let outcome = s.store.run_acp_turn(
-        &id,
-        &input.project_id,
-        &root,
-        &task_id,
-        &input.prompt,
-        input.resume_after_interruption,
-        timeout,
-    ).await?;
+    let outcome = s
+        .store
+        .run_acp_turn_with_options(
+            None,
+            &id,
+            &input.project_id,
+            &root,
+            &task_id,
+            &input.prompt,
+            CliTurnOptions {
+                read_only: input.read_only,
+                model_override: input.model_override,
+                resume_after_interruption: input.resume_after_interruption,
+            },
+            timeout,
+        )
+        .await?;
     Ok(Json(json!({
         "ok": true,
         "worker_id": id,

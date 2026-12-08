@@ -3,6 +3,7 @@ mod apps;
 mod capture;
 mod input;
 mod overlay;
+mod trajectory;
 mod virtual_desktop;
 mod windows;
 
@@ -15,6 +16,7 @@ use ::windows::Win32::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use windows::Window;
 
@@ -22,9 +24,18 @@ pub(super) use windows::identity;
 
 const MAX_BATCH_STEPS: usize = 16;
 
+#[derive(Clone, Copy)]
+struct CursorTrack {
+    pos: (i32, i32),
+    last_angle: Option<f64>,
+    last_move_at: Instant,
+}
+
 pub(super) struct Desktop {
     snapshot: Option<Snapshot>,
     last_child: Option<(String, isize)>,
+    bg_cursors: HashMap<String, CursorTrack>,
+    fg_last_move: Option<(f64, Instant)>,
     overlay: overlay::CursorOverlay,
     _com: Apartment,
 }
@@ -241,9 +252,49 @@ impl Desktop {
         Ok(Self {
             snapshot: None,
             last_child: None,
+            bg_cursors: HashMap::new(),
+            fg_last_move: None,
             overlay: overlay::CursorOverlay::spawn(),
             _com: Apartment,
         })
+    }
+
+    fn recent_prev_angle(&self, window_id: &str, is_bg: bool) -> Option<f64> {
+        let max_age = Duration::from_millis(1500);
+        if is_bg {
+            self.bg_cursors
+                .get(window_id)
+                .filter(|c| c.last_move_at.elapsed() < max_age)
+                .and_then(|c| c.last_angle)
+        } else {
+            self.fg_last_move
+                .filter(|(_, at)| at.elapsed() < max_age)
+                .map(|(ang, _)| ang)
+        }
+    }
+
+    fn pointer_from(&self, window_id: &str, is_bg: bool) -> Option<(i32, i32)> {
+        if is_bg {
+            self.bg_cursors.get(window_id).map(|c| c.pos)
+        } else {
+            input::current_cursor_pos()
+        }
+    }
+
+    fn record_pointer(&mut self, window_id: &str, is_bg: bool, outcome: input::PointerOutcome) {
+        let now = Instant::now();
+        if is_bg {
+            self.bg_cursors.insert(
+                window_id.to_owned(),
+                CursorTrack {
+                    pos: outcome.end_pt,
+                    last_angle: outcome.last_angle,
+                    last_move_at: now,
+                },
+            );
+        } else if let Some(ang) = outcome.last_angle {
+            self.fg_last_move = Some((ang, now));
+        }
     }
 
     fn preferred_child(&self, window_id: &str) -> Option<HWND> {
@@ -290,6 +341,11 @@ impl Desktop {
         let show_cursor = args
             .as_object_mut()
             .and_then(|obj| obj.remove("show_cursor"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let humanize = args
+            .as_object_mut()
+            .and_then(|obj| obj.remove("humanize"))
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let action: Action = serde_json::from_value(args)
@@ -514,25 +570,50 @@ impl Desktop {
                 let title = window.title.clone();
                 let should_observe = observe_after && !inside_batch;
                 let pre_sig = self.pre_signature_for(&window, should_observe);
-                let point = {
+                let from_hint = self.pointer_from(&window_id, is_bg);
+                let prev_angle = self.recent_prev_angle(&window_id, is_bg);
+                let (point, target_rect) = {
                     let snapshot = self.bound(&window, snapshot_id.as_deref())?;
                     match (element_index, x, y) {
                         (Some(index), None, None) => {
-                            accessibility::click_point(snapshot.element(index)?)?
+                            let el = snapshot.element(index)?;
+                            let rect_opt = accessibility::bounding_rect(el);
+                            let pt = if humanize && let Some(r) = rect_opt {
+                                trajectory::pick_human_point_in_rect(
+                                    r,
+                                    from_hint,
+                                    trajectory::Bounds {
+                                        left: window.rect.left,
+                                        top: window.rect.top,
+                                        right: window.rect.right.max(window.rect.left + 1),
+                                        bottom: window.rect.bottom.max(window.rect.top + 1),
+                                    },
+                                    None,
+                                )
+                            } else {
+                                accessibility::click_point(el)?
+                            };
+                            (pt, rect_opt)
                         }
-                        (None, Some(ix), Some(iy)) => snapshot.position(ix, iy)?,
+                        (None, Some(ix), Some(iy)) => (snapshot.position(ix, iy)?, None),
                         _ => bail!("supply either element_index or x and y"),
                     }
                 };
-                if show_cursor {
-                    self.overlay.show_at(point.0, point.1);
-                }
+                let ctx = input::PointerCtx {
+                    from: from_hint,
+                    prev_angle,
+                    target_rect,
+                    humanize,
+                    overlay: show_cursor.then_some(&self.overlay),
+                };
                 let m = if is_bg {
-                    let child = input::bg_hover(&window, point)?;
-                    self.remember_child(&window_id, child);
+                    let outcome = input::bg_hover(&window, point, &ctx)?;
+                    self.remember_child(&window_id, outcome.hwnd);
+                    self.record_pointer(&window_id, true, outcome);
                     "background_message"
                 } else {
-                    input::hover(&window, point, restore_focus)?;
+                    let outcome = input::hover(&window, point, restore_focus, &ctx)?;
+                    self.record_pointer(&window_id, false, outcome);
                     "foreground_send_input"
                 };
                 MutationOutcome {
@@ -559,47 +640,74 @@ impl Desktop {
                 ensure!((1..=3).contains(&count), "click count must be 1–3");
                 let should_observe = observe_after && !inside_batch;
                 let pre_sig = self.pre_signature_for(&window, should_observe);
+                let from_hint = self.pointer_from(&window_id, is_bg);
+                let prev_angle = self.recent_prev_angle(&window_id, is_bg);
                 let m = match (element_index, x, y) {
                     (Some(index), None, None) => {
-                        let (direct_method, child_opt, visual_pt, fallback_pt) = {
+                        let (direct_method, child_opt, visual_pt, fallback_pt, rect_opt) = {
                             let snapshot = self.bound(&window, snapshot_id.as_deref())?;
                             let element = snapshot.element(index)?;
                             let child_opt = accessibility::native_hwnd(element);
-                            let pt_hint = accessibility::click_point(element).ok();
+                            let rect_opt = accessibility::bounding_rect(element);
+                            let pt_hint = if humanize && let Some(r) = rect_opt {
+                                Some(trajectory::pick_human_point_in_rect(
+                                    r,
+                                    from_hint,
+                                    trajectory::Bounds {
+                                        left: window.rect.left,
+                                        top: window.rect.top,
+                                        right: window.rect.right.max(window.rect.left + 1),
+                                        bottom: window.rect.bottom.max(window.rect.top + 1),
+                                    },
+                                    None,
+                                ))
+                            } else {
+                                accessibility::click_point(element).ok()
+                            };
                             if count == 1 && button == input::Button::Left {
                                 if let Some(method) = accessibility::try_direct_click(element)? {
-                                    (Some(method), child_opt, pt_hint, None)
+                                    (Some(method), child_opt, pt_hint, None, rect_opt)
                                 } else {
                                     let pt = match pt_hint {
                                         Some(p) => p,
                                         None => accessibility::click_point(element)?,
                                     };
-                                    (None, child_opt, Some(pt), Some(pt))
+                                    (None, child_opt, Some(pt), Some(pt), rect_opt)
                                 }
                             } else {
                                 let pt = match pt_hint {
                                     Some(p) => p,
                                     None => accessibility::click_point(element)?,
                                 };
-                                (None, child_opt, Some(pt), Some(pt))
+                                (None, child_opt, Some(pt), Some(pt), rect_opt)
                             }
                         };
-                        if show_cursor && let Some(pt) = visual_pt {
-                            self.overlay.show_at(pt.0, pt.1);
-                        }
                         if let Some(child) = child_opt {
                             self.remember_child(&window_id, child);
                         }
                         if let Some(method) = direct_method {
+                            if show_cursor && let Some(pt) = visual_pt {
+                                self.overlay.show_at(pt.0, pt.1);
+                            }
                             method
                         } else {
                             let pt = fallback_pt.context("element click point unavailable")?;
+                            let ctx = input::PointerCtx {
+                                from: from_hint,
+                                prev_angle,
+                                target_rect: rect_opt,
+                                humanize,
+                                overlay: show_cursor.then_some(&self.overlay),
+                            };
                             if is_bg {
-                                let child = input::bg_click(&window, pt, button, count)?;
-                                self.remember_child(&window_id, child);
+                                let outcome = input::bg_click(&window, pt, button, count, &ctx)?;
+                                self.remember_child(&window_id, outcome.hwnd);
+                                self.record_pointer(&window_id, true, outcome);
                                 "background_message"
                             } else {
-                                input::click(&window, pt, button, count, restore_focus)?;
+                                let outcome =
+                                    input::click(&window, pt, button, count, restore_focus, &ctx)?;
+                                self.record_pointer(&window_id, false, outcome);
                                 "foreground_send_input"
                             }
                         }
@@ -608,15 +716,22 @@ impl Desktop {
                         let pt = self
                             .bound(&window, snapshot_id.as_deref())?
                             .position(ix, iy)?;
-                        if show_cursor {
-                            self.overlay.show_at(pt.0, pt.1);
-                        }
+                        let ctx = input::PointerCtx {
+                            from: from_hint,
+                            prev_angle,
+                            target_rect: None,
+                            humanize,
+                            overlay: show_cursor.then_some(&self.overlay),
+                        };
                         if is_bg {
-                            let child = input::bg_click(&window, pt, button, count)?;
-                            self.remember_child(&window_id, child);
+                            let outcome = input::bg_click(&window, pt, button, count, &ctx)?;
+                            self.remember_child(&window_id, outcome.hwnd);
+                            self.record_pointer(&window_id, true, outcome);
                             "background_message"
                         } else {
-                            input::click(&window, pt, button, count, restore_focus)?;
+                            let outcome =
+                                input::click(&window, pt, button, count, restore_focus, &ctx)?;
+                            self.record_pointer(&window_id, false, outcome);
                             "foreground_send_input"
                         }
                     }
@@ -643,24 +758,29 @@ impl Desktop {
                 let title = window.title.clone();
                 let should_observe = observe_after && !inside_batch;
                 let pre_sig = self.pre_signature_for(&window, should_observe);
+                let from_hint = self.pointer_from(&window_id, is_bg);
+                let prev_angle = self.recent_prev_angle(&window_id, is_bg);
                 let (from, to) = {
                     let snapshot = self.bound(&window, snapshot_id.as_deref())?;
                     (snapshot.position(x, y)?, snapshot.position(to_x, to_y)?)
                 };
-                if show_cursor {
-                    self.overlay.show_at(from.0, from.1);
-                }
+                let ctx = input::PointerCtx {
+                    from: from_hint,
+                    prev_angle,
+                    target_rect: None,
+                    humanize,
+                    overlay: show_cursor.then_some(&self.overlay),
+                };
                 let m = if is_bg {
-                    let child = input::bg_drag(&window, from, to)?;
-                    self.remember_child(&window_id, child);
+                    let outcome = input::bg_drag(&window, from, to, &ctx)?;
+                    self.remember_child(&window_id, outcome.hwnd);
+                    self.record_pointer(&window_id, true, outcome);
                     "background_message"
                 } else {
-                    input::drag(&window, from, to, restore_focus)?;
+                    let outcome = input::drag(&window, from, to, restore_focus, &ctx)?;
+                    self.record_pointer(&window_id, false, outcome);
                     "foreground_send_input"
                 };
-                if show_cursor {
-                    self.overlay.show_at(to.0, to.1);
-                }
                 MutationOutcome {
                     method: m,
                     window_title: title,
@@ -755,18 +875,27 @@ impl Desktop {
                 let title = window.title.clone();
                 let should_observe = observe_after && !inside_batch;
                 let pre_sig = self.pre_signature_for(&window, should_observe);
+                let from_hint = self.pointer_from(&window_id, is_bg);
+                let prev_angle = self.recent_prev_angle(&window_id, is_bg);
                 let point = self
                     .bound(&window, snapshot_id.as_deref())?
                     .position(x, y)?;
-                if show_cursor {
-                    self.overlay.show_at(point.0, point.1);
-                }
+                let ctx = input::PointerCtx {
+                    from: from_hint,
+                    prev_angle,
+                    target_rect: None,
+                    humanize,
+                    overlay: show_cursor.then_some(&self.overlay),
+                };
                 let m = if is_bg {
-                    let child = input::bg_scroll(&window, point, scroll_x, scroll_y)?;
-                    self.remember_child(&window_id, child);
+                    let outcome = input::bg_scroll(&window, point, scroll_x, scroll_y, &ctx)?;
+                    self.remember_child(&window_id, outcome.hwnd);
+                    self.record_pointer(&window_id, true, outcome);
                     "background_message"
                 } else {
-                    input::scroll(&window, point, scroll_x, scroll_y, restore_focus)?;
+                    let outcome =
+                        input::scroll(&window, point, scroll_x, scroll_y, restore_focus, &ctx)?;
+                    self.record_pointer(&window_id, false, outcome);
                     "foreground_send_input"
                 };
                 MutationOutcome {
@@ -833,6 +962,7 @@ impl Desktop {
                     &window_id,
                     mode,
                     show_cursor,
+                    humanize,
                     steps,
                     restore_focus,
                     observe_after,
@@ -870,6 +1000,7 @@ impl Desktop {
         window_id: &str,
         mode: Mode,
         show_cursor: bool,
+        humanize: bool,
         steps: Vec<Value>,
         restore_focus: bool,
         observe_after: bool,
@@ -947,6 +1078,9 @@ impl Desktop {
             }
             obj.insert("session".into(), json!(mode));
             obj.insert("show_cursor".into(), json!(show_cursor));
+            if !obj.contains_key("humanize") {
+                obj.insert("humanize".into(), json!(humanize));
+            }
             if matches!(
                 sub_action.as_str(),
                 "hover" | "click" | "drag" | "press_key" | "type_text" | "scroll"

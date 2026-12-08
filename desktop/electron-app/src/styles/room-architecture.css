@@ -1,0 +1,167 @@
+/* Architectural surfaces share the same camera and world units as the live screens. */
+.cy-room-bay[data-studio] {
+  --studio-wall: #585a59;
+  --studio-lit-wall: #716e67;
+  --studio-cool-wall: #494e50;
+  --studio-ceiling: #626563;
+  --studio-timber: #483c30;
+  --studio-metal: #5a5b56;
+  --studio-edge: #92918a;
+  --studio-reveal: #202627;
+  --studio-sky: #8fa3b3;
+  --studio-glass: #c3c4b8;
+  --studio-glass-tint: rgb(39 52 68 / 61%);
+  --studio-sun: rgb(237 216 160 / 22%);
+  --studio-floor-tint: rgb(23 26 29 / 62%);
+  --studio-screen: #202326;
+  --studio-label: #eeeae2;
+  --studio-label-bg: #343733;
+  --studio-bar: #272b29;
+  --studio-ink: #e7e8e0;
+  color-scheme: dark;
+}
+:is([data-theme="light"], [data-theme="prism-light"]) .cy-room-bay[data-studio] {
+  --studio-wall: #d7cebe;
+  --studio-lit-wall: #e2d9c8;
+  --studio-cool-wall: #c1c4be;
+  --studio-ceiling: #e2ded1;
+  --studio-timber: #9d7d54;
+  --studio-metal: #9c9b8e;
+  --studio-edge: #e4e0ce;
+  --studio-reveal: #595b51;
+  --studio-sky: #b6d5e0;
+  --studio-glass: #fcf4da;
+  --studio-glass-tint: rgb(250 237 202 / 11%);
+  --studio-sun: rgb(255 246 204 / 64%);
+  --studio-floor-tint: rgb(122 106 75 / 10%);
+  --studio-screen: #f4f3ed;
+  --studio-label: #353a32;
+  --studio-label-bg: #d6d3c4;
+  --studio-bar: #f2f1e9;
+  --studio-ink: #263029;
+  color-scheme: light;
+}
+[data-theme="prism"] .cy-room-bay[data-studio],
+[data-theme="prism-light"] .cy-room-bay[data-studio] {
+  --studio-metal: color-mix(in srgb, var(--studio-wall) 76%, var(--accent));
+  --studio-screen: color-mix(in srgb, var(--bg-elevated) 94%, var(--accent));
+  --studio-label-bg: color-mix(in srgb, var(--studio-wall) 83%, var(--accent));
+}
+.cy-studio-wall, .cy-studio-floor, .cy-studio-ceiling {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  backface-visibility: hidden;
+  pointer-events: none;
+}
+.cy-studio-wall {
+  transform-style: preserve-3d;
+  background-color: var(--studio-wall);
+  background-image:
+    linear-gradient(90deg, #18201938, transparent 7%, transparent 85%, #1b221e31),
+    linear-gradient(180deg, #2c302a57, transparent 15%, #ffefc910 36%, transparent 69%, #272e263b),
+    repeating-linear-gradient(90deg, transparent 0 398px, #141b171a 399px, #fff4 400px, transparent 402px),
+    url("../assets/studio-mineral.webp");
+  background-size: auto, auto, auto, 410px 410px;
+  background-blend-mode: normal, normal, normal, soft-light;
+}
+.cy-studio-wall[data-wall="operations"] { background-color: var(--studio-lit-wall); }
+.cy-studio-wall[data-wall="desk"] { background-color: var(--studio-cool-wall); }
+.cy-studio-wall[data-wall="operations"]::before {
+  content: ""; pointer-events: none; position: absolute; inset: 20% 0 0 4%;
+  background: repeating-linear-gradient(104deg, var(--studio-sun) 0 12%, transparent 12.5% 14%);
+  clip-path: polygon(0 61%, 53% 0, 100% 0, 100% 13%, 8% 100%, 0 100%);
+  opacity: .31; filter: blur(4px);
+}
+.cy-studio-clerestory {
+  position: absolute;
+  top: 28px;
+  left: 24px;
+  right: 24px;
+  height: 110px;
+  display: flex;
+  border: 9px solid var(--studio-metal);
+  border-top: 15px solid var(--studio-reveal);
+  background: linear-gradient(110deg, #fff1 8%, #fff3 43%, transparent 62%),
+    linear-gradient(var(--studio-glass-tint),var(--studio-glass-tint)),
+    url("../assets/studio-daylight.webp") center 66% / 49% 160% repeat-x;
+  box-shadow: inset 0 8px 18px #28363457, inset 0 -3px 4px #fff9,
+    0 2px 0 var(--studio-edge), 0 9px 16px #30352d35;
+}
+.cy-studio-clerestory i { flex: 1; border-right: 10px solid var(--studio-metal); box-shadow: 5px 0 0 #333b326b; }
+.cy-studio-clerestory i:last-child { border: 0; box-shadow: none; }
+.cy-studio-wall[data-wall="library"] .cy-studio-clerestory {
+  background: repeating-linear-gradient(90deg, var(--studio-timber) 0 7px, var(--studio-reveal) 7px 10px);
+  border-color: var(--studio-metal);
+}
+.cy-studio-wainscot {
+  position: absolute;
+  inset: auto 0 0;
+  height: 120px;
+  background-color: var(--studio-timber);
+  background-image: linear-gradient(180deg, #171b193d, transparent 30%, #12161128),
+    repeating-linear-gradient(90deg, #fff2 0 1px, transparent 2px 11px, #252b248a 12px 15px),
+    url("../assets/studio-mineral.webp");
+  background-size: auto, auto, 312px 312px;
+  background-blend-mode: normal, normal, soft-light;
+  border-bottom: 12px solid var(--studio-reveal);
+}
+.cy-studio-sill {
+  position: absolute;
+  inset: auto 0 116px;
+  height: 12px;
+  transform-style: preserve-3d;
+  transform: translateZ(12px);
+  background: linear-gradient(var(--studio-edge), var(--studio-metal) 24%, var(--studio-metal) 70%, var(--studio-reveal));
+  box-shadow: 0 8px 8px #1117;
+}
+.cy-studio-sill::before {
+  content: "";
+  position: absolute;
+  width: 100%; height: 12px;
+  transform-origin: 50% 0;
+  transform: rotateX(-90deg);
+  background: var(--studio-edge);
+}
+.cy-studio-floor {
+  background: linear-gradient(var(--studio-floor-tint),var(--studio-floor-tint)),
+    url("../assets/studio-oak.webp") 0 0 / 970px 970px repeat;
+  box-shadow: inset 0 0 90px 20px #20231c72, inset 0 0 350px #33302933;
+}
+.cy-studio-sunpatch {
+  position: absolute;
+  left: 11%; top: 4%; width: 78%; height: 75%;
+  background: repeating-linear-gradient(90deg, var(--studio-sun) 0 14.2%, transparent 14.5% 16.65%);
+  transform: skewX(-23deg) rotate(7deg);
+  mask-image: linear-gradient(180deg, transparent 0%, #000 10% 47%, #0005 72%, transparent 98%);
+  filter: blur(2px);
+}
+.cy-studio-ceiling {
+  transform-style: preserve-3d;
+  background-color: var(--studio-ceiling);
+  background-image: linear-gradient(110deg, #121b1c22, transparent 64%, #fff4),
+    repeating-linear-gradient(90deg, transparent 0 391px, #26312529 392px, #fff4 394px, transparent 396px),
+    url("../assets/studio-mineral.webp");
+  background-size: auto, auto, 400px 400px;
+  background-blend-mode: normal, normal, soft-light;
+  box-shadow: inset 0 0 56px #2227;
+}
+.cy-studio-skylight {
+  position: absolute; inset: 14% 20% 27%;
+  display: flex; border: 25px solid var(--studio-metal);
+  background: linear-gradient(150deg,var(--studio-sky),var(--studio-glass) 74%);
+  box-shadow: inset 0 14px 28px #2b3f414f, 0 3px 0 var(--studio-edge), 0 10px 24px #17252138;
+}
+.cy-studio-skylight i { flex: 1; border-right: 16px solid var(--studio-metal); }
+.cy-studio-skylight i:last-child { border-right: 0; }
+.cy-studio-ceiling-joists { position: absolute; inset: 0; display: flex; justify-content: space-around; transform-style: preserve-3d; }
+.cy-studio-ceiling-joists i {
+  position: relative; width: 18px; height: 100%; background: var(--studio-edge);
+  transform: translateZ(25px); transform-style: preserve-3d;
+}
+.cy-studio-ceiling-joists i::after {
+  content: ""; position: absolute; top: 0; left: 0; width: 25px; height: 100%;
+  transform-origin: 0 50%; transform: rotateY(90deg); background: var(--studio-metal);
+}
+

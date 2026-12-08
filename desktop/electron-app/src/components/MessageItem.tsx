@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { cn, formatTimeDivider, formatTimeShort, messageDisplayText } from "../lib/format";
-import type { CoordinatorMessage, SvgDocumentRef } from "../types/protocol";
+import type { CoordinatorMessage, MediaPreview, SvgDocumentRef } from "../types/protocol";
+import { readPresentedChatFiles } from "../lib/chatFiles";
 import {
   SubwakeMarkSmall,
   IconActivity,
@@ -14,6 +15,7 @@ import {
 } from "./Icons";
 import { MarkdownContent } from "./MarkdownContent";
 import { MediaAttachments } from "./MediaAttachments";
+import { AutoMentionedFilesStrip, ChatFileShowcase } from "./ChatFileShowcase";
 
 async function copyMessageText(text: string): Promise<boolean> {
   try {
@@ -68,6 +70,8 @@ export interface MessageItemProps {
   searchActive?: boolean;
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onOpenImageLightbox: (img: { src: string; name: string; path?: string }) => void;
+  onPreviewArtifact?: (preview: MediaPreview) => void;
+  excludeAutoPaths?: ReadonlySet<string>;
   onError?: (msg: string) => void;
 }
 
@@ -171,6 +175,8 @@ export const MessageItem = React.memo(function MessageItem({
   searchActive = false,
   onOpenSvg,
   onOpenImageLightbox,
+  onPreviewArtifact,
+  excludeAutoPaths,
   onError,
 }: MessageItemProps) {
   const { locale, t } = useI18n();
@@ -207,19 +213,20 @@ export const MessageItem = React.memo(function MessageItem({
           ) : null}
           {displayText || hasAttachments ? (
             <div className="cy-msg-user-content" title={exactTime || undefined}>
-              {displayText ? <div className="cy-msg-user-bubble">{displayText}</div> : null}
               {hasAttachments ? (
                 <div className="cy-msg-user-attachments">
                   <MediaAttachments
                     sessionId={sessionId}
                     messageId={message.id}
                     attachments={message.attachments!}
+                    workspacePath={workspacePath}
                     onOpenSvg={onOpenSvg}
                     onOpenImageLightbox={onOpenImageLightbox}
                     onError={onError}
                   />
                 </div>
               ) : null}
+              {displayText ? <div className="cy-msg-user-bubble">{displayText}</div> : null}
             </div>
           ) : null}
           {showStatus ? (
@@ -233,6 +240,8 @@ export const MessageItem = React.memo(function MessageItem({
   }
 
   const streamingActive = isStreaming || message.status === "streaming";
+  const presentedFiles =
+    message.tool_name === "present_files" ? readPresentedChatFiles(message.tool_output) : null;
 
   return (
     <article
@@ -251,7 +260,19 @@ export const MessageItem = React.memo(function MessageItem({
         <SubwakeMarkSmall size={17} />
       </div>
       <div className="cy-msg-assistant-col">
-        {displayText || hasAttachments || streamingActive ? (
+        {presentedFiles ? (
+          <div className="cy-msg-assistant-bubble">
+            <ChatFileShowcase
+              items={presentedFiles.items}
+              title={presentedFiles.title}
+              workspacePath={workspacePath}
+              onOpenSvg={onOpenSvg}
+              onOpenImageLightbox={onOpenImageLightbox}
+              onPreviewArtifact={onPreviewArtifact}
+              onError={onError}
+            />
+          </div>
+        ) : displayText || hasAttachments || streamingActive ? (
           <div className={cn("cy-msg-assistant-bubble", streamingActive && "is-streaming")}>
             {displayText ? (
               <MarkdownContent
@@ -265,8 +286,21 @@ export const MessageItem = React.memo(function MessageItem({
                 sessionId={sessionId}
                 messageId={message.id}
                 attachments={message.attachments!}
+                workspacePath={workspacePath}
                 onOpenSvg={onOpenSvg}
                 onOpenImageLightbox={onOpenImageLightbox}
+                onError={onError}
+              />
+            ) : null}
+            {(message.text || displayText) ? (
+              <AutoMentionedFilesStrip
+                markdownText={message.text || displayText}
+                isStreaming={streamingActive}
+                excludePaths={excludeAutoPaths}
+                workspacePath={workspacePath}
+                onOpenSvg={onOpenSvg}
+                onOpenImageLightbox={onOpenImageLightbox}
+                onPreviewArtifact={onPreviewArtifact}
                 onError={onError}
               />
             ) : null}
@@ -283,7 +317,7 @@ export const MessageItem = React.memo(function MessageItem({
           </div>
         ) : null}
       </div>
-      {displayText && !streamingActive ? (
+      {!presentedFiles && displayText && !streamingActive ? (
         <MessageActionBar
           text={displayText}
           onQuote={onQuote}

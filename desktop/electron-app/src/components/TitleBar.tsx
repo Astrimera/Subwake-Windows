@@ -1,3 +1,4 @@
+import { useRoomDisclosure } from "../lib/useRoomDisclosure";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
   LocalePreference,
@@ -135,6 +136,7 @@ export function TitleBar({
 }: TitleBarProps) {
   const { preference: localePref, setPreference: setLocalePref, t } = useI18n();
   const [openPopover, setOpenPopover] = useState<PopoverKind>(null);
+  const { shown: paintedPopover, closingProps } = useRoomDisclosure(openPopover);
   const popoverHostRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -345,8 +347,9 @@ export function TitleBar({
             >
               <IconLanguages size={15} />
             </button>
-            {openPopover === "lang" && (
+            {paintedPopover === "lang" && (
               <div
+                {...closingProps}
                 className="cy-tb-popover"
                 role="menu"
                 aria-label={t("app.language")}
@@ -395,8 +398,9 @@ export function TitleBar({
                 <IconSun size={15} />
               )}
             </button>
-            {openPopover === "theme" && (
+            {paintedPopover === "theme" && (
               <div
+                {...closingProps}
                 className={cn(
                   "cy-tb-popover cy-tb-popover-theme",
                   themePref === "prism" && prismSettings && "cy-tb-popover-prism"

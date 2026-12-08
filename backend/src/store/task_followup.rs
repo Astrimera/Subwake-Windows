@@ -26,6 +26,10 @@ pub struct ChatFollowUp {
     pub new_chat: bool,
     pub model_id: Option<String>,
     pub effort: Option<String>,
+    #[serde(default)]
+    pub cli: Option<String>,
+    #[serde(default)]
+    pub acp_worker_id: Option<String>,
 }
 
 impl Store {
@@ -233,6 +237,17 @@ impl Store {
         if let Some(title) = request.title.as_deref() {
             nonempty(title, 256, "chat title")?;
         }
+        let resolved_cli_worker_id = if let Some(raw_ref) = request
+            .acp_worker_id
+            .as_deref()
+            .or(request.cli.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(self.resolve_cli_worker_ref(raw_ref).await?.id)
+        } else {
+            None
+        };
         let mut tx = self.write().await?;
         super::effects::assert_active(&mut tx, actor).await?;
         let source = require_chat(&mut tx, &actor.chat_id).await?;
@@ -326,6 +341,10 @@ impl Store {
                 if let Some(eff) = &request.effort {
                     settings.effort = Some(eff.clone());
                 }
+                if let Some(wid) = &resolved_cli_worker_id {
+                    settings.acp_worker_id = Some(wid.clone());
+                    settings.agent_mode = Some("subwake".into());
+                }
                 let chat = insert_chat(
                     &mut tx,
                     NewChat {
@@ -395,7 +414,8 @@ impl Store {
             artifacts: Vec::new(),
             depends_on: Vec::new(),
             isolation: None,
-            acp_worker_id: None,
+            cli: request.cli.clone(),
+            acp_worker_id: resolved_cli_worker_id.clone(),
             lightweight: true,
         };
 

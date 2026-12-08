@@ -326,8 +326,8 @@
 }
 
 /* Flowing User Bubbles, Primary CTA & Ready Send Button (angle shifts with pointer) */
-[data-theme="prism"] .cy-chat-bubbles .cy-msg-user-content,
-[data-theme="prism-light"] .cy-chat-bubbles .cy-msg-user-content,
+[data-theme="prism"] .cy-chat-bubbles .cy-msg-user-bubble,
+[data-theme="prism-light"] .cy-chat-bubbles .cy-msg-user-bubble,
 [data-theme="prism"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble,
 [data-theme="prism-light"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble {
   background: linear-gradient(

@@ -2,6 +2,7 @@ import { v1Call } from "./v1Client";
 import type {
   V1AcpWorker,
   V1AgentNotice,
+  V1CliProbeResult,
   V1DetectedCliAgent,
   V1ImChannelSummary,
   V1ImChannelUpsert,
@@ -246,12 +247,65 @@ export const workApi = {
   createAcpWorker: (input: {
     name: string;
     kind: string;
-    command: string;
+    command?: string;
     args?: string[];
+    protocol?: "auto" | "cli" | "acp" | string;
+    model?: string;
+    env?: Record<string, string>;
     enabled?: boolean;
   }) => v1Call<V1AcpWorker>("POST", "/acp-workers", input),
+  updateAcpWorker: (
+    id: string,
+    patch: {
+      name?: string;
+      kind?: string;
+      command?: string;
+      args?: string[];
+      protocol?: "auto" | "cli" | "acp" | string;
+      model?: string;
+      env?: Record<string, string>;
+      enabled?: boolean;
+    }
+  ) => v1Call<V1AcpWorker>("PUT", `/acp-workers/${encodeURIComponent(id)}`, patch),
   deleteAcpWorker: (id: string) =>
     v1Call<{ ok: boolean }>("DELETE", `/acp-workers/${encodeURIComponent(id)}`),
+  probeAcpWorker: (id: string) =>
+    v1Call<{ worker_id: string; probe: V1CliProbeResult }>(
+      "POST",
+      `/acp-workers/${encodeURIComponent(id)}/probe`,
+      {}
+    ),
+  syncDetectedAcpWorkers: () =>
+    v1Call<{
+      ok: boolean;
+      added_count: number;
+      added: V1AcpWorker[];
+      items: V1AcpWorker[];
+      detected: V1DetectedCliAgent[];
+    }>("POST", "/acp-workers/sync-detected", {}),
+  runAcpWorker: (
+    id: string,
+    input: {
+      project_id: string;
+      task_id?: string;
+      prompt: string;
+      timeout_seconds?: number;
+      resume_after_interruption?: boolean;
+      read_only?: boolean;
+      model_override?: string;
+    }
+  ) =>
+    v1Call<{
+      ok: boolean;
+      worker_id: string;
+      task_id: string;
+      outcome: {
+        external_session_id: string;
+        resumed_existing_session: boolean;
+        output_text: string;
+        protocol_used: string;
+      };
+    }>("POST", `/acp-workers/${encodeURIComponent(id)}/run`, input),
   taskFindings: (taskId: string) =>
     v1Call<{ items: V1ReviewFinding[] }>("GET", `/tasks/${encodeURIComponent(taskId)}/findings`),
 };

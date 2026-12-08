@@ -1,3 +1,4 @@
+import { useRoomDisclosure } from "../lib/useRoomDisclosure";
 import React, {
   useCallback,
   useEffect,
@@ -54,6 +55,7 @@ export function CustomSelect({
   popoverOwner,
 }: CustomSelectProps) {
   const [open, setOpen] = useState(false);
+  const { shown, closingProps } = useRoomDisclosure(open ? true : null);
   const [activeIndex, setActiveIndex] = useState(-1);
   const [coords, setCoords] = useState<MenuCoords | null>(null);
 
@@ -103,11 +105,11 @@ export function CustomSelect({
 
   useLayoutEffect(() => {
     if (!open) {
-      setCoords(null);
+      if (!shown) setCoords(null);
       return;
     }
     updatePosition();
-  }, [open, updatePosition]);
+  }, [open, shown, updatePosition]);
 
   useEffect(() => {
     if (!open) return;
@@ -232,10 +234,11 @@ export function CustomSelect({
   };
 
   const menuNode =
-    open && coords && typeof document !== "undefined"
+    shown && coords && typeof document !== "undefined"
       ? createPortal(
           <div
             ref={menuRef}
+            {...closingProps}
             role="listbox"
             aria-label={ariaLabel}
             data-cy-popover={popoverOwner}

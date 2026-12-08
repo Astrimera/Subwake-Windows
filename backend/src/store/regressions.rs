@@ -53,6 +53,7 @@ pub(super) fn task_spec(key: &str, target: &str) -> TaskSpec {
         artifacts: vec![],
         depends_on: vec![],
         isolation: None,
+        cli: None,
         acp_worker_id: None,
         lightweight: false,
     }

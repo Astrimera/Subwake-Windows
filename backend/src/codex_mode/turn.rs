@@ -700,7 +700,7 @@ impl Service {
                     .filter_map(|(name,_)| prep.cfg.mcp_binding(name)).collect();
                 ToolAccess::Mcp(json!({"server_id": selected.map(server_id), "server_ids": servers, "bindings":bindings}))
             }
-            "exec_command" | "write_stdin" | "view_image" | "subwake_browser" | "apply_patch"
+            "exec_command" | "write_stdin" | "view_image" | "subwake_browser" | "present_files" | "apply_patch"
             | "update_plan" | "request_user_input" | "spawn_agent" | "send_input"
             | "resume_agent" | "wait_agent" | "close_agent" => {
                 ToolAccess::classify(name, &args, Value::Null)
@@ -916,6 +916,31 @@ impl Service {
                 Ok(CodexToolOutcome {
                     store_value: store_val,
                     ok: true,
+                })
+            }
+            "present_files" => {
+                let root = prep.cwd.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    crate::tools::present_files::execute_sync(root.as_deref(), &args)
+                })
+                .await
+                .map_err(Fault::internal)??;
+                let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let raw_json = serde_json::to_string(&res)
+                    .unwrap_or_else(|_| "{\"ok\":true}".to_owned());
+                let (compact_text, _) = formatted_truncate_text(&raw_json, prep.truncation);
+                let wire_item = json!({
+                    "type": "function_call_output",
+                    "call_id": call.call.id,
+                    "output": compact_text,
+                });
+                let mut store_val = res;
+                if let Some(obj) = store_val.as_object_mut() {
+                    obj.insert("__codex_wire_item".into(), wire_item);
+                }
+                Ok(CodexToolOutcome {
+                    store_value: store_val,
+                    ok,
                 })
             }
             "connect_project_mcp" => {

@@ -97,6 +97,32 @@ export const desktopBridge = {
     getBridge().saveProjects(projects),
   openPathSafe: (targetPath: string, revealOnly = false) =>
     getBridge().openPathSafe(targetPath, revealOnly),
+  inspectLocalPaths: (
+    paths: string[],
+    options?: {
+      includeThumbnails?: boolean;
+      includeChildren?: boolean;
+      maxChildren?: number;
+    }
+  ) =>
+    getBridge().inspectLocalPaths
+      ? getBridge().inspectLocalPaths!(paths, options)
+      : Promise.resolve([]),
+  previewLocalFile: (targetPath: string) =>
+    getBridge().previewLocalFile
+      ? getBridge().previewLocalFile!(targetPath)
+      : Promise.reject(new Error("Local file preview is unavailable")),
+  startFileDrag: (targetPath: string) => {
+    getBridge().startFileDrag?.(targetPath);
+  },
+  getPathForFile: (file: File): string => {
+    if (!hasDesktopBridge()) return "";
+    try {
+      return getBridge().getPathForFile?.(file) || "";
+    } catch {
+      return "";
+    }
+  },
   openExternal: (url: string) => getBridge().openExternal(url),
   windowAction: (action: "minimize" | "maximize" | "close" | "getState") =>
     getBridge().windowAction(action),
@@ -380,6 +406,8 @@ export const desktopBridge = {
     getBridge().getBuiltinBrowserStatus
       ? getBridge().getBuiltinBrowserStatus!()
       : Promise.resolve(null),
+  previewBuiltinBrowserTab: (id: string, url: string): Promise<string | null> =>
+    getBridge().previewBuiltinBrowserTab?.(id, url) ?? Promise.resolve(null),
   runBuiltinBrowserAction: (payload: Record<string, unknown>): Promise<Record<string, unknown>> =>
     getBridge().runBuiltinBrowserAction
       ? getBridge().runBuiltinBrowserAction!(payload)

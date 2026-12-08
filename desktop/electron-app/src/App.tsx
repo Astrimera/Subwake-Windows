@@ -114,6 +114,7 @@ import { SvgEditorModal } from "./components/svg/SvgEditorModal";
 import { BrowserPanel } from "./components/BrowserPanel";
 import { PrismAtmosphere } from "./components/PrismAtmosphere";
 import { SpatialRoomStage } from "./components/SpatialRoomStage";
+import { RoomStation } from "./components/room/RoomStation";
 import {
   cloneDefaultPrismToneConfig,
   getActivePrismToneConfig,
@@ -133,11 +134,6 @@ import {
   saveAccentColor,
   saveUi3dMode,
 } from "./lib/appearanceSettings";
-import {
-  createSpatialCameraController,
-  type SpatialCameraController,
-  type SpatialCameraPreset,
-} from "./lib/ui3dTilt";
 import { ErrorBoundary, ToastStack, type ToastItem, type ToastTone } from "./components/ErrorBoundary";
 import { SubwakeMarkLarge, IconAlert, IconCalendar, IconDatabase, IconKey, IconRefresh } from "./components/Icons";
 
@@ -312,7 +308,7 @@ export function App() {
         return;
       }
       // Respect the user's explicit sidebar collapse during background/automatic AI navigation.
-      if (req.mode === "auto" && !req.focus && browserDockDismissedRef.current) {
+      if (req.mode === "auto" && !req.focus && (roomEnabled.current || browserDockDismissedRef.current)) {
         return;
       }
       if (req.mode === "user" || req.focus) {
@@ -364,13 +360,16 @@ export function App() {
   );
   const [accentColor, setAccentColor] = useState<string>(() => loadAccentColor());
   const [ui3dMode, setUi3dMode] = useState<boolean>(() => loadUi3dMode());
-  const [ui3dAnimPhase, setUi3dAnimPhase] = useState<"idle" | "entering" | "leaving">("idle");
-  const [spatialPreset, setSpatialPreset] = useState<SpatialCameraPreset | null>("spatial");
-  const [spatialCam, setSpatialCam] = useState<SpatialCameraController | null>(null);
-  const ui3dAnimTimerRef = useRef<number | null>(null);
-  const spatialCamRef = useRef<SpatialCameraController | null>(null);
-  const spatialViewportRef = useRef<HTMLDivElement | null>(null);
-  const spatialAnimateEnterRef = useRef<boolean>(false);
+  const [roomFocus, setRoomFocus] = useState<AppPageId | null>(null);
+  const [settledStation, setSettledStation] = useState<AppPageId | null>(null);
+  const [roomNavOpen, setRoomNavOpen] = useState(false);
+  const returnToRoom = useCallback(() => {
+    setRoomFocus(null);
+    setRoomNavOpen(false);
+  }, []);
+  const toggleRoomNav = useCallback(() => setRoomNavOpen(open => !open), []);
+  const roomEnabled = useRef(ui3dMode);
+  roomEnabled.current = ui3dMode;
   const [uiScale, setUiScale] = useState<UiScale>(() => {
     const stored = readStringStorage(LS_UI_SCALE, "default");
     return stored === "compact" || stored === "comfortable" ? stored : "default";
@@ -433,44 +432,14 @@ export function App() {
   }, []);
 
   const handleToggleUi3dMode = useCallback((next?: boolean) => {
-    setUi3dMode((prev) => {
-      const target = typeof next === "boolean" ? next : !prev;
-      if (target === prev) return prev;
-      saveUi3dMode(target);
-      const nextPhase = target ? "entering" : "leaving";
-      if (target) {
-        spatialAnimateEnterRef.current = true;
-        setSpatialPreset("spatial");
-      } else {
-        spatialCamRef.current?.startLeave(520);
-      }
-      setUi3dAnimPhase(nextPhase);
-      if (typeof document !== "undefined") {
-        if (ui3dAnimTimerRef.current !== null) {
-          window.clearTimeout(ui3dAnimTimerRef.current);
-          ui3dAnimTimerRef.current = null;
-        }
-        document.documentElement.setAttribute("data-ui-3d-animating", nextPhase);
-        ui3dAnimTimerRef.current = window.setTimeout(
-          () => {
-            document.documentElement.removeAttribute("data-ui-3d-animating");
-            setUi3dAnimPhase("idle");
-            ui3dAnimTimerRef.current = null;
-          },
-          target ? 860 : 540
-        );
-      }
-      return target;
-    });
-  }, []);
-
-  const handleSelectSpatialPreset = useCallback((preset: SpatialCameraPreset) => {
-    setSpatialPreset(preset);
-    spatialCamRef.current?.setPreset(preset);
-  }, []);
-
-  const handleZoomSpatialRoom = useCallback((deltaZ: number) => {
-    spatialCamRef.current?.nudgeZoom(deltaZ);
+    const target = next ?? !roomEnabled.current;
+    if (roomEnabled.current === target) return;
+    roomEnabled.current = target;
+    saveUi3dMode(target);
+    setRoomFocus(null);
+    setSettledStation(null);
+    setRoomNavOpen(false);
+    setUi3dMode(target);
   }, []);
 
   const handleOpenAppearanceSettings = useCallback(() => {
@@ -484,11 +453,26 @@ export function App() {
   }, []);
 
   // Layout & Navigation state
-  const [activePage, setActivePage] = useState<AppPageId>(() => {
+  const [activePage, storeActivePage] = useState<AppPageId>(() => {
     const raw = readStringStorage(LS_PAGE, "subwake");
     const migrated = (raw === "codex" ? "quick" : raw) as AppPageId;
     return VALID_PAGES.has(migrated) ? migrated : "subwake";
   });
+  const setActivePage = useCallback((next: React.SetStateAction<AppPageId>) => {
+    if (roomEnabled.current && typeof next === "string") {
+      setRoomFocus(next);
+      setRoomNavOpen(false);
+    }
+    storeActivePage(next);
+  }, []);
+  const previousRoomPage = useRef(activePage);
+  React.useLayoutEffect(() => {
+    if (roomEnabled.current && previousRoomPage.current !== activePage) {
+      setRoomFocus(activePage);
+      setRoomNavOpen(false);
+    }
+    previousRoomPage.current = activePage;
+  }, [activePage]);
   const [mountedPages, setMountedPages] = useState<Set<AppPageId>>(
     () => new Set<AppPageId>(["subwake", activePage])
   );
@@ -779,44 +763,11 @@ export function App() {
     applyAccentToRoot(accentColor, resolvedTheme);
   }, [accentColor, resolvedTheme]);
 
-  const showSpatialRoom = ui3dMode || ui3dAnimPhase === "leaving";
-
-  useEffect(() => {
-    if (showSpatialRoom) {
-      document.documentElement.setAttribute("data-ui-3d", "on");
-    } else {
-      document.documentElement.removeAttribute("data-ui-3d");
-    }
-  }, [showSpatialRoom]);
-
-  useEffect(() => {
-    if (!showSpatialRoom) {
-      spatialCamRef.current = null;
-      setSpatialCam(null);
-      return;
-    }
-    const animateEnter = spatialAnimateEnterRef.current;
-    spatialAnimateEnterRef.current = false;
-    const ctrl = createSpatialCameraController(true, animateEnter, (preset) => {
-      setSpatialPreset(preset);
-    });
-    spatialCamRef.current = ctrl;
-    setSpatialCam(ctrl);
-    return () => {
-      ctrl.dispose();
-      if (spatialCamRef.current === ctrl) {
-        spatialCamRef.current = null;
-      }
-    };
-  }, [showSpatialRoom]);
-
-  useEffect(() => {
-    return () => {
-      if (ui3dAnimTimerRef.current !== null) {
-        window.clearTimeout(ui3dAnimTimerRef.current);
-      }
-    };
-  }, []);
+  React.useLayoutEffect(() => {
+    if (ui3dMode) document.documentElement.setAttribute("data-ui-3d", "on");
+    else document.documentElement.removeAttribute("data-ui-3d");
+    return () => { document.documentElement.removeAttribute("data-ui-3d"); };
+  }, [ui3dMode]);
 
   useEffect(() => {
     if (uiScale === "default") delete document.documentElement.dataset.scale;
@@ -1530,15 +1481,16 @@ export function App() {
     ]
   );
 
+  const quickPageVisible = activePage === "quick" || ui3dMode;
   useEffect(() => {
-    if (!backendReady || activePage !== "quick") return;
+    if (!backendReady || !quickPageVisible) return;
     setQuickNextCursor(null);
     setLoadingMoreQuick(false);
     const timer = window.setTimeout(() => {
       void fetchQuickChats();
     }, quickSearchQuery.trim() ? 180 : 0);
     return () => window.clearTimeout(timer);
-  }, [activePage, backendReady, fetchQuickChats, quickSearchQuery, v1Capabilities]);
+  }, [quickPageVisible, backendReady, fetchQuickChats, quickSearchQuery, v1Capabilities]);
 
   // Persist selected quick chat
   useEffect(() => {
@@ -2166,6 +2118,11 @@ export function App() {
               .then((profile) => applyCoordinatorProfile(profile))
               .catch(() => {});
           }
+          break;
+        }
+
+        case "acp_workers.changed": {
+          setRolesRefreshNonce((n) => n + 1);
           break;
         }
 
@@ -3444,7 +3401,13 @@ export function App() {
       const targetRun = activeChat && canSteerV1Run(activeChatRun)
         ? activeChatRun.id
         : null;
-      const resolvedModel = retrying || targetRun ? undefined : await resolveSendModel(payload.model);
+      const boundCliWorkerId =
+        activeChat?.settings?.acp_worker_id || settingsForDraft.acp_worker_id || null;
+      const resolvedModel = retrying || targetRun
+        ? undefined
+        : boundCliWorkerId
+          ? await resolveSendModel(payload.model).catch(() => undefined)
+          : await resolveSendModel(payload.model);
       const resolvedEffort =
         resolvedModel && filterModelEffortsByCapabilities(
           resolvedModel, v1CapabilitiesByModel[resolvedModel.id]
@@ -3701,11 +3664,14 @@ export function App() {
         if (canSteerV1Run(running)) {
           await v1Api.steerRun(running.id, reqId, { text, files: [] });
         } else {
-          const model = await resolveSendModel(activeChat?.settings?.model_id);
+          const boundCliWorkerId = activeChat?.settings?.acp_worker_id || null;
+          const model = boundCliWorkerId
+            ? await resolveSendModel(activeChat?.settings?.model_id).catch(() => undefined)
+            : await resolveSendModel(activeChat?.settings?.model_id);
           await v1Api.submitRun(chatId, {
             request_id: reqId,
             input: { text, files: [] },
-            model_id: model.id,
+            ...(model ? { model_id: model.id } : {}),
             effort: activeChat?.settings?.effort || null,
           });
         }
@@ -3906,7 +3872,8 @@ export function App() {
     Boolean(renameSession) ||
     Boolean(svgDocument) ||
     Boolean(artifactPreview) ||
-    titlebarPopoverOpen;
+    titlebarPopoverOpen ||
+    (ui3dMode && (!roomFocus || settledStation !== roomFocus || roomNavOpen));
 
   const browserPaneMounted = backendReady && (activePage === "browser" || browserDockOpen);
   useEffect(() => {
@@ -3918,7 +3885,7 @@ export function App() {
 
   return (
     <div className="cy-app-root">
-      {isPrismTheme ? (
+      {isPrismTheme && !ui3dMode ? (
         <PrismAtmosphere
           tone={prismSettings.tone}
           effectStyle={prismSettings.effectStyle}
@@ -3944,6 +3911,7 @@ export function App() {
           } else if (browserDockOpen) {
             closeBrowserDock();
           } else {
+            if (ui3dMode && !roomFocus) setActivePage(activePage === "quick" ? "quick" : "subwake");
             openBrowserDock();
           }
         }}
@@ -3974,18 +3942,7 @@ export function App() {
         backendStatus={backendStatus}
       />
 
-      <div className="cy-spatial-viewport" ref={spatialViewportRef}>
-        {showSpatialRoom ? (
-          <SpatialRoomStage
-            phase={ui3dAnimPhase}
-            cameraController={spatialCam}
-            viewportRef={spatialViewportRef}
-            activePreset={spatialPreset}
-            onSelectPreset={handleSelectSpatialPreset}
-            onZoomDelta={handleZoomSpatialRoom}
-          />
-        ) : null}
-
+      <div className="cy-spatial-viewport">
       {!backendReady ? (
         <main className="cy-boot-screen">
           <div className="cy-boot-card">
@@ -4027,6 +3984,8 @@ export function App() {
       ) : (
         <div
           className="cy-workspace-shell"
+          data-room-open={ui3dMode || undefined}
+          data-room-nav={ui3dMode && roomNavOpen || undefined}
           style={
             {
               "--sidebar-w": `${sidebarWidth}px`,
@@ -4065,8 +4024,11 @@ export function App() {
             builtinBrowserStatus={builtinBrowserStatus}
           />
 
+          <SpatialRoomStage enabled={ui3dMode} focus={roomFocus} settled={settledStation}
+            onSettle={setSettledStation} onSelect={setActivePage}
+            onOverview={returnToRoom} navOpen={roomNavOpen} onToggleNav={toggleRoomNav}>
           {/* Keep-Alive: Your Subwake Rust v1 workspace */}
-          <div className={cn("cy-keepalive-pane", activePage !== "subwake" && "is-hidden")}>
+          <RoomStation page="subwake" selected={activePage === "subwake"}>
             <ErrorBoundary label="Sidebar">
               <Sidebar
                 open={sidebarOpen}
@@ -4286,19 +4248,16 @@ export function App() {
                 />
               </ErrorBoundary>
             )}
-          </div>
+          </RoomStation>
 
           {/* Keep-Alive: Quick Chat (mode="quick") reusing ChatWorkspace & Composer */}
-          {activePage === "quick" && v1Capabilities && !quickSupported && (
-            <p role="status">{t("v1.quickBackendUpgrade")}</p>
+          {(ui3dMode || activePage === "quick") && v1Capabilities && !quickSupported && (
+            <RoomStation page="quick" selected={activePage === "quick"} disabled>
+              <p role="status">{t("v1.quickBackendUpgrade")}</p>
+            </RoomStation>
           )}
-          {mountedPages.has("quick") && quickSupported ? (
-            <div
-              className={cn(
-                "cy-keepalive-pane cy-quick-shell",
-                activePage !== "quick" && "is-hidden"
-              )}
-            >
+          {(ui3dMode || mountedPages.has("quick")) && quickSupported ? (
+            <RoomStation page="quick" selected={activePage === "quick"} className="cy-quick-shell">
               <ErrorBoundary label="QuickChatSidebar">
                 <QuickChatSidebar
                   sessions={quickSearchQuery.trim()
@@ -4453,7 +4412,7 @@ export function App() {
                   onReviewGitChanges={handleReviewGitChanges}
                 />
               </ErrorBoundary>
-            </div>
+            </RoomStation>
           ) : null}
 
           {/* Keep-Alive Secondary Pages */}
@@ -4472,13 +4431,8 @@ export function App() {
               ) : null
             }
           >
-            {mountedPages.has("skills") ? (
-              <div
-                className={cn(
-                  "cy-keepalive-pane cy-page-stage",
-                  activePage !== "skills" && "is-hidden"
-                )}
-              >
+            {ui3dMode || mountedPages.has("skills") ? (
+              <RoomStation page="skills" selected={activePage === "skills"} className="cy-page-stage">
                 <ErrorBoundary label="SkillsPage">
                   <SkillsPage
                     projects={projects}
@@ -4491,16 +4445,11 @@ export function App() {
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>
-              </div>
+              </RoomStation>
             ) : null}
 
-            {mountedPages.has("plugins") ? (
-              <div
-                className={cn(
-                  "cy-keepalive-pane cy-page-stage",
-                  activePage !== "plugins" && "is-hidden"
-                )}
-              >
+            {ui3dMode || mountedPages.has("plugins") ? (
+              <RoomStation page="plugins" selected={activePage === "plugins"} className="cy-page-stage">
                 <ErrorBoundary label="PluginsPage">
                   <PluginsPage
                     projects={projects}
@@ -4509,16 +4458,11 @@ export function App() {
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>
-              </div>
+              </RoomStation>
             ) : null}
 
-            {mountedPages.has("mcp") ? (
-              <div
-                className={cn(
-                  "cy-keepalive-pane cy-page-stage",
-                  activePage !== "mcp" && "is-hidden"
-                )}
-              >
+            {ui3dMode || mountedPages.has("mcp") ? (
+              <RoomStation page="mcp" selected={activePage === "mcp"} className="cy-page-stage">
                 <ErrorBoundary label="McpPage">
                   <McpPage
                     v1Capabilities={v1Capabilities}
@@ -4527,16 +4471,11 @@ export function App() {
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>
-              </div>
+              </RoomStation>
             ) : null}
 
-            {mountedPages.has("agents") ? (
-              <div
-                className={cn(
-                  "cy-keepalive-pane cy-page-stage",
-                  activePage !== "agents" && "is-hidden"
-                )}
-              >
+            {ui3dMode || mountedPages.has("agents") ? (
+              <RoomStation page="agents" selected={activePage === "agents"} className="cy-page-stage">
                 <ErrorBoundary label="AgentsHooksPage">
                   <AgentsHooksPage
                     projects={projects}
@@ -4546,16 +4485,11 @@ export function App() {
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>
-              </div>
+              </RoomStation>
             ) : null}
 
-            {mountedPages.has("automations") ? (
-              <div
-                className={cn(
-                  "cy-keepalive-pane cy-page-stage",
-                  activePage !== "automations" && "is-hidden"
-                )}
-              >
+            {ui3dMode || mountedPages.has("automations") ? (
+              <RoomStation page="automations" selected={activePage === "automations"} className="cy-page-stage">
                 <ErrorBoundary label="ScheduledWorkPage">
                   <WorkPanel
                     variant="page"
@@ -4588,16 +4522,11 @@ export function App() {
                     onRefreshWork={workOverview.refresh}
                   />
                 </ErrorBoundary>
-              </div>
+              </RoomStation>
             ) : null}
 
-            {mountedPages.has("monitor") ? (
-              <div
-                className={cn(
-                  "cy-keepalive-pane cy-page-stage",
-                  activePage !== "monitor" && "is-hidden"
-                )}
-              >
+            {ui3dMode || mountedPages.has("monitor") ? (
+              <RoomStation page="monitor" selected={activePage === "monitor"} className="cy-page-stage">
                 <ErrorBoundary label="MonitorPage">
                   <MonitorPage
                     sessions={allSessions}
@@ -4612,16 +4541,11 @@ export function App() {
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>
-              </div>
+              </RoomStation>
             ) : null}
 
-            {mountedPages.has("settings") ? (
-              <div
-                className={cn(
-                  "cy-keepalive-pane cy-page-stage",
-                  activePage !== "settings" && "is-hidden"
-                )}
-              >
+            {ui3dMode || mountedPages.has("settings") ? (
+              <RoomStation page="settings" selected={activePage === "settings"} className="cy-page-stage">
                 <ErrorBoundary label="SettingsPage">
                   <SettingsPage
                     desktopUpdate={desktopUpdate}
@@ -4669,15 +4593,16 @@ export function App() {
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>
-              </div>
+              </RoomStation>
             ) : null}
           </Suspense>
 
-          {activePage === "browser" ? (
-            <div className="cy-keepalive-pane cy-page-stage">
+          {ui3dMode || activePage === "browser" ? (
+            <RoomStation page="browser" selected={activePage === "browser"} className="cy-page-stage">
               <ErrorBoundary label="BrowserPanel">
                 <BrowserPanel
-                  active={true}
+                  active={activePage === "browser"}
+                  roomPlacement={ui3dMode ? (roomFocus === "browser" && settledStation === "browser" ? "focused" : "wall") : undefined}
                   occluded={browserOccluded}
                   mode="page"
                   coordinatorName={coordinatorName}
@@ -4689,10 +4614,11 @@ export function App() {
                   }}
                 />
               </ErrorBoundary>
-            </div>
+            </RoomStation>
           ) : null}
+          </SpatialRoomStage>
 
-          {activePage !== "browser" && browserDockOpen ? (
+          {activePage !== "browser" && browserDockOpen && (!ui3dMode || roomFocus !== null) ? (
             <ErrorBoundary label="BrowserDock">
               <BrowserPanel
                 active={true}

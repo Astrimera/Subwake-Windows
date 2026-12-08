@@ -27,6 +27,7 @@ export interface BrowserPanelProps {
   active: boolean;
   /** True when a modal, command palette, or titlebar dropdown is open above the workspace. */
   occluded: boolean;
+  roomPlacement?: "wall" | "focused";
   /** Display mode: full workspace page or right-side split dock alongside chat. */
   mode: "page" | "dock";
   /** Coordinator display name (e.g. "Kevin") for personalized start page title. */
@@ -76,6 +77,7 @@ function tabDisplayTitle(tab: BuiltinBrowserTabSummary, newTabLabel: string): st
 export const BrowserPanel = React.memo(function BrowserPanel({
   active,
   occluded,
+  roomPlacement,
   mode,
   coordinatorName = null,
   dockWidth = 560,
@@ -99,6 +101,28 @@ export const BrowserPanel = React.memo(function BrowserPanel({
     () => tabs.find((item) => item.active) ?? tabs[0] ?? null,
     [tabs]
   );
+
+  const tabId = activeTab?.id;
+  const tabUrl = activeTab?.url;
+  const tabLoading = !!activeTab?.loading;
+  const inRoom = roomPlacement !== undefined;
+  const nativeVisible = !!status?.window_visible;
+  const source = useMemo(() => inRoom && tabId && tabUrl && tabUrl !== "about:blank" && !tabLoading
+    ? { id: tabId, url: tabUrl } : null, [inRoom, tabId, tabUrl, tabLoading]);
+  const currentSource = useRef(source);
+  const [preview, setPreview] = useState<{ id: string; url: string; image: string } | null>(null);
+  useEffect(() => {
+    currentSource.current = source;
+    setPreview(null);
+    return () => { currentSource.current = null; };
+  }, [source]);
+  useEffect(() => {
+    if (!source || !hasDesktopBridge()) return;
+    // Sample while Chromium is attached as well. A detached view can have no compositor frame.
+    void desktopBridge.previewBuiltinBrowserTab(source.id, source.url).then(image => {
+      if (image && currentSource.current === source) setPreview({ ...source, image });
+    }).catch(() => {});
+  }, [source, nativeVisible]);
 
   const showStartPage = isBlankTab(activeTab);
   const shouldShowNativeView = active && !occluded && !showStartPage;
@@ -125,7 +149,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   );
 
   const syncViewport = useCallback(() => {
-    if (!hasDesktopBridge() || unmountedRef.current) return;
+    if (!active || !hasDesktopBridge() || unmountedRef.current) return;
     if (!shouldShowNativeView || !viewportRef.current) {
       void desktopBridge.setBuiltinBrowserViewport({ visible: false }).catch(() => {});
       return;
@@ -144,7 +168,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
         height: Math.round(rect.height),
       })
       .catch(() => {});
-  }, [shouldShowNativeView]);
+  }, [active, shouldShowNativeView]);
 
   // Keep native Chromium WebContentsView pixel-locked to viewportRef
   useEffect(() => {
@@ -528,6 +552,10 @@ export const BrowserPanel = React.memo(function BrowserPanel({
                 </form>
               </div>
             </div>
+          ) : roomPlacement === "wall" ? (
+            preview && preview.id === tabId && preview.url === tabUrl
+              ? <img className="cy-room-browser-frame" src={preview.image} alt={activeTab?.title || ""} />
+              : <div className="cy-browser-occluded"><IconGlobe size={22} /><span>{activeTab?.title || tabUrl}</span></div>
           ) : occluded ? (
             <div className="cy-browser-occluded">
               <IconGlobe size={22} />

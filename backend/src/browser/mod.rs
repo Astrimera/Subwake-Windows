@@ -49,7 +49,7 @@ EFFICIENCY RULES (CRITICAL): \
 3. Combine multi-step sequences (e.g. fill inputs + click submit + wait_for) into a SINGLE tool call via `action: \"batch\"` with `actions: [...]` and `include_snapshot: true`. \
 4. Use `wait_for` (`selector`, `text`, `text_gone`, `url_contains`, `network_idle`) instead of blind sleeps, and `eval_js` for fast bulk DOM extraction. \
 5. Use `screenshot` (optionally `annotate: true` for Set-of-Marks `@eN` labels) ONLY when visual layout, images, charts, or canvas state actually matters. \
-Because the browser window is visible and interactive, if a site requires user login, 2FA, payment, or human verification, bring it forward with `window` (`operation: \"focus\"`) and ask the user to complete that step directly."
+When a site presents an interactive human-verification challenge, first inspect the visible page and try its normal controls yourself. Use `screenshot` for image or canvas challenges, then inspect the page again to confirm success before continuing. If a personal identity decision, user-held second factor, or an unsupported control is required, bring the browser forward with `window` (`operation: \"focus\"`) and ask the user for that specific step. Do not report the challenge as passed until the page confirms it."
 }
 
 fn tool_parameters_schema() -> Value {

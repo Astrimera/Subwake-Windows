@@ -12,6 +12,7 @@ import { basename, cn, normalizePath } from "../../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
 import { CustomSelect } from "../CustomSelect";
+import { CliWorkersPanel } from "./CliWorkersPanel";
 import {
   IconAlert,
   IconBook,
@@ -42,7 +43,7 @@ export interface AgentsHooksPageProps {
   v1RefreshNonce?: number;
 }
 
-type AgentsTabId = "v1Roles" | "localToml";
+type AgentsTabId = "v1Roles" | "cliWorkers" | "localToml";
 
 interface PendingRoleImport {
   file: string;
@@ -130,6 +131,7 @@ export function AgentsHooksPage({
 
   const [activeTab, setActiveTab] = useState<AgentsTabId>("v1Roles");
   const [searchQuery, setSearchQuery] = useState("");
+  const [cliConnectedCount, setCliConnectedCount] = useState<number | null>(null);
 
   /* ---------------------------------------------------------------------- */
   /* Tab 1: Rust v1 Roles (Primary)                                         */
@@ -762,6 +764,20 @@ export function AgentsHooksPage({
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "cliWorkers"}
+          className={cn("cy-page-tab", activeTab === "cliWorkers" && "is-active")}
+          onClick={() => setActiveTab("cliWorkers")}
+        >
+          <IconTerminal size={14} />
+          <span>外部 CLI</span>
+          {cliConnectedCount !== null ? (
+            <span className="cy-page-tab-count">{cliConnectedCount}</span>
+          ) : null}
+        </button>
+
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "localToml"}
           className={cn("cy-page-tab", activeTab === "localToml" && "is-active")}
           onClick={() => setActiveTab("localToml")}
@@ -1161,9 +1177,44 @@ export function AgentsHooksPage({
             </div>
           </div>
         </>
+      ) : activeTab === "cliWorkers" ? (
+        /* ================================================================ */
+        /* TAB 2: External Coding CLI / ACP Workers Hub                     */
+        /* ================================================================ */
+        <>
+          <div className="cy-page-toolbar">
+            <div className="cy-input-icon-wrap cy-page-search">
+              <IconSearch size={14} className="cy-input-leading-icon" />
+              <input
+                type="text"
+                className="cy-input cy-input-with-icon"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="筛选 CLI（如 claude、codex、gemini、opencode、aider...）"
+                aria-label="筛选外部 CLI"
+              />
+              {searchQuery ? (
+                <button
+                  type="button"
+                  className="cy-input-clear-btn"
+                  onClick={() => setSearchQuery("")}
+                  aria-label={t("app.close")}
+                >
+                  <IconX size={13} />
+                </button>
+              ) : null}
+            </div>
+          </div>
+          <CliWorkersPanel
+            searchQuery={searchQuery}
+            onNotify={onNotify}
+            refreshNonce={v1RefreshNonce}
+            onCountChange={(connected) => setCliConnectedCount(connected)}
+          />
+        </>
       ) : (
         /* ================================================================ */
-        /* TAB 2: Local TOML Viewer / Editor                                */
+        /* TAB 3: Local TOML Viewer / Editor                                */
         /* ================================================================ */
         <div className="cy-page-split">
           <div className="cy-page-list-col" role="list" aria-label="TOML">
