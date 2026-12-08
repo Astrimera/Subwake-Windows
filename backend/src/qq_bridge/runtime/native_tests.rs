@@ -102,6 +102,40 @@ async fn disconnected_native_runtime_leaves_file_delivery_pending() {
 }
 
 #[tokio::test]
+async fn manual_stop_wins_over_a_due_native_reconnect() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(directory.path().to_owned()).await?;
+    let service = Arc::new(Service::new(
+        store.clone(), 1, CancellationToken::new(), "http://127.0.0.1:0",
+    )?);
+    let bridge = &service.qq_bridge;
+    apply_patch(&store, QqBridgeConfigPatch {
+        enabled: Some(true),
+        qq_account: Some("123456789".into()),
+        allowed_users: Some(vec!["987654321".into()]),
+        ..Default::default()
+    }).await?;
+    bridge.inner.client.native.select();
+    {
+        let mut state = bridge.inner.state.lock().await;
+        state.running = true;
+        state.login_cancel = Some(CancellationToken::new());
+        state.reconnect.arm();
+        state.reconnect.observe("offline", None, Instant::now() - Duration::from_secs(15));
+        assert!(state.reconnect.due(Instant::now()));
+    }
+    let stop = serde_json::from_value(json!({"action":"stop"}))?;
+    bridge.control(service.clone(), stop).await?;
+    bridge.reconnect_if_due(service.clone()).await?;
+    let state = bridge.inner.state.lock().await;
+    assert!(!state.running);
+    assert!(!state.reconnect.due(Instant::now()));
+    assert!(state.login_cancel.is_none());
+    assert!(!load_config(&store).await?.enabled);
+    Ok(())
+}
+
+#[tokio::test]
 async fn collect_top_replies_forwards_scheduled_followup_in_waiting_workers_without_blocking() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path().to_owned()).await.unwrap();

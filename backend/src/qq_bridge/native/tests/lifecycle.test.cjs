@@ -41,7 +41,8 @@ test("newer SDK login signature is only used when the older entry is absent", as
   assert.equal((await kernel.call("login_quick", { uin: "123456789" })).accepted, true);
 });
 
-test("telemetry initialization alone does not declare the QQ session ready", async () => {
+test("slow QQ session readiness can complete after 25 seconds and times out after 90", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const profile = await fs.mkdtemp(path.join(os.tmpdir(), "codey-qq-contract-"));
   let listener;
   const kernel = { profile, self: { uin: "123456789", uid: "u_test" }, listeners: [],
@@ -51,11 +52,18 @@ test("telemetry initialization alone does not declare the QQ session ready", asy
     let done = false;
     const ready = initializeSession(kernel).then(() => { done = true; });
     listener.onOpentelemetryInit({ is_init: true });
-    await new Promise(setImmediate);
+    t.mock.timers.tick(30_000);
+    await Promise.resolve();
     assert.equal(done, false);
     listener.onSessionInitComplete({});
     await ready;
     assert.equal(done, true);
+
+    const stalled = initializeSession(kernel);
+    listener.onSessionInitComplete({});
+    const rejected = assert.rejects(stalled, { code: "session_initialization_timeout" });
+    t.mock.timers.tick(90_000);
+    await rejected;
   } finally {
     const relative = path.relative(path.resolve(os.tmpdir()), path.resolve(profile));
     assert.ok(relative.startsWith("codey-qq-contract-") && !relative.includes(path.sep));

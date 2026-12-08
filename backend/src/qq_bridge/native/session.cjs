@@ -23,7 +23,11 @@ exports.initializeSession = async function initializeSession(kernel) {
     deviceConfig: JSON.stringify({ appearance: { isSplitViewMode: true }, msg: {} }),
   };
   return new Promise((resolve, reject) => {
-    const deadline = setTimeout(() => reject(new Error("Session initialization timeout")), 25000);
+    const deadline = setTimeout(() => {
+      const error = new Error("Session initialization timeout");
+      error.code = "session_initialization_timeout";
+      reject(error);
+    }, 90_000);
     let telemetryReady = false;
     let sessionReady = false;
     const complete = () => {

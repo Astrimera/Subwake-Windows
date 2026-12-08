@@ -39,6 +39,8 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod native_tests;
+mod reconnect;
+use reconnect::{NativeLogin, NativeReconnect};
 
 const EVENT_BODY_LIMIT: usize = 1024 * 1024;
 const ATTACH_STORE_BUDGET: usize = 15 * 1024 * 1024;
@@ -65,6 +67,7 @@ struct Inner {
 
 #[derive(Default)]
 struct RuntimeState {
+    reconnect: NativeReconnect,
     running: bool,
     bound_port: Option<u16>,
     last_error: Option<String>,
@@ -251,7 +254,7 @@ impl QqBridge {
         if cfg.enabled && cfg.is_ready_to_start() {
             if was_running || cfg.auto_start || already_online {
                 if self.wants_native(&service.store).await {
-                    self.start_native_login(service.clone(), false).await?;
+                    self.start_native_login(service.clone(), NativeLogin::Resume).await?;
                 }
                 if let Err(err) = self.start_listener(service.clone()).await {
                     self.set_last_error(Some(err.message.clone())).await;
@@ -387,7 +390,7 @@ impl QqBridge {
                     cfg = set_enabled(&service.store, true).await?;
                 }
                 if self.wants_native(&service.store).await {
-                    self.start_native_login(service.clone(), false).await?;
+                    self.start_native_login(service.clone(), NativeLogin::Resume).await?;
                     self.start_listener(service.clone()).await?;
                     return self.status(&service.store).await;
                 }
@@ -433,8 +436,9 @@ impl QqBridge {
                 Ok(status)
             }
             "start_napcat" => {
+                let _login_apply = self.inner.login_apply_lock.lock().await;
                 if self.wants_native(&service.store).await {
-                    self.start_native_login(service.clone(), false).await?;
+                    self.start_native_login(service.clone(), NativeLogin::Resume).await?;
                     return self.status(&service.store).await;
                 }
                 let cfg = load_config(&service.store).await?;
@@ -571,7 +575,7 @@ impl QqBridge {
                 && cfg.is_ready_to_start()
             {
                 if self.wants_native(&service.store).await {
-                    if let Err(err) = self.start_native_login(service.clone(), false).await {
+                    if let Err(err) = self.start_native_login(service.clone(), NativeLogin::Resume).await {
                         self.set_last_error(Some(err.message)).await;
                     }
                 } else if cfg.auto_launch_napcat {
@@ -616,6 +620,9 @@ impl QqBridge {
                     }
                 }
                 if cfg.enabled {
+                    if let Err(err) = self.reconnect_if_due(service.clone()).await {
+                        tracing::warn!(%err, "native QQ reconnect failed");
+                    }
                     if let Err(err) = self.collect_top_replies(&service.store, &cfg).await {
                         tracing::warn!(%err, "qq-bridge collect_top_replies failed");
                     }
@@ -754,8 +761,12 @@ impl QqBridge {
     }
 
     async fn cancel_active_login(&self) {
-        if let Some(cancel) = self.inner.state.lock().await.login_cancel.take() {
-            cancel.cancel();
+        {
+            let mut state = self.inner.state.lock().await;
+            state.reconnect = NativeReconnect::default();
+            if let Some(cancel) = state.login_cancel.take() {
+                cancel.cancel();
+            }
         }
         let mut sess = self.inner.login_session.lock().await;
         sess.active = false;
@@ -774,17 +785,24 @@ impl QqBridge {
                 != Some("onebot_legacy")
     }
 
-    async fn start_native_login(&self, service: Arc<Service>, fresh: bool) -> Result<()> {
+    async fn start_native_login(&self, service: Arc<Service>, mode: NativeLogin) -> Result<()> {
         state_set(&service.store, "transport", "native_sdk").await?;
         self.inner.client.native.select();
-        if !fresh && self.inner.client.native.snapshot().await["phase"] == "logged_in" {
+        if mode != NativeLogin::Scan && self.inner.client.native.snapshot().await["phase"] == "logged_in" {
             return Ok(());
         }
-        if let Some(previous) = self.inner.state.lock().await.login_cancel.take() {
-            previous.cancel();
-        }
         let cancel = CancellationToken::new();
-        self.inner.state.lock().await.login_cancel = Some(cancel.clone());
+        {
+            let mut state = self.inner.state.lock().await;
+            if let Some(previous) = state.login_cancel.replace(cancel.clone()) {
+                previous.cancel();
+            }
+            match mode {
+                NativeLogin::Resume => state.reconnect.arm(),
+                NativeLogin::Scan => state.reconnect = NativeReconnect::default(),
+                NativeLogin::Reconnect => {}
+            }
+        }
         {
             let mut session = self.inner.login_session.lock().await;
             session.active = true;
@@ -799,7 +817,10 @@ impl QqBridge {
                     .as_str()
                     .unwrap_or("idle")
                     .to_owned();
-                if fresh || matches!(phase.as_str(), "offline" | "error") {
+                if mode == NativeLogin::Reconnect && phase == "logged_in" {
+                    return Ok(());
+                }
+                if mode != NativeLogin::Resume || matches!(phase.as_str(), "offline" | "error") {
                     bridge.inner.client.native.stop().await;
                 }
                 bridge.inner.client.native.start(service.clone()).await?;
@@ -807,16 +828,40 @@ impl QqBridge {
                     return Ok::<_, Fault>(());
                 }
                 let cfg = load_config(&service.store).await?;
-                if !fresh && !cfg.qq_account.is_empty() {
-                    let quick = bridge
+                if mode != NativeLogin::Scan && !cfg.qq_account.is_empty() {
+                    let result = bridge
                         .inner
                         .client
                         .native
                         .call("login_quick", json!({"uin":cfg.qq_account}))
-                        .await?;
-                    if quick["available"] == true && quick["accepted"] == true {
+                        .await;
+                    // The SDK may deliver the authenticated identity before the request returns.
+                    let snapshot = bridge.inner.client.native.snapshot().await;
+                    if snapshot["uin"].as_str() == Some(cfg.qq_account.as_str())
+                        && matches!(snapshot["phase"].as_str(), Some("initializing" | "logged_in"))
+                    {
                         return Ok(());
                     }
+                    let quick = result?;
+                    if quick["available"] == true && quick["accepted"] == true {
+                        // Some SDK logins acknowledge the request but never deliver an identity.
+                        // The session has its own readiness timeout once initialization starts.
+                        tokio::time::sleep(Duration::from_secs(90)).await;
+                        if bridge.inner.client.native.snapshot().await["phase"] == "connecting" {
+                            return Err(Fault::upstream("QQ 快速登录确认超时"));
+                        }
+                        return Ok(());
+                    }
+                }
+                {
+                    let mut state = bridge.inner.state.lock().await;
+                    if cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    state.reconnect = NativeReconnect::default();
+                }
+                if mode == NativeLogin::Reconnect {
+                    return Err(Fault::conflict("QQ 已保存的登录状态不可用，请在 QQ 桥接面板重新登录"));
                 }
                 bridge
                     .inner
@@ -827,9 +872,18 @@ impl QqBridge {
                 Ok(())
             };
             tokio::select! {
+                biased;
                 _ = cancel.cancelled() => {},
                 _ = service.shutdown.cancelled() => {},
-                result = operation => { if let Err(error) = result { bridge.fail_login_session(&error.message).await; } },
+                result = operation => if let Err(error) = result {
+                    let _apply = bridge.inner.login_apply_lock.lock().await;
+                    if !cancel.is_cancelled() && !service.shutdown.is_cancelled() {
+                        bridge.fail_login_session(&error.message).await;
+                        let mut state = bridge.inner.state.lock().await;
+                        state.last_error = Some(error.message);
+                        state.reconnect.schedule(Instant::now());
+                    }
+                },
             }
         });
         Ok(())
@@ -837,7 +891,8 @@ impl QqBridge {
 
     async fn start_zero_config_login(&self, service: Arc<Service>, fresh: bool) -> Result<()> {
         if cfg!(windows) {
-            return self.start_native_login(service, fresh).await;
+            let mode = if fresh { NativeLogin::Scan } else { NativeLogin::Resume };
+            return self.start_native_login(service, mode).await;
         }
         // Cancel any previous login watcher before starting a fresh one.
         if let Some(prev) = self.inner.state.lock().await.login_cancel.take() {
@@ -1881,6 +1936,9 @@ pub(super) async fn native_state_changed(service: &Arc<Service>, state: &Value, 
     }
     {
         let mut runtime = service.qq_bridge.inner.state.lock().await;
+        if runtime.login_cancel.as_ref().is_some_and(|token| !token.is_cancelled()) {
+            runtime.reconnect.observe(phase, state["error"].as_str(), Instant::now());
+        }
         runtime.last_error = state["error"].as_str().map(str::to_owned);
         runtime.last_probe = Some(ProbeSnapshot {
             checked_at: now(),

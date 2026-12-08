@@ -80,7 +80,10 @@ class Kernel {
             this.state("logged_in");
             this.sessionReady = true;
             for (const packet of this.pendingInbound.splice(0)) this.emit(packet);
-          }).catch(() => this.state("error", { error: "session_initialization_failed" })));
+          }).catch((error) => this.state("error", {
+            error: error?.code === "session_initialization_timeout"
+              ? "session_initialization_timeout" : "session_initialization_failed",
+          })));
         },
       });
       this.listeners.push(loginListener);

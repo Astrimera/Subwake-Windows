@@ -164,7 +164,11 @@ impl NativeClient {
                 }
                 Some("state" | "message") => {
                     if value["type"] == "state" {
-                        self.inner.state.lock().await.snapshot = value.clone();
+                        let mut state = self.inner.state.lock().await;
+                        if !self.matches_generation(generation) {
+                            return;
+                        }
+                        state.snapshot = value.clone();
                     }
                     let bytes = line.len();
                     if buffered.fetch_add(bytes, Ordering::SeqCst) + bytes > MAX_EVENT_BYTES {
