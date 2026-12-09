@@ -125,7 +125,11 @@ function build() {
   const installConfig = updateConfig(version, arch);
   const electron = join(appSource, "node_modules", "electron", "dist", "Electron.app");
   const electronExecutable = join(electron, "Contents", "MacOS", "Electron");
-  if (!existsSync(electronExecutable)) throw new Error("Run npm ci in desktop/electron-app first.");
+  if (!existsSync(electronExecutable)) {
+    const electronInstaller = join(appSource, "node_modules", "electron", "install.js");
+    if (!existsSync(electronInstaller)) throw new Error("Run npm ci in desktop/electron-app first.");
+    run(process.execPath, [electronInstaller], { cwd: appSource });
+  }
   run("/usr/bin/lipo", ["-verify_arch", machoArch, electronExecutable]);
 
   run("npm", ["run", "build"], { cwd: appSource });
