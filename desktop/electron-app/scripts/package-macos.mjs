@@ -130,13 +130,13 @@ function build() {
     if (!existsSync(electronInstaller)) throw new Error("Run npm ci in desktop/electron-app first.");
     run(process.execPath, [electronInstaller], { cwd: appSource });
   }
-  run("/usr/bin/lipo", ["-verify_arch", machoArch, electronExecutable]);
+  run("/usr/bin/lipo", [electronExecutable, "-verify_arch", machoArch]);
 
   run("npm", ["run", "build"], { cwd: appSource });
   const rustTargetDir = join(repo, "backend", "target");
   run("cargo", ["build", "--locked", "--release", "--manifest-path", cargoManifest, "--target-dir", rustTargetDir]);
   const backend = join(rustTargetDir, "release", "subwake-backend");
-  run("/usr/bin/lipo", ["-verify_arch", machoArch, backend]);
+  run("/usr/bin/lipo", [backend, "-verify_arch", machoArch]);
 
   mkdirSync(fsOutput, { recursive: true });
   const outputDir = mkdtempSync(join(fsOutput, version + "-" + arch + "-"));
