@@ -1,0 +1,478 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>CodeY · Agents</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='5.4' fill='%230A0A0D'/><path d='M11.08 12.19C10.97 12.04 10.67 11.61 10.42 11.1C10.17 10.58 9.99 9.97 9.96 9.31C9.93 8.65 10.05 7.94 10.35 7.23C10.65 6.52 11.13 5.82 11.79 5.23C12.45 4.64 13.28 4.18 14.25 3.91C14.55 3.83 14.88 3.76 15.05 3.73A0.49 0.49 0 0 0 15.12 2.77C14.95 2.72 14.4 2.57 13.8 2.49C12.6 2.33 11.27 2.45 9.98 2.86C8.69 3.27 7.47 3.98 6.49 4.94C5.51 5.9 4.79 7.11 4.4 8.43C4.01 9.75 3.96 11.17 4.28 12.51C4.6 13.85 5.29 15.11 5.84 15.65A2.76 2.76 0 1 0 11.08 12.19ZM12.92 11.81C13.03 11.96 13.33 12.39 13.58 12.9C13.83 13.42 14.01 14.03 14.04 14.69C14.07 15.35 13.95 16.06 13.65 16.77C13.35 17.48 12.87 18.18 12.21 18.77C11.55 19.36 10.72 19.82 9.75 20.09C9.45 20.17 9.12 20.24 8.95 20.27A0.49 0.49 0 0 0 8.88 21.23C9.05 21.28 9.6 21.43 10.2 21.51C11.4 21.67 12.73 21.55 14.02 21.14C15.31 20.73 16.53 20.02 17.51 19.06C18.49 18.1 19.21 16.89 19.6 15.57C19.99 14.25 20.04 12.83 19.72 11.49C19.4 10.15 18.71 8.89 18.16 8.35A2.76 2.76 0 1 0 12.92 11.81Z' fill='%23FFFFFF'/></svg>" />
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f7f7f8; --surface: #ffffff; --soft: #f1f1f3; --line: #e6e6ea; --line-strong: #d6d6dc;
+      --text: #18181b; --muted: #6b6b76; --faint: #9a9aa4;
+      --accent: #4f46e5; --done: #059669; --warn: #d97706; --error: #dc2626;
+      --shadow: 0 1px 2px rgb(16 16 24 / .04), 0 6px 24px -10px rgb(16 16 24 / .10);
+      font-family: Inter, "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+      font-size: 14px; color: var(--text); background: var(--bg);
+      -webkit-font-smoothing: antialiased;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #111113; --surface: #19191c; --soft: #222226; --line: #2a2a2f; --line-strong: #3a3a41;
+        --text: #ededf0; --muted: #a1a1aa; --faint: #71717a;
+        --accent: #a5b4fc; --done: #34d399; --warn: #fbbf24; --error: #f87171;
+        --shadow: 0 1px 2px rgb(0 0 0 / .3), 0 8px 28px -12px rgb(0 0 0 / .6);
+      }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; }
+    button, input, select { font: inherit; color: inherit; }
+    button, select { cursor: pointer; }
+    button, input, select {
+      height: 34px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface);
+      padding: 0 12px; font-size: 13px; transition: background .15s, border-color .15s, box-shadow .15s;
+    }
+    button:hover:not(:disabled) { background: var(--soft); border-color: var(--line-strong); }
+    button:disabled { cursor: default; opacity: .45; }
+    select { appearance: none; padding-right: 30px;
+      background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+      background-position: calc(100% - 15px) 15px, calc(100% - 11px) 15px; background-size: 4px 4px; background-repeat: no-repeat; }
+    input:focus, select:focus { outline: none; border-color: var(--line-strong); box-shadow: 0 0 0 3px color-mix(in oklab, var(--accent) 18%, transparent); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    header {
+      position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 14px; padding: 14px 32px;
+      background: color-mix(in oklab, var(--bg) 82%, transparent); backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--line);
+    }
+    h1 { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -.015em; }
+    h1::before { content: ""; width: 22px; height: 22px; flex-shrink: 0; border-radius: 5.5px;
+      background: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><rect width='24' height='24' rx='5.4' fill='%230A0A0D'/><path d='M11.08 12.19C10.97 12.04 10.67 11.61 10.42 11.1C10.17 10.58 9.99 9.97 9.96 9.31C9.93 8.65 10.05 7.94 10.35 7.23C10.65 6.52 11.13 5.82 11.79 5.23C12.45 4.64 13.28 4.18 14.25 3.91C14.55 3.83 14.88 3.76 15.05 3.73A0.49 0.49 0 0 0 15.12 2.77C14.95 2.72 14.4 2.57 13.8 2.49C12.6 2.33 11.27 2.45 9.98 2.86C8.69 3.27 7.47 3.98 6.49 4.94C5.51 5.9 4.79 7.11 4.4 8.43C4.01 9.75 3.96 11.17 4.28 12.51C4.6 13.85 5.29 15.11 5.84 15.65A2.76 2.76 0 1 0 11.08 12.19ZM12.92 11.81C13.03 11.96 13.33 12.39 13.58 12.9C13.83 13.42 14.01 14.03 14.04 14.69C14.07 15.35 13.95 16.06 13.65 16.77C13.35 17.48 12.87 18.18 12.21 18.77C11.55 19.36 10.72 19.82 9.75 20.09C9.45 20.17 9.12 20.24 8.95 20.27A0.49 0.49 0 0 0 8.88 21.23C9.05 21.28 9.6 21.43 10.2 21.51C11.4 21.67 12.73 21.55 14.02 21.14C15.31 20.73 16.53 20.02 17.51 19.06C18.49 18.1 19.21 16.89 19.6 15.57C19.99 14.25 20.04 12.83 19.72 11.49C19.4 10.15 18.71 8.89 18.16 8.35A2.76 2.76 0 1 0 12.92 11.81Z' fill='%23FFFFFF'/></svg>") center / contain no-repeat; box-shadow: 0 0 0 1px var(--line); }
+    .health { flex: 1; display: inline-flex; align-items: center; gap: 8px; width: fit-content; font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
+    .health::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--done);
+      box-shadow: 0 0 0 3px color-mix(in oklab, var(--done) 20%, transparent); }
+    .health.bad::before { background: var(--error); box-shadow: 0 0 0 3px color-mix(in oklab, var(--error) 20%, transparent); }
+    .layout { max-width: 1080px; margin: auto; padding: 32px; }
+    .toolbar { display: flex; gap: 12px; align-items: center; margin-bottom: 20px; }
+    .tabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: 11px; background: var(--soft); border: 1px solid var(--line); }
+    .tabs button { height: 28px; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-weight: 500; padding: 0 16px; }
+    .tabs button:hover:not(:disabled) { background: transparent; color: var(--text); }
+    .tabs button[aria-selected="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px rgb(0 0 0 / .08), 0 0 0 .5px var(--line-strong); }
+    .toolbar input { margin-left: auto; width: 260px; background: var(--surface); }
+    .toolbar input::placeholder { color: var(--faint); }
+    .list { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); }
+    .agent, .task {
+      background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 18px 20px;
+      box-shadow: var(--shadow); transition: border-color .15s;
+    }
+    .agent:hover, .task:hover { border-color: var(--line-strong); }
+    .row { display: flex; gap: 12px; align-items: center; }
+    .name { flex: 1; min-width: 0; font-weight: 600; font-size: 14.5px; letter-spacing: -.01em; overflow-wrap: anywhere; }
+    .status {
+      --tone: var(--muted); display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; height: 24px; padding: 0 10px;
+      border-radius: 12px; font-size: 12px; font-weight: 500; white-space: nowrap; color: var(--tone);
+      background: color-mix(in oklab, var(--tone) 10%, transparent);
+    }
+    .status::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+    .status[data-tone="active"] { --tone: var(--accent); }
+    .status[data-tone="active"]::before { animation: breathe 2s ease-in-out infinite; }
+    .status[data-tone="done"] { --tone: var(--done); }
+    .status[data-tone="warn"] { --tone: var(--warn); }
+    .status[data-tone="error"] { --tone: var(--error); }
+    @keyframes breathe { 50% { opacity: .35; } }
+    .meta { margin-top: 6px; color: var(--muted); font-size: 12.5px; line-height: 1.7; overflow-wrap: anywhere; }
+    .agent > .meta:nth-child(2) { font-family: "Cascadia Code", ui-monospace, Consolas, monospace; font-size: 11.5px; color: var(--faint); }
+    .meta.bad { color: var(--error); }
+    .controls { display: flex; gap: 8px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--line); flex-wrap: wrap; }
+    .controls select:first-child { flex: 1; min-width: 170px; }
+    .primary { background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 550; padding: 0 16px; }
+    .primary:hover:not(:disabled) { background: color-mix(in oklab, var(--text) 85%, var(--bg)); border-color: transparent; }
+    .stop { color: var(--error); }
+    .stop:hover:not(:disabled) { background: color-mix(in oklab, var(--error) 8%, transparent); border-color: color-mix(in oklab, var(--error) 35%, transparent); }
+    .empty { grid-column: 1 / -1; padding: 80px 12px; text-align: center; color: var(--muted); font-size: 13.5px;
+      border: 1.5px dashed var(--line-strong); border-radius: 16px; }
+    .message { min-height: 22px; margin-top: 18px; color: var(--muted); font-size: 13px; line-height: 1.7; }
+    .message.error { color: var(--error); }
+    details { margin-top: 12px; line-height: 1.7; }
+    summary { cursor: pointer; color: var(--muted); font-size: 12.5px; width: fit-content; }
+    summary:hover { color: var(--text); }
+    pre { margin: 10px 0 0; padding: 10px 12px; border-radius: 10px; background: var(--soft); white-space: pre-wrap;
+      font-family: "Cascadia Code", ui-monospace, Consolas, monospace; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+    button svg { vertical-align: middle; }
+    .hidden { display: none; }
+    @media (prefers-reduced-motion: reduce) { .status::before { animation: none !important; } }
+    @media (max-width: 650px) {
+      header { padding: 14px 18px; flex-wrap: wrap; }
+      .layout { padding: 20px 16px; }
+      .list { grid-template-columns: 1fr; }
+      .toolbar { flex-wrap: wrap; }
+      .toolbar input { width: 100%; margin: 0; }
+      .controls select { flex: 1; min-width: 130px !important; }
+      .controls button { flex: 1; }
+      .row { align-items: flex-start; }
+    }
+  </style>
+  <header>
+    <h1>CodeY</h1>
+    <div id="health" class="health" role="status">连接后端…</div>
+    <button id="restart">重建后端</button>
+  </header>
+  <main class="layout">
+    <div class="toolbar">
+      <div class="tabs" role="tablist">
+        <button id="agents-tab" role="tab" aria-selected="true">代理</button
+        ><button id="tasks-tab" role="tab" aria-selected="false">任务</button>
+      </div>
+      <input
+        id="search"
+        type="search"
+        aria-label="筛选代理或任务"
+        placeholder="筛选名称、路径或状态"
+      />
+    </div>
+    <section id="list" class="list" aria-live="polite"></section>
+    <div id="message" class="message" role="status"></div>
+  </main>
+  <script>
+    const token =
+      location.hash.slice(1) || sessionStorage.getItem("codey-token") || "";
+    if (token) sessionStorage.setItem("codey-token", token);
+    history.replaceState(null, "", location.pathname);
+    const $ = (id) => document.getElementById(id);
+    const names = {
+      running: "运行中",
+      starting: "启动中",
+      recovering: "正在恢复任务",
+      recovery_failed: "恢复失败",
+      external_writer: "会话被其他进程占用",
+      model: "模型响应中",
+      tool: "工具执行中",
+      tool_running: "工具执行中",
+      tool_failed: "工具返回错误",
+      waiting_user: "等待输入",
+      waiting_agents: "等待子代理",
+      completed: "已完成",
+      interrupted: "已中断",
+      inProgress: "运行中",
+      failed: "失败",
+      pending: "等待依赖",
+      ready: "可领取",
+      cancelled: "已取消",
+    };
+    let state = null,
+      tab = "agents",
+      renderKey = "",
+      refreshing = false,
+      pendingRestart = null;
+    function element(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    }
+    function toneStatus(value, text) {
+      const node = element("div", "status", text);
+      const tones = { completed: "done", ready: "done", failed: "error", recovery_failed: "error", tool_failed: "error",
+        external_writer: "error", waiting_user: "warn", interrupted: "warn", pending: "warn", cancelled: "idle" };
+      node.dataset.tone = tones[value] || (["running", "starting", "recovering", "model", "tool", "tool_running",
+        "waiting_agents", "inProgress"].includes(value) ? "active" : "idle");
+      return node;
+    }
+    function note(text, error = false) {
+      $("message").textContent = text;
+      $("message").classList.toggle("error", error);
+    }
+    async function api(path, body) {
+      const options = { headers: { Authorization: "Bearer " + token } };
+      if (body) {
+        options.method = "POST";
+        options.headers["Content-Type"] = "application/json";
+        options.body = JSON.stringify(body);
+      }
+      const response = await fetch(path, options);
+      const value = await response.json();
+      if (!response.ok) throw new Error(value.error || "请求失败");
+      return value;
+    }
+    async function rpc(method, params) {
+      return api("/api/rpc", { method, params });
+    }
+    function modelId(model) {
+      return model.id || model.model;
+    }
+    function efforts(model) {
+      return (
+        model?.supportedReasoningEfforts ||
+        model?.supported_reasoning_efforts ||
+        []
+      ).map((value) => value.reasoningEffort || value.effort || value);
+    }
+    function agentRows() {
+      const rows = new Map();
+      for (const thread of state.threads)
+        rows.set(thread.id, {
+          ...thread,
+          thread_id: thread.id,
+          turn_id: thread.turn?.id,
+        });
+      for (const agent of state.agents) {
+        const current = rows.get(agent.thread_id) || {};
+        const fresh = agent.run_id === state.run_id;
+        rows.set(agent.thread_id, {
+          ...current,
+          ...agent,
+          name: current.name,
+          model: current.model || agent.model,
+          effort: current.effort || agent.effort,
+          status: current.status || (fresh ? agent.status : "interrupted"),
+          turn_id: current.turn_id || agent.turn_id,
+        });
+      }
+      return [...rows.values()].sort((a, b) =>
+        (a.agent_path || a.thread_id).localeCompare(
+          b.agent_path || b.thread_id,
+        ),
+      );
+    }
+    function agentCard(agent) {
+      const card = element("article", "agent");
+      const row = element("div", "row");
+      row.append(
+        element(
+          "div",
+          "name",
+          agent.name || agent.agent_path || agent.thread_id.slice(0, 12),
+        ),
+        toneStatus(agent.status, names[agent.status] || agent.status || "空闲"),
+      );
+      card.append(row, element("div", "meta", agent.cwd || ""));
+      const controls = element("div", "controls");
+      const model = document.createElement("select");
+      model.setAttribute("aria-label", "模型");
+      for (const item of state.models) {
+        const option = element("option", "", item.displayName || modelId(item));
+        option.value = modelId(item);
+        model.append(option);
+      }
+      model.value = agent.model || "";
+      if (!model.value && model.options.length) model.selectedIndex = 0;
+      const effort = document.createElement("select");
+      effort.setAttribute("aria-label", "思考等级");
+      function loadEfforts() {
+        effort.replaceChildren();
+        const inherited = element("option", "", "继承线程设置");
+        inherited.value = "";
+        effort.append(inherited);
+        const selected = state.models.find(
+          (item) => modelId(item) === model.value,
+        );
+        for (const value of efforts(selected)) {
+          const option = element("option", "", value);
+          option.value = value;
+          effort.append(option);
+        }
+        const preferred =
+          agent.effort ||
+          agent.reasoningEffort ||
+          selected?.defaultReasoningEffort;
+        effort.value = preferred || "";
+      }
+      loadEfforts();
+      model.onchange = loadEfforts;
+      const apply = element("button", "primary", "应用");
+      apply.disabled = !state.models.length;
+      apply.onclick = async () => {
+        apply.disabled = true;
+        try {
+          const settings = { threadId: agent.thread_id, model: model.value };
+          if (effort.value) settings.effort = effort.value;
+          await rpc("thread/settings/update", settings);
+          let message = "后续轮次的模型设置已更新";
+          if (
+            agent.turn_id &&
+            [
+              "model",
+              "tool",
+              "tool_running",
+              "waiting_user",
+              "waiting_agents",
+              "inProgress",
+            ].includes(agent.status)
+          ) {
+            const result = await rpc("turn/settings/update", {
+              ...settings,
+              turnId: agent.turn_id,
+            });
+            if (result.status === "rejected")
+              throw new Error(result.reason || "当前轮次拒绝更新");
+            if (result.status === "applied")
+              message = "后续推理步骤与轮次的模型设置已更新";
+          }
+          note(message);
+          renderKey = "";
+          await refresh();
+        } catch (error) {
+          note(error.message, true);
+        } finally {
+          apply.disabled = false;
+        }
+      };
+      controls.append(model, effort, apply);
+      if (
+        agent.turn_id &&
+        [
+          "model",
+          "tool",
+          "tool_running",
+          "waiting_user",
+          "waiting_agents",
+          "inProgress",
+        ].includes(agent.status)
+      ) {
+        const stop = element("button", "stop", "中断");
+        stop.onclick = async () => {
+          stop.disabled = true;
+          try {
+            await rpc("turn/interrupt", {
+              threadId: agent.thread_id,
+              turnId: agent.turn_id,
+            });
+            note("已请求中断");
+            await refresh();
+          } catch (error) {
+            note(error.message, true);
+          } finally {
+            stop.disabled = false;
+          }
+        };
+        controls.append(stop);
+      }
+      card.append(controls);
+      if (agent.tool)
+        card.append(element("div", "meta", "最近工具 · " + agent.tool));
+      if (agent.error) card.append(element("div", "meta bad", agent.error));
+      return card;
+    }
+    function taskCard(task) {
+      const card = element("article", "task");
+      const row = element("div", "row");
+      row.append(
+        element("div", "name", task.title),
+        toneStatus(task.state, names[task.state] || task.state),
+      );
+      card.append(row);
+      if (task.owner)
+        card.append(element("div", "meta", "负责人 · " + task.owner));
+      if (task.depends_on.length)
+        card.append(
+          element("div", "meta", "依赖 · " + task.depends_on.join("、")),
+        );
+      const details = document.createElement("details");
+      details.append(
+        element("summary", "", "查看任务与验证结果"),
+        element("pre", "", task.instructions || ""),
+      );
+      if (task.checks.length)
+        details.append(
+          element("pre", "", "检查命令\n" + task.checks.join("\n")),
+        );
+      if (task.result) details.append(element("pre", "", task.result));
+      for (const output of task.outputs)
+        details.append(
+          element("pre", "", output.path + "\nSHA1 " + output.sha1),
+        );
+      card.append(details);
+      return card;
+    }
+    function render() {
+      if (!state) return;
+      const status = state.error
+        ? state.error
+        : names[state.status] || state.status;
+      $("health").textContent =
+        status +
+        " · PID " +
+        state.pid +
+        (state.restarts ? " · 已恢复 " + state.restarts + " 次" : "");
+      $("health").classList.toggle("bad", state.status !== "running");
+      const query = $("search").value.toLocaleLowerCase();
+      const data = (tab === "agents" ? agentRows() : state.tasks).filter(
+        (value) => JSON.stringify(value).toLocaleLowerCase().includes(query),
+      );
+      const key = JSON.stringify([tab, data, state.models]);
+      if (key === renderKey || $("list").contains(document.activeElement))
+        return;
+      renderKey = key;
+      $("list").replaceChildren();
+      if (!data.length)
+        $("list").append(
+          element(
+            "div",
+            "empty",
+            query
+              ? "没有匹配结果"
+              : tab === "agents"
+                ? "会话开始后会在这里显示代理状态"
+                : "代理创建的任务会显示在这里",
+          ),
+        );
+      for (const item of data)
+        $("list").append(tab === "agents" ? agentCard(item) : taskCard(item));
+    }
+    async function refresh() {
+      if (refreshing) return;
+      refreshing = true;
+      try {
+        state = await api("/api/state");
+        state.models = state.models.filter((model) => !model.hidden);
+        if (pendingRestart !== null) {
+          if (state.status === "running" && state.restarts > pendingRestart) {
+            pendingRestart = null;
+            note("后端已重建，活动任务恢复流程已完成");
+          } else if (state.status === "recovery_failed") {
+            pendingRestart = null;
+            note(state.error || "后端恢复失败", true);
+          }
+          $("restart").disabled = pendingRestart !== null;
+        }
+        render();
+      } catch (error) {
+        $("health").textContent = "连接失败";
+        $("health").classList.add("bad");
+        note(error.message, true);
+      } finally {
+        refreshing = false;
+      }
+    }
+    function selectTab(value) {
+      tab = value;
+      renderKey = "";
+      $("agents-tab").setAttribute("aria-selected", value === "agents");
+      $("tasks-tab").setAttribute("aria-selected", value === "tasks");
+      render();
+    }
+    $("agents-tab").onclick = () => selectTab("agents");
+    $("tasks-tab").onclick = () => selectTab("tasks");
+    $("search").oninput = () => {
+      renderKey = "";
+      render();
+    };
+    $("restart").onclick = async () => {
+      try {
+        pendingRestart = state?.restarts || 0;
+        $("restart").disabled = true;
+        await api("/api/restart", {});
+        note("正在重建后端并恢复活动任务");
+        await refresh();
+      } catch (error) {
+        pendingRestart = null;
+        $("restart").disabled = false;
+        note(error.message, true);
+      }
+    };
+    if (!token) {
+      note("请从 CodeY 的代理面板入口打开此页面", true);
+    } else {
+      refresh();
+      setInterval(refresh, 2000);
+    }
+  </script>
+</html>

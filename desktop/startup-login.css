@@ -1,0 +1,51 @@
+:root {
+  color-scheme: dark;
+  font: 15px/1.5 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  color: #f3f7fa;
+  background: #101a21;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; }
+main { display: grid; grid-template-columns: minmax(170px, 1fr) minmax(0, 2fr); min-height: 100vh; }
+.brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 26px;
+  font-size: 32px;
+  font-weight: 650;
+  background: radial-gradient(ellipse at 42% 40%, #21434d, #13252e 70%);
+  border-right: 1px solid #29414d;
+}
+.content { align-self: center; width: min(100%, 560px); margin-inline: auto; padding: 36px 46px; }
+h1 { margin: 0 0 8px; font-size: 32px; font-weight: 650; line-height: 1.2; }
+p { margin: 0 0 24px; color: #a9bdc9; }
+.actions { display: grid; gap: 12px; }
+form { display: grid; gap: 6px; margin-top: 16px; }
+input, select, button { font: inherit; border: 1px solid #36515f; border-radius: 9px; }
+input, select { background: #17252e; color: #f3f7fa; padding: 8px 11px; min-width: 0; width: 100%; }
+input::placeholder { color: #849aa7; }
+label { display: block; font-weight: 550; }
+form label:not(:first-child) { margin-top: 5px; }
+.optional { color: #a9bdc9; font-weight: normal; font-size: 12px; }
+button { cursor: pointer; background: #182c35; color: #f3f7fa; padding: 10px 15px; font-weight: 620; }
+button:hover { background: #233d47; }
+button.primary { background: #8be4d0; color: #102923; border-color: #8be4d0; }
+button.primary:hover { background: #a6f5e0; }
+button:disabled { opacity: 0.55; cursor: default; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #acebdc; outline-offset: 2px; }
+button.back { background: transparent; border-color: transparent; color: #a9bdc9; padding: 0 4px; margin-bottom: 12px; }
+form button { margin-top: 9px; }
+.saved-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; margin-top: 4px; }
+#saved-panel { padding: 10px 0 14px; border-bottom: 1px solid #29414d; }
+#status, #error { margin: 14px 0 0; overflow-wrap: anywhere; }
+#error { color: #ffb0a8; }
+@media (max-width: 610px) {
+  main { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
+  .brand { border-right: 0; border-bottom: 1px solid #29414d; justify-content: flex-start; padding: 14px 24px; font-size: 22px; }
+  .brand img { width: 32px; height: 32px; }
+  .content { padding: 24px; }
+  h1 { font-size: 27px; }
+}

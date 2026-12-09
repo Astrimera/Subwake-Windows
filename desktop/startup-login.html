@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; form-action 'none'; base-uri 'none'">
+  <title>CodeY · 登录</title>
+  <link rel="stylesheet" href="startup-login.css">
+  <script defer src="startup-login-renderer.js"></script>
+</head>
+<body>
+  <main>
+    <aside class="brand">
+      <img src="assets/codey-login.png" width="48" height="48" alt="">
+      <span>CodeY</span>
+    </aside>
+    <section class="content" aria-labelledby="title">
+      <div id="choice">
+        <h1 id="title">打开 CodeY</h1>
+        <p>选择登录方式，进入 Your Codey 工作区。</p>
+        <div class="actions">
+          <button type="button" id="openai" class="primary">OpenAI 登录</button>
+          <button type="button" id="api">API 登录</button>
+        </div>
+      </div>
+      <div id="api-page" hidden>
+        <button type="button" id="back" class="back">‹ 返回</button>
+        <h1>API 登录</h1>
+        <div id="saved-panel" hidden>
+          <label for="saved">已保存的 API 模型</label>
+          <div class="saved-row">
+            <select id="saved"></select>
+            <button type="button" id="use-saved">进入工作区</button>
+          </div>
+        </div>
+        <form id="provider">
+          <label for="url">模型地址</label>
+          <input id="url" name="url" type="url" placeholder="https://api.example.com/v1" maxlength="2048" required>
+          <label for="model">模型 ID</label>
+          <input id="model" name="model" maxlength="240" spellcheck="false" required>
+          <label for="key">API Key <span class="optional">（服务无需鉴权时可留空）</span></label>
+          <input id="key" name="api_key" type="password" autocomplete="off" maxlength="4096" spellcheck="false">
+          <label for="protocol">API 协议</label>
+          <select id="protocol" name="protocol">
+            <option value="">按地址判断，默认 Responses</option>
+            <option value="responses">Responses</option>
+            <option value="chat_completions">Chat Completions</option>
+          </select>
+          <button type="submit" class="primary">保存并进入工作区</button>
+        </form>
+      </div>
+      <p role="status" id="status" hidden></p>
+      <p role="alert" id="error" hidden></p>
+    </section>
+  </main>
+</body>
+</html>

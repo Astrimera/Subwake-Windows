@@ -1,0 +1,152 @@
+/* In flat mode the room contributes no layout boxes. Page and editor instances stay mounted. */
+.cy-room-bay, .cy-room-lens, .cy-room-world, .cy-room-station { display: contents; }
+.cy-room-bay[data-studio] {
+  display: block; position: relative; flex: 1; min-height: 0; min-width: 0; overflow: hidden;
+  background: var(--studio-wall);
+}
+.cy-room-bay[data-studio] .cy-room-lens {
+  display: block; position: absolute; inset: 0; overflow: hidden;
+  perspective-origin: 50% 50%;
+  cursor: grab; touch-action: none;
+}
+.cy-room-bay[data-focus] .cy-room-lens { cursor: auto; touch-action: auto; }
+.cy-room-lens[data-dragging] { cursor: grabbing !important; user-select: none; }
+.cy-room-bay[data-studio] .cy-room-world {
+  position: absolute; display: block; top: 50%; left: 50%; width: 0; height: 0;
+  transform-origin: 0 0; transform-style: preserve-3d;
+}
+.cy-room-bay[data-studio] .cy-room-station {
+  position: absolute; display: block; top: 0; left: 0;
+  transform-origin: 0 0; transform-style: preserve-3d; backface-visibility: hidden;
+  --radius-xs: 2px; --radius-sm: 2px; --radius-md: 3px; --radius-lg: 4px; --radius-xl: 5px;
+}
+.cy-room-bay[data-studio] .cy-room-station::before {
+  content: ""; position: absolute; inset: -8px; pointer-events: none;
+  border: 2px solid var(--studio-metal);
+  background: var(--studio-reveal);
+  transform: translateZ(-5px);
+  box-shadow: inset 1px 2px 1px var(--studio-edge), inset -2px -3px 1px #171e1d,
+    5px 9px 0 -3px var(--studio-metal), 10px 20px 21px -9px #111b157d;
+}
+.cy-station-casing {
+  --bezel-depth: calc(23px * var(--mount-scale));
+  pointer-events: none; position: absolute; inset: -6px;
+  transform-style: preserve-3d; border: 3px solid var(--studio-metal);
+  box-shadow: inset 0 1px 1px var(--studio-edge), 0 1px 0 var(--studio-edge);
+}
+.cy-station-casing i { position: absolute; display: block; transform-origin: 0 0; }
+.cy-station-casing i:nth-child(1), .cy-station-casing i:nth-child(2) {
+  left: -3px; width: calc(100% + 6px); height: var(--bezel-depth);
+  transform: rotateX(-90deg); background: linear-gradient(var(--studio-edge),var(--studio-metal));
+}
+.cy-station-casing i:nth-child(1) { top: -3px; }
+.cy-station-casing i:nth-child(2) { top: calc(100% + 3px); background: var(--studio-reveal); }
+.cy-station-casing i:nth-child(3), .cy-station-casing i:nth-child(4) {
+  top: -3px; width: var(--bezel-depth); height: calc(100% + 6px);
+  transform: rotateY(90deg); background: linear-gradient(90deg,var(--studio-metal),var(--studio-reveal));
+}
+.cy-station-casing i:nth-child(3) { left: -3px; }
+.cy-station-casing i:nth-child(4) { left: calc(100% + 3px); }
+.cy-room-bay[data-studio] [data-room-screen] {
+  position: relative; display: flex; width: 100%; height: 100%; margin: 0; outline: 0;
+  box-sizing: border-box; backface-visibility: hidden;
+  background-color: var(--studio-screen); border: 1px solid var(--studio-reveal);
+  animation: none;
+}
+.cy-room-station .cy-station-plate {
+  position: absolute; left: -6px; bottom: calc(100% + 13px); padding: 5px 13px;
+  color: var(--studio-label); background: var(--studio-label-bg);
+  border-left: 3px solid var(--accent); box-shadow: inset 0 1px 0 #fff4, 1px 2px 1px #2224;
+  font-size: calc(24px * var(--mount-scale)); font-weight: 600; line-height: 1.18;
+  letter-spacing: .015em; white-space: nowrap; pointer-events: none;
+}
+.cy-room-browser-frame { width: 100%; height: 100%; display: block; object-fit: contain; object-position: center top; }
+.cy-station-target {
+  position: absolute; inset: 0; border: 0; background: transparent; padding: 0;
+  cursor: pointer; color: var(--studio-ink); transform: translateZ(2px); backface-visibility: hidden;
+}
+.cy-station-target:disabled { cursor: default; }
+.cy-station-target span {
+  position: absolute; top: 12px; right: 12px; display: grid; place-items: center;
+  width: 32px; height: 32px; background: var(--studio-bar); border: 1px solid var(--studio-metal);
+  opacity: 0; transition: opacity 140ms;
+}
+.cy-station-target:is(:hover,:focus-visible) span { opacity: 1; }
+.cy-station-target:focus-visible { outline: 3px solid var(--accent); outline-offset: 3px; }
+.cy-room-bay[data-studio] :is(.cy-composer-shell,.cy-msg-assistant-bubble,.cy-msg-user-bubble,
+  .cy-settings-card,.cy-eco-card,.cy-page-card,.cy-popover-menu,.cy-browser-root,.cy-browser-start-search) {
+  border-radius: 3px;
+}
+.cy-room-bay[data-studio] :is(.cy-composer-shell,.cy-msg-assistant-bubble,.cy-msg-user-bubble,.cy-settings-card) {
+  box-shadow: inset 0 1px 0 #fff1, 0 1px 2px #151b181a;
+}
+.cy-room-bay[data-studio] .cy-composer-shell { backdrop-filter: none; }
+.cy-room-bay[data-studio] .cy-settings-content { padding-inline-end: max(8px, var(--space-3, 12px)); }
+.cy-room-controls {
+  position: absolute; z-index: 4; left: 50%; bottom: 10px; transform: translateX(-50%);
+  display: flex; align-items: center; padding: 3px; gap: 3px; white-space: nowrap;
+  color: var(--studio-ink); background: var(--studio-bar); border: 1px solid var(--studio-metal);
+  border-radius: 3px; box-shadow: inset 0 1px 0 #fff4, 0 3px 9px #171c1847;
+}
+.cy-room-controls button, .cy-room-compass {
+  height: 30px; border: 0; background: transparent; color: inherit;
+  display: inline-flex; gap: 6px; align-items: center; justify-content: center;
+  padding: 0 10px; border-radius: 1px; font-size: 12px; font-weight: 520;
+}
+.cy-room-controls button { cursor: pointer; }
+.cy-room-controls button:hover { background: color-mix(in srgb, currentColor 11%, transparent); }
+.cy-room-directions { display: flex; border-inline-start: 1px solid color-mix(in srgb, currentColor 30%, transparent); padding-inline-start: 3px; }
+.cy-room-directions button.is-current { box-shadow: inset 0 -2px 0 var(--accent); }
+.cy-room-controls .cy-room-compass { opacity: .7; padding: 0 5px; }
+.cy-room-controls button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+
+[data-room-open] > .cy-navrail { display: none; }
+[data-room-open][data-room-nav] > .cy-navrail {
+  display: flex; position: absolute; z-index: 8; left: 8px; top: 8px; bottom: 8px; width: min(212px, 72%);
+  height: auto; max-height: 100%; border: 1px solid var(--border-strong); border-radius: 3px;
+  background: var(--bg-elevated); box-shadow: 2px 6px 18px #13181642;
+}
+[data-room-open][data-room-nav] > .cy-navrail .cy-navrail-top { min-height: 0; overflow-y: auto; }
+[data-room-open][data-room-nav] > .cy-navrail .cy-navrail-tooltip { display: none; }
+[data-room-nav] > .cy-navrail .cy-navrail-btn {
+  width: 100%; justify-content: flex-start; gap: 12px; padding-inline: 9px;
+}
+[data-room-nav] > .cy-navrail .cy-navrail-btn::after {
+  content: attr(aria-label); font-size: 13px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+[data-ui-3d="on"] :is(.cy-select-menu,.cy-ctx-menu,.cy-popover-menu,.cy-tb-popover,.cy-target-popover) {
+  border-radius: 3px; transform-origin: 25% 100%;
+  animation: cy-room-disclose 195ms cubic-bezier(.18,.72,.26,1) both;
+}
+[data-ui-3d="on"] :is(.cy-select-menu[data-placement="down"],.cy-tb-popover,.cy-ctx-menu) { transform-origin: 20% 0; }
+[data-ui-3d="on"] [data-room-closing="true"] { pointer-events: none; animation: cy-room-recede 145ms ease-in both; }
+@keyframes cy-room-disclose {
+  from { opacity: 0; transform: perspective(760px) translateZ(-38px) rotateX(-11deg) scale(.97); }
+  to { opacity: 1; transform: perspective(760px) translateZ(0) rotateX(0) scale(1); }
+}
+@keyframes cy-room-recede {
+  from { opacity: 1; transform: perspective(760px) translateZ(0); }
+  to { opacity: 0; transform: perspective(760px) translateZ(-38px) rotateX(-11deg) scale(.97); }
+}
+[data-ui-3d="on"] .cy-modal-backdrop > .cy-modal {
+  border-radius: 5px;
+  animation: cy-room-disclose 210ms cubic-bezier(.18,.72,.26,1) both;
+  transform-origin: 50% 65%;
+}
+.cy-room-station[data-working] :is(.cy-composer-trigger,.cy-coordinator-tools .cy-btn,.cy-settings-nav-item):active {
+  transform: perspective(650px) translateZ(-6px) translateY(1px);
+}
+@media (max-width: 850px) {
+  [data-room-open] .cy-coordinator-tools .cy-btn > span { display: none; }
+  .cy-room-controls { max-width: calc(100% - 8px); overflow-x: auto; }
+  .cy-room-controls button { padding: 0 7px; }
+}
+@media (max-width: 440px) {
+  .cy-room-controls { max-width: calc(100% - 4px); bottom: 5px; gap: 1px; }
+  .cy-room-controls button { font-size: 11px; padding: 0 5px; }
+  .cy-room-controls .cy-room-compass { display: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  [data-ui-3d="on"] :is(.cy-select-menu,.cy-ctx-menu,.cy-popover-menu,.cy-tb-popover,.cy-target-popover,[data-room-closing],.cy-modal-backdrop > .cy-modal) { animation: none; }
+}
+

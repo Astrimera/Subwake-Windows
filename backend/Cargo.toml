@@ -1,0 +1,53 @@
+[package]
+name = "subwake-backend"
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+
+[dependencies]
+anyhow = "1.0"
+async-stream = "0.3"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4.5", features = ["derive", "env"] }
+dunce = "1"
+futures = "0.3"
+mime_guess = "2"
+quick-xml = "0.41"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize", "serialize"] }
+sha2 = "0.10"
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite", "derive", "json"] }
+subtle = "2"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "sync", "time", "fs", "signal"] }
+tokio-util = "0.7"
+toml = "0.9"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+tower = { version = "0.5", features = ["util"] }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+png = "0.18"
+windows = { version = "0.62", features = [
+    "Graphics_Capture", "Graphics_DirectX_Direct3D11",
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi",
+    "Win32_Storage_Packaging_Appx", "Win32_Storage_Xps",
+    "Win32_System_Com", "Win32_System_RemoteDesktop", "Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+windows-sys = { version = "0.61", features = ["Win32_System_Com", "Win32_Security_Isolation", "Win32_Security_Authorization", "Win32_System_SystemInformation", "Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_Threading"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+ring = "0.17"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"

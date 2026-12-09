@@ -1,0 +1,807 @@
+//! 100% Codex-compatible ContextManager, WorldState snapshot/diff, and wire
+//! history normalization.
+//!
+//! Mirrors `codex-rs/core/src/context_manager/{history,normalize,updates}.rs`
+//! and `codex-rs/core/src/session/{world_state,mod}.rs`:
+//! - Frozen `base_instructions` at session start (`BaseInstructionsFragment` at
+//!   `input[0]` with deterministic `msg_<uuid>` ID — NO top-level `instructions`).
+//! - Initial context coalesced cleanly into:
+//!   1. Aggregated `developer` message: `[developer_instructions?, <skills_instructions>?,
+//!      <permissions instructions>, <collaboration_mode>]`
+//!   2. Aggregated `user` message: `[# AGENTS.md instructions?, <environment_context>]`
+//! - Subsequent turns / steps diff current `WorldStateSnapshot` against baseline
+//!   and append ONLY changed sections (preserving prompt cache prefix!).
+//! - Normalization before every model call:
+//!   - `ensure_call_outputs_present`: inserts deterministic `"aborted"` outputs
+//!     for any dangling `function_call`, `custom_tool_call`, or `tool_search_call`.
+//!   - `remove_orphan_outputs`: strips outputs whose matching call was dropped.
+//!   - Strips images when the active model does not support vision.
+
+use super::agents_md::{DiscoveredAgentsMd, format_removal_diff, format_replacement_diff};
+use super::config::{CodexApprovalPolicy, CodexConfig, CodexSandboxMode};
+use super::environment::{DetectedShell, render_environment_context};
+use super::prompts::{
+    LOCAL_COMPACT_SUMMARY_PREFIX, render_base_instructions, render_collaboration_mode,
+    render_model_switch, render_permissions_instructions,
+};
+use super::truncate::{TruncationPolicy, estimate_wire_items_tokens, truncate_text};
+use crate::types::{Chat, Item};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+/// Deterministic UUID-v5-style ID using SHA-256 (matching Codex's stable prefix
+/// and synthetic output IDs for prompt cache preservation across retries).
+pub fn deterministic_item_id(prefix: &str, namespace: &str, payload: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(prefix.as_bytes());
+    hasher.update(b":");
+    hasher.update(payload.as_bytes());
+    let hash = hasher.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&hash[..16]);
+    b[6] = (b[6] & 0x0f) | 0x50; // RFC 4122 v5 bits
+    b[8] = (b[8] & 0x3f) | 0x80; // RFC 4122 variant
+    format!(
+        "{prefix}_{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorldStateSnapshot {
+    pub model_slug: String,
+    pub model_base_instructions: String,
+    pub developer_instructions: Option<String>,
+    pub skills_catalog: Option<String>,
+    pub permissions_fragment: String,
+    pub collaboration_mode: String,
+    pub collaboration_fragment: String,
+    pub agents_md_text: String,
+    pub agents_md_dir: Option<PathBuf>,
+    pub environment_xml: String,
+}
+
+impl WorldStateSnapshot {
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        model_slug: &str,
+        cfg: &CodexConfig,
+        cwd: Option<&std::path::Path>,
+        shell: &DetectedShell,
+        sandbox: &CodexSandboxMode,
+        approval: &CodexApprovalPolicy,
+        network_enabled: bool,
+        approved_prefixes: &[String],
+        collaboration_mode: &str,
+        skills_catalog: Option<String>,
+        agents_md: &DiscoveredAgentsMd,
+        subagents: &[(String, String)],
+    ) -> Self {
+        let model_base_instructions = render_base_instructions(model_slug, cfg);
+        let writable_roots: Vec<&std::path::Path> = cwd.into_iter().collect();
+        let permissions_fragment = render_permissions_instructions(
+            sandbox,
+            approval,
+            network_enabled,
+            &writable_roots,
+            approved_prefixes,
+        );
+        let collaboration_fragment = render_collaboration_mode(collaboration_mode);
+        let environment_xml =
+            render_environment_context(cwd, shell, sandbox, network_enabled, subagents);
+
+        Self {
+            model_slug: model_slug.to_owned(),
+            model_base_instructions,
+            developer_instructions: cfg
+                .developer_instructions
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            skills_catalog,
+            permissions_fragment,
+            collaboration_mode: collaboration_mode.to_owned(),
+            collaboration_fragment,
+            agents_md_text: agents_md.combined_text.clone(),
+            agents_md_dir: agents_md.directory.clone(),
+            environment_xml,
+        }
+    }
+
+    /// Assemble canonical Codex initial context messages (without `BaseInstructionsFragment`,
+    /// which is prepended at index 0 at request build time, matching `client.rs:1274`).
+    pub fn render_initial_context_items(&self) -> Vec<Value> {
+        let mut items = Vec::new();
+
+        // 1. Coalesced `developer` message in exact Codex registration order:
+        //    developer_instructions -> host_skills -> permissions -> collaboration_mode
+        let mut dev_parts: Vec<Value> = Vec::new();
+        if let Some(dev) = &self.developer_instructions {
+            dev_parts.push(json!({"type": "input_text", "text": dev}));
+        }
+        if let Some(skills) = &self.skills_catalog
+            && !skills.is_empty()
+        {
+            dev_parts.push(json!({"type": "input_text", "text": skills}));
+        }
+        dev_parts.push(json!({"type": "input_text", "text": self.permissions_fragment}));
+        dev_parts.push(json!({"type": "input_text", "text": self.collaboration_fragment}));
+        items.push(json!({
+            "type": "message",
+            "role": "developer",
+            "content": dev_parts,
+        }));
+
+        // 2. Coalesced contextual `user` message: AGENTS.md -> <environment_context>
+        let mut user_parts: Vec<Value> = Vec::new();
+        if !self.agents_md_text.trim().is_empty() {
+            let agents_frag = super::agents_md::format_user_instructions(
+                self.agents_md_dir.as_deref(),
+                &self.agents_md_text,
+            );
+            user_parts.push(json!({"type": "input_text", "text": agents_frag}));
+        }
+        user_parts.push(json!({"type": "input_text", "text": self.environment_xml}));
+        items.push(json!({
+            "type": "message",
+            "role": "user",
+            "content": user_parts,
+        }));
+
+        items
+    }
+
+    /// Compute append-only WorldState diff items against `prev` (merging adjacent
+    /// fragments of the same role without mutating earlier history!).
+    pub fn render_diff_items(&self, prev: &Self) -> Vec<Value> {
+        let mut dev_parts: Vec<Value> = Vec::new();
+        let mut user_parts: Vec<Value> = Vec::new();
+
+        if self.model_base_instructions != prev.model_base_instructions {
+            dev_parts.push(json!({
+                "type": "input_text",
+                "text": render_model_switch(&self.model_base_instructions),
+            }));
+        }
+        if self.developer_instructions != prev.developer_instructions
+            && let Some(dev) = &self.developer_instructions
+        {
+            dev_parts.push(json!({"type": "input_text", "text": dev}));
+        }
+        if self.skills_catalog != prev.skills_catalog
+            && let Some(skills) = &self.skills_catalog
+            && !skills.is_empty()
+        {
+            dev_parts.push(json!({"type": "input_text", "text": skills}));
+        }
+        if self.permissions_fragment != prev.permissions_fragment {
+            dev_parts.push(json!({"type": "input_text", "text": self.permissions_fragment}));
+        }
+        if self.collaboration_fragment != prev.collaboration_fragment {
+            dev_parts.push(json!({"type": "input_text", "text": self.collaboration_fragment}));
+        }
+
+        if self.agents_md_text != prev.agents_md_text || self.agents_md_dir != prev.agents_md_dir {
+            let text = if self.agents_md_text.trim().is_empty() {
+                format_removal_diff()
+            } else if prev.agents_md_text.trim().is_empty() {
+                super::agents_md::format_user_instructions(
+                    self.agents_md_dir.as_deref(),
+                    &self.agents_md_text,
+                )
+            } else {
+                format_replacement_diff(self.agents_md_dir.as_deref(), &self.agents_md_text)
+            };
+            user_parts.push(json!({"type": "input_text", "text": text}));
+        }
+        if self.environment_xml != prev.environment_xml {
+            user_parts.push(json!({"type": "input_text", "text": self.environment_xml}));
+        }
+
+        let mut out = Vec::new();
+        if !dev_parts.is_empty() {
+            out.push(json!({
+                "type": "message",
+                "role": "developer",
+                "content": dev_parts,
+            }));
+        }
+        if !user_parts.is_empty() {
+            out.push(json!({
+                "type": "message",
+                "role": "user",
+                "content": user_parts,
+            }));
+        }
+        out
+    }
+}
+
+/// Live Codex ContextManager state for a chat thread.
+#[derive(Clone, Debug)]
+pub struct CodexContextState {
+    pub thread_id: String,
+    /// Frozen at session start (`SessionConfiguration.base_instructions`) so
+    /// `input[0]` stays byte-identical across turns and model switches.
+    pub frozen_base_instructions: String,
+    /// Last applied WorldState snapshot for append-only diffing.
+    pub baseline: Option<WorldStateSnapshot>,
+    /// Live ordered Responses-API-shaped `ResponseItem`s in this context window.
+    pub items: Vec<Value>,
+    /// Highest persisted Subwake message `seq` already mirrored into `items`
+    /// (used when bootstrapping/resuming from SQLite after a backend restart).
+    pub synced_through_seq: i64,
+    /// Last server-reported total token usage from `response.completed`.
+    pub last_server_total_tokens: Option<usize>,
+    /// Length of `items` at the time `last_server_total_tokens` was recorded.
+    pub last_server_item_count: usize,
+    /// Context window generation counter (incremented on compaction).
+    pub window_number: u64,
+    /// Skills already injected as `<skill>` in the current turn.
+    pub last_injected_user_seq: i64,
+}
+
+impl CodexContextState {
+    pub fn new(thread_id: String, frozen_base_instructions: String) -> Self {
+        Self {
+            thread_id,
+            frozen_base_instructions,
+            baseline: None,
+            items: Vec::new(),
+            synced_through_seq: 0,
+            last_server_total_tokens: None,
+            last_server_item_count: 0,
+            window_number: 0,
+            last_injected_user_seq: 0,
+        }
+    }
+
+    /// Record either initial context (first turn / post-compaction) or append-only
+    /// world-state diffs into `self.items`.
+    pub fn record_world_state(&mut self, snapshot: WorldStateSnapshot) {
+        match &self.baseline {
+            None => {
+                let initial = snapshot.render_initial_context_items();
+                self.items.extend(initial);
+                self.baseline = Some(snapshot);
+            }
+            Some(prev) => {
+                let diffs = snapshot.render_diff_items(prev);
+                if !diffs.is_empty() {
+                    self.items.extend(diffs);
+                }
+                self.baseline = Some(snapshot);
+            }
+        }
+    }
+
+    /// Record a new item into live history, applying Codex's `1.2x` serialization
+    /// allowance truncation to tool outputs on record.
+    pub fn push_item(&mut self, mut item: Value, policy: TruncationPolicy) {
+        let hist_policy = policy.with_serialization_allowance();
+        if matches!(
+            item["type"].as_str(),
+            Some("function_call_output" | "custom_tool_call_output")
+        ) && let Some(s) = item["output"].as_str()
+            && s.len() > hist_policy.byte_budget()
+        {
+            let truncated = truncate_text(s, hist_policy);
+            item["output"] = Value::String(truncated);
+        }
+        self.items.push(item);
+    }
+
+    /// Hybrid active context token usage matching `ContextManager::get_total_token_usage`.
+    pub fn estimated_total_tokens(&self) -> usize {
+        let base_tokens = super::truncate::approx_token_count(&self.frozen_base_instructions);
+        if let Some(last_tokens) = self.last_server_total_tokens {
+            let unreported = if self.last_server_item_count < self.items.len() {
+                estimate_wire_items_tokens(&self.items[self.last_server_item_count..])
+            } else {
+                0
+            };
+            last_tokens.saturating_add(unreported)
+        } else {
+            base_tokens.saturating_add(estimate_wire_items_tokens(&self.items))
+        }
+    }
+
+    pub fn record_server_usage(&mut self, usage: &Value) {
+        let total = usage["total_tokens"]
+            .as_u64()
+            .or_else(|| {
+                let input = usage["input_tokens"].as_u64()?;
+                let output = usage["output_tokens"].as_u64().unwrap_or(0);
+                Some(input.saturating_add(output))
+            });
+        if let Some(t) = total {
+            self.last_server_total_tokens = Some(t as usize);
+            self.last_server_item_count = self.items.len();
+        }
+    }
+
+    /// Drop oldest item + its paired call/output counterpart (for Local Compaction retry).
+    pub fn remove_first_item(&mut self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let removed = self.items.remove(0);
+        if let Some(cid) = removed["call_id"].as_str().map(str::to_owned) {
+            self.items.retain(|it| it["call_id"].as_str() != Some(cid.as_str()));
+        }
+        self.last_server_total_tokens = None;
+        self.last_server_item_count = 0;
+        true
+    }
+
+    /// Build the exact normalized `input` array for the Responses API wire request:
+    /// `[BaseInstructionsFragment (deterministic id), ...normalized items]`.
+    pub fn build_wire_input(&self, supports_images: bool) -> Vec<Value> {
+        let mut out = Vec::with_capacity(self.items.len() + 1);
+        if !self.frozen_base_instructions.is_empty() {
+            let id = deterministic_item_id("msg", &self.thread_id, &self.frozen_base_instructions);
+            out.push(json!({
+                "id": id,
+                "type": "message",
+                "role": "developer",
+                "content": [{
+                    "type": "input_text",
+                    "text": self.frozen_base_instructions,
+                }],
+            }));
+        }
+        let normalized = normalize_history_for_prompt(&self.items, &self.thread_id, supports_images);
+        out.extend(normalized);
+        out
+    }
+
+    /// Bootstrap live Codex history from Subwake's persisted `messages` table after restart
+    /// or when a chat is switched into Codex mode mid-conversation.
+    pub fn sync_from_store_messages(
+        &mut self,
+        messages: &[crate::types::Message],
+        files: &HashMap<String, crate::provider::ContextFile>,
+        binding: &str,
+        policy: TruncationPolicy,
+    ) {
+        for msg in messages {
+            if msg.seq <= self.synced_through_seq {
+                continue;
+            }
+            match &msg.item {
+                Item::User { text, files: fids } => {
+                    let mut parts = vec![json!({"type": "input_text", "text": text})];
+                    for fid in fids {
+                        if let Some(f) = files.get(fid)
+                            && let Some(img) = &f.image
+                        {
+                            parts.push(json!({"type": "input_image", "image_url": img}));
+                        }
+                    }
+                    self.push_item(
+                        json!({"type": "message", "role": "user", "content": parts}),
+                        policy,
+                    );
+                }
+                Item::Assistant {
+                    text,
+                    calls,
+                    provider_items,
+                } => {
+                    if let Some(raw) = provider_items
+                        .iter()
+                        .find(|v| v["wire"] == "responses" && v["binding"] == binding)
+                        .and_then(|v| v["items"].as_array())
+                    {
+                        for it in raw {
+                            self.push_item(it.clone(), policy);
+                        }
+                    } else {
+                        let reasoning = provider_items
+                            .iter()
+                            .find(|item| {
+                                item["wire"] == "chat_completions" && item["binding"] == binding
+                            })
+                            .and_then(|item| item["reasoning_content"].as_str());
+                        if !text.is_empty() || reasoning.is_some() {
+                            let mut message = json!({
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": text}],
+                            });
+                            if let Some(reasoning) = reasoning {
+                                message["reasoning_content"] = json!(reasoning);
+                                message["followed_by_tool_calls"] = json!(!calls.is_empty());
+                            }
+                            self.push_item(message, policy);
+                        }
+                        for call in calls {
+                            if call.name == "apply_patch"
+                                && let Ok(v) = serde_json::from_str::<Value>(&call.arguments)
+                                && let Some(patch) = v["patch"].as_str()
+                            {
+                                self.push_item(
+                                    json!({
+                                        "type": "custom_tool_call",
+                                        "call_id": call.id,
+                                        "name": "apply_patch",
+                                        "input": patch,
+                                    }),
+                                    policy,
+                                );
+                            } else {
+                                self.push_item(
+                                    json!({
+                                        "type": "function_call",
+                                        "call_id": call.id,
+                                        "name": call.name,
+                                        "arguments": call.arguments,
+                                    }),
+                                    policy,
+                                );
+                            }
+                        }
+                    }
+                }
+                Item::Tool {
+                    call_id,
+                    name,
+                    output,
+                } => {
+                    // Reconstruct Codex wire item from compact single-copy storage or legacy wire metadata.
+                    let mut item = if let Some(wire_item) = output.get("__codex_wire_item") {
+                        wire_item.clone()
+                    } else if let Some(wire_type) = output.get("__codex_wire_type").and_then(Value::as_str) {
+                        let out_val = output
+                            .get("output")
+                            .cloned()
+                            .unwrap_or_else(|| Value::String(String::new()));
+                        json!({
+                            "type": wire_type,
+                            "call_id": call_id,
+                            "output": out_val,
+                        })
+                    } else if let Some(raw_text) = output.get("__codex_text").and_then(Value::as_str) {
+                        let out_type = if name == "apply_patch" {
+                            "custom_tool_call_output"
+                        } else {
+                            "function_call_output"
+                        };
+                        json!({
+                            "type": out_type,
+                            "call_id": call_id,
+                            "output": raw_text,
+                        })
+                    } else {
+                        json!({
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": output.to_string(),
+                        })
+                    };
+                    if let Some(lines) = output["hook_context"].as_array() {
+                        let context = lines
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !context.is_empty() {
+                            match item.get_mut("output") {
+                                Some(Value::String(text)) => {
+                                    text.push_str("\nPostToolUse hook context:\n");
+                                    text.push_str(&context);
+                                }
+                                Some(Value::Array(parts)) => parts.push(json!({
+                                    "type": "input_text",
+                                    "text": format!("PostToolUse hook context:\n{context}"),
+                                })),
+                                _ => {}
+                            }
+                        }
+                    }
+                    self.push_item(item, policy);
+                }
+                Item::Notice { text } => {
+                    if text.starts_with("<codex_compaction_summary>") {
+                        let body = text
+                            .trim_start_matches("<codex_compaction_summary>")
+                            .trim_end_matches("</codex_compaction_summary>")
+                            .trim();
+                        self.push_item(
+                            json!({
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": body}],
+                            }),
+                            policy,
+                        );
+                    } else if text.starts_with("<system_context_update>")
+                        || text.starts_with("<turn_aborted>")
+                    {
+                        self.push_item(
+                            json!({
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": text}],
+                            }),
+                            policy,
+                        );
+                    }
+                }
+            }
+            self.synced_through_seq = msg.seq;
+        }
+    }
+}
+
+/// Normalize history for prompt submission matching `core/src/context_manager/normalize.rs`:
+/// 1. `ensure_call_outputs_present` with deterministic `"aborted"` outputs
+/// 2. `remove_orphan_outputs`
+/// 3. Strip `input_image` parts if `!supports_images`
+pub fn normalize_history_for_prompt(
+    items: &[Value],
+    thread_id: &str,
+    supports_images: bool,
+) -> Vec<Value> {
+    let mut call_ids: HashSet<String> = HashSet::new();
+    let mut output_ids: HashSet<String> = HashSet::new();
+
+    for item in items {
+        match item["type"].as_str() {
+            Some("function_call" | "custom_tool_call" | "local_shell_call" | "tool_search_call") => {
+                if let Some(cid) = item["call_id"].as_str() {
+                    call_ids.insert(cid.to_owned());
+                }
+            }
+            Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
+                if let Some(cid) = item["call_id"].as_str() {
+                    output_ids.insert(cid.to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item["type"].as_str() {
+            Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
+                if let Some(cid) = item["call_id"].as_str()
+                    && !call_ids.contains(cid)
+                {
+                    // Orphan output — drop it.
+                    continue;
+                }
+                out.push(sanitize_item_media(item, supports_images));
+            }
+            Some("function_call" | "local_shell_call") => {
+                out.push(item.clone());
+                if let Some(cid) = item["call_id"].as_str()
+                    && !output_ids.contains(cid)
+                {
+                    let id = deterministic_item_id("fco", thread_id, cid);
+                    out.push(json!({
+                        "id": id,
+                        "type": "function_call_output",
+                        "call_id": cid,
+                        "output": "aborted",
+                    }));
+                }
+            }
+            Some("custom_tool_call") => {
+                out.push(item.clone());
+                if let Some(cid) = item["call_id"].as_str()
+                    && !output_ids.contains(cid)
+                {
+                    let id = deterministic_item_id("ctco", thread_id, cid);
+                    out.push(json!({
+                        "id": id,
+                        "type": "custom_tool_call_output",
+                        "call_id": cid,
+                        "output": "aborted",
+                    }));
+                }
+            }
+            Some("tool_search_call") => {
+                out.push(item.clone());
+                if let Some(cid) = item["call_id"].as_str()
+                    && !output_ids.contains(cid)
+                {
+                    let id = deterministic_item_id("tso", thread_id, cid);
+                    out.push(json!({
+                        "id": id,
+                        "type": "tool_search_output",
+                        "call_id": cid,
+                        "status": "completed",
+                        "execution": "client",
+                        "tools": [],
+                    }));
+                }
+            }
+            _ => {
+                out.push(sanitize_item_media(item, supports_images));
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_item_media(item: &Value, supports_images: bool) -> Value {
+    if supports_images {
+        return item.clone();
+    }
+    let mut cloned = item.clone();
+    if let Some(arr) = cloned.get_mut("content").and_then(Value::as_array_mut) {
+        for part in arr.iter_mut() {
+            if matches!(part["type"].as_str(), Some("input_image" | "image_url")) {
+                *part = json!({
+                    "type": "input_text",
+                    "text": "<image content omitted because this model does not support image input>",
+                });
+            }
+        }
+    }
+    if let Some(arr) = cloned.get_mut("output").and_then(Value::as_array_mut) {
+        for part in arr.iter_mut() {
+            if matches!(part["type"].as_str(), Some("input_image" | "image_url")) {
+                *part = json!({
+                    "type": "input_text",
+                    "text": "<image content omitted because this model does not support image input>",
+                });
+            }
+        }
+    }
+    cloned
+}
+
+/// Detect whether a user message is a contextual fragment (`<environment_context>`,
+/// `# AGENTS.md instructions`, `<skill>`, `<turn_aborted>`, or compaction summary)
+/// vs a real user turn message (matching Codex `is_user_turn_boundary`).
+pub fn is_real_user_message(item: &Value) -> bool {
+    if item["role"].as_str() != Some("user") {
+        return false;
+    }
+    let first_text = if let Some(s) = item["content"].as_str() {
+        s
+    } else if let Some(arr) = item["content"].as_array() {
+        arr.iter()
+            .find_map(|p| p["text"].as_str())
+            .unwrap_or_default()
+    } else {
+        ""
+    };
+    let trimmed = first_text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    !trimmed.starts_with("# AGENTS.md instructions")
+        && !trimmed.starts_with("<environment_context>")
+        && !trimmed.starts_with("<skill>")
+        && !trimmed.starts_with("<turn_aborted>")
+        && !trimmed.starts_with("<user_shell_command>")
+        && !trimmed.starts_with(LOCAL_COMPACT_SUMMARY_PREFIX)
+}
+
+/// Resolve the active Codex sandbox mode from chat settings + `config.toml` + Subwake permissions.
+pub fn resolve_sandbox_mode(
+    chat: &Chat,
+    cfg: &CodexConfig,
+    full_access: bool,
+) -> CodexSandboxMode {
+    if chat
+        .settings
+        .collaboration_mode
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("plan"))
+    {
+        return CodexSandboxMode::ReadOnly;
+    }
+    let configured = chat.settings.sandbox_mode.as_deref().and_then(CodexSandboxMode::parse)
+        .or_else(|| cfg.sandbox_mode.clone())
+        .unwrap_or(if full_access { CodexSandboxMode::DangerFullAccess } else { CodexSandboxMode::WorkspaceWrite });
+    if !full_access && configured == CodexSandboxMode::DangerFullAccess {
+        CodexSandboxMode::WorkspaceWrite
+    } else {
+        configured
+    }
+}
+
+/// Resolve the active Codex approval policy from `config.toml` + Subwake permissions.
+pub fn resolve_approval_policy(
+    cfg: &CodexConfig,
+    perms: &crate::types::Permissions,
+    full_access: bool,
+) -> CodexApprovalPolicy {
+    if let Some(policy) = &cfg.approval_policy {
+        return policy.clone();
+    }
+    if full_access
+        || (perms.shell == crate::types::Decision::Allow
+            && perms.write == crate::types::Decision::Allow
+            && perms.mcp == crate::types::Decision::Allow)
+    {
+        CodexApprovalPolicy::Never
+    } else if [perms.shell, perms.write, perms.mcp].contains(&crate::types::Decision::Ask) {
+        CodexApprovalPolicy::OnRequest
+    } else {
+        CodexApprovalPolicy::Untrusted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_dangling_calls_and_orphan_outputs_deterministically() {
+        let items = vec![
+            json!({"type": "function_call_output", "call_id": "orphan_1", "output": "x"}),
+            json!({"type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": "{}"}),
+            json!({"type": "custom_tool_call", "call_id": "call_2", "name": "apply_patch", "input": ""}),
+            json!({"type": "tool_search_call", "call_id": "call_3", "arguments": "{\"query\":\"x\"}"}),
+        ];
+        let a = normalize_history_for_prompt(&items, "thread-1", true);
+        let b = normalize_history_for_prompt(&items, "thread-1", true);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 6);
+        assert_eq!(a[0]["call_id"], "call_1");
+        assert_eq!(a[1]["type"], "function_call_output");
+        assert_eq!(a[1]["output"], "aborted");
+        assert_eq!(a[3]["type"], "custom_tool_call_output");
+        assert_eq!(a[3]["output"], "aborted");
+        assert_eq!(a[5]["type"], "tool_search_output");
+        assert_eq!(a[5]["status"], "completed");
+    }
+
+    #[test]
+    fn world_state_diff_emits_only_changed_sections() {
+        let shell = DetectedShell {
+            name: "powershell".into(),
+            binary: "pwsh.exe".into(),
+            is_powershell: true,
+            is_cmd: false,
+        };
+        let cfg = CodexConfig::default();
+        let agents = DiscoveredAgentsMd::default();
+        let s1 = WorldStateSnapshot::build(
+            "gpt-5.5",
+            &cfg,
+            Some(std::path::Path::new("/repo")),
+            &shell,
+            &CodexSandboxMode::WorkspaceWrite,
+            &CodexApprovalPolicy::OnRequest,
+            true,
+            &[],
+            "default",
+            None,
+            &agents,
+            &[],
+        );
+        assert!(s1.render_diff_items(&s1).is_empty());
+
+        let s2 = WorldStateSnapshot::build(
+            "gpt-5.5",
+            &cfg,
+            Some(std::path::Path::new("/repo")),
+            &shell,
+            &CodexSandboxMode::ReadOnly,
+            &CodexApprovalPolicy::OnRequest,
+            false,
+            &[],
+            "plan",
+            None,
+            &agents,
+            &[],
+        );
+        let diffs = s2.render_diff_items(&s1);
+        assert_eq!(diffs.len(), 2); // developer (permissions+collab) + user (environment_context)
+        assert_eq!(diffs[0]["role"], "developer");
+        assert_eq!(diffs[1]["role"], "user");
+    }
+}

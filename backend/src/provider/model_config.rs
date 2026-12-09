@@ -1,0 +1,229 @@
+use super::secret;
+use crate::error::{Fault, Result};
+use crate::types::nonempty;
+use reqwest::Url;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Wire {
+    Responses,
+    ChatCompletions,
+}
+
+impl Wire {
+    pub fn path(self) -> &'static str {
+        match self {
+            Self::Responses => "responses",
+            Self::ChatCompletions => "chat/completions",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelAuth {
+    #[default]
+    Api,
+    Chatgpt,
+}
+
+impl ModelAuth {
+    pub fn is_api(&self) -> bool {
+        matches!(self, Self::Api)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceTierOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSpec {
+    pub name: String,
+    pub model: String,
+    #[serde(default)]
+    pub url: String,
+    pub wire: Wire,
+    #[serde(default, skip_serializing_if = "ModelAuth::is_api")]
+    pub auth: ModelAuth,
+    #[serde(default = "default_context")]
+    pub context_tokens: usize,
+    #[serde(default)]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub service_tiers: Vec<ServiceTierOption>,
+    #[serde(default)]
+    pub image_input: bool,
+    #[serde(default)]
+    pub input_price: Option<f64>,
+    #[serde(default)]
+    pub output_price: Option<f64>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default = "stream_default")]
+    pub stream: bool,
+    /// Optional per-model verbosity preference (`low` | `medium` | `high`) sent on Responses API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verbosity: Option<String>,
+    /// Optional per-model tool output truncation ceiling in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_bytes: Option<usize>,
+    /// Optional per-model auto-compaction trigger token threshold override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_tokens: Option<usize>,
+}
+
+pub fn normalize_chatgpt_service_tier(raw: Option<&str>, model: &ModelSpec) -> Option<String> {
+    if model.auth != ModelAuth::Chatgpt {
+        return None;
+    }
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    if matches!(lowered.as_str(), "default" | "standard") {
+        return None;
+    }
+    let canonical = match lowered.as_str() {
+        "fast" | "priority" => "priority",
+        other => other,
+    };
+    if !model.service_tiers.is_empty() {
+        if let Some(found) = model.service_tiers.iter().find(|tier| {
+            tier.id.eq_ignore_ascii_case(canonical)
+                || tier.id.eq_ignore_ascii_case(&lowered)
+                || tier.name.eq_ignore_ascii_case(&lowered)
+        }) {
+            return Some(found.id.clone());
+        }
+        return None;
+    }
+    match canonical {
+        "priority" | "ultrafast" => Some(canonical.to_owned()),
+        _ => None,
+    }
+}
+
+fn default_context() -> usize {
+    32_768
+}
+fn stream_default() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelInput {
+    pub spec: ModelSpec,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub clear_secret: bool,
+    #[serde(default)]
+    pub rebind_credential: bool,
+    // Omission retains an existing link; JSON null explicitly detaches the model.
+    #[serde(default, deserialize_with = "service_link")]
+    pub service_id: Option<Option<String>>,
+}
+
+fn service_link<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Model {
+    pub id: String,
+    pub spec: ModelSpec,
+    pub encrypted_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) key_epoch: String,
+}
+
+impl ModelSpec {
+    pub fn endpoint(&self) -> Result<Url> {
+        let mut url = Url::parse(&self.url).map_err(|_| Fault::invalid("invalid model API URL"))?;
+        if !matches!(url.scheme(), "https" | "http")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.fragment().is_some()
+            || url.query().is_some()
+        {
+            return Err(Fault::invalid(
+                "model URL must be HTTP(S) without credentials, query or fragment",
+            ));
+        }
+        if !crate::extensions::http_endpoint::permits_credentials(&url) {
+            return Err(Fault::invalid("remote model endpoints require HTTPS; HTTP is supported on loopback"));
+        }
+        let required = self.wire.path();
+        let current = url.path().trim_end_matches('/').to_owned();
+        if current.ends_with("/responses") || current.ends_with("/chat/completions") {
+            if !current.ends_with(&format!("/{required}")) {
+                return Err(Fault::invalid(
+                    "model endpoint and wire protocol do not match",
+                ));
+            }
+            url.set_path(&current);
+        } else {
+            url.set_path(&format!("{current}/{required}"));
+        }
+        if self.auth == ModelAuth::Chatgpt {
+            let trusted = format!("{}/responses", super::chatgpt::codex_responses_base());
+            if self.wire != Wire::Responses || url.as_str() != trusted {
+                return Err(Fault::invalid(
+                    "subscription models require the managed Responses endpoint",
+                ));
+            }
+        }
+        Ok(url)
+    }
+
+    pub(super) fn validate(&self) -> Result<()> {
+        nonempty(&self.name, 128, "model display name")?;
+        nonempty(&self.model, 256, "model ID")?;
+        self.endpoint()?;
+        if !(1_024..=10_000_000).contains(&self.context_tokens) || self.efforts.len() > 16 {
+            return Err(Fault::invalid(
+                "invalid model context length or reasoning settings",
+            ));
+        }
+        for effort in &self.efforts {
+            nonempty(effort, 32, "reasoning effort")?;
+        }
+        if self.service_tiers.len() > 8 {
+            return Err(Fault::invalid("too many service tiers configured on model"));
+        }
+        for tier in &self.service_tiers {
+            nonempty(&tier.id, 32, "service tier id")?;
+            nonempty(&tier.name, 64, "service tier name")?;
+            if let Some(desc) = &tier.description
+                && desc.len() > 200
+            {
+                return Err(Fault::invalid("service tier description is too long"));
+            }
+        }
+        if [self.input_price, self.output_price]
+            .into_iter()
+            .flatten()
+            .any(|p| !p.is_finite() || p < 0.0)
+        {
+            return Err(Fault::invalid("model prices must be nonnegative"));
+        }
+        if let Some(env) = &self.api_key_env {
+            secret::validate_env(env)?;
+        }
+        Ok(())
+    }
+}

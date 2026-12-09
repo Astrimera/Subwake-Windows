@@ -1,0 +1,998 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const appRoot = path.resolve(__dirname, "..");
+const require = createRequire(import.meta.url);
+
+const {
+  createMousePersona,
+  computeDirectionalAnisotropy,
+  buildHumanMousePath,
+  buildHumanDragPath,
+  buildHumanDwellTremor,
+  buildPostClickRelaxDrift,
+  buildHumanScrollChunks,
+  buildHumanScrollFlicks,
+  buildHumanTypingDelays,
+  pickHumanPointInRect,
+  sampleHumanClickTimings,
+  sampleHumanKeyHoldMs,
+  sampleHumanPauseMs,
+  humanVelocityProgress,
+} = require(path.join(appRoot, "electron", "humanTrajectory.cjs"));
+
+const {
+  createBuiltinBrowserManager,
+  normalizeUrl,
+  buildCleanUserAgent,
+  resolveKeySpec,
+  PARTITION_NAME,
+  RUNTIME_FILENAME,
+} = require(path.join(appRoot, "electron", "builtinBrowser.cjs"));
+
+describe("electron/humanTrajectory.cjs", () => {
+  it("generates a smooth curved human-like pointer path landing exactly on target", () => {
+    const pts = buildHumanMousePath({
+      fromX: 40,
+      fromY: 80,
+      toX: 760,
+      toY: 520,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      humanize: true,
+    });
+    assert.ok(pts.length >= 10, `expected smooth multi-step path, got ${pts.length}`);
+    const last = pts[pts.length - 1];
+    assert.equal(last.x, 760);
+    assert.equal(last.y, 520);
+
+    // Every point stays inside viewport and has non-negative timing
+    let maxDevFromLine = 0;
+    const dx = 760 - 40;
+    const dy = 520 - 80;
+    const lineLen = Math.hypot(dx, dy);
+    for (const pt of pts) {
+      assert.ok(pt.x >= 0 && pt.x <= 1279);
+      assert.ok(pt.y >= 0 && pt.y <= 799);
+      assert.ok(pt.delayMs >= 0);
+      const dist = Math.abs(dy * pt.x - dx * pt.y + 760 * 80 - 520 * 40) / lineLen;
+      if (dist > maxDevFromLine) maxDevFromLine = dist;
+    }
+    assert.ok(
+      maxDevFromLine > 2,
+      `expected natural curved arc off the straight chord, got max deviation ${maxDevFromLine}`
+    );
+  });
+
+  it("jumps directly in 1 step when humanize=false", () => {
+    const pts = buildHumanMousePath({
+      fromX: 10,
+      fromY: 20,
+      toX: 400,
+      toY: 300,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      humanize: false,
+    });
+    assert.equal(pts.length, 1);
+    assert.equal(pts[0].x, 400);
+    assert.equal(pts[0].y, 300);
+    assert.equal(pts[0].delayMs, 0);
+  });
+
+  it("generates smooth drag path without overshoot and exact landing", () => {
+    const pts = buildHumanDragPath({
+      fromX: 100,
+      fromY: 200,
+      toX: 500,
+      toY: 200,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      humanize: true,
+    });
+    assert.ok(pts.length >= 8);
+    assert.equal(pts[pts.length - 1].x, 500);
+    assert.equal(pts[pts.length - 1].y, 200);
+    // Drag must not wildly overshoot past destination x
+    const maxX = Math.max(...pts.map((p) => p.x));
+    assert.ok(maxX <= 505, `unexpected drag overshoot: maxX=${maxX}`);
+  });
+
+  it("splits scroll deltas into smooth chunks whose exact sum equals target delta", () => {
+    const chunks = buildHumanScrollChunks({
+      deltaX: -120,
+      deltaY: 640,
+      smooth: true,
+    });
+    assert.ok(chunks.length >= 3);
+    const sumX = chunks.reduce((acc, c) => acc + c.deltaX, 0);
+    const sumY = chunks.reduce((acc, c) => acc + c.deltaY, 0);
+    assert.equal(sumX, -120);
+    assert.equal(sumY, 640);
+  });
+
+  it("produces per-codepoint typing delays with natural variation", () => {
+    const text = "Hello Subwake! 你好";
+    const delays = buildHumanTypingDelays(text, { humanize: true });
+    assert.equal(delays.length, Array.from(text).length);
+    assert.ok(delays.every((d) => Number.isFinite(d) && d >= 10 && d <= 400));
+  });
+
+  it("uses an asymmetric human velocity profile (early peak acceleration, extended homing tail)", () => {
+    const dt = 0.01;
+    let peakT = 0;
+    let peakV = -1;
+    for (let i = 1; i < 100; i += 1) {
+      const t = i * dt;
+      const v = (humanVelocityProgress(t + dt * 0.5, 1.35) - humanVelocityProgress(t - dt * 0.5, 1.35)) / dt;
+      if (v > peakV) {
+        peakV = v;
+        peakT = t;
+      }
+    }
+    assert.ok(peakT > 0.25 && peakT < 0.46, `expected early human speed peak (<0.46), got t=${peakT}`);
+    assert.equal(humanVelocityProgress(0, 1.35), 0);
+    assert.equal(humanVelocityProgress(1, 1.35), 1);
+  });
+
+  it("scales duration by Fitts's Law (smaller targets take longer than large targets)", () => {
+    let smallTotal = 0;
+    let largeTotal = 0;
+    const trials = 12;
+    for (let s = 1; s <= trials; s += 1) {
+      const pSmall = buildHumanMousePath({
+        fromX: 80,
+        fromY: 120,
+        toX: 780,
+        toY: 520,
+        targetWidth: 14,
+        targetHeight: 14,
+        seed: 1000 + s,
+      });
+      const pLarge = buildHumanMousePath({
+        fromX: 80,
+        fromY: 120,
+        toX: 780,
+        toY: 520,
+        targetWidth: 180,
+        targetHeight: 120,
+        seed: 1000 + s,
+      });
+      smallTotal += pSmall.reduce((acc, p) => acc + p.delayMs, 0);
+      largeTotal += pLarge.reduce((acc, p) => acc + p.delayMs, 0);
+    }
+    assert.ok(
+      smallTotal > largeTotal,
+      `expected smaller target to take longer under Fitts's Law: small=${smallTotal}ms vs large=${largeTotal}ms`
+    );
+  });
+
+  it("blends departure direction smoothly from prevAngle and avoids white-noise reversals", () => {
+    const pts = buildHumanMousePath({
+      fromX: 200,
+      fromY: 400,
+      toX: 760,
+      toY: 400,
+      prevAngle: -Math.PI / 3, // came in moving up-right
+      arcFactor: 0.1,
+      overshoot: false,
+      seed: 42,
+    });
+    assert.ok(pts.length >= 16, `expected high-frequency smooth trajectory, got ${pts.length}`);
+    assert.equal(pts[pts.length - 1].x, 760);
+    assert.equal(pts[pts.length - 1].y, 400);
+    // Departure momentum from up-right should lift early points upward (y < 400)
+    const earlyMinY = Math.min(...pts.slice(0, Math.floor(pts.length * 0.35)).map((p) => p.y));
+    assert.ok(earlyMinY < 395, `expected departure momentum upward lift, got minY=${earlyMinY}`);
+    // Mid-flight horizontal motion should progress forward smoothly without noisy backward zig-zags
+    const mid = pts.slice(2, pts.length - 2);
+    const backwardSteps = mid.filter((p) => p.movementX < -2).length;
+    assert.equal(backwardSteps, 0, `unexpected noisy backward zig-zags: ${backwardSteps}`);
+  });
+
+  it("picks organic 2D Gaussian landing points safely inside element bounds", () => {
+    const rect = [100, 200, 220, 48];
+    const xs = new Set();
+    const ys = new Set();
+    for (let s = 1; s <= 40; s += 1) {
+      const pt = pickHumanPointInRect(rect, {
+        fromX: 40,
+        fromY: 220,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        seed: 500 + s,
+      });
+      assert.ok(pt.x >= 104 && pt.x <= 316, `x=${pt.x} outside safe rect bounds`);
+      assert.ok(pt.y >= 204 && pt.y <= 244, `y=${pt.y} outside safe rect bounds`);
+      xs.add(pt.x);
+      ys.add(pt.y);
+    }
+    assert.ok(xs.size >= 10, `expected natural X dispersion inside button, got ${xs.size} unique X`);
+    assert.ok(ys.size >= 5, `expected natural Y dispersion inside button, got ${ys.size} unique Y`);
+
+    // Tiny icon must stay tightly centered inside bounds
+    const tiny = pickHumanPointInRect([300, 300, 10, 10], { seed: 7 });
+    assert.ok(tiny.x >= 302 && tiny.x <= 308);
+    assert.ok(tiny.y >= 302 && tiny.y <= 308);
+  });
+
+  it("generates realistic lognormal click timings and safe micro-slip only on larger targets", () => {
+    const single = sampleHumanClickTimings({ targetWidth: 120, targetHeight: 40, clickCount: 1, seed: 11 });
+    assert.ok(single.preClickMs >= 20 && single.preClickMs <= 145);
+    assert.equal(single.presses.length, 1);
+    assert.ok(single.presses[0].holdMs >= 36 && single.presses[0].holdMs <= 155);
+
+    const dbl = sampleHumanClickTimings({ targetWidth: 14, targetHeight: 14, clickCount: 2, seed: 12 });
+    assert.equal(dbl.presses.length, 2);
+    assert.ok(dbl.presses[0].afterMs >= 48 && dbl.presses[0].afterMs <= 165);
+    // Tiny targets must never slip during press
+    assert.equal(dbl.presses[0].slipX, 0);
+    assert.equal(dbl.presses[0].slipY, 0);
+  });
+
+  it("models wheel scroll inertia decay with increasing inter-tick cadence", () => {
+    const chunks = buildHumanScrollChunks({ deltaY: 900, smooth: true, seed: 77 });
+    assert.ok(chunks.length >= 6);
+    assert.equal(chunks.reduce((a, c) => a + c.deltaY, 0), 900);
+    const firstThirdAvgDelay =
+      chunks.slice(0, 3).reduce((a, c) => a + c.delayMs, 0) / 3;
+    const lastThirdAvgDelay =
+      chunks.slice(-3).reduce((a, c) => a + c.delayMs, 0) / 3;
+    assert.ok(
+      lastThirdAvgDelay >= firstThirdAvgDelay,
+      `expected scroll cadence to slow as inertia decays: start=${firstThirdAvgDelay}ms, end=${lastThirdAvgDelay}ms`
+    );
+  });
+
+  it("exhibits high-probability bounded physical overshoot and pullback reversal on medium/long moves", () => {
+    const trials = 36;
+    let overshootCount = 0;
+    let reversalCount = 0;
+    let maxOvershootPx = 0;
+    const dx = 420;
+    const dy = 140;
+    const dist = Math.hypot(dx, dy);
+    const ux = dx / dist;
+    const uy = dy / dist;
+
+    for (let s = 1; s <= trials; s += 1) {
+      const pts = buildHumanMousePath({
+        fromX: 140,
+        fromY: 180,
+        toX: 560,
+        toY: 320,
+        viewportWidth: 1280,
+        viewportHeight: 820,
+        seed: 2000 + s,
+      });
+      const last = pts[pts.length - 1];
+      assert.equal(last.x, 560);
+      assert.equal(last.y, 320);
+
+      let maxOver = 0;
+      let reversed = false;
+      for (const p of pts) {
+        const proj = (p.x - 140) * ux + (p.y - 180) * uy;
+        if (proj - dist > maxOver) maxOver = proj - dist;
+        if (maxOver > 2 && p.movementX * ux + p.movementY * uy < 0) reversed = true;
+      }
+      if (maxOver > 1.5) overshootCount += 1;
+      if (reversed) reversalCount += 1;
+      if (maxOver > maxOvershootPx) maxOvershootPx = maxOver;
+    }
+
+    assert.ok(
+      overshootCount / trials >= 0.65,
+      `expected high-probability overshoot (>=65%), got ${overshootCount}/${trials}`
+    );
+    assert.ok(
+      reversalCount / trials >= 0.55,
+      `expected genuine pullback reversals after overshoot, got ${reversalCount}/${trials}`
+    );
+    assert.ok(
+      maxOvershootPx <= 45,
+      `expected bounded realistic human overshoot (<=45px), got ${maxOvershootPx.toFixed(1)}px`
+    );
+  });
+
+  it("performs continuous fine homing micro-adjustments and organic hand-instability variation across seeds", () => {
+    const signatures = new Set();
+    for (let s = 1; s <= 12; s += 1) {
+      const pts = buildHumanMousePath({
+        fromX: 120,
+        fromY: 220,
+        toX: 540,
+        toY: 380,
+        viewportWidth: 1280,
+        viewportHeight: 820,
+        seed: 3100 + s,
+      });
+      assert.ok(pts.length >= 16);
+      assert.equal(pts[pts.length - 1].x, 540);
+      assert.equal(pts[pts.length - 1].y, 380);
+
+      // Verify cumulative tMs matches emitted delayMs sum accurately
+      const delaySum = pts.reduce((acc, p) => acc + p.delayMs, 0);
+      assert.equal(pts[pts.length - 1].tMs, delaySum);
+
+      // Verify fine homing tail: final 25% of steps are delicate micro-adjustments
+      const tail = pts.slice(Math.floor(pts.length * 0.75));
+      const avgTailStep =
+        tail.reduce((acc, p) => acc + Math.hypot(p.movementX, p.movementY), 0) / tail.length;
+      assert.ok(
+        avgTailStep <= 6.5,
+        `expected delicate micro-adjustment homing tail (<=6.5px/step), got ${avgTailStep.toFixed(2)}`
+      );
+
+      // Record midpoint signature to confirm hand instability yields unique paths per seed
+      const mid = pts[Math.floor(pts.length * 0.5)];
+      signatures.add(`${mid.x},${mid.y},${pts.length}`);
+    }
+    assert.ok(signatures.size >= 8, `expected unique organic trajectories across seeds, got ${signatures.size}`);
+  });
+
+  it("strictly caps per-step pixel stride on long sweeps and drags (zero jumps or endpoint snaps)", () => {
+    for (let s = 1; s <= 16; s += 1) {
+      const pts = buildHumanMousePath({
+        fromX: 30,
+        fromY: 40,
+        toX: 1180,
+        toY: 750,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        seed: 4100 + s,
+      });
+      assert.ok(pts.length >= 100, `expected dense 500 Hz zero-jump path on 1350px move, got ${pts.length}`);
+      assert.equal(pts[pts.length - 1].x, 1180);
+      assert.equal(pts[pts.length - 1].y, 750);
+      let prevX = 30;
+      let prevY = 40;
+      for (let i = 0; i < pts.length; i += 1) {
+        const p = pts[i];
+        assert.equal(p.movementX, p.x - prevX);
+        assert.equal(p.movementY, p.y - prevY);
+        const stride = Math.hypot(p.movementX, p.movementY);
+        assert.ok(stride <= 10.5, `step ${i} jumped ${stride.toFixed(1)}px (>10.5px 500Hz cap)`);
+        if (i === 0 || i === pts.length - 1) {
+          assert.ok(stride <= 6.5, `edge step ${i} snapped ${stride.toFixed(1)}px (>6.5px cap)`);
+        }
+        prevX = p.x;
+        prevY = p.y;
+      }
+    }
+
+    for (let s = 1; s <= 8; s += 1) {
+      const dragPts = buildHumanDragPath({
+        fromX: 80,
+        fromY: 200,
+        toX: 920,
+        toY: 540,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        seed: 5100 + s,
+      });
+      for (let i = 0; i < dragPts.length; i += 1) {
+        const stride = Math.hypot(dragPts[i].movementX, dragPts[i].movementY);
+        assert.ok(stride <= 7.5, `drag step ${i} jumped ${stride.toFixed(1)}px (>7.5px 500Hz cap)`);
+      }
+    }
+  });
+
+  it("reports at ~500 Hz during flight with measurable lateral physiological jitter and dwell micro-tremor", () => {
+    const pts = buildHumanMousePath({
+      fromX: 60,
+      fromY: 400,
+      toX: 980,
+      toY: 400,
+      viewportWidth: 1280,
+      viewportHeight: 800,
+      durationMs: 420,
+      overshoot: false,
+      seed: 6101,
+    });
+    // Mid-flight fast samples should run near 500 Hz (~1-3ms inter-event delay)
+    const midStart = Math.floor(pts.length * 0.18);
+    const midEnd = Math.floor(pts.length * 0.65);
+    const midSlice = pts.slice(midStart, midEnd);
+    const avgMidDelay = midSlice.reduce((sum, p) => sum + p.delayMs, 0) / midSlice.length;
+    assert.ok(
+      avgMidDelay >= 1.2 && avgMidDelay <= 3.1,
+      `expected ~500 Hz (2ms) mid-flight cadence, got avgMidDelay=${avgMidDelay.toFixed(2)}ms`
+    );
+
+    // Measure lateral sign reversals (physiological 8-12 Hz + micro-jitter wobble perpendicular to Y=400)
+    let lateralSignFlips = 0;
+    let lastNonZeroDy = 0;
+    for (const p of pts) {
+      if (p.movementY !== 0) {
+        if (lastNonZeroDy !== 0 && Math.sign(p.movementY) !== Math.sign(lastNonZeroDy)) {
+          lateralSignFlips += 1;
+        }
+        lastNonZeroDy = p.movementY;
+      }
+    }
+    assert.ok(
+      lateralSignFlips >= 4,
+      `expected visible physiological hand jitter sign-flips (>=4), got ${lateralSignFlips}`
+    );
+
+    // Dwell micro-tremor stays strictly inside safe button bounds (and stays 0 on tiny icons)
+    let tremorTriggered = 0;
+    const rect = [200, 300, 120, 44];
+    for (let s = 1; s <= 20; s += 1) {
+      const tw = buildHumanDwellTremor({
+        x: 260,
+        y: 322,
+        durationMs: 120,
+        rect,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        seed: 7000 + s,
+      });
+      if (tw.length > 0) tremorTriggered += 1;
+      for (const e of tw) {
+        assert.ok(e.x >= 203 && e.x <= 317, `dwell tremor x=${e.x} escaped safe rect`);
+        assert.ok(e.y >= 303 && e.y <= 341, `dwell tremor y=${e.y} escaped safe rect`);
+        assert.ok(Math.hypot(e.movementX, e.movementY) <= 1.5, "dwell tremor twitch must be <= 1px per axis");
+      }
+    }
+    assert.ok(tremorTriggered >= 8, `expected physiological dwell tremor on >=40% trials, got ${tremorTriggered}/20`);
+    assert.deepEqual(
+      buildHumanDwellTremor({ x: 205, y: 205, durationMs: 120, rect: [200, 200, 12, 12], seed: 1 }),
+      [],
+      "tiny icon must stay rock steady during dwell"
+    );
+  });
+
+  it("splits long scrolls into multiple natural finger flicks with exact delta sum and human timings", () => {
+    const flicks = buildHumanScrollFlicks({ deltaX: 0, deltaY: 1650, smooth: true, seed: 88 });
+    assert.ok(flicks.length >= 2, `expected multi-flick scroll for 1650px, got ${flicks.length}`);
+    assert.ok(flicks[0].pauseAfterMs >= 75 && flicks[0].pauseAfterMs <= 290);
+    assert.equal(flicks[flicks.length - 1].pauseAfterMs, 0);
+    const totalY = flicks.reduce(
+      (sum, f) => sum + f.chunks.reduce((acc, c) => acc + c.deltaY, 0),
+      0
+    );
+    assert.equal(totalY, 1650);
+
+    const hold = sampleHumanKeyHoldMs({ rapid: true, seed: 9 });
+    assert.ok(hold >= 22 && hold <= 108);
+    const pause = sampleHumanPauseMs("after_scroll", 10);
+    assert.ok(pause >= 65 && pause <= 260);
+  });
+
+  it("maintains consistent session mouse persona traits and advances attention rhythm across moves", () => {
+    const persona = createMousePersona(42);
+    assert.ok(persona.handedness === "right" || persona.handedness === "left");
+    assert.ok(persona.speedScale >= 0.85 && persona.speedScale <= 1.2);
+    assert.ok(persona.tremorFreqBase >= 8.2 && persona.tremorFreqBase <= 12.0);
+    assert.equal(persona.moveCount, 0);
+
+    for (let i = 0; i < 4; i += 1) {
+      const pts = buildHumanMousePath({
+        fromX: 100 + i * 30,
+        fromY: 160,
+        toX: 640 + i * 25,
+        toY: 420,
+        persona,
+        seed: 8000 + i,
+      });
+      assert.equal(pts[pts.length - 1].x, 640 + i * 25);
+      assert.equal(pts[pts.length - 1].y, 420);
+      assert.equal(pts[pts.length - 1].tMs, pts.reduce((a, p) => a + p.delayMs, 0));
+    }
+    assert.equal(persona.moveCount, 4);
+  });
+
+  it("models biomechanical directional anisotropy (vertical push/pull slower with wider lateral wander than horizontal)", () => {
+    const horiz = computeDirectionalAnisotropy(0, "right");
+    const vert = computeDirectionalAnisotropy(Math.PI / 2, "right");
+    assert.ok(
+      vert.durationScale > horiz.durationScale,
+      `expected vertical durationScale (${vert.durationScale}) > horizontal (${horiz.durationScale})`
+    );
+    assert.ok(
+      vert.lateralWanderScale > horiz.lateralWanderScale,
+      `expected vertical lateralWanderScale (${vert.lateralWanderScale}) > horizontal (${horiz.lateralWanderScale})`
+    );
+
+    let horizMs = 0;
+    let vertMs = 0;
+    const trials = 16;
+    for (let s = 1; s <= trials; s += 1) {
+      const pH = buildHumanMousePath({
+        fromX: 140,
+        fromY: 360,
+        toX: 640,
+        toY: 360,
+        seed: 8500 + s,
+      });
+      const pV = buildHumanMousePath({
+        fromX: 400,
+        fromY: 120,
+        toX: 400,
+        toY: 620,
+        seed: 8500 + s,
+      });
+      horizMs += pH[pH.length - 1].tMs;
+      vertMs += pV[pV.length - 1].tMs;
+    }
+    assert.ok(
+      vertMs > horizMs,
+      `expected vertical 500px moves to take longer than horizontal: vert=${vertMs}ms vs horiz=${horizMs}ms`
+    );
+  });
+
+  it("biases wide text inputs toward reading-start left-of-center while keeping buttons centered", () => {
+    const rect = [100, 200, 320, 42];
+    let inputSumX = 0;
+    let buttonSumX = 0;
+    const n = 50;
+    for (let s = 1; s <= n; s += 1) {
+      const pi = pickHumanPointInRect(rect, { tag: "input", seed: 9100 + s });
+      const pb = pickHumanPointInRect(rect, { tag: "button", seed: 9100 + s });
+      assert.ok(pi.x >= 104 && pi.x <= 416 && pi.y >= 204 && pi.y <= 238);
+      assert.ok(pb.x >= 104 && pb.x <= 416 && pb.y >= 204 && pb.y <= 238);
+      inputSumX += pi.x;
+      buttonSumX += pb.x;
+    }
+    const inputMeanX = inputSumX / n;
+    const buttonMeanX = buttonSumX / n;
+    assert.ok(
+      inputMeanX < 100 + 320 * 0.45,
+      `expected wide <input> mean landing left-of-center (<244), got ${inputMeanX.toFixed(1)}`
+    );
+    assert.ok(
+      buttonMeanX > inputMeanX + 20,
+      `expected button landing closer to center than wide input: button=${buttonMeanX.toFixed(1)}, input=${inputMeanX.toFixed(1)}`
+    );
+  });
+
+  it("produces smooth bounded post-click wrist-relaxation drift at 500 Hz without jumping", () => {
+    const rightPersona = createMousePersona(101);
+    rightPersona.handedness = "right";
+    let fired = 0;
+    for (let s = 1; s <= 50; s += 1) {
+      const pts = buildPostClickRelaxDrift({
+        x: 620,
+        y: 380,
+        prevAngle: 0.3,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        persona: rightPersona,
+        seed: 9500 + s,
+      });
+      if (pts.length > 0) fired += 1;
+    }
+    assert.ok(
+      fired >= 8 && fired <= 34,
+      `expected organic ~38% post-click relax drift frequency, got ${fired}/50`
+    );
+
+    for (let s = 1; s <= 20; s += 1) {
+      const pts = buildPostClickRelaxDrift({
+        x: 620,
+        y: 380,
+        prevAngle: 0.25,
+        viewportWidth: 1280,
+        viewportHeight: 800,
+        persona: rightPersona,
+        force: true,
+        seed: 9700 + s,
+      });
+      assert.ok(pts.length >= 2, `expected multi-step relax drift, got ${pts.length}`);
+      const last = pts[pts.length - 1];
+      const netDist = Math.hypot(last.x - 620, last.y - 380);
+      assert.ok(netDist >= 1.5 && netDist <= 7.8, `unexpected relax drift distance: ${netDist.toFixed(2)}px`);
+      assert.equal(last.tMs, pts.reduce((a, p) => a + p.delayMs, 0));
+      for (const p of pts) {
+        assert.ok(p.x >= 2 && p.x <= 1277 && p.y >= 2 && p.y <= 797);
+        assert.ok(Math.hypot(p.movementX, p.movementY) <= 1.5, "relax drift step must be <= 1px per axis");
+      }
+    }
+  });
+});
+
+describe("electron/builtinBrowser.cjs helpers and IPC contract", () => {
+  it("normalizes URLs safely and rejects dangerous schemes", () => {
+    assert.equal(normalizeUrl("example.com/path"), "https://example.com/path");
+    assert.equal(normalizeUrl("localhost:3000/app"), "http://localhost:3000/app");
+    assert.equal(normalizeUrl("127.0.0.1:8080"), "http://127.0.0.1:8080");
+    assert.equal(normalizeUrl("https://openai.com"), "https://openai.com");
+    assert.equal(normalizeUrl(""), "about:blank");
+    assert.throws(() => normalizeUrl("file:///C:/Windows/win.ini"));
+    assert.throws(() => normalizeUrl("javascript:alert(1)"));
+  });
+
+  it("builds a clean Chrome user agent without Electron identifiers", () => {
+    const ua = buildCleanUserAgent(
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) subwake-desktop/1.0.0 Chrome/136.0.0.0 Electron/45.2.1 Safari/537.36"
+    );
+    assert.ok(!/Electron\//i.test(ua));
+    assert.ok(!/subwake-desktop\//i.test(ua));
+    assert.match(ua, /Chrome\/136\.0\.0\.0/);
+    assert.equal(PARTITION_NAME, "persist:subwake-browser");
+    assert.equal(RUNTIME_FILENAME, "browser-runtime.json");
+  });
+
+  it("parses special keys and character keys accurately", () => {
+    const enter = resolveKeySpec("Enter");
+    assert.equal(enter.electronKey, "Return");
+    assert.equal(enter.keyCode, 13);
+    assert.equal(enter.code, "Enter");
+
+    const letter = resolveKeySpec("r");
+    assert.equal(letter.electronKey, "r");
+    assert.equal(letter.code, "KeyR");
+    assert.equal(letter.keyCode, 82);
+  });
+
+  it("wires trusted IPC handlers in main.cjs and exposes them in preload.cjs", () => {
+    const mainSrc = fs.readFileSync(path.join(appRoot, "electron", "main.cjs"), "utf8");
+    const preloadSrc = fs.readFileSync(path.join(appRoot, "electron", "preload.cjs"), "utf8");
+    for (const channel of [
+      "subwake:browser-open",
+      "subwake:browser-status",
+      "subwake:browser-action",
+      "subwake:browser-set-viewport",
+    ]) {
+      const marker = `ipcMain.handle("${channel}"`;
+      const idx = mainSrc.indexOf(marker);
+      assert.ok(idx > -1, `main.cjs missing ipc handler ${channel}`);
+      const snippet = mainSrc.slice(idx, idx + 220);
+      assert.match(snippet, /assertTrustedSender\(event\)/, `${channel} must assertTrustedSender`);
+      assert.ok(preloadSrc.includes(`"${channel}"`), `preload.cjs missing invoke for ${channel}`);
+    }
+    assert.ok(preloadSrc.includes('"subwake:browser-status"'));
+    assert.ok(preloadSrc.includes('"subwake:browser-reveal"'));
+    assert.ok(preloadSrc.includes("setBuiltinBrowserViewport"));
+    assert.ok(preloadSrc.includes("onBuiltinBrowserReveal"));
+    assert.ok(preloadSrc.includes("onBuiltinBrowserStatus"));
+  });
+
+  it("does not deadlock createTab/navigate when CDP enable hangs, isolates all input via CDP (never sendInputEvent), and detaches view when hidden", async () => {
+    const { EventEmitter } = await import("node:events");
+    let lastLoadedUrl = "";
+    let sendInputEventCalls = 0;
+    const cdpCommands = [];
+    let attachedViews = 0;
+
+    class FakeWebContents extends EventEmitter {
+      constructor() {
+        super();
+        this._url = "";
+        this._title = "";
+        this._loading = false;
+        this._destroyed = false;
+        this._attached = false;
+        this.debugger = Object.assign(new EventEmitter(), {
+          attach: () => {
+            this._attached = true;
+          },
+          detach: () => {
+            this._attached = false;
+          },
+          isAttached: () => this._attached,
+          // Simulate Electron hanging forever on CDP Network.enable / Runtime.enable / DOM.enable,
+          // while Input.* commands execute normally.
+          sendCommand: (method, params) => {
+            cdpCommands.push({ method, params });
+            if (method === "Network.enable" || method === "Runtime.enable" || method === "DOM.enable") {
+              return new Promise(() => {});
+            }
+            return Promise.resolve({});
+          },
+        });
+      }
+      isDestroyed() { return this._destroyed; }
+      getUserAgent() { return "Mozilla/5.0 Chrome/136.0.0.0 Electron/45.0.0"; }
+      setUserAgent() {}
+      setWindowOpenHandler() {}
+      getURL() { return this._url; }
+      getTitle() { return this._title; }
+      isLoading() { return this._loading; }
+      canGoBack() { return false; }
+      canGoForward() { return false; }
+      getZoomFactor() { return 1; }
+      async loadURL(url) {
+        lastLoadedUrl = url;
+        this._url = url;
+        this._title = url === "about:blank" ? "" : "Canvas Settings";
+        this._loading = true;
+        this.emit("did-start-loading");
+        queueMicrotask(() => {
+          this.emit("did-navigate");
+          this.emit("dom-ready");
+          this._loading = false;
+          this.emit("did-finish-load");
+          this.emit("did-stop-loading");
+        });
+      }
+      async executeJavaScript(script) {
+        if (String(script).includes("el.setSelectionRange")) {
+          return true;
+        }
+        return {
+          url: this._url,
+          title: this._title,
+          ready_state: "complete",
+          viewport: { width: 1200, height: 800 },
+          scroll: { x: 0, y: 0, max_x: 0, max_y: 0 },
+          focused_ref: null,
+          element_count: 0,
+          elements: [],
+          text: "Canvas Settings Page",
+        };
+      }
+      sendInputEvent() {
+        sendInputEventCalls += 1;
+      }
+      close() {
+        this._destroyed = true;
+        this.emit("destroyed");
+      }
+    }
+
+    class FakeWebContentsView {
+      constructor() {
+        this.webContents = new FakeWebContents();
+        this._bounds = { x: 0, y: 0, width: 0, height: 0 };
+        this._visible = false;
+      }
+      setBounds(b) { this._bounds = b; }
+      getBounds() { return { x: 0, y: 0, width: 0, height: 0 }; } // zero-height triggers fallback height
+      setVisible(v) { this._visible = v; }
+    }
+
+    const fakeHostWin = {
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      isVisible: () => true,
+      contentView: {
+        addChildView() { attachedViews += 1; },
+        removeChildView() { attachedViews = Math.max(0, attachedViews - 1); },
+      },
+    };
+
+    const mgr = createBuiltinBrowserManager({
+      electron: {
+        WebContentsView: FakeWebContentsView,
+        session: {
+          fromPartition: () => ({
+            getUserAgent: () => "Mozilla/5.0 Chrome/136.0.0.0 Electron/45.0.0",
+            setUserAgent() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+          }),
+        },
+        Menu: null,
+        clipboard: null,
+      },
+      getDataDir: () => appRoot,
+      getHostWindow: () => fakeHostWin,
+      onStatusChanged: () => {},
+      onRevealRequested: () => {},
+    });
+
+    // 1. Navigate must succeed quickly even when CDP enable commands hang forever!
+    const navRes = await mgr.runAction({
+      action: "navigate",
+      url: "https://jlhs.instructure.com/profile/settings",
+      include_snapshot: true,
+    });
+    assert.equal(navRes.ok, true);
+    assert.equal(lastLoadedUrl, "https://jlhs.instructure.com/profile/settings");
+    assert.equal(navRes.snapshot?.text, "Canvas Settings Page");
+    assert.equal(attachedViews, 0, "hidden viewport must not attach childView to host window");
+
+    // 2. Showing viewport attaches view; hiding viewport detaches view cleanly
+    mgr.setViewport({ visible: true, x: 700, y: 80, width: 540, height: 720 });
+    assert.equal(attachedViews, 1);
+    mgr.setViewport({ visible: false });
+    assert.equal(attachedViews, 0);
+
+    // 3. Move, click, scroll, fill (with clear=true), and Control+a must all route through CDP Input.*
+    //    and NEVER call wc.sendInputEvent (which leaks Ctrl+A / focus to Subwake's main window).
+    const moveRes = await mgr.runAction({ action: "move", x: 120, y: 120, humanize: false });
+    assert.equal(moveRes.ok, true);
+    const clickRes = await mgr.runAction({ action: "click", x: 120, y: 120, humanize: false });
+    assert.equal(clickRes.ok, true);
+    const fillRes = await mgr.runAction({ action: "fill", text: "hello@example.com", clear: true });
+    assert.equal(fillRes.ok, true);
+    const keyRes = await mgr.runAction({ action: "press_key", key: "Control+a" });
+    assert.equal(keyRes.ok, true);
+
+    assert.equal(sendInputEventCalls, 0, "AI browser actions must never call wc.sendInputEvent");
+    assert.ok(cdpCommands.some((c) => c.method === "Input.dispatchMouseEvent" && c.params?.type === "mousePressed"));
+    assert.ok(cdpCommands.some((c) => c.method === "Input.insertText" && c.params?.text === "hello@example.com"));
+    assert.ok(
+      cdpCommands.some(
+        (c) =>
+          c.method === "Input.dispatchKeyEvent" &&
+          Array.isArray(c.params?.commands) &&
+          c.params.commands.includes("selectAll")
+      ),
+      "Control+a should dispatch isolated CDP selectAll command"
+    );
+
+    // 4. Status returns immediately without waiting for action queue
+    const status = await mgr.runAction({ action: "status" });
+    assert.equal(status.ok, true);
+    assert.equal(status.ai_busy, false);
+    assert.equal(status.tab_count, 1);
+
+    await mgr.shutdown();
+  });
+
+  it("prevents cursor teleports across mouse_down/move/mouse_up, off-screen wheel scrolling, and tab switches", async () => {
+    const { EventEmitter } = await import("node:events");
+    const cdpEvents = [];
+    let scrollY = 0;
+
+    class ContinuousFakeWebContents extends EventEmitter {
+      constructor() {
+        super();
+        this._url = "https://example.test/form";
+        this._title = "Form";
+        this._destroyed = false;
+        this._attached = false;
+        this.debugger = Object.assign(new EventEmitter(), {
+          attach: () => { this._attached = true; },
+          detach: () => { this._attached = false; },
+          isAttached: () => this._attached,
+          sendCommand: (method, params) => {
+            if (method === "Input.dispatchMouseEvent") {
+              cdpEvents.push({ ...params, ts: performance.now() });
+              if (params.type === "mouseWheel") {
+                scrollY += Number(params.deltaY) || 0;
+              }
+            }
+            return Promise.resolve({});
+          },
+        });
+      }
+      isDestroyed() { return this._destroyed; }
+      getUserAgent() { return "Mozilla/5.0 Chrome/136.0.0.0"; }
+      setUserAgent() {}
+      setWindowOpenHandler() {}
+      getURL() { return this._url; }
+      getTitle() { return this._title; }
+      isLoading() { return false; }
+      canGoBack() { return false; }
+      canGoForward() { return false; }
+      getZoomFactor() { return 1; }
+      async loadURL(url) {
+        this._url = url;
+        queueMicrotask(() => {
+          this.emit("did-navigate");
+          this.emit("dom-ready");
+          this.emit("did-finish-load");
+        });
+      }
+      async executeJavaScript(script) {
+        const s = String(script);
+        // Inspect off-screen element at document y = 1500 until wheeled into view
+        if (s.includes("#below-fold")) {
+          const top = 1500 - scrollY;
+          const inView = top >= 24 && top + 40 <= 800 - 24;
+          return {
+            ok: true,
+            in_view: inView,
+            x: 420,
+            y: Math.max(1, Math.min(799, Math.round(top + 20))),
+            raw_x: 420,
+            raw_y: Math.round(top + 20),
+            rect: [340, Math.round(top), 160, 40],
+            tag: "button",
+            viewport: { width: 1200, height: 800 },
+            scroll: { x: 0, y: scrollY, max_x: 0, max_y: 2400 },
+          };
+        }
+        return {};
+      }
+      close() {
+        this._destroyed = true;
+        this.emit("destroyed");
+      }
+    }
+
+    class FakeView {
+      constructor() {
+        this.webContents = new ContinuousFakeWebContents();
+        this._bounds = { x: 0, y: 0, width: 1200, height: 800 };
+      }
+      setBounds(b) { this._bounds = b; }
+      getBounds() { return this._bounds; }
+      setVisible() {}
+    }
+
+    const fakeHost = {
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      isVisible: () => true,
+      contentView: { addChildView() {}, removeChildView() {} },
+    };
+
+    const mgr = createBuiltinBrowserManager({
+      electron: {
+        WebContentsView: FakeView,
+        session: {
+          fromPartition: () => ({
+            getUserAgent: () => "Mozilla/5.0 Chrome/136.0.0.0",
+            setUserAgent() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+          }),
+        },
+        Menu: null,
+        clipboard: null,
+      },
+      getDataDir: () => appRoot,
+      getHostWindow: () => fakeHost,
+      onStatusChanged: () => {},
+      onRevealRequested: () => {},
+    });
+
+    await mgr.runAction({ action: "move", x: 120, y: 140, humanize: false });
+    cdpEvents.length = 0;
+
+    // 1. mouse_down at a distant point MUST glide continuously first (never teleport)
+    await mgr.runAction({ action: "mouse_down", x: 460, y: 260, duration_ms: 90 });
+    const pressIdx = cdpEvents.findIndex((e) => e.type === "mousePressed");
+    assert.ok(pressIdx >= 8, `expected smooth glide before mouse_down press, got pressIdx=${pressIdx}`);
+    const beforePressMoves = cdpEvents.slice(0, pressIdx).filter((e) => e.type === "mouseMoved");
+    for (let i = 1; i < beforePressMoves.length; i += 1) {
+      const hop = Math.hypot(
+        beforePressMoves[i].x - beforePressMoves[i - 1].x,
+        beforePressMoves[i].y - beforePressMoves[i - 1].y
+      );
+      assert.ok(hop <= 22, `mouse_down glide jumped ${hop.toFixed(1)}px`);
+    }
+
+    // 2. Subsequent move while button is held MUST keep buttons=1 on every mouseMoved
+    const moveStartIdx = cdpEvents.length;
+    await mgr.runAction({ action: "move", x: 640, y: 310, duration_ms: 80 });
+    const heldMoves = cdpEvents.slice(moveStartIdx).filter((e) => e.type === "mouseMoved");
+    assert.ok(heldMoves.length >= 6);
+    assert.ok(
+      heldMoves.every((e) => e.buttons === 1),
+      "move while mouse_down active must preserve held buttons bitmask"
+    );
+
+    // 3. mouse_up at another coordinate MUST drag smoothly with buttons=1 before mouseReleased
+    const upStartIdx = cdpEvents.length;
+    await mgr.runAction({ action: "mouse_up", x: 760, y: 340, duration_ms: 80 });
+    const upEvents = cdpEvents.slice(upStartIdx);
+    const relIdx = upEvents.findIndex((e) => e.type === "mouseReleased");
+    assert.ok(relIdx >= 5, `expected smooth drag before mouse_up release, got relIdx=${relIdx}`);
+    assert.ok(
+      upEvents.slice(0, relIdx).every((e) => e.type === "mouseMoved" && e.buttons === 1),
+      "mouse_up drag must hold buttons=1 until release"
+    );
+    assert.equal(upEvents[relIdx].buttons, 0);
+
+    // 4. Clicking an off-screen element MUST wheel-scroll smoothly into view first (no instant jump)
+    const wheelStartIdx = cdpEvents.length;
+    await mgr.runAction({ action: "click", selector: "#below-fold", duration_ms: 80 });
+    const wheelEvents = cdpEvents.slice(wheelStartIdx).filter((e) => e.type === "mouseWheel");
+    assert.ok(
+      wheelEvents.length >= 4,
+      `expected humanized wheel scroll events for off-screen element, got ${wheelEvents.length}`
+    );
+    assert.ok(scrollY > 800, `expected page scrolled down via wheel, got scrollY=${scrollY}`);
+
+    // 5. Opening a new tab inherits continuous cursor position instead of randomizing
+    const cursorBeforeTab = mgr.getStatus().cursor;
+    await mgr.runAction({ action: "open_tab", url: "about:blank", background: true });
+    const cursorAfterTab = mgr.getStatus().cursor;
+    assert.equal(cursorAfterTab.x, cursorBeforeTab.x);
+    assert.equal(cursorAfterTab.y, cursorBeforeTab.y);
+
+    await mgr.shutdown();
+  });
+});

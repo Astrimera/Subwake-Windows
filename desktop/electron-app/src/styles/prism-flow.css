@@ -1,0 +1,533 @@
+/* Living GPU Liquid Aurora & Mouse-Interactive Specular Glass for Prism Themes */
+
+/* ============================================================================
+   1. Root Layering & Interactive WebGL Fluid Atmosphere
+   ============================================================================ */
+
+[data-theme="prism"] .cy-app-root,
+[data-theme="prism-light"] .cy-app-root {
+  position: relative;
+  isolation: isolate;
+}
+
+[data-theme="prism"] .cy-workspace-shell,
+[data-theme="prism-light"] .cy-workspace-shell,
+[data-theme="prism"] .cy-boot-screen,
+[data-theme="prism-light"] .cy-boot-screen {
+  position: relative;
+  z-index: 1;
+}
+
+[data-theme="prism"] .cy-boot-screen,
+[data-theme="prism-light"] .cy-boot-screen {
+  background: transparent;
+}
+
+.cy-prism-atmosphere {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
+.cy-prism-atmosphere-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* Subtle viewport-tracked glass-layer ambient sheen above the fluid canvas */
+.cy-prism-atmosphere-cursor {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: var(--prism-cursor-alpha, 0);
+  transition: opacity 260ms var(--ease-smooth);
+}
+
+[data-theme="prism"] .cy-prism-atmosphere-cursor {
+  background: radial-gradient(
+    150px circle at var(--prism-mx, 50%) var(--prism-my, 45%),
+    rgba(var(--prism-c2-rgb, 116, 84, 214), 0.14) 0%,
+    rgba(var(--prism-c0-rgb, 34, 184, 154), 0.08) 34%,
+    rgba(var(--prism-c3-rgb, 204, 93, 155), 0.04) 58%,
+    transparent 74%
+  );
+}
+
+[data-theme="prism-light"] .cy-prism-atmosphere-cursor {
+  background: radial-gradient(
+    150px circle at var(--prism-mx, 50%) var(--prism-my, 45%),
+    rgba(255, 255, 255, 0.34) 0%,
+    rgba(var(--prism-c2-rgb, 166, 146, 238), 0.1) 34%,
+    rgba(var(--prism-c1-rgb, 120, 186, 240), 0.06) 58%,
+    transparent 74%
+  );
+}
+
+@keyframes cy-prism-vertical-flow {
+  0% {
+    background-position: 50% 0%;
+  }
+  50% {
+    background-position: 50% 100%;
+  }
+  100% {
+    background-position: 50% 0%;
+  }
+}
+
+/* ============================================================================
+   2. Balanced Frosted Glass Transparency (Show Living Fluid Clearly)
+   ============================================================================ */
+
+[data-theme="prism"] .cy-page-stage,
+[data-theme="prism"] .cy-page,
+[data-theme="prism"] .cy-eco-page,
+[data-theme="prism"] .cy-page-detail-col,
+[data-theme="prism"] .cy-mcp-detail,
+[data-theme="prism-light"] .cy-page-stage,
+[data-theme="prism-light"] .cy-page,
+[data-theme="prism-light"] .cy-eco-page,
+[data-theme="prism-light"] .cy-page-detail-col,
+[data-theme="prism-light"] .cy-mcp-detail {
+  background: transparent;
+}
+
+[data-theme="prism"] .cy-eco-header,
+[data-theme="prism"] .cy-page-header,
+[data-theme="prism"] .cy-page-toolbar,
+[data-theme="prism"] .cy-page-tabs,
+[data-theme="prism"] .cy-mcp-detail-head {
+  background: rgba(16, 12, 38, 0.46);
+  backdrop-filter: blur(20px) saturate(1.2);
+}
+
+[data-theme="prism-light"] .cy-eco-header,
+[data-theme="prism-light"] .cy-page-header,
+[data-theme="prism-light"] .cy-page-toolbar,
+[data-theme="prism-light"] .cy-page-tabs,
+[data-theme="prism-light"] .cy-mcp-detail-head {
+  background: rgba(255, 255, 255, 0.46);
+  backdrop-filter: blur(20px) saturate(1.25);
+}
+
+[data-theme="prism"] .cy-page-list-col,
+[data-theme="prism"] .cy-mcp-list-pane {
+  background: rgba(15, 11, 35, 0.48);
+  backdrop-filter: blur(20px) saturate(1.2);
+}
+
+[data-theme="prism-light"] .cy-page-list-col,
+[data-theme="prism-light"] .cy-mcp-list-pane {
+  background: rgba(255, 255, 255, 0.46);
+  backdrop-filter: blur(20px) saturate(1.25);
+}
+
+[data-theme="prism"] .cy-chat-workspace {
+  background: linear-gradient(
+    180deg,
+    rgba(9, 6, 24, 0.14) 0%,
+    rgba(11, 8, 28, 0.22) 55%,
+    rgba(9, 6, 24, 0.3) 100%
+  );
+}
+
+[data-theme="prism-light"] .cy-chat-workspace {
+  background: linear-gradient(
+    180deg,
+    rgba(252, 250, 255, 0.12) 0%,
+    rgba(250, 248, 255, 0.18) 55%,
+    rgba(248, 245, 255, 0.26) 100%
+  );
+}
+
+[data-theme="prism"] .cy-composer-dock {
+  background: linear-gradient(
+    to top,
+    rgba(10, 7, 25, 0.68) 44%,
+    rgba(10, 7, 25, 0.22) 78%,
+    transparent 100%
+  );
+}
+
+[data-theme="prism-light"] .cy-composer-dock {
+  background: linear-gradient(
+    to top,
+    rgba(249, 247, 255, 0.68) 44%,
+    rgba(249, 247, 255, 0.2) 78%,
+    transparent 100%
+  );
+}
+
+[data-theme="prism"] .cy-sidebar,
+[data-theme="prism"] .cy-inspector,
+[data-theme="prism"] .cy-work-panel {
+  background: rgba(15, 11, 35, 0.56);
+  backdrop-filter: blur(22px) saturate(1.25);
+}
+
+[data-theme="prism"] .cy-plugin-detail {
+  background: rgba(15, 11, 35, 0.92);
+  backdrop-filter: blur(24px) saturate(1.25);
+}
+
+[data-theme="prism-light"] .cy-sidebar,
+[data-theme="prism-light"] .cy-inspector,
+[data-theme="prism-light"] .cy-work-panel {
+  background: rgba(255, 255, 255, 0.52);
+  backdrop-filter: blur(22px) saturate(1.28);
+}
+
+[data-theme="prism-light"] .cy-plugin-detail {
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(24px) saturate(1.28);
+}
+
+[data-theme="prism"] .cy-work-header,
+[data-theme="prism"] .cy-plugin-detail-head {
+  background: rgba(18, 13, 42, 0.92);
+}
+
+[data-theme="prism-light"] .cy-work-header,
+[data-theme="prism-light"] .cy-plugin-detail-head {
+  background: rgba(255, 255, 255, 0.96);
+}
+
+[data-theme="prism"] .cy-titlebar {
+  background: rgba(14, 10, 32, 0.62);
+  backdrop-filter: blur(22px) saturate(1.2);
+}
+
+[data-theme="prism-light"] .cy-titlebar {
+  background: rgba(253, 251, 255, 0.58);
+  backdrop-filter: blur(22px) saturate(1.25);
+}
+
+[data-theme="prism"] .cy-tb-popover {
+  background: rgba(19, 14, 44, 0.94);
+  backdrop-filter: blur(24px) saturate(1.25);
+}
+
+[data-theme="prism-light"] .cy-tb-popover {
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(24px) saturate(1.25);
+}
+
+/* Pure Dynamic Light mode: slightly crisper frosted glass so ambient glow halos stay subtle */
+[data-prism-effect="glow"][data-theme="prism"] .cy-sidebar,
+[data-prism-effect="glow"][data-theme="prism"] .cy-inspector,
+[data-prism-effect="glow"][data-theme="prism"] .cy-work-panel {
+  background: rgba(13, 10, 30, 0.72);
+}
+
+[data-prism-effect="glow"][data-theme="prism-light"] .cy-sidebar,
+[data-prism-effect="glow"][data-theme="prism-light"] .cy-inspector,
+[data-prism-effect="glow"][data-theme="prism-light"] .cy-work-panel {
+  background: rgba(255, 255, 255, 0.7);
+}
+
+[data-theme="prism"] .cy-plugin-card,
+[data-theme="prism"] .cy-work-card,
+[data-theme="prism"] .cy-work-editor {
+  background: rgba(28, 21, 58, 0.72);
+  backdrop-filter: blur(18px);
+}
+
+[data-theme="prism-light"] .cy-plugin-card,
+[data-theme="prism-light"] .cy-work-card,
+[data-theme="prism-light"] .cy-work-editor {
+  background: rgba(255, 255, 255, 0.78);
+  backdrop-filter: blur(18px);
+}
+
+/* ============================================================================
+   3. Living Flowing Prism Borders, Hairlines & Accent Surfaces
+   ============================================================================ */
+
+/* TitleBar bottom prism hairline: continuously flowing + mouse specular hotspot */
+[data-theme="prism"] .cy-titlebar::after {
+  height: 1.5px;
+  background:
+    radial-gradient(
+      100px 20px at var(--prism-mx, 50%) 50%,
+      rgba(255, 255, 255, calc(0.84 * var(--prism-cursor-alpha, 0))),
+      rgba(var(--prism-c0-rgb, 34, 184, 154), calc(0.45 * var(--prism-cursor-alpha, 0))) 42%,
+      transparent 74%
+    ),
+    linear-gradient(
+      90deg,
+      rgba(var(--prism-c0-rgb, 34, 184, 154), 0.16) 0%,
+      rgba(var(--prism-c0-rgb, 34, 184, 154), 0.64) 20%,
+      rgba(var(--prism-c1-rgb, 47, 140, 214), 0.68) 40%,
+      rgba(var(--prism-c2-rgb, 116, 84, 214), 0.72) 60%,
+      rgba(var(--prism-c3-rgb, 204, 93, 155), 0.64) 80%,
+      rgba(var(--prism-c0-rgb, 34, 184, 154), 0.16) 100%
+    );
+  background-size: 100% 100%, 240% 100%;
+  animation: cy-prism-flow var(--prism-flow-dur, 120s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+[data-theme="prism-light"] .cy-titlebar::after {
+  height: 1.5px;
+  background:
+    radial-gradient(
+      100px 20px at var(--prism-mx, 50%) 50%,
+      rgba(var(--prism-c2-rgb, 166, 146, 238), calc(0.86 * var(--prism-cursor-alpha, 0))),
+      rgba(var(--prism-c3-rgb, 236, 158, 201), calc(0.42 * var(--prism-cursor-alpha, 0))) 44%,
+      transparent 74%
+    ),
+    linear-gradient(
+      90deg,
+      rgba(var(--prism-c0-rgb, 106, 214, 194), 0.16) 0%,
+      rgba(var(--prism-c0-rgb, 106, 214, 194), 0.54) 20%,
+      rgba(var(--prism-c1-rgb, 120, 186, 240), 0.56) 40%,
+      rgba(var(--prism-c2-rgb, 166, 146, 238), 0.60) 60%,
+      rgba(var(--prism-c3-rgb, 236, 158, 201), 0.54) 80%,
+      rgba(var(--prism-c0-rgb, 106, 214, 194), 0.16) 100%
+    );
+  background-size: 100% 100%, 240% 100%;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+/* Flowing Composer iridescent rim (gently alive at rest, luminous on hover/focus) */
+[data-theme="prism"] .cy-composer-shell::before {
+  opacity: 0.44;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+[data-theme="prism-light"] .cy-composer-shell::before {
+  opacity: 0.48;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+[data-theme="prism"] .cy-composer-shell:hover::before,
+[data-theme="prism-light"] .cy-composer-shell:hover::before {
+  opacity: 0.72;
+  animation-duration: var(--prism-flow-dur-fast, 26s);
+}
+
+[data-theme="prism"] .cy-composer-shell.is-focused::before {
+  opacity: 0.9;
+  animation-duration: var(--prism-flow-dur-fast, 24s);
+}
+
+[data-theme="prism-light"] .cy-composer-shell.is-focused::before {
+  opacity: 0.88;
+  animation-duration: var(--prism-flow-dur-fast, 24s);
+}
+
+/* Flowing User Bubbles, Primary CTA & Ready Send Button (angle shifts with pointer) */
+[data-theme="prism"] .cy-chat-bubbles .cy-msg-user-bubble,
+[data-theme="prism-light"] .cy-chat-bubbles .cy-msg-user-bubble,
+[data-theme="prism"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble,
+[data-theme="prism-light"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble {
+  background: linear-gradient(
+    var(--prism-tilt-angle, 132deg),
+    #3f78ff 0%,
+    #7f56ff 34%,
+    #b64cf7 66%,
+    #ec4899 100%
+  );
+  background-size: 215% 215%;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+[data-theme="prism"] .cy-btn-primary,
+[data-theme="prism-light"] .cy-btn-primary {
+  background: linear-gradient(
+    var(--prism-tilt-angle, 132deg),
+    #38bdf8 0%,
+    #6366f1 34%,
+    #9333ea 68%,
+    #ec4899 100%
+  );
+  background-size: 220% 220%;
+  animation: cy-prism-flow var(--prism-flow-dur, 34s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+[data-theme="prism"] .cy-composer-send.is-ready,
+[data-theme="prism-light"] .cy-composer-send.is-ready {
+  background: linear-gradient(
+    var(--prism-tilt-angle, 132deg),
+    #2be8be 0%,
+    #38bdf8 30%,
+    #8b5cf6 66%,
+    #ec4899 100%
+  );
+  background-size: 220% 220%;
+  animation: cy-prism-flow var(--prism-flow-dur-fast, 26s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+/* Flowing Vertical Active Bars & Unread Badges */
+[data-theme="prism"] .cy-navrail-btn.is-active .cy-navrail-active-bar,
+[data-theme="prism-light"] .cy-navrail-btn.is-active .cy-navrail-active-bar,
+[data-theme="prism"] .cy-sb-global-card.is-active::before,
+[data-theme="prism-light"] .cy-sb-global-card.is-active::before,
+[data-theme="prism"] .cy-sb-row.is-active::before,
+[data-theme="prism-light"] .cy-sb-row.is-active::before,
+[data-theme="prism"] .cy-sb-project-card.is-active::before,
+[data-theme="prism-light"] .cy-sb-project-card.is-active::before,
+[data-theme="prism"] .cy-sb-project-card.is-child-active::before,
+[data-theme="prism-light"] .cy-sb-project-card.is-child-active::before {
+  background: linear-gradient(
+    180deg,
+    var(--prism-c0, #22b89a) 0%,
+    var(--prism-c1, #2f8cd6) 34%,
+    var(--prism-c2, #7454d6) 68%,
+    var(--prism-c3, #cc5d9b) 100%
+  );
+  background-size: 100% 240%;
+  animation: cy-prism-vertical-flow var(--prism-flow-dur-fast, 24s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+[data-theme="prism"] .cy-sb-unread,
+[data-theme="prism-light"] .cy-sb-unread {
+  background: linear-gradient(135deg, #38bdf8 0%, #7c3aed 50%, #ec4899 100%);
+  background-size: 200% 200%;
+  animation: cy-prism-flow var(--prism-flow-dur-fast, 26s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+/* ============================================================================
+   4. Mouse-Interactive Specular Glass Reflection on Cards, Bubbles & Composer
+   ============================================================================ */
+
+[data-theme="prism"] .cy-chat-bubbles .cy-msg-assistant-bubble,
+[data-theme="prism-light"] .cy-chat-bubbles .cy-msg-assistant-bubble,
+[data-theme="prism"] .cy-sb-models-card,
+[data-theme="prism-light"] .cy-sb-models-card,
+[data-theme="prism"] .cy-page-card,
+[data-theme="prism-light"] .cy-page-card,
+[data-theme="prism"] .cy-work-card,
+[data-theme="prism-light"] .cy-work-card,
+[data-theme="prism"] .cy-work-editor,
+[data-theme="prism-light"] .cy-work-editor,
+[data-theme="prism"] .cy-cu-session-card,
+[data-theme="prism-light"] .cy-cu-session-card,
+[data-theme="prism"] .cy-boot-card,
+[data-theme="prism-light"] .cy-boot-card {
+  position: relative;
+}
+
+[data-theme="prism"] .cy-chat-bubbles .cy-msg-assistant-bubble::after,
+[data-theme="prism"] .cy-composer-shell::after,
+[data-theme="prism"] .cy-sb-global-card::after,
+[data-theme="prism"] .cy-sb-project-card::after,
+[data-theme="prism"] .cy-sb-models-card::after,
+[data-theme="prism"] .cy-task-card::after,
+[data-theme="prism"] .cy-agent-card::after,
+[data-theme="prism"] .cy-page-card::after,
+[data-theme="prism"] .cy-plugin-card::after,
+[data-theme="prism"] .cy-cu-session-card::after,
+[data-theme="prism"] .cy-work-card::after,
+[data-theme="prism"] .cy-work-editor::after,
+[data-theme="prism"] .cy-chat-work-proposal::after,
+[data-theme="prism"] .cy-theme-card::after,
+[data-theme="prism"] .cy-boot-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    110px circle at var(--prism-lx, 50%) var(--prism-ly, 50%),
+    rgba(var(--prism-c2-rgb, 116, 84, 214), 0.2) 0%,
+    rgba(var(--prism-c0-rgb, 34, 184, 154), 0.11) 34%,
+    rgba(var(--prism-c3-rgb, 204, 93, 155), 0.06) 60%,
+    transparent 76%
+  );
+  transition: opacity 220ms var(--ease-smooth);
+}
+
+[data-theme="prism-light"] .cy-chat-bubbles .cy-msg-assistant-bubble::after,
+[data-theme="prism-light"] .cy-composer-shell::after,
+[data-theme="prism-light"] .cy-sb-global-card::after,
+[data-theme="prism-light"] .cy-sb-project-card::after,
+[data-theme="prism-light"] .cy-sb-models-card::after,
+[data-theme="prism-light"] .cy-task-card::after,
+[data-theme="prism-light"] .cy-agent-card::after,
+[data-theme="prism-light"] .cy-page-card::after,
+[data-theme="prism-light"] .cy-plugin-card::after,
+[data-theme="prism-light"] .cy-cu-session-card::after,
+[data-theme="prism-light"] .cy-work-card::after,
+[data-theme="prism-light"] .cy-work-editor::after,
+[data-theme="prism-light"] .cy-chat-work-proposal::after,
+[data-theme="prism-light"] .cy-theme-card::after,
+[data-theme="prism-light"] .cy-boot-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    110px circle at var(--prism-lx, 50%) var(--prism-ly, 50%),
+    rgba(var(--prism-c2-rgb, 166, 146, 238), 0.16) 0%,
+    rgba(var(--prism-c1-rgb, 120, 186, 240), 0.12) 34%,
+    rgba(var(--prism-c3-rgb, 236, 158, 201), 0.08) 60%,
+    transparent 76%
+  );
+  transition: opacity 220ms var(--ease-smooth);
+}
+
+[data-theme="prism"] [data-prism-lit="true"]::after,
+[data-theme="prism-light"] [data-prism-lit="true"]::after {
+  opacity: var(--prism-card-lit-opacity, 0.08);
+}
+
+/* Keep composer reflection restrained so typing stays crisp */
+[data-theme="prism"] .cy-composer-shell[data-prism-lit="true"]::after,
+[data-theme="prism-light"] .cy-composer-shell[data-prism-lit="true"]::after {
+  opacity: calc(var(--prism-card-lit-opacity, 0.08) * 0.72);
+}
+
+/* ============================================================================
+   5. Live Flowing Preview Cards in Settings Page
+   ============================================================================ */
+
+.cy-theme-preview-prism::after,
+.cy-theme-preview-prism-light::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.56;
+  background: linear-gradient(
+    115deg,
+    transparent 12%,
+    rgba(56, 242, 200, 0.3) 36%,
+    rgba(139, 92, 246, 0.32) 54%,
+    rgba(244, 114, 182, 0.3) 72%,
+    transparent 92%
+  );
+  background-size: 240% 240%;
+  animation: cy-prism-flow 7.5s ease-in-out infinite;
+}
+
+.cy-theme-preview-prism-light::after {
+  opacity: 0.44;
+}
+
+/* ============================================================================
+   6. Accessibility: Reduced Motion Respect
+   ============================================================================ */
+
+@media (prefers-reduced-motion: reduce) {
+  .cy-prism-atmosphere-cursor {
+    opacity: 0 !important;
+  }
+}

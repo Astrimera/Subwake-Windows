@@ -1,0 +1,1067 @@
+/* ============================================================================
+ * Chat-Unified "Dot Studio" Visual System
+ * Brings Skills, Plugins, MCP, Agents & Hooks, Scheduled Tasks (WorkPanel),
+ * Monitor, Built-in Browser, Settings, Quick Chat, and Shell chrome into exact
+ * visual harmony with the Chat Workspace (Kevin).
+ * ============================================================================ */
+
+/* ============================================================================
+   1. Unified Atmospheric Canvas (Exact Chat Workspace Radial Glow)
+   ============================================================================ */
+
+.cy-page,
+.cy-eco-page,
+.cy-settings-page,
+.cy-settings-content,
+.cy-page-scroll,
+.cy-mp-page,
+.cy-work-panel.is-page,
+.cy-browser-root {
+  background: radial-gradient(
+      900px 320px at 50% -12%,
+      rgba(76, 118, 255, 0.06),
+      transparent 70%
+    ),
+    #0d1017;
+}
+
+[data-theme="light"] .cy-page,
+[data-theme="light"] .cy-eco-page,
+[data-theme="light"] .cy-settings-page,
+[data-theme="light"] .cy-settings-content,
+[data-theme="light"] .cy-page-scroll,
+[data-theme="light"] .cy-mp-page,
+[data-theme="light"] .cy-work-panel.is-page,
+[data-theme="light"] .cy-browser-root {
+  background: radial-gradient(
+      940px 340px at 50% -14%,
+      rgba(255, 255, 255, 0.96),
+      transparent 72%
+    ),
+    #f5f7fb;
+}
+
+/* Keep transparent canvases inside Prism liquid-aurora themes */
+[data-theme="prism"] .cy-page,
+[data-theme="prism"] .cy-eco-page,
+[data-theme="prism"] .cy-settings-page,
+[data-theme="prism"] .cy-settings-content,
+[data-theme="prism"] .cy-page-scroll,
+[data-theme="prism"] .cy-mp-page,
+[data-theme="prism"] .cy-work-panel.is-page,
+[data-theme="prism"] .cy-browser-root,
+[data-theme="prism-light"] .cy-page,
+[data-theme="prism-light"] .cy-eco-page,
+[data-theme="prism-light"] .cy-settings-page,
+[data-theme="prism-light"] .cy-settings-content,
+[data-theme="prism-light"] .cy-page-scroll,
+[data-theme="prism-light"] .cy-mp-page,
+[data-theme="prism-light"] .cy-work-panel.is-page,
+[data-theme="prism-light"] .cy-browser-root {
+  background: transparent;
+}
+
+.cy-page-detail-col,
+.cy-mcp-detail {
+  background: transparent;
+}
+
+/* ============================================================================
+   2. Compact Frosted Translucent Headers (Matches .cy-chat-header 48px Glass)
+   ============================================================================ */
+
+.cy-page-header,
+.cy-eco-header,
+.cy-mp-header,
+.cy-work-panel.is-page > .cy-work-header {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+  background: rgba(13, 16, 23, 0.78);
+  backdrop-filter: blur(16px);
+}
+
+[data-theme="light"] .cy-page-header,
+[data-theme="light"] .cy-eco-header,
+[data-theme="light"] .cy-mp-header,
+[data-theme="light"] .cy-work-panel.is-page > .cy-work-header {
+  border-bottom-color: rgba(15, 23, 42, 0.055);
+  background: rgba(245, 247, 251, 0.84);
+}
+
+.cy-page-header {
+  padding: 13px 24px 12px;
+}
+
+.cy-eco-header {
+  padding: 13px 24px 12px;
+  gap: 10px;
+}
+
+.cy-mp-header {
+  padding: 14px 26px 13px;
+}
+
+.cy-work-panel.is-page > .cy-work-header {
+  min-height: 52px;
+  padding-inline: 24px;
+}
+
+/* Quiet borderless header icon squares (matches .cy-chat-header-icon) */
+.cy-page-icon,
+.cy-eco-icon-badge,
+.cy-mp-title-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fg-secondary);
+  box-shadow: none;
+}
+
+[data-theme="light"] .cy-page-icon,
+[data-theme="light"] .cy-eco-icon-badge,
+[data-theme="light"] .cy-mp-title-icon {
+  background: rgba(15, 23, 42, 0.055);
+  color: var(--fg-secondary);
+}
+
+[data-theme="prism-light"] .cy-page-icon,
+[data-theme="prism-light"] .cy-eco-icon-badge,
+[data-theme="prism-light"] .cy-mp-title-icon {
+  background: rgba(124, 58, 237, 0.09);
+  color: #7c3aed;
+}
+
+.cy-page-title,
+.cy-eco-title,
+.cy-mp-title {
+  font-size: 15px;
+  font-weight: 620;
+  letter-spacing: -0.016em;
+}
+
+/* Calm transparent secondary toolbar / tab strips (no heavy opaque slabs) */
+.cy-page-toolbar,
+.cy-page-tabs {
+  background: rgba(13, 16, 23, 0.56);
+  border-bottom-color: rgba(255, 255, 255, 0.05);
+}
+
+[data-theme="light"] .cy-page-toolbar,
+[data-theme="light"] .cy-page-tabs {
+  background: rgba(245, 247, 251, 0.72);
+  border-bottom-color: rgba(15, 23, 42, 0.05);
+}
+
+.cy-page-toolbar {
+  padding: 9px 24px;
+}
+
+.cy-page-tabs {
+  padding: 6px 24px;
+  gap: 6px;
+}
+
+/* Turn underline page tabs into soft Chat-style rounded pill tabs */
+.cy-page-tab {
+  height: 31px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  font-size: 12.5px;
+}
+
+.cy-page-tab::after {
+  display: none;
+}
+
+.cy-page-tab:hover {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+[data-theme="light"] .cy-page-tab:hover {
+  background: rgba(15, 23, 42, 0.05);
+}
+
+.cy-page-tab.is-active {
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--fg-primary);
+}
+
+[data-theme="light"] .cy-page-tab.is-active {
+  background: #ffffff;
+  color: #141b2a;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+/* ============================================================================
+   3. Soft-Pillow Cards & Elimination of Box-in-Box Wireframes
+   ============================================================================ */
+
+.cy-card,
+.cy-page-card,
+.cy-plugin-card,
+.cy-work-card,
+.cy-work-editor,
+.cy-mp-kpi-card,
+.cy-cu-session-card,
+.cy-cu-subcard,
+.cy-hook-row {
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: #181c26;
+  box-shadow: none;
+}
+
+[data-theme="light"] .cy-card,
+[data-theme="light"] .cy-page-card,
+[data-theme="light"] .cy-plugin-card,
+[data-theme="light"] .cy-work-card,
+[data-theme="light"] .cy-work-editor,
+[data-theme="light"] .cy-mp-kpi-card,
+[data-theme="light"] .cy-cu-session-card,
+[data-theme="light"] .cy-cu-subcard,
+[data-theme="light"] .cy-hook-row {
+  border-color: rgba(15, 23, 42, 0.055);
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03),
+    0 6px 18px -10px rgba(15, 23, 42, 0.08);
+}
+
+.cy-card:hover,
+.cy-page-card:hover,
+.cy-work-card:hover,
+.cy-mp-kpi-card:hover,
+.cy-hook-row:hover {
+  border-color: rgba(255, 255, 255, 0.095);
+  background: #1c202c;
+}
+
+[data-theme="light"] .cy-card:hover,
+[data-theme="light"] .cy-page-card:hover,
+[data-theme="light"] .cy-work-card:hover,
+[data-theme="light"] .cy-mp-kpi-card:hover,
+[data-theme="light"] .cy-hook-row:hover {
+  border-color: rgba(15, 23, 42, 0.1);
+  background: #ffffff;
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04),
+    0 10px 24px -12px rgba(15, 23, 42, 0.12);
+}
+
+/* Remove loud permanent purple outlines from built-in / featured plugin cards */
+.cy-plugin-card.is-builtin,
+.cy-plugin-card.is-featured {
+  border-color: rgba(255, 255, 255, 0.055);
+  background: #181c26;
+}
+
+[data-theme="light"] .cy-plugin-card.is-builtin,
+[data-theme="light"] .cy-plugin-card.is-featured {
+  border-color: rgba(15, 23, 42, 0.055);
+  background: #ffffff;
+}
+
+.cy-plugin-card:hover,
+.cy-plugin-card.is-builtin:hover,
+.cy-plugin-card.is-featured:hover {
+  border-color: rgba(var(--accent-rgb), 0.32);
+  background: #1d2230;
+  box-shadow: 0 8px 24px -12px rgba(0, 0, 0, 0.48);
+}
+
+[data-theme="light"] .cy-plugin-card:hover,
+[data-theme="light"] .cy-plugin-card.is-builtin:hover,
+[data-theme="light"] .cy-plugin-card.is-featured:hover {
+  border-color: rgba(var(--accent-rgb), 0.32);
+  background: #ffffff;
+  box-shadow: 0 8px 24px -12px rgba(15, 23, 42, 0.12);
+}
+
+.cy-plugin-card.is-selected {
+  border-color: rgba(var(--accent-rgb), 0.42);
+  background: linear-gradient(
+      145deg,
+      rgba(var(--accent-rgb), 0.12) 0%,
+      transparent 58%
+    ),
+    #1c202c;
+  box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.16);
+}
+
+[data-theme="light"] .cy-plugin-card.is-selected {
+  border-color: rgba(var(--accent-rgb), 0.38);
+  background: linear-gradient(
+      145deg,
+      rgba(var(--accent-rgb), 0.065) 0%,
+      transparent 58%
+    ),
+    #ffffff;
+  box-shadow: 0 0 0 1px rgba(var(--accent-rgb), 0.14),
+    0 6px 20px -10px rgba(var(--accent-rgb), 0.16);
+}
+
+/* Soften plugin avatar & card footer separator */
+.cy-plugin-avatar {
+  border-radius: 12px;
+  border: 0;
+  background: rgba(var(--accent-rgb), 0.12);
+}
+
+.cy-plugin-card-footer {
+  border-top-color: rgba(255, 255, 255, 0.05);
+}
+
+[data-theme="light"] .cy-plugin-card-footer {
+  border-top-color: rgba(15, 23, 42, 0.055);
+}
+
+/* Soft borderless recessed inner sub-boxes (kills 3-layer box-in-box clutter) */
+.cy-card .cy-skill-path-row,
+.cy-skill-path-row,
+.cy-plugin-detail-item,
+.cy-cu-policy-toggle,
+.cy-cu-window-row,
+.cy-cu-activity-row,
+.cy-work-recipe-card,
+.cy-work-im-section,
+.cy-hook-handler-box,
+.cy-mcp-tool-card,
+.cy-page-empty-box {
+  border-radius: 12px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+[data-theme="light"] .cy-card .cy-skill-path-row,
+[data-theme="light"] .cy-skill-path-row,
+[data-theme="light"] .cy-plugin-detail-item,
+[data-theme="light"] .cy-cu-policy-toggle,
+[data-theme="light"] .cy-cu-window-row,
+[data-theme="light"] .cy-cu-activity-row,
+[data-theme="light"] .cy-work-recipe-card,
+[data-theme="light"] .cy-work-im-section,
+[data-theme="light"] .cy-hook-handler-box,
+[data-theme="light"] .cy-mcp-tool-card,
+[data-theme="light"] .cy-page-empty-box {
+  border: 0;
+  background: #f2f4f9;
+}
+
+.cy-page-empty-box {
+  border: 1px dashed var(--border-subtle);
+}
+
+/* Calm Computer Use Ultra session cards (no loud purple top bar or clipping outline) */
+.cy-cu-session-card,
+.cy-cu-session-card[data-state="ready"] {
+  border-color: rgba(255, 255, 255, 0.055);
+  box-shadow: none;
+}
+
+[data-theme="light"] .cy-cu-session-card,
+[data-theme="light"] .cy-cu-session-card[data-state="ready"] {
+  border-color: rgba(15, 23, 42, 0.055);
+}
+
+.cy-cu-session-card::before {
+  display: none;
+}
+
+.cy-cu-status-pill,
+.cy-cu-status-pill[data-state="ready"] {
+  border-color: transparent;
+}
+
+/* Ensure Plugins right-side detail drawer is 100% opaque & NEVER bleeds through */
+.cy-plugin-detail {
+  background: #111520;
+  border-left: 1px solid rgba(255, 255, 255, 0.065);
+  isolation: isolate;
+  z-index: 25;
+}
+
+.cy-plugin-detail-head,
+.cy-plugin-detail-body {
+  background: #111520;
+}
+
+.cy-plugin-detail-head {
+  border-bottom-color: rgba(255, 255, 255, 0.055);
+}
+
+[data-theme="light"] .cy-plugin-detail,
+[data-theme="light"] .cy-plugin-detail-head,
+[data-theme="light"] .cy-plugin-detail-body {
+  background: #f7f9fd;
+  border-color: rgba(15, 23, 42, 0.065);
+}
+
+/* ============================================================================
+   4. Master-Detail Sidebars & Lists (Borderless Kevin-Sidebar Style)
+   ============================================================================ */
+
+.cy-page-list-col,
+.cy-mcp-list-pane,
+.cy-settings-rail {
+  background: var(--bg-sidebar);
+  border-right-color: rgba(255, 255, 255, 0.055);
+}
+
+[data-theme="light"] .cy-page-list-col,
+[data-theme="light"] .cy-mcp-list-pane,
+[data-theme="light"] .cy-settings-rail {
+  border-right-color: rgba(15, 23, 42, 0.06);
+}
+
+.cy-card-item,
+.cy-mcp-server-card,
+.cy-mcp-row {
+  border-radius: 14px;
+  border: 1px solid transparent;
+  background: transparent;
+  box-shadow: none;
+}
+
+.cy-card-item:hover,
+.cy-mcp-server-card:hover,
+.cy-mcp-row:hover {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.048);
+  transform: none;
+  box-shadow: none;
+}
+
+[data-theme="light"] .cy-card-item:hover,
+[data-theme="light"] .cy-mcp-server-card:hover,
+[data-theme="light"] .cy-mcp-row:hover {
+  background: rgba(15, 23, 42, 0.042);
+}
+
+.cy-card-item.is-selected,
+.cy-mcp-server-card.is-selected,
+.cy-mcp-row.is-selected {
+  border-color: rgba(var(--accent-rgb), 0.34);
+  background: rgba(var(--accent-rgb), 0.13);
+  box-shadow: none;
+}
+
+[data-theme="light"] .cy-card-item.is-selected,
+[data-theme="light"] .cy-mcp-server-card.is-selected,
+[data-theme="light"] .cy-mcp-row.is-selected {
+  border-color: rgba(var(--accent-rgb), 0.28);
+  background: #ffffff;
+  box-shadow: 0 2px 10px -4px rgba(var(--accent-rgb), 0.16);
+}
+
+/* Settings left rail nav items -> soft Kevin Hub capsule highlight */
+.cy-settings-nav-item {
+  border-radius: 11px;
+  height: 36px;
+}
+
+.cy-settings-nav-item::before {
+  display: none;
+}
+
+.cy-settings-nav-item:hover {
+  background: rgba(255, 255, 255, 0.048);
+}
+
+[data-theme="light"] .cy-settings-nav-item:hover {
+  background: rgba(15, 23, 42, 0.042);
+}
+
+.cy-settings-nav-item.is-active {
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--fg-primary);
+  box-shadow: inset 0 0 0 1px rgba(var(--accent-rgb), 0.28);
+}
+
+[data-theme="light"] .cy-settings-nav-item.is-active {
+  background: #ffffff;
+  color: #141b2a;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.07),
+    inset 0 0 0 1px rgba(var(--accent-rgb), 0.22);
+}
+
+.cy-settings-native-chip {
+  border-radius: var(--radius-pill);
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.045);
+}
+
+[data-theme="light"] .cy-settings-native-chip {
+  background: rgba(15, 23, 42, 0.042);
+}
+
+/* ============================================================================
+   5. Floating Pill Search, Inputs, Segmented Capsules & Quiet Buttons
+   ============================================================================ */
+
+/* Pill search inputs matching Chat's floating stadium capsule composer */
+.cy-eco-search-input,
+.cy-page-search .cy-input,
+.cy-cu-window-search input {
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.085);
+  background: #161a24;
+}
+
+[data-theme="light"] .cy-eco-search-input,
+[data-theme="light"] .cy-page-search .cy-input,
+[data-theme="light"] .cy-cu-window-search input {
+  border-color: rgba(15, 23, 42, 0.085);
+  background: #ffffff;
+  box-shadow: 0 1px 4px -2px rgba(15, 23, 42, 0.06);
+}
+
+.cy-input,
+.cy-select,
+.cy-textarea,
+.cy-select-trigger,
+.cy-work-field :is(input, textarea, select) {
+  border-radius: 12px;
+  border-color: rgba(255, 255, 255, 0.085);
+  background: #131722;
+}
+
+[data-theme="light"] .cy-input,
+[data-theme="light"] .cy-select,
+[data-theme="light"] .cy-textarea,
+[data-theme="light"] .cy-select-trigger,
+[data-theme="light"] .cy-work-field :is(input, textarea, select) {
+  border-color: rgba(15, 23, 42, 0.09);
+  background: #ffffff;
+}
+
+/* Segmented controls matching Kevin header's .cy-coordinator-tools capsule */
+.cy-eco-tabs,
+.cy-mp-tabs,
+.cy-settings-segmented {
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  border: 0;
+  background: rgba(255, 255, 255, 0.055);
+}
+
+[data-theme="light"] .cy-eco-tabs,
+[data-theme="light"] .cy-mp-tabs,
+[data-theme="light"] .cy-settings-segmented {
+  background: rgba(15, 23, 42, 0.05);
+}
+
+.cy-eco-tabs-indicator,
+.cy-mp-tab-indicator {
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: #222737;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+}
+
+[data-theme="light"] .cy-eco-tabs-indicator,
+[data-theme="light"] .cy-mp-tab-indicator {
+  border-color: rgba(15, 23, 42, 0.055);
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+.cy-eco-tab,
+.cy-mp-tab,
+.cy-settings-seg-btn {
+  border-radius: var(--radius-pill);
+}
+
+.cy-settings-seg-btn.is-active {
+  background: #222737;
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+[data-theme="light"] .cy-settings-seg-btn.is-active {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.06);
+  color: #141b2a;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+/* Borderless quiet tags & filter pills (matches Chat's Completed / Hub pills) */
+.cy-tag,
+.cy-eco-chip {
+  border-radius: var(--radius-pill);
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 0 9px;
+}
+
+[data-theme="light"] .cy-tag,
+[data-theme="light"] .cy-eco-chip {
+  background: rgba(15, 23, 42, 0.055);
+}
+
+.cy-tag[data-tone="mint"],
+.cy-tag[data-tone="done"],
+.cy-eco-chip-mint {
+  border-color: transparent;
+  background: rgba(var(--accent-rgb), 0.14);
+}
+
+.cy-tag[data-tone="active"] {
+  border-color: transparent;
+}
+
+.cy-tag[data-tone="warn"],
+.cy-tag[data-tone="error"],
+.cy-tag[data-tone="accent"],
+.cy-tag[data-tone="idle"] {
+  border-color: transparent;
+}
+
+.cy-filter-pill {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.052);
+}
+
+[data-theme="light"] .cy-filter-pill {
+  background: rgba(15, 23, 42, 0.048);
+}
+
+.cy-filter-pill:hover {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.09);
+}
+
+[data-theme="light"] .cy-filter-pill:hover {
+  background: rgba(15, 23, 42, 0.08);
+}
+
+.cy-filter-pill.is-active {
+  border-color: transparent;
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--brand-mint);
+  font-weight: 560;
+}
+
+/* Soft rounded capsule buttons (quiet secondary, crisp Dot violet primary) */
+.cy-btn {
+  border-radius: 11px;
+  border-color: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.055);
+}
+
+.cy-btn:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.095);
+}
+
+[data-theme="light"] .cy-btn {
+  border-color: rgba(15, 23, 42, 0.085);
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+[data-theme="light"] .cy-btn:hover:not(:disabled) {
+  border-color: rgba(15, 23, 42, 0.14);
+  background: #f8f9fc;
+}
+
+.cy-btn-primary,
+.cy-btn-mint {
+  border-radius: var(--radius-pill);
+  padding: 0 15px;
+  background: var(--bg-user-bubble);
+  border-color: transparent;
+  color: var(--fg-user-bubble);
+}
+
+[data-theme="light"] .cy-btn-primary,
+[data-theme="light"] .cy-btn-mint {
+  background: var(--bg-user-bubble);
+  color: var(--fg-user-bubble);
+}
+
+.cy-btn-primary:hover:not(:disabled),
+.cy-btn-mint:hover:not(:disabled) {
+  background: var(--accent-bubble-hover);
+}
+
+.cy-btn-primary:disabled,
+.cy-btn-mint:disabled {
+  background: rgba(255, 255, 255, 0.085);
+  color: rgba(255, 255, 255, 0.42);
+  opacity: 1;
+}
+
+[data-theme="light"] .cy-btn-primary:disabled,
+[data-theme="light"] .cy-btn-mint:disabled {
+  background: rgba(15, 23, 42, 0.075);
+  color: rgba(15, 23, 42, 0.42);
+  opacity: 1;
+}
+
+/* Quiet recessed dropdowns & inputs inside Settings cards (kills nested borders & dim text) */
+.cy-page-card .cy-select-trigger,
+.cy-page-card .cy-input {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.cy-page-card .cy-select-trigger:hover:not(:disabled),
+.cy-page-card .cy-input:hover:not(:disabled) {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.075);
+}
+
+[data-theme="light"] .cy-page-card .cy-select-trigger,
+[data-theme="light"] .cy-page-card .cy-input {
+  border-color: transparent;
+  background: #f2f4f9;
+}
+
+[data-theme="light"] .cy-page-card .cy-select-trigger:hover:not(:disabled),
+[data-theme="light"] .cy-page-card .cy-input:hover:not(:disabled) {
+  border-color: rgba(15, 23, 42, 0.1);
+  background: #eaeef7;
+}
+
+.cy-select-trigger:disabled {
+  opacity: 0.74;
+  color: var(--fg-secondary);
+}
+
+.cy-btn-sm {
+  border-radius: var(--radius-pill);
+  padding: 0 11px;
+}
+
+/* ============================================================================
+   6. Monitor KPI Clipping Fix & Individual Pillow Run Cards
+   ============================================================================ */
+
+.cy-mp-kpi-card {
+  height: auto;
+  min-height: 82px;
+  overflow: visible;
+  justify-content: space-between;
+  padding: 16px 18px;
+}
+
+.cy-mp-kpi-card.is-live {
+  border-color: rgba(var(--accent-rgb), 0.28);
+  background: linear-gradient(
+      145deg,
+      rgba(var(--accent-rgb), 0.12) 0%,
+      transparent 64%
+    ),
+    #181c26;
+}
+
+[data-theme="light"] .cy-mp-kpi-card.is-live {
+  background: linear-gradient(
+      145deg,
+      rgba(var(--accent-rgb), 0.08) 0%,
+      transparent 64%
+    ),
+    #ffffff;
+}
+
+.cy-mp-kpi-num-row {
+  flex-wrap: wrap;
+  row-gap: 3px;
+  line-height: 1.25;
+}
+
+.cy-mp-kpi-num {
+  line-height: 1.15;
+}
+
+/* Turn Monitor runs list into spaced individual pillow cards instead of 1 striped table */
+.cy-mp-table-wrap {
+  gap: 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.cy-mp-thread-row {
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  background: #181c26;
+  padding: 15px 18px;
+}
+
+.cy-mp-thread-row:first-child {
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.cy-mp-thread-row::before {
+  display: none;
+}
+
+.cy-mp-thread-row:hover {
+  border-color: rgba(255, 255, 255, 0.095);
+  background: #1d2230;
+}
+
+[data-theme="light"] .cy-mp-thread-row,
+[data-theme="light"] .cy-mp-thread-row:first-child {
+  border-color: rgba(15, 23, 42, 0.055);
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03),
+    0 6px 18px -10px rgba(15, 23, 42, 0.08);
+}
+
+[data-theme="light"] .cy-mp-thread-row:hover {
+  border-color: rgba(15, 23, 42, 0.1);
+  background: #ffffff;
+}
+
+/* Pill-styled inline selects next to Monitor capsule buttons */
+.cy-mp-thread-controls .cy-select-trigger,
+.cy-mp-thread-controls select {
+  border-radius: var(--radius-pill);
+  min-height: 28px;
+  height: 28px;
+  padding: 0 11px;
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.06);
+  font-size: 12px;
+}
+
+[data-theme="light"] .cy-mp-thread-controls .cy-select-trigger,
+[data-theme="light"] .cy-mp-thread-controls select {
+  background: #f2f4f9;
+}
+
+.cy-mp-list-card,
+.cy-mp-panel {
+  border-radius: 18px;
+  border-color: rgba(255, 255, 255, 0.055);
+  background: #181c26;
+}
+
+[data-theme="light"] .cy-mp-list-card,
+[data-theme="light"] .cy-mp-panel {
+  border-color: rgba(15, 23, 42, 0.055);
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.03),
+    0 8px 22px -12px rgba(15, 23, 42, 0.08);
+}
+
+/* ============================================================================
+   7. TitleBar, Quick Chat Sidebar & Built-in Browser Polish
+   ============================================================================ */
+
+/* Soften TitleBar Ctrl+K keycap badge */
+.cy-tb-cmd-kbd {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.075);
+  color: var(--fg-secondary);
+  box-shadow: none;
+  border-radius: 6px;
+}
+
+[data-theme="light"] .cy-tb-cmd-kbd {
+  background: rgba(15, 23, 42, 0.055);
+  color: var(--fg-secondary);
+}
+
+/* Quick Chat sidebar: match Kevin's airy borderless sidebar */
+.cy-quick-sb {
+  background: var(--bg-sidebar);
+  border-right-color: rgba(255, 255, 255, 0.055);
+}
+
+.cy-quick-sb-toolbar {
+  border-bottom: 0;
+  padding-bottom: 6px;
+}
+
+.cy-quick-sb-search {
+  border-radius: var(--radius-pill);
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+[data-theme="light"] .cy-quick-sb-search {
+  border-color: transparent;
+  background: #ffffff;
+  box-shadow: 0 1px 4px -2px rgba(15, 23, 42, 0.06);
+}
+
+.cy-quick-sb-select,
+.cy-quick-sb-filters .cy-select-trigger {
+  border-radius: var(--radius-pill);
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.05);
+  min-height: 28px;
+  height: 28px;
+  padding: 0 10px;
+  font-size: 11.5px;
+}
+
+[data-theme="light"] .cy-quick-sb-select,
+[data-theme="light"] .cy-quick-sb-filters .cy-select-trigger {
+  background: rgba(15, 23, 42, 0.048);
+}
+
+.cy-quick-sb-archive-btn {
+  border-radius: var(--radius-pill);
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+[data-theme="light"] .cy-quick-sb-archive-btn {
+  background: rgba(15, 23, 42, 0.048);
+}
+
+/* Quick Chat composer: blend target-project bar into Dot floating capsule */
+.cy-composer-shell.is-dot .cy-composer-banner-wrap {
+  background: transparent;
+}
+
+.cy-composer-shell.is-dot .cy-composer-banner,
+.cy-composer-shell.is-dot .cy-composer-banner-trigger {
+  background: transparent;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+  padding: 7px 16px;
+}
+
+[data-theme="light"] .cy-composer-shell.is-dot .cy-composer-banner,
+[data-theme="light"] .cy-composer-shell.is-dot .cy-composer-banner-trigger {
+  border-bottom-color: rgba(15, 23, 42, 0.055);
+}
+
+.cy-quick-item {
+  border-radius: 13px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.cy-quick-item:hover {
+  background: rgba(255, 255, 255, 0.048);
+}
+
+[data-theme="light"] .cy-quick-item:hover {
+  background: rgba(15, 23, 42, 0.042);
+}
+
+.cy-quick-item.is-selected {
+  border-color: rgba(var(--accent-rgb), 0.32);
+  background: rgba(var(--accent-rgb), 0.13);
+}
+
+[data-theme="light"] .cy-quick-item.is-selected {
+  border-color: rgba(var(--accent-rgb), 0.26);
+  background: #ffffff;
+  box-shadow: 0 2px 8px -3px rgba(15, 23, 42, 0.08);
+}
+
+/* Built-in Browser: blend tabstrip, toolbar, and start stage into Chat canvas */
+.cy-browser-tabstrip {
+  background: rgba(15, 18, 26, 0.84);
+  border-bottom-color: rgba(255, 255, 255, 0.055);
+}
+
+[data-theme="light"] .cy-browser-tabstrip {
+  background: rgba(245, 247, 251, 0.9);
+  border-bottom-color: rgba(15, 23, 42, 0.055);
+}
+
+.cy-browser-toolbar {
+  background: rgba(13, 16, 23, 0.78);
+  backdrop-filter: blur(16px);
+  border-bottom-color: rgba(255, 255, 255, 0.055);
+}
+
+[data-theme="light"] .cy-browser-toolbar {
+  background: rgba(245, 247, 251, 0.86);
+  border-bottom-color: rgba(15, 23, 42, 0.055);
+}
+
+.cy-browser-tab {
+  border-radius: var(--radius-pill);
+}
+
+.cy-browser-tab.is-active {
+  background: #1c212e;
+  border-color: rgba(255, 255, 255, 0.08);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.24);
+}
+
+[data-theme="light"] .cy-browser-tab.is-active {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.07);
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.07);
+}
+
+.cy-browser-tab.is-active::after {
+  display: none;
+}
+
+.cy-browser-stage,
+.cy-browser-viewport-host {
+  background: transparent;
+  border: 0;
+}
+
+/* Skills local-context collapsible banner: quiet whisper strip instead of heavy 3rd slab */
+.cy-roots-bar.cy-v1-context-bar {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.045);
+  background: transparent;
+}
+
+[data-theme="light"] .cy-roots-bar.cy-v1-context-bar {
+  border-bottom-color: rgba(15, 23, 42, 0.045);
+  background: transparent;
+}
+
+.cy-roots-bar.cy-v1-context-bar .cy-roots-toggle {
+  padding: 7px 24px;
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+
+/* ============================================================================
+   8. Preserve Prism Liquid Aurora Glass Over Unified Shapes
+   ============================================================================ */
+
+[data-theme="prism"] .cy-card,
+[data-theme="prism"] .cy-page-card,
+[data-theme="prism"] .cy-plugin-card,
+[data-theme="prism"] .cy-work-card,
+[data-theme="prism"] .cy-work-editor,
+[data-theme="prism"] .cy-mp-kpi-card,
+[data-theme="prism"] .cy-cu-session-card,
+[data-theme="prism"] .cy-cu-subcard,
+[data-theme="prism"] .cy-hook-row {
+  background: rgba(26, 20, 56, 0.72);
+  border-color: rgba(196, 181, 253, 0.16);
+  backdrop-filter: blur(18px);
+}
+
+[data-theme="prism-light"] .cy-card,
+[data-theme="prism-light"] .cy-page-card,
+[data-theme="prism-light"] .cy-plugin-card,
+[data-theme="prism-light"] .cy-work-card,
+[data-theme="prism-light"] .cy-work-editor,
+[data-theme="prism-light"] .cy-mp-kpi-card,
+[data-theme="prism-light"] .cy-cu-session-card,
+[data-theme="prism-light"] .cy-cu-subcard,
+[data-theme="prism-light"] .cy-hook-row {
+  background: rgba(255, 255, 255, 0.8);
+  border-color: rgba(124, 58, 237, 0.12);
+  backdrop-filter: blur(18px);
+}
+
+[data-theme="prism"] .cy-plugin-detail,
+[data-theme="prism"] .cy-plugin-detail-head {
+  background: rgba(16, 12, 38, 0.94);
+  backdrop-filter: blur(24px);
+}
+
+[data-theme="prism-light"] .cy-plugin-detail,
+[data-theme="prism-light"] .cy-plugin-detail-head {
+  background: rgba(255, 255, 255, 0.95);
+  backdrop-filter: blur(24px);
+}

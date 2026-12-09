@@ -1,0 +1,825 @@
+import { useRoomDisclosure } from "../lib/useRoomDisclosure";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import type {
+  LocalePreference,
+  ModelConnections,
+  ResolvedTheme,
+  StatusTone,
+  ThemePreference,
+  WindowStateInfo,
+} from "../types/protocol";
+import { useI18n } from "../i18n";
+import { cn } from "../lib/format";
+import {
+  getActivePrismToneConfig,
+  isDefaultPrismToneConfig,
+  matchingPrismPresetId,
+  PRISM_COLOR_PRESETS,
+  type PrismEffectStyle,
+  type PrismSettings,
+  type PrismTone,
+  type PrismToneConfig,
+} from "../lib/prismSettings";
+import {
+  ACCENT_COLOR_PRESETS,
+  DEFAULT_ACCENT_COLOR,
+  isDefaultAccentColor,
+  matchingAccentPresetId,
+} from "../lib/appearanceSettings";
+import {
+  SubwakeMarkSmall,
+  IconActivity,
+  IconBox3d,
+  IconCheck,
+  IconCpu,
+  IconGlobe,
+  IconLanguages,
+  IconMoon,
+  IconSearch,
+  IconSidebarLeft,
+  IconSliders,
+  IconSparkles,
+  IconSun,
+  IconWinMax,
+  IconWinMin,
+  IconWinRestore,
+  IconX,
+} from "./Icons";
+
+export interface TitleBarProps {
+  sidebarOpen: boolean;
+  onToggleSidebar: () => void;
+  onOpenCommandPalette: () => void;
+  onOpenMonitor: () => void;
+  onToggleBrowserDock?: () => void;
+  browserDockActive?: boolean;
+  onOpenModels: () => void;
+  onPopoverOpenChange?: (open: boolean) => void;
+  connections: ModelConnections | null;
+  themePref: ThemePreference;
+  resolvedTheme: ResolvedTheme;
+  onChangeTheme: (pref: ThemePreference) => void;
+  accentColor?: string;
+  onChangeAccentColor?: (hex: string) => void;
+  ui3dMode?: boolean;
+  onToggleUi3dMode?: (next?: boolean) => void;
+  prismSettings?: PrismSettings;
+  onUpdatePrismSettings?: (patch: {
+    tone?: PrismTone;
+    effectStyle?: PrismEffectStyle;
+    toneConfig?: Partial<PrismToneConfig>;
+  }) => void;
+  onResetPrismSettings?: () => void;
+  onOpenAppearanceSettings?: () => void;
+  windowState: WindowStateInfo;
+  onWindowAction: (action: "minimize" | "maximize" | "close") => void;
+  backendStatus: string;
+}
+
+type PopoverKind = "lang" | "theme" | null;
+
+function resolveBackendDot(
+  status: string,
+  t: (key: string) => string
+): { tone: StatusTone; label: string } {
+  const normalized = (status || "").toLowerCase();
+  if (normalized === "running" || normalized === "connected") {
+    return { tone: "done", label: t("status.running") };
+  }
+  if (normalized === "ready") {
+    return { tone: "done", label: t("status.ready") };
+  }
+  if (normalized === "starting") {
+    return { tone: "active", label: t("app.backendStarting") };
+  }
+  if (normalized === "recovering") {
+    return { tone: "warn", label: t("status.recovering") };
+  }
+  if (normalized === "recovery_failed") {
+    return { tone: "error", label: t("status.recovery_failed") };
+  }
+  if (
+    normalized === "offline" ||
+    normalized === "disconnected" ||
+    normalized === "error" ||
+    normalized === "failed"
+  ) {
+    return { tone: "error", label: t("app.backendOffline") };
+  }
+  return { tone: "idle", label: t("status.unknown") };
+}
+
+export function TitleBar({
+  sidebarOpen,
+  onToggleSidebar,
+  onOpenCommandPalette,
+  onOpenMonitor,
+  onToggleBrowserDock,
+  browserDockActive = false,
+  onOpenModels,
+  onPopoverOpenChange,
+  connections,
+  themePref,
+  resolvedTheme,
+  onChangeTheme,
+  accentColor = DEFAULT_ACCENT_COLOR,
+  onChangeAccentColor,
+  ui3dMode = false,
+  onToggleUi3dMode,
+  prismSettings,
+  onUpdatePrismSettings,
+  onResetPrismSettings,
+  onOpenAppearanceSettings,
+  windowState,
+  onWindowAction,
+  backendStatus,
+}: TitleBarProps) {
+  const { preference: localePref, setPreference: setLocalePref, t } = useI18n();
+  const [openPopover, setOpenPopover] = useState<PopoverKind>(null);
+  const { shown: paintedPopover, closingProps } = useRoomDisclosure(openPopover);
+  const popoverHostRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    onPopoverOpenChange?.(openPopover !== null);
+  }, [openPopover, onPopoverOpenChange]);
+
+  useEffect(() => {
+    if (!openPopover) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (popoverHostRef.current && !popoverHostRef.current.contains(e.target as Node)) {
+        setOpenPopover(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpenPopover(null);
+      }
+    };
+    const onBlur = () => setOpenPopover(null);
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", onBlur);
+    };
+  }, [openPopover]);
+
+  const backendDot = useMemo(
+    () => resolveBackendDot(backendStatus, t),
+    [backendStatus, t]
+  );
+
+  const modelStatus = useMemo(() => {
+    if (!connections) {
+      return {
+        state: "loading" as const,
+        label: t("sidebar.modelsAndConnections"),
+      };
+    }
+    const prefCount = connections.preferenceModels?.length ?? 0;
+    const customCount = connections.models?.length ?? 0;
+    const subCount = (connections.chatgpt ? 1 : 0) + (connections.openai ? 1 : 0);
+    const count = prefCount > 0 ? prefCount : customCount + subCount;
+    const health = connections.probeCounts;
+    if (count > 0) {
+      return {
+        state: health && health.verified === count ? "connected" as const : "configured" as const,
+        label: health ? t("titlebar.modelsVerified", { verified: health.verified, count })
+          : t("titlebar.modelsConfigured", { count }),
+        detail: health ? t("titlebar.modelsProbeDetails", health) : undefined,
+      };
+    }
+    return {
+      state: "unconfigured" as const,
+      label: t("titlebar.modelsStatusUnconfigured"),
+    };
+  }, [connections, t]);
+
+  const isMac = windowState.platform === "darwin";
+  const commandPaletteFullLabel = isMac
+    ? t("titlebar.commandPalette").replace(/Ctrl\+K/gi, "⌘K")
+    : t("titlebar.commandPalette");
+
+  const localeOptions: Array<{ value: LocalePreference; label: string }> = [
+    { value: "system", label: t("app.langSystem") },
+    { value: "zh-CN", label: t("app.langZh") },
+    { value: "en-US", label: t("app.langEn") },
+  ];
+
+  const themeOptions: Array<{
+    value: ThemePreference;
+    label: string;
+    icon: React.ReactNode;
+  }> = [
+    { value: "dark", label: t("app.themeDark"), icon: <IconMoon size={13} /> },
+    { value: "light", label: t("app.themeLight"), icon: <IconSun size={13} /> },
+    {
+      value: "prism",
+      label: t("app.themePrism"),
+      icon: (
+        <IconSparkles
+          size={13}
+          className={
+            prismSettings?.tone === "light"
+              ? "cy-prism-light-accent-icon"
+              : "cy-prism-accent-icon"
+          }
+        />
+      ),
+    },
+    { value: "system", label: t("app.themeSystem"), icon: <IconSliders size={13} /> },
+  ];
+
+  return (
+    <header className="cy-titlebar" data-platform={windowState.platform} role="banner">
+      {/* Left: Sidebar toggle + Subwake mark & live backend status */}
+      <div className="cy-tb-left">
+        <button
+          type="button"
+          className={cn("cy-tb-icon-btn", sidebarOpen && "is-active")}
+          onClick={onToggleSidebar}
+          title={t("titlebar.toggleSidebar")}
+          aria-label={t("titlebar.toggleSidebar")}
+          aria-pressed={sidebarOpen}
+        >
+          <IconSidebarLeft size={15} />
+        </button>
+
+        <div className="cy-tb-brand">
+          <SubwakeMarkSmall size={17} className="cy-tb-brand-mark" />
+          <span className="cy-tb-wordmark">{t("app.name")}</span>
+          <span
+            className="cy-tb-backend-dot"
+            data-tone={backendDot.tone}
+            title={backendDot.label}
+            aria-label={backendDot.label}
+            role="status"
+          />
+        </div>
+      </div>
+
+      {/* Center: Command palette trigger pill */}
+      <div className="cy-tb-center">
+        <button
+          type="button"
+          className="cy-tb-cmd-pill"
+          onClick={onOpenCommandPalette}
+          title={commandPaletteFullLabel}
+          aria-label={commandPaletteFullLabel}
+        >
+          <IconSearch size={13} className="cy-tb-cmd-icon" />
+          <span className="cy-tb-cmd-label">{t("app.searchPlaceholder")}</span>
+          <kbd className="cy-kbd cy-tb-cmd-kbd">{isMac ? "⌘K" : t("app.shortcutHint")}</kbd>
+        </button>
+      </div>
+
+      {/* Right: Models status, Monitor, Language, Theme, Window controls */}
+      <div className="cy-tb-right">
+        <button
+          type="button"
+          className={cn(
+            "cy-tb-model-pill",
+            modelStatus.state === "connected" && "is-connected",
+            modelStatus.state === "unconfigured" && "is-unconfigured"
+          )}
+          onClick={onOpenModels}
+          title={modelStatus.detail || t("sidebar.modelsAndConnections")}
+          aria-label={`${t("sidebar.modelsAndConnections")}: ${modelStatus.label}`}
+        >
+          {modelStatus.state === "loading" ? (
+            <IconCpu size={13} className="cy-tb-model-icon" />
+          ) : (
+            <span
+              className="cy-tb-model-dot"
+              data-tone={modelStatus.state === "connected" ? "done" : "warn"}
+              aria-hidden="true"
+            />
+          )}
+          <span className="cy-tb-model-text cy-tabular">{modelStatus.label}</span>
+        </button>
+
+        {onToggleBrowserDock ? (
+          <button
+            type="button"
+            className={cn("cy-tb-icon-btn", browserDockActive && "is-active")}
+            onClick={onToggleBrowserDock}
+            title={t("titlebar.toggleBrowserDock")}
+            aria-label={t("titlebar.toggleBrowserDock")}
+            aria-pressed={browserDockActive}
+          >
+            <IconGlobe size={15} />
+          </button>
+        ) : null}
+
+        <button
+          type="button"
+          className="cy-tb-icon-btn"
+          onClick={onOpenMonitor}
+          title={t("titlebar.agentsMonitor")}
+          aria-label={t("titlebar.agentsMonitor")}
+        >
+          <IconActivity size={15} />
+        </button>
+
+        {onToggleUi3dMode ? (
+          <button
+            type="button"
+            className={cn("cy-tb-3d-btn", ui3dMode && "is-active")}
+            onClick={() => onToggleUi3dMode(!ui3dMode)}
+            title={t("titlebar.toggle3dMode")}
+            aria-label={t("titlebar.toggle3dMode")}
+            aria-pressed={ui3dMode}
+          >
+            <IconBox3d size={13} />
+            <span>3D</span>
+          </button>
+        ) : null}
+
+        <div className="cy-tb-popover-host" ref={popoverHostRef}>
+          <div className="cy-tb-popover-wrap">
+            <button
+              type="button"
+              className={cn("cy-tb-icon-btn", openPopover === "lang" && "is-active")}
+              onClick={() => setOpenPopover((prev) => (prev === "lang" ? null : "lang"))}
+              title={t("titlebar.switchLanguage")}
+              aria-label={t("titlebar.switchLanguage")}
+              aria-haspopup="menu"
+              aria-expanded={openPopover === "lang"}
+            >
+              <IconLanguages size={15} />
+            </button>
+            {paintedPopover === "lang" && (
+              <div
+                {...closingProps}
+                className="cy-tb-popover"
+                role="menu"
+                aria-label={t("app.language")}
+              >
+                <div className="cy-tb-popover-heading">{t("app.language")}</div>
+                {localeOptions.map((opt) => {
+                  const selected = localePref === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      className={cn("cy-tb-popover-item", selected && "is-selected")}
+                      onClick={() => {
+                        setLocalePref(opt.value);
+                        setOpenPopover(null);
+                      }}
+                    >
+                      <span className="cy-tb-popover-label">{opt.label}</span>
+                      {selected && <IconCheck size={13} className="cy-tb-popover-check" />}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          <div className="cy-tb-popover-wrap">
+            <button
+              type="button"
+              className={cn("cy-tb-icon-btn", openPopover === "theme" && "is-active")}
+              onClick={() => setOpenPopover((prev) => (prev === "theme" ? null : "theme"))}
+              title={t("titlebar.switchTheme")}
+              aria-label={t("titlebar.switchTheme")}
+              aria-haspopup="menu"
+              aria-expanded={openPopover === "theme"}
+            >
+              {resolvedTheme === "prism" ? (
+                <IconSparkles size={15} className="cy-prism-accent-icon" />
+              ) : resolvedTheme === "prism-light" ? (
+                <IconSparkles size={15} className="cy-prism-light-accent-icon" />
+              ) : resolvedTheme === "dark" ? (
+                <IconMoon size={15} />
+              ) : (
+                <IconSun size={15} />
+              )}
+            </button>
+            {paintedPopover === "theme" && (
+              <div
+                {...closingProps}
+                className={cn(
+                  "cy-tb-popover cy-tb-popover-theme",
+                  themePref === "prism" && prismSettings && "cy-tb-popover-prism"
+                )}
+                role="menu"
+                aria-label={t("titlebar.switchTheme")}
+              >
+                <div className="cy-tb-popover-heading">{t("titlebar.switchTheme")}</div>
+                {themeOptions.map((opt) => {
+                  const selected = themePref === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={selected}
+                      className={cn("cy-tb-popover-item", selected && "is-selected")}
+                      onClick={() => {
+                        onChangeTheme(opt.value);
+                      }}
+                    >
+                      <span className="cy-tb-popover-item-icon">{opt.icon}</span>
+                      <span className="cy-tb-popover-label">{opt.label}</span>
+                      {selected && <IconCheck size={13} className="cy-tb-popover-check" />}
+                    </button>
+                  );
+                })}
+                {onChangeAccentColor && (() => {
+                  const activePresetId = matchingAccentPresetId(accentColor);
+                  const isCustom = activePresetId === null;
+                  const isDefault = isDefaultAccentColor(accentColor);
+                  return (
+                    <div
+                      className="cy-tb-appearance-sec"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="cy-tb-appearance-head">
+                        <span>{t("settings.accentColorLabel")}</span>
+                        {!isDefault && (
+                          <button
+                            type="button"
+                            className="cy-tb-prism-link"
+                            onClick={() => onChangeAccentColor(DEFAULT_ACCENT_COLOR)}
+                          >
+                            {t("settings.accentReset")}
+                          </button>
+                        )}
+                      </div>
+                      <div
+                        className="cy-tb-accent-swatches"
+                        role="radiogroup"
+                        aria-label={t("settings.accentColorLabel")}
+                      >
+                        {ACCENT_COLOR_PRESETS.map((preset) => {
+                          const active = activePresetId === preset.id;
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              className={cn("cy-accent-dot", active && "is-active")}
+                              style={{ backgroundColor: preset.hex }}
+                              title={t(preset.labelKey)}
+                              aria-label={t(preset.labelKey)}
+                              onClick={() => onChangeAccentColor(preset.hex)}
+                            />
+                          );
+                        })}
+                        <label
+                          className={cn(
+                            "cy-accent-dot cy-accent-dot-custom",
+                            isCustom && "is-active"
+                          )}
+                          title={`${t("settings.accentCustom")} (${accentColor.toUpperCase()})`}
+                        >
+                          <input
+                            type="color"
+                            value={accentColor}
+                            className="cy-accent-color-input"
+                            aria-label={t("settings.accentCustom")}
+                            onChange={(e) => onChangeAccentColor(e.target.value)}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })()}
+                {onToggleUi3dMode && (
+                  <div
+                    className="cy-tb-appearance-sec"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="cy-tb-3d-row">
+                      <span className="cy-tb-3d-row-label">
+                        <IconBox3d size={14} />
+                        <span>{t("settings.ui3dModeLabel")}</span>
+                      </span>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={ui3dMode}
+                        aria-label={t("settings.ui3dModeLabel")}
+                        className="cy-switch cy-switch-sm"
+                        onClick={() => onToggleUi3dMode(!ui3dMode)}
+                      >
+                        <span className="cy-switch-thumb" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+                {themePref === "prism" &&
+                  prismSettings &&
+                  onUpdatePrismSettings && (() => {
+                    const tone = prismSettings.tone;
+                    const effectStyle = prismSettings.effectStyle;
+                    const cfg = getActivePrismToneConfig(prismSettings);
+                    const presets = PRISM_COLOR_PRESETS[tone];
+                    const isCustomColorMode = cfg.colorMode === "custom";
+                    const activePreset = isCustomColorMode
+                      ? null
+                      : matchingPrismPresetId(cfg.colors, tone);
+                    const isDefault = isDefaultPrismToneConfig(cfg, tone);
+                    return (
+                      <div
+                        className="cy-tb-prism-tune"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="cy-tb-prism-toggles">
+                          <div
+                            className="cy-tb-prism-seg"
+                            role="radiogroup"
+                            aria-label={t("settings.prismEffectLabel")}
+                          >
+                            {(["fluid", "glow"] as const).map((style) => (
+                              <button
+                                key={style}
+                                type="button"
+                                role="radio"
+                                aria-checked={effectStyle === style}
+                                className={cn(
+                                  "cy-tb-prism-seg-btn",
+                                  effectStyle === style && "is-active"
+                                )}
+                                onClick={() =>
+                                  onUpdatePrismSettings({ effectStyle: style })
+                                }
+                              >
+                                {style === "fluid"
+                                  ? t("settings.prismEffectFluid")
+                                  : t("settings.prismEffectGlowShort")}
+                              </button>
+                            ))}
+                          </div>
+                          <div
+                            className="cy-tb-prism-seg"
+                            role="radiogroup"
+                            aria-label={t("settings.prismToneLabel")}
+                          >
+                            {(["dark", "light"] as const).map((nextTone) => (
+                              <button
+                                key={nextTone}
+                                type="button"
+                                role="radio"
+                                aria-checked={tone === nextTone}
+                                className={cn(
+                                  "cy-tb-prism-seg-btn",
+                                  tone === nextTone && "is-active"
+                                )}
+                                onClick={() =>
+                                  onUpdatePrismSettings({ tone: nextTone })
+                                }
+                              >
+                                {nextTone === "dark"
+                                  ? t("settings.prismToneDark")
+                                  : t("settings.prismToneLight")}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="cy-tb-prism-slider-row">
+                          <div className="cy-tb-prism-slider-head">
+                            <span>{t("settings.prismFlowSpeed")}</span>
+                            <span className="cy-tabular">
+                              {cfg.flowSpeed === 0
+                                ? t("settings.prismFlowPaused")
+                                : `${cfg.flowSpeed}%`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={cfg.flowSpeed}
+                            className="cy-prism-range"
+                            style={{ "--range-pct": `${cfg.flowSpeed}%` } as React.CSSProperties}
+                            aria-label={t("settings.prismFlowSpeed")}
+                            onChange={(e) =>
+                              onUpdatePrismSettings({
+                                toneConfig: { flowSpeed: Number(e.target.value) },
+                              })
+                            }
+                          />
+                        </div>
+
+                        <div className="cy-tb-prism-slider-row">
+                          <div className="cy-tb-prism-slider-head">
+                            <span>{t("settings.prismMouseStrength")}</span>
+                            <span className="cy-tabular">
+                              {cfg.mouseStrength === 0
+                                ? t("settings.prismMouseOff")
+                                : `${cfg.mouseStrength}%`}
+                            </span>
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={100}
+                            step={1}
+                            value={cfg.mouseStrength}
+                            className="cy-prism-range"
+                            style={{ "--range-pct": `${cfg.mouseStrength}%` } as React.CSSProperties}
+                            aria-label={t("settings.prismMouseStrength")}
+                            onChange={(e) =>
+                              onUpdatePrismSettings({
+                                toneConfig: { mouseStrength: Number(e.target.value) },
+                              })
+                            }
+                          />
+                        </div>
+
+                        <div
+                          className="cy-tb-prism-presets"
+                          role="radiogroup"
+                          aria-label={
+                            effectStyle === "glow"
+                              ? t("settings.prismGlowColorsLabel")
+                              : t("settings.prismColorsLabel")
+                          }
+                        >
+                          {presets.map((preset) => {
+                            const active = !isCustomColorMode && activePreset === preset.id;
+                            const bg = `linear-gradient(135deg, ${preset.colors[0]}, ${preset.colors[1]}, ${preset.colors[2]}, ${preset.colors[3]})`;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                role="radio"
+                                className={cn("cy-tb-prism-dot", active && "is-active")}
+                                style={{ background: bg }}
+                                title={t(preset.labelKey)}
+                                aria-label={t(preset.labelKey)}
+                                aria-checked={active}
+                                onClick={() =>
+                                  onUpdatePrismSettings({
+                                    toneConfig: {
+                                      colorMode: "preset",
+                                      colors: [...preset.colors] as [
+                                        string,
+                                        string,
+                                        string,
+                                        string,
+                                      ],
+                                    },
+                                  })
+                                }
+                              />
+                            );
+                          })}
+                          <button
+                            type="button"
+                            role="radio"
+                            className={cn(
+                              "cy-tb-prism-dot cy-tb-prism-dot-custom",
+                              isCustomColorMode && "is-active"
+                            )}
+                            style={{
+                              background: `conic-gradient(from 0deg, ${cfg.customColors[0]}, ${cfg.customColors[1]}, ${cfg.customColors[2]}, ${cfg.customColors[3]}, ${cfg.customColors[0]})`,
+                            }}
+                            title={t("settings.prismPresetCustom")}
+                            aria-label={t("settings.prismPresetCustom")}
+                            aria-checked={isCustomColorMode}
+                            onClick={() => {
+                              const targetCustom = [...cfg.customColors] as [
+                                string,
+                                string,
+                                string,
+                                string,
+                              ];
+                              onUpdatePrismSettings({
+                                toneConfig: {
+                                  colorMode: "custom",
+                                  colors: targetCustom,
+                                  customColors: targetCustom,
+                                },
+                              });
+                            }}
+                          />
+                        </div>
+
+                        {isCustomColorMode && (
+                          <div className="cy-tb-prism-custom-row">
+                            {cfg.colors.map((hex, idx) => {
+                              const streamLabel = t(
+                                effectStyle === "glow"
+                                  ? "settings.prismGlowStream"
+                                  : "settings.prismColorStream",
+                                { index: idx + 1 }
+                              );
+                              return (
+                                <label
+                                  key={`${tone}-tb-color-${idx}`}
+                                  className="cy-tb-prism-swatch"
+                                  style={{ backgroundColor: hex }}
+                                  title={`${streamLabel} (${hex.toUpperCase()})`}
+                                >
+                                  <input
+                                    type="color"
+                                    value={hex}
+                                    className="cy-prism-color-input"
+                                    aria-label={streamLabel}
+                                    onChange={(e) => {
+                                      const nextColors = [...cfg.colors] as [
+                                        string,
+                                        string,
+                                        string,
+                                        string,
+                                      ];
+                                      nextColors[idx] = e.target.value;
+                                      onUpdatePrismSettings({
+                                        toneConfig: {
+                                          colorMode: "custom",
+                                          colors: nextColors,
+                                          customColors: [...nextColors] as [
+                                            string,
+                                            string,
+                                            string,
+                                            string,
+                                          ],
+                                        },
+                                      });
+                                    }}
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
+                        )}
+
+                        <div className="cy-tb-prism-foot">
+                          {onResetPrismSettings && !isDefault ? (
+                            <button
+                              type="button"
+                              className="cy-tb-prism-link"
+                              onClick={() => onResetPrismSettings()}
+                            >
+                              {t("settings.prismReset")}
+                            </button>
+                          ) : (
+                            <span />
+                          )}
+                          {onOpenAppearanceSettings ? (
+                            <button
+                              type="button"
+                              className="cy-tb-prism-link is-accent"
+                              onClick={() => {
+                                setOpenPopover(null);
+                                onOpenAppearanceSettings();
+                              }}
+                            >
+                              {t("settings.prismCustomizeMore")}
+                            </button>
+                          ) : null}
+                        </div>
+                      </div>
+                    );
+                  })()}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {!isMac && <span className="cy-tb-divider" aria-hidden="true" />}
+
+        {!isMac && <div className="cy-tb-win-controls">
+          <button
+            type="button"
+            className="cy-tb-win-btn"
+            onClick={() => onWindowAction("minimize")}
+            title={t("app.windowMinimize")}
+            aria-label={t("app.windowMinimize")}
+          >
+            <IconWinMin size={12} />
+          </button>
+          <button
+            type="button"
+            className="cy-tb-win-btn"
+            onClick={() => onWindowAction("maximize")}
+            title={windowState.maximized ? t("app.windowRestore") : t("app.windowMaximize")}
+            aria-label={windowState.maximized ? t("app.windowRestore") : t("app.windowMaximize")}
+          >
+            {windowState.maximized ? <IconWinRestore size={12} /> : <IconWinMax size={12} />}
+          </button>
+          <button
+            type="button"
+            className="cy-tb-win-btn cy-tb-win-close"
+            onClick={() => onWindowAction("close")}
+            title={t("app.windowClose")}
+            aria-label={t("app.windowClose")}
+          >
+            <IconX size={13} />
+          </button>
+        </div>}
+      </div>
+    </header>
+  );
+}

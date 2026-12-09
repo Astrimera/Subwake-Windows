@@ -1,0 +1,159 @@
+use crate::engine::Service;
+use crate::error::Result;
+use crate::qq_bridge::config::{self, QqBridgeConfig};
+use crate::store::Store;
+use crate::types::{id, now};
+use serde_json::{Value, json};
+
+pub(super) async fn ingest(service: &Service, frame: Value) -> Result<()> {
+    let cfg = config::load_config(&service.store).await?;
+    let self_uin = frame["self_uin"].as_str().unwrap_or("");
+    if let Some(event) = normalize(&service.store, &cfg, self_uin, &frame["record"]).await? {
+        super::super::runtime::ingest_onebot_event(service, &cfg, event).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn normalize(
+    store: &Store,
+    cfg: &QqBridgeConfig,
+    self_uin: &str,
+    record: &Value,
+) -> Result<Option<Value>> {
+    if !cfg.enabled
+        || record["chatType"].as_i64() != Some(1)
+        || (!cfg.qq_account.is_empty() && cfg.qq_account != self_uin)
+    {
+        return Ok(None);
+    }
+    let sender = string_id(&record["senderUin"]);
+    if sender.is_empty() || sender == self_uin || !cfg.allowed_users.contains(&sender) {
+        return Ok(None);
+    }
+    let msg_id = string_id(&record["msgId"]);
+    if msg_id.is_empty() {
+        return Ok(None);
+    }
+    let mut segments = Vec::new();
+    if let Some(elements) = record["elements"].as_array() {
+        for element in elements.iter().take(128) {
+            if element["replyElement"].is_object() {
+                let reply = string_id(&element["replyElement"]["replayMsgId"]);
+                if !reply.is_empty() && reply != "0" {
+                    segments.push(json!({"type":"reply","data":{"id":reply}}));
+                }
+            }
+            if let Some(content) = element["textElement"]["content"].as_str() {
+                segments.push(json!({"type":"text","data":{"text":content}}));
+            } else {
+                let (kind, file) = if element["fileElement"].is_object() {
+                    ("file", &element["fileElement"])
+                } else if element["picElement"].is_object() {
+                    ("image", &element["picElement"])
+                } else {
+                    continue;
+                };
+                if element["elementType"].as_i64() == Some(30) {
+                    continue;
+                }
+                let element_id = string_id(&element["elementId"]);
+                let peer_uid = record["peerUid"].as_str().unwrap_or("");
+                if element_id.is_empty() || !peer_uid.starts_with("u_") {
+                    continue;
+                }
+                let key = format!("native:{}", id());
+                let name = file["fileName"].as_str().unwrap_or(if kind == "image" {
+                    "qq-image.png"
+                } else {
+                    "qq-file.bin"
+                });
+                let bytes = string_id(&file["fileSize"]).parse::<u64>().unwrap_or(0);
+                let reference = json!({"user_id":sender,"self_uin":self_uin,"msg_id":msg_id,"element_id":element_id,"peer_uid":peer_uid,"name":name,"bytes":bytes,"online":element["elementType"].as_i64() == Some(23)});
+                config::state_set(
+                    store,
+                    &format!("native_media:{key}"),
+                    &reference.to_string(),
+                )
+                .await?;
+                segments.push(json!({"type":kind,"data":{"file":key,"file_id":key,"name":name,"file_name":name,"size":bytes}}));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "post_type":"message","message_type":"private","sub_type":"friend","self_id":self_uin,
+        "user_id":sender,"message_id":msg_id,"time":string_id(&record["msgTime"]).parse::<i64>().unwrap_or_else(|_| now() / 1000),
+        "message":segments,"sender":{"user_id":sender,"nickname":record["sendNickName"]},
+    })))
+}
+fn string_id(value: &Value) -> String {
+    value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.as_u64().map(|v| v.to_string()))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn whitelist_and_account_checks_precede_attachment_registration() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::open(directory.path().to_owned()).await.unwrap();
+        let config = QqBridgeConfig {
+            enabled: true,
+            qq_account: "123456789".into(),
+            allowed_users: vec!["987654321".into()],
+            ..Default::default()
+        };
+        let mut record = json!({"chatType":1,"senderUin":"111112222","msgId":"1234567890123456789",
+            "peerUid":"u_test_peer","elements":[{"elementId":"42","fileElement":{"fileName":"../test.txt","fileSize":"65536"}}]});
+        assert!(
+            normalize(&store, &config, "123456789", &record)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        record["senderUin"] = "987654321".into();
+        assert!(
+            normalize(&store, &config, "123456788", &record)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM qq_bridge_state WHERE key LIKE 'native_media:%'",
+        )
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 0);
+        let event = normalize(&store, &config, "123456789", &record)
+            .await
+            .unwrap()
+            .unwrap();
+        let file_id = event["message"][0]["data"]["file_id"].as_str().unwrap();
+        assert!(file_id.starts_with("native:"));
+        assert!(!file_id.contains("test.txt"));
+        let reference = config::state_get(&store, &format!("native_media:{file_id}"))
+            .await
+            .unwrap()
+            .unwrap();
+        let reference: Value = serde_json::from_str(&reference).unwrap();
+        assert_eq!(reference["bytes"], 65536);
+        assert_eq!(reference["user_id"], "987654321");
+        record["elements"] = json!([
+            {"replyElement":{"replayMsgId":"1234567890123456777"}},
+            {"textElement":{"content":"批准"}}
+        ]);
+        let reply = normalize(&store, &config, "123456789", &record)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["message"][0]["data"]["id"], "1234567890123456777");
+        assert_eq!(reply["message"][1]["data"]["text"], "批准");
+    }
+}

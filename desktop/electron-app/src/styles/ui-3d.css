@@ -1,0 +1,283 @@
+.cy-spatial-viewport {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* ============================================================================
+   Accent Color & 3D Mode Controls (TitleBar Quick Controls & Settings UI)
+   ============================================================================ */
+
+.cy-tb-3d-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 640;
+  letter-spacing: 0.02em;
+  -webkit-app-region: no-drag;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    box-shadow var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+.cy-tb-3d-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cy-tb-3d-btn:active {
+  transform: scale(0.94);
+}
+
+.cy-tb-3d-btn.is-active {
+  background: rgba(var(--accent-rgb), 0.18);
+  border-color: rgba(var(--accent-rgb), 0.42);
+  color: var(--accent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 -1.5px 0 rgba(0, 0, 0, 0.22),
+    0 2px 10px -2px rgba(var(--accent-rgb), 0.44);
+}
+
+[data-theme="light"] .cy-tb-3d-btn.is-active {
+  background: linear-gradient(180deg, #ffffff 0%, rgba(var(--accent-rgb), 0.1) 100%);
+  border-color: rgba(var(--accent-rgb), 0.36);
+  color: var(--accent);
+  box-shadow:
+    inset 0 1px 0 #ffffff,
+    inset 0 -1.5px 0 rgba(var(--accent-rgb), 0.2),
+    0 2px 8px -2px rgba(var(--accent-rgb), 0.26);
+}
+
+.cy-tb-3d-btn svg {
+  transition: transform 320ms var(--ease-spring);
+}
+
+.cy-tb-3d-btn.is-active svg {
+  transform: rotate(12deg) scale(1.06);
+}
+
+.cy-tb-popover-theme {
+  min-width: 224px;
+}
+
+.cy-tb-appearance-sec {
+  margin-top: 6px;
+  padding: 8px 8px 4px;
+  border-top: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cy-tb-appearance-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--fg-muted);
+}
+
+.cy-tb-accent-swatches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cy-accent-dot {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
+  padding: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform var(--dur-fast) var(--ease-spring),
+    box-shadow var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth);
+}
+
+[data-theme="light"] .cy-accent-dot {
+  border-color: rgba(15, 23, 42, 0.14);
+}
+
+.cy-accent-dot:hover {
+  transform: scale(1.14);
+}
+
+.cy-accent-dot.is-active {
+  transform: scale(1.12);
+  border-color: #ffffff;
+  box-shadow:
+    0 0 0 2px var(--bg-elevated),
+    0 0 0 3.8px var(--accent);
+}
+
+[data-theme="light"] .cy-accent-dot.is-active {
+  border-color: #ffffff;
+  box-shadow:
+    0 0 0 2px #ffffff,
+    0 0 0 3.8px var(--accent);
+}
+
+.cy-accent-dot-custom {
+  overflow: hidden;
+  background: conic-gradient(
+    from 0deg,
+    #ef4444,
+    #f59e0b,
+    #10b981,
+    #06b6d4,
+    #3b82f6,
+    #8b5cf6,
+    #ec4899,
+    #ef4444
+  );
+}
+
+.cy-accent-dot-custom::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--bg-elevated);
+  border: 1.5px solid rgba(255, 255, 255, 0.85);
+  pointer-events: none;
+}
+
+.cy-accent-color-input {
+  position: absolute;
+  inset: -4px;
+  width: calc(100% + 8px);
+  height: calc(100% + 8px);
+  opacity: 0;
+  cursor: pointer;
+}
+
+.cy-tb-3d-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 0;
+}
+
+.cy-tb-3d-row-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 520;
+  color: var(--fg-primary);
+}
+
+.cy-tb-3d-row-label svg {
+  color: var(--accent);
+}
+
+/* Settings Page: Accent Color & 3D Mode Rows */
+.cy-settings-accent-row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 11px;
+}
+
+.cy-settings-accent-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  width: 100%;
+}
+
+.cy-settings-accent-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cy-settings-accent-swatches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.cy-settings-accent-swatches .cy-accent-dot {
+  width: 24px;
+  height: 24px;
+}
+
+.cy-settings-accent-hex-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cy-settings-accent-preview-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--bg-user-bubble);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+
+.cy-settings-3d-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cy-settings-3d-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 600;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fg-muted);
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    box-shadow var(--dur-fast) var(--ease-smooth);
+}
+
+[data-theme="light"] .cy-settings-3d-badge {
+  background: rgba(15, 23, 42, 0.055);
+}
+
+.cy-settings-3d-badge.is-on {
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent);
+  box-shadow: 0 2px 10px -3px rgba(var(--accent-rgb), 0.4);
+}
