@@ -3,7 +3,8 @@ import { useI18n } from "../../i18n";
 import { desktopBridge, makeRequestId } from "../../lib/ipc";
 import {
   initialWorkTrigger, planWithLocalTime, workApi,
-  type AgentCredential, type CredentialKind, type MemoryDraft, type MemoryKind, type Responsibility,
+  type AgentCredential, type CredentialKind, type DreamSettings, type MemoryDraft,
+  type MemoryHealthCounts, type MemoryKind, type PersonalEpisode, type Responsibility,
   type ResponsibilityView, type WorkMemory, type WorkPlan, type WorkProposal, type WorkRun,
   type WorkSkillDraft, type WorkTrigger,
 } from "../../lib/responsibilities";
@@ -81,6 +82,32 @@ const en = {
   unresolvedKey: "Unresolved key", missingRecord: "Unavailable credential",
   chooseMatchingCredential: "Choose a specific stored credential for this key",
   extraCredKeysPlaceholder: "Optional extra keys, e.g. canvas-school, github-bot",
+  dreamTitle: "Sleep-time dreaming",
+  dreamSubtitle: "Automatically distills idle conversations into episodic topic digests and durable user preferences.",
+  dreamEnabled: "Auto-dream when idle",
+  dreamIdleLabel: "Idle threshold",
+  dreamIdleMinutes: "min",
+  dreamNow: "Dream now",
+  reconcileNow: "Reconcile & merge",
+  dreamRunning: "Running…",
+  dreamStatusOn: "Enabled",
+  dreamStatusOff: "Paused",
+  dreamWatermark: "Watermark",
+  dreamPending: "Unprocessed turns",
+  dreamLastRun: "Last run",
+  dreamNever: "Never",
+  coreMemoriesTitle: "Core preferences & notes",
+  episodesTitle: "Episodic memories",
+  episodeAll: "All",
+  episodeActive: "Active",
+  episodeResolved: "Resolved",
+  episodeSearchPlaceholder: "Filter topics, entities, or summaries…",
+  episodeEmpty: "No episodic memories yet.",
+  episodeMarkResolved: "Mark resolved",
+  episodeReopen: "Reopen",
+  episodeDelete: "Delete",
+  confirmDeleteEpisode: "Delete this episodic memory?",
+  episodeMessages: "Msgs",
 };
 type Copy = typeof en;
 const zh: Copy = {
@@ -144,6 +171,32 @@ const zh: Copy = {
   unresolvedKey: "尚未匹配的键名", missingRecord: "凭据不可用",
   chooseMatchingCredential: "请为这个键名选择一条已存凭据",
   extraCredKeysPlaceholder: "额外键名，如 canvas-school, github-bot",
+  dreamTitle: "睡眠做梦整合 (Sleep-Time Dreaming)",
+  dreamSubtitle: "在主控会话空闲时自动将近期对话提炼为情节记忆与长期偏好，并支持一键整理碎片与去重。",
+  dreamEnabled: "空闲时自动做梦",
+  dreamIdleLabel: "空闲阈值",
+  dreamIdleMinutes: "分钟",
+  dreamNow: "立即做梦",
+  reconcileNow: "整理合并",
+  dreamRunning: "整理中…",
+  dreamStatusOn: "已启用",
+  dreamStatusOff: "已暂停",
+  dreamWatermark: "已整理至",
+  dreamPending: "待整理消息",
+  dreamLastRun: "上次运行",
+  dreamNever: "尚未运行",
+  coreMemoriesTitle: "核心偏好与规则",
+  episodesTitle: "情节记忆",
+  episodeAll: "全部",
+  episodeActive: "进行中",
+  episodeResolved: "已完结",
+  episodeSearchPlaceholder: "搜索主题、实体或摘要…",
+  episodeEmpty: "暂无情节记忆。",
+  episodeMarkResolved: "标为已完结",
+  episodeReopen: "重新激活",
+  episodeDelete: "删除",
+  confirmDeleteEpisode: "确定删除这条情节记忆？",
+  episodeMessages: "消息",
 };
 
 interface CredentialFormDraft {
@@ -361,6 +414,11 @@ export function WorkPanel({
             : `${displayName} records the current commit on the first check. A new branch head starts a run.`,
         };
   const [memories, setMemories] = useState<WorkMemory[]>([]);
+  const [episodes, setEpisodes] = useState<PersonalEpisode[]>([]);
+  const [dreamSettings, setDreamSettings] = useState<DreamSettings | null>(null);
+  const [memoryHealth, setMemoryHealth] = useState<MemoryHealthCounts | null>(null);
+  const [episodeFilter, setEpisodeFilter] = useState<"all" | "active" | "resolved">("all");
+  const [episodeQuery, setEpisodeQuery] = useState("");
   const [credentials, setCredentials] = useState<AgentCredential[]>([]);
   const [notices, setNotices] = useState<V1AgentNotice[]>([]);
   const [imChannels, setImChannels] = useState<V1ImChannelSummary[]>([]);
@@ -393,18 +451,32 @@ export function WorkPanel({
   const credentialCaption = (entry: AgentCredential) =>
     `${entry.cred_key} · ${entry.project_id ? projects.find((p) => p.id === entry.project_id)?.title || entry.project_id : copy.allProjects}`;
   const memoryChatId = memoryChat?.id;
+  const showPersonalDreaming = !memoryChatId || memoryChatId === "top";
 
   const refreshMemory = useCallback(async () => {
     const seq = ++requestSeq.current;
     try {
-      const memory = await workApi.memories(memoryChatId);
-      if (seq === requestSeq.current) setMemories(memory.items);
+      if (showPersonalDreaming) {
+        const [memoryRes, episodesRes] = await Promise.all([
+          workApi.memories(memoryChatId),
+          workApi.episodes("top", 100),
+        ]);
+        if (seq === requestSeq.current) {
+          setMemories(memoryRes.items);
+          setEpisodes(episodesRes.episodes || []);
+          setDreamSettings(episodesRes.dream_settings || null);
+          setMemoryHealth(episodesRes.health || null);
+        }
+      } else {
+        const memory = await workApi.memories(memoryChatId);
+        if (seq === requestSeq.current) setMemories(memory.items);
+      }
     } catch (failure) {
       if (seq === requestSeq.current) setError(displayError(failure));
     } finally {
       if (seq === requestSeq.current) setMemoryLoading(false);
     }
-  }, [memoryChatId]);
+  }, [memoryChatId, showPersonalDreaming]);
 
   const refreshCredentials = useCallback(async () => {
     const seq = ++credRequestSeq.current;
@@ -1401,53 +1473,260 @@ export function WorkPanel({
               </section>
             ))}
           </div>
-        ) : tab === "memory" ? <div className="cy-work-memory-list">
-          {memories.length === 0 && <p className="cy-work-empty">{copy.empty}</p>}
-          {memories.map((memory) => {
-            const scopeTone = memory.responsibility_id
-              ? "responsibility"
-              : memory.scope_chat_id
-                ? "chat"
-                : memory.project_id
-                  ? "project"
-                  : "global";
-            const scopeLabel = memory.responsibility_id
-              ? items.find((item) => item.id === memory.responsibility_id)?.plan.title
-              : memory.scope_chat_id
-                ? chats.find((chat) => chat.id === memory.scope_chat_id)?.title || copy.thisChat
-                : projectTitle(memory.project_id);
-            const isExpired = Boolean(memory.expires_at && memory.expires_at <= Date.now());
-            return <article key={memory.id} className="cy-work-card is-memory">
+        ) : tab === "memory" ? <div className="cy-work-memory-sections">
+          {showPersonalDreaming && dreamSettings && (
+            <section className="cy-work-card cy-dream-card" aria-label={copy.dreamTitle}>
               <header className="cy-work-memory-head">
-                <h3 className="cy-work-memory-kind" data-kind={memory.kind}>{copy[memory.kind]}</h3>
-                {scopeLabel && (
-                  <span className="cy-work-scope-pill" data-scope={scopeTone} title={scopeLabel}>
-                    {scopeLabel}
+                <div className="cy-dream-title-wrap">
+                  <h3>{copy.dreamTitle}</h3>
+                  <span className={`cy-work-mini-badge ${dreamSettings.enabled ? "is-accent" : ""}`}>
+                    {dreamSettings.enabled ? copy.dreamStatusOn : copy.dreamStatusOff}
                   </span>
-                )}
+                </div>
+                <div className="cy-dream-stats cy-work-muted">
+                  <span>{copy.dreamWatermark} #{dreamSettings.last_processed_seq}</span>
+                  {memoryHealth && (
+                    <span>{copy.dreamPending} {memoryHealth.unprocessed_top_messages}</span>
+                  )}
+                  <span>
+                    {copy.dreamLastRun} {dreamSettings.last_run_at > 0 ? clock.format(dreamSettings.last_run_at) : copy.dreamNever}
+                  </span>
+                </div>
               </header>
-              <p className="cy-work-result">{memory.text}</p>
-              <p className="cy-work-muted cy-work-memory-meta">
-                <span>{copy.source} · {memory.source === "Responsibility follow-up" && chinese ? "事项补充要求" : memory.source}</span>
-                {memory.expires_at && (
-                  <span className={isExpired ? "cy-work-expiry-pill is-expired" : "cy-work-expiry-pill"}>
-                    {isExpired ? copy.expired : copy.expires} {clock.format(memory.expires_at)}
-                  </span>
-                )}
-              </p>
-              <div className="cy-work-actions">
-                {memory.source_chat_id && <button type="button" className="cy-btn cy-btn-sm"
-                  onClick={() => onOpenChat(memory.source_chat_id!)}>{copy.sourceConversation}</button>}
-                <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
-                  const { id, created_at: _created, updated_at: _updated, agent_key: _key, ...draft } = memory;
-                  setEditor({ type: "memory", id, key: makeRequestId(), draft });
-                }}>{copy.edit}</button>
-                <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
-                  if (window.confirm(copy.confirmForget)) void perform(async () => { await workApi.forget(memory.id); });
-                }}>{copy.removeMemory}</button>
+              <p className="cy-work-muted cy-dream-desc">{copy.dreamSubtitle}</p>
+              <div className="cy-dream-controls">
+                <label className="cy-dream-toggle">
+                  <input
+                    type="checkbox"
+                    checked={dreamSettings.enabled}
+                    disabled={busy}
+                    onChange={(e) => {
+                      const nextEnabled = e.target.checked;
+                      void perform(async () => {
+                        const updated = await workApi.updateDreamSettings({ enabled: nextEnabled });
+                        setDreamSettings(updated);
+                      }, copy.saved);
+                    }}
+                  />
+                  <span>{copy.dreamEnabled}</span>
+                </label>
+                <label className="cy-dream-idle">
+                  <span>{copy.dreamIdleLabel}</span>
+                  <CustomSelect
+                    value={String(dreamSettings.idle_minutes)}
+                    disabled={busy}
+                    ariaLabel={copy.dreamIdleLabel}
+                    options={[5, 10, 15, 30, 60].map((m) => ({
+                      value: String(m),
+                      label: `${m} ${copy.dreamIdleMinutes}`,
+                    })).concat(
+                      [5, 10, 15, 30, 60].includes(dreamSettings.idle_minutes)
+                        ? []
+                        : [{ value: String(dreamSettings.idle_minutes), label: `${dreamSettings.idle_minutes} ${copy.dreamIdleMinutes}` }]
+                    )}
+                    onChange={(val) => {
+                      const mins = Number(val);
+                      if (!Number.isFinite(mins) || mins < 1) return;
+                      void perform(async () => {
+                        const updated = await workApi.updateDreamSettings({ idle_minutes: mins });
+                        setDreamSettings(updated);
+                      }, copy.saved);
+                    }}
+                  />
+                </label>
+                <div className="cy-dream-actions">
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-sm"
+                    disabled={busy}
+                    onClick={() => void perform(async () => {
+                      const res = await workApi.consolidateMemory();
+                      setFeedback(
+                        res.ran
+                          ? (chinese
+                              ? `做梦完成：更新 ${res.episodes_saved} 条情节、完结 ${res.episodes_resolved} 条、偏好 ${res.preferences_saved} 条（已处理至 #${res.processed_through_seq}）。`
+                              : `Dream completed: ${res.episodes_saved} episodes updated, ${res.episodes_resolved} resolved, ${res.preferences_saved} preferences saved (through #${res.processed_through_seq}).`)
+                          : (chinese
+                              ? `暂未执行做梦：${res.reason}`
+                              : `Dream skipped: ${res.reason}`)
+                      );
+                    })}
+                  >
+                    {busy ? copy.dreamRunning : copy.dreamNow}
+                  </button>
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-sm cy-btn-primary"
+                    disabled={busy}
+                    onClick={() => void perform(async () => {
+                      const res = await workApi.reconcileMemory();
+                      setFeedback(
+                        chinese
+                          ? `整理合并完成：合并 ${res.episodes_merged} 条碎片情节、完结 ${res.episodes_resolved} 条、去重 ${res.preferences_deduped} 条偏好、清理 ${res.fts_orphans_pruned} 条孤儿索引。`
+                          : `Reconciled: merged ${res.episodes_merged} fragmented episodes, resolved ${res.episodes_resolved}, deduped ${res.preferences_deduped} preferences, pruned ${res.fts_orphans_pruned} FTS orphans.`
+                      );
+                    })}
+                  >
+                    {busy ? copy.dreamRunning : copy.reconcileNow}
+                  </button>
+                </div>
               </div>
-            </article>;
-          })}
+            </section>
+          )}
+
+          <section className="cy-work-group" aria-label={copy.coreMemoriesTitle}>
+            {showPersonalDreaming && <h2>{copy.coreMemoriesTitle} ({memories.length})</h2>}
+            <div className="cy-work-memory-list">
+              {memories.length === 0 && <p className="cy-work-empty">{copy.empty}</p>}
+              {memories.map((memory) => {
+                const scopeTone = memory.responsibility_id
+                  ? "responsibility"
+                  : memory.scope_chat_id
+                    ? "chat"
+                    : memory.project_id
+                      ? "project"
+                      : "global";
+                const scopeLabel = memory.responsibility_id
+                  ? items.find((item) => item.id === memory.responsibility_id)?.plan.title
+                  : memory.scope_chat_id
+                    ? chats.find((chat) => chat.id === memory.scope_chat_id)?.title || copy.thisChat
+                    : projectTitle(memory.project_id);
+                const isExpired = Boolean(memory.expires_at && memory.expires_at <= Date.now());
+                return <article key={memory.id} className="cy-work-card is-memory">
+                  <header className="cy-work-memory-head">
+                    <h3 className="cy-work-memory-kind" data-kind={memory.kind}>{copy[memory.kind]}</h3>
+                    {scopeLabel && (
+                      <span className="cy-work-scope-pill" data-scope={scopeTone} title={scopeLabel}>
+                        {scopeLabel}
+                      </span>
+                    )}
+                  </header>
+                  <p className="cy-work-result">{memory.text}</p>
+                  <p className="cy-work-muted cy-work-memory-meta">
+                    <span>{copy.source} · {memory.source === "Responsibility follow-up" && chinese ? "事项补充要求" : memory.source}</span>
+                    {memory.expires_at && (
+                      <span className={isExpired ? "cy-work-expiry-pill is-expired" : "cy-work-expiry-pill"}>
+                        {isExpired ? copy.expired : copy.expires} {clock.format(memory.expires_at)}
+                      </span>
+                    )}
+                  </p>
+                  <div className="cy-work-actions">
+                    {memory.source_chat_id && <button type="button" className="cy-btn cy-btn-sm"
+                      onClick={() => onOpenChat(memory.source_chat_id!)}>{copy.sourceConversation}</button>}
+                    <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
+                      const { id, created_at: _created, updated_at: _updated, agent_key: _key, ...draft } = memory;
+                      setEditor({ type: "memory", id, key: makeRequestId(), draft });
+                    }}>{copy.edit}</button>
+                    <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
+                      if (window.confirm(copy.confirmForget)) void perform(async () => { await workApi.forget(memory.id); });
+                    }}>{copy.removeMemory}</button>
+                  </div>
+                </article>;
+              })}
+            </div>
+          </section>
+
+          {showPersonalDreaming && (() => {
+            const activeCount = episodes.filter((ep) => ep.status === "active").length;
+            const resolvedCount = episodes.length - activeCount;
+            const needle = episodeQuery.trim().toLowerCase();
+            const filteredEpisodes = episodes.filter((ep) => {
+              if (episodeFilter !== "all" && ep.status !== episodeFilter) return false;
+              if (!needle) return true;
+              return (
+                ep.topic.toLowerCase().includes(needle) ||
+                ep.summary.toLowerCase().includes(needle) ||
+                ep.entities.some((ent) => ent.toLowerCase().includes(needle))
+              );
+            });
+            return (
+              <section className="cy-work-group" aria-label={copy.episodesTitle}>
+                <div className="cy-episode-toolbar">
+                  <h2>
+                    {copy.episodesTitle} ({episodes.length} · {copy.episodeActive} {activeCount} / {copy.episodeResolved} {resolvedCount})
+                  </h2>
+                  <div className="cy-episode-controls">
+                    <div className="cy-episode-filters" role="group" aria-label={copy.episodesTitle}>
+                      {(["all", "active", "resolved"] as const).map((statusKey) => (
+                        <button
+                          key={statusKey}
+                          type="button"
+                          className={`cy-btn cy-btn-sm ${episodeFilter === statusKey ? "is-active" : ""}`}
+                          onClick={() => setEpisodeFilter(statusKey)}
+                        >
+                          {statusKey === "all"
+                            ? copy.episodeAll
+                            : statusKey === "active"
+                              ? copy.episodeActive
+                              : copy.episodeResolved}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="search"
+                      className="cy-episode-search"
+                      placeholder={copy.episodeSearchPlaceholder}
+                      value={episodeQuery}
+                      onChange={(e) => setEpisodeQuery(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div className="cy-work-memory-list">
+                  {filteredEpisodes.length === 0 && <p className="cy-work-empty">{copy.episodeEmpty}</p>}
+                  {filteredEpisodes.map((ep) => (
+                    <article key={ep.id} className={`cy-work-card is-episode is-${ep.status}`}>
+                      <header className="cy-work-memory-head">
+                        <h3 className="cy-episode-topic">{ep.topic}</h3>
+                        <span className={`cy-work-mini-badge ${ep.status === "active" ? "is-accent" : ""}`}>
+                          {ep.status === "active" ? copy.episodeActive : copy.episodeResolved}
+                        </span>
+                      </header>
+                      {ep.entities.length > 0 && (
+                        <div className="cy-episode-entities">
+                          {ep.entities.map((ent) => (
+                            <span key={ent} className="cy-episode-entity">{ent}</span>
+                          ))}
+                        </div>
+                      )}
+                      <p className="cy-work-result">{ep.summary}</p>
+                      <p className="cy-work-muted cy-work-memory-meta">
+                        <span className="cy-mono">{copy.episodeMessages} #{ep.seq_start}..#{ep.seq_end}</span>
+                        <span>{clock.format(ep.updated_at)}</span>
+                      </p>
+                      <div className="cy-work-actions">
+                        <button
+                          type="button"
+                          className="cy-btn cy-btn-sm"
+                          disabled={busy}
+                          onClick={() => void perform(async () => {
+                            await workApi.updateEpisode(ep.id, {
+                              status: ep.status === "active" ? "resolved" : "active",
+                            });
+                          }, copy.saved)}
+                        >
+                          {ep.status === "active" ? copy.episodeMarkResolved : copy.episodeReopen}
+                        </button>
+                        <button
+                          type="button"
+                          className="cy-btn cy-btn-sm cy-work-btn-danger"
+                          disabled={busy}
+                          onClick={() => {
+                            if (window.confirm(copy.confirmDeleteEpisode)) {
+                              void perform(async () => {
+                                await workApi.deleteEpisode(ep.id);
+                              });
+                            }
+                          }}
+                        >
+                          {copy.episodeDelete}
+                        </button>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              </section>
+            );
+          })()}
         </div> : <div className="cy-work-memory-list">
           {credentials.length === 0 && <p className="cy-work-empty">{copy.empty}</p>}
           {credentials.map((cred) => {

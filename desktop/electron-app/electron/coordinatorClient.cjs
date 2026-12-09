@@ -133,8 +133,10 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/work-memories$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/work-memories\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
   { pattern: /^\/memory\/episodes$/, methods: new Set(["GET"]) },
+  { pattern: /^\/memory\/episodes\/[^/]+$/, methods: new Set(["PATCH", "DELETE"]) },
   { pattern: /^\/memory\/dream-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/memory\/consolidate$/, methods: new Set(["POST"]) },
+  { pattern: /^\/memory\/reconcile$/, methods: new Set(["POST"]) },
   { pattern: /^\/credentials$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/credentials\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
   { pattern: /^\/summary-settings$/, methods: new Set(["GET", "PUT"]) },
@@ -971,9 +973,20 @@ async function v1Request(method, routePath, payload, options = {}) {
 
   const endpoint = await resolveV1Endpoint(options);
   const fullPath = endpoint.basePath + parsed.pathname + parsed.search;
+  const routeDefaultTimeout =
+    pathname === "/memory/reconcile"
+      ? 150000
+      : pathname === "/memory/consolidate"
+        ? 120000
+        : undefined;
+  const effectiveOptions =
+    routeDefaultTimeout &&
+    !(typeof options?.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0)
+      ? { ...options, timeout: routeDefaultTimeout }
+      : options;
 
   try {
-    return await sendV1HttpJson(endpoint, normalizedMethod, fullPath, body, options);
+    return await sendV1HttpJson(endpoint, normalizedMethod, fullPath, body, effectiveOptions);
   } catch (err) {
     const canRefresh =
       !options?.endpoint &&
@@ -1013,7 +1026,7 @@ async function v1Request(method, routePath, payload, options = {}) {
           normalizedMethod,
           retryPath,
           body,
-          options
+          effectiveOptions
         );
       }
     }

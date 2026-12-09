@@ -405,3 +405,255 @@ async fn p2_personal_pipeline_cjk_hybrid_recall_and_sleep_time_dreaming() -> Res
     backend.stop().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn p3_dream_strict_json_watermark_in_place_update_reconcile_and_episode_crud() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let seen_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let bodies_c = seen_bodies.clone();
+    let dream_call = Arc::new(AtomicUsize::new(0));
+    let dream_c = dream_call.clone();
+    let captured_ep_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let ep_id_c = captured_ep_id.clone();
+
+    let server = Server::start(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let bodies_c = bodies_c.clone();
+            let dream_c = dream_c.clone();
+            let ep_id_c = ep_id_c.clone();
+            async move {
+                bodies_c.lock().unwrap().push(body.clone());
+                let instr = body["instructions"].as_str().unwrap_or("");
+                if instr.contains("sleep-time memory consolidator") {
+                    let input_text = body["input"].to_string();
+                    match dream_c.fetch_add(1, Ordering::SeqCst) {
+                        // Dream attempt 0: malformed non-JSON must NOT advance watermark!
+                        0 => return responses_sse(Answer::Text("Sorry, I cannot return JSON right now.")),
+                        // Dream attempt 1: valid JSON creates 1 active episode + 1 model preference.
+                        1 => {
+                            return responses_sse(Answer::Text(
+                                r#"{
+                                  "episodes": [
+                                    {
+                                      "topic": "GIS Assignment 3 地图制作",
+                                      "entities": ["GIS", "QGIS", "Assignment 3"],
+                                      "summary": "正在用 QGIS 制作 5 张世界投影地图。",
+                                      "status": "active"
+                                    }
+                                  ],
+                                  "preferences": [
+                                    {
+                                      "key": "preferred-model",
+                                      "text": "用户明确要求继续使用GPT-6.1-Sol。"
+                                    }
+                                  ]
+                                }"#,
+                            ));
+                        }
+                        // Dream attempt 2: receives existing episode_id & preferences, updates in-place + adds 2 fragments for reconcile.
+                        _ => {
+                            let existing_id = ep_id_c.lock().unwrap().clone().unwrap_or_default();
+                            assert!(
+                                input_text.contains(&existing_id),
+                                "dream prompt must include existing active episode id {existing_id}: {input_text}"
+                            );
+                            assert!(
+                                input_text.contains("pref-preferred-model"),
+                                "dream prompt must include existing global preference key: {input_text}"
+                            );
+                            let json_reply = json!({
+                                "episodes": [
+                                    {
+                                        "episode_id": existing_id,
+                                        "topic": "GIS Assignment 3 地图作业",
+                                        "entities": ["GIS", "QGIS", "Canvas"],
+                                        "summary": "5 张地图和反思报告已全部导出并提交到 Canvas。",
+                                        "status": "resolved"
+                                    },
+                                    {
+                                        "topic": "zzz-rev 3.4 协议分析",
+                                        "entities": ["zzz-rev", "3.4"],
+                                        "summary": "正在分析 3.4 登录包格式。",
+                                        "status": "active"
+                                    },
+                                    {
+                                        "topic": "zzz-rev 3.4 登录调试",
+                                        "entities": ["zzz-rev", "3.4", "Login"],
+                                        "summary": "已完成 3.4 登录握手验证，进入地图回放阶段。",
+                                        "status": "active"
+                                    }
+                                ],
+                                "resolve_ids": [],
+                                "preferences": [
+                                    {
+                                        "key": "project-model",
+                                        "text": "希望项目执行助手使用 GPT-6.1-Sol。"
+                                    }
+                                ]
+                            });
+                            let leaked: &'static str =
+                                Box::leak(json_reply.to_string().into_boxed_str());
+                            return responses_sse(Answer::Text(leaked));
+                        }
+                    }
+                }
+                if instr.contains("memory hygiene reconciler") {
+                    let input_text = body["input"].to_string();
+                    // Extract the two zzz-rev episode ids from the listing.
+                    let mut zzz_ids: Vec<String> = Vec::new();
+                    for line in input_text.split("\\n") {
+                        if line.contains("zzz-rev")
+                            && let Some(rest) = line.split("- id=").nth(1)
+                            && let Some(ep_id) = rest.split(" | ").next()
+                        {
+                            zzz_ids.push(ep_id.to_owned());
+                        }
+                    }
+                    assert_eq!(zzz_ids.len(), 2, "expected 2 zzz-rev episodes in reconciler input: {input_text}");
+                    let reply = json!({
+                        "merges": [
+                            {
+                                "keep_id": zzz_ids[0],
+                                "drop_ids": [zzz_ids[1]],
+                                "topic": "zzz-rev 3.4 协议与登录适配",
+                                "entities": ["zzz-rev", "3.4", "Login"],
+                                "summary": "已完成 3.4 协议解析与登录握手验证，正进入地图回放阶段。",
+                                "status": "active"
+                            }
+                        ],
+                        "resolve_ids": []
+                    });
+                    let leaked: &'static str = Box::leak(reply.to_string().into_boxed_str());
+                    return responses_sse(Answer::Text(leaked));
+                }
+                responses_sse(Answer::Text("好的，收到。"))
+            }
+        }),
+    ))
+    .await?;
+
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
+    backend.add_model(&server.url, "fixture", "responses").await?;
+    backend
+        .put(
+            "/agent-architecture",
+            json!({"architecture": "codex", "compact_after_tokens": 128000, "retain_recent_tokens": 64000}),
+        )
+        .await?;
+    backend
+        .put("/summary-settings", json!({"automatic": false}))
+        .await?;
+
+    // Turn 1 on top.
+    let run1 = backend
+        .post(
+            "/chats/top/runs",
+            json!({"request_id": "p3-t1", "input": {"text": "我在做 GIS Assignment 3，以后默认用 GPT-6.1-Sol。"}}),
+        )
+        .await?;
+    let _ = backend
+        .poll(&format!("/runs/{}", id(&run1)), |r| r["state"] == "succeeded")
+        .await?;
+
+    // Dream attempt 0 fails with non-JSON -> MUST error AND preserve last_processed_seq == 0!
+    assert!(
+        backend.post("/memory/consolidate", json!({})).await.is_err(),
+        "malformed dream JSON must return error instead of silently succeeding"
+    );
+    let settings_after_fail = backend.get("/memory/dream-settings").await?;
+    assert_eq!(
+        settings_after_fail["last_processed_seq"],
+        json!(0),
+        "watermark must NOT advance after malformed dream JSON: {settings_after_fail}"
+    );
+
+    // Dream attempt 1 retries the same turns and succeeds!
+    let dream1 = backend.post("/memory/consolidate", json!({})).await?;
+    assert_eq!(dream1["ran"], json!(true));
+    assert_eq!(dream1["episodes_saved"], json!(1));
+    assert_eq!(dream1["preferences_saved"], json!(1));
+    let ep_list1 = backend.get("/memory/episodes").await?;
+    let ep1 = &array(&ep_list1["episodes"])[0];
+    let ep1_id = ep1["id"].as_str().unwrap().to_owned();
+    *captured_ep_id.lock().unwrap() = Some(ep1_id.clone());
+
+    // Turn 2 on top.
+    let run2 = backend
+        .post(
+            "/chats/top/runs",
+            json!({"request_id": "p3-t2", "input": {"text": "GIS Assignment 3 已提交，现在继续看 zzz-rev 3.4 登录握手。"}}),
+        )
+        .await?;
+    let _ = backend
+        .poll(&format!("/runs/{}", id(&run2)), |r| r["state"] == "succeeded")
+        .await?;
+
+    // Verify Turn 2's top instructions immediately promoted the newly dreamed preference!
+    {
+        let bodies = seen_bodies.lock().unwrap();
+        let turn2_req = bodies
+            .iter()
+            .rev()
+            .find(|b| !b["instructions"].as_str().unwrap_or("").contains("sleep-time"))
+            .expect("turn 2 request");
+        assert!(
+            turn2_req["instructions"]
+                .as_str()
+                .unwrap_or("")
+                .contains("GPT-6.1-Sol"),
+            "top instructions must promote drifted user_profile preferences across turns"
+        );
+    }
+
+    // Dream attempt 2 updates ep1 in-place to resolved, adds 2 zzz-rev fragments,
+    // and attempts near-duplicate preference (must merge in-place -> still 1 preference!).
+    let dream2 = backend.post("/memory/consolidate", json!({})).await?;
+    assert_eq!(dream2["ran"], json!(true));
+    assert_eq!(dream2["episodes_saved"], json!(3));
+
+    let ep_list2 = backend.get("/memory/episodes").await?;
+    let eps2 = array(&ep_list2["episodes"]);
+    assert_eq!(eps2.len(), 3, "ep1 updated in-place + 2 new zzz-rev fragments: {eps2:?}");
+    let ep1_updated = eps2.iter().find(|e| e["id"] == ep1_id).expect("ep1 still exists");
+    assert_eq!(ep1_updated["status"], json!("resolved"));
+
+    let mems = backend.get("/work-memories").await?;
+    assert_eq!(
+        array(&mems["items"]).len(),
+        1,
+        "near-duplicate global preference must merge in-place instead of duplicating: {mems}"
+    );
+
+    // Reconcile merges the 2 zzz-rev fragments into 1!
+    let rec = backend.post("/memory/reconcile", json!({})).await?;
+    assert_eq!(rec["ran"], json!(true));
+    assert_eq!(rec["used_llm"], json!(true));
+    assert_eq!(rec["episodes_merged"], json!(1));
+    let ep_list3 = backend.get("/memory/episodes").await?;
+    assert_eq!(
+        array(&ep_list3["episodes"]).len(),
+        2,
+        "reconcile must fold 2 zzz-rev fragments into 1: {ep_list3}"
+    );
+
+    // Episode PATCH & DELETE APIs work cleanly and keep 0 FTS orphans.
+    let patched = backend
+        .patch(
+            &format!("/memory/episodes/{ep1_id}"),
+            json!({"status": "active", "topic": "GIS Assignment 3 复查"}),
+        )
+        .await?;
+    assert_eq!(patched["status"], json!("active"));
+    assert_eq!(patched["topic"], json!("GIS Assignment 3 复查"));
+
+    let deleted = backend.delete(&format!("/memory/episodes/{ep1_id}")).await?;
+    assert_eq!(deleted["ok"], json!(true));
+    let ep_list4 = backend.get("/memory/episodes").await?;
+    assert_eq!(array(&ep_list4["episodes"]).len(), 1);
+    assert_eq!(ep_list4["health"]["personal_episodes_fts_orphans"], json!(0));
+    assert_eq!(ep_list4["health"]["work_memories_fts_orphans"], json!(0));
+
+    backend.stop().await?;
+    Ok(())
+}

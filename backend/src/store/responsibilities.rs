@@ -787,13 +787,14 @@ impl Store {
         .execute(&mut *tx)
         .await?;
 
-        // Clean up dependent rows explicitly so foreign keys stay valid cleanly.
+        // Clean up dependent rows explicitly so foreign keys and FTS stay valid cleanly.
         for sql in [
             "DELETE FROM responsibility_run_context WHERE responsibility_id=?",
             "DELETE FROM responsibility_probe_slots WHERE responsibility_id=?",
             "DELETE FROM responsibility_webhook_receipts WHERE responsibility_id=?",
             "DELETE FROM responsibility_followups WHERE responsibility_id=?",
             "DELETE FROM agent_notices WHERE responsibility_id=?",
+            "DELETE FROM work_memories_fts WHERE memory_id IN (SELECT id FROM work_memories WHERE responsibility_id=?)",
             "DELETE FROM work_memories WHERE responsibility_id=?",
             "DELETE FROM responsibility_runs WHERE responsibility_id=?",
         ] {

@@ -142,6 +142,50 @@ impl WorldStateRegistry {
         self.chats.lock().await.remove(chat_id);
         self.turn_recalls.lock().await.remove(chat_id);
     }
+
+    /// Promote `live` into the frozen baseline if any dynamic section drifted from
+    /// the stored baseline. Used at `run.steps == 0` on `top` (where `personal_history`
+    /// drops prior completed runs' `<reference_context_update>` notices) so new or
+    /// deleted preferences/credentials are never lost across turns, while keeping
+    /// multi-step turns and unchanged turns 100% prompt-cache frozen.
+    pub(crate) async fn promote_baseline_if_drifted(
+        &self,
+        chat_id: &str,
+        live: &DynamicSections,
+    ) {
+        let mut guard = self.chats.lock().await;
+        let Some(state) = guard.get_mut(chat_id) else {
+            return;
+        };
+        let drifted = state.baseline.project != live.project
+            || state.baseline.memory != live.memory
+            || state.baseline.credentials != live.credentials
+            || state.baseline.qq_hint != live.qq_hint
+            || state.baseline.collaboration_mode != live.collaboration_mode
+            || state.baseline.active_plan != live.active_plan;
+        if drifted {
+            state.baseline = live.clone();
+            state
+                .last_hashes
+                .insert("project_instructions", digest(live.project.as_bytes()));
+            state
+                .last_hashes
+                .insert("work_memory", digest(live.memory.as_bytes()));
+            state
+                .last_hashes
+                .insert("credentials", digest(live.credentials.as_bytes()));
+            state
+                .last_hashes
+                .insert("qq_hint", digest(live.qq_hint.as_bytes()));
+            state.last_hashes.insert(
+                "collaboration_mode",
+                digest(live.collaboration_mode.as_bytes()),
+            );
+            state
+                .last_hashes
+                .insert("active_plan", digest(live.active_plan.as_bytes()));
+        }
+    }
 }
 
 /// Format changed runtime sections into cache-safe append-only context blocks.

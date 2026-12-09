@@ -335,19 +335,22 @@ impl Service {
             None => chat.id.clone(),
         };
         let active_plan = self.store.active_plan_prompt(&chat.id).await?;
+        let live_sections = super::context::world_state::DynamicSections {
+            project,
+            memory,
+            credentials,
+            qq_hint,
+            collaboration_mode,
+            active_plan,
+        };
+        if chat.kind == "top" && active_resp_id.is_none() && run.steps == 0 {
+            self.world_state
+                .promote_baseline_if_drifted(&world_scope_key, &live_sections)
+                .await;
+        }
         let (frozen, context_deltas) = self
             .world_state
-            .resolve_and_diff(
-                &world_scope_key,
-                super::context::world_state::DynamicSections {
-                    project,
-                    memory,
-                    credentials,
-                    qq_hint,
-                    collaboration_mode,
-                    active_plan,
-                },
-            )
+            .resolve_and_diff(&world_scope_key, live_sections)
             .await;
         if !context_deltas.is_empty() {
             for delta_text in

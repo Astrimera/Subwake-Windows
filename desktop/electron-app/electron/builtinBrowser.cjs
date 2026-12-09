@@ -27,12 +27,18 @@ const http = require("node:http");
 const path = require("node:path");
 const { performance } = require("node:perf_hooks");
 const {
+  createMousePersona,
   buildHumanMousePath,
   buildHumanDragPath,
+  buildHumanDwellTremor,
+  buildPostClickRelaxDrift,
   buildHumanScrollChunks,
+  buildHumanScrollFlicks,
   buildHumanTypingDelays,
   pickHumanPointInRect,
   sampleHumanClickTimings,
+  sampleHumanKeyHoldMs,
+  sampleHumanPauseMs,
   sampleLognormal,
   clamp,
 } = require("./humanTrajectory.cjs");
@@ -47,6 +53,24 @@ const MAX_BATCH_ACTIONS = 30;
 const RUNTIME_FILENAME = "browser-runtime.json";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+
+/**
+ * High-precision deadline wait that avoids Windows 15.6ms `setTimeout` timer-tick
+ * bursting while keeping the Node/Electron event loop responsive. Enforces a
+ * minimum monotonic gap (`minGapMs`) between consecutive dispatched input events.
+ */
+async function preciseWaitUntil(deadlineMs, minGapMs = 0, lastEventAt = 0) {
+  const target = Math.max(deadlineMs, lastEventAt > 0 ? lastEventAt + minGapMs : 0);
+  while (true) {
+    const remaining = target - performance.now();
+    if (remaining <= 0.6) break;
+    if (remaining >= 18) {
+      await sleep(Math.floor(remaining - 14));
+    } else {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  }
+}
 
 function withTimeout(promise, ms, label = "Operation timed out") {
   const limit = Math.max(50, Number(ms) || 10000);
@@ -429,15 +453,17 @@ function buildSnapshotScript(options) {
 }
 
 /**
- * Resolve a target (`ref`, `selector`, or `(x, y)`), auto-scroll into view if needed,
- * and return live viewport coordinates + bounding box.
+ * Inspect a target (`ref` or `selector`) and return live viewport coordinates,
+ * visibility status, and bounding box. By default (`scrollMode: "none"`), does NOT
+ * teleport page scroll so the host can scroll there smoothly via real wheel flicks.
  */
-function buildResolveTargetScript({ ref, selector, offsetX, offsetY }) {
+function buildResolveTargetScript({ ref, selector, offsetX, offsetY, scrollMode = "none" }) {
   return `(() => {
     const ref = ${JSON.stringify(ref || "")};
     const sel = ${JSON.stringify(selector || "")};
     const offsetX = ${typeof offsetX === "number" ? offsetX : "null"};
     const offsetY = ${typeof offsetY === "number" ? offsetY : "null"};
+    const scrollMode = ${JSON.stringify(scrollMode)};
     let el = null;
     let fx = 0, fy = 0;
     if (ref) {
@@ -456,11 +482,23 @@ function buildResolveTargetScript({ ref, selector, offsetX, offsetY }) {
     } else {
       return { ok: false, error: "No ref or selector provided" };
     }
+    const readInView = (r) => {
+      const l = r.left + fx;
+      const t = r.top + fy;
+      const b = r.bottom + fy;
+      const rt = r.right + fx;
+      const padY = Math.min(24, window.innerHeight * 0.05);
+      const padX = Math.min(16, window.innerWidth * 0.04);
+      return t >= padY && l >= padX && b <= window.innerHeight - padY && rt <= window.innerWidth - padX;
+    };
     try {
       const r0 = el.getBoundingClientRect();
-      const inView = r0.top >= 0 && r0.left >= 0 && r0.bottom <= window.innerHeight && r0.right <= window.innerWidth;
-      if (!inView) {
-        el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
+      if (!readInView(r0) && scrollMode !== "none") {
+        el.scrollIntoView({
+          behavior: scrollMode === "smooth" ? "smooth" : "instant",
+          block: "center",
+          inline: "center",
+        });
       }
     } catch {}
     const rect = el.getBoundingClientRect();
@@ -473,22 +511,32 @@ function buildResolveTargetScript({ ref, selector, offsetX, offsetY }) {
     const y = offsetY !== null ? top + offsetY : top + rect.height / 2;
     return {
       ok: true,
+      in_view: readInView(rect),
       x: Math.max(1, Math.min(window.innerWidth - 1, Math.round(x))),
       y: Math.max(1, Math.min(window.innerHeight - 1, Math.round(y))),
+      raw_x: Math.round(x),
+      raw_y: Math.round(y),
       rect: [Math.round(left), Math.round(top), Math.round(rect.width), Math.round(rect.height)],
       tag: el.tagName.toLowerCase(),
       viewport: { width: window.innerWidth, height: window.innerHeight },
+      scroll: {
+        x: Math.round(window.scrollX),
+        y: Math.round(window.scrollY),
+        max_x: Math.max(0, Math.round(document.documentElement.scrollWidth - window.innerWidth)),
+        max_y: Math.max(0, Math.round(document.documentElement.scrollHeight - window.innerHeight)),
+      },
     };
   })()`;
 }
 
 /**
- * Subtle non-blocking GPU-composited visual cursor overlay in the active web page
- * so the user can watch AI's smooth biomechanical pointer glide and click ripples
- * at ~60fps without layout thrash or intercepting any page events.
+ * Subtle non-blocking GPU-composited visual cursor overlay driven by
+ * requestAnimationFrame with monotonic sequence guarding so out-of-order
+ * executeJavaScript IPC completions can never snap the cursor backwards.
  */
-const CURSOR_UPDATE_SCRIPT = (x, y, pulse) => `(() => {
+const CURSOR_UPDATE_SCRIPT = (seq, x, y, pulse) => `(() => {
   try {
+    let ctrl = window.__subwakeCursor;
     let cur = document.getElementById("__subwake_ai_cursor");
     if (!cur && document.documentElement) {
       cur = document.createElement("div");
@@ -512,25 +560,63 @@ const CURSOR_UPDATE_SCRIPT = (x, y, pulse) => `(() => {
         "</svg>",
       ].join("");
       document.documentElement.appendChild(cur);
+      ctrl = null;
     }
-    if (cur) {
-      cur.style.transform = "translate3d(${Math.round(x)}px,${Math.round(y)}px,0)";
-      cur.style.opacity = "1";
-      clearTimeout(cur.__fadeTimer);
-      cur.__fadeTimer = setTimeout(() => {
-        if (cur) cur.style.opacity = "0";
-      }, 3600);
-      if (${Boolean(pulse)}) {
-        const rip = cur.querySelector('[data-role="ripple"]');
-        if (rip) {
-          rip.style.transition = "none";
-          rip.style.transform = "scale(0.45)";
-          rip.style.opacity = "0.95";
-          void rip.offsetWidth;
-          rip.style.transition = "transform 280ms cubic-bezier(0.16,1,0.3,1),opacity 280ms ease";
-          rip.style.transform = "scale(2.1)";
-          rip.style.opacity = "0";
-        }
+    if (!cur) return;
+    if (!ctrl || ctrl.el !== cur) {
+      ctrl = {
+        el: cur,
+        seq: -1,
+        curX: ${Number(x)},
+        curY: ${Number(y)},
+        targetX: ${Number(x)},
+        targetY: ${Number(y)},
+        raf: 0,
+        fadeTimer: 0,
+      };
+      cur.style.transform = "translate3d(" + Math.round(ctrl.curX) + "px," + Math.round(ctrl.curY) + "px,0)";
+      window.__subwakeCursor = ctrl;
+    }
+    if (${Number(seq)} < ctrl.seq) return;
+    ctrl.seq = ${Number(seq)};
+    ctrl.targetX = ${Number(x)};
+    ctrl.targetY = ${Number(y)};
+    cur.style.opacity = "1";
+    clearTimeout(ctrl.fadeTimer);
+    ctrl.fadeTimer = setTimeout(() => {
+      if (cur && cur.isConnected) cur.style.opacity = "0";
+    }, 3600);
+    const renderFrame = () => {
+      ctrl.raf = 0;
+      const dx = ctrl.targetX - ctrl.curX;
+      const dy = ctrl.targetY - ctrl.curY;
+      if (document.hidden || (Math.abs(dx) < 0.6 && Math.abs(dy) < 0.6)) {
+        ctrl.curX = ctrl.targetX;
+        ctrl.curY = ctrl.targetY;
+      } else {
+        ctrl.curX += dx * 0.68;
+        ctrl.curY += dy * 0.68;
+        ctrl.raf = requestAnimationFrame(renderFrame);
+      }
+      cur.style.transform = "translate3d(" + ctrl.curX.toFixed(1) + "px," + ctrl.curY.toFixed(1) + "px,0)";
+    };
+    if (document.hidden) {
+      ctrl.curX = ctrl.targetX;
+      ctrl.curY = ctrl.targetY;
+      cur.style.transform = "translate3d(" + Math.round(ctrl.curX) + "px," + Math.round(ctrl.curY) + "px,0)";
+    } else if (!ctrl.raf) {
+      ctrl.raf = requestAnimationFrame(renderFrame);
+    }
+    if (${Boolean(pulse)}) {
+      const rip = cur.querySelector('[data-role="ripple"]');
+      if (rip) {
+        rip.style.transition = "none";
+        rip.style.transform = "scale(0.45)";
+        rip.style.opacity = "0.95";
+        void rip.offsetWidth;
+        rip.style.transition = "transform 280ms cubic-bezier(0.16,1,0.3,1),opacity 280ms ease";
+        rip.style.transform = "scale(2.1)";
+        rip.style.opacity = "0";
       }
     }
   } catch {}
@@ -576,11 +662,11 @@ function createBuiltinBrowserManager({
   onStatusChanged,
   onRevealRequested,
 }) {
-  const { WebContentsView, session, Menu, clipboard } = electron;
+  const { WebContentsView, session, Menu, clipboard, screen } = electron;
 
   /** @type {import("electron").BrowserWindow | null} */
   let attachedHostWin = null;
-  /** @type {Map<string, { id: string; view: any; cursor: { x: number; y: number }; network: Array<any>; console: Array<any>; cdpAttached: boolean; loading: boolean; favicon: string }>} */
+  /** @type {Map<string, { id: string; view: any; cursor: { x: number; y: number; lastAngle: number | null; lastMoveAt: number; buttons: number; pressedButton: string | null; pageSynced: boolean }; cursorPaintSeq: number; network: Array<any>; console: Array<any>; cdpAttached: boolean; loading: boolean; favicon: string }>} */
   const tabs = new Map();
   let activeTabId = null;
   let tabSeq = 0;
@@ -594,6 +680,60 @@ function createBuiltinBrowserManager({
     width: DEFAULT_WIDTH,
     height: DEFAULT_HEIGHT,
   };
+  // Persistent biomechanical mouse persona for this browser session (handedness, wrist arc,
+  // tremor signature, grip damping, mousepad friction, and slow attention/fatigue rhythm)
+  const mousePersona = createMousePersona();
+
+  // Shared continuous pointer memory so switching/opening tabs never teleports the cursor
+  const sharedCursor = {
+    x: Math.round(DEFAULT_WIDTH * (0.38 + Math.random() * 0.24)),
+    y: Math.round(DEFAULT_HEIGHT * (0.32 + Math.random() * 0.26)),
+    lastAngle: null,
+    lastMoveAt: 0,
+    initialized: false,
+  };
+  let lastObservedOsCursor = null;
+
+  function syncSharedCursorFromTab(tab) {
+    sharedCursor.x = tab.cursor.x;
+    sharedCursor.y = tab.cursor.y;
+    sharedCursor.lastAngle = tab.cursor.lastAngle;
+    sharedCursor.lastMoveAt = tab.cursor.lastMoveAt;
+    sharedCursor.initialized = true;
+  }
+
+  /**
+   * When the embedded browser is visible and the user physically moved the OS mouse
+   * inside the browser viewport since the last AI step, seamlessly adopt that cursor
+   * position so AI resumes right where the human left off with zero jump.
+   */
+  function syncCursorFromRealPointer(tab, vp) {
+    if (!tab.attachedToHost || !viewport.visible || tab.cursor.buttons !== 0) return;
+    if (!screen || typeof screen.getCursorScreenPoint !== "function") return;
+    const host = attachedHostWin && !attachedHostWin.isDestroyed() ? attachedHostWin : null;
+    if (!host || typeof host.getContentBounds !== "function") return;
+    try {
+      const osPt = screen.getCursorScreenPoint();
+      if (!osPt || typeof osPt.x !== "number" || typeof osPt.y !== "number") return;
+      const movedSinceLastCheck =
+        lastObservedOsCursor !== null &&
+        Math.hypot(osPt.x - lastObservedOsCursor.x, osPt.y - lastObservedOsCursor.y) >= 3;
+      lastObservedOsCursor = { x: osPt.x, y: osPt.y };
+      if (!movedSinceLastCheck) return;
+      const hostBounds = host.getContentBounds();
+      const viewBounds = tab.view.getBounds();
+      const relX = osPt.x - hostBounds.x - viewBounds.x;
+      const relY = osPt.y - hostBounds.y - viewBounds.y;
+      if (relX >= 1 && relX <= vp.width - 1 && relY >= 1 && relY <= vp.height - 1) {
+        tab.cursor.x = Math.round(relX);
+        tab.cursor.y = Math.round(relY);
+        tab.cursor.pageSynced = true;
+        syncSharedCursorFromTab(tab);
+      }
+    } catch {
+      // ignore unavailable screen coordinates
+    }
+  }
 
   /** @type {http.Server | null} */
   let rpcServer = null;
@@ -777,6 +917,14 @@ function createBuiltinBrowserManager({
       viewport.y = typeof rect.y === "number" && Number.isFinite(rect.y) ? Math.max(0, Math.round(rect.y)) : 0;
       viewport.width = Math.round(rect.width);
       viewport.height = Math.round(rect.height);
+      const maxX = Math.max(1, viewport.width - 1);
+      const maxY = Math.max(1, viewport.height - 1);
+      sharedCursor.x = clamp(sharedCursor.x, 1, maxX);
+      sharedCursor.y = clamp(sharedCursor.y, 1, maxY);
+      for (const tab of tabs.values()) {
+        tab.cursor.x = clamp(tab.cursor.x, 1, maxX);
+        tab.cursor.y = clamp(tab.cursor.y, 1, maxY);
+      }
     }
     layoutActiveView();
     broadcastChromeState();
@@ -980,15 +1128,25 @@ function createBuiltinBrowserManager({
     const id = `tab-${++tabSeq}`;
     const initW = viewport.width || DEFAULT_WIDTH;
     const initH = viewport.height || DEFAULT_HEIGHT;
+    const startCursorX = sharedCursor.initialized
+      ? clamp(sharedCursor.x, 1, Math.max(1, initW - 1))
+      : Math.round(initW * (0.36 + Math.random() * 0.28));
+    const startCursorY = sharedCursor.initialized
+      ? clamp(sharedCursor.y, 1, Math.max(1, initH - 1))
+      : Math.round(initH * (0.3 + Math.random() * 0.3));
     const tab = {
       id,
       view,
       cursor: {
-        x: Math.round(initW * (0.36 + Math.random() * 0.28)),
-        y: Math.round(initH * (0.3 + Math.random() * 0.3)),
-        lastAngle: null,
-        lastMoveAt: 0,
+        x: startCursorX,
+        y: startCursorY,
+        lastAngle: sharedCursor.lastAngle,
+        lastMoveAt: sharedCursor.lastMoveAt,
+        buttons: 0,
+        pressedButton: null,
+        pageSynced: false,
       },
+      cursorPaintSeq: 0,
       network: [],
       console: [],
       cdpAttached: false,
@@ -1027,6 +1185,9 @@ function createBuiltinBrowserManager({
     wc.on("page-title-updated", () => broadcastChromeState());
     wc.on("did-navigate", () => {
       tab.favicon = "";
+      tab.cursor.pageSynced = false;
+      tab.cursor.buttons = 0;
+      tab.cursor.pressedButton = null;
       broadcastChromeState();
     });
     wc.on("did-navigate-in-page", () => broadcastChromeState());
@@ -1063,10 +1224,21 @@ function createBuiltinBrowserManager({
     if (!tabs.has(tabId)) {
       throw new Error(`Tab not found: ${tabId}`);
     }
+    const prevTab = activeTabId ? tabs.get(activeTabId) : null;
+    if (prevTab) syncSharedCursorFromTab(prevTab);
     activeTabId = tabId;
+    const nextTab = tabs.get(tabId);
+    if (nextTab && sharedCursor.initialized) {
+      const vp = getViewportSize(nextTab);
+      nextTab.cursor.x = clamp(sharedCursor.x, 1, vp.width - 1);
+      nextTab.cursor.y = clamp(sharedCursor.y, 1, vp.height - 1);
+      nextTab.cursor.lastAngle = sharedCursor.lastAngle;
+      nextTab.cursor.lastMoveAt = sharedCursor.lastMoveAt;
+      nextTab.cursor.pageSynced = false;
+    }
     layoutActiveView();
     broadcastChromeState();
-    return tabs.get(tabId);
+    return nextTab;
   }
 
   function closeTab(tabId) {
@@ -1198,25 +1370,71 @@ function createBuiltinBrowserManager({
     const yKey = prefix ? `${prefix}_y` : "y";
     const ref = params[refKey];
     const selector = params[selKey];
+    const humanize = params.humanize !== false;
     if (ref || selector) {
-      const res = await execJs(
-        tab.view.webContents,
-        buildResolveTargetScript({
-          ref,
-          selector,
-          offsetX: params.offset_x,
-          offsetY: params.offset_y,
-        }),
-        true,
-        10000
-      );
+      const inspectTarget = (scrollMode) =>
+        execJs(
+          tab.view.webContents,
+          buildResolveTargetScript({
+            ref,
+            selector,
+            offsetX: params.offset_x,
+            offsetY: params.offset_y,
+            scrollMode,
+          }),
+          true,
+          10000
+        );
+
+      let res = await inspectTarget(humanize ? "none" : "instant");
       if (!res || !res.ok) {
         throw new Error(res?.error || `Could not locate target ${ref || selector}`);
       }
+
+      // If target lies off-screen in humanized mode, scroll there organically via
+      // momentum wheel flicks instead of teleporting scroll position instantaneously!
+      if (humanize && res.in_view === false && res.viewport && Array.isArray(res.rect)) {
+        const vpH = Math.max(200, res.viewport.height || getViewportSize(tab).height);
+        const vpW = Math.max(240, res.viewport.width || getViewportSize(tab).width);
+        const targetBandY = vpH * (0.36 + Math.random() * 0.22);
+        const targetBandX = vpW * (0.38 + Math.random() * 0.24);
+        const elemCenterY = res.rect[1] + res.rect[3] * 0.5;
+        const elemCenterX = res.rect[0] + res.rect[2] * 0.5;
+        const needDy =
+          res.rect[1] < 24 || res.rect[1] + res.rect[3] > vpH - 24
+            ? Math.round(elemCenterY - targetBandY)
+            : 0;
+        const needDx =
+          res.rect[0] < 16 || res.rect[0] + res.rect[2] > vpW - 16
+            ? Math.round(elemCenterX - targetBandX)
+            : 0;
+        if (Math.abs(needDy) >= 16 || Math.abs(needDx) >= 16) {
+          await scrollAt(tab, {
+            delta_x: clamp(needDx, -2400, 2400),
+            delta_y: clamp(needDy, -3200, 3200),
+            smooth: true,
+            humanize: true,
+          });
+          await sleep(sampleHumanPauseMs("after_scroll"));
+          const afterWheel = await inspectTarget("none");
+          if (afterWheel && afterWheel.ok) {
+            res = afterWheel;
+          }
+        }
+        // Fallback for elements inside nested scrollable containers that don't respond to main wheel
+        if (res.in_view === false) {
+          const smoothRes = await inspectTarget("smooth");
+          await sleep(240);
+          const settled = await inspectTarget("none");
+          if (settled && settled.ok) res = settled;
+          else if (smoothRes && smoothRes.ok) res = smoothRes;
+        }
+      }
+
       const hasExplicitOffset =
         typeof params.offset_x === "number" || typeof params.offset_y === "number";
       const useNaturalLanding =
-        params.humanize !== false &&
+        humanize &&
         !hasExplicitOffset &&
         Array.isArray(res.rect) &&
         res.rect.length === 4;
@@ -1228,6 +1446,7 @@ function createBuiltinBrowserManager({
           fromY: tab.cursor.y,
           viewportWidth: res.viewport?.width || getViewportSize(tab).width,
           viewportHeight: res.viewport?.height || getViewportSize(tab).height,
+          tag: res.tag,
         });
         targetX = picked.x;
         targetY = picked.y;
@@ -1252,36 +1471,128 @@ function createBuiltinBrowserManager({
   }
 
   async function paintCursor(tab, x, y, pulse = false) {
+    const seq = ++tab.cursorPaintSeq;
     try {
-      await execJs(tab.view.webContents, CURSOR_UPDATE_SCRIPT(x, y, pulse), false, 1500);
+      await execJs(tab.view.webContents, CURSOR_UPDATE_SCRIPT(seq, x, y, pulse), false, 1500);
     } catch {
       // ignore if page is mid-navigation or blank
     }
   }
 
   /**
-   * Move pointer using isolated CDP `Input.dispatchMouseEvent` along a biomechanical
-   * human trajectory by default (`humanize !== false`), paced against wall-clock
-   * deadlines so Windows timer granularity never distorts the Fitts's-Law curve.
-   * Routed strictly to this tab's renderer so it never steals host focus or triggers
-   * Subwake main-window hover/selection/menu side effects.
+   * Ensure the current page document has received at least one anchor `mouseMoved`
+   * at `tab.cursor` so the first gesture after navigation/tab-switch never jumps in
+   * mid-flight from an undefined pointer origin.
+   */
+  async function ensureCursorPageSynced(tab, dbg, modMask = 0) {
+    if (tab.cursor.pageSynced) return;
+    const vp = getViewportSize(tab);
+    const ax = clamp(Math.round(tab.cursor.x), 0, vp.width - 1);
+    const ay = clamp(Math.round(tab.cursor.y), 0, vp.height - 1);
+    tab.cursor.x = ax;
+    tab.cursor.y = ay;
+    await cdpCommand(
+      dbg,
+      "Input.dispatchMouseEvent",
+      {
+        type: "mouseMoved",
+        x: ax,
+        y: ay,
+        button: tab.cursor.pressedButton || undefined,
+        buttons: tab.cursor.buttons || 0,
+        pointerType: "mouse",
+        modifiers: modMask,
+      },
+      3000
+    );
+    tab.cursor.pageSynced = true;
+    void paintCursor(tab, ax, ay, false);
+  }
+
+  /**
+   * Play subtle 1-2px physiological hand micro-tremor twitches while resting on a
+   * target during pre-click visual fixation or hover dwell (strictly bounded inside
+   * safe target interior bounds).
+   */
+  async function playDwellTremor(tab, dbg, durationMs, { rect = null, viewport: vpArg, modMask = 0, buttons = 0, button } = {}) {
+    const dur = Math.max(0, Math.round(Number(durationMs) || 0));
+    if (dur <= 0) return;
+    const vp = vpArg || getViewportSize(tab);
+    const twitches = buildHumanDwellTremor({
+      x: tab.cursor.x,
+      y: tab.cursor.y,
+      durationMs: dur,
+      rect,
+      viewportWidth: vp.width,
+      viewportHeight: vp.height,
+    });
+    if (twitches.length === 0) {
+      await sleep(dur);
+      return;
+    }
+    const startAt = performance.now();
+    let elapsed = 0;
+    for (const tw of twitches) {
+      elapsed += tw.delayMs;
+      await preciseWaitUntil(startAt + elapsed, 4, 0);
+      await cdpCommand(
+        dbg,
+        "Input.dispatchMouseEvent",
+        {
+          type: "mouseMoved",
+          x: tw.x,
+          y: tw.y,
+          button: buttons ? button || tab.cursor.pressedButton || "left" : undefined,
+          buttons,
+          pointerType: "mouse",
+          modifiers: modMask,
+        },
+        3000
+      );
+      tab.cursor.x = tw.x;
+      tab.cursor.y = tw.y;
+      tab.cursor.pageSynced = true;
+      void paintCursor(tab, tw.x, tw.y, false);
+    }
+    const leftover = Math.round(startAt + dur - performance.now());
+    if (leftover >= 2) await sleep(leftover);
+    syncSharedCursorFromTab(tab);
+  }
+
+  /**
+   * Move pointer using isolated CDP `Input.dispatchMouseEvent` along a 500 Hz
+   * biomechanical human trajectory with multi-band hand jitter by default
+   * (`humanize !== false`), paced with sub-millisecond hybrid waiting so Windows
+   * timer granularity never causes bursting or pixel jumps.
+   * Automatically maintains held button state (`buttons`) when moving after `mouse_down`.
    */
   async function moveMouse(tab, toX, toY, opts = {}) {
     const dbg = await ensureCdp(tab);
     const vp = opts.viewport || getViewportSize(tab);
+    syncCursorFromRealPointer(tab, vp);
     const humanize = opts.humanize !== false;
+    const pollingHz = clamp(Number(opts.polling_hz ?? opts.pollingHz) || 500, 60, 1000);
+    const minEventGapMs = pollingHz >= 350 ? 1.0 : pollingHz >= 180 ? 2.0 : 3.5;
     const modifiers = normalizeModifiers(opts.modifiers);
     const modMask = cdpModifierBitmask(modifiers);
+    const isHeldDrag = tab.cursor.buttons !== 0 || Boolean(opts.dragMode);
+    const heldButtons = typeof opts.buttons === "number" ? opts.buttons : tab.cursor.buttons || 0;
+    const heldButtonName = opts.button || tab.cursor.pressedButton || (heldButtons ? "left" : undefined);
+
     const now = performance.now();
     const recentAngle =
       typeof tab.cursor.lastAngle === "number" &&
-      now - (tab.cursor.lastMoveAt || 0) < 1500
+      now - (tab.cursor.lastMoveAt || 0) < 1800
         ? tab.cursor.lastAngle
         : undefined;
     const targetRect = Array.isArray(opts.rect) && opts.rect.length === 4 ? opts.rect : null;
-    const startX = tab.cursor.x;
-    const startY = tab.cursor.y;
-    const pathPoints = buildHumanMousePath({
+    const startX = clamp(Math.round(tab.cursor.x), 0, vp.width - 1);
+    const startY = clamp(Math.round(tab.cursor.y), 0, vp.height - 1);
+    tab.cursor.x = startX;
+    tab.cursor.y = startY;
+
+    const pathBuilder = isHeldDrag ? buildHumanDragPath : buildHumanMousePath;
+    const pathPoints = pathBuilder({
       fromX: startX,
       fromY: startY,
       toX,
@@ -1291,16 +1602,35 @@ function createBuiltinBrowserManager({
       targetWidth: targetRect ? targetRect[2] : opts.targetWidth,
       targetHeight: targetRect ? targetRect[3] : opts.targetHeight,
       prevAngle: recentAngle,
+      persona: mousePersona,
       steps: opts.steps,
       durationMs: opts.duration_ms,
+      pollingHz,
+      jitterFactor: opts.jitter_factor ?? opts.jitterFactor,
       humanize,
-      overshoot: opts.overshoot,
+      overshoot: isHeldDrag ? false : opts.overshoot,
     });
+
+    // Anchor pointer smoothly at `(startX, startY)` if page hasn't seen a cursor event yet
+    if (
+      humanize &&
+      !tab.cursor.pageSynced &&
+      pathPoints.length > 0 &&
+      (pathPoints[0].x !== startX || pathPoints[0].y !== startY)
+    ) {
+      await ensureCursorPageSynced(tab, dbg, modMask);
+      await preciseWaitUntil(performance.now() + Math.max(2, Math.round(1000 / pollingHz)), minEventGapMs, 0);
+    }
+
     const t0 = performance.now();
     let scheduledMs = 0;
+    let lastEventAt = 0;
     let lastPaintAt = 0;
     for (let i = 0; i < pathPoints.length; i += 1) {
       const pt = pathPoints[i];
+      if (humanize && i > 0 && lastEventAt > 0) {
+        await preciseWaitUntil(t0 + scheduledMs, minEventGapMs, lastEventAt);
+      }
       await cdpCommand(
         dbg,
         "Input.dispatchMouseEvent",
@@ -1308,26 +1638,29 @@ function createBuiltinBrowserManager({
           type: "mouseMoved",
           x: pt.x,
           y: pt.y,
+          button: heldButtons ? heldButtonName : undefined,
+          buttons: heldButtons,
           pointerType: "mouse",
           modifiers: modMask,
         },
         3000
       );
+      lastEventAt = performance.now();
       tab.cursor.x = pt.x;
       tab.cursor.y = pt.y;
-      const paintNow = performance.now();
+      tab.cursor.pageSynced = true;
+      // Keep DOM visual cursor overlay at ~60fps so executeJavaScript never throttles 500 Hz CDP input
+      const paintNow = lastEventAt;
       if (
         i === 0 ||
-        i >= pathPoints.length - 3 ||
-        paintNow - lastPaintAt >= 12
+        i === pathPoints.length - 1 ||
+        paintNow - lastPaintAt >= 16
       ) {
         lastPaintAt = paintNow;
         void paintCursor(tab, pt.x, pt.y, false);
       }
       if (pt.delayMs > 0) {
         scheduledMs += pt.delayMs;
-        const remaining = Math.floor(t0 + scheduledMs - performance.now());
-        if (remaining >= 2) await sleep(remaining);
       }
     }
     const totalDx = tab.cursor.x - startX;
@@ -1336,7 +1669,14 @@ function createBuiltinBrowserManager({
       tab.cursor.lastAngle = Math.atan2(totalDy, totalDx);
       tab.cursor.lastMoveAt = performance.now();
     }
-    return { x: tab.cursor.x, y: tab.cursor.y, steps: pathPoints.length, humanized: humanize };
+    syncSharedCursorFromTab(tab);
+    return {
+      x: tab.cursor.x,
+      y: tab.cursor.y,
+      steps: pathPoints.length,
+      polling_hz: pollingHz,
+      humanized: humanize,
+    };
   }
 
   async function clickAt(tab, x, y, opts = {}) {
@@ -1354,6 +1694,8 @@ function createBuiltinBrowserManager({
       humanize,
       duration_ms: opts.duration_ms,
       steps: opts.steps,
+      polling_hz: opts.polling_hz,
+      jitter_factor: opts.jitter_factor,
       overshoot: opts.overshoot,
       modifiers,
       viewport: vp,
@@ -1365,6 +1707,7 @@ function createBuiltinBrowserManager({
           targetWidth: targetRect ? targetRect[2] : 48,
           targetHeight: targetRect ? targetRect[3] : 32,
           clickCount,
+          handedness: mousePersona.handedness,
         })
       : {
           preClickMs: 0,
@@ -1376,11 +1719,21 @@ function createBuiltinBrowserManager({
           })),
         };
 
-    if (timings.preClickMs > 0) await sleep(timings.preClickMs);
-    void paintCursor(tab, moved.x, moved.y, true);
+    if (timings.preClickMs > 0) {
+      if (humanize) {
+        await playDwellTremor(tab, dbg, timings.preClickMs, {
+          rect: targetRect,
+          viewport: vp,
+          modMask,
+        });
+      } else {
+        await sleep(timings.preClickMs);
+      }
+    }
+    void paintCursor(tab, tab.cursor.x, tab.cursor.y, true);
 
-    let clickX = moved.x;
-    let clickY = moved.y;
+    let clickX = tab.cursor.x;
+    let clickY = tab.cursor.y;
     for (let c = 1; c <= clickCount; c += 1) {
       const press = timings.presses[c - 1];
       await cdpCommand(
@@ -1398,68 +1751,127 @@ function createBuiltinBrowserManager({
         },
         4000
       );
+      tab.cursor.buttons = cdpButtons;
+      tab.cursor.pressedButton = button;
+      tab.cursor.pageSynced = true;
       // Optional 1px natural finger micro-slip while depressing the button (only if safely inside target)
       let releaseX = clickX;
       let releaseY = clickY;
-      if (humanize && (press.slipX !== 0 || press.slipY !== 0)) {
-        const candX = clamp(clickX + press.slipX, 1, vp.width - 1);
-        const candY = clamp(clickY + press.slipY, 1, vp.height - 1);
-        const safeInRect =
-          !targetRect ||
-          (candX >= targetRect[0] + 3 &&
-            candX <= targetRect[0] + targetRect[2] - 3 &&
-            candY >= targetRect[1] + 3 &&
-            candY <= targetRect[1] + targetRect[3] - 3);
-        if (safeInRect) {
-          await sleep(Math.max(12, Math.round(press.holdMs * 0.55)));
+      try {
+        if (humanize && (press.slipX !== 0 || press.slipY !== 0)) {
+          const candX = clamp(clickX + press.slipX, 1, vp.width - 1);
+          const candY = clamp(clickY + press.slipY, 1, vp.height - 1);
+          const safeInRect =
+            !targetRect ||
+            (candX >= targetRect[0] + 3 &&
+              candX <= targetRect[0] + targetRect[2] - 3 &&
+              candY >= targetRect[1] + 3 &&
+              candY <= targetRect[1] + targetRect[3] - 3);
+          if (safeInRect) {
+            await sleep(Math.max(12, Math.round(press.holdMs * 0.55)));
+            await cdpCommand(
+              dbg,
+              "Input.dispatchMouseEvent",
+              {
+                type: "mouseMoved",
+                x: candX,
+                y: candY,
+                button,
+                buttons: cdpButtons,
+                pointerType: "mouse",
+                modifiers: modMask,
+              },
+              3000
+            );
+            releaseX = candX;
+            releaseY = candY;
+            tab.cursor.x = candX;
+            tab.cursor.y = candY;
+            void paintCursor(tab, candX, candY, false);
+            await sleep(Math.max(10, press.holdMs - Math.round(press.holdMs * 0.55)));
+          } else {
+            await sleep(press.holdMs);
+          }
+        } else {
+          await sleep(press.holdMs);
+        }
+      } finally {
+        await cdpCommand(
+          dbg,
+          "Input.dispatchMouseEvent",
+          {
+            type: "mouseReleased",
+            x: releaseX,
+            y: releaseY,
+            button,
+            buttons: 0,
+            clickCount: c,
+            pointerType: "mouse",
+            modifiers: modMask,
+          },
+          4000
+        ).catch(() => {});
+        tab.cursor.buttons = 0;
+        tab.cursor.pressedButton = null;
+      }
+      clickX = releaseX;
+      clickY = releaseY;
+      syncSharedCursorFromTab(tab);
+      if (press.afterMs > 0) await sleep(press.afterMs);
+    }
+
+    // Subtle organic post-click wrist-relaxation micro-drift (2-7px at 500 Hz)
+    // on standalone clicks so the pointer doesn't freeze rigidly on the exact release pixel
+    if (humanize && !opts.skip_relax_drift) {
+      const relaxPollingHz = clamp(Number(opts.polling_hz ?? opts.pollingHz) || 500, 60, 1000);
+      const relaxGapMs = relaxPollingHz >= 350 ? 1.0 : relaxPollingHz >= 180 ? 2.0 : 3.5;
+      const relaxPts = buildPostClickRelaxDrift({
+        x: tab.cursor.x,
+        y: tab.cursor.y,
+        prevAngle: tab.cursor.lastAngle,
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+        persona: mousePersona,
+        pollingHz: relaxPollingHz,
+      });
+      if (relaxPts.length > 0) {
+        const relaxT0 = performance.now();
+        let relaxScheduled = 0;
+        let relaxLastAt = 0;
+        let relaxLastPaint = 0;
+        for (let i = 0; i < relaxPts.length; i += 1) {
+          const rpt = relaxPts[i];
+          relaxScheduled += rpt.delayMs;
+          await preciseWaitUntil(relaxT0 + relaxScheduled, relaxGapMs, relaxLastAt);
           await cdpCommand(
             dbg,
             "Input.dispatchMouseEvent",
             {
               type: "mouseMoved",
-              x: candX,
-              y: candY,
-              button,
-              buttons: cdpButtons,
+              x: rpt.x,
+              y: rpt.y,
+              buttons: 0,
               pointerType: "mouse",
               modifiers: modMask,
             },
             3000
-          );
-          releaseX = candX;
-          releaseY = candY;
-          tab.cursor.x = candX;
-          tab.cursor.y = candY;
-          await sleep(Math.max(10, press.holdMs - Math.round(press.holdMs * 0.55)));
-        } else {
-          await sleep(press.holdMs);
+          ).catch(() => {});
+          relaxLastAt = performance.now();
+          tab.cursor.x = rpt.x;
+          tab.cursor.y = rpt.y;
+          tab.cursor.pageSynced = true;
+          if (i === relaxPts.length - 1 || relaxLastAt - relaxLastPaint >= 16) {
+            relaxLastPaint = relaxLastAt;
+            void paintCursor(tab, rpt.x, rpt.y, false);
+          }
         }
-      } else {
-        await sleep(press.holdMs);
+        syncSharedCursorFromTab(tab);
       }
-      await cdpCommand(
-        dbg,
-        "Input.dispatchMouseEvent",
-        {
-          type: "mouseReleased",
-          x: releaseX,
-          y: releaseY,
-          button,
-          buttons: 0,
-          clickCount: c,
-          pointerType: "mouse",
-          modifiers: modMask,
-        },
-        4000
-      );
-      clickX = releaseX;
-      clickY = releaseY;
-      if (press.afterMs > 0) await sleep(press.afterMs);
     }
     return { x: clickX, y: clickY, button, click_count: clickCount, humanized: humanize };
   }
 
-  async function dragBetween(tab, from, to, opts = {}) {
+  async function dragBetween(tab, from, toOrResolver, opts = {}) {
     const dbg = await ensureCdp(tab);
     const button = ["left", "right", "middle"].includes(opts.button) ? opts.button : "left";
     const cdpButtons = button === "left" ? 1 : button === "right" ? 2 : 4;
@@ -1496,84 +1908,106 @@ function createBuiltinBrowserManager({
       },
       4000
     );
-    const defaultHold = humanize
-      ? Math.round(sampleLognormal(Math.random, 88, 0.28, 45, 165))
-      : 15;
-    const holdMs = clamp(
-      typeof opts.hold_ms === "number" ? Math.round(opts.hold_ms) : defaultHold,
-      10,
-      1500
-    );
-    await sleep(holdMs);
+    tab.cursor.buttons = cdpButtons;
+    tab.cursor.pressedButton = button;
+    tab.cursor.pageSynced = true;
 
-    // 3. Glide along biomechanical human drag trajectory while holding button
-    const dragPoints = buildHumanDragPath({
-      fromX: from.x,
-      fromY: from.y,
-      toX: to.x,
-      toY: to.y,
-      viewportWidth: vp.width,
-      viewportHeight: vp.height,
-      targetWidth: Array.isArray(to.rect) ? to.rect[2] : undefined,
-      targetHeight: Array.isArray(to.rect) ? to.rect[3] : undefined,
-      steps: opts.steps,
-      durationMs: opts.duration_ms,
-      humanize,
-    });
-    const t0 = performance.now();
-    let scheduledMs = 0;
-    let lastPaintAt = 0;
-    for (let i = 0; i < dragPoints.length; i += 1) {
-      const pt = dragPoints[i];
+    let dragPoints = [];
+    try {
+      const defaultHold = humanize
+        ? Math.round(sampleLognormal(Math.random, 88, 0.28, 45, 165))
+        : 15;
+      const holdMs = clamp(
+        typeof opts.hold_ms === "number" ? Math.round(opts.hold_ms) : defaultHold,
+        10,
+        1500
+      );
+      await sleep(holdMs);
+
+      const to =
+        typeof toOrResolver === "function" ? await toOrResolver() : toOrResolver;
+
+      // 3. Glide along 500 Hz biomechanical human drag trajectory while holding button
+      const pollingHz = clamp(Number(opts.polling_hz ?? opts.pollingHz) || 500, 60, 1000);
+      const minEventGapMs = pollingHz >= 350 ? 1.0 : pollingHz >= 180 ? 2.0 : 3.5;
+      dragPoints = buildHumanDragPath({
+        fromX: tab.cursor.x,
+        fromY: tab.cursor.y,
+        toX: to.x,
+        toY: to.y,
+        viewportWidth: vp.width,
+        viewportHeight: vp.height,
+        targetWidth: Array.isArray(to.rect) ? to.rect[2] : undefined,
+        targetHeight: Array.isArray(to.rect) ? to.rect[3] : undefined,
+        persona: mousePersona,
+        steps: opts.steps,
+        durationMs: opts.duration_ms,
+        pollingHz,
+        jitterFactor: opts.jitter_factor ?? opts.jitterFactor,
+        humanize,
+      });
+      const t0 = performance.now();
+      let scheduledMs = 0;
+      let lastEventAt = 0;
+      let lastPaintAt = 0;
+      for (let i = 0; i < dragPoints.length; i += 1) {
+        const pt = dragPoints[i];
+        if (humanize && i > 0 && lastEventAt > 0) {
+          await preciseWaitUntil(t0 + scheduledMs, minEventGapMs, lastEventAt);
+        }
+        await cdpCommand(
+          dbg,
+          "Input.dispatchMouseEvent",
+          {
+            type: "mouseMoved",
+            x: pt.x,
+            y: pt.y,
+            button,
+            buttons: cdpButtons,
+            pointerType: "mouse",
+            modifiers: modMask,
+          },
+          4000
+        );
+        lastEventAt = performance.now();
+        tab.cursor.x = pt.x;
+        tab.cursor.y = pt.y;
+        const paintNow = lastEventAt;
+        if (i === 0 || i === dragPoints.length - 1 || paintNow - lastPaintAt >= 16) {
+          lastPaintAt = paintNow;
+          void paintCursor(tab, pt.x, pt.y, false);
+        }
+        if (pt.delayMs > 0) {
+          scheduledMs += pt.delayMs;
+        }
+      }
+
+      // 4. Pause briefly to visually confirm drop target, then release
+      if (humanize) {
+        await sleep(Math.round(sampleLognormal(Math.random, 68, 0.28, 32, 145)));
+      }
+    } finally {
       await cdpCommand(
         dbg,
         "Input.dispatchMouseEvent",
         {
-          type: "mouseMoved",
-          x: pt.x,
-          y: pt.y,
+          type: "mouseReleased",
+          x: tab.cursor.x,
+          y: tab.cursor.y,
           button,
-          buttons: cdpButtons,
+          buttons: 0,
+          clickCount: 1,
           pointerType: "mouse",
           modifiers: modMask,
         },
         4000
-      );
-      tab.cursor.x = pt.x;
-      tab.cursor.y = pt.y;
-      const paintNow = performance.now();
-      if (i === 0 || i >= dragPoints.length - 3 || paintNow - lastPaintAt >= 12) {
-        lastPaintAt = paintNow;
-        void paintCursor(tab, pt.x, pt.y, false);
-      }
-      if (pt.delayMs > 0) {
-        scheduledMs += pt.delayMs;
-        const remaining = Math.floor(t0 + scheduledMs - performance.now());
-        if (remaining >= 2) await sleep(remaining);
-      }
+      ).catch(() => {});
+      tab.cursor.buttons = 0;
+      tab.cursor.pressedButton = null;
     }
-
-    // 4. Pause briefly to visually confirm drop target, then release
-    if (humanize) {
-      await sleep(Math.round(sampleLognormal(Math.random, 68, 0.28, 32, 145)));
-    }
-    await cdpCommand(
-      dbg,
-      "Input.dispatchMouseEvent",
-      {
-        type: "mouseReleased",
-        x: tab.cursor.x,
-        y: tab.cursor.y,
-        button,
-        buttons: 0,
-        clickCount: 1,
-        pointerType: "mouse",
-        modifiers: modMask,
-      },
-      4000
-    );
     tab.cursor.lastAngle = Math.atan2(tab.cursor.y - from.y, tab.cursor.x - from.x);
     tab.cursor.lastMoveAt = performance.now();
+    syncSharedCursorFromTab(tab);
     void paintCursor(tab, tab.cursor.x, tab.cursor.y, true);
     return {
       from: { x: from.x, y: from.y },
@@ -1586,50 +2020,87 @@ function createBuiltinBrowserManager({
   async function scrollAt(tab, params) {
     const dbg = await ensureCdp(tab);
     const vp = getViewportSize(tab);
-    let x = tab.cursor.x;
-    let y = tab.cursor.y;
+    const humanize = params.humanize !== false;
+    let x = clamp(Math.round(tab.cursor.x), 1, vp.width - 1);
+    let y = clamp(Math.round(tab.cursor.y), 1, vp.height - 1);
     if (params.ref || params.selector || (typeof params.x === "number" && typeof params.y === "number")) {
       const pt = await resolvePoint(tab, params);
       await moveMouse(tab, pt.x, pt.y, {
-        humanize: params.humanize !== false,
+        humanize,
         viewport: vp,
         rect: pt.rect,
       });
-      x = pt.x;
-      y = pt.y;
+      x = tab.cursor.x;
+      y = tab.cursor.y;
+    } else if (humanize && !tab.cursor.pageSynced) {
+      await ensureCursorPageSynced(tab, dbg, 0);
+      await preciseWaitUntil(performance.now() + 7, 3, 0);
     }
     const deltaX = Number(params.delta_x) || 0;
     const deltaY = Number(params.delta_y ?? 520);
-    const chunks = buildHumanScrollChunks({
-      deltaX,
-      deltaY,
-      smooth: params.smooth !== false,
-    });
-    const t0 = performance.now();
-    let scheduledMs = 0;
-    for (const chunk of chunks) {
-      // CDP Input.dispatchMouseEvent mouseWheel uses positive deltaY = scroll DOWN (matches caller convention).
-      await cdpCommand(
-        dbg,
-        "Input.dispatchMouseEvent",
-        {
-          type: "mouseWheel",
-          x,
-          y,
-          deltaX: chunk.deltaX,
-          deltaY: chunk.deltaY,
-          pointerType: "mouse",
-        },
-        4000
-      );
-      if (chunk.delayMs > 0) {
-        scheduledMs += chunk.delayMs;
-        const remaining = Math.floor(t0 + scheduledMs - performance.now());
-        if (remaining >= 2) await sleep(remaining);
+    const smooth = params.smooth !== false && humanize;
+    const flicks = buildHumanScrollFlicks({ deltaX, deltaY, smooth });
+    let totalChunks = 0;
+    for (const flick of flicks) {
+      const t0 = performance.now();
+      let scheduledMs = 0;
+      let lastEventAt = 0;
+      for (let i = 0; i < flick.chunks.length; i += 1) {
+        const chunk = flick.chunks[i];
+        if (smooth && i > 0 && lastEventAt > 0) {
+          await preciseWaitUntil(t0 + scheduledMs, 4, lastEventAt);
+        }
+        // CDP Input.dispatchMouseEvent mouseWheel uses positive deltaY = scroll DOWN (matches caller convention).
+        await cdpCommand(
+          dbg,
+          "Input.dispatchMouseEvent",
+          {
+            type: "mouseWheel",
+            x,
+            y,
+            deltaX: chunk.deltaX,
+            deltaY: chunk.deltaY,
+            pointerType: "mouse",
+          },
+          4000
+        );
+        lastEventAt = performance.now();
+        totalChunks += 1;
+        if (chunk.delayMs > 0) {
+          scheduledMs += chunk.delayMs;
+        }
+      }
+      if (flick.pauseAfterMs > 0) {
+        // Subtle 1-3px unconscious hand micro-drift between wheel flicks
+        if (smooth && (flick.driftX !== 0 || flick.driftY !== 0)) {
+          const nextX = clamp(x + flick.driftX, 2, vp.width - 2);
+          const nextY = clamp(y + flick.driftY, 2, vp.height - 2);
+          await sleep(Math.round(flick.pauseAfterMs * 0.45));
+          await cdpCommand(
+            dbg,
+            "Input.dispatchMouseEvent",
+            {
+              type: "mouseMoved",
+              x: nextX,
+              y: nextY,
+              pointerType: "mouse",
+            },
+            3000
+          );
+          x = nextX;
+          y = nextY;
+          tab.cursor.x = x;
+          tab.cursor.y = y;
+          syncSharedCursorFromTab(tab);
+          void paintCursor(tab, x, y, false);
+          await sleep(Math.max(12, flick.pauseAfterMs - Math.round(flick.pauseAfterMs * 0.45)));
+        } else {
+          await sleep(flick.pauseAfterMs);
+        }
       }
     }
-    await sleep(60);
-    return { x, y, delta_x: deltaX, delta_y: deltaY, chunks: chunks.length };
+    await sleep(smooth ? 55 : 20);
+    return { x, y, delta_x: deltaX, delta_y: deltaY, chunks: totalChunks, flicks: flicks.length };
   }
 
   function parseKeyChord(rawKey, extraModifiers) {
@@ -1666,11 +2137,18 @@ function createBuiltinBrowserManager({
     const { spec, modifiers } = parseKeyChord(rawKey, opts.modifiers);
     const modMask = cdpModifierBitmask(modifiers);
     const repeat = clamp(Number(opts.repeat) || 1, 1, 30);
-    const holdMs = clamp(Number(opts.hold_ms) || 24, 5, 1000);
+    const humanize = opts.humanize !== false;
+    const explicitHold = typeof opts.hold_ms === "number" && Number.isFinite(opts.hold_ms);
     const hasCommandMod = modifiers.some((m) => m === "control" || m === "meta" || m === "alt");
     const commands = resolveCdpEditCommands(spec.key, modifiers);
+    const isSpecial = !spec.text || spec.key.length > 1;
 
     for (let i = 0; i < repeat; i += 1) {
+      const holdMs = explicitHold
+        ? clamp(Math.round(opts.hold_ms), 5, 1000)
+        : humanize
+          ? sampleHumanKeyHoldMs({ rapid: Boolean(opts._rapid), isSpecial })
+          : 18;
       const emitText = Boolean(spec.text && !hasCommandMod);
       await cdpCommand(
         dbg,
@@ -1702,7 +2180,9 @@ function createBuiltinBrowserManager({
         },
         4000
       );
-      if (i + 1 < repeat) await sleep(28);
+      if (i + 1 < repeat) {
+        await sleep(humanize ? Math.round(sampleLognormal(Math.random, 36, 0.28, 18, 82)) : 20);
+      }
     }
     return { key: spec.key, modifiers, repeat };
   }
@@ -1754,22 +2234,24 @@ function createBuiltinBrowserManager({
       4000
     ).catch(() => false);
     if (hadContent) {
-      await dispatchKey(tab, "Backspace", { hold_ms: 15 });
-      await sleep(18);
+      await dispatchKey(tab, "Backspace", { humanize: true, _rapid: true });
+      await sleep(Math.round(sampleLognormal(Math.random, 42, 0.28, 18, 95)));
     }
   }
 
   async function typeText(tab, params, { defaultHumanizeTyping = true } = {}) {
     const text = String(params.text ?? "");
+    const humanizeMouse = params.humanize_mouse !== false && params.humanize !== false;
     if (params.ref || params.selector || (typeof params.x === "number" && typeof params.y === "number")) {
       const pt = await resolvePoint(tab, params);
       await clickAt(tab, pt.x, pt.y, {
-        humanize: params.humanize_mouse !== false && params.humanize !== false,
+        humanize: humanizeMouse,
         viewport: pt.viewport,
         rect: pt.rect,
+        skip_relax_drift: true,
       });
       await focusTargetElementInTab(tab, params);
-      await sleep(30);
+      await sleep(humanizeMouse ? sampleHumanPauseMs("after_click_focus") : 25);
     }
     if (params.clear) {
       await clearActiveEditable(tab);
@@ -1789,11 +2271,11 @@ function createBuiltinBrowserManager({
       for (let i = 0; i < chars.length; i += 1) {
         const ch = chars[i];
         if (ch === "\n") {
-          await dispatchKey(tab, "Enter", { hold_ms: 18 });
+          await dispatchKey(tab, "Enter", { humanize: true, _rapid: true });
         } else if (ch === "\t") {
-          await dispatchKey(tab, "Tab", { hold_ms: 18 });
+          await dispatchKey(tab, "Tab", { humanize: true, _rapid: true });
         } else if (ch.charCodeAt(0) < 128) {
-          await dispatchKey(tab, ch, { hold_ms: 16 });
+          await dispatchKey(tab, ch, { humanize: true, _rapid: true });
         } else {
           // Non-ASCII / CJK / emoji via trusted CDP Input.insertText char-by-char
           await insertTextNative(tab, ch);
@@ -1802,8 +2284,8 @@ function createBuiltinBrowserManager({
       }
     }
     if (params.submit || params.press_enter) {
-      await sleep(35);
-      await dispatchKey(tab, "Enter", { hold_ms: 20 });
+      await sleep(humanizeMouse ? sampleHumanPauseMs("before_submit") : 30);
+      await dispatchKey(tab, "Enter", { humanize: humanizeMouse });
     }
     return { chars: Array.from(text).length, humanized_typing: humanizeTyping && text.length <= 240 };
   }
@@ -1960,6 +2442,16 @@ function createBuiltinBrowserManager({
 
   async function selectOption(tab, params) {
     const wc = tab.view.webContents;
+    const humanize = params.humanize !== false;
+    if (humanize && (params.ref || params.selector)) {
+      const pt = await resolvePoint(tab, params);
+      await moveMouse(tab, pt.x, pt.y, {
+        humanize: true,
+        viewport: pt.viewport,
+        rect: pt.rect,
+      });
+      await sleep(sampleHumanPauseMs("pre_press"));
+    }
     const res = await execJs(
       wc,
       `(() => {
@@ -1967,6 +2459,7 @@ function createBuiltinBrowserManager({
         const sel = ${JSON.stringify(params.selector || "")};
         let el = ref ? (window.__subwakeRefs && window.__subwakeRefs.get(ref)?.el) : document.querySelector(sel);
         if (!el || el.tagName !== "SELECT") return { ok: false, error: "Target is not a <select> element" };
+        if (typeof el.focus === "function") el.focus({ preventScroll: true });
         const value = ${params.value !== undefined ? JSON.stringify(String(params.value)) : "null"};
         const label = ${params.label !== undefined ? JSON.stringify(String(params.label)) : "null"};
         const index = ${typeof params.index === "number" ? Math.round(params.index) : "null"};
@@ -2166,19 +2659,32 @@ function createBuiltinBrowserManager({
       case "move":
       case "hover": {
         const pt = await resolvePoint(tab, payload);
+        const humanize = payload.humanize !== false;
         const moved = await moveMouse(tab, pt.x, pt.y, {
-          humanize: payload.humanize !== false,
+          humanize,
           duration_ms: payload.duration_ms,
           steps: payload.steps,
+          polling_hz: payload.polling_hz,
+          jitter_factor: payload.jitter_factor,
           overshoot: payload.overshoot,
           modifiers: payload.modifiers,
           viewport: pt.viewport,
           rect: pt.rect,
         });
         if (action === "hover" && typeof payload.hold_ms === "number" && payload.hold_ms > 0) {
-          await sleep(clamp(payload.hold_ms, 10, 5000));
+          const holdMs = clamp(payload.hold_ms, 10, 5000);
+          if (humanize) {
+            const dbg = await ensureCdp(tab);
+            await playDwellTremor(tab, dbg, holdMs, {
+              rect: pt.rect,
+              viewport: pt.viewport,
+              modMask: cdpModifierBitmask(normalizeModifiers(payload.modifiers)),
+            });
+          } else {
+            await sleep(holdMs);
+          }
         }
-        const out = { ok: true, ...moved };
+        const out = { ok: true, ...moved, x: tab.cursor.x, y: tab.cursor.y };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
@@ -2193,11 +2699,13 @@ function createBuiltinBrowserManager({
           humanize: payload.humanize !== false,
           duration_ms: payload.duration_ms,
           steps: payload.steps,
+          polling_hz: payload.polling_hz,
+          jitter_factor: payload.jitter_factor,
           overshoot: payload.overshoot,
           viewport: pt.viewport,
           rect: pt.rect,
         });
-        await sleep(80);
+        await sleep(payload.humanize !== false ? sampleHumanPauseMs("post_click") : 20);
         const out = { ok: true, ...res, url: wc.getURL() };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
@@ -2205,18 +2713,62 @@ function createBuiltinBrowserManager({
       case "mouse_down":
       case "mouse_up": {
         const dbg = await ensureCdp(tab);
+        const humanize = payload.humanize !== false;
+        const button = ["left", "right", "middle"].includes(payload.button) ? payload.button : "left";
+        const cdpButtons = button === "left" ? 1 : button === "right" ? 2 : 4;
+        const modifiers = normalizeModifiers(payload.modifiers);
+        const modMask = cdpModifierBitmask(modifiers);
         let x = tab.cursor.x;
         let y = tab.cursor.y;
         if (payload.ref || payload.selector || (typeof payload.x === "number" && typeof payload.y === "number")) {
           const pt = await resolvePoint(tab, payload);
-          x = pt.x;
-          y = pt.y;
-          tab.cursor.x = x;
-          tab.cursor.y = y;
+          const dist = Math.hypot(pt.x - tab.cursor.x, pt.y - tab.cursor.y);
+          if (humanize && dist >= 2) {
+            // Never teleport cursor on mouse_down/mouse_up — smoothly glide (or drag if button is held)!
+            const moved = await moveMouse(tab, pt.x, pt.y, {
+              humanize: true,
+              duration_ms: payload.duration_ms,
+              steps: payload.steps,
+              polling_hz: payload.polling_hz,
+              jitter_factor: payload.jitter_factor,
+              overshoot: action === "mouse_up" ? false : payload.overshoot,
+              modifiers,
+              viewport: pt.viewport,
+              rect: pt.rect,
+              dragMode: action === "mouse_up" && tab.cursor.buttons !== 0,
+            });
+            x = moved.x;
+            y = moved.y;
+            await sleep(sampleHumanPauseMs("pre_press"));
+          } else {
+            x = pt.x;
+            y = pt.y;
+            if (!tab.cursor.pageSynced || dist >= 1) {
+              await cdpCommand(
+                dbg,
+                "Input.dispatchMouseEvent",
+                {
+                  type: "mouseMoved",
+                  x,
+                  y,
+                  button: tab.cursor.buttons ? tab.cursor.pressedButton || button : undefined,
+                  buttons: tab.cursor.buttons || 0,
+                  pointerType: "mouse",
+                  modifiers: modMask,
+                },
+                3000
+              );
+            }
+            tab.cursor.x = x;
+            tab.cursor.y = y;
+            tab.cursor.pageSynced = true;
+          }
+        } else if (humanize && !tab.cursor.pageSynced) {
+          await ensureCursorPageSynced(tab, dbg, modMask);
+          await preciseWaitUntil(performance.now() + 7, 3, 0);
+          x = tab.cursor.x;
+          y = tab.cursor.y;
         }
-        const button = ["left", "right", "middle"].includes(payload.button) ? payload.button : "left";
-        const cdpButtons = button === "left" ? 1 : button === "right" ? 2 : 4;
-        const modMask = cdpModifierBitmask(normalizeModifiers(payload.modifiers));
         await cdpCommand(
           dbg,
           "Input.dispatchMouseEvent",
@@ -2227,17 +2779,31 @@ function createBuiltinBrowserManager({
             button,
             buttons: action === "mouse_down" ? cdpButtons : 0,
             clickCount: 1,
+            pointerType: "mouse",
             modifiers: modMask,
           },
           4000
         );
+        if (action === "mouse_down") {
+          tab.cursor.buttons |= cdpButtons;
+          tab.cursor.pressedButton = button;
+        } else {
+          tab.cursor.buttons = 0;
+          tab.cursor.pressedButton = null;
+        }
+        tab.cursor.pageSynced = true;
+        syncSharedCursorFromTab(tab);
         void paintCursor(tab, x, y, true);
-        return { ok: true, x, y, button };
+        return { ok: true, x, y, button, humanized: humanize };
       }
       case "drag": {
         const from = await resolvePoint(tab, payload, "from");
-        const to = await resolvePoint(tab, payload, "to");
-        const res = await dragBetween(tab, from, to, payload);
+        const res = await dragBetween(
+          tab,
+          from,
+          () => resolvePoint(tab, payload, "to"),
+          payload
+        );
         const out = { ok: true, ...res };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
@@ -2377,11 +2943,26 @@ function createBuiltinBrowserManager({
         const shouldSnapBatch = payload.include_snapshot !== undefined
           ? Boolean(payload.include_snapshot)
           : payload.return_snapshot !== false;
+        const batchInteractive = new Set([
+          "click", "double_click", "right_click", "move", "hover",
+          "mouse_down", "mouse_up", "drag", "scroll", "fill", "type",
+          "press_key", "select_option",
+        ]);
+        const batchHumanize = payload.humanize !== false;
         const results = [];
         for (let i = 0; i < list.length; i += 1) {
           const step = list[i];
           if (!step || typeof step !== "object" || step.action === "batch") {
             throw new Error(`Invalid batch step at index ${i}`);
+          }
+          if (
+            i > 0 &&
+            batchHumanize &&
+            step.humanize !== false &&
+            batchInteractive.has(String(step.action || "").toLowerCase()) &&
+            batchInteractive.has(String(list[i - 1]?.action || "").toLowerCase())
+          ) {
+            await sleep(sampleHumanPauseMs("between_batch"));
           }
           try {
             const stepResult = await handleSingleAction({

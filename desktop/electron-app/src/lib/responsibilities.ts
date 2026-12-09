@@ -156,6 +156,59 @@ export interface CredentialUpsertInput {
   source?: string;
 }
 
+export interface PersonalEpisode {
+  id: string;
+  chat_id: string;
+  topic: string;
+  entities: string[];
+  summary: string;
+  status: "active" | "resolved";
+  seq_start: number;
+  seq_end: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DreamSettings {
+  enabled: boolean;
+  idle_minutes: number;
+  last_processed_seq: number;
+  last_run_at: number;
+}
+
+export interface MemoryHealthCounts {
+  active_episodes: number;
+  resolved_episodes: number;
+  work_memories_fts_orphans: number;
+  personal_episodes_fts_orphans: number;
+  unprocessed_top_messages: number;
+}
+
+export interface PersonalEpisodesResponse {
+  episodes: PersonalEpisode[];
+  dream_settings: DreamSettings;
+  health?: MemoryHealthCounts;
+}
+
+export interface DreamOutcome {
+  ran: boolean;
+  reason: string;
+  episodes_saved: number;
+  episodes_resolved: number;
+  preferences_saved: number;
+  processed_through_seq: number;
+}
+
+export interface ReconcileOutcome {
+  ran: boolean;
+  reason: string;
+  fts_orphans_pruned: number;
+  preferences_deduped: number;
+  episodes_merged: number;
+  episodes_resolved: number;
+  used_llm: boolean;
+}
+
 export interface CredentialPatchInput {
   key?: string;
   label?: string;
@@ -213,6 +266,24 @@ export const workApi = {
   editMemory: (id: string, draft: MemoryDraft) =>
     v1Call<WorkMemory>("PUT", `/work-memories/${encodeURIComponent(id)}`, draft),
   forget: (id: string) => v1Call<{ ok: boolean }>("DELETE", `/work-memories/${encodeURIComponent(id)}`),
+  episodes: (chatId = "top", limit = 100) =>
+    v1Call<PersonalEpisodesResponse>(
+      "GET",
+      `/memory/episodes?chat_id=${encodeURIComponent(chatId)}&limit=${encodeURIComponent(String(limit))}`
+    ),
+  updateEpisode: (
+    id: string,
+    patch: { topic?: string; entities?: string[]; summary?: string; status?: "active" | "resolved" }
+  ) => v1Call<PersonalEpisode>("PATCH", `/memory/episodes/${encodeURIComponent(id)}`, patch),
+  deleteEpisode: (id: string) =>
+    v1Call<{ ok: boolean; id: string }>("DELETE", `/memory/episodes/${encodeURIComponent(id)}`),
+  dreamSettings: () => v1Call<DreamSettings>("GET", "/memory/dream-settings"),
+  updateDreamSettings: (patch: { enabled?: boolean; idle_minutes?: number }) =>
+    v1Call<DreamSettings>("PUT", "/memory/dream-settings", patch),
+  consolidateMemory: () =>
+    v1Call<DreamOutcome>("POST", "/memory/consolidate", {}, { timeout: 120_000 }),
+  reconcileMemory: () =>
+    v1Call<ReconcileOutcome>("POST", "/memory/reconcile", {}, { timeout: 150_000 }),
   credentials: (chatId?: string) =>
     v1Call<{ items: AgentCredential[] }>(
       "GET",

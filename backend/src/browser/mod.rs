@@ -42,7 +42,7 @@ pub(crate) struct BrowserExecution {
 
 fn tool_description() -> &'static str {
     "Operate Subwake's completely built-in, isolated Chromium browser with full direct permissions and hardware-level trusted input events (isTrusted=true). \
-Mouse movement, hover, click, and drag automatically simulate natural human-like mouse trajectories (cubic Bezier curve, S-curve velocity, micro-tremor) by default (set humanize=false only when instant jump is needed). \
+Pointer movement, hover, click, mouse_down/mouse_up, drag, off-screen scroll-into-view, and select_option automatically maintain continuous 500 Hz physical human cursor trajectories (500 Hz USB HID cadence, multi-band physiological hand jitter/tremor, zero position jumps, momentum wheel scrolling, natural reaction pauses) by default — keep humanize enabled unless an explicit instant step is required, and prefer `type` over `fill` when natural keystroke cadence matters. \
 EFFICIENCY RULES (CRITICAL): \
 1. DO NOT rely on screenshots for routine steps! Start with `navigate` (pass `include_snapshot=true`) or `snapshot` to get a fast (<30ms) compact structured list of interactive elements with stable `@e1..@eN` refs, viewport coordinates, and clean page text (zero image tokens). \
 2. Pass `ref: \"@e5\"` (or `selector` or `{x, y}`) to `click`, `double_click`, `right_click`, `hover`, `move`, `drag`, `fill`, `type`, `select_option`, `set_input_files`. \
@@ -93,6 +93,8 @@ fn tool_parameters_schema() -> Value {
                 "humanize": { "type": "boolean", "description": "Simulate human-like mouse curve, scroll inertia, or typing cadence (defaults to true for pointer/scroll actions, false for fast fill)." },
                 "duration_ms": { "type": "integer", "description": "Optional movement/drag duration in milliseconds." },
                 "steps": { "type": "integer", "description": "Optional number of trajectory interpolation steps." },
+                "polling_hz": { "type": "integer", "description": "Optional mouse input polling rate in Hz (default 500, range 60-1000)." },
+                "jitter_factor": { "type": "number", "description": "Optional physiological hand jitter/tremor intensity multiplier (default 1.0, range 0-2.5)." },
                 "overshoot": { "type": "boolean", "description": "Optional natural micro-overshoot before settling on long pointer moves." },
                 "hold_ms": { "type": "integer", "description": "Milliseconds to hold mouse button before dragging." },
                 "delta_x": { "type": "number", "description": "Horizontal scroll delta in pixels (positive scrolls right)." },

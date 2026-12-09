@@ -363,12 +363,12 @@ impl Store {
                 return Ok(String::new());
             }
             let mut selected = Vec::new();
-            let mut remaining = 2400usize;
+            let mut remaining = 3600usize;
             for (id, kind, text) in entries {
                 if remaining < 120 {
                     break;
                 }
-                let limit = (remaining - 80).min(240).min(text.len());
+                let limit = (remaining - 80).min(480).min(text.len());
                 let mut end = limit;
                 while !text.is_char_boundary(end) {
                     end -= 1;

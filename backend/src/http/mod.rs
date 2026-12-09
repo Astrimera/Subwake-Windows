@@ -18,14 +18,14 @@ use crate::engine::Service;
 use crate::error::{Fault, Result};
 use axum::{
     Json, Router,
-    extract::{FromRequest, Query, Request, State},
+    extract::{FromRequest, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
     },
-    routing::{get, post},
+    routing::{get, patch, post},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -81,10 +81,15 @@ fn api_routes() -> Router<Arc<Service>> {
         )
         .route("/memory/episodes", get(personal_episodes))
         .route(
+            "/memory/episodes/{id}",
+            patch(update_personal_episode).delete(delete_personal_episode),
+        )
+        .route(
             "/memory/dream-settings",
             get(dream_settings).put(update_dream_settings),
         )
         .route("/memory/consolidate", post(consolidate_memory))
+        .route("/memory/reconcile", post(reconcile_memory))
         .route("/events", get(events))
         .route("/codex/inspect", get(codex_inspect))
         .route("/admin/shutdown", post(shutdown))
@@ -437,13 +442,32 @@ async fn personal_episodes(
     let chat_id = query.chat_id.as_deref().unwrap_or("top");
     let episodes = service
         .store
-        .personal_episodes(chat_id, query.limit.unwrap_or(32))
+        .personal_episodes(chat_id, query.limit.unwrap_or(60))
         .await?;
     let dream = service.store.dream_settings().await?;
+    let health = service.store.memory_health_counts(chat_id).await?;
     Ok(Json(json!({
         "episodes": episodes,
         "dream_settings": dream,
+        "health": health,
     })))
+}
+
+async fn update_personal_episode(
+    State(service): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(patch): Body<crate::store::episodes::PersonalEpisodePatch>,
+) -> Result<Json<Value>> {
+    let episode = service.store.update_personal_episode(&id, patch).await?;
+    Ok(Json(serde_json::to_value(episode)?))
+}
+
+async fn delete_personal_episode(
+    State(service): State<Arc<Service>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    service.store.delete_personal_episode(&id).await?;
+    Ok(Json(json!({ "ok": true, "id": id })))
 }
 
 async fn dream_settings(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
@@ -460,6 +484,15 @@ async fn update_dream_settings(
 }
 
 async fn consolidate_memory(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
-    let outcome = service.consolidate_personal_memory(true).await?;
+    let outcome = tokio::spawn(async move { service.consolidate_personal_memory(true).await })
+        .await
+        .map_err(Fault::internal)??;
+    Ok(Json(serde_json::to_value(outcome)?))
+}
+
+async fn reconcile_memory(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
+    let outcome = tokio::spawn(async move { service.reconcile_personal_memory().await })
+        .await
+        .map_err(Fault::internal)??;
     Ok(Json(serde_json::to_value(outcome)?))
 }

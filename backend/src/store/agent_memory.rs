@@ -201,7 +201,7 @@ impl Store {
                      responsibility_id,scope_chat_id,agent_key,source,source_chat_id,source_run_id,
                      created_at,updated_at)
                      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                     ON CONFLICT(COALESCE(scope_chat_id,''),COALESCE(project_id,''),agent_key)
+                     ON CONFLICT(COALESCE(scope_chat_id,''),COALESCE(project_id,''),COALESCE(responsibility_id,''),agent_key)
                      WHERE agent_key IS NOT NULL DO UPDATE SET kind=excluded.kind,
                      text=excluded.text,responsibility_id=excluded.responsibility_id,
                      source=excluded.source,source_chat_id=excluded.source_chat_id,
@@ -257,16 +257,27 @@ impl Store {
         limit: Option<u32>,
     ) -> Result<Vec<WorkMemory>> {
         let trimmed_query = query.map(str::trim).filter(|text| !text.is_empty());
+        let mut fts_hits: Vec<WorkMemory> = Vec::new();
         if let Some(q) = trimmed_query {
             nonempty(q, 300, "memory search")?;
-            // Try FTS5 BM25 ranked recall first for clean word queries.
+            let has_cjk = q.chars().any(super::episodes::is_cjk_char);
             if let Some(fts_expr) = build_fts5_query(q)
                 && let Ok(rows) = self
-                    .recall_memory_fts(chat, &fts_expr, project_id, limit)
+                    .recall_memory_fts(
+                        chat,
+                        &fts_expr,
+                        project_id,
+                        if has_cjk { Some(24) } else { limit },
+                    )
                     .await
                 && !rows.is_empty()
             {
-                return Ok(rows);
+                if !has_cjk {
+                    return Ok(rows);
+                }
+                // Mixed CJK+ASCII query: blend FTS5 hits with CJK/ASCII term-scored candidates
+                // so entries matching BOTH Chinese and English terms outrank ASCII-only hits.
+                fts_hits = rows;
             }
         }
         let mut sql = QueryBuilder::<Sqlite>::new(
@@ -295,8 +306,17 @@ impl Store {
                 sql.push(" ORDER BY (m.scope_chat_id=")
                     .push_bind(&chat.id)
                     .push(") DESC,m.updated_at DESC,m.id LIMIT 120");
-                let candidates: Vec<WorkMemory> =
+                let mut candidates: Vec<WorkMemory> =
                     sql.build_query_as().fetch_all(&self.pool).await?;
+                if !fts_hits.is_empty() {
+                    let mut seen_ids: std::collections::HashSet<String> =
+                        candidates.iter().map(|m| m.id.clone()).collect();
+                    for hit in fts_hits {
+                        if seen_ids.insert(hit.id.clone()) {
+                            candidates.push(hit);
+                        }
+                    }
+                }
                 let mut scored: Vec<(f64, WorkMemory)> = candidates
                     .into_iter()
                     .filter_map(|m| {
@@ -316,6 +336,10 @@ impl Store {
                 });
                 let max = limit.unwrap_or(6) as usize;
                 return Ok(scored.into_iter().take(max).map(|(_, m)| m).collect());
+            }
+            if !fts_hits.is_empty() {
+                let max = limit.unwrap_or(6) as usize;
+                return Ok(fts_hits.into_iter().take(max).collect());
             }
             for word in query.split_whitespace().take(6) {
                 sql.push(" AND instr(lower(m.text || ' ' || COALESCE(m.agent_key,'')),lower(")

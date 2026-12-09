@@ -1273,6 +1273,158 @@
   color: var(--danger, #e5484d);
 }
 
+/* Sleep-Time Dreaming & Episodic Memory sections */
+.cy-work-memory-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.cy-dream-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cy-dream-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cy-dream-title-wrap h3 {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.cy-dream-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.cy-dream-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.cy-dream-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.cy-dream-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.cy-dream-idle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.cy-dream-idle .cy-select-wrap,
+.cy-dream-idle .cy-custom-select {
+  min-width: 110px;
+}
+
+.cy-dream-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+
+.cy-episode-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.cy-episode-toolbar h2 {
+  margin: 0;
+}
+
+.cy-episode-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cy-episode-filters {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cy-episode-filters .cy-btn.is-active {
+  background: var(--accent-soft, rgba(124, 92, 255, 0.14));
+  border-color: var(--accent, #7c5cff);
+  color: var(--accent, #7c5cff);
+}
+
+.cy-episode-search {
+  min-width: 190px;
+  max-width: 260px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+}
+
+.cy-work-card.is-episode.is-resolved {
+  opacity: 0.84;
+}
+
+.cy-episode-topic {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.cy-episode-entities {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 2px 0;
+}
+
+.cy-episode-entity {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface-2, rgba(128, 128, 128, 0.1));
+  border: 1px solid var(--border);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cy-work-panel,
   .cy-work-details > summary::before,

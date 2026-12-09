@@ -167,19 +167,47 @@ impl Service {
 
     pub(super) async fn summary_model(&self) -> Result<RegistryReply> {
         let settings = self.store.summary_settings().await?;
-        let id = match settings.model_id {
-            Some(id) => id,
-            None => {
-                self.store
-                    .models()
-                    .await?
-                    .into_iter()
-                    .min_by(|a, b| model_price(a).total_cmp(&model_price(b)))
-                    .ok_or_else(|| Fault::invalid("configure a model for summaries"))?
-                    .id
+        if let Some(id) = settings.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match self.store.resolve_model(&self.client, id).await {
+                Ok(resolved) => return Ok(resolved),
+                Err(error) => {
+                    tracing::warn!(
+                        model_id = id,
+                        %error,
+                        "configured summary model could not be resolved; falling back to available model"
+                    );
+                }
             }
-        };
-        self.store.resolve_model(&self.client, &id).await
+        }
+        let models = self.store.models().await?;
+        if models.is_empty() {
+            return Err(Fault::invalid("configure a model for summaries"));
+        }
+        let cheapest = models
+            .iter()
+            .filter(|m| {
+                let price = model_price(m);
+                price.is_finite() && price > 0.0
+            })
+            .min_by(|a, b| model_price(a).total_cmp(&model_price(b)));
+        if let Some(model) = cheapest {
+            return self.store.resolve_model(&self.client, &model.id).await;
+        }
+        // All configured models are subscription/unpriced (e.g. ChatGPT OAuth).
+        // Prefer the `top` coordinator's selected model if valid, otherwise first configured model.
+        if let Ok(top) = self.store.chat("top").await
+            && let Some(top_model_id) = top
+                .settings
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && models.iter().any(|m| m.id == top_model_id)
+            && let Ok(resolved) = self.store.resolve_model(&self.client, top_model_id).await
+        {
+            return Ok(resolved);
+        }
+        self.store.resolve_model(&self.client, &models[0].id).await
     }
 }
 

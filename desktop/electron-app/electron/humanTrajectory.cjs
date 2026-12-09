@@ -7,22 +7,24 @@
  * Zero Electron dependencies so every physical & kinematic invariant can be verified
  * directly under `node --test`.
  *
- * Physical & motor-control laws modeled at dt = 2ms (500 Hz internal integration,
- * sampled at realistic ~95-125 Hz USB mouse HID polling intervals):
+ * Physical & motor-control laws modeled at dt = 2ms (500 Hz internal integration
+ * AND default 500 Hz USB mouse HID reporting with realistic 1-3ms scheduling jitter
+ * and optical CPI pixel quantization):
  *
- * 1. Human Neuromuscular Actuator (first-order muscle activation lag tau_m ~ 22-38ms)
+ * 1. Human Neuromuscular Actuator (first-order muscle activation lag tau_m ~ 18-30ms)
  *    with Harris-Wolpert signal-dependent motor noise (noise scales with muscle force).
  * 2. Real Mousepad Stribeck Friction:
  *    - Static friction breakaway threshold (F_static > F_kinetic) on launch & micro-stops
  *    - Smooth Stribeck transition to kinetic sliding friction + viscous hand/pad damping
  *    - Elevated normal force & damping during button-held drag (`dragMode`)
- * 3. Persistent Human Hand Instability:
- *    - Continuous Ornstein-Uhlenbeck colored force drift (hand unsteadiness)
- *    - Band-limited 8-12 Hz physiological wrist micro-tremor
+ * 3. Multi-Band Physiological Hand Jitter & Tremor (visible at integer pixel scale):
+ *    - Low-frequency neuromuscular hand wander (2-4.2 Hz colored OU lateral drift)
+ *    - Non-stationary 8-12.4 Hz physiological wrist micro-tremor (breathing amplitude/phase)
+ *    - High-frequency 19-34 Hz fingertip / mousepad micro-texture jitter
  *    - Natural forearm/wrist pivot perpendicular curvature force
- * 4. Delayed Closed-Loop Visual Feedback (tau_vis ~ 60-105ms):
+ * 4. Delayed Closed-Loop Visual Feedback (tau_vis ~ 56-88ms):
  *    - Initial open-loop ballistic impulse + underdamped delayed braking produces
- *      high-probability (~80% on medium/long moves) natural momentum overshoot
+ *      high-probability (~80-86% on medium/long moves) natural momentum overshoot
  *    - Followed by continuous closed-loop visual micro-corrections (1-3 organic
  *      corrective homing submovements overcoming stiction) until settled on target
  */
@@ -39,7 +41,11 @@ function createRng(seed) {
   if (typeof seed !== "number" || !Number.isFinite(seed)) {
     return () => Math.random();
   }
-  let s = (seed >>> 0) || 0x9e3779b9;
+  // Murmur3 fmix32 avalanche so consecutive small integer seeds are statistically independent on call #1
+  let s = (Math.floor(seed) >>> 0) ^ 0x9e3779b9;
+  s = Math.imul(s ^ (s >>> 16), 0x85ebca6b) >>> 0;
+  s = Math.imul(s ^ (s >>> 13), 0xc2b2ae35) >>> 0;
+  s = ((s ^ (s >>> 16)) >>> 0) || 0x9e3779b9;
   return () => {
     s ^= (s << 13) >>> 0;
     s ^= s >>> 17;
@@ -83,8 +89,51 @@ function humanVelocityProgress(t, skew = 1.32) {
 }
 
 /**
+ * Create a persistent human Motor Persona for a browser session so every move
+ * shares consistent handedness, mousepad friction, base speed, tremor peak
+ * frequency, wrist arc habit, and a slowly drifting attention/fatigue rhythm.
+ */
+function createMousePersona(seed) {
+  const rand = createRng(seed);
+  return {
+    handedness: rand() < 0.88 ? "right" : "left",
+    speedScale: clamp(sampleLognormal(rand, 1.0, 0.11, 0.80, 1.24), 0.80, 1.24),
+    padFrictionScale: clamp(0.84 + rand() * 0.36, 0.84, 1.20),
+    gripDampingScale: clamp(0.88 + rand() * 0.26, 0.88, 1.14),
+    tremorFreqBase: 8.3 + rand() * 3.5, // individual 8.3-11.8 Hz wrist tremor peak
+    tremorGain: clamp(0.78 + rand() * 0.52, 0.78, 1.30),
+    overshootBias: clamp(0.82 + rand() * 0.38, 0.82, 1.20),
+    wristArcBias: clamp(0.78 + rand() * 0.44, 0.78, 1.22),
+    fatiguePhase: rand() * Math.PI * 2,
+    moveCount: 0,
+  };
+}
+
+/**
+ * Biomechanical two-link forearm/wrist directional anisotropy:
+ * horizontal wrist flexion/extension is brisker and cleaner than vertical
+ * finger-push/elbow-pull sweeps; the natural pronation-supination diagonal is
+ * smoother than the awkward cross-diagonal.
+ */
+function computeDirectionalAnisotropy(angle, handedness = "right") {
+  const cosA = Math.cos(angle);
+  const sinA = Math.sin(angle);
+  const horiz = cosA * cosA; // 1 on horizontal, 0 on vertical
+  const vert = sinA * sinA; // 1 on vertical, 0 on horizontal
+  // Right-handed natural diagonal: bottom-left <-> top-right (cosA*sinA < 0 in screen coords)
+  const naturalSign = handedness === "left" ? 1 : -1;
+  const diagAlignment = clamp(2 * cosA * sinA * naturalSign, -1, 1);
+
+  const durationScale = clamp(1.0 - 0.07 * horiz + 0.09 * vert - 0.05 * diagAlignment, 0.86, 1.18);
+  const lateralWanderScale = clamp(1.0 - 0.08 * horiz + 0.20 * vert - 0.08 * diagAlignment, 0.84, 1.28);
+  const curvatureScale = clamp(1.0 - 0.10 * diagAlignment + 0.08 * horiz, 0.85, 1.22);
+  return { durationScale, lateralWanderScale, curvatureScale };
+}
+
+/**
  * Pick a natural human click point inside an element's bounding rect.
  * Uses a 2D truncated Gaussian biased gently toward the cursor approach vector
+ * (and naturally left-of-center for wide text inputs/textareas where humans start reading)
  * while staying safely inside element margins so small targets never miss.
  */
 function pickHumanPointInRect(rect, opts = {}) {
@@ -95,18 +144,24 @@ function pickHumanPointInRect(rect, opts = {}) {
   const maxY = Math.max(1, Math.round(opts.viewportHeight || 820) - 1);
   const rand = createRng(opts.seed);
 
-  const cx = left + w * 0.5;
+  const tag = typeof opts.tag === "string" ? opts.tag.toLowerCase() : "";
+  const isTextField = (tag === "input" || tag === "textarea") && w >= 88;
+  const cx = isTextField
+    ? left + w * (0.24 + rand() * 0.20)
+    : left + w * 0.5;
   const cy = top + h * 0.5;
 
   if (w < 8 && h < 8) {
     return {
-      x: clamp(Math.round(cx), 1, maxX),
+      x: clamp(Math.round(left + w * 0.5), 1, maxX),
       y: clamp(Math.round(cy), 1, maxY),
     };
   }
 
   const marginX = Math.min(w * 0.24, Math.max(2, w * 0.14 + 2));
   const marginY = Math.min(h * 0.24, Math.max(2, h * 0.14 + 2));
+  const minSafeX = left + marginX;
+  const maxSafeX = left + w - marginX;
   const usableHalfW = Math.max(0, w * 0.5 - marginX);
   const usableHalfH = Math.max(0, h * 0.5 - marginY);
 
@@ -117,27 +172,33 @@ function pickHumanPointInRect(rect, opts = {}) {
     const ady = opts.fromY - cy;
     const adist = Math.hypot(adx, ady);
     if (adist > 12) {
-      biasX = (adx / adist) * Math.min(usableHalfW * 0.22, 14);
+      biasX = (adx / adist) * Math.min(usableHalfW * (isTextField ? 0.12 : 0.22), 14);
       biasY = (ady / adist) * Math.min(usableHalfH * 0.18, 6);
     }
   }
 
-  const sigmaX = Math.min(usableHalfW * 0.44, 24);
+  const sigmaX = Math.min(usableHalfW * (isTextField ? 0.28 : 0.44), 24);
   const sigmaY = Math.min(usableHalfH * 0.44, 12);
-  const offX = clamp(biasX + sampleNormal(rand) * sigmaX, -usableHalfW, usableHalfW);
+  const pickedX = clamp(cx + biasX + sampleNormal(rand) * sigmaX, minSafeX, maxSafeX);
   const offY = clamp(biasY + sampleNormal(rand) * sigmaY, -usableHalfH, usableHalfH);
 
   return {
-    x: clamp(Math.round(cx + offX), 1, maxX),
+    x: clamp(Math.round(pickedX), 1, maxX),
     y: clamp(Math.round(cy + offY), 1, maxY),
   };
 }
 
 /**
  * Generate realistic biomechanical click timing parameters (ms) and optional
- * 1px finger micro-slip during mouse button depression.
+ * 1px index-finger micro-slip during mouse button depression.
  */
-function sampleHumanClickTimings({ targetWidth = 48, targetHeight = 32, clickCount = 1, seed } = {}) {
+function sampleHumanClickTimings({
+  targetWidth = 48,
+  targetHeight = 32,
+  clickCount = 1,
+  handedness = "right",
+  seed,
+} = {}) {
   const rand = createRng(seed);
   const minDim = Math.min(Number(targetWidth) || 48, Number(targetHeight) || 32);
   const sizeFactor = minDim < 20 ? 1.28 : minDim > 80 ? 0.85 : 1.0;
@@ -151,9 +212,11 @@ function sampleHumanClickTimings({ targetWidth = 48, targetHeight = 32, clickCou
       c < clickCount - 1
         ? Math.round(sampleLognormal(rand, 88, 0.25, 48, 170))
         : 0;
-    const canSlip = minDim >= 24 && rand() < 0.35;
-    const slipX = canSlip ? (rand() < 0.5 ? -1 : 1) : 0;
-    const slipY = canSlip && rand() < 0.55 ? (rand() < 0.65 ? 1 : -1) : 0;
+    const canSlip = minDim >= 24 && rand() < 0.42;
+    // Right-handed index-finger press force naturally tilts gently down-right (+x, +y)
+    const rightBiasX = handedness === "left" ? 0.38 : 0.64;
+    const slipX = canSlip && rand() < 0.75 ? (rand() < rightBiasX ? 1 : -1) : 0;
+    const slipY = canSlip && rand() < 0.72 ? (rand() < 0.74 ? 1 : -1) : 0;
     presses.push({ holdMs, afterMs, slipX, slipY });
   }
 
@@ -220,13 +283,28 @@ function buildHumanMousePath(opts) {
   const isDrag = Boolean(opts.dragMode);
   const allowOvershoot = !isDrag && opts.overshoot !== false;
   const forceOvershoot = !isDrag && opts.overshoot === true;
+  const persona = opts.persona && typeof opts.persona === "object" ? opts.persona : null;
+  const handedness = persona?.handedness === "left" ? "left" : "right";
+  let attentionWave = 1.0;
+  if (persona) {
+    if (typeof persona.moveCount === "number") persona.moveCount += 1;
+    const phase = (Number(persona.moveCount) || 0) * 0.34 + (Number(persona.fatiguePhase) || 0);
+    attentionWave = 1.0 + 0.075 * Math.sin(phase);
+  }
+  const personaSpeed = clamp(Number(persona?.speedScale) || 1.0, 0.78, 1.28) * attentionWave;
+  const personaFriction = clamp(Number(persona?.padFrictionScale) || 1.0, 0.80, 1.25);
+  const personaDamping = clamp(Number(persona?.gripDampingScale) || 1.0, 0.84, 1.18);
+  const personaOvershoot = clamp(Number(persona?.overshootBias) || 1.0, 0.78, 1.25);
+  const personaArc = clamp(Number(persona?.wristArcBias) || 1.0, 0.75, 1.28);
+  const personaTremorGain = clamp(Number(persona?.tremorGain) || 1.0, 0.72, 1.38);
 
-  // Direction unit vectors
+  // Direction unit vectors & biomechanical arm/wrist directional anisotropy
   const ux0 = dx0 / dist0;
   const uy0 = dy0 / dist0;
   const nx0 = -uy0;
   const ny0 = ux0;
   const moveAngle = Math.atan2(dy0, dx0);
+  const aniso = computeDirectionalAnisotropy(moveAngle, handedness);
 
   // Fitts's Law index of difficulty -> informs natural muscle urgency & target duration
   const effTargetW = clamp(
@@ -236,16 +314,20 @@ function buildHumanMousePath(opts) {
   );
   const fittsId = Math.log2(dist0 / effTargetW + 1);
 
-  // Target time budget (seconds): realistic brisk human hand, scaled cleanly by Fitts's ID
+  // Target time budget (ms): realistic human hand scaled by Fitts's Law, anisotropy & persona
+  const baseMedianMs =
+    (isDrag
+      ? 240 + fittsId * 90 + Math.pow(dist0, 0.48) * 5.2
+      : 120 + fittsId * 74 + Math.pow(dist0, 0.48) * 4.6) *
+    aniso.durationScale /
+    personaSpeed;
   const defaultTotalMs = Math.round(
     sampleLognormal(
       rand,
-      isDrag
-        ? 210 + fittsId * 82 + Math.pow(dist0, 0.45) * 4.2
-        : 85 + fittsId * 62 + Math.pow(dist0, 0.44) * 3.4,
+      baseMedianMs,
       0.14,
-      isDrag ? 170 : 120,
-      isDrag ? 780 : 620
+      isDrag ? 200 : 145,
+      isDrag ? 1020 : 880
     )
   );
   const desiredDurationMs = clamp(
@@ -259,11 +341,11 @@ function buildHumanMousePath(opts) {
   // ==========================================================================
   const mass = 0.92 + rand() * 0.18; // mouse + coupled hand effective inertia
   // Stribeck friction: pressing down during drag increases normal force ~1.65x
-  const normalScale = isDrag ? 1.65 : 1.0;
+  const normalScale = (isDrag ? 1.65 : 1.0) * personaFriction;
   const frictionKinetic = (340 + rand() * 190) * normalScale; // px/s^2 equivalent sliding friction
   const frictionStatic = frictionKinetic * (1.38 + rand() * 0.24); // higher breakaway stiction!
   const stribeckVel = 28 + rand() * 16; // px/s transition from stiction to sliding
-  const viscousDamping = (isDrag ? 8.2 : 4.4) + rand() * 1.6; // s^-1 muscle + pad viscous drag
+  const viscousDamping = ((isDrag ? 8.2 : 4.4) + rand() * 1.6) * personaDamping; // s^-1 muscle + pad viscous drag
 
   // First-order neuromuscular force lag (18-30ms for crisp human wrist/forearm muscles)
   const muscleTau = (isDrag ? 0.026 : 0.018) + rand() * 0.011;
@@ -275,32 +357,57 @@ function buildHumanMousePath(opts) {
   if (forceOvershoot && dist0 > 20) {
     willOvershoot = true;
   } else if (allowOvershoot) {
-    const overshootProb = dist0 > 180 ? 0.86 : dist0 > 85 ? 0.80 : dist0 > 35 ? 0.58 : 0.30;
-    willOvershoot = rand() < overshootProb;
+    const baseProb = dist0 > 180 ? 0.86 : dist0 > 85 ? 0.80 : dist0 > 35 ? 0.58 : 0.30;
+    willOvershoot = rand() < clamp(baseProb * personaOvershoot, 0.15, 0.94);
   }
 
   // Imperfect open-loop ballistic aim point (humans don't have laser-exact open-loop motor gain!):
   // - When overshooting: ballistic motor plan aims ~4-22px past target + subtle lateral scatter
   // - When non-overshooting free move: often slightly undershoots short/lateral then micro-corrects
-  // - In drag mode: tight critically-damped tracking right onto target (zero wild overshoot)
+  // - In drag mode: tight critically-damped tracking with optional tiny 1-3px alignment settle
   let ballisticAimX = targetX;
   let ballisticAimY = targetY;
   let plannedOvershootPx = 0;
   if (willOvershoot) {
     plannedOvershootPx = clamp(
-      sampleLognormal(rand, 3.2 + Math.pow(dist0, 0.56) * 0.42, 0.32, 3.5, 22),
+      sampleLognormal(rand, (3.2 + Math.pow(dist0, 0.56) * 0.42) * personaOvershoot, 0.32, 3.5, 22),
       3.5,
       22
     );
-    const latScatter = sampleNormal(rand) * clamp(1.6 + dist0 * 0.014, 1.6, 12);
+    const latScatter =
+      sampleNormal(rand) * clamp((1.6 + dist0 * 0.014) * aniso.lateralWanderScale, 1.6, 13);
     ballisticAimX = clamp(targetX + ux0 * plannedOvershootPx + nx0 * latScatter, 0, maxX);
     ballisticAimY = clamp(targetY + uy0 * plannedOvershootPx + ny0 * latScatter, 0, maxY);
   } else if (!isDrag && dist0 > 55 && rand() < 0.7) {
     // Slight ballistic undershoot + lateral offset -> triggers natural forward micro-adjustment!
     const underMag = clamp(sampleLognormal(rand, 4.0 + dist0 * 0.014, 0.28, 3, 15), 3, 15);
-    const latScatter = sampleNormal(rand) * clamp(1.6 + dist0 * 0.011, 1.6, 9);
+    const latScatter =
+      sampleNormal(rand) * clamp((1.6 + dist0 * 0.011) * aniso.lateralWanderScale, 1.6, 9);
     ballisticAimX = clamp(targetX - ux0 * underMag + nx0 * latScatter, 0, maxX);
     ballisticAimY = clamp(targetY - uy0 * underMag + ny0 * latScatter, 0, maxY);
+  } else if (isDrag && dist0 > 180 && rand() < 0.38) {
+    // Controlled 1.5-2.8px drag alignment settle (strictly bounded <= 3px so sliders never overshoot wildly)
+    const dragMicroOver = 1.4 + rand() * 1.4;
+    const dragLat = sampleNormal(rand) * 1.1;
+    ballisticAimX = clamp(targetX + ux0 * dragMicroOver + nx0 * dragLat, 0, maxX);
+    ballisticAimY = clamp(targetY + uy0 * dragMicroOver + ny0 * dragLat, 0, maxY);
+  }
+
+  // Meyer Multi-Submovement Wrist-Reposition Waypoint for long cross-screen sweeps (> 560px):
+  // ~28% of long free sweeps exhibit a natural mid-way wrist-reposition / visual re-lock dip
+  // before accelerating into the final precision approach (breaks single-bell-curve uniformity!).
+  const useTwoStageSweep =
+    !isDrag &&
+    opts.submovement !== false &&
+    dist0 > 560 &&
+    rand() < 0.28;
+  let midWaypointX = targetX;
+  let midWaypointY = targetY;
+  if (useTwoStageSweep) {
+    const midFrac = 0.60 + rand() * 0.16;
+    const midLat = sampleNormal(rand) * clamp(12 + dist0 * 0.016, 12, 26);
+    midWaypointX = clamp(startX + dx0 * midFrac + nx0 * midLat, 2, maxX - 2);
+    midWaypointY = clamp(startY + dy0 * midFrac + ny0 * midLat, 2, maxY - 2);
   }
 
   // Natural closed-loop stiffness (omega_n) & damping ratio (zeta) calibrated to Fitts's time budget:
@@ -328,18 +435,23 @@ function buildHumanMousePath(opts) {
       ? (dist0 > 500 ? 0.93 : 0.91) + rand() * 0.045
       : 0.96 + rand() * 0.03;
 
-  // Smooth agonist motor-unit recruitment duration (shifts peak speed cleanly into ~30-38% of move)
+  // Smooth agonist motor-unit recruitment duration (shifts peak speed cleanly into ~28-38% of move;
+  // in drag mode, slightly gentler "grip-test" initial breakaway confirming item engagement!)
   const recruitSec = isDrag
-    ? clamp(targetBallisticSec * 0.34, 0.055, 0.115)
+    ? clamp(targetBallisticSec * 0.42, 0.068, 0.145)
     : clamp(targetBallisticSec * 0.28, 0.042, 0.095);
 
   // Wrist/forearm biomechanics arc force (curves the ballistic sweep organically)
-  const arcScale = typeof opts.arcFactor === "number" ? opts.arcFactor : isDrag ? 0.22 : 1.0;
-  // Right-handed wrist pivot naturally arcs slightly downward on horizontal sweeps
-  const horizontalBias = Math.abs(ux0) > 0.6 ? (ny0 > 0 ? 0.62 : 0.38) : 0.5;
+  const arcScale =
+    (typeof opts.arcFactor === "number" ? opts.arcFactor : isDrag ? 0.26 : 1.0) *
+    personaArc *
+    aniso.curvatureScale;
+  // Right-handed wrist pivot naturally arcs slightly downward on horizontal sweeps; left-handed mirrors
+  const downwardProb = handedness === "left" ? 0.38 : 0.65;
+  const horizontalBias = Math.abs(ux0) > 0.6 ? (ny0 > 0 ? downwardProb : 1 - downwardProb) : 0.5;
   const wristSign = rand() < horizontalBias ? 1 : -1;
-  const wristArcCoeff = clamp((0.42 + rand() * 0.58) * arcScale, 0, 1.4) * wristSign;
-  const sCurveInflection = !isDrag && dist0 > 170 && rand() < 0.3 ? -1 : 1;
+  const wristArcCoeff = clamp((0.42 + rand() * 0.58) * arcScale, 0, 1.45) * wristSign;
+  const sCurveInflection = !isDrag && dist0 > 170 && rand() < 0.34 ? -1 : 1;
 
   // Optional initial momentum bias from previous movement direction (`prevAngle`)
   let prevCarryX = 0;
@@ -349,7 +461,7 @@ function buildHumanMousePath(opts) {
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
     if (Math.abs(diff) < Math.PI * 0.72) {
-      const carryMag = clamp(dist0 * (0.085 + rand() * 0.06), 14, 68);
+      const carryMag = clamp(dist0 * (0.11 + rand() * 0.06), 18, 76);
       prevCarryX = Math.cos(opts.prevAngle) * carryMag;
       prevCarryY = Math.sin(opts.prevAngle) * carryMag;
     }
@@ -387,9 +499,11 @@ function buildHumanMousePath(opts) {
   let histIdx = 0;
 
   // Submovement phase state:
+  // "reposition": optional Meyer primary wrist-reposition sweep on long moves (>560px)
   // "ballistic": initial impulse + cerebellar-predicted transport toward ballisticAim (naturally overshoots!)
   // "homing": continuous closed-loop visual micro-adjustments (corrective wrist tugs overcoming stiction)
-  let phase = "ballistic";
+  let phase = useTwoStageSweep ? "reposition" : "ballistic";
+  let ballisticStartTime = 0;
   let passedBallisticPeak = false;
   let peakSpeedSeen = 0;
   let homingStartTime = 0;
@@ -399,6 +513,8 @@ function buildHumanMousePath(opts) {
   let microPulseFy = 0;
   let microAdjustments = 0;
   let settleAccum = 0;
+  let prevAx = 0;
+  let prevAy = 0;
   // Physiological static-friction tension ramp (finger steadily increases tangential
   // force against mousepad stiction whenever error persists at low speed)
   let stictionIntX = 0;
@@ -408,8 +524,11 @@ function buildHumanMousePath(opts) {
   let eyeBiasX = sampleNormal(rand) * (isDrag ? 0.4 : 2.6);
   let eyeBiasY = sampleNormal(rand) * (isDrag ? 0.4 : 2.6);
 
-  // Allow enough physics time to complete ballistic flight + overshoot turnaround + micro-homing
-  const simMaxTime = Math.max(0.55, Math.min(1.6, (desiredDurationMs / 1000) * 1.65 + 0.28));
+  // Allow enough physics time to complete submovements + overshoot turnaround + micro-homing
+  const simMaxTime = Math.max(
+    0.85,
+    Math.min(2.45, (desiredDurationMs / 1000) * 1.8 + (useTwoStageSweep ? 0.58 : 0.35))
+  );
   const maxSimSteps = Math.ceil(simMaxTime / dt);
   const rawTrace = [{ t: 0, x, y, vx: 0, vy: 0 }];
 
@@ -433,12 +552,26 @@ function buildHumanMousePath(opts) {
     const speed = Math.hypot(vx, vy);
     if (speed > peakSpeedSeen) peakSpeedSeen = speed;
 
-    // Check transition from ballistic transport into continuous visual micro-adjustment homing
-    if (phase === "ballistic") {
+    // Check Meyer multi-submovement transition: reposition -> ballistic -> homing
+    if (phase === "reposition") {
+      const projPx = (x - startX) * ux0 + (y - startY) * uy0;
+      const projFrac = projPx / Math.max(1, dist0);
+      const midDistNow = Math.hypot(midWaypointX - x, midWaypointY - y);
+      const reachedMid =
+        midDistNow < clamp(dist0 * 0.075, 32, 58) ||
+        projFrac > 0.72 ||
+        t > Math.max(0.24, targetBallisticSec * 0.92);
+      if (reachedMid) {
+        phase = "ballistic";
+        ballisticStartTime = t;
+        passedBallisticPeak = false;
+      }
+    } else if (phase === "ballistic") {
+      const ballisticElapsed = t - ballisticStartTime;
       const projPx = (x - startX) * ux0 + (y - startY) * uy0;
       const projFrac = projPx / Math.max(1, dist0);
       const alongVel = vx * ux0 + vy * uy0;
-      if (projFrac > 0.52) passedBallisticPeak = true;
+      if (projFrac > (ballisticStartTime > 0 ? 0.78 : 0.52)) passedBallisticPeak = true;
 
       const aimDistNow = Math.hypot(ballisticAimX - x, ballisticAimY - y);
       // For overshooting moves, let the hand physically cross target and decelerate into its
@@ -453,10 +586,10 @@ function buildHumanMousePath(opts) {
         !willOvershoot && passedBallisticPeak && aimDistNow < Math.max(7, dist0 * 0.055);
       const stalledNearEnd =
         passedBallisticPeak &&
-        t > recruitSec + 0.06 &&
+        ballisticElapsed > recruitSec + 0.06 &&
         speed < 60 &&
         (!willOvershoot || projPx > dist0 + 1.5);
-      const timedOutBallistic = t > Math.max(0.32, targetBallisticSec * 1.9);
+      const timedOutBallistic = ballisticElapsed > Math.max(0.32, targetBallisticSec * 1.9);
 
       if (
         reachedOvershootApex ||
@@ -478,13 +611,41 @@ function buildHumanMousePath(opts) {
     let uxCmd = 0;
     let uyCmd = 0;
 
-    if (phase === "ballistic") {
+    if (phase === "reposition") {
+      // Primary wrist-reposition submovement aiming at intermediate waypoint (creates organic
+      // mid-flight velocity modulation on long cross-screen sweeps without dead-stopping)
+      const midErrX = midWaypointX - visX;
+      const midErrY = midWaypointY - visY;
+      const launchRamp = 0.08 + 0.92 * minimumJerk(clamp(t / recruitSec, 0, 1));
+      uxCmd = (kpBase * 0.92 * midErrX - kdBase * 1.14 * visVx) * launchRamp;
+      uyCmd = (kpBase * 0.92 * midErrY - kdBase * 1.14 * visVy) * launchRamp;
+
+      if ((prevCarryX !== 0 || prevCarryY !== 0) && t < 0.14) {
+        const carryEnv = Math.exp(-t / 0.055);
+        uxCmd += prevCarryX * kpBase * 0.75 * carryEnv;
+        uyCmd += prevCarryY * kpBase * 0.75 * carryEnv;
+      }
+
+      const progressFrac = clamp(((x - startX) * ux0 + (y - startY) * uy0) / Math.max(1, dist0), 0, 1);
+      const arcEnvelope = Math.sin(Math.PI * progressFrac);
+      const arcForce =
+        wristArcCoeff *
+        arcEnvelope *
+        Math.min(10000, 520 + speed * 2.4 + dist0 * 5.2);
+      uxCmd += nx0 * arcForce;
+      uyCmd += ny0 * arcForce;
+    } else if (phase === "ballistic") {
       const aimErrX = ballisticAimX - visX;
       const aimErrY = ballisticAimY - visY;
       const aimErr = Math.hypot(aimErrX, aimErrY);
 
       // Smooth agonist muscle recruitment curve -> authentic static-friction breakaway & bell velocity!
-      const launchRamp = 0.08 + 0.92 * minimumJerk(clamp(t / recruitSec, 0, 1));
+      // When transitioning from a Meyer wrist-reposition submovement, briefly dip command gain (~34ms)
+      // so velocity organically troughs before accelerating into the final precision approach.
+      const launchRamp =
+        ballisticStartTime > 0
+          ? 0.36 + 0.64 * minimumJerk(clamp((t - ballisticStartTime) / 0.036, 0, 1))
+          : 0.08 + 0.92 * minimumJerk(clamp(t / recruitSec, 0, 1));
       uxCmd = (kpBase * aimErrX - kdBase * visVx) * launchRamp;
       uyCmd = (kpBase * aimErrY - kdBase * visVy) * launchRamp;
 
@@ -619,11 +780,18 @@ function buildHumanMousePath(opts) {
     const fAppliedY = fyMuscle + ouY * instabGain + fTremorY;
 
     // ========================================================================
-    // Mousepad Stribeck Friction (Static Stiction + Kinetic Sliding + Viscous Drag)
+    // Mousepad Stribeck Friction + 2/3 Power Law Curvature-Velocity Coupling
+    // (Lacquaniti-Terzuolo-Viviani: hand naturally slows slightly through tighter bends)
     // ========================================================================
     let ax = 0;
     let ay = 0;
     const appliedMag = Math.hypot(fAppliedX, fAppliedY);
+    const instKappa =
+      speed > 65
+        ? Math.abs(vx * prevAy - vy * prevAx) / (speed * speed * speed + 28000)
+        : 0;
+    const curvBrake = 1 + clamp(instKappa * 130, 0, 0.42);
+    const effViscous = viscousDamping * curvBrake;
 
     if (speed < 4.0) {
       // Static friction regime: mouse stays pinned until human muscle force exceeds F_static!
@@ -637,19 +805,21 @@ function buildHumanMousePath(opts) {
         const netMag = appliedMag - frictionKinetic;
         const uxF = fAppliedX / appliedMag;
         const uyF = fAppliedY / appliedMag;
-        ax = (uxF * netMag - viscousDamping * vx) / mass;
-        ay = (uyF * netMag - viscousDamping * vy) / mass;
+        ax = (uxF * netMag - effViscous * vx) / mass;
+        ay = (uyF * netMag - effViscous * vy) / mass;
       }
     } else {
-      // Smooth Stribeck kinetic friction opposing velocity + viscous damping
+      // Smooth Stribeck kinetic friction opposing velocity + curvature-coupled viscous damping
       const vRatio = speed / stribeckVel;
       const fCoulomb =
         frictionKinetic + (frictionStatic - frictionKinetic) * Math.exp(-vRatio * vRatio);
-      const fricX = -(vx / speed) * fCoulomb - viscousDamping * vx;
-      const fricY = -(vy / speed) * fCoulomb - viscousDamping * vy;
+      const fricX = -(vx / speed) * fCoulomb - effViscous * vx;
+      const fricY = -(vy / speed) * fCoulomb - effViscous * vy;
       ax = (fAppliedX + fricX) / mass;
       ay = (fAppliedY + fricY) / mass;
     }
+    prevAx = ax;
+    prevAy = ay;
 
     // Semi-implicit Euler integration (rock-solid energy stability for stiff springs & friction)
     const prevVx = vx;
@@ -711,69 +881,214 @@ function buildHumanMousePath(opts) {
   }
 
   // ==========================================================================
-  // 3. Resample 500 Hz Physical Trace at Realistic USB Mouse HID Polling Cadence
+  // 2.5 Four-Band Physiological Hand Jitter & Tremor Superposition (at 500 Hz)
+  //     Band 1: 2-4 Hz colored OU hand wander (scaled by directional anisotropy & persona)
+  //     Band 2: 8-12 Hz non-stationary wrist tremor (+ small-target isometric aiming tension)
+  //     Band 3: 19-34 Hz cloth-pad / fingertip micro-jitter
+  //     Band 4: Optical diagonal quantization / mousepad cloth-weave micro-texture slip
+  //     All bands enveloped smoothly to 0 at exact start and final 24ms target lock.
   // ==========================================================================
   const simTotalSec = Math.max(0.04, rawTrace[rawTrace.length - 1].t);
+  const jitterScale = clamp(
+    typeof opts.jitterFactor === "number" ? opts.jitterFactor : 1.0,
+    0,
+    2.5
+  );
+  if (jitterScale > 0 && rawTrace.length >= 6 && dist0 >= 12) {
+    const wanderTau = 0.085 + rand() * 0.055;
+    const wanderAmp =
+      (isDrag ? 0.72 : 1.55) *
+      jitterScale *
+      personaTremorGain *
+      aniso.lateralWanderScale *
+      clamp(Math.sqrt(dist0 / 280), 0.48, 1.35);
+    const tremorFreqBase = clamp(
+      Number(persona?.tremorFreqBase) || 8.2 + rand() * 4.2,
+      7.5,
+      13.0
+    ); // 8.2 - 12.4 Hz physiological wrist tremor (consistent per session persona)
+    const tremorModFreq = 1.4 + rand() * 1.5; // slow amplitude breathing
+    const tremorModPhase = rand() * Math.PI * 2;
+    const tremorAmpBase =
+      (isDrag ? 0.44 : 0.88) *
+      jitterScale *
+      personaTremorGain *
+      clamp(Math.sqrt(dist0 / 220), 0.55, 1.25);
+    const microTau = 0.011 + rand() * 0.006; // ~19-34 Hz fingertip / mousepad texture
+    const microAmp = (isDrag ? 0.22 : 0.44) * jitterScale * (0.75 + 0.25 * personaTremorGain);
+
+    let wanderN = 0;
+    let wanderT = 0;
+    let microN = 0;
+    let microT = 0;
+    let tremorPhase = rand() * Math.PI * 2;
+    let freqDrift = 0;
+
+    for (let k = 1; k < rawTrace.length - 1; k += 1) {
+      const cur = rawTrace[k];
+      const prev = rawTrace[k - 1];
+      const segDt = clamp(cur.t - prev.t, 0.001, 0.02);
+
+      // Local instantaneous tangent & normal vectors (fallback to chord direction near pauses)
+      const spd = Math.hypot(cur.vx, cur.vy);
+      const tx = spd > 18 ? cur.vx / spd : ux0;
+      const ty = spd > 18 ? cur.vy / spd : uy0;
+      const lnx = -ty;
+      const lny = tx;
+      const distToEnd = Math.hypot(targetX - cur.x, targetY - cur.y);
+
+      // Evolve Band 1: 2-4 Hz colored OU hand wander
+      const wDecay = Math.exp(-segDt / wanderTau);
+      const wStep = wanderAmp * Math.sqrt(Math.max(0, 1 - wDecay * wDecay));
+      wanderN = wanderN * wDecay + sampleNormal(rand) * wStep;
+      wanderT = wanderT * wDecay + sampleNormal(rand) * (wStep * 0.22);
+
+      // Evolve Band 2: non-stationary 8-12.4 Hz wrist tremor (drifting frequency, breathing amplitude,
+      // + subtle isometric muscle co-contraction tremor boost when homing onto tiny targets < 28px)
+      const fDecay = Math.exp(-segDt / 0.16);
+      freqDrift =
+        freqDrift * fDecay +
+        sampleNormal(rand) * 1.1 * Math.sqrt(Math.max(0, 1 - fDecay * fDecay));
+      const instFreq = clamp(tremorFreqBase + freqDrift, 7.2, 13.8);
+      tremorPhase += 2 * Math.PI * instFreq * segDt;
+      const breath =
+        0.62 + 0.52 * (0.5 + 0.5 * Math.sin(2 * Math.PI * tremorModFreq * cur.t + tremorModPhase));
+      const precisionTenseBoost = !isDrag && effTargetW < 28 && distToEnd < 52 ? 1.26 : 1.0;
+      const tremN = Math.sin(tremorPhase) * tremorAmpBase * breath * precisionTenseBoost;
+      const tremT =
+        Math.cos(tremorPhase * 1.07 + 0.6) *
+        tremorAmpBase *
+        breath *
+        precisionTenseBoost *
+        (isDrag ? 0.1 : 0.22);
+
+      // Evolve Band 3: 19-34 Hz cloth-pad / optical micro-jitter
+      const mDecay = Math.exp(-segDt / microTau);
+      const mStep = microAmp * Math.sqrt(Math.max(0, 1 - mDecay * mDecay));
+      microN = microN * mDecay + sampleNormal(rand) * mStep;
+      microT = microT * mDecay + sampleNormal(rand) * (mStep * 0.2);
+
+      // Band 4: Optical diagonal quantization / mousepad cloth-weave micro-texture perturbation
+      const textureN =
+        spd > 180 &&
+        Math.abs(tx) > 0.22 &&
+        Math.abs(ty) > 0.22 &&
+        rand() < 0.08 * clamp(jitterScale, 0, 1.5)
+          ? (rand() < 0.5 ? -1 : 1) * (0.28 + rand() * 0.22) * clamp(jitterScale, 0, 1.6)
+          : 0;
+
+      // Smooth boundary envelope: zero at t=0 and smoothly locked to 0 in final 24ms landing
+      const startEnv = minimumJerk(clamp(cur.t / 0.028, 0, 1));
+      const endEnv = minimumJerk(clamp((simTotalSec - cur.t) / 0.024, 0, 1));
+      const nearEndScale = isDrag
+        ? clamp(distToEnd / 18, 0.22, 1.0)
+        : clamp(distToEnd / 14, 0.35, 1.0);
+      const env = startEnv * endEnv * nearEndScale;
+
+      const offN = (wanderN + tremN + microN + textureN) * env;
+      // Keep tangential jitter conservative in drag mode so sliders never overshoot past target
+      const offT = isDrag ? 0 : (wanderT + tremT + microT) * env * 0.65;
+
+      cur.x = clamp(cur.x + lnx * offN + tx * offT, 0, maxX);
+      cur.y = clamp(cur.y + lny * offN + ty * offT, 0, maxY);
+    }
+  }
+
+  // ==========================================================================
+  // 3. Resample 500 Hz Physical Trace at 500 Hz USB Mouse HID Polling Cadence
+  //    (with realistic 1-3ms HID jitter, optical CPI quantization & strict stride cap)
+  // ==========================================================================
   // Honor explicit durationMs accurately, or scale smoothly toward desiredDurationMs
   const timeScale =
     typeof opts.durationMs === "number"
       ? (desiredDurationMs / 1000) / simTotalSec
       : clamp((desiredDurationMs / 1000) / simTotalSec, 0.72, 1.32);
-  const finalDurationMs = clamp(Math.round(simTotalSec * timeScale * 1000), 45, 3000);
+  const finalDurationMs = clamp(Math.round(simTotalSec * timeScale * 1000), 45, 3200);
 
-  const pollIntervalMs = isDrag ? 9.5 : 8.5; // ~105-120 Hz realistic HID polling
-  const autoSamples = clamp(Math.round(finalDurationMs / pollIntervalMs), 12, 82);
+  const pollingHz = clamp(Number(opts.pollingHz) || 500, 60, 1000);
+  const pollIntervalMs = 1000 / pollingHz; // 2.0ms at default 500 Hz USB HID polling!
+  const minEmitDelayMs = pollingHz >= 300 ? 1 : pollingHz >= 180 ? 2 : 4;
+  const autoSamples = clamp(Math.round(finalDurationMs / pollIntervalMs), 28, 900);
+  const explicitSteps = typeof opts.steps === "number";
   const sampleCount = clamp(
-    typeof opts.steps === "number" ? Math.round(opts.steps) : autoSamples,
+    explicitSteps ? Math.round(opts.steps) : autoSamples,
     5,
-    140
+    960
   );
 
-  // Generate realistic uneven HID sample timestamps (7-12ms USB polling jitter)
+  // Generate realistic uneven USB HID interrupt sample timestamps (mean = pollIntervalMs)
   const rawIntervals = [];
   let intervalSum = 0;
   for (let i = 0; i < sampleCount; i += 1) {
-    const jitter = 0.78 + rand() * 0.44;
+    const jitter = 0.72 + rand() * 0.56;
     rawIntervals.push(jitter);
     intervalSum += jitter;
   }
 
+  function interpolateTraceAt(simT) {
+    const clampedT = clamp(simT, 0, simTotalSec);
+    let lo = 0;
+    let hi = rawTrace.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (rawTrace[mid].t <= clampedT) lo = mid;
+      else hi = mid;
+    }
+    const a = rawTrace[lo];
+    const b = rawTrace[hi];
+    const span = Math.max(1e-6, b.t - a.t);
+    const alpha = clamp((clampedT - a.t) / span, 0, 1);
+    return {
+      x: clamp(Math.round(a.x + (b.x - a.x) * alpha), 0, maxX),
+      y: clamp(Math.round(a.y + (b.y - a.y) * alpha), 0, maxY),
+    };
+  }
+
+  const maxStepPx = explicitSteps
+    ? Infinity
+    : pollingHz >= 350
+      ? isDrag
+        ? 6
+        : 9
+      : isDrag
+        ? 12
+        : 18;
   const sampled = [];
-  let traceCursor = 0;
   let elapsedMs = 0;
   let emittedMs = 0;
+  let prevSimT = 0;
   let prevX = Math.round(startX);
   let prevY = Math.round(startY);
 
-  for (let i = 0; i < sampleCount; i += 1) {
-    const dtMs = (rawIntervals[i] / intervalSum) * finalDurationMs;
-    elapsedMs += dtMs;
-    const isFinal = i === sampleCount - 1;
-    const simT = isFinal ? simTotalSec : clamp((elapsedMs / finalDurationMs) * simTotalSec, 0, simTotalSec);
-
-    while (traceCursor < rawTrace.length - 2 && rawTrace[traceCursor + 1].t < simT) {
-      traceCursor += 1;
+  const pushPoint = (x, y, rawDelayMs, isFinal, strideCap = Infinity) => {
+    const gap = Math.hypot(x - prevX, y - prevY);
+    if (Number.isFinite(strideCap) && gap > strideCap) {
+      const extra = clamp(Math.ceil(gap / Math.max(2, strideCap - 1)), 2, 16);
+      const sx = prevX;
+      const sy = prevY;
+      const stepDelay = Math.max(minEmitDelayMs, rawDelayMs / extra);
+      for (let k = 1; k <= extra; k += 1) {
+        const isLastSub = isFinal && k === extra;
+        const t = k / extra;
+        const ix = isLastSub ? x : clamp(Math.round(sx + (x - sx) * t), 0, maxX);
+        const iy = isLastSub ? y : clamp(Math.round(sy + (y - sy) * t), 0, maxY);
+        pushPoint(ix, iy, stepDelay, isLastSub, Infinity);
+      }
+      return;
     }
-    const a = rawTrace[traceCursor];
-    const b = rawTrace[Math.min(rawTrace.length - 1, traceCursor + 1)];
-    const span = Math.max(1e-6, b.t - a.t);
-    const alpha = clamp((simT - a.t) / span, 0, 1);
-
-    const x = isFinal ? endX : clamp(Math.round(a.x + (b.x - a.x) * alpha), 0, maxX);
-    const y = isFinal ? endY : clamp(Math.round(a.y + (b.y - a.y) * alpha), 0, maxY);
     const mx = x - prevX;
     const my = y - prevY;
-    const delayMs = clamp(Math.round(dtMs), 4, 45);
+    const delayMs = clamp(Math.round(rawDelayMs), minEmitDelayMs, 45);
 
-    // Keep realistic brief static-friction launch / micro-adjustment pauses by folding
-    // redundant zero-movement ticks into the prior sample's dwell (capped at 48ms)
+    // Authentic optical mouse CPI quantization: zero-pixel-delta 500 Hz poll frames
+    // fold cleanly into the next motion packet's inter-event dwell (capped at 48ms)
     if (mx === 0 && my === 0 && sampled.length > 0 && (!isFinal || (prevX === endX && prevY === endY))) {
       const prevSample = sampled[sampled.length - 1];
-      const nextDelay = clamp(prevSample.delayMs + delayMs, 4, 48);
+      const nextDelay = clamp(prevSample.delayMs + delayMs, minEmitDelayMs, 48);
       emittedMs += nextDelay - prevSample.delayMs;
       prevSample.delayMs = nextDelay;
       prevSample.tMs = emittedMs;
-      continue;
+      return;
     }
 
     emittedMs += delayMs;
@@ -787,6 +1102,45 @@ function buildHumanMousePath(opts) {
     });
     prevX = x;
     prevY = y;
+  };
+
+  for (let i = 0; i < sampleCount; i += 1) {
+    const dtMs = (rawIntervals[i] / intervalSum) * finalDurationMs;
+    elapsedMs += dtMs;
+    const isFinal = i === sampleCount - 1;
+    const simT = isFinal ? simTotalSec : clamp((elapsedMs / finalDurationMs) * simTotalSec, 0, simTotalSec);
+    const pt = isFinal ? { x: endX, y: endY } : interpolateTraceAt(simT);
+    const stepDist = Math.hypot(pt.x - prevX, pt.y - prevY);
+    const strideCap = i === 0 || isFinal ? Math.min(maxStepPx, 5) : maxStepPx;
+
+    if (stepDist > strideCap && Number.isFinite(strideCap)) {
+      // Subdivide fast peak or edge hop directly along the 500 Hz physical spline
+      const subCount = clamp(Math.ceil(stepDist / Math.max(2, strideCap * 0.85)), 2, 16);
+      const subDt = Math.max(minEmitDelayMs, dtMs / subCount);
+      const segStartX = prevX;
+      const segStartY = prevY;
+      for (let s = 1; s <= subCount; s += 1) {
+        const subIsFinal = isFinal && s === subCount;
+        const frac = s / subCount;
+        let subPt;
+        if (subIsFinal) {
+          subPt = { x: endX, y: endY };
+        } else if (isFinal) {
+          // Smooth minimum-jerk micro-landing onto final pixel
+          const mj = minimumJerk(frac);
+          subPt = {
+            x: clamp(Math.round(segStartX + (endX - segStartX) * mj), 0, maxX),
+            y: clamp(Math.round(segStartY + (endY - segStartY) * mj), 0, maxY),
+          };
+        } else {
+          subPt = interpolateTraceAt(prevSimT + (simT - prevSimT) * frac);
+        }
+        pushPoint(subPt.x, subPt.y, subDt, subIsFinal, strideCap);
+      }
+    } else {
+      pushPoint(pt.x, pt.y, dtMs, isFinal, strideCap);
+    }
+    prevSimT = simT;
   }
 
   if (sampled.length === 0) {
@@ -811,7 +1165,7 @@ function buildHumanMousePath(opts) {
  */
 function buildHumanDragPath(opts) {
   const dist = Math.hypot((opts.toX || 0) - (opts.fromX || 0), (opts.toY || 0) - (opts.fromY || 0));
-  const defaultDuration = clamp(Math.round(195 + Math.pow(dist, 0.58) * 11.5), 175, 800);
+  const defaultDuration = clamp(Math.round(230 + Math.pow(dist, 0.6) * 12.2), 200, 960);
   return buildHumanMousePath({
     ...opts,
     durationMs: typeof opts.durationMs === "number" ? opts.durationMs : defaultDuration,
@@ -898,13 +1252,308 @@ function buildHumanTypingDelays(text, { wpm = 115, seed } = {}) {
   });
 }
 
+/**
+ * Split large scroll distances into 1-4 realistic human finger flicks separated by
+ * natural finger-reset pauses and optional 1-3px unconscious hand micro-drift,
+ * while preserving the exact integer delta sum.
+ */
+function buildHumanScrollFlicks({ deltaX = 0, deltaY = 0, smooth = true, seed } = {}) {
+  const totalX = Math.round(Number(deltaX) || 0);
+  const totalY = Math.round(Number(deltaY) || 0);
+  if (totalX === 0 && totalY === 0) return [];
+  if (!smooth) {
+    return [
+      {
+        chunks: [{ deltaX: totalX, deltaY: totalY, delayMs: 0 }],
+        pauseAfterMs: 0,
+        driftX: 0,
+        driftY: 0,
+      },
+    ];
+  }
+  const rand = createRng(seed);
+  const magnitude = Math.max(Math.abs(totalX), Math.abs(totalY));
+  if (magnitude <= 580) {
+    return [
+      {
+        chunks: buildHumanScrollChunks({
+          deltaX: totalX,
+          deltaY: totalY,
+          smooth: true,
+          seed: typeof seed === "number" ? seed + 1 : undefined,
+        }),
+        pauseAfterMs: 0,
+        driftX: 0,
+        driftY: 0,
+      },
+    ];
+  }
+  const flickCount = clamp(Math.round(magnitude / 460), 2, 5);
+  const weights = [];
+  let weightSum = 0;
+  for (let i = 0; i < flickCount; i += 1) {
+    const w = 0.78 + rand() * 0.44;
+    weights.push(w);
+    weightSum += w;
+  }
+  const flicks = [];
+  let accX = 0;
+  let accY = 0;
+  for (let i = 0; i < flickCount; i += 1) {
+    const isLast = i === flickCount - 1;
+    const fx = isLast ? totalX - accX : Math.round((totalX * weights[i]) / weightSum);
+    const fy = isLast ? totalY - accY : Math.round((totalY * weights[i]) / weightSum);
+    accX += fx;
+    accY += fy;
+    if (fx === 0 && fy === 0 && !isLast) continue;
+    const subSeed = typeof seed === "number" ? seed + 31 * (i + 1) : undefined;
+    flicks.push({
+      chunks: buildHumanScrollChunks({ deltaX: fx, deltaY: fy, smooth: true, seed: subSeed }),
+      pauseAfterMs: isLast
+        ? 0
+        : Math.round(sampleLognormal(rand, 145, 0.28, 75, 290)),
+      driftX: isLast ? 0 : Math.round(clamp(sampleNormal(rand) * 1.4, -3, 3)),
+      driftY: isLast ? 0 : Math.round(clamp(sampleNormal(rand) * 1.4, -3, 3)),
+    });
+  }
+  return flicks;
+}
+
+/**
+ * Sample realistic human key depression duration (ms) via lognormal distribution.
+ */
+function sampleHumanKeyHoldMs({ rapid = false, isSpecial = false, seed } = {}) {
+  const rand = createRng(seed);
+  if (rapid) {
+    return Math.round(sampleLognormal(rand, 48, 0.28, 22, 108));
+  }
+  const median = isSpecial ? 74 : 62;
+  return Math.round(sampleLognormal(rand, median, 0.27, 30, 145));
+}
+
+/**
+ * Sample organic human cognitive/motor reaction micro-pauses between browser actions.
+ */
+function sampleHumanPauseMs(kind = "between_batch", seed) {
+  const rand = createRng(seed);
+  switch (kind) {
+    case "after_scroll":
+      return Math.round(sampleLognormal(rand, 128, 0.28, 65, 260));
+    case "after_click_focus":
+      return Math.round(sampleLognormal(rand, 118, 0.30, 55, 260));
+    case "before_submit":
+      return Math.round(sampleLognormal(rand, 148, 0.30, 70, 320));
+    case "post_click":
+      return Math.round(sampleLognormal(rand, 82, 0.28, 42, 175));
+    case "pre_press":
+      return Math.round(sampleLognormal(rand, 46, 0.30, 20, 115));
+    case "between_batch":
+    default:
+      return Math.round(sampleLognormal(rand, 108, 0.30, 50, 240));
+  }
+}
+
+/**
+ * Generate realistic physiological 1-2px hand micro-tremor twitches while resting
+ * on a target during pre-click visual fixation or hover dwell, strictly bounded
+ * inside safe target interior bounds so clicks never miss.
+ */
+function buildHumanDwellTremor({
+  x,
+  y,
+  durationMs = 80,
+  rect = null,
+  viewportWidth = 1280,
+  viewportHeight = 800,
+  seed,
+} = {}) {
+  const dur = clamp(Math.round(Number(durationMs) || 0), 0, 5000);
+  if (dur < 36) return [];
+  const rand = createRng(seed);
+  const maxX = Math.max(1, Math.round(viewportWidth) - 1);
+  const maxY = Math.max(1, Math.round(viewportHeight) - 1);
+  const baseX = clamp(Math.round(Number(x) || 0), 1, maxX);
+  const baseY = clamp(Math.round(Number(y) || 0), 1, maxY);
+
+  let minSafeX = 1;
+  let maxSafeX = maxX;
+  let minSafeY = 1;
+  let maxSafeY = maxY;
+  if (Array.isArray(rect) && rect.length === 4) {
+    const minDim = Math.min(Number(rect[2]) || 0, Number(rect[3]) || 0);
+    if (minDim < 18) return []; // tiny icon: stay rock steady
+    minSafeX = clamp(Math.round(rect[0]) + 3, 1, maxX);
+    maxSafeX = clamp(Math.round(rect[0] + rect[2]) - 3, minSafeX, maxX);
+    minSafeY = clamp(Math.round(rect[1]) + 3, 1, maxY);
+    maxSafeY = clamp(Math.round(rect[1] + rect[3]) - 3, minSafeY, maxY);
+  }
+
+  // ~62% of short pre-click dwells and ~90% of longer hovers show 1-4 gentle 1px micro-tremors
+  const prob = dur >= 180 ? 0.92 : 0.65;
+  if (rand() > prob) return [];
+
+  const maxEvents = clamp(Math.floor(dur / 45), 1, 6);
+  const count = clamp(1 + Math.floor(rand() * maxEvents), 1, maxEvents);
+  const events = [];
+  let curX = baseX;
+  let curY = baseY;
+  let spentMs = 0;
+
+  for (let i = 0; i < count; i += 1) {
+    const remaining = dur - spentMs;
+    if (remaining < 24) break;
+    const waitMs = Math.round(
+      clamp((remaining / (count - i + 1)) * (0.65 + rand() * 0.7), 16, Math.max(18, remaining - 8))
+    );
+    const dx = rand() < 0.72 ? (rand() < 0.5 ? -1 : 1) : 0;
+    const dy = dx === 0 || rand() < 0.55 ? (rand() < 0.5 ? -1 : 1) : 0;
+    // Gently pull back toward baseX/baseY if already 2px away
+    const candX = clamp(
+      Math.abs(curX + dx - baseX) <= 2 ? curX + dx : baseX + Math.sign(baseX - curX),
+      minSafeX,
+      maxSafeX
+    );
+    const candY = clamp(
+      Math.abs(curY + dy - baseY) <= 2 ? curY + dy : baseY + Math.sign(baseY - curY),
+      minSafeY,
+      maxSafeY
+    );
+    if (candX === curX && candY === curY) continue;
+    spentMs += waitMs;
+    events.push({
+      x: candX,
+      y: candY,
+      delayMs: waitMs,
+      movementX: candX - curX,
+      movementY: candY - curY,
+    });
+    curX = candX;
+    curY = candY;
+  }
+  return events;
+}
+
+/**
+ * Generate an organic post-click wrist-relaxation micro-drift (2-7px over 38-95ms
+ * at 500 Hz polling cadence). Real humans relax their index finger & wrist grip right
+ * after button release on ~38% of standalone clicks, producing a soft 1px-per-step
+ * continuation/down-right drift instead of freezing dead at the click pixel.
+ */
+function buildPostClickRelaxDrift({
+  x,
+  y,
+  prevAngle,
+  viewportWidth = 1280,
+  viewportHeight = 800,
+  persona = null,
+  pollingHz = 500,
+  force = false,
+  seed,
+} = {}) {
+  const rand = createRng(seed);
+  if (!force && rand() > 0.38) return [];
+
+  const maxX = Math.max(4, Math.round(viewportWidth) - 1);
+  const maxY = Math.max(4, Math.round(viewportHeight) - 1);
+  const startX = clamp(Math.round(Number(x) || 0), 2, maxX - 2);
+  const startY = clamp(Math.round(Number(y) || 0), 2, maxY - 2);
+
+  const handedness = persona?.handedness === "left" ? "left" : "right";
+  // Natural wrist-relaxation vector: slightly downward-right for right-hand, downward-left for left-hand
+  let dirX = handedness === "left" ? -0.55 : 0.55;
+  let dirY = 0.83;
+  if (typeof prevAngle === "number" && Number.isFinite(prevAngle)) {
+    dirX = dirX * 0.65 + Math.cos(prevAngle) * 0.35;
+    dirY = dirY * 0.65 + Math.sin(prevAngle) * 0.35;
+  }
+  const baseAngle = Math.atan2(dirY, dirX) + sampleNormal(rand) * 0.52;
+  const driftDist = clamp(2.2 + rand() * 4.6, 2.0, 6.8);
+  const endX = clamp(Math.round(startX + Math.cos(baseAngle) * driftDist), 2, maxX - 2);
+  const endY = clamp(Math.round(startY + Math.sin(baseAngle) * driftDist), 2, maxY - 2);
+  if (Math.hypot(endX - startX, endY - startY) < 1.5) return [];
+
+  const hz = clamp(Number(pollingHz) || 500, 60, 1000);
+  const pollMs = 1000 / hz;
+  const minDelayMs = hz >= 300 ? 1 : hz >= 180 ? 2 : 4;
+  const durationMs = Math.round(sampleLognormal(rand, 62, 0.24, 38, 95));
+  const totalFrames = clamp(Math.round(durationMs / pollMs), 10, 60);
+
+  const points = [];
+  let prevX = startX;
+  let prevY = startY;
+  let emittedMs = 0;
+  let pendingDelay = 0;
+  // Gentle initial post-release latency (10-22ms) before finger relaxes off the button
+  const initialLeadMs = Math.round(10 + rand() * 12);
+
+  for (let i = 1; i <= totalFrames; i += 1) {
+    const frac = i / totalFrames;
+    const ease = minimumJerk(frac);
+    const stepDelay = Math.max(minDelayMs, Math.round(pollMs * (0.75 + rand() * 0.5)));
+    pendingDelay += i === 1 ? initialLeadMs : stepDelay;
+
+    const targetFx = startX + (endX - startX) * ease;
+    const targetFy = startY + (endY - startY) * ease;
+    let nx = i === totalFrames ? endX : clamp(Math.round(targetFx), 2, maxX - 2);
+    let ny = i === totalFrames ? endY : clamp(Math.round(targetFy), 2, maxY - 2);
+
+    // Keep each relax-drift tick to at most 1px per axis so it glides imperceptibly smoothly
+    const dx = clamp(nx - prevX, -1, 1);
+    const dy = clamp(ny - prevY, -1, 1);
+    nx = prevX + dx;
+    ny = prevY + dy;
+
+    if (dx === 0 && dy === 0) continue;
+    const delayMs = clamp(pendingDelay, minDelayMs, 42);
+    pendingDelay = 0;
+    emittedMs += delayMs;
+    points.push({
+      x: nx,
+      y: ny,
+      delayMs,
+      movementX: dx,
+      movementY: dy,
+      tMs: emittedMs,
+    });
+    prevX = nx;
+    prevY = ny;
+  }
+
+  // Finish any remaining 1px step cleanly if rounding stopped 1px short of endX/endY
+  while (prevX !== endX || prevY !== endY) {
+    const dx = Math.sign(endX - prevX);
+    const dy = Math.sign(endY - prevY);
+    const delayMs = clamp(Math.round(pollMs * (2.5 + rand() * 2.5)), minDelayMs, 24);
+    emittedMs += delayMs;
+    prevX += dx;
+    prevY += dy;
+    points.push({
+      x: prevX,
+      y: prevY,
+      delayMs,
+      movementX: dx,
+      movementY: dy,
+      tMs: emittedMs,
+    });
+  }
+
+  return points;
+}
+
 module.exports = {
+  createMousePersona,
+  computeDirectionalAnisotropy,
   buildHumanMousePath,
   buildHumanDragPath,
+  buildHumanDwellTremor,
+  buildPostClickRelaxDrift,
   buildHumanScrollChunks,
+  buildHumanScrollFlicks,
   buildHumanTypingDelays,
   pickHumanPointInRect,
   sampleHumanClickTimings,
+  sampleHumanKeyHoldMs,
+  sampleHumanPauseMs,
   sampleLognormal,
   clamp,
   minimumJerk,
