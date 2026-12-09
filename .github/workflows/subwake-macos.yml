@@ -1,0 +1,69 @@
+name: Subwake macOS
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - ".github/workflows/subwake-macos.yml"
+      - ".nvmrc"
+      - "backend/**"
+      - "desktop/assets/**"
+      - "desktop/electron-app/**"
+      - "installer/sign-update.cjs"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: desktop/electron-app/package-lock.json
+      - uses: dtolnay/rust-toolchain@e081816240890017053eacbb1bdf337761dc5582 # 1.95.0
+      - name: Build the app and disk image
+        working-directory: desktop/electron-app
+        run: |
+          npm ci
+          npm run typecheck
+          npm run package:mac
+      - name: Verify update selection and desktop IPC
+        working-directory: desktop/electron-app
+        run: node --test tests/desktopUpdates.test.mjs tests/electron.test.mjs tests/v1Transport.test.mjs tests/builtin-browser.test.mjs
+      - name: Verify the packaged backend
+        run: |
+          hdiutil verify dist-macos/*/Subwake-macos-*.dmg
+          node desktop/electron-app/scripts/smoke-macos.mjs dist-macos/*/dmg-content/Subwake.app
+      - name: Verify Keychain round trip
+        shell: bash
+        run: |
+          cargo test --locked --release --manifest-path backend/Cargo.toml --lib provider::secret::macos::tests::envelope_round_trips_and_rejects_tampering
+          original_keychain="$(security default-keychain -d user | tr -d '"' | sed 's/^ *//')"
+          test_keychain="$RUNNER_TEMP/subwake-smoke.keychain-db"
+          test_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$test_password" "$test_keychain"
+          trap 'security default-keychain -d user -s "$original_keychain"; security delete-keychain "$test_keychain"' EXIT
+          security default-keychain -d user -s "$test_keychain"
+          security unlock-keychain -p "$test_password" "$test_keychain"
+          security set-keychain-settings -lut 1200 "$test_keychain"
+          cargo test --locked --release --manifest-path backend/Cargo.toml --lib provider::secret::macos::tests::macos_keychain_round_trip -- --ignored
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: Subwake-macos-${{ matrix.arch }}-test-build
+          path: dist-macos/*/Subwake-macos-*.dmg
+          if-no-files-found: error
