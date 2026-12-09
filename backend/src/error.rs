@@ -9,6 +9,8 @@ use std::fmt;
 #[derive(Clone, Debug)]
 pub struct Fault {
     status: StatusCode,
+    provider_status: Option<StatusCode>,
+    provider_account: Option<String>,
     transient_transport: bool,
     retry_after_ms: Option<i64>,
     pub code: &'static str,
@@ -21,6 +23,8 @@ impl Fault {
     pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
+            provider_status: None,
+            provider_account: None,
             transient_transport: false,
             retry_after_ms: None,
             code,
@@ -49,14 +53,18 @@ impl Fault {
             ..Self::upstream(message)
         }
     }
+    pub(crate) fn with_provider_response(mut self, status: StatusCode, account: Option<&str>) -> Self {
+        self.provider_status = Some(status);
+        self.provider_account = account.map(str::to_owned);
+        self
+    }
+    pub(crate) fn provider_response(&self) -> Option<(StatusCode, Option<&str>)> {
+        Some((self.provider_status?, self.provider_account.as_deref()))
+    }
     pub fn rate_limited(message: impl Into<String>, retry_after_ms: Option<i64>) -> Self {
-        Self {
-            status: StatusCode::TOO_MANY_REQUESTS,
-            transient_transport: false,
-            retry_after_ms,
-            code: "rate_limited",
-            message: message.into(),
-        }
+        let mut fault = Self::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message);
+        fault.retry_after_ms = retry_after_ms;
+        fault
     }
     pub fn is_transient_transport(&self) -> bool {
         self.transient_transport

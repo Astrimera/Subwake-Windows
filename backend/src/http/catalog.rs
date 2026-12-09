@@ -90,7 +90,12 @@ async fn probe(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<
     let outcome = tokio::time::timeout(Duration::from_secs(25), async {
         let selected = s.store.resolve_model(&s.client, &id).await?;
         ticket.check_model(&selected.model)?;
-        test_connection(&s, &selected).await
+        let started = crate::types::now();
+        let outcome = test_connection(&s, &selected).await;
+        if let Err(error) = s.store.record_codex_route_result(&selected, started, outcome.as_ref().err()).await {
+            tracing::warn!(%error, "could not update Codex route health after connection test");
+        }
+        outcome
     })
     .await
     .unwrap_or_else(|_| Err(crate::error::Fault::upstream("model probe timed out")));

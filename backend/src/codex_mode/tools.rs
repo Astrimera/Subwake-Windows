@@ -421,7 +421,9 @@ fn spawn_agent_spec() -> Value {
                 "agent_type": { "type": "string", "description": "Optional role/specialty hint for the sub-agent." },
                 "fork_context": { "type": "boolean", "description": "If true, forks parent conversation history into the sub-agent." },
                 "message": { "type": "string", "description": "Initial instructions for the sub-agent." },
-                "model": { "type": "string", "description": "Configured model ID or unique model name. Defaults to the parent run model." },
+                "model": { "type": "string", "description": "Preferred configured model ID or unique model name. Defaults to the parent run model. An unavailable route can be replaced within model_constraint." },
+                "model_constraint": { "type": "string", "enum": ["preferred", "same_model", "exact_route"], "description": "Use same_model only when the user requires this model, or exact_route when the user requires this specific configured route. Otherwise omit it." },
+                "required_capabilities": { "type": "array", "items": { "type": "string" }, "description": "Capabilities needed on any route, such as vision or tools." },
                 "reasoning_effort": { "type": "string", "description": "Optional reasoning effort override." }
             },
             "additionalProperties": false
@@ -1165,6 +1167,21 @@ pub async fn execute_codex_multi_agent(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let fork_context = args["fork_context"].as_bool().unwrap_or(false);
+            let policy = crate::store::codex_routes::SpawnPolicy {
+                constraint: args.get("model_constraint").filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose().map_err(|_| Fault::invalid("invalid subagent model_constraint"))?
+                    .unwrap_or_default(),
+                required_capabilities: args.get("required_capabilities").filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose().map_err(|_| Fault::invalid("invalid subagent required_capabilities"))?
+                    .unwrap_or_default(),
+            };
+            if policy.constraint != crate::store::codex_routes::ModelConstraint::Preferred
+                && args["model"].as_str().is_none_or(|model| model.trim().is_empty())
+            {
+                return Err(Fault::invalid("a constrained subagent dispatch requires model"));
+            }
             let mut settings = parent_chat.settings.clone();
             settings.agent_mode = Some("codex".into());
             let model = if let Some(selected) = args["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1185,7 +1202,7 @@ pub async fn execute_codex_multi_agent(
             settings.effort = args["reasoning_effort"].as_str().map(str::trim)
                 .filter(|s| !s.is_empty()).map(str::to_owned)
                 .or_else(|| if model == parent_run.model_id { parent_run.effort.clone() } else { None });
-            settings.model_id = Some(model);
+            settings.model_id = Some(model.clone());
             let title = nickname
                 .clone()
                 .unwrap_or_else(|| "Codex sub-agent".to_owned());
@@ -1204,11 +1221,13 @@ pub async fn execute_codex_multi_agent(
             let child_chat = service.store.fork_with_settings(
                 &parent_chat.id,
                 crate::store::ForkRequest { at_message_seq: None, title: Some(title) },
-                Some((settings, req)), fork_context,
+                Some((settings, req)), fork_context, Some(policy),
             ).await?;
             Ok(json!({
                 "agent_id": child_chat.id,
                 "nickname": nickname,
+                "model_id": child_chat.settings.model_id,
+                "preferred_model_id": model,
             })
             .to_string())
         }

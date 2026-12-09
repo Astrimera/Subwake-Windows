@@ -365,7 +365,7 @@ impl Store {
     /// Fork a conversation into a brand-new independent chat copying history up
     /// to `at_message_seq` (or the latest message if omitted).
     pub async fn fork_chat(&self, source_chat_id: &str, req: ForkRequest) -> Result<Chat> {
-        self.fork_with_settings(source_chat_id, req, None, true)
+        self.fork_with_settings(source_chat_id, req, None, true, None)
             .await
     }
 
@@ -375,6 +375,7 @@ impl Store {
         req: ForkRequest,
         worker: Option<(crate::types::ChatSettings, super::Submission)>,
         copy_history: bool,
+        codex_policy: Option<super::codex_routes::SpawnPolicy>,
     ) -> Result<Chat> {
         let mut tx = self.write().await?;
         let source = require_chat(&mut tx, source_chat_id).await?;
@@ -386,7 +387,12 @@ impl Store {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{} (Fork)", source.title));
-        let (worker_settings, submission) = worker.unzip();
+        let (mut worker_settings, submission) = worker.unzip();
+        let dispatch = if let (Some(settings), Some(policy)) = (&mut worker_settings, codex_policy) {
+            Some(super::codex_routes::prepare_spawn(&mut tx, settings, policy).await?)
+        } else {
+            None
+        };
         let new_mode = if worker_settings.is_some() || source.mode == "quick" {
             super::ChatMode::Quick
         } else {
@@ -412,7 +418,7 @@ impl Store {
 
         if !copy_history {
             if let Some(request) = submission {
-                super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
+                insert_fork_submission(&mut tx, &forked, request, dispatch.as_deref()).await?;
             }
             self.commit(tx).await?;
             return Ok(forked);
@@ -444,10 +450,24 @@ impl Store {
         )
         .await?;
         if let Some(request) = submission {
-            super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
+            insert_fork_submission(&mut tx, &forked, request, dispatch.as_deref()).await?;
         }
         self.commit(tx).await?;
         files.commit();
         self.chat(&forked.id).await
     }
+}
+
+async fn insert_fork_submission(
+    db: &mut sqlx::SqliteConnection,
+    chat: &Chat,
+    request: super::Submission,
+    dispatch: Option<&str>,
+) -> Result<()> {
+    let run = super::requests::insert_submission(db, chat, None, false, request).await?;
+    if let Some(dispatch) = dispatch {
+        sqlx::query("UPDATE runs SET wakeup_cause=? WHERE id=?")
+            .bind(dispatch).bind(run.id).execute(db).await?;
+    }
+    Ok(())
 }

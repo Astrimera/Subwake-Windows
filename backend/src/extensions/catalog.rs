@@ -78,7 +78,10 @@ impl Store {
         Ok(sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM events WHERE kind IN
             ('extensions.changed','extensions.authenticated','extensions.disconnected',
              'roles.changed','permissions.changed','execpolicy.changed',
-             'model.created','model.updated','model.deleted','project.created','project.updated')")
+             'model.created','model.updated','model.deleted','model.saved','model.removed',
+             'model.capabilities_changed','model.service_changed','model.probed','model.preferences_changed',
+             'intensity.settings_changed','auth.chatgpt_changed','project.created','project.updated')
+             OR (kind='run.state' AND json_extract(data,'$.state') IN ('failed','succeeded'))")
             .fetch_one(&self.pool).await?)
     }
 

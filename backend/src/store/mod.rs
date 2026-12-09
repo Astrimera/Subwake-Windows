@@ -2,6 +2,7 @@ pub(crate) mod agent_architecture;
 mod agent_memory;
 mod approvals;
 mod chats;
+pub(crate) mod codex_routes;
 pub(crate) mod credentials;
 mod database_path;
 mod dispatch_receipts;

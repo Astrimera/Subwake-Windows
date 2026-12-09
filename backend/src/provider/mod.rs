@@ -383,7 +383,15 @@ where
                             return Err(error);
                         }
                     }
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        let error = match error.provider_response() {
+                            Some((status, _)) => error.with_provider_response(
+                                status, ws_access.map(|access| access.row_id.as_str()),
+                            ),
+                            None => error,
+                        };
+                        return Err(error);
+                    }
                 }
             }
         }
@@ -519,7 +527,15 @@ where
                             }
                             return Err(error);
                         }
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            let error = match error.provider_response() {
+                                Some((status, _)) => error.with_provider_response(
+                                    status, turn_access.map(|access| access.row_id.as_str()),
+                                ),
+                                None => error,
+                            };
+                            return Err(error);
+                        }
                     }
                 }
                 Ok(Ok(response)) => {
@@ -574,7 +590,7 @@ where
                         let error = Fault::rate_limited(
                             "model service returned HTTP 429 (rate limited)",
                             effective_retry,
-                        );
+                        ).with_provider_response(status, active_chatgpt.as_ref().map(|access| access.row_id.as_str()));
                         // If upstream asked for a long cooldown (> 15s), surface rate limit immediately
                         // so scheduled responsibilities can suspend cleanly until limitedUntil.
                         if effective_retry.is_some_and(|ms| ms > 15_000) {
@@ -599,7 +615,7 @@ where
                         };
                         let error = Fault::upstream(body_detail.unwrap_or_else(|| {
                             format!("model service returned HTTP {}", status.as_u16())
-                        }));
+                        })).with_provider_response(status, active_chatgpt.as_ref().map(|access| access.row_id.as_str()));
                         if is_chatgpt
                             && !upgraded_from_free
                             && is_chatgpt_model_unsupported_error(&error)

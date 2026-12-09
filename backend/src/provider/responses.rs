@@ -67,6 +67,13 @@ impl ResponseEvents {
                     .as_str()
                     .or_else(|| value["response"]["error"]["message"].as_str())
                     .unwrap_or("Responses request did not complete");
+                let code = value["error"]["code"].as_str()
+                    .or_else(|| value["response"]["error"]["code"].as_str())
+                    .or_else(|| value["error"]["type"].as_str());
+                if matches!(code, Some("usage_limit_reached" | "rate_limit_exceeded")) {
+                    return Err(Fault::rate_limited(detail, None)
+                        .with_provider_response(reqwest::StatusCode::TOO_MANY_REQUESTS, None));
+                }
                 return Err(Fault::upstream(detail));
             }
             _ => {}

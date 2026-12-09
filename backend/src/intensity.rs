@@ -365,6 +365,61 @@ pub(crate) async fn read_global(db: &mut SqliteConnection) -> Result<GlobalInten
 }
 
 impl Store {
+    /// Codex exposes its own spawn tool rather than the legacy routing tools.
+    pub(crate) async fn render_codex_intensity_prompt(
+        &self,
+        chat: &ChatSettings,
+        task_model: Option<&str>,
+        task_precision: Option<&str>,
+        current_model_id: &str,
+        can_spawn: bool,
+    ) -> Result<String> {
+        let mut db = self.pool.acquire().await?;
+        let global = read_global(&mut db).await?;
+        let effective = global.resolve(task_model, task_precision, chat);
+        let mut result = format!(
+            "<subwake_task_intensity>\nThis current policy supersedes any earlier subwake_task_intensity policy in this conversation.\nModel intensity: {} ({}/7). {}\nTask precision: {} ({}/7). {}\n",
+            effective.model.as_str(), effective.model.level(), global.model_prompt(effective.model),
+            effective.precision.as_str(), effective.precision.level(), global.precision_prompt(effective.precision),
+        );
+        if can_spawn {
+            let mut models = select_models(&mut db).await?;
+            for model in &mut models {
+                if !model.spec.efforts.is_empty() {
+                    let profile = crate::provider::capabilities::read(&mut db, model).await?;
+                    model.spec.efforts.retain(|effort| profile.permits_effort(effort));
+                }
+            }
+            let prefs = ModelPreferences::read(&mut db).await?;
+            let catalog = format_model_catalog_hint(&models, &prefs, current_model_id);
+            result.push_str("For each spawn_agent call, independently match the subtask to a configured model and explicitly pass its id in the model field. Omitting model inherits the parent model and effort, so do not omit it merely for convenience. Respect explicit user model and effort requests. Choose reasoning_effort only from that model's efforts list; omit it for route-default. Do not add agents solely because a model scores highly. Scores are provisional and ordered: algorithms, math, data/statistics, research verification, research design, writing, UI/UX, frontend, browser verification, backend API, databases, architecture, debugging, tests, review, ops, visual/documents, artifacts, autonomous work, coordination. Subscription pricing does not indicate remaining quota.\n");
+            result.push_str("Use model_constraint=same_model when the user requires that model, and exact_route when the user requires that configured connection. For automatic recommendations leave the constraint at preferred. Supply required_capabilities when the subtask needs them. If a tool reports a route is unavailable, use the reported reason before considering a different dispatch.\n");
+            if !global.model_prompt_overrides.get(effective.model.as_str()).is_some_and(|s| !s.trim().is_empty()) {
+                result.push_str(codex_tier_guidance(effective.model));
+                result.push('\n');
+            }
+            if !catalog.is_empty() {
+                result.push_str("Configured models:\n");
+                result.push_str(&catalog);
+                result.push('\n');
+            } else if let Some(model) = models.first() {
+                result.push_str(&format!("Only configured model: id={} name={:?} model={} efforts=[{}]. If no effort is listed, omit reasoning_effort.\n", model.id, model.spec.name, model.spec.model, model.spec.efforts.join(",")));
+            }
+            let observations = recent_codex_route_failures(&mut db).await?;
+            if !observations.is_empty() {
+                result.push_str("Recent route failures (last 15 minutes; availability may have changed):\n");
+                for (id, reason) in observations {
+                    if models.iter().any(|model| model.id == id) {
+                        result.push_str(&format!("- id={id}: {reason}\n"));
+                    }
+                }
+                result.push_str("Prefer another suitable configured route instead of repeatedly selecting a route with a recent billing, access, or quota failure. A retry can be appropriate after the issue is resolved; honor an explicit user request. These observations are not a permanent block.\n");
+            }
+        }
+        result.push_str("</subwake_task_intensity>");
+        Ok(result)
+    }
+
     pub async fn intensity_settings(&self) -> Result<GlobalIntensitySettings> {
         read_global(&mut *self.pool.acquire().await?).await
     }
@@ -452,6 +507,37 @@ impl Store {
             current_model_id,
         ))
     }
+}
+
+fn codex_tier_guidance(tier: ModelIntensity) -> &'static str {
+    match tier {
+        ModelIntensity::UltraLow => "For this tier use the cheapest suitable model and lowest viable effort; escalate only for a demonstrated capability gap or failure.",
+        ModelIntensity::Low => "For this tier prefer inexpensive models and low effort; use a stronger model for a concrete difficult bottleneck.",
+        ModelIntensity::Value => "For this tier use economical models for mechanical work and capable workhorse models at low or medium effort for substantive work; reserve premium models for critical needs.",
+        ModelIntensity::Balanced => "For this tier use a lightweight model for mechanical work, a mainstream model at low or medium effort for routine coding, and premium models or higher effort for genuinely difficult requirements, capability gaps, or failed attempts requiring stronger reasoning.",
+        ModelIntensity::Strong => "For this tier prefer strong upper-mid or premium models with medium to high effort for substantial work; lighter models remain suitable for mechanical checks.",
+        ModelIntensity::Flagship => "For this tier prefer flagship models with high or xhigh effort for core planning, implementation and review; lighter models may handle purely mechanical work.",
+        ModelIntensity::Max => "For this tier prioritize the strongest suitable model and its highest available effort for delegated work, including simple work when explicitly requested; availability and explicit user constraints still apply.",
+    }
+}
+
+fn codex_route_failure(error: &str) -> Option<&'static str> {
+    if error.contains("HTTP 402") { Some("HTTP 402 (billing or payment)") }
+    else if error.contains("HTTP 401") { Some("HTTP 401 (authentication)") }
+    else if error.contains("HTTP 403") { Some("HTTP 403 (access denied)") }
+    else if error.contains("HTTP 429") || error.to_ascii_lowercase().contains("usage limit has been reached") { Some("usage or rate limit") }
+    else { None }
+}
+
+async fn recent_codex_route_failures(db: &mut SqliteConnection) -> Result<Vec<(String, &'static str)>> {
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT model_id,state,error FROM runs WHERE state IN ('failed','succeeded') AND updated_at>=? ORDER BY updated_at DESC,seq DESC LIMIT 512"
+    ).bind(crate::types::now() - 15 * 60 * 1000).fetch_all(db).await?;
+    let mut seen = std::collections::HashSet::new();
+    Ok(rows.into_iter().filter_map(|(id, state, error)| {
+        if !seen.insert(id.clone()) || state != "failed" { return None; }
+        codex_route_failure(error.as_deref().unwrap_or("")).map(|reason| (id, reason))
+    }).collect())
 }
 
 pub(crate) fn format_intensity_prompt(
@@ -710,6 +796,20 @@ fn combined_price(model: &Model) -> Option<f64> {
 mod tests {
     use super::*;
     use crate::provider::registry::{ModelSpec, Wire};
+
+    #[test]
+    fn codex_guidance_varies_by_tier_and_classifies_route_failures() {
+        let advice: Vec<_> = ModelIntensity::ALL.into_iter().map(codex_tier_guidance).collect();
+        assert_eq!(advice.iter().collect::<std::collections::HashSet<_>>().len(), 7);
+        assert!(advice[3].contains("mainstream") && advice[3].contains("genuinely difficult"));
+        assert!(advice[5].contains("flagship") && advice[6].contains("highest available effort"));
+        for code in [401, 402, 403, 429] {
+            assert!(codex_route_failure(&format!("model service returned HTTP {code}")).is_some());
+        }
+        assert!(codex_route_failure("The usage limit has been reached").is_some());
+        assert_eq!(codex_route_failure("model service returned HTTP 503"), None);
+        assert_eq!(codex_route_failure("invalid reasoning effort"), None);
+    }
 
     fn sample_model(
         id: &str,

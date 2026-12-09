@@ -18,6 +18,274 @@ fn fresh_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+#[tokio::test]
+async fn codex_subagent_routes_avoid_known_failures_and_switch_once_in_place() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let backend = Backend::start(&dir.path().join("data"), &dir.path().join("home")).await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let rejected_calls = rejected.clone();
+    let repaired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let provider_repaired = repaired.clone();
+    let failing = Server::start(Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let repaired = provider_repaired.load(Ordering::SeqCst);
+        if !repaired { rejected_calls.fetch_add(1, Ordering::SeqCst); }
+        async move {
+            if !repaired {
+                return axum::http::StatusCode::PAYMENT_REQUIRED.into_response();
+            }
+            if body["input"].to_string().contains("hit-quota") {
+                return (axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "60")], "test quota").into_response();
+            }
+            if body["input"].to_string().contains("fail-after-tool") {
+                if body["input"].as_array().unwrap().iter().any(|item| item["call_id"] == "fixture-plan" && item["type"] == "function_call_output") {
+                    return axum::http::StatusCode::FORBIDDEN.into_response();
+                }
+                return custom_responses_sse(vec![json!({
+                    "type":"function_call", "call_id":"fixture-plan", "name":"update_plan",
+                    "arguments":json!({"plan":[{"step":"test","status":"completed"}]}).to_string()
+                })]);
+            }
+            responses_sse(Answer::Text("primary recovered"))
+        }
+    }))).await?;
+    let working = Server::start(Router::new().route("/v1/responses", post(|| async {
+        responses_sse(Answer::Text("backup completed"))
+    }))).await?;
+    let primary = backend.add_model(&failing.url, "primary-worker", "responses").await?;
+    let backup = backend.add_model(&working.url, "backup-worker", "responses").await?;
+    let route = primary.clone();
+    let coordinator = Server::start(Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let route = route.clone();
+        async move {
+            let input = body["input"].as_array().unwrap();
+            if input.iter().any(|item| item["type"] == "function_call_output") {
+                return responses_sse(Answer::Text("dispatch checked"));
+            }
+            let last = input.iter().rev().find(|item| item["role"] == "user").unwrap();
+            let last = last.to_string();
+            let exact = last.contains("locked-route");
+            let message = if last.contains("after-tool") { "fail-after-tool" }
+                else if last.contains("quota-route") { "hit-quota" }
+                else { "fixture task" };
+            custom_responses_sse(vec![json!({
+                "type":"function_call", "call_id":fresh_id(), "name":"spawn_agent",
+                "arguments":json!({"message":message,"model":route,"reasoning_effort":"low",
+                    "model_constraint": if exact { "exact_route" } else { "preferred" }}).to_string()
+            })])
+        }
+    }))).await?;
+    let parent = backend.post("/models", json!({"spec":{
+        "name":"coordinator","model":"coordinator","url":format!("{}/v1",coordinator.url),
+        "wire":"responses","input_price":10,"output_price":10
+    }})).await?;
+
+    for (index, prompt) in ["first-route", "second-route", "locked-route", "recovered-route",
+        "after-tool", "after-403", "quota-route", "after-quota"].into_iter().enumerate() {
+        if matches!(index, 3 | 6) {
+            repaired.store(true, Ordering::SeqCst);
+            assert_eq!(backend.post(&format!("/models/{primary}/probe"), json!({})).await?["ok"], true);
+        }
+        let chat = backend.post("/chats", json!({"mode":"quick","settings":{
+            "agent_mode":"codex","model_id":id(&parent),"model_intensity":"balanced"
+        }})).await?;
+        let chat_id = id(&chat);
+        let run = backend.post(&format!("/chats/{chat_id}/runs"), json!({
+            "request_id":fresh_id(),"input":{"text":prompt}
+        })).await?;
+        backend.poll(&format!("/runs/{}",id(&run)), |run| run["state"] == "succeeded").await?;
+        let messages = backend.get(&format!("/chats/{chat_id}/messages")).await?;
+        let output = messages["messages"].as_array().unwrap().iter()
+            .map(|message| &message["item"])
+            .find(|item| item["type"] == "tool" && item["name"] == "spawn_agent")
+            .map(|item| &item["output"]).unwrap();
+        if index == 2 {
+            assert_eq!(output["ok"], false);
+            assert!(output["output"].as_str().unwrap().contains("HTTP 402"));
+        } else {
+            let dispatch: Value = serde_json::from_str(output["output"].as_str().unwrap())?;
+            let initial = if matches!(index, 1 | 5 | 7) { &backup } else { &primary };
+            let final_model = if matches!(index, 0 | 1 | 5 | 6 | 7) { &backup } else { &primary };
+            assert_eq!(dispatch["model_id"].as_str(), Some(initial.as_str()));
+            let child = dispatch["agent_id"].as_str().unwrap();
+            let runs = backend.poll(&format!("/chats/{child}/runs"), |response| {
+                response["runs"][0]["state"] == if index == 4 { "failed" } else { "succeeded" }
+            }).await?;
+            assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+            assert_eq!(runs["runs"][0]["model_id"].as_str(), Some(final_model.as_str()));
+            if index == 4 {
+                assert!(runs["runs"][0]["error"].as_str().unwrap().contains("HTTP 403"));
+                assert_eq!(runs["runs"][0]["steps"], 1);
+            }
+        }
+        assert_eq!(rejected.load(Ordering::SeqCst), 1, "{prompt}");
+    }
+    backend.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_all_intensities_report_recent_route_failures_and_recovery() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let captured = seen.clone();
+    let server = Server::start(Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        captured.lock().unwrap().push(body);
+        async { responses_sse(Answer::Text("ok")) }
+    }))).await?;
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let route_flag = fail.clone();
+    let route = Server::start(Router::new().route("/v1/responses", post(move |Json(_): Json<Value>| {
+        let failing = route_flag.load(Ordering::SeqCst);
+        async move {
+            if failing { axum::http::StatusCode::PAYMENT_REQUIRED.into_response() }
+            else { responses_sse(Answer::Text("recovered")) }
+        }
+    }))).await?;
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    let main = backend.add_model(&server.url, "ordinary", "responses").await?;
+    let bad = backend.add_model(&route.url, "billing-failure", "responses").await?;
+    let shared = backend.post("/chats", json!({"mode":"quick", "settings":{
+        "agent_mode":"codex", "model_id":main, "model_intensity":"balanced"}})).await?;
+    let shared_id = id(&shared);
+    let run = backend.post(&format!("/chats/{shared_id}/runs"), json!({
+        "request_id":fresh_id(), "input":{"text":"before failure"}})).await?;
+    backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "succeeded").await?;
+    let prior = seen.lock().unwrap().last().unwrap().clone();
+    let bad_chat = backend.post("/chats", json!({"mode":"quick", "settings":{
+        "agent_mode":"codex", "model_id":bad}})).await?;
+    let bad_id = id(&bad_chat);
+    let run = backend.post(&format!("/chats/{bad_id}/runs"), json!({
+        "request_id":fresh_id(), "input":{"text":"probe"}})).await?;
+    let failed = backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "failed").await?;
+    assert!(failed["error"].as_str().unwrap_or("").contains("402"));
+    let run = backend.post(&format!("/chats/{shared_id}/runs"), json!({
+        "request_id":fresh_id(), "input":{"text":"after failure"}})).await?;
+    backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "succeeded").await?;
+    let after = seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(prior["input"][0], after["input"][0]);
+    assert_eq!(prior["input"][1], after["input"][1]);
+    assert!(after["input"].to_string().contains("Recent route failures"));
+
+    let tiers = ["ultra_low", "low", "value", "balanced", "strong", "flagship", "max"];
+    for (index, tier) in tiers.iter().enumerate() {
+        let chat = backend.post("/chats", json!({"mode":"quick", "settings":{
+            "agent_mode":"codex", "model_id":main, "model_intensity":tier}})).await?;
+        let run = backend.post(&format!("/chats/{}/runs",id(&chat)), json!({
+            "request_id":fresh_id(), "input":{"text":"probe"}})).await?;
+        backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "succeeded").await?;
+        let context = seen.lock().unwrap().last().unwrap()["input"].to_string();
+        assert!(context.contains(&format!("Model intensity: {tier} ({}/7)", index+1)), "{tier}: {context}");
+        assert!(context.contains("Recent route failures") && context.contains(&bad) && context.contains("HTTP 402"), "{tier}");
+        assert!(context.contains("honor an explicit user request"));
+        if *tier != "balanced" { assert!(!context.contains("For this tier use a lightweight model")); }
+    }
+    fail.store(false, Ordering::SeqCst);
+    let run = backend.post(&format!("/chats/{bad_id}/runs"), json!({
+        "request_id":fresh_id(), "input":{"text":"retry after repair"}})).await?;
+    backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "succeeded").await?;
+    let chat = backend.post("/chats", json!({"mode":"quick", "settings":{
+        "agent_mode":"codex", "model_id":main, "model_intensity":"balanced"}})).await?;
+    let run = backend.post(&format!("/chats/{}/runs",id(&chat)), json!({
+        "request_id":fresh_id(), "input":{"text":"probe again"}})).await?;
+    backend.poll(&format!("/runs/{}",id(&run)), |r| r["state"] == "succeeded").await?;
+    let context = seen.lock().unwrap().last().unwrap()["input"].to_string();
+    assert!(!context.contains("Recent route failures"), "successful retry clears the warning");
+    backend.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_chat_completions_replays_reasoning_with_tool_results() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let step = observed.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let messages = body["messages"].as_array().unwrap();
+                let has_tool_exchange = messages.windows(2).any(|pair| {
+                    pair[0]["role"] == "assistant"
+                        && pair[0]["reasoning_content"] == "tool reasoning"
+                        && pair[0]["tool_calls"][0]["id"] == "call_plan"
+                        && pair[1]["role"] == "tool"
+                        && pair[1]["tool_call_id"] == "call_plan"
+                });
+                let has_previous_answer = messages.iter().any(|message| {
+                    message["role"] == "assistant"
+                        && message["content"] == "Plan saved."
+                        && message["reasoning_content"] == "final reasoning"
+                });
+                let (delta, finish_reason) = match step {
+                    0 if body["reasoning_effort"] == "high" => (
+                        json!({
+                            "reasoning_content": "tool reasoning",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_plan",
+                                "type": "function",
+                                "function": {
+                                    "name": "update_plan",
+                                    "arguments": json!({
+                                        "plan": [{"step": "Verify continuation", "status": "completed"}]
+                                    }).to_string()
+                                }
+                            }]
+                        }),
+                        "tool_calls",
+                    ),
+                    1 if has_tool_exchange => (
+                        json!({"content": "Plan saved.", "reasoning_content": "final reasoning"}),
+                        "stop",
+                    ),
+                    2 if has_tool_exchange && has_previous_answer => {
+                        (json!({"content": "History restored."}), "stop")
+                    }
+                    _ => return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "Missing reasoning_content in assistant history",
+                    ).into_response(),
+                };
+                support::stream(
+                    vec![json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]})],
+                    true,
+                )
+            }
+        }),
+    );
+    let server = Server::start(router).await?;
+    let backend = Backend::start(&data, &home).await?;
+    backend.put("/summary-settings", json!({"automatic": false})).await?;
+    let model = backend.add_model(&server.url, "deepseek-flash", "chat_completions").await?;
+    let chat = backend.post("/chats", json!({
+        "mode": "quick", "settings": {"agent_mode": "codex", "model_id": model, "effort": "high"}
+    })).await?;
+    let runs = format!("/chats/{}/runs", id(&chat));
+    let mut backend = backend;
+    for (index, prompt) in ["Update the plan.", "Continue after restart."].into_iter().enumerate() {
+        if index == 1 {
+            backend.stop().await?;
+            backend = Backend::start(&data, &home).await?;
+        }
+        let run = backend.post(&runs, json!({
+            "request_id": fresh_id(), "input": {"text": prompt}
+        })).await?;
+        let run = backend.poll(&format!("/runs/{}", id(&run)), |run| {
+            matches!(run["state"].as_str(), Some("succeeded" | "failed"))
+        }).await?;
+        assert_eq!(run["state"], "succeeded", "{run}");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    backend.stop().await?;
+    Ok(())
+}
+
 fn custom_responses_sse(items: Vec<Value>) -> axum::response::Response {
     let mut body = String::new();
     for item in &items {
@@ -639,6 +907,7 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
     }))).await?;
     let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
     let worker_id = backend.add_model(&worker_server.url, "worker-model", "responses").await?;
+    let premium_id = backend.add_model(&worker_server.url, "gpt-6.2-astra", "responses").await?;
 
     let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let parent_step = Arc::new(AtomicUsize::new(0));
@@ -649,6 +918,7 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
         "/v1/responses",
         post(move |Json(body): Json<Value>| {
             let worker_id = worker_id.clone();
+            let premium_id = premium_id.clone();
             let reqs_c = reqs_c.clone();
             let step_c = step_c.clone();
             async move {
@@ -660,6 +930,12 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
                         "call_id": "spawn_1",
                         "name": "spawn_agent",
                         "arguments": json!({"message": "Compute 6*7", "agent_type": "math", "model": worker_id, "reasoning_effort": "low"}).to_string()
+                    }), json!({
+                        "type": "function_call", "call_id": "spawn_2", "name": "spawn_agent",
+                        "arguments": json!({"message": "Check a bounded task", "agent_type": "check", "model": worker_id, "reasoning_effort": "low"}).to_string()
+                    }), json!({
+                        "type": "function_call", "call_id": "spawn_3", "name": "spawn_agent",
+                        "arguments": json!({"message": "Explicit premium review", "agent_type": "review", "model": premium_id, "reasoning_effort": "high"}).to_string()
                     })]),
                     // Turn 1 step 2: wait for spawned sub-agent
                     1 => {
@@ -727,17 +1003,21 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
     let r1 = backend
         .post(
             &format!("/chats/{cid}/runs"),
-            json!({"request_id": fresh_id(), "input": {"text": "Delegate math", "files": []}}),
+            json!({"request_id": fresh_id(), "input": {"text": "Delegate math and a bounded check; explicitly use Astra for a separate review", "files": []}}),
         )
         .await?;
     let f1 = backend
         .poll(&format!("/runs/{}", id(&r1)), |r| r["state"] == "succeeded")
         .await?;
     assert_eq!(f1["state"], "succeeded");
+    for _ in 0..100 {
+        if worker_requests.lock().unwrap().len() == 3 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let worker_bodies = worker_requests.lock().unwrap().clone();
-    assert_eq!(worker_bodies.len(), 1);
-    assert_eq!(worker_bodies[0]["model"], "worker-model");
-    assert_eq!(worker_bodies[0]["reasoning"]["effort"], "low");
+    assert_eq!(worker_bodies.len(), 3);
+    assert_eq!(worker_bodies.iter().filter(|body| body["model"] == "worker-model" && body["reasoning"]["effort"] == "low").count(), 2);
+    assert_eq!(worker_bodies.iter().filter(|body| body["model"] == "gpt-6.2-astra" && body["reasoning"]["effort"] == "high").count(), 1);
 
 
     // Switch chat to Plan Mode mid-conversation -> must append `<collaboration_mode>` diff without mutating `input[0]`!
@@ -758,6 +1038,7 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
         )
         .await?;
 
+    backend.put("/intensity-settings", json!({"default_model_intensity": "strong"})).await?;
     let r2 = backend
         .post(
             &format!("/chats/{cid}/runs"),
@@ -771,8 +1052,16 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
 
     let reqs = seen_requests.lock().unwrap();
     assert_eq!(reqs.len(), 5);
+    let first_context = reqs[0]["input"].to_string();
+    assert!(first_context.contains("Model intensity: balanced (4/7)"));
+    assert!(first_context.contains("independently match the subtask"));
+    assert!(first_context.contains("worker-model"));
+    assert_eq!(reqs[0]["input"][0], reqs[1]["input"][0]);
+    assert_eq!(reqs[0]["input"][1], reqs[1]["input"][1]);
+    assert!(reqs[3]["input"].to_string().contains("Model intensity: strong (5/7)"));
     // Prefix invariant across turns & mode switch!
     assert_eq!(reqs[0]["input"][0], reqs[3]["input"][0]);
+    assert_eq!(reqs[0]["input"][1], reqs[3]["input"][1]);
     // Wait result received sub-agent's completed output "42"
     let wait_out = reqs[2]["input"]
         .as_array()

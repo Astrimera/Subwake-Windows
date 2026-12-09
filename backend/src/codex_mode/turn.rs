@@ -409,7 +409,24 @@ impl Service {
         let shell = detect_default_shell();
         let network_enabled = sandbox == CodexSandboxMode::DangerFullAccess;
 
-        let world_state = WorldStateSnapshot::build(
+        let task = if let Some(task_id) = &run.task_id {
+            Some(self.store.task(task_id).await?)
+        } else {
+            None
+        };
+        let scheduled = run.wakeup_cause.as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            .filter(|v| v["trigger_rule"] == "responsibility");
+        let intensity = self.store.render_codex_intensity_prompt(
+            &chat.settings,
+            task.as_ref().and_then(|t| t.spec.model_intensity.as_deref())
+                .or_else(|| scheduled.as_ref()?["model_intensity"].as_str()),
+            task.as_ref().and_then(|t| t.spec.task_precision.as_deref())
+                .or_else(|| scheduled.as_ref()?["task_precision"].as_str()),
+            &selected.model.id,
+            chat.kind == "project" || chat.parent_id.is_none(),
+        ).await?;
+        let mut world_state = WorldStateSnapshot::build(
             &selected.model.spec.model,
             &cfg,
             cwd.as_deref(),
@@ -423,6 +440,10 @@ impl Service {
             &agents_md,
             &[],
         );
+        world_state.developer_instructions = Some(match world_state.developer_instructions.take() {
+            Some(existing) => format!("{existing}\n{intensity}"),
+            None => intensity,
+        });
 
         let truncation = if let Some(limit) = cfg.tool_output_token_limit {
             TruncationPolicy::Tokens(limit)
@@ -499,6 +520,16 @@ impl Service {
         if !self.store.begin_model(run).await? {
             return Ok(());
         }
+        if let Err(error) = self.store.check_codex_subagent_route(run, &prep.selected).await {
+            if error.code == "subagent_route_unavailable"
+                && self.store.switch_unstarted_codex_subagent(run, chat).await?
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        let started = crate::types::now();
+        let emitted_text = std::sync::atomic::AtomicBool::new(false);
         let reply = provider::generate_raw_stream(
             &self.client,
             Some(&self.store),
@@ -507,6 +538,9 @@ impl Service {
             Some(run.id.as_str()),
             request,
             |delta| {
+                if !delta.is_empty() {
+                    emitted_text.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.store.emit_ephemeral(
                     run,
                     "model.delta",
@@ -523,7 +557,23 @@ impl Service {
                 std::future::ready(Ok(()))
             },
         )
-        .await?;
+        .await;
+        let eligible_for_switch = match self.store.record_codex_route_result(
+            &prep.selected, started, reply.as_ref().err(),
+        ).await {
+            Ok(eligible) => eligible,
+            Err(error) => {
+                tracing::warn!(%error, "could not update Codex route health");
+                false
+            }
+        };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(_) if eligible_for_switch
+                && !emitted_text.load(std::sync::atomic::Ordering::Relaxed)
+                && self.store.switch_unstarted_codex_subagent(run, chat).await? => return Ok(()),
+            Err(error) => return Err(error),
+        };
 
         // Replay only the redacted, committed history on the next iteration.
         let usage = reply.usage;
@@ -1353,15 +1403,21 @@ pub fn build_codex_request_json(
     } else {
         // Faithful Chat Completions conversion for non-Responses custom/local models.
         let mut messages = Vec::new();
+        let mut pending_assistant: Option<Value> = None;
         let mut pending_calls: Vec<Value> = Vec::new();
-        let flush_calls = |messages: &mut Vec<Value>, pending_calls: &mut Vec<Value>| {
-            if !pending_calls.is_empty() {
-                messages.push(json!({
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": std::mem::take(pending_calls),
-                }));
+        let flush_assistant = |messages: &mut Vec<Value>,
+                               pending_assistant: &mut Option<Value>,
+                               pending_calls: &mut Vec<Value>| {
+            if pending_assistant.is_none() && pending_calls.is_empty() {
+                return;
             }
+            let mut message = pending_assistant
+                .take()
+                .unwrap_or_else(|| json!({"role": "assistant", "content": ""}));
+            if !pending_calls.is_empty() {
+                message["tool_calls"] = json!(std::mem::take(pending_calls));
+            }
+            messages.push(message);
         };
         for item in wire_input {
             match item["type"].as_str() {
@@ -1386,7 +1442,7 @@ pub fn build_codex_request_json(
                     }));
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
-                    flush_calls(&mut messages, &mut pending_calls);
+                    flush_assistant(&mut messages, &mut pending_assistant, &mut pending_calls);
                     let content = if let Some(s) = item["output"].as_str() {
                         s.to_owned()
                     } else {
@@ -1399,7 +1455,7 @@ pub fn build_codex_request_json(
                     }));
                 }
                 _ if item.get("role").is_some() => {
-                    flush_calls(&mut messages, &mut pending_calls);
+                    flush_assistant(&mut messages, &mut pending_assistant, &mut pending_calls);
                     let role = match item["role"].as_str() {
                         Some("developer") => "system",
                         Some(other) => other,
@@ -1415,12 +1471,23 @@ pub fn build_codex_request_json(
                     } else {
                         String::new()
                     };
-                    messages.push(json!({"role": role, "content": text}));
+                    let mut message = json!({"role": role, "content": text});
+                    if role == "assistant"
+                        && let Some(reasoning) = item["reasoning_content"].as_str()
+                    {
+                        message["reasoning_content"] = json!(reasoning);
+                        // Chat Completions expects the reasoning and calls on the same message.
+                        if item["followed_by_tool_calls"] == true {
+                            pending_assistant = Some(message);
+                            continue;
+                        }
+                    }
+                    messages.push(message);
                 }
                 _ => {}
             }
         }
-        flush_calls(&mut messages, &mut pending_calls);
+        flush_assistant(&mut messages, &mut pending_assistant, &mut pending_calls);
 
         let cc_tools: Vec<Value> = wire_tools
             .into_iter()

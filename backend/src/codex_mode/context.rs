@@ -403,15 +403,23 @@ impl CodexContextState {
                             self.push_item(it.clone(), policy);
                         }
                     } else {
-                        if !text.is_empty() {
-                            self.push_item(
-                                json!({
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "content": [{"type": "output_text", "text": text}],
-                                }),
-                                policy,
-                            );
+                        let reasoning = provider_items
+                            .iter()
+                            .find(|item| {
+                                item["wire"] == "chat_completions" && item["binding"] == binding
+                            })
+                            .and_then(|item| item["reasoning_content"].as_str());
+                        if !text.is_empty() || reasoning.is_some() {
+                            let mut message = json!({
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": text}],
+                            });
+                            if let Some(reasoning) = reasoning {
+                                message["reasoning_content"] = json!(reasoning);
+                                message["followed_by_tool_calls"] = json!(!calls.is_empty());
+                            }
+                            self.push_item(message, policy);
                         }
                         for call in calls {
                             if call.name == "apply_patch"
