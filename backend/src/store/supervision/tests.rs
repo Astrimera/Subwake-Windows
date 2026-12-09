@@ -433,6 +433,7 @@ async fn quick_chat_listing_excludes_spawned_agent_subchats_but_preserves_them_i
                 prompt("sub-1", "Investigate helper"),
             )),
             false,
+            None,
         )
         .await?;
     assert_eq!(subagent.kind, "agent");

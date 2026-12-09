@@ -1203,10 +1203,13 @@ pub async fn execute_codex_multi_agent(
                 &parent_chat.id,
                 crate::store::ForkRequest { at_message_seq: None, title: Some(title) },
                 Some((settings, req)), fork_context,
+                Some(parent_run),
             ).await?;
             Ok(json!({
                 "agent_id": child_chat.id,
                 "nickname": nickname,
+                "model_id": child_chat.settings.model_id,
+                "effort": child_chat.settings.effort,
             })
             .to_string())
         }

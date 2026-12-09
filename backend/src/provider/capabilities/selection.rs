@@ -65,7 +65,7 @@ pub async fn choose(
     ))
 }
 
-async fn ranked_models(db: &mut SqliteConnection) -> Result<Vec<Model>> {
+pub(crate) async fn ranked_models(db: &mut SqliteConnection) -> Result<Vec<Model>> {
     let mut models = select_models(db).await?;
     let order = ModelPreferences::read(db).await?;
     models.sort_by_key(|model| {
@@ -78,7 +78,7 @@ async fn ranked_models(db: &mut SqliteConnection) -> Result<Vec<Model>> {
     Ok(models)
 }
 
-async fn eligible(
+pub(crate) async fn eligible(
     db: &mut SqliteConnection,
     model: &Model,
     required: &[String],
@@ -160,10 +160,19 @@ impl Store {
                 .iter()
                 .position(|slot| slot.as_deref() == Some(model.id.as_str()))
                 .map(|idx| idx + 1);
+            let issue = crate::store::delegation_routing::route_issue(&mut db, &model).await?;
+            let availability = issue.map(|(until, reason)| {
+                if until == crate::error::ROUTE_REQUIRES_ACTION {
+                    json!({"state":"action_required","reason":reason})
+                } else {
+                    json!({"state":"cooldown","retry_at":until,"reason":reason})
+                }
+            }).unwrap_or_else(|| json!({"state":"available"}));
             output.push(
                 json!({"id":model.id,"name":model.spec.name,"model":model.spec.model,
                 "auth":model.spec.auth,"efforts":model.spec.efforts,"context_tokens":model.spec.context_tokens,
                 "input_price":model.spec.input_price,"output_price":model.spec.output_price,
+                "availability":availability,
                 "preference_rank":preference_rank,"capabilities":profile}),
             );
             if output.len() >= 200 {

@@ -24,6 +24,9 @@ pub struct ChatEvents {
 impl ChatEvents {
     pub fn push(&mut self, value: Value) -> Result<StreamEvent> {
         if !value["error"].is_null() {
+            if super::billing_rejection(&value["error"]) {
+                return Err(Fault::provider_billing(None));
+            }
             return Err(Fault::upstream("Chat Completions returned an error"));
         }
         if !value["usage"].is_null() {

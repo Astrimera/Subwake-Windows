@@ -4,6 +4,7 @@ mod approvals;
 mod chats;
 pub(crate) mod credentials;
 mod database_path;
+pub(crate) mod delegation_routing;
 mod dispatch_receipts;
 mod effects;
 mod events;

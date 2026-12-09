@@ -210,14 +210,32 @@ async fn insert_run(
         return Err(Fault::conflict("unarchive the chat before sending"));
     }
     validate_input(db, &chat.id, &request.input).await?;
-    let (chosen, effort) = choose_run_model(
+    let selection = choose_run_model(
         db,
         chat,
         task_id,
         request.model_id.as_deref(),
         request.effort.as_deref(),
     )
-    .await?;
+    .await;
+    let (chosen, effort) = if let Some(task) = task_id.filter(|_| !user_authored && !report) {
+        let preferred = match selection {
+            Ok(route) => Some(route),
+            Err(error) if matches!(error.code, "invalid_request" | "conflict") => {
+                match choose_run_model(db, chat, task_id, request.model_id.as_deref(), None).await {
+                    Ok((model, _)) => Some((model, request.effort.clone())),
+                    Err(error) if matches!(error.code, "invalid_request" | "conflict") => None,
+                    Err(error) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let task = super::tasks::require_task(db, task).await?;
+        let pinned_route = task.spec.model_id.is_some() || task.active_run_id.is_some();
+        super::delegation_routing::choose_for_task(db, &task.id, preferred, pinned_route).await?
+    } else {
+        selection?
+    };
     let identifier = id();
     let enforced_steps = request
         .step_budget
@@ -294,6 +312,36 @@ impl Store {
         set_model(&mut tx, &run, model_id, effort).await?;
         self.commit(tx).await?;
         self.run(run_id).await
+    }
+
+    pub(crate) async fn set_agent_model(
+        &self,
+        run_id: &str,
+        model_id: &str,
+        effort: Option<&str>,
+    ) -> Result<Run> {
+        let mut tx = self.write().await?;
+        let run = super::runs::require_run(&mut tx, run_id).await?;
+        set_model_for_agent(&mut tx, &run, model_id, effort).await?;
+        self.commit(tx).await?;
+        self.run(run_id).await
+    }
+}
+
+pub(super) async fn set_model_for_agent(
+    db: &mut SqliteConnection,
+    run: &Run,
+    model_id: &str,
+    effort: Option<&str>,
+) -> Result<()> {
+    if let Some(task_id) = run.task_id.as_deref() {
+        let model = crate::provider::registry::select_model(db, Some(model_id), None).await?;
+        let (chosen, effort) = super::delegation_routing::choose_for_task(
+            db, task_id, Some((model, effort.map(str::to_owned))), true,
+        ).await?;
+        set_model(db, run, &chosen.id, effort.as_deref()).await
+    } else {
+        set_model(db, run, model_id, effort).await
     }
 }
 

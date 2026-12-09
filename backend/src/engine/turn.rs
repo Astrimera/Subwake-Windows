@@ -155,6 +155,7 @@ impl Service {
             .store
             .resolve_model(&self.client, &run.model_id)
             .await?;
+        self.store.check_delegated_route(run, &selected.model).await?;
         let profile = self.store.model_profile(&selected.model).await?;
         if run.effort.as_ref().is_some_and(|level| {
             !selected.model.spec.efforts.contains(level) || !profile.permits_effort(level)
@@ -491,8 +492,12 @@ impl Service {
         )
         .await
         {
-            Ok(reply) => reply,
+            Ok(reply) => {
+                let _ = self.store.clear_delegated_route_failure(run, &selected.model).await;
+                reply
+            }
             Err(err) => {
+                let _ = self.store.record_delegated_route_failure(run, &selected.model, &err).await;
                 if err.is_rate_limited() {
                     let backoff = err.retry_after_ms().unwrap_or(5 * 60_000);
                     let until = crate::types::now().saturating_add(backoff);

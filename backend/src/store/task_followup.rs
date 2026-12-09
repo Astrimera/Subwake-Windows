@@ -2,7 +2,7 @@ use super::{
     ChatMode, NewChat, Store,
     chats::insert_chat,
     events::event,
-    requests::{Submission, insert_submission, set_model, steer},
+    requests::{Submission, insert_submission, set_model, set_model_for_agent, steer},
     require_chat,
     runs::require_run,
     tasks::{Task, TaskSpec, child_settings, require_task},
@@ -193,7 +193,11 @@ impl Store {
         } else {
             if request.model_id.is_some() || request.effort.is_some() {
                 let model = request.model_id.as_deref().unwrap_or(&run.model_id);
-                set_model(&mut tx, &run, model, request.effort.as_deref()).await?;
+                if user_authored {
+                    set_model(&mut tx, &run, model, request.effort.as_deref()).await?;
+                } else {
+                    set_model_for_agent(&mut tx, &run, model, request.effort.as_deref()).await?;
+                }
             }
             steer(
                 &mut tx,
@@ -444,7 +448,7 @@ impl Store {
             }
             if request.model_id.is_some() || request.effort.is_some() {
                 let model = request.model_id.as_deref().unwrap_or(&live_run.model_id);
-                set_model(&mut tx, &live_run, model, request.effort.as_deref()).await?;
+                set_model_for_agent(&mut tx, &live_run, model, request.effort.as_deref()).await?;
             }
             steer(
                 &mut tx,

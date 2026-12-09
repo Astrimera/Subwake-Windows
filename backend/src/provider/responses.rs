@@ -63,6 +63,12 @@ impl ResponseEvents {
                 self.completed = Some(value["response"].clone());
             }
             Some("error" | "response.failed" | "response.incomplete") => {
+                if super::billing_rejection(&value["error"])
+                    || super::billing_rejection(&value["response"]["error"])
+                    || (value["type"] == "error" && super::billing_rejection(&value))
+                {
+                    return Err(Fault::provider_billing(None));
+                }
                 let detail = value["error"]["message"]
                     .as_str()
                     .or_else(|| value["response"]["error"]["message"].as_str())

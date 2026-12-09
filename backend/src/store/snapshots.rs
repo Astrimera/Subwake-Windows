@@ -365,7 +365,7 @@ impl Store {
     /// Fork a conversation into a brand-new independent chat copying history up
     /// to `at_message_seq` (or the latest message if omitted).
     pub async fn fork_chat(&self, source_chat_id: &str, req: ForkRequest) -> Result<Chat> {
-        self.fork_with_settings(source_chat_id, req, None, true)
+        self.fork_with_settings(source_chat_id, req, None, true, None)
             .await
     }
 
@@ -375,6 +375,7 @@ impl Store {
         req: ForkRequest,
         worker: Option<(crate::types::ChatSettings, super::Submission)>,
         copy_history: bool,
+        parent_run: Option<&crate::types::Run>,
     ) -> Result<Chat> {
         let mut tx = self.write().await?;
         let source = require_chat(&mut tx, source_chat_id).await?;
@@ -386,7 +387,16 @@ impl Store {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{} (Fork)", source.title));
-        let (worker_settings, submission) = worker.unzip();
+        let (mut worker_settings, submission) = worker.unzip();
+        if let (Some(settings), Some(parent)) = (&mut worker_settings, parent_run) {
+            super::effects::assert_active(&mut tx, parent).await?;
+            let model = crate::provider::registry::select_model(&mut tx, settings.model_id.as_deref(), None).await?;
+            let (model, effort) = super::delegation_routing::choose_for_fork(
+                &mut tx, model, settings.effort.take(), settings.model_id.as_deref() != Some(&parent.model_id),
+            ).await?;
+            settings.model_id = Some(model.id);
+            settings.effort = effort;
+        }
         let new_mode = if worker_settings.is_some() || source.mode == "quick" {
             super::ChatMode::Quick
         } else {
@@ -412,7 +422,7 @@ impl Store {
 
         if !copy_history {
             if let Some(request) = submission {
-                super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
+                insert_fork_run(&mut tx, &forked, request, parent_run).await?;
             }
             self.commit(tx).await?;
             return Ok(forked);
@@ -444,10 +454,26 @@ impl Store {
         )
         .await?;
         if let Some(request) = submission {
-            super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
+            insert_fork_run(&mut tx, &forked, request, parent_run).await?;
         }
         self.commit(tx).await?;
         files.commit();
         self.chat(&forked.id).await
     }
+}
+
+async fn insert_fork_run(
+    db: &mut sqlx::SqliteConnection,
+    chat: &Chat,
+    request: super::Submission,
+    parent: Option<&crate::types::Run>,
+) -> Result<()> {
+    let run = super::requests::insert_submission(db, chat, None, false, request).await?;
+    if let Some(parent) = parent {
+        sqlx::query("UPDATE runs SET wakeup_cause=? WHERE id=?")
+            .bind(json!({"trigger_rule":"codex_spawn","parent_run_id":parent.id}).to_string())
+            .bind(run.id)
+            .execute(db).await?;
+    }
+    Ok(())
 }

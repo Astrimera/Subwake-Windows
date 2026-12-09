@@ -365,6 +365,46 @@ pub(crate) async fn read_global(db: &mut SqliteConnection) -> Result<GlobalInten
 }
 
 impl Store {
+    /// Codex exposes its own spawn tool rather than the legacy routing tools.
+    pub(crate) async fn render_codex_intensity_prompt(
+        &self,
+        chat: &ChatSettings,
+        task_model: Option<&str>,
+        task_precision: Option<&str>,
+        current_model_id: &str,
+        can_spawn: bool,
+    ) -> Result<String> {
+        let mut db = self.pool.acquire().await?;
+        let global = read_global(&mut db).await?;
+        let effective = global.resolve(task_model, task_precision, chat);
+        let mut result = format!(
+            "<subwake_task_intensity>\nThis current policy supersedes any earlier subwake_task_intensity policy in this conversation.\nModel intensity: {} ({}/7). {}\nTask precision: {} ({}/7). {}\n",
+            effective.model.as_str(), effective.model.level(), global.model_prompt(effective.model),
+            effective.precision.as_str(), effective.precision.level(), global.precision_prompt(effective.precision),
+        );
+        if can_spawn {
+            let mut models = select_models(&mut db).await?;
+            for model in &mut models {
+                if !model.spec.efforts.is_empty() {
+                    let profile = crate::provider::capabilities::read(&mut db, model).await?;
+                    model.spec.efforts.retain(|effort| profile.permits_effort(effort));
+                }
+            }
+            let prefs = ModelPreferences::read(&mut db).await?;
+            let catalog = format_model_catalog_hint(&models, &prefs, current_model_id);
+            result.push_str("For each spawn_agent call, independently match the subtask to a configured model and explicitly pass its id in the model field. Omitting model inherits the parent model and effort, so do not omit it merely for convenience. For routine bounded work at balanced intensity prefer a capable mainstream model and low or medium effort, or a lighter model for mechanical work; reserve premium models and high effort for a concrete difficult requirement, capability gap, or failed attempt needing stronger reasoning. Respect explicit user model and effort requests. Choose reasoning_effort only from that model's efforts list; omit it for route-default. Do not add agents solely because a model scores highly. Scores are provisional and ordered: algorithms, math, data/statistics, research verification, research design, writing, UI/UX, frontend, browser verification, backend API, databases, architecture, debugging, tests, review, ops, visual/documents, artifacts, autonomous work, coordination. Subscription pricing does not indicate remaining quota.\n");
+            if !catalog.is_empty() {
+                result.push_str("Configured models:\n");
+                result.push_str(&catalog);
+                result.push('\n');
+            } else if let Some(model) = models.first() {
+                result.push_str(&format!("Only configured model: id={} name={:?} model={} efforts=[{}]. If no effort is listed, omit reasoning_effort.\n", model.id, model.spec.name, model.spec.model, model.spec.efforts.join(",")));
+            }
+        }
+        result.push_str("</subwake_task_intensity>");
+        Ok(result)
+    }
+
     pub async fn intensity_settings(&self) -> Result<GlobalIntensitySettings> {
         read_global(&mut *self.pool.acquire().await?).await
     }
@@ -443,14 +483,21 @@ impl Store {
             }
         }
         let prefs = ModelPreferences::read(&mut db).await?;
-        Ok(format_intensity_prompt(
+        let mut rendered = format_intensity_prompt(
             tier,
             effective,
             &global,
             &models,
             &prefs,
             current_model_id,
-        ))
+        );
+        if tier.supervises() || tier == Tier::Quick {
+            let plan = crate::store::delegation_routing::subscription(&mut db).await?;
+            rendered.push_str(&format!(
+                "\n<delegation_policy>\nActive ChatGPT subscription: {plan}. The subscription and selected intensity guide model choice without imposing a quota. Follow the user's explicit model, reasoning effort, and concurrency preferences, including requests for multiple premium subagents at Balanced intensity. Otherwise, use mainstream or lighter models for routine work. On Plus or an unknown plan, usually save premium models and xhigh/max/ultra for Flagship/Max intensity or an explicit user request. On Pro, be somewhat more willing to use premium models or very high effort for substantial reasoning, difficult debugging, or independent critical reviews. Weigh each subtask separately and use as many premium assignments as the work justifies. Consider API pricing separately from the ChatGPT subscription.\nInspect list_models availability before reassigning a failed task. A network interruption or transient server error can recover after backoff; the transport already retries these. A rate limit can recover after retry_at. Billing, credentials, model access, and permanent endpoint errors require a change or an independently available compatible route. For invalid requests, correct the protocol, model, or effort before retrying. If the only resolution requires the user, report it once and stop. When another attempt is justified, continue the existing task instead of creating duplicate workers.\n</delegation_policy>"
+            ));
+        }
+        Ok(rendered)
     }
 }
 
@@ -667,7 +714,8 @@ fn format_model_catalog_hint(
         } else {
             ""
         };
-        let slug = model.spec.model.to_ascii_lowercase();
+        let slug = model.spec.model.trim().rsplit('/').next().unwrap_or(&model.spec.model)
+            .split(':').next().unwrap_or(&model.spec.model).to_ascii_lowercase();
         let ratings = reference
             .get(slug.as_str())
             .copied()

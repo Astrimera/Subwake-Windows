@@ -641,6 +641,7 @@ export const zhCN = {
     formInputPrice: "输入单价（美元 / 百万 Token，选填）",
     formOutputPrice: "输出单价（美元 / 百万 Token，选填）",
     formEfforts: "支持的思考等级（选填）",
+    formEffortsProviderDefault: "未选择时使用服务商默认的思考等级。",
     formVision: "支持图片输入（多模态视觉）",
     formSubmitAdd: "连接并保存",
     formSubmitAdding: "连接验证中…",

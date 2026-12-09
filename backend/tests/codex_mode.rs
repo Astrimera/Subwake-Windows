@@ -18,6 +18,95 @@ fn fresh_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+#[tokio::test]
+async fn codex_chat_completions_replays_reasoning_with_tool_results() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let step = observed.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let messages = body["messages"].as_array().unwrap();
+                let has_tool_exchange = messages.windows(2).any(|pair| {
+                    pair[0]["role"] == "assistant"
+                        && pair[0]["reasoning_content"] == "tool reasoning"
+                        && pair[0]["tool_calls"][0]["id"] == "call_plan"
+                        && pair[1]["role"] == "tool"
+                        && pair[1]["tool_call_id"] == "call_plan"
+                });
+                let has_previous_answer = messages.iter().any(|message| {
+                    message["role"] == "assistant"
+                        && message["content"] == "Plan saved."
+                        && message["reasoning_content"] == "final reasoning"
+                });
+                let (delta, finish_reason) = match step {
+                    0 if body["reasoning_effort"] == "high" => (
+                        json!({
+                            "reasoning_content": "tool reasoning",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_plan",
+                                "type": "function",
+                                "function": {
+                                    "name": "update_plan",
+                                    "arguments": json!({
+                                        "plan": [{"step": "Verify continuation", "status": "completed"}]
+                                    }).to_string()
+                                }
+                            }]
+                        }),
+                        "tool_calls",
+                    ),
+                    1 if has_tool_exchange => (
+                        json!({"content": "Plan saved.", "reasoning_content": "final reasoning"}),
+                        "stop",
+                    ),
+                    2 if has_tool_exchange && has_previous_answer => {
+                        (json!({"content": "History restored."}), "stop")
+                    }
+                    _ => return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "Missing reasoning_content in assistant history",
+                    ).into_response(),
+                };
+                support::stream(
+                    vec![json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]})],
+                    true,
+                )
+            }
+        }),
+    );
+    let server = Server::start(router).await?;
+    let backend = Backend::start(&data, &home).await?;
+    backend.put("/summary-settings", json!({"automatic": false})).await?;
+    let model = backend.add_model(&server.url, "deepseek-flash", "chat_completions").await?;
+    let chat = backend.post("/chats", json!({
+        "mode": "quick", "settings": {"agent_mode": "codex", "model_id": model, "effort": "high"}
+    })).await?;
+    let runs = format!("/chats/{}/runs", id(&chat));
+    let mut backend = backend;
+    for (index, prompt) in ["Update the plan.", "Continue after restart."].into_iter().enumerate() {
+        if index == 1 {
+            backend.stop().await?;
+            backend = Backend::start(&data, &home).await?;
+        }
+        let run = backend.post(&runs, json!({
+            "request_id": fresh_id(), "input": {"text": prompt}
+        })).await?;
+        let run = backend.poll(&format!("/runs/{}", id(&run)), |run| {
+            matches!(run["state"].as_str(), Some("succeeded" | "failed"))
+        }).await?;
+        assert_eq!(run["state"], "succeeded", "{run}");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
+    backend.stop().await?;
+    Ok(())
+}
+
 fn custom_responses_sse(items: Vec<Value>) -> axum::response::Response {
     let mut body = String::new();
     for item in &items {
@@ -639,6 +728,7 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
     }))).await?;
     let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
     let worker_id = backend.add_model(&worker_server.url, "worker-model", "responses").await?;
+    let premium_id = backend.add_model(&worker_server.url, "gpt-6.2-astra", "responses").await?;
 
     let seen_requests: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let parent_step = Arc::new(AtomicUsize::new(0));
@@ -649,6 +739,7 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
         "/v1/responses",
         post(move |Json(body): Json<Value>| {
             let worker_id = worker_id.clone();
+            let premium_id = premium_id.clone();
             let reqs_c = reqs_c.clone();
             let step_c = step_c.clone();
             async move {
@@ -660,6 +751,12 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
                         "call_id": "spawn_1",
                         "name": "spawn_agent",
                         "arguments": json!({"message": "Compute 6*7", "agent_type": "math", "model": worker_id, "reasoning_effort": "low"}).to_string()
+                    }), json!({
+                        "type": "function_call", "call_id": "spawn_2", "name": "spawn_agent",
+                        "arguments": json!({"message": "Check a bounded task", "agent_type": "check", "model": worker_id, "reasoning_effort": "low"}).to_string()
+                    }), json!({
+                        "type": "function_call", "call_id": "spawn_3", "name": "spawn_agent",
+                        "arguments": json!({"message": "Explicit premium review", "agent_type": "review", "model": premium_id, "reasoning_effort": "high"}).to_string()
                     })]),
                     // Turn 1 step 2: wait for spawned sub-agent
                     1 => {
@@ -727,17 +824,21 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
     let r1 = backend
         .post(
             &format!("/chats/{cid}/runs"),
-            json!({"request_id": fresh_id(), "input": {"text": "Delegate math", "files": []}}),
+            json!({"request_id": fresh_id(), "input": {"text": "Delegate math and a bounded check; explicitly use Astra for a separate review", "files": []}}),
         )
         .await?;
     let f1 = backend
         .poll(&format!("/runs/{}", id(&r1)), |r| r["state"] == "succeeded")
         .await?;
     assert_eq!(f1["state"], "succeeded");
+    for _ in 0..100 {
+        if worker_requests.lock().unwrap().len() == 3 { break; }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let worker_bodies = worker_requests.lock().unwrap().clone();
-    assert_eq!(worker_bodies.len(), 1);
-    assert_eq!(worker_bodies[0]["model"], "worker-model");
-    assert_eq!(worker_bodies[0]["reasoning"]["effort"], "low");
+    assert_eq!(worker_bodies.len(), 3);
+    assert_eq!(worker_bodies.iter().filter(|body| body["model"] == "worker-model" && body["reasoning"]["effort"] == "low").count(), 2);
+    assert_eq!(worker_bodies.iter().filter(|body| body["model"] == "gpt-6.2-astra" && body["reasoning"]["effort"] == "high").count(), 1);
 
 
     // Switch chat to Plan Mode mid-conversation -> must append `<collaboration_mode>` diff without mutating `input[0]`!
@@ -758,6 +859,7 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
         )
         .await?;
 
+    backend.put("/intensity-settings", json!({"default_model_intensity": "strong"})).await?;
     let r2 = backend
         .post(
             &format!("/chats/{cid}/runs"),
@@ -771,8 +873,16 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
 
     let reqs = seen_requests.lock().unwrap();
     assert_eq!(reqs.len(), 5);
+    let first_context = reqs[0]["input"].to_string();
+    assert!(first_context.contains("Model intensity: balanced (4/7)"));
+    assert!(first_context.contains("independently match the subtask"));
+    assert!(first_context.contains("worker-model"));
+    assert_eq!(reqs[0]["input"][0], reqs[1]["input"][0]);
+    assert_eq!(reqs[0]["input"][1], reqs[1]["input"][1]);
+    assert!(reqs[3]["input"].to_string().contains("Model intensity: strong (5/7)"));
     // Prefix invariant across turns & mode switch!
     assert_eq!(reqs[0]["input"][0], reqs[3]["input"][0]);
+    assert_eq!(reqs[0]["input"][1], reqs[3]["input"][1]);
     // Wait result received sub-agent's completed output "42"
     let wait_out = reqs[2]["input"]
         .as_array()

@@ -55,11 +55,25 @@ pub async fn delegate(
     if adjusted {
         spec.effort = None;
     }
-    let task = store.delegate(&run.chat_id, Some(run), spec).await?;
+    let requested_model = spec.model_id.clone();
+    let requested_effort = spec.effort.clone();
+    let task = match store.delegate(&run.chat_id, Some(run), spec).await {
+        Ok(task) => task,
+        Err(error) if error.code == "model_route_cooling" => {
+            return Ok(json!({"ok":false,"code":error.code,"reason":error.message,
+                "dispatched":false,"next":"Inspect list_models before retrying. If the cause requires user action, report it and stop the affected assignment."}));
+        }
+        Err(error) => return Err(error),
+    };
     let mut output = json!({"ok":true,"task":task});
     if adjusted {
         output["effort_note"] =
             json!("This model route uses its default effort; the requested effort was omitted.");
+    }
+    if requested_model.is_some() && requested_model != task.run_model_id
+        || requested_effort.is_some() && requested_effort != task.run_effort
+    {
+        output["routing_note"] = json!("The dispatch uses the reported model and effort because the requested route or level did not meet the task's availability or capabilities.");
     }
     Ok(output)
 }

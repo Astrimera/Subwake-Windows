@@ -39,11 +39,10 @@ pub(super) const MODEL_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const MODEL_MAX_ATTEMPTS: u32 = 5;
 
 fn retry_backoff(attempt: u32, retry_after_ms: Option<i64>) -> Duration {
-    let base_ms: u64 = if let Some(ms) = retry_after_ms.filter(|&m| m > 0) {
-        (ms as u64).min(15_000)
-    } else {
-        (450u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(5))).min(15_000)
-    };
+    if let Some(ms) = retry_after_ms.filter(|&ms| ms > 0) {
+        return Duration::from_millis(ms as u64);
+    }
+    let base_ms = (450u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(5))).min(15_000);
     // Deterministic-free ±10% jitter using nanosecond clock entropy to prevent thundering herds.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -564,13 +563,23 @@ where
                         );
                         continue;
                     }
+                    let retry_after_ms = parse_retry_after_ms(response.headers());
+                    let quota_headers = (is_chatgpt && status == StatusCode::TOO_MANY_REQUESTS)
+                        .then(|| response.headers().clone());
+                    let rejection = if matches!(status.as_u16(), 400 | 403 | 429) {
+                        read_provider_rejection(response).await
+                    } else {
+                        String::new()
+                    };
+                    if status == StatusCode::PAYMENT_REQUIRED || rejected_for_billing(&rejection) {
+                        return Err(Fault::provider_billing(Some(status)));
+                    }
                     if status == StatusCode::TOO_MANY_REQUESTS {
-                        let retry_after_ms = parse_retry_after_ms(response.headers());
-                        if is_chatgpt
-                            && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
+                        if let (Some(store), Some(access), Some(headers)) =
+                            (store, active_chatgpt.as_ref(), quota_headers.as_ref())
                         {
                             store
-                                .record_chatgpt_header_quota(&access.row_id, response.headers())
+                                .record_chatgpt_header_quota(&access.row_id, headers)
                                 .await;
                             if !failed_over_on_429
                                 && let Ok(Some(switched)) =
@@ -591,14 +600,10 @@ where
                                 }
                             }
                         }
-                        let body_retry = response
-                            .text()
-                            .await
-                            .ok()
-                            .and_then(|body| parse_retry_after_from_body(&body));
+                        let body_retry = parse_retry_after_from_body(&rejection);
                         let effective_retry = retry_after_ms.or(body_retry);
                         let error = Fault::rate_limited(
-                            "model service returned HTTP 429 (rate limited)",
+                            "model service returned HTTP 429 (rate limited). Wait for quota to recover before retrying this route.",
                             effective_retry,
                         );
                         // If upstream asked for a long cooldown (> 15s), surface rate limit immediately
@@ -608,17 +613,14 @@ where
                         }
                         error
                     } else {
-                        let error = Fault::upstream(format!(
-                            "model service returned HTTP {}",
-                            status.as_u16()
-                        ));
-                        if !status.is_server_error() {
+                        let error = Fault::provider_http(status);
+                        if !Fault::retryable_provider_status(status) {
                             return Err(error);
                         }
                         error
                     }
                 }
-                Ok(Err(error)) => Fault::upstream(if error.is_timeout() {
+                Ok(Err(error)) => Fault::upstream_transport(if error.is_timeout() {
                     "model request timed out waiting for HTTP response headers"
                 } else {
                     "model request failed before receiving HTTP response headers"
@@ -632,6 +634,39 @@ where
             tokio::time::sleep(wait).await;
         }
     }
+}
+
+async fn read_provider_rejection(mut response: reqwest::Response) -> String {
+    const MAX_ERROR_BYTES: usize = 16 * 1024;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut bytes = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            let take = (MAX_ERROR_BYTES - bytes.len()).min(chunk.len());
+            bytes.extend_from_slice(&chunk[..take]);
+            if bytes.len() == MAX_ERROR_BYTES {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }).await.unwrap_or_default()
+}
+
+fn rejected_for_billing(body: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(body) else { return false };
+    billing_rejection(value.get("error").unwrap_or(&value))
+}
+
+fn billing_rejection(error: &Value) -> bool {
+    ["code", "type"].into_iter().filter_map(|key| error[key].as_str()).any(|code|
+        matches!(code.to_ascii_lowercase().as_str(),
+            "insufficient_quota" | "insufficient_balance" | "insufficient_credits"
+            | "credit_balance_too_low" | "billing_hard_limit_reached" | "billing_not_active"))
+        || error["message"].as_str().is_some_and(|message| {
+            let message = message.to_ascii_lowercase();
+            ["credit balance is too low", "insufficient account balance", "billing hard limit",
+             "insufficient credits", "账户余额不足", "余额不足"]
+                .iter().any(|marker| message.contains(marker))
+        })
 }
 
 pub(super) const DELTA_FLUSH_BYTES: usize = 64;

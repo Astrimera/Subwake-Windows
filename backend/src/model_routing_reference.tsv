@@ -36,3 +36,8 @@ qwen3.7-flash	scores=5,5,5,5,3,5,5,5,5,5,5,5,5,5,3,5,?,5,5,5 confidence=low scor
 qwen3.8-flash	scores=5,5,5,5,5,5,7,7,5,5,5,5,5,5,5,5,8,5,5,5 confidence=low score_effort=medium legacy_effort=none/low/medium/xhigh/excluded/excluded
 qwen3.8-omni-flash	scores=5,5,5,5,5,5,7,7,7,5,5,5,5,5,5,5,10,5,5,5 confidence=low score_effort=medium legacy_effort=none/low/medium/xhigh/excluded/excluded
 qwen4-max	scores=7,8,8,7,7,7,7,7,7,7,7,7,7,7,7,7,10,7,7,7 confidence=medium score_effort=high legacy_effort=none/low/high/high/xhigh/xhigh
+# StepFun vendor benchmarks; provisional, unknown dimensions are deliberately unrated.
+step-3.5-flash	scores=8,8,?,7,?,?,?,7,7,7,?,?,7,?,?,?,–,?,7,? confidence=low score_effort=provider-default legacy_effort=default/default/default/default/excluded/excluded
+step-3.7-flash	scores=8,8,?,8,?,?,?,8,8,8,?,?,8,?,?,?,8,?,8,? confidence=low score_effort=provider-default legacy_effort=default/default/default/default/excluded/excluded
+step-5-preview	scores=9,9,8,8,?,?,?,8,?,8,?,8,8,?,?,?,8,?,8,? confidence=low score_effort=high legacy_effort=low/low/medium/high/high/high
+step-5	scores=9,9,8,8,?,?,?,9,?,9,?,8,9,?,?,?,8,8,9,? confidence=low score_effort=high legacy_effort=low/low/medium/high/xhigh/max

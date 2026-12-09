@@ -43,3 +43,9 @@ A cell marked 排除 means the workbook generally advises against that model at 
 | `mimo-v2.6-pro-ultraspeed` * | none | low | low | low | 排除 | 排除 |
 | `mimo-v2.6-flash` | none | low | low | 排除 | 排除 | 排除 |
 | `command-a-reasoning-08-2025` * | 关 | 512 | 2048 | 4096 | 排除 | 排除 |
+| `step-3.5-flash` | route default | route default | route default | route default | 排除 | 排除 |
+| `step-3.7-flash` | route default | route default | route default | route default | 排除 | 排除 |
+| `step-5-preview` | low | low | medium | high | high | high |
+| `step-5` | low | low | medium | high | xhigh | max |
+
+StepFun routing scores are provisional estimates derived from published benchmark results. Unmeasured dimensions are left blank in the scoring reference. Check the configured route for supported options, especially for the Flash variants. [Step 3.5 Flash](https://static.stepfun.com/blog/step-3.5-flash/), [Step 3.7 Flash](https://www.stepfun.com/step-3.7-flash), [Step 5 Preview](https://www.stepfun.com/step-5-preview), [Step 5](https://www.stepfun.com/step-5).

@@ -70,7 +70,7 @@ interface ModelDraft extends ModelCredentialDraft {
   context_tokens: string;
   input_price: string;
   output_price: string;
-  efforts: string[];
+  efforts: string[] | null;
   image_input: boolean;
 }
 
@@ -92,7 +92,7 @@ const BLANK_MODEL_DRAFT: ModelDraft = {
   context_tokens: "128000",
   input_price: "",
   output_price: "",
-  efforts: [],
+  efforts: null,
   image_input: false,
 };
 
@@ -121,6 +121,7 @@ const PROVIDER_PRESETS: ReadonlyArray<ProviderPreset> = [
   { name: "Kimi", url: "https://api.moonshot.ai/v1", wire: "chat_completions", envHint: "MOONSHOT_API_KEY" },
   { name: "Kimi Code", url: "https://api.kimi.ai/coding/v1", wire: "responses", envHint: "KIMI_API_KEY" },
   { name: "Qwen", url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", wire: "chat_completions", envHint: "DASHSCOPE_API_KEY" },
+  { name: "StepFun", url: "https://api.stepfun.com/v1", wire: "chat_completions", envHint: "STEPFUN_API_KEY" },
   { name: "OpenRouter", url: "https://openrouter.ai/api/v1", wire: "chat_completions", envHint: "OPENROUTER_API_KEY" },
   { name: "Local Ollama", url: "http://127.0.0.1:11434/v1", wire: "chat_completions", envHint: "" },
 ];
@@ -135,6 +136,21 @@ const REASONING_EFFORTS: readonly ReasoningEffort[] = [
   "max",
   "ultra",
 ];
+
+const DEFAULT_EFFORTS: Partial<Record<string, ReasoningEffort[]>> = {
+  "gpt-6.2-astra": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6.2-sol": ["low", "medium", "high", "xhigh", "max"],
+  "gpt-6-astra": ["low", "medium", "high", "xhigh"],
+  "gpt-6-luna": ["none", "low", "medium"],
+  "gpt-6.1-terra": ["none", "low", "medium", "high"],
+  "step-5": ["low", "medium", "high", "xhigh", "max"],
+  "step-5-preview": ["low", "medium", "high"],
+};
+
+function defaultEfforts(modelId: string): ReasoningEffort[] {
+  const slug = modelId.trim().toLowerCase().split("/").at(-1)?.split(":")[0] || "";
+  return DEFAULT_EFFORTS[slug] ?? [];
+}
 
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
@@ -578,14 +594,13 @@ export function ModelsModal({
   }, []);
 
   const toggleEffort = useCallback((level: ReasoningEffort, checked: boolean) => {
-    setDraft((prev) => ({
-      ...prev,
-      efforts: checked
-        ? prev.efforts.includes(level)
-          ? prev.efforts
-          : [...prev.efforts, level]
-        : prev.efforts.filter((item) => item !== level),
-    }));
+    setDraft((prev) => {
+      const efforts = prev.efforts ?? defaultEfforts(prev.model);
+      return {
+        ...prev,
+        efforts: checked ? [...new Set([...efforts, level])] : efforts.filter((item) => item !== level),
+      };
+    });
   }, []);
 
   /* ------------------------------------------------------------------------ */
@@ -633,7 +648,7 @@ export function ModelsModal({
           url: effectiveUrl,
           wire: draft.wire,
           context_tokens: Number.isFinite(parsedCtx) && parsedCtx >= 1024 ? Math.round(parsedCtx) : 64000,
-          efforts: draft.efforts,
+          efforts: draft.efforts ?? defaultEfforts(modelCode),
           image_input: draft.image_input,
           input_price: parsePrice(draft.input_price),
           output_price: parsePrice(draft.output_price),
@@ -829,7 +844,7 @@ export function ModelsModal({
             url: service.url,
             wire: discoverWire,
             context_tokens: 64000,
-            efforts: efforts ?? [],
+            efforts: efforts ?? defaultEfforts(upstreamId),
             image_input: false,
             stream: true,
           },
@@ -1319,7 +1334,7 @@ export function ModelsModal({
                 <legend className="cy-field-label">{t("models.formEfforts")}</legend>
                 <div className="cy-effort-chips">
                   {REASONING_EFFORTS.map((level) => {
-                    const checked = draft.efforts.includes(level);
+                    const checked = (draft.efforts ?? defaultEfforts(draft.model)).includes(level);
                     return (
                       <label
                         key={level}
@@ -1338,6 +1353,9 @@ export function ModelsModal({
                     );
                   })}
                 </div>
+                {(draft.efforts ?? defaultEfforts(draft.model)).length === 0 && (
+                  <small>{t("models.formEffortsProviderDefault")}</small>
+                )}
               </fieldset>
 
               <label className="cy-checkbox-row">

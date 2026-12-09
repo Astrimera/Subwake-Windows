@@ -307,7 +307,7 @@ impl Tools {
             }
             "set_model" => {
                 let run = store
-                    .set_model(
+                    .set_agent_model(
                         &run.id,
                         required(&args, "model_id")?,
                         args["effort"].as_str(),
