@@ -13,7 +13,7 @@ pub mod workspace;
 pub(crate) mod worktree;
 
 pub use blobs::{File, Upload};
-pub(crate) use blobs::raster_media;
+pub(crate) use blobs::{raster_media, valid_inline_raster};
 pub(crate) use svg::SAVE_REQUEST_LIMIT;
 
 use crate::error::{Fault, Result};

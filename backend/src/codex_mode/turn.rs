@@ -1426,7 +1426,8 @@ pub fn build_codex_request_json(
         }
         Value::Object(obj)
     } else {
-        // Faithful Chat Completions conversion for non-Responses custom/local models.
+        // DeepSeek Flash supports structured images in both user and tool messages.
+        let multipart_images = model.image_input && model.model.eq_ignore_ascii_case("deepseek-flash");
         let mut messages = Vec::new();
         let mut pending_assistant: Option<Value> = None;
         let mut pending_calls: Vec<Value> = Vec::new();
@@ -1468,11 +1469,17 @@ pub fn build_codex_request_json(
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
                     flush_assistant(&mut messages, &mut pending_assistant, &mut pending_calls);
-                    let content = if let Some(s) = item["output"].as_str() {
-                        s.to_owned()
-                    } else {
-                        item["output"].to_string()
-                    };
+                    let output = &item["output"];
+                    let content = multipart_images
+                        .then(|| output.as_array().and_then(|parts| provider::chat_image_content(parts)))
+                        .flatten()
+                        .unwrap_or_else(|| {
+                            if output.is_string() {
+                                output.clone()
+                            } else {
+                                Value::String(output.to_string())
+                            }
+                        });
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": item["call_id"],
@@ -1496,7 +1503,11 @@ pub fn build_codex_request_json(
                     } else {
                         String::new()
                     };
-                    let mut message = json!({"role": role, "content": text});
+                    let content = (multipart_images && role == "user")
+                        .then(|| item["content"].as_array().and_then(|parts| provider::chat_image_content(parts)))
+                        .flatten()
+                        .unwrap_or_else(|| Value::String(text));
+                    let mut message = json!({"role": role, "content": content});
                     if role == "assistant"
                         && let Some(reasoning) = item["reasoning_content"].as_str()
                     {
