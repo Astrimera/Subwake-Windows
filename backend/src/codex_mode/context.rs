@@ -403,15 +403,23 @@ impl CodexContextState {
                             self.push_item(it.clone(), policy);
                         }
                     } else {
-                        if !text.is_empty() {
-                            self.push_item(
-                                json!({
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "content": [{"type": "output_text", "text": text}],
-                                }),
-                                policy,
-                            );
+                        let reasoning = provider_items
+                            .iter()
+                            .find(|item| {
+                                item["wire"] == "chat_completions" && item["binding"] == binding
+                            })
+                            .and_then(|item| item["reasoning_content"].as_str());
+                        if !text.is_empty() || reasoning.is_some() {
+                            let mut message = json!({
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": text}],
+                            });
+                            if let Some(reasoning) = reasoning {
+                                message["reasoning_content"] = json!(reasoning);
+                                message["followed_by_tool_calls"] = json!(!calls.is_empty());
+                            }
+                            self.push_item(message, policy);
                         }
                         for call in calls {
                             if call.name == "apply_patch"
@@ -535,7 +543,7 @@ impl CodexContextState {
 /// Normalize history for prompt submission matching `core/src/context_manager/normalize.rs`:
 /// 1. `ensure_call_outputs_present` with deterministic `"aborted"` outputs
 /// 2. `remove_orphan_outputs`
-/// 3. Strip `input_image` parts if `!supports_images`
+/// 3. Replace unsupported or malformed image parts with text notices.
 pub fn normalize_history_for_prompt(
     items: &[Value],
     thread_id: &str,
@@ -561,8 +569,15 @@ pub fn normalize_history_for_prompt(
     }
 
     let mut out = Vec::with_capacity(items.len());
+    let mut missing_outputs = Vec::new();
     for item in items {
-        match item["type"].as_str() {
+        let kind = item["type"].as_str();
+        // Keep parallel calls together so their shared assistant reasoning is
+        // serialized once with the entire batch, including on interrupted runs.
+        if !matches!(kind, Some("function_call" | "custom_tool_call" | "local_shell_call" | "tool_search_call")) {
+            out.append(&mut missing_outputs);
+        }
+        match kind {
             Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
                 if let Some(cid) = item["call_id"].as_str()
                     && !call_ids.contains(cid)
@@ -578,7 +593,7 @@ pub fn normalize_history_for_prompt(
                     && !output_ids.contains(cid)
                 {
                     let id = deterministic_item_id("fco", thread_id, cid);
-                    out.push(json!({
+                    missing_outputs.push(json!({
                         "id": id,
                         "type": "function_call_output",
                         "call_id": cid,
@@ -592,7 +607,7 @@ pub fn normalize_history_for_prompt(
                     && !output_ids.contains(cid)
                 {
                     let id = deterministic_item_id("ctco", thread_id, cid);
-                    out.push(json!({
+                    missing_outputs.push(json!({
                         "id": id,
                         "type": "custom_tool_call_output",
                         "call_id": cid,
@@ -606,7 +621,7 @@ pub fn normalize_history_for_prompt(
                     && !output_ids.contains(cid)
                 {
                     let id = deterministic_item_id("tso", thread_id, cid);
-                    out.push(json!({
+                    missing_outputs.push(json!({
                         "id": id,
                         "type": "tool_search_output",
                         "call_id": cid,
@@ -621,35 +636,39 @@ pub fn normalize_history_for_prompt(
             }
         }
     }
+    out.append(&mut missing_outputs);
     out
 }
 
 fn sanitize_item_media(item: &Value, supports_images: bool) -> Value {
-    if supports_images {
-        return item.clone();
-    }
-    let mut cloned = item.clone();
-    if let Some(arr) = cloned.get_mut("content").and_then(Value::as_array_mut) {
-        for part in arr.iter_mut() {
-            if matches!(part["type"].as_str(), Some("input_image" | "image_url")) {
-                *part = json!({
-                    "type": "input_text",
-                    "text": "<image content omitted because this model does not support image input>",
-                });
+    let mut item = item.clone();
+    for field in ["content", "output"] {
+        let Some(parts) = item.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            if !matches!(part["type"].as_str(), Some("input_image" | "image_url")) {
+                continue;
             }
+            let url = part["image_url"].as_str().or_else(|| part["image_url"]["url"].as_str());
+            let valid_source = match url {
+                Some(url) if url.starts_with("data:") => crate::files::valid_inline_raster(url),
+                Some(url) => !url.contains("[REDACTED]") && reqwest::Url::parse(url).is_ok_and(|url| {
+                    matches!(url.scheme(), "https" | "http") && url.host_str().is_some()
+                }),
+                None => part["file_id"].as_str().is_some_and(|id| !id.is_empty()),
+            };
+            let notice = if !supports_images {
+                "<image content omitted because this model does not support image input>"
+            } else if !valid_source {
+                "<image content omitted because the stored image is invalid; reopen the original file>"
+            } else {
+                continue;
+            };
+            *part = json!({"type":"input_text", "text":notice});
         }
     }
-    if let Some(arr) = cloned.get_mut("output").and_then(Value::as_array_mut) {
-        for part in arr.iter_mut() {
-            if matches!(part["type"].as_str(), Some("input_image" | "image_url")) {
-                *part = json!({
-                    "type": "input_text",
-                    "text": "<image content omitted because this model does not support image input>",
-                });
-            }
-        }
-    }
-    cloned
+    item
 }
 
 /// Detect whether a user message is a contextual fragment (`<environment_context>`,
@@ -743,12 +762,30 @@ mod tests {
         assert_eq!(a, b);
         assert_eq!(a.len(), 6);
         assert_eq!(a[0]["call_id"], "call_1");
-        assert_eq!(a[1]["type"], "function_call_output");
-        assert_eq!(a[1]["output"], "aborted");
-        assert_eq!(a[3]["type"], "custom_tool_call_output");
+        assert_eq!(a[1]["type"], "custom_tool_call");
+        assert_eq!(a[2]["type"], "tool_search_call");
+        assert_eq!(a[3]["type"], "function_call_output");
         assert_eq!(a[3]["output"], "aborted");
+        assert_eq!(a[4]["type"], "custom_tool_call_output");
+        assert_eq!(a[4]["output"], "aborted");
         assert_eq!(a[5]["type"], "tool_search_output");
         assert_eq!(a[5]["status"], "completed");
+    }
+
+    #[test]
+    fn replaces_corrupted_inline_images_in_persisted_tool_outputs() {
+        let items = [
+            json!({"type":"function_call", "call_id":"call_image", "name":"view_image", "arguments":"{}"}),
+            json!({"type":"function_call_output", "call_id":"call_image", "output":[
+                {"type":"input_image", "image_url":"data:image/png;base64,iVBORw0KGgo[REDACTED]="},
+                {"type":"input_text", "text":"Keep this tool text."}
+            ]}),
+        ];
+        let normalized = normalize_history_for_prompt(&items, "thread-1", true);
+        let parts = normalized[1]["output"].as_array().unwrap();
+        assert_eq!(parts[0]["type"], "input_text");
+        assert!(parts[0]["text"].as_str().unwrap().contains("stored image is invalid"));
+        assert_eq!(parts[1]["text"], "Keep this tool text.");
     }
 
     #[test]

@@ -142,9 +142,18 @@ fn scrub_value_strings(value: &mut Value) -> bool {
             changed
         }
         Value::Object(map) => {
+            let is_image = map.get("type").and_then(Value::as_str) == Some("input_image");
             let mut changed = false;
-            for (_, v) in map.iter_mut() {
-                changed |= scrub_value_strings(v);
+            for (key, value) in map.iter_mut() {
+                // The bytes of a typed inline image are not text. Keep the other
+                // image fields and ordinary URLs subject to the usual redaction.
+                if is_image
+                    && key == "image_url"
+                    && value.as_str().is_some_and(crate::files::valid_inline_raster)
+                {
+                    continue;
+                }
+                changed |= scrub_value_strings(value);
             }
             changed
         }

@@ -7,6 +7,7 @@ mod model_config;
 pub mod preferences;
 pub mod registry;
 mod requests;
+pub(crate) use requests::chat_image_content;
 mod responses;
 mod responses_ws;
 pub mod secret;
@@ -267,7 +268,7 @@ async fn execute_stream_request<F, Fut, R, RFut>(
     store: Option<&Store>,
     selected: &RegistryReply,
     prompt: &Prompt<'_>,
-    request: Value,
+    mut request: Value,
     text: F,
     reasoning: R,
 ) -> Result<Reply>
@@ -283,6 +284,15 @@ where
     let wire = selected.model.spec.wire;
     let is_chatgpt = selected.is_chatgpt();
     let binding = model_binding(selected)?;
+    let is_deepseek_chat = wire == Wire::ChatCompletions
+        && selected.model.spec.model.to_ascii_lowercase().starts_with("deepseek-");
+    let mut deepseek_thinking_tools = is_deepseek_chat
+        && request["reasoning_effort"] != "none"
+        && request["thinking"]["type"] != "disabled"
+        && request["tools"].as_array().is_some_and(|tools| !tools.is_empty());
+    if deepseek_thinking_tools {
+        chat::prepare_deepseek_reasoning(&mut request);
+    }
     if let Some(key) = prompt.cache_key.filter(|k| !k.is_empty()) {
         observe_request_prefix(&format!("{binding}:{key}"), key, &request);
     }
@@ -582,6 +592,17 @@ where
                         }
                         error
                     } else {
+                        if is_deepseek_chat && status == StatusCode::BAD_REQUEST {
+                            let rejection = chat::deepseek_bad_request(response).await;
+                            if deepseek_thinking_tools && rejection == chat::DeepSeekBadRequest::Reasoning {
+                                deepseek_thinking_tools = false;
+                                chat::disable_deepseek_thinking(&mut request);
+                                tracing::warn!("DeepSeek rejected the reasoning history; retrying this request without thinking");
+                                attempt = attempt.saturating_sub(1);
+                                continue;
+                            }
+                            return Err(Fault::upstream(rejection.message()));
+                        }
                         let body_detail = if is_chatgpt && status == StatusCode::BAD_REQUEST {
                             response.text().await.ok().and_then(|body| {
                                 serde_json::from_str::<Value>(&body)

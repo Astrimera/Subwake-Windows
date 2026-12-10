@@ -1389,17 +1389,24 @@ pub fn build_codex_request_json(
         }
         Value::Object(obj)
     } else {
-        // Faithful Chat Completions conversion for non-Responses custom/local models.
+        // DeepSeek Flash supports structured images in both user and tool messages.
+        let multipart_images = model.image_input && model.model.eq_ignore_ascii_case("deepseek-flash");
         let mut messages = Vec::new();
+        let mut pending_assistant: Option<Value> = None;
         let mut pending_calls: Vec<Value> = Vec::new();
-        let flush_calls = |messages: &mut Vec<Value>, pending_calls: &mut Vec<Value>| {
-            if !pending_calls.is_empty() {
-                messages.push(json!({
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": std::mem::take(pending_calls),
-                }));
+        let flush_assistant = |messages: &mut Vec<Value>,
+                               pending_assistant: &mut Option<Value>,
+                               pending_calls: &mut Vec<Value>| {
+            if pending_assistant.is_none() && pending_calls.is_empty() {
+                return;
             }
+            let mut message = pending_assistant
+                .take()
+                .unwrap_or_else(|| json!({"role": "assistant", "content": ""}));
+            if !pending_calls.is_empty() {
+                message["tool_calls"] = json!(std::mem::take(pending_calls));
+            }
+            messages.push(message);
         };
         for item in wire_input {
             match item["type"].as_str() {
@@ -1424,12 +1431,18 @@ pub fn build_codex_request_json(
                     }));
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
-                    flush_calls(&mut messages, &mut pending_calls);
-                    let content = if let Some(s) = item["output"].as_str() {
-                        s.to_owned()
-                    } else {
-                        item["output"].to_string()
-                    };
+                    flush_assistant(&mut messages, &mut pending_assistant, &mut pending_calls);
+                    let output = &item["output"];
+                    let content = multipart_images
+                        .then(|| output.as_array().and_then(|parts| provider::chat_image_content(parts)))
+                        .flatten()
+                        .unwrap_or_else(|| {
+                            if output.is_string() {
+                                output.clone()
+                            } else {
+                                Value::String(output.to_string())
+                            }
+                        });
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": item["call_id"],
@@ -1437,7 +1450,7 @@ pub fn build_codex_request_json(
                     }));
                 }
                 _ if item.get("role").is_some() => {
-                    flush_calls(&mut messages, &mut pending_calls);
+                    flush_assistant(&mut messages, &mut pending_assistant, &mut pending_calls);
                     let role = match item["role"].as_str() {
                         Some("developer") => "system",
                         Some(other) => other,
@@ -1453,12 +1466,27 @@ pub fn build_codex_request_json(
                     } else {
                         String::new()
                     };
-                    messages.push(json!({"role": role, "content": text}));
+                    let content = (multipart_images && role == "user")
+                        .then(|| item["content"].as_array().and_then(|parts| provider::chat_image_content(parts)))
+                        .flatten()
+                        .unwrap_or_else(|| Value::String(text));
+                    let mut message = json!({"role": role, "content": content});
+                    if role == "assistant"
+                        && let Some(reasoning) = item["reasoning_content"].as_str()
+                    {
+                        message["reasoning_content"] = json!(reasoning);
+                        // Chat Completions expects the reasoning and calls on the same message.
+                        if item["followed_by_tool_calls"] == true {
+                            pending_assistant = Some(message);
+                            continue;
+                        }
+                    }
+                    messages.push(message);
                 }
                 _ => {}
             }
         }
-        flush_calls(&mut messages, &mut pending_calls);
+        flush_assistant(&mut messages, &mut pending_assistant, &mut pending_calls);
 
         let cc_tools: Vec<Value> = wire_tools
             .into_iter()

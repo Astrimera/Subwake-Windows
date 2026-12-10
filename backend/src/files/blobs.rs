@@ -188,6 +188,24 @@ pub(crate) fn raster_media(content: &[u8]) -> Option<&'static str> {
     })
 }
 
+/// Check the encoding and declared raster format of an inline image.
+pub(crate) fn valid_inline_raster(url: &str) -> bool {
+    use base64::Engine;
+
+    let Some((metadata, encoded)) = url.strip_prefix("data:").and_then(|data| data.split_once(',')) else {
+        return false;
+    };
+    let Some(mime) = metadata.strip_suffix(";base64") else {
+        return false;
+    };
+    if !matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+        return false;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .is_ok_and(|bytes| raster_media(&bytes) == Some(mime))
+}
+
 fn media(name: &str, content: &[u8]) -> String {
     let kind = if let Some(kind) = raster_media(content) { kind } else if name.to_ascii_lowercase().ends_with(".svg") {
         "image/svg+xml"

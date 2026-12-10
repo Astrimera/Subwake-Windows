@@ -148,10 +148,11 @@ pub fn ceil_char_boundary(s: &str, idx: usize) -> usize {
 pub fn estimate_wire_item_bytes(item: &Value) -> usize {
     match item["type"].as_str() {
         Some("message") | None if item.get("role").is_some() => {
+            let reasoning_bytes = item["reasoning_content"].as_str().map_or(0, str::len);
             if let Some(s) = item["content"].as_str() {
-                return s.len();
+                return reasoning_bytes + s.len();
             }
-            item["content"]
+            let content_bytes = item["content"]
                 .as_array()
                 .map(|parts| {
                     parts
@@ -163,9 +164,10 @@ pub fn estimate_wire_item_bytes(item: &Value) -> usize {
                             Some("input_image" | "image_url") => RESIZED_IMAGE_BYTES_ESTIMATE,
                             _ => p.to_string().len(),
                         })
-                        .sum()
+                        .sum::<usize>()
                 })
-                .unwrap_or(0)
+                .unwrap_or(0);
+            reasoning_bytes + content_bytes
         }
         Some("reasoning") => item["encrypted_content"]
             .as_str()

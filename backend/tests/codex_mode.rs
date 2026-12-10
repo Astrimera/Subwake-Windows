@@ -18,6 +18,166 @@ fn fresh_id() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
+#[tokio::test]
+async fn codex_chat_completions_replays_reasoning_with_tool_results() -> Result<()> {
+    use base64::Engine;
+    use sqlx::{Connection, sqlite::{SqliteConnectOptions, SqliteConnection}};
+
+    // This valid PNG Base64 includes a synthetic substring that resembles an API key.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAAFnZwQWcAAKIAQQQQQQQQQQQQQQQQQQQQ////JmO9mAAAAAxJREFUeJxjYGBgAAAABAAB9hc4VQAAAABJRU5ErkJggg==";
+    let dir = tempfile::tempdir()?;
+    let workspace = dir.path().join("project");
+    std::fs::create_dir(&workspace)?;
+    std::fs::write(workspace.join("fixture.png"), base64::engine::general_purpose::STANDARD.decode(PNG)?)?;
+    let image_url = format!("data:image/png;base64,{PNG}");
+    let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let observed = requests.clone();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let step = observed.fetch_add(1, Ordering::SeqCst);
+            let image_url = image_url.clone();
+            async move {
+                let messages = body["messages"].as_array().unwrap();
+                let has_tool_exchange = messages.windows(2).any(|pair| {
+                    pair[0]["role"] == "assistant"
+                        && pair[0]["reasoning_content"] == "tool reasoning"
+                        && pair[0]["tool_calls"][0]["id"] == "call_image"
+                        && pair[1]["role"] == "tool"
+                        && pair[1]["tool_call_id"] == "call_image"
+                        && pair[1]["content"][0]["type"] == "image_url"
+                        && pair[1]["content"][0]["image_url"]["url"] == image_url
+                });
+                let has_previous_answer = messages.iter().any(|message| {
+                    message["role"] == "assistant"
+                        && message["content"] == "Plan saved."
+                        && message["reasoning_content"] == "final reasoning"
+                });
+                let replaced_broken_image = messages.iter().any(|message| {
+                    message["role"] == "tool"
+                        && message["tool_call_id"] == "call_image"
+                        && message["content"][1]["type"] == "text"
+                        && message["content"][1]["text"].as_str().is_some_and(|text| {
+                            text.contains("stored image is invalid")
+                        })
+                });
+                let thin_reply = messages.iter().find(|message| {
+                    message["role"] == "assistant" && message["tool_calls"][0]["id"] == "call_no_thought"
+                });
+                let thin_tool_finished = messages.iter().any(|message| {
+                    message["role"] == "tool" && message["tool_call_id"] == "call_no_thought"
+                });
+                let (delta, finish_reason) = match step {
+                    0 if body["reasoning_effort"] == "high" => (
+                        json!({
+                            "reasoning_content": "tool reasoning",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_image",
+                                "type": "function",
+                                "function": {
+                                    "name": "view_image",
+                                    "arguments": json!({"path": "fixture.png"}).to_string()
+                                }
+                            }]
+                        }),
+                        "tool_calls",
+                    ),
+                    1 if has_tool_exchange => (
+                        json!({"content": "Plan saved.", "reasoning_content": "final reasoning"}),
+                        "stop",
+                    ),
+                    2 if has_tool_exchange && has_previous_answer && replaced_broken_image => (
+                        json!({"content":"Continuing without a reasoning block.","tool_calls":[{
+                            "index":0,"id":"call_no_thought","type":"function",
+                            "function":{"name":"update_plan","arguments":json!({
+                                "plan":[{"step":"Verify a reasoning-less reply","status":"completed"}]
+                            }).to_string()}
+                        }]}),
+                        "tool_calls",
+                    ),
+                    3 if thin_tool_finished && thin_reply.is_some_and(|m| m["reasoning_content"] == "")
+                        && body["reasoning_effort"] == "high" =>
+                    {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            Json(json!({"error":{
+                                "message":"The reasoning_content in the thinking mode must be passed back to the API."
+                            }})),
+                        ).into_response();
+                    }
+                    4 if thin_tool_finished && thin_reply.is_some_and(|m| m.get("reasoning_content").is_none())
+                        && body["reasoning_effort"] == "none" && body["thinking"]["type"] == "disabled" =>
+                    {
+                        (json!({"content":"The interrupted request recovered."}), "stop")
+                    }
+                    5 if body["reasoning_effort"] == "high" && body["thinking"]["type"] != "disabled" => {
+                        (json!({"content":"Thinking is enabled on the next request."}), "stop")
+                    }
+                    _ => return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        "Missing reasoning_content or valid tool image in assistant history",
+                    ).into_response(),
+                };
+                support::stream(
+                    vec![json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}]})],
+                    true,
+                )
+            }
+        }),
+    );
+    let server = Server::start(router).await?;
+    let backend = Backend::start(&data, &home).await?;
+    backend.put("/summary-settings", json!({"automatic": false})).await?;
+    let model = backend.post("/models", json!({"spec": {
+        "name": "DeepSeek Flash", "model": "deepseek-flash",
+        "url": format!("{}/v1", server.url), "wire": "chat_completions", "efforts": ["high"],
+        "image_input": true
+    }})).await?;
+    let chat = backend.project_chat(&workspace, json!({
+        "agent_mode": "codex", "model_id": id(&model), "effort": "high"
+    })).await?;
+    let runs = format!("/chats/{chat}/runs");
+    let mut backend = backend;
+    for (index, prompt) in ["Update the plan.", "Continue after restart.", "Continue with thinking."]
+        .into_iter().enumerate()
+    {
+        if index == 1 {
+            backend.stop().await?;
+            // Simulate an additional image damaged by an older backend in the
+            // same saved tool result. The original image must still be replayed.
+            let mut db = SqliteConnection::connect_with(
+                &SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")),
+            ).await?;
+            let (message_seq, item): (i64, String) = sqlx::query_as(
+                "SELECT seq, item FROM messages
+                 WHERE json_extract(item, '$.type') = 'tool'
+                   AND json_extract(item, '$.name') = 'view_image'",
+            ).fetch_one(&mut db).await?;
+            let mut item: Value = serde_json::from_str(&item)?;
+            item["output"]["__codex_wire_item"]["output"].as_array_mut().unwrap().push(json!({
+                "type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo[REDACTED]="
+            }));
+            sqlx::query("UPDATE messages SET item=? WHERE seq=?")
+                .bind(item.to_string()).bind(message_seq).execute(&mut db).await?;
+            db.close().await?;
+            backend = Backend::start(&data, &home).await?;
+        }
+        let run = backend.post(&runs, json!({
+            "request_id": fresh_id(), "input": {"text": prompt}
+        })).await?;
+        let run = backend.poll(&format!("/runs/{}", id(&run)), |run| {
+            matches!(run["state"].as_str(), Some("succeeded" | "failed"))
+        }).await?;
+        assert_eq!(run["state"], "succeeded", "{run}");
+    }
+    assert_eq!(requests.load(Ordering::SeqCst), 6);
+    backend.stop().await?;
+    Ok(())
+}
+
 fn custom_responses_sse(items: Vec<Value>) -> axum::response::Response {
     let mut body = String::new();
     for item in &items {

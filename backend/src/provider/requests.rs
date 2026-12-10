@@ -339,6 +339,27 @@ fn image(data: &str, responses: bool) -> Value {
     }
 }
 
+/// Convert normalized Responses content to Chat Completions multipart content.
+pub(crate) fn chat_image_content(parts: &[Value]) -> Option<Value> {
+    let mut images = false;
+    let content: Vec<_> = parts.iter().filter_map(|part| match part["type"].as_str() {
+        Some("input_image") => {
+            let url = part["image_url"].as_str()?;
+            let mut block = image(url, false);
+            if let Some(detail @ ("low" | "high" | "original" | "auto")) = part["detail"].as_str() {
+                block["image_url"]["detail"] = json!(detail);
+            }
+            images = true;
+            Some(block)
+        }
+        Some("input_text" | "output_text" | "text") => {
+            Some(json!({"type":"text","text":part["text"].as_str()?}))
+        }
+        _ => None,
+    }).collect();
+    images.then_some(Value::Array(content))
+}
+
 fn append_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>, responses: bool) {
     if !images.is_empty() {
         let kind = if responses { "input_text" } else { "text" };
