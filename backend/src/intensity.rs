@@ -194,10 +194,10 @@ impl TaskPrecision {
                 "Meticulous audit, comprehensive testing & self-review (Tier 5/7). After finishing the initial working solution, deliberately switch to a strict reviewer mindset and audit every detail: boundary conditions, failure recovery, state/concurrency safety, performance, ergonomics, and regression risks. Close test coverage gaps, refine rough edges, and re-run all relevant checks until clean."
             }
             Self::Proactive => {
-                "Proactive scenario craft & iterative refinement (Tier 6/7). First satisfy and rigorously verify every explicit requirement. Then step back into the real-world usage scenario and actively think through high-value things the prompt did not spell out (such as defensive error states, ergonomics, discoverability, boundary resilience, consistency across related touchpoints, and missing tests). Without breaking explicit constraints or introducing risky unasked side effects, plan and complete 1-2 deliberate self-iteration cycles of refinement and full regression verification, and summarize both the requested work and the proactive upgrades."
+                "Proactive scenario craft & iterative refinement (Tier 6/7). First satisfy and thoroughly verify every explicit requirement. Then step back into the real-world usage scenario and actively think through high-value details the prompt did not spell out (such as graceful error handling, ergonomics, discoverability, boundary resilience, consistency across related touchpoints, and missing tests). While staying faithful to what the user wants, complete 1-2 deliberate self-iteration cycles of refinement and regression checks, and summarize both the requested work and the proactive upgrades."
             }
             Self::Obsessive => {
-                "Obsessive extreme craftsmanship & continuous autonomous self-iteration (Tier 7/7). Treat a version that merely satisfies the literal prompt as baseline v1, never the finish line. Continuously examine the task's real-world scenario to conceive high-value details, edge cases, workflow polish, fault tolerance, ergonomics, clarity, architectural cohesion, and test blind spots that the prompt never mentioned. Execute multiple autonomous iteration loops (ideate -> refine -> critically audit -> run full checks/tests -> iterate again) within user constraints and safety boundaries until every detail reaches craft-grade completeness with all checks passing. Clearly report both the baseline deliverable and the key iterative improvements discovered and verified."
+                "Obsessive extreme craftsmanship & continuous autonomous self-iteration (Tier 7/7). Treat a version that merely satisfies the literal prompt as baseline v1, never the finish line. Continuously examine the task's real-world scenario to conceive high-value details, edge cases, workflow polish, fault tolerance, ergonomics, clarity, architectural cohesion, and test blind spots that the prompt never mentioned. Execute multiple autonomous iteration loops (ideate -> refine -> critically audit -> run full checks/tests -> iterate again) while staying aligned with the user's goal until every detail reaches craft-grade completeness with all checks passing. Clearly report both the baseline deliverable and the key iterative improvements discovered and verified."
             }
         }
     }
@@ -540,16 +540,16 @@ fn precision_role_guidance(tier: Tier, level: TaskPrecision) -> &'static str {
     match tier {
         Tier::Coordinator => match level {
             TaskPrecision::Rapid | TaskPrecision::Quick => {
-                "Keep task briefs crisp and lightweight without heavy check matrices; accept satisfactory results promptly once the core request is met."
+                "Keep delegated messages ultra-brief (1-2 plain sentences) without heavy check matrices; wrap up promptly once the core request is met."
             }
             TaskPrecision::Standard => {
-                "Include clear objectives and essential verification checks when dispatching, and review returned evidence before accepting."
+                "State the user's real goal clearly in a few plain sentences and give the subagent room to figure out the details; verify the final outcome before wrapping up."
             }
             TaskPrecision::Thorough | TaskPrecision::Meticulous => {
-                "Require concrete verification checks, edge-case coverage, and tests in task briefs. Before calling review_task, scrutinize the returned evidence and use follow_up_task if checks or details look incomplete."
+                "Expect thorough edge-case handling and real verification in the finished result, while keeping your delegated prompts short, natural, and goal-focused (1-4 plain sentences—never long lists of negative rules or implementation micromanagement). Give subagents freedom to inspect and design; follow up concisely if real gaps remain."
             }
             TaskPrecision::Proactive | TaskPrecision::Obsessive => {
-                "Do not settle for a minimal literal first pass. Instruct project leads and subagents to verify the baseline thoroughly, brainstorm high-value unstated scenario details, and iterate before returning. On review, critically evaluate whether another follow_up_task refinement pass would meaningfully elevate quality, resilience, or ergonomics before accepting."
+                "Hold a high craft bar on the final outcome—expect subagents to go beyond a bare minimum and polish real usability—without micromanaging how they build it. High precision applies to judging and polishing results, NOT writing long defensive contracts: keep every delegated message crisp and human (usually 1-4 plain sentences conveying the real goal and ambition, with zero walls of prohibitions), let subagents explore and create freely, and send a short natural follow-up only when the actual output can be meaningfully elevated."
             }
         },
         Tier::Manager | Tier::Responsibility => match level {
@@ -557,13 +557,13 @@ fn precision_role_guidance(tier: Tier, level: TaskPrecision) -> &'static str {
                 "Organize minimal direct execution without spawning extra review subagents; return as soon as the core requirement is completed."
             }
             TaskPrecision::Standard => {
-                "Break down work cleanly, require core checks from subagents, verify evidence, and deliver a solid result."
+                "Break down work cleanly with concise goal-focused prompts, require core checks from subagents, verify results, and deliver cleanly."
             }
             TaskPrecision::Thorough | TaskPrecision::Meticulous => {
-                "Enforce careful detail polish, edge-case handling, and automated testing. When warranted, assign an independent verification/review pass or send follow_up_task revisions before accepting and reporting up."
+                "Expect careful detail polish, edge-case handling, and automated testing in the finished work, while keeping delegated prompts concise and giving subagents room to design their implementation. When warranted, run an independent review or send a short follow-up before reporting up."
             }
             TaskPrecision::Proactive | TaskPrecision::Obsessive => {
-                "Treat the first passing implementation as baseline v1. Proactively identify unspoken scenario gaps, UX/API roughness, error-recovery edge cases, and missing tests; drive iterative follow_up_task or dedicated review/polish subagents across multiple refinement passes until craft-grade quality is verified."
+                "Treat the first passing implementation as baseline v1 and hold a high craft bar on the final result. Keep delegated briefs clear and concise so subagents have room to think creatively, then critically evaluate the real output and drive short, focused refinement passes until craft-grade quality is verified."
             }
         },
         Tier::Worker => match level {

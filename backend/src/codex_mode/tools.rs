@@ -422,10 +422,10 @@ fn spawn_agent_spec() -> Value {
             "properties": {
                 "agent_type": { "type": "string", "description": "Optional role/specialty hint for the sub-agent." },
                 "fork_context": { "type": "boolean", "description": "If true, forks parent conversation history into the sub-agent." },
-                "message": { "type": "string", "description": "Initial instructions for the sub-agent." },
+                "message": { "type": "string", "description": "Concise, plain-language goal and essential context for the sub-agent (typically 1-4 sentences), leaving room for the sub-agent to explore and choose the best implementation." },
                 "model": { "type": "string", "description": "Configured model ID or unique model name. Defaults to the parent run model." },
                 "reasoning_effort": { "type": "string", "description": "Optional reasoning effort override." },
-                "cli": { "type": "string", "description": "Optional external coding CLI to run this sub-agent (e.g. 'claude', 'codex', 'gemini', 'opencode', 'kilo', 'qwen', 'cline', 'copilot', 'amp', 'auggie', 'droid', 'pi', 'iflow', 'crush', 'aider', 'vibe', 'kimi', 'goose', 'cursor', 'kiro', or a registered worker ID/name)." },
+                "cli": { "type": "string", "description": "Optional external coding CLI to run this sub-agent (e.g. 'claude', 'codex', 'gemini', 'antigravity'/'agy', 'opencode', 'kilo', 'qwen', 'cline', 'copilot', 'amp', 'auggie', 'droid', 'pi', 'iflow', 'crush', 'aider', 'vibe', 'kimi', 'goose', 'cursor', 'kiro', or a registered worker ID/name)." },
                 "acp_worker_id": { "type": "string", "description": "Optional registered external CLI/ACP worker ID." }
             },
             "additionalProperties": false
@@ -443,7 +443,7 @@ fn send_input_spec() -> Value {
             "type": "object",
             "properties": {
                 "interrupt": { "type": "boolean", "description": "If true, preempts the sub-agent's current generation." },
-                "message": { "type": "string", "description": "Message to send to the sub-agent." },
+                "message": { "type": "string", "description": "Short, natural follow-up message for the sub-agent." },
                 "target": { "type": "string", "description": "Target agent_id returned by spawn_agent." }
             },
             "required": ["target"],

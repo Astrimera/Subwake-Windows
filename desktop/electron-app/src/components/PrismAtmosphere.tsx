@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from "react";
 import {
   hexToRgb01,
   hexToRgb255,
+  toPrismAccentStop,
   type PrismEffectStyle,
   type PrismTone,
   type PrismToneConfig,
@@ -49,6 +50,10 @@ const PRISM_SURFACE_SELECTOR = [
   ".cy-work-card",
   ".cy-work-editor",
   ".cy-chat-work-proposal",
+  ".cy-mp-kpi-card",
+  ".cy-mp-thread-row",
+  ".cy-mp-panel",
+  ".cy-card",
   ".cy-theme-card",
   ".cy-boot-card",
 ].join(", ");
@@ -414,6 +419,7 @@ function applyPrismCssPalette(
     const [r, g, b] = hexToRgb255(hex);
     rootEl.style.setProperty(`--prism-c${i}`, hex);
     rootEl.style.setProperty(`--prism-c${i}-rgb`, `${r}, ${g}, ${b}`);
+    rootEl.style.setProperty(`--prism-accent-${i}`, toPrismAccentStop(hex));
   }
   const speedNorm = Math.max(0, Math.min(1, config.flowSpeed / 100));
   if (speedNorm <= 0.001) {
@@ -1134,6 +1140,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       for (let i = 0; i < 4; i++) {
         rootEl.style.removeProperty(`--prism-c${i}`);
         rootEl.style.removeProperty(`--prism-c${i}-rgb`);
+        rootEl.style.removeProperty(`--prism-accent-${i}`);
       }
     };
   }, []);

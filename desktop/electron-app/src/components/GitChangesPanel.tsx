@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type {
   GitActionResult,
   GitBranchInfo,
@@ -19,11 +26,25 @@ import {
   IconGitBranch,
   IconPlus,
   IconRefresh,
+  IconSearch,
   IconSparkles,
   IconUndo,
   IconWinMin,
   IconX,
 } from "./Icons";
+
+const INITIAL_FILES_PER_SECTION = 40;
+const SHOW_MORE_FILES_STEP = 60;
+const INITIAL_DIFF_LINES = 300;
+const FILE_FILTER_THRESHOLD = 12;
+
+function createDefaultSectionLimits(): Record<GitSectionKey, number> {
+  return {
+    staged: INITIAL_FILES_PER_SECTION,
+    unstaged: INITIAL_FILES_PER_SECTION,
+    untracked: INITIAL_FILES_PER_SECTION,
+  };
+}
 
 export interface GitChangesPanelProps {
   cwd: string;
@@ -231,7 +252,15 @@ export function GitChangesPanel({
   const [diffCache, setDiffCache] = useState<Record<string, GitDiffResponse>>({});
   const [diffLoading, setDiffLoading] = useState<Record<string, boolean>>({});
   const [diffErrors, setDiffErrors] = useState<Record<string, string>>({});
+  const [expandedDiffLines, setExpandedDiffLines] = useState<
+    Record<string, boolean>
+  >({});
   const [copiedRow, setCopiedRow] = useState<string | null>(null);
+  const [filterQuery, setFilterQuery] = useState("");
+  const deferredFilterQuery = useDeferredValue(filterQuery);
+  const [sectionLimits, setSectionLimits] = useState<
+    Record<GitSectionKey, number>
+  >(createDefaultSectionLimits);
 
   // Interactive Git workflow state
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
@@ -277,6 +306,7 @@ export function GitChangesPanel({
     setDiffCache({});
     setDiffLoading({});
     setDiffErrors({});
+    setExpandedDiffLines({});
     if (collapseAll) {
       setExpandedRows({});
     }
@@ -290,6 +320,9 @@ export function GitChangesPanel({
     setDiffCache({});
     setDiffLoading({});
     setDiffErrors({});
+    setExpandedDiffLines({});
+    setFilterQuery("");
+    setSectionLimits(createDefaultSectionLimits());
     setCopiedRow(null);
     setBranchMenuOpen(false);
     setBranches([]);
@@ -304,6 +337,10 @@ export function GitChangesPanel({
     setBranchError(null);
     setFeedbackMessage(null);
   }, [cwd, clearDiscardConfirm]);
+
+  useEffect(() => {
+    setSectionLimits(createDefaultSectionLimits());
+  }, [deferredFilterQuery]);
 
   useEffect(() => {
     return () => {
@@ -338,30 +375,67 @@ export function GitChangesPanel({
     };
   }, [branchMenuOpen]);
 
+  const normalizedFilter = deferredFilterQuery.trim().toLowerCase();
+
   const sections = useMemo<GitSectionDescriptor[]>(() => {
     if (!status || !status.isRepo) return [];
+    const filterFiles = (files: GitFileChange[]): GitFileChange[] => {
+      if (!normalizedFilter) return files;
+      return files.filter(
+        (file) =>
+          file.path.toLowerCase().includes(normalizedFilter) ||
+          Boolean(file.originalPath?.toLowerCase().includes(normalizedFilter))
+      );
+    };
     const list: GitSectionDescriptor[] = [
       {
         key: "staged",
         title: t("inspector.gitStaged"),
-        files: status.staged ?? [],
+        files: filterFiles(status.staged ?? []),
         isStaged: true,
       },
       {
         key: "unstaged",
         title: t("inspector.gitUnstaged"),
-        files: status.unstaged ?? [],
+        files: filterFiles(status.unstaged ?? []),
         isStaged: false,
       },
       {
         key: "untracked",
         title: t("inspector.gitUntracked"),
-        files: status.untracked ?? [],
+        files: filterFiles(status.untracked ?? []),
         isStaged: false,
       },
     ];
     return list.filter((section) => section.files.length > 0);
-  }, [status, t]);
+  }, [status, t, normalizedFilter]);
+
+  const parsedDiffMap = useMemo(() => {
+    const map: Record<string, ParsedDiff> = {};
+    for (const [rowKey, entry] of Object.entries(diffCache)) {
+      if (entry && entry.diff) {
+        map[rowKey] = parseDiffText(
+          entry.diff,
+          entry.isUntracked || rowKey.startsWith("untracked:")
+        );
+      }
+    }
+    return map;
+  }, [diffCache]);
+
+  const handleShowMoreFiles = useCallback((sectionKey: GitSectionKey) => {
+    setSectionLimits((prev) => ({
+      ...prev,
+      [sectionKey]: (prev[sectionKey] ?? INITIAL_FILES_PER_SECTION) + SHOW_MORE_FILES_STEP,
+    }));
+  }, []);
+
+  const handleExpandAllDiffLines = useCallback((rowKey: string) => {
+    setExpandedDiffLines((prev) => ({
+      ...prev,
+      [rowKey]: true,
+    }));
+  }, []);
 
   const fetchDiff = useCallback(
     async (rowKey: string, filePath: string, isStaged: boolean, gen: number) => {
@@ -968,6 +1042,31 @@ export function GitChangesPanel({
         </div>
       ) : (
         <div className="cy-git-sections">
+          {/* Compact File Filter when workspace has many changes */}
+          {(status.totalCount > FILE_FILTER_THRESHOLD || filterQuery.length > 0) && (
+            <div className="cy-git-filter-row">
+              <IconSearch size={12.5} className="cy-git-filter-icon" />
+              <input
+                type="text"
+                className="cy-git-filter-input"
+                value={filterQuery}
+                placeholder={t("inspector.gitFilterPlaceholder")}
+                aria-label={t("inspector.gitFilterPlaceholder")}
+                onChange={(e) => setFilterQuery(e.target.value)}
+              />
+              {filterQuery && (
+                <button
+                  type="button"
+                  className="cy-git-filter-clear"
+                  aria-label={t("app.close")}
+                  onClick={() => setFilterQuery("")}
+                >
+                  <IconX size={11.5} />
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Inline Commit Box (visible when staged changes exist) */}
           {stagedCount > 0 && (
             <div className="cy-git-commit-box">
@@ -1003,85 +1102,112 @@ export function GitChangesPanel({
             </div>
           )}
 
-          {sections.map((section) => {
-            const isSectionCollapsed = Boolean(collapsedSections[section.key]);
-            const bulkActionLabel = section.isStaged
-              ? t("inspector.gitUnstageAll")
-              : t("inspector.gitStageAll");
+          {normalizedFilter && sections.length === 0 ? (
+            <div className="cy-inspector-empty">
+              <p className="cy-inspector-empty-text">
+                {t("chat.searchNoMatches")}
+              </p>
+            </div>
+          ) : (
+            sections.map((section) => {
+              const isSectionCollapsed = Boolean(collapsedSections[section.key]);
+              const bulkActionLabel = section.isStaged
+                ? t("inspector.gitUnstageAll")
+                : t("inspector.gitStageAll");
+              const visibleLimit =
+                sectionLimits[section.key] ?? INITIAL_FILES_PER_SECTION;
+              const visibleFiles = isSectionCollapsed
+                ? []
+                : section.files.slice(0, visibleLimit);
+              const remainingFiles = Math.max(
+                0,
+                section.files.length - visibleFiles.length
+              );
 
-            return (
-              <section
-                key={section.key}
-                className="cy-git-section"
-                data-section={section.key}
-                data-open={isSectionCollapsed ? "false" : "true"}
-              >
-                <div className="cy-git-section-header">
-                  <button
-                    type="button"
-                    className="cy-git-section-toggle"
-                    aria-expanded={!isSectionCollapsed}
-                    onClick={() => toggleSection(section.key)}
-                  >
-                    <IconChevronDown
-                      size={13}
-                      className="cy-git-section-chevron"
-                    />
-                    <span className="cy-git-section-title">{section.title}</span>
-                    <span className="cy-git-section-count cy-tabular">
-                      {section.files.length}
-                    </span>
-                  </button>
-
-                  {hasDesktopBridge() && (
-                    <button
-                      type="button"
-                      className="cy-git-section-action"
-                      disabled={anyBulkBusy}
-                      title={bulkActionLabel}
-                      aria-label={bulkActionLabel}
-                      onClick={() => handleBulkSectionAction(section)}
-                    >
-                      {section.isStaged ? (
-                        <IconWinMin size={10.5} />
-                      ) : (
-                        <IconPlus size={10.5} />
-                      )}
-                      <span>{bulkActionLabel}</span>
-                    </button>
-                  )}
-                </div>
-
-                <div
-                  className="cy-accordion-body"
+              return (
+                <section
+                  key={section.key}
+                  className="cy-git-section"
+                  data-section={section.key}
                   data-open={isSectionCollapsed ? "false" : "true"}
                 >
-                  <div className="cy-accordion-inner">
+                  <div className="cy-git-section-header">
+                    <button
+                      type="button"
+                      className="cy-git-section-toggle"
+                      aria-expanded={!isSectionCollapsed}
+                      onClick={() => toggleSection(section.key)}
+                    >
+                      <IconChevronDown
+                        size={13}
+                        className="cy-git-section-chevron"
+                      />
+                      <span className="cy-git-section-title">
+                        {section.title}
+                      </span>
+                      <span className="cy-git-section-count cy-tabular">
+                        {section.files.length}
+                      </span>
+                    </button>
+
+                    {hasDesktopBridge() && (
+                      <button
+                        type="button"
+                        className="cy-git-section-action"
+                        disabled={anyBulkBusy}
+                        title={bulkActionLabel}
+                        aria-label={bulkActionLabel}
+                        onClick={() => handleBulkSectionAction(section)}
+                      >
+                        {section.isStaged ? (
+                          <IconWinMin size={10.5} />
+                        ) : (
+                          <IconPlus size={10.5} />
+                        )}
+                        <span>{bulkActionLabel}</span>
+                      </button>
+                    )}
+                  </div>
+
+                  {!isSectionCollapsed && (
                     <div className="cy-git-file-list" role="list">
-                      {section.files.map((file) => {
+                      {visibleFiles.map((file) => {
                         const rowKey = makeRowKey(section.key, file.path);
                         const drawerId = makeDrawerId(rowKey);
                         const isOpen = Boolean(expandedRows[rowKey]);
-                        const statusCode = normalizeStatusCode(file, section.key);
+                        const statusCode = normalizeStatusCode(
+                          file,
+                          section.key
+                        );
                         const { name, dir } = splitRelativePath(file.path);
-                        const diffEntry = diffCache[rowKey];
-                        const isDiffLoading = Boolean(diffLoading[rowKey]);
-                        const diffErr = diffErrors[rowKey];
-                        const isRowBusy = Boolean(busyKeys[`file:${rowKey}`] || anyBulkBusy);
-                        const isConfirmingDiscard = confirmDiscardKey === rowKey;
+                        const diffEntry = isOpen ? diffCache[rowKey] : undefined;
+                        const isDiffLoading = isOpen && Boolean(diffLoading[rowKey]);
+                        const diffErr = isOpen ? diffErrors[rowKey] : undefined;
+                        const isRowBusy = Boolean(
+                          busyKeys[`file:${rowKey}`] || anyBulkBusy
+                        );
+                        const isConfirmingDiscard =
+                          confirmDiscardKey === rowKey;
                         const isUntrackedFile =
-                          section.key === "untracked" || Boolean(file.untracked);
+                          section.key === "untracked" ||
+                          Boolean(file.untracked);
                         const fullTitle = file.originalPath
                           ? `${file.originalPath} → ${file.path}`
                           : file.path;
 
-                        const parsedDiff =
-                          isOpen && diffEntry && diffEntry.diff
-                            ? parseDiffText(
-                                diffEntry.diff,
-                                diffEntry.isUntracked || isUntrackedFile
-                              )
-                            : null;
+                        const parsedDiff = isOpen
+                          ? parsedDiffMap[rowKey] ?? null
+                          : null;
+                        const totalDiffLines = parsedDiff?.lines.length ?? 0;
+                        const isDiffLinesExpanded = Boolean(
+                          expandedDiffLines[rowKey]
+                        );
+                        const visibleDiffLines =
+                          parsedDiff &&
+                          !isDiffLinesExpanded &&
+                          totalDiffLines > INITIAL_DIFF_LINES
+                            ? parsedDiff.lines.slice(0, INITIAL_DIFF_LINES)
+                            : parsedDiff?.lines ?? [];
 
                         return (
                           <div
@@ -1095,9 +1221,8 @@ export function GitChangesPanel({
                               <button
                                 type="button"
                                 className="cy-git-file-trigger"
-                                tabIndex={isSectionCollapsed ? -1 : 0}
                                 aria-expanded={isOpen}
-                                aria-controls={drawerId}
+                                aria-controls={isOpen ? drawerId : undefined}
                                 title={fullTitle}
                                 onClick={() =>
                                   handleToggleRow(rowKey, file, section.isStaged)
@@ -1114,7 +1239,9 @@ export function GitChangesPanel({
                                   {statusCode}
                                 </span>
                                 <span className="cy-git-file-path-wrap">
-                                  <span className="cy-git-file-name">{name}</span>
+                                  <span className="cy-git-file-name">
+                                    {name}
+                                  </span>
                                   {dir && (
                                     <span className="cy-git-file-dir cy-mono">
                                       {dir}
@@ -1133,13 +1260,12 @@ export function GitChangesPanel({
                                   <button
                                     type="button"
                                     className="cy-git-file-action-btn cy-git-file-btn"
-                                    tabIndex={isSectionCollapsed ? -1 : 0}
                                     disabled={isRowBusy || !hasDesktopBridge()}
                                     title={t("inspector.gitUnstage")}
                                     aria-label={t("inspector.gitUnstage")}
                                     onClick={(e) => {
                                       e.stopPropagation();
-                                        handleUnstageFile(rowKey, file);
+                                      handleUnstageFile(rowKey, file);
                                     }}
                                   >
                                     <IconWinMin size={12} />
@@ -1149,8 +1275,9 @@ export function GitChangesPanel({
                                     <button
                                       type="button"
                                       className="cy-git-file-action-btn cy-git-file-btn is-stage"
-                                      tabIndex={isSectionCollapsed ? -1 : 0}
-                                      disabled={isRowBusy || !hasDesktopBridge()}
+                                      disabled={
+                                        isRowBusy || !hasDesktopBridge()
+                                      }
                                       title={t("inspector.gitStage")}
                                       aria-label={t("inspector.gitStage")}
                                       onClick={(e) => {
@@ -1166,8 +1293,9 @@ export function GitChangesPanel({
                                         "cy-git-file-action-btn cy-git-file-btn is-danger",
                                         isConfirmingDiscard && "is-confirming"
                                       )}
-                                      tabIndex={isSectionCollapsed ? -1 : 0}
-                                      disabled={isRowBusy || !hasDesktopBridge()}
+                                      disabled={
+                                        isRowBusy || !hasDesktopBridge()
+                                      }
                                       title={
                                         isConfirmingDiscard
                                           ? t("inspector.gitDiscardConfirm")
@@ -1189,7 +1317,9 @@ export function GitChangesPanel({
                                     >
                                       <IconUndo size={11.5} />
                                       {isConfirmingDiscard && (
-                                        <span>{t("inspector.gitDiscardConfirm")}</span>
+                                        <span>
+                                          {t("inspector.gitDiscardConfirm")}
+                                        </span>
                                       )}
                                     </button>
                                   </>
@@ -1200,7 +1330,6 @@ export function GitChangesPanel({
                                     <button
                                       type="button"
                                       className="cy-git-file-action-btn cy-git-file-btn"
-                                      tabIndex={isSectionCollapsed ? -1 : 0}
                                       title={t("inspector.gitOpenFile")}
                                       aria-label={t("inspector.gitOpenFile")}
                                       onClick={(e) => {
@@ -1213,7 +1342,6 @@ export function GitChangesPanel({
                                     <button
                                       type="button"
                                       className="cy-git-file-action-btn cy-git-file-btn"
-                                      tabIndex={isSectionCollapsed ? -1 : 0}
                                       title={t("inspector.gitRevealFile")}
                                       aria-label={t("inspector.gitRevealFile")}
                                       onClick={(e) => {
@@ -1228,116 +1356,134 @@ export function GitChangesPanel({
                               </div>
                             </div>
 
-                            <div
-                              id={drawerId}
-                              className="cy-accordion-body"
-                              data-open={isOpen ? "true" : "false"}
-                            >
-                              <div className="cy-accordion-inner">
-                                {isOpen && (
-                                  <div className="cy-git-diff-drawer">
-                                    {isDiffLoading ? (
-                                      <div className="cy-git-diff-state">
-                                        <IconRefresh
-                                          size={12}
-                                          className="cy-spin"
-                                        />
-                                        <span>{t("inspector.gitLoadingDiff")}</span>
+                            {isOpen && (
+                              <div id={drawerId} className="cy-git-diff-drawer">
+                                {isDiffLoading ? (
+                                  <div className="cy-git-diff-state">
+                                    <IconRefresh
+                                      size={12}
+                                      className="cy-spin"
+                                    />
+                                    <span>{t("inspector.gitLoadingDiff")}</span>
+                                  </div>
+                                ) : diffErr ? (
+                                  <div className="cy-git-diff-state is-error">
+                                    <span>{diffErr}</span>
+                                  </div>
+                                ) : !diffEntry || !diffEntry.diff.trim() ? (
+                                  <div className="cy-git-diff-state">
+                                    <span>{t("inspector.gitEmptyDiff")}</span>
+                                  </div>
+                                ) : (
+                                  <>
+                                    <div className="cy-git-diff-meta-bar">
+                                      <div className="cy-git-diff-stats cy-mono cy-tabular">
+                                        {parsedDiff &&
+                                          parsedDiff.additions > 0 && (
+                                            <span className="cy-git-stat-add">
+                                              +{parsedDiff.additions}
+                                            </span>
+                                          )}
+                                        {parsedDiff &&
+                                          parsedDiff.deletions > 0 && (
+                                            <span className="cy-git-stat-del">
+                                              -{parsedDiff.deletions}
+                                            </span>
+                                          )}
+                                        {diffEntry.truncated && (
+                                          <span className="cy-git-truncated-pill">
+                                            {t("inspector.gitDiffTruncated")}
+                                          </span>
+                                        )}
                                       </div>
-                                    ) : diffErr ? (
-                                      <div className="cy-git-diff-state is-error">
-                                        <span>{diffErr}</span>
-                                      </div>
-                                    ) : !diffEntry || !diffEntry.diff.trim() ? (
-                                      <div className="cy-git-diff-state">
-                                        <span>{t("inspector.gitEmptyDiff")}</span>
-                                      </div>
-                                    ) : (
-                                      <>
-                                        <div className="cy-git-diff-meta-bar">
-                                          <div className="cy-git-diff-stats cy-mono cy-tabular">
-                                            {parsedDiff &&
-                                              parsedDiff.additions > 0 && (
-                                                <span className="cy-git-stat-add">
-                                                  +{parsedDiff.additions}
-                                                </span>
-                                              )}
-                                            {parsedDiff &&
-                                              parsedDiff.deletions > 0 && (
-                                                <span className="cy-git-stat-del">
-                                                  -{parsedDiff.deletions}
-                                                </span>
-                                              )}
-                                            {diffEntry.truncated && (
-                                              <span className="cy-git-truncated-pill">
-                                                {t("inspector.gitDiffTruncated")}
-                                              </span>
-                                            )}
-                                          </div>
 
+                                      <button
+                                        type="button"
+                                        className="cy-git-diff-copy-btn"
+                                        title={
+                                          copiedRow === rowKey
+                                            ? t("app.copied")
+                                            : t("app.copy")
+                                        }
+                                        aria-label={
+                                          copiedRow === rowKey
+                                            ? t("app.copied")
+                                            : t("app.copy")
+                                        }
+                                        onClick={() =>
+                                          handleCopyDiff(
+                                            rowKey,
+                                            diffEntry.diff
+                                          )
+                                        }
+                                      >
+                                        {copiedRow === rowKey ? (
+                                          <IconCheck size={11.5} />
+                                        ) : (
+                                          <IconCopy size={11.5} />
+                                        )}
+                                      </button>
+                                    </div>
+
+                                    <div
+                                      className="cy-git-diff-viewer cy-mono"
+                                      role="region"
+                                      aria-label={file.path}
+                                    >
+                                      {visibleDiffLines.map((line, idx) => (
+                                        <span
+                                          key={idx}
+                                          className={cn(
+                                            "cy-git-diff-line",
+                                            line.kind === "add" && "is-add",
+                                            line.kind === "del" && "is-del",
+                                            line.kind === "hunk" && "is-hunk",
+                                            line.kind === "meta" && "is-meta"
+                                          )}
+                                        >
+                                          {line.text || "\u00A0"}
+                                        </span>
+                                      ))}
+                                      {!isDiffLinesExpanded &&
+                                        totalDiffLines > INITIAL_DIFF_LINES && (
                                           <button
                                             type="button"
-                                            className="cy-git-diff-copy-btn"
-                                            title={
-                                              copiedRow === rowKey
-                                                ? t("app.copied")
-                                                : t("app.copy")
-                                            }
-                                            aria-label={
-                                              copiedRow === rowKey
-                                                ? t("app.copied")
-                                                : t("app.copy")
-                                            }
+                                            className="cy-git-diff-more-btn"
                                             onClick={() =>
-                                              handleCopyDiff(
-                                                rowKey,
-                                                diffEntry.diff
-                                              )
+                                              handleExpandAllDiffLines(rowKey)
                                             }
                                           >
-                                            {copiedRow === rowKey ? (
-                                              <IconCheck size={11.5} />
-                                            ) : (
-                                              <IconCopy size={11.5} />
-                                            )}
+                                            {t("inspector.gitShowAllDiffLines", {
+                                              count: totalDiffLines,
+                                            })}
                                           </button>
-                                        </div>
-
-                                        <div
-                                          className="cy-git-diff-viewer cy-mono"
-                                          role="region"
-                                          aria-label={file.path}
-                                        >
-                                          {parsedDiff?.lines.map((line, idx) => (
-                                            <span
-                                              key={idx}
-                                              className={cn(
-                                                "cy-git-diff-line",
-                                                line.kind === "add" && "is-add",
-                                                line.kind === "del" && "is-del",
-                                                line.kind === "hunk" && "is-hunk",
-                                                line.kind === "meta" && "is-meta"
-                                              )}
-                                            >
-                                              {line.text || "\u00A0"}
-                                            </span>
-                                          ))}
-                                        </div>
-                                      </>
-                                    )}
-                                  </div>
+                                        )}
+                                    </div>
+                                  </>
                                 )}
                               </div>
-                            </div>
+                            )}
                           </div>
                         );
                       })}
+
+                      {remainingFiles > 0 && (
+                        <button
+                          type="button"
+                          className="cy-git-show-more-btn"
+                          onClick={() => handleShowMoreFiles(section.key)}
+                        >
+                          {t("inspector.gitShowMoreFiles", {
+                            remaining: remainingFiles,
+                          })}
+                        </button>
+                      )}
                     </div>
-                  </div>
-                </div>
-              </section>
-            );
-          })}
+                  )}
+                </section>
+              );
+            })
+          )}
         </div>
       )}
     </div>

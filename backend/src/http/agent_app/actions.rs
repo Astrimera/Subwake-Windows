@@ -30,9 +30,58 @@ macro_rules! a {
     };
 }
 
-const GROUPS: &[(&str, &[Action])] = &[
+pub(super) const GROUPS: &[(&str, &str, &[Action])] = &[
+    (
+        "cli",
+        "Manage external coding CLI & ACP workers (register custom paths, edit, enable/disable, probe, sync detected local CLIs, run direct CLI turns).",
+        &[
+            a!(
+                "cli.list",
+                "GET",
+                "acp-workers",
+                "List registered external CLI/ACP workers and locally detected market CLIs (Claude Code, Codex, Gemini, Antigravity agy, OpenCode, Aider, etc.)."
+            ),
+            a!(
+                "cli.create",
+                "POST",
+                "acp-workers",
+                "Register an external CLI/ACP worker. Body {name, kind, command?, args?, protocol?, model?, env?, enabled?}. Supports all market kinds (claude, codex, gemini, antigravity, opencode, kilo, qwen, cline, copilot, amp, auggie, droid, pi, iflow, crush, aider, vibe, kimi, goose, cursor, kiro, roocode, openhands, custom) and manual absolute executable paths in command."
+            ),
+            a!(
+                "cli.update",
+                "PUT",
+                "acp-workers/{id}",
+                "Update a registered CLI worker by id. Body {name?, kind?, command?, args?, protocol?, model?, env?, enabled?}."
+            ),
+            a!(
+                "cli.remove",
+                "DELETE",
+                "acp-workers/{id}",
+                "Delete a registered external CLI/ACP worker by id."
+            ),
+            a!(
+                "cli.probe",
+                "POST",
+                "acp-workers/{id}/probe",
+                "Probe a registered CLI worker's availability, binary path, version, and effective protocol."
+            ),
+            a!(
+                "cli.sync_detected",
+                "POST",
+                "acp-workers/sync-detected",
+                "Auto-scan standard local CLI paths and register every installed coding CLI not yet connected."
+            ),
+            a!(
+                "cli.run",
+                "POST",
+                "acp-workers/{id}/run",
+                "Execute a direct one-shot CLI/ACP turn on a project. Body {project_id, prompt, task_id?, timeout_seconds?, resume_after_interruption?, read_only?, model_override?}."
+            ),
+        ],
+    ),
     (
         "extensions",
+        "Install, inspect, configure, and control Skills, Plugins, MCP servers (with OAuth), Agent Roles, QQ Bridge, and Computer Use Ultra.",
         &[
             a!(
                 "extensions",
@@ -126,6 +175,54 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "Remove an unused MCP server.",
                 mcp
             ),
+            a!(
+                "extension.qq_status",
+                "GET",
+                "extensions/qq-bridge/status",
+                "Read QQ Bridge status, connection state, recent inbox/outbox, and config summary."
+            ),
+            a!(
+                "extension.qq_config",
+                "PUT",
+                "extensions/qq-bridge/config",
+                "Update QQ Bridge settings. Body {enabled?, auto_start?, auto_launch_napcat?, forward_approvals?, sync_all_replies?, qq_account?, allowed_users?, onebot_url?, listen_port?, napcat_dir?, send_roots?, onebot_token?, event_secret?, regenerate_secrets?, max_attachments?, max_attachment_mb?}."
+            ),
+            a!(
+                "extension.qq_control",
+                "POST",
+                "extensions/qq-bridge/control",
+                "Control QQ Bridge runtime. Body {action, password?, path?, user_id?, text?, outgoing_id?, overwrite?, fresh?}."
+            ),
+            a!(
+                "extension.qq_import",
+                "POST",
+                "extensions/qq-bridge/import",
+                "Import existing NapCat / QQ Bridge configuration. Body {path?}."
+            ),
+            a!(
+                "extension.computer_status",
+                "GET",
+                "extensions/computer-use-ultra/session",
+                "Read Computer Use Ultra background desktop session status and window policy."
+            ),
+            a!(
+                "extension.computer_control",
+                "POST",
+                "extensions/computer-use-ultra/session",
+                "Control Computer Use Ultra session. Body {action:'start'|'stop'|'pause'|'resume'|'update_policy', allow_foreground_fallback?, allowed_window_ids?}."
+            ),
+            a!(
+                "extension.computer_windows",
+                "GET",
+                "extensions/computer-use-ultra/windows",
+                "List host desktop windows visible to Computer Use Ultra."
+            ),
+            a!(
+                "extension.computer_preview",
+                "POST",
+                "extensions/computer-use-ultra/preview",
+                "Capture a preview thumbnail of a host desktop window. Body {window_id}."
+            ),
             a!("roles", "GET", "roles", "List roles."),
             a!(
                 "role.import",
@@ -143,6 +240,7 @@ const GROUPS: &[(&str, &[Action])] = &[
     ),
     (
         "chats",
+        "Inspect and manage projects, conversations, inputs, runs, summaries, plans, file rewind checkpoints, chat forks, and chat/legacy imports.",
         &[
             a!(
                 "projects",
@@ -178,19 +276,31 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "chat.update",
                 "PATCH",
                 "chats/{id}",
-                "Body {title?,pinned?,archived?,read_through?,settings?}. To enable extensions, read the chat and preserve existing settings while updating skills, plugins, or mcp_servers with ids."
+                "Body {title?,pinned?,archived?,read_through?,settings?}. To enable extensions or change a chat's CLI/agent_mode, read the chat and preserve existing settings while updating skills, plugins, mcp_servers, acp_worker_id, or agent_mode."
             ),
             a!(
                 "chat.messages",
                 "GET",
                 "chats/{id}/messages",
-                "Read chat messages. Query {before?,limit?}."
+                "Read chat messages. Query {before?,limit?,include_detail?}."
+            ),
+            a!(
+                "chat.inputs",
+                "GET",
+                "chats/{id}/inputs",
+                "Read submitted user inputs for a chat. Query {before?,limit?}."
             ),
             a!(
                 "chat.runs",
                 "GET",
                 "chats/{id}/runs",
                 "List runs for a chat."
+            ),
+            a!(
+                "chat.submit",
+                "POST",
+                "chats/{id}/runs",
+                "Submit a new run directly into another chat by id. Body {request_id, input:{text, files?}, model_id?, effort?}. Keep input.text to 1-2 short natural human sentences stating the goal—no negative disclaimer clauses, no repeated specs, and no model/runtime meta-chatter."
             ),
             a!(
                 "chat.summary",
@@ -205,15 +315,46 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "Refresh the chat summary."
             ),
             a!(
+                "chat.checkpoints",
+                "GET",
+                "chats/{id}/checkpoints",
+                "List file-snapshot rewind checkpoints recorded for a chat."
+            ),
+            a!(
+                "chat.rewind",
+                "POST",
+                "chats/{id}/rewind",
+                "Rewind another chat (and optionally its workspace files) to a checkpoint. Body {target_message_seq, mode?:'both'|'conversation'|'code'}."
+            ),
+            a!(
+                "chat.fork",
+                "POST",
+                "chats/{id}/fork",
+                "Fork a chat into a new branch conversation. Body {at_message_seq?, title?}."
+            ),
+            a!(
+                "chat.plan",
+                "GET",
+                "chats/{id}/plan",
+                "Read the structured multi-step execution plan checklist for a chat."
+            ),
+            a!(
                 "chat.import",
                 "POST",
                 "imports/chats",
                 "Import chats explicitly from a file for a supported harness."
             ),
+            a!(
+                "imports.legacy",
+                "POST",
+                "imports/legacy",
+                "Import legacy Subwake data."
+            ),
         ],
     ),
     (
         "work",
+        "Control desktop state, permissions, intensity/orchestration/coordinator settings, runs (steer/diff/cancel/model/recovery), tasks (findings/worktree/continue), approvals, and recurring responsibilities.",
         &[
             a!(
                 "state",
@@ -271,6 +412,18 @@ const GROUPS: &[(&str, &[Action])] = &[
             ),
             a!("run", "GET", "runs/{id}", "Inspect a run."),
             a!(
+                "run.steer",
+                "POST",
+                "runs/{id}/steer",
+                "Steer or preempt another active run mid-execution. Body {request_id, input:{text, files?}, interrupt?}."
+            ),
+            a!(
+                "run.diff",
+                "GET",
+                "runs/{id}/diff",
+                "Read the file/git diff recorded for a run."
+            ),
+            a!(
                 "run.cancel",
                 "POST",
                 "runs/{id}/cancel",
@@ -307,6 +460,30 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "Read a task and its recorded activity."
             ),
             a!(
+                "task.findings",
+                "GET",
+                "tasks/{id}/findings",
+                "Read structured code review findings recorded for a task."
+            ),
+            a!(
+                "task.worktree",
+                "GET",
+                "tasks/{id}/worktree",
+                "Inspect isolated git worktree status and branch metadata for a task."
+            ),
+            a!(
+                "task.worktree_cleanup",
+                "POST",
+                "tasks/{id}/worktree/cleanup",
+                "Clean up a task's isolated git worktree. Body {delete_branch?}."
+            ),
+            a!(
+                "task.continue",
+                "POST",
+                "tasks/{id}/continue",
+                "Continue an existing task with a new submission. Body {request_id, input:{text, files?}, model_id?, effort?}."
+            ),
+            a!(
                 "approvals",
                 "GET",
                 "approvals",
@@ -316,13 +493,25 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "responsibilities",
                 "GET",
                 "responsibilities",
-                "List recurring responsibilities. Use propose_responsibility to request a new recurring arrangement."
+                "List recurring responsibilities."
+            ),
+            a!(
+                "responsibility.create",
+                "POST",
+                "responsibilities",
+                "Create a recurring responsibility directly. Body {request_id, project_id?, plan}. (command_probe triggers require scheduled shell approval.)"
             ),
             a!(
                 "responsibility.update",
                 "PUT",
                 "responsibilities/{id}",
                 "Update an existing responsibility. Body {revision, plan?, paused?}."
+            ),
+            a!(
+                "responsibility.remove",
+                "DELETE",
+                "responsibilities/{id}",
+                "Delete an existing recurring responsibility by id."
             ),
             a!(
                 "responsibility.health",
@@ -334,7 +523,25 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "responsibility.run",
                 "POST",
                 "responsibilities/{id}/runs",
-                "Run an existing responsibility. Body {request_id}."
+                "Run an existing responsibility immediately. Body {request_id}."
+            ),
+            a!(
+                "responsibility.trial",
+                "POST",
+                "responsibilities/{id}/trial",
+                "Run a trial execution of an existing responsibility. Body {request_id}."
+            ),
+            a!(
+                "responsibility.replay",
+                "POST",
+                "responsibilities/{id}/runs/{seq}/replay",
+                "Replay a historical responsibility run. Pass id, seq (run sequence integer), and body {request_id}."
+            ),
+            a!(
+                "responsibility.rotate_webhook",
+                "POST",
+                "responsibilities/{id}/webhook-secret",
+                "Rotate the webhook secret for a responsibility and return its webhook_path."
             ),
             a!(
                 "responsibility.note",
@@ -348,6 +555,12 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "responsibilities/{id}/skill",
                 "Save a Skill from a verified responsibility run. Body {run_id,name,description,instructions}."
             ),
+        ],
+    ),
+    (
+        "memory",
+        "Manage work memories, personal episodic memories, sleep-time dream consolidation settings, and manual memory consolidation/reconciliation.",
+        &[
             a!(
                 "memory",
                 "GET",
@@ -355,15 +568,208 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "Browse work memory. Query {chat_id?}. Use long_term_memory for targeted recall and editing your own durable notes."
             ),
             a!(
+                "memory.add",
+                "POST",
+                "work-memories",
+                "Create a work memory entry. Body {request_id, memory:{kind, text, source?, key?, scope_chat_id?, scope_project_id?, scope_responsibility_id?}}."
+            ),
+            a!(
+                "memory.update",
+                "PUT",
+                "work-memories/{id}",
+                "Update an existing work memory entry by id."
+            ),
+            a!(
                 "memory.remove",
                 "DELETE",
                 "work-memories/{id}",
-                "Remove the specified memory from Subwake."
+                "Remove the specified work memory from Subwake."
+            ),
+            a!(
+                "memory.episodes",
+                "GET",
+                "memory/episodes",
+                "Read personal episodic memories, dream settings, and memory health counts. Query {chat_id?, limit?}."
+            ),
+            a!(
+                "memory.episode_update",
+                "PATCH",
+                "memory/episodes/{id}",
+                "Update a personal episode by id. Body {topic?, entities?, summary?, status?}."
+            ),
+            a!(
+                "memory.episode_remove",
+                "DELETE",
+                "memory/episodes/{id}",
+                "Delete a personal episode by id."
+            ),
+            a!(
+                "memory.dream_settings",
+                "GET",
+                "memory/dream-settings",
+                "Read sleep-time dream memory consolidation settings."
+            ),
+            a!(
+                "memory.dream_update",
+                "PUT",
+                "memory/dream-settings",
+                "Update sleep-time dream consolidation settings. Body {enabled?, idle_minutes?}."
+            ),
+            a!(
+                "memory.consolidate",
+                "POST",
+                "memory/consolidate",
+                "Run personal memory dream consolidation immediately."
+            ),
+            a!(
+                "memory.reconcile",
+                "POST",
+                "memory/reconcile",
+                "Reconcile personal memory and FTS indexes immediately."
+            ),
+        ],
+    ),
+    (
+        "system",
+        "Inspect health/capabilities/Codex runtime, configure agent architecture, shell execpolicy, lifecycle & project hooks, IM notification channels, wakeups, notices, and persistent terminals.",
+        &[
+            a!(
+                "system.health",
+                "GET",
+                "health",
+                "Check Subwake backend health, API version, and backend version."
+            ),
+            a!(
+                "system.capabilities",
+                "GET",
+                "capabilities",
+                "Read all enabled backend features, schema version, and supported import formats."
+            ),
+            a!(
+                "system.codex_inspect",
+                "GET",
+                "codex/inspect",
+                "Inspect live Codex runtime configuration and state. Query {chat_id?}."
+            ),
+            a!(
+                "system.agent_architecture",
+                "GET",
+                "agent-architecture",
+                "Read global agent architecture settings (checkpoint | rolling_history | ledger | codex, compact_after_tokens, retain_recent_tokens)."
+            ),
+            a!(
+                "system.agent_architecture_update",
+                "PUT",
+                "agent-architecture",
+                "Update global agent architecture. Body {architecture:'checkpoint'|'rolling_history'|'ledger'|'codex', compact_after_tokens, retain_recent_tokens}."
+            ),
+            a!(
+                "system.execpolicy",
+                "GET",
+                "execpolicy",
+                "Read declarative shell command execution policy (auto_allow_readonly and prefix allow/ask/deny rules)."
+            ),
+            a!(
+                "system.execpolicy_update",
+                "PUT",
+                "execpolicy",
+                "Update shell execution policy. Body {auto_allow_readonly, rules:[{prefix:[...], decision:'allow'|'ask'|'deny', note?}]}. Requires user confirmation in managed mode."
+            ),
+            a!(
+                "system.hooks",
+                "GET",
+                "hooks",
+                "Read global lifecycle hook settings."
+            ),
+            a!(
+                "system.hooks_update",
+                "PUT",
+                "hooks",
+                "Update global lifecycle hook settings. Requires user confirmation in managed mode."
+            ),
+            a!(
+                "system.project_hooks",
+                "GET",
+                "projects/{id}/hooks",
+                "Inspect project-defined hooks trust status and pending revision by project id."
+            ),
+            a!(
+                "system.project_hooks_grant",
+                "PUT",
+                "projects/{id}/hooks",
+                "Grant trust to a project's hooks revision. Body {revision}. Requires user confirmation in managed mode."
+            ),
+            a!(
+                "system.project_hooks_revoke",
+                "DELETE",
+                "projects/{id}/hooks",
+                "Revoke trust for a project's hooks."
+            ),
+            a!(
+                "system.wakeups",
+                "GET",
+                "wakeups",
+                "Read delegation and background wakeup audit log. Query {limit?}."
+            ),
+            a!(
+                "system.notices",
+                "GET",
+                "notices",
+                "Read agent notices and status alerts. Query {unread_only?, limit?}."
+            ),
+            a!(
+                "system.notice_ack",
+                "POST",
+                "notices/{id}/ack",
+                "Acknowledge a notice by id."
+            ),
+            a!(
+                "system.terminals",
+                "GET",
+                "terminals",
+                "List active persistent background terminal sessions. Query {chat_id?}."
+            ),
+            a!(
+                "system.terminal_kill",
+                "POST",
+                "terminals/{id}/kill",
+                "Terminate an active persistent terminal session by id. Body {chat_id}."
+            ),
+            a!(
+                "im.channels",
+                "GET",
+                "im-channels",
+                "List configured external IM notification channels (Feishu, DingTalk, WeCom, Slack, Discord, Webhook)."
+            ),
+            a!(
+                "im.create",
+                "POST",
+                "im-channels",
+                "Create an IM notification channel. Body {kind:'feishu'|'dingtalk'|'wecom'|'slack'|'discord'|'webhook', name, enabled?, endpoint_url?, secret?, notify_kinds?}."
+            ),
+            a!(
+                "im.update",
+                "PUT",
+                "im-channels/{id}",
+                "Update an IM notification channel by id. Body {kind, name, enabled?, endpoint_url?, secret?, clear_secret?, notify_kinds?}."
+            ),
+            a!(
+                "im.remove",
+                "DELETE",
+                "im-channels/{id}",
+                "Delete an IM notification channel by id."
+            ),
+            a!(
+                "im.test",
+                "POST",
+                "im-channels/{id}/test",
+                "Send a test notification card to an IM channel by id."
             ),
         ],
     ),
     (
         "models",
+        "Manage models, capability probes/overrides, model ordering preferences, provider services, summary settings, and ChatGPT multi-account connections.",
         &[
             a!("models", "GET", "models", "List models and settings."),
             a!(
@@ -401,6 +807,12 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "PUT",
                 "models/{id}/capabilities",
                 "Update model capability overrides."
+            ),
+            a!(
+                "model.probe_capabilities",
+                "POST",
+                "models/{id}/capabilities/probe",
+                "Run live capability probes (vision, tools, reasoning, etc.) on a model."
             ),
             a!(
                 "model.preferences",
@@ -466,7 +878,7 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "connection.chatgpt",
                 "GET",
                 "auth/chatgpt",
-                "Read ChatGPT sign-in status."
+                "Read ChatGPT sign-in status and saved multi-account list."
             ),
             a!(
                 "connection.start_login",
@@ -479,6 +891,12 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "POST",
                 "auth/chatgpt/login/cancel",
                 "Cancel pending sign-in."
+            ),
+            a!(
+                "connection.import_codex",
+                "POST",
+                "auth/chatgpt/import-codex",
+                "Import ChatGPT OAuth session from local Codex auth.json. Body {path?, sync_models?}."
             ),
             a!(
                 "connection.disconnect",
@@ -498,10 +916,29 @@ const GROUPS: &[(&str, &[Action])] = &[
                 "auth/chatgpt/quota",
                 "Refresh ChatGPT quota."
             ),
+            a!(
+                "connection.activate_account",
+                "POST",
+                "auth/chatgpt/accounts/{id}/activate",
+                "Switch active ChatGPT account by account id."
+            ),
+            a!(
+                "connection.account_quota",
+                "POST",
+                "auth/chatgpt/accounts/{id}/quota",
+                "Refresh quota for a specific ChatGPT account by id."
+            ),
+            a!(
+                "connection.remove_account",
+                "DELETE",
+                "auth/chatgpt/accounts/{id}",
+                "Remove a saved ChatGPT account by id."
+            ),
         ],
     ),
     (
         "files",
+        "Inspect chat attachments, register local workspace files for display, and read/edit SVG files.",
         &[
             a!(
                 "chat.files",
@@ -540,17 +977,51 @@ const GROUPS: &[(&str, &[Action])] = &[
 pub(super) fn get(name: &str) -> Option<&'static Action> {
     GROUPS
         .iter()
-        .flat_map(|(_, actions)| *actions)
+        .flat_map(|(_, _, actions)| *actions)
         .find(|action| action.name == name)
 }
 
-pub(super) fn describe(group: Option<&str>) -> Value {
-    if let Some(name) = group
-        && let Some((_, actions)) = GROUPS.iter().find(|(group, _)| *group == name)
-    {
-        return json!({"ok":true,"group":name,"actions":actions.iter().map(|action| json!({
-            "action":action.name,"requires_id":action.path.contains("{id}"),"usage":action.help
-        })).collect::<Vec<_>>()});
+fn describe_action(action: &Action) -> Value {
+    let mut obj = json!({
+        "action": action.name,
+        "method": action.method,
+        "requires_id": action.path.contains("{id}"),
+        "usage": action.help,
+    });
+    if action.path.contains("{seq}") {
+        obj["requires_seq"] = json!(true);
     }
-    json!({"ok":true,"groups":GROUPS.iter().map(|(name, _)| name).collect::<Vec<_>>()})
+    obj
+}
+
+pub(super) fn describe(group: Option<&str>) -> Value {
+    if group == Some("all") {
+        return json!({
+            "ok": true,
+            "groups": GROUPS.iter().map(|(name, summary, actions)| json!({
+                "group": name,
+                "summary": summary,
+                "actions": actions.iter().map(describe_action).collect::<Vec<_>>()
+            })).collect::<Vec<_>>()
+        });
+    }
+    if let Some(name) = group
+        && let Some((_, summary, actions)) = GROUPS.iter().find(|(group, _, _)| *group == name)
+    {
+        return json!({
+            "ok": true,
+            "group": name,
+            "summary": summary,
+            "actions": actions.iter().map(describe_action).collect::<Vec<_>>()
+        });
+    }
+    json!({
+        "ok": true,
+        "groups": GROUPS.iter().map(|(name, _, _)| *name).collect::<Vec<_>>(),
+        "group_descriptions": GROUPS
+            .iter()
+            .map(|(name, summary, actions)| ((*name).to_string(), json!({"summary": summary, "action_count": actions.len()})))
+            .collect::<serde_json::Map<String, Value>>(),
+        "hint": "Call describe with group='<name>' (or group='all') to inspect actions and arguments."
+    })
 }

@@ -40,10 +40,23 @@ export interface NavRailProps {
   builtinBrowserStatus?: BuiltinBrowserStatus | null;
 }
 
+type NavRailAccent =
+  | "blue"
+  | "indigo"
+  | "emerald"
+  | "amber"
+  | "cyan"
+  | "violet"
+  | "coral"
+  | "purple"
+  | "rose"
+  | "slate";
+
 interface TopNavItem {
   id: AppPageId;
   labelKey: string;
   shortcut: string;
+  accent: NavRailAccent;
   renderIcon: () => React.ReactNode;
 }
 
@@ -52,54 +65,63 @@ const TOP_NAV_ITEMS: TopNavItem[] = [
     id: "subwake",
     labelKey: "nav.subwake",
     shortcut: "Ctrl+1",
+    accent: "indigo",
     renderIcon: () => <SubwakeMarkSmall size={19} />,
   },
   {
     id: "quick",
     labelKey: "nav.quick",
     shortcut: "Ctrl+2",
+    accent: "amber",
     renderIcon: () => <IconZap size={17} />,
   },
   {
     id: "skills",
     labelKey: "nav.skills",
     shortcut: "Ctrl+3",
+    accent: "blue",
     renderIcon: () => <IconBook size={17} />,
   },
   {
     id: "plugins",
     labelKey: "nav.plugins",
     shortcut: "Ctrl+4",
+    accent: "purple",
     renderIcon: () => <IconPuzzle size={17} />,
   },
   {
     id: "mcp",
     labelKey: "nav.mcp",
     shortcut: "Ctrl+5",
+    accent: "cyan",
     renderIcon: () => <IconPlug size={17} />,
   },
   {
     id: "agents",
     labelKey: "nav.agents",
     shortcut: "Ctrl+6",
+    accent: "emerald",
     renderIcon: () => <IconUsers size={17} />,
   },
   {
     id: "automations",
     labelKey: "nav.automations",
     shortcut: "Ctrl+7",
+    accent: "coral",
     renderIcon: () => <IconCalendar size={17} />,
   },
   {
     id: "monitor",
     labelKey: "nav.monitor",
     shortcut: "Ctrl+8",
+    accent: "rose",
     renderIcon: () => <IconActivity size={17} />,
   },
   {
     id: "browser",
     labelKey: "nav.browser",
     shortcut: "Ctrl+9",
+    accent: "violet",
     renderIcon: () => <IconGlobe size={17} />,
   },
 ];
@@ -181,6 +203,7 @@ export const NavRail = React.memo(function NavRail({
               disabled={item.id === "quick" && !quickSupported}
               type="button"
               className={cn("cy-navrail-btn", isActive && "is-active")}
+              data-accent={item.accent}
               aria-label={ariaLabel}
               aria-current={isActive ? "page" : undefined}
               onClick={() => onSelectPage(item.id)}
@@ -379,6 +402,7 @@ export const NavRail = React.memo(function NavRail({
         <button
           type="button"
           className={cn("cy-navrail-btn", activePage === "settings" && "is-active")}
+          data-accent="slate"
           aria-label={t("nav.settings")}
           aria-current={activePage === "settings" ? "page" : undefined}
           onClick={() => onSelectPage("settings")}

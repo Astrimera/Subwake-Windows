@@ -1,5 +1,12 @@
 import { useChatSearch } from "./useChatSearch";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useI18n } from "../i18n";
 import {
   ACTIVE_AGENT_STATUSES,
@@ -23,7 +30,8 @@ import {
   resolveChatIntensityPair,
 } from "../lib/intensity";
 import { loadChatExport } from "../lib/v1Client";
-import { readWorkProposal, type WorkProposal } from "../lib/responsibilities";
+import { readWorkProposal, workApi, type WorkProposal } from "../lib/responsibilities";
+import type { StartCliChatOptions } from "./pages/CliWorkersPanel";
 import { normalizePresentedPathKey, readPresentedChatFiles } from "../lib/chatFiles";
 import {
   applyDroppedFilesToDraft,
@@ -52,7 +60,9 @@ import type {
   SvgDocumentRef,
   TaskIntensity,
   TaskPrecision,
+  V1AcpWorker,
   V1ChatSettings,
+  V1CliStatusSnapshot,
   V1ExtensionsCatalog,
   V1GlobalIntensitySettings,
   V1ModelCapabilities,
@@ -83,11 +93,16 @@ import {
   IconFolderOpen,
   IconGlobe,
   IconLayers,
+  IconMore,
+  IconPlay,
   IconRefresh,
   IconSearch,
+  IconShare,
   IconSidebarRight,
+  IconStop,
   IconSummary,
   IconSvgFile,
+  IconTerminal,
   IconWrench,
   IconX,
 } from "./Icons";
@@ -120,8 +135,13 @@ export interface ChatWorkspaceProps {
   onToast?: (msg: string, tone?: "info" | "done" | "error") => void;
   onClearError: () => void;
   onShowAside: () => void;
+  onToggleAside?: () => void;
   onOpenSummary: (session: SessionSummary) => void;
   onOpenModels: () => void;
+  onOpenCliWorkers?: () => void;
+  cliWorkers?: V1AcpWorker[];
+  liveCliTurns?: Record<string, V1CliStatusSnapshot>;
+  onStartCliChat?: (opts: StartCliChatOptions) => Promise<void> | void;
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onOpenArtifactPreview: (preview: MediaPreview) => void;
   onRetryMessage: (sessionId: string, messageId: string) => Promise<void>;
@@ -156,7 +176,7 @@ export interface ChatWorkspaceProps {
   onOpenImportChats?: () => void;
   headerActions?: React.ReactNode;
   workConversation?: {
-    actions: React.ReactNode;
+    actions?: React.ReactNode;
     onPlanInChat?: () => void;
     renderProposal: (proposal: WorkProposal) => React.ReactNode;
   };
@@ -329,6 +349,56 @@ function DelegatedApprovalDisclosure({
   );
 }
 
+const MessageReceiptRow = React.memo(function MessageReceiptRow({
+  inputState,
+  isNew,
+  label,
+}: {
+  inputState: "pending" | "applied" | "closed";
+  isNew: boolean;
+  label: string;
+}) {
+  const [entering, setEntering] = useState(isNew);
+
+  useEffect(() => {
+    if (!isNew) {
+      setEntering(false);
+      return;
+    }
+    setEntering(true);
+    const timer = window.setTimeout(() => setEntering(false), 320);
+    return () => window.clearTimeout(timer);
+  }, [isNew]);
+
+  return (
+    <div className={cn("cy-msg-receipt-row", `is-${inputState}`)}>
+      <span
+        className={cn(
+          "cy-msg-receipt-pill",
+          `is-${inputState}`,
+          entering && "is-entering"
+        )}
+        onAnimationEnd={
+          entering
+            ? (e) => {
+                if (e.target === e.currentTarget) setEntering(false);
+              }
+            : undefined
+        }
+      >
+        {inputState === "applied" ? (
+          <IconCheck size={10} />
+        ) : inputState === "closed" ? (
+          <IconAlert size={10} />
+        ) : (
+          <IconClock size={10} />
+        )}
+        <span>{label}</span>
+      </span>
+    </div>
+  );
+});
+
 export function ChatWorkspace({
   state,
   session,
@@ -348,8 +418,13 @@ export function ChatWorkspace({
   onToast,
   onClearError,
   onShowAside,
+  onToggleAside,
   onOpenSummary,
   onOpenModels,
+  onOpenCliWorkers,
+  cliWorkers,
+  liveCliTurns,
+  onStartCliChat,
   onOpenSvg,
   onOpenArtifactPreview,
   onRetryMessage,
@@ -415,14 +490,41 @@ export function ChatWorkspace({
   );
   const [sending, setSending] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+  const headerMoreRef = useRef<HTMLDivElement>(null);
   const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({});
   const [resolvingRecoveryIds, setResolvingRecoveryIds] = useState<Record<string, boolean>>({});
   const [cancellingRun, setCancellingRun] = useState(false);
   const [localError, setLocalError] = useState("");
   const [paneDragging, setPaneDragging] = useState(false);
   const [dropNotice, setDropNotice] = useState("");
+  const [resettingCliSession, setResettingCliSession] = useState(false);
   const paneDragDepthRef = useRef(0);
   const dropNoticeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!headerMoreOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (headerMoreRef.current && !headerMoreRef.current.contains(e.target as Node)) {
+        setHeaderMoreOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setHeaderMoreOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [headerMoreOpen]);
+
+  useEffect(() => {
+    setHeaderMoreOpen(false);
+  }, [session?.id]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [hasNewBelow, setHasNewBelow] = useState(false);
@@ -437,12 +539,19 @@ export function ChatWorkspace({
   } | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const streamRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const programmaticScrollRef = useRef(false);
+  const programmaticScrollRafRef = useRef<number | null>(null);
+  const smoothScrollTargetRef = useRef(false);
+  const loadingOlderRef = useRef(Boolean(loadingOlderMessages));
+  loadingOlderRef.current = Boolean(loadingOlderMessages);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const prefillSeqRef = useRef(0);
   const lastExternalNonceRef = useRef<number | null>(null);
   const forwardedSourceRef = useRef<"external" | "quote" | null>(null);
   const seenBlocksByStreamRef = useRef<Map<string, Set<string>>>(new Map());
+  const maxSeenSeqByStreamRef = useRef<Map<string, number>>(new Map());
   const primedStreamsRef = useRef<Set<string>>(new Set());
   const enteredAnimRef = useRef<Map<string, "send" | "receive" | "process">>(new Map());
   const lastUserSubmitAtRef = useRef<number>(0);
@@ -453,6 +562,18 @@ export function ChatWorkspace({
       ? `draft:project:${newTarget.cwd}`
       : "draft:loose"
     : session?.id || selectedSessionId || "none";
+  const prevStreamKeyRef = useRef(streamKey);
+  const [streamSwitching, setStreamSwitching] = useState(false);
+
+  useEffect(() => {
+    if (prevStreamKeyRef.current !== streamKey) {
+      prevStreamKeyRef.current = streamKey;
+      setStreamSwitching(true);
+      const timer = window.setTimeout(() => setStreamSwitching(false), 260);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [streamKey]);
 
   // Forward external prefill with a unified monotonically increasing nonce
   useEffect(() => {
@@ -602,8 +723,57 @@ export function ChatWorkspace({
   const hasOwnApproval = pendingRequests.some((request) => !request.delegated_task_title);
   const modelStartedAt = state?.activity?.started_at;
 
+  const enabledCliWorkers = useMemo(
+    () => (cliWorkers || []).filter((w) => w.enabled),
+    [cliWorkers]
+  );
+
+  const boundCliWorker = useMemo(() => {
+    const wid = v1ChatSettings?.acp_worker_id;
+    if (!wid) return null;
+    return (cliWorkers || []).find((w) => w.id === wid) || null;
+  }, [cliWorkers, v1ChatSettings?.acp_worker_id]);
+
+  const activeCliTurn = useMemo<V1CliStatusSnapshot | null>(() => {
+    if (!liveCliTurns || isDraftingNew) return null;
+    const chatId = session?.id || selectedSessionId;
+    const runId = activeRun?.id;
+    const taskId = activeRun?.task_id;
+    const candidates = Object.values(liveCliTurns);
+    const matched = candidates.find(
+      (t) =>
+        t.state === "running" &&
+        ((runId && t.run_id === runId) ||
+          (taskId && t.task_id === taskId) ||
+          (chatId && (t.chat_id === chatId || t.task_id === `chat:${chatId}`)))
+    );
+    return matched || null;
+  }, [activeRun?.id, activeRun?.task_id, isDraftingNew, liveCliTurns, selectedSessionId, session?.id]);
+
+  const handleResetBoundCliSession = useCallback(async () => {
+    const chatId = session?.id || selectedSessionId;
+    if (!chatId || resettingCliSession) return;
+    const targetTaskId = activeRun?.task_id || `chat:${chatId}`;
+    setResettingCliSession(true);
+    try {
+      await workApi.resetAcpSession(targetTaskId);
+      onToast?.("已重置该外部 CLI 会话，下次发送将重新建立干净会话", "done");
+    } catch (err) {
+      setLocalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setResettingCliSession(false);
+    }
+  }, [activeRun?.task_id, onToast, resettingCliSession, selectedSessionId, session?.id]);
+
   const replyActivity = useMemo(() => {
     if (isDraftingNew || isV1Terminal || waitingForReports) return null;
+    if (activeCliTurn && activeCliTurn.state === "running") {
+      const elapsed = Math.max(0, Math.floor((nowMs - activeCliTurn.started_at) / 1000));
+      const elapsedLabel =
+        elapsed >= 60 ? `${Math.floor(elapsed / 60)}分${(elapsed % 60).toString().padStart(2, "0")}秒` : `${elapsed}s`;
+      const act = activeCliTurn.activity?.trim() || "正在执行…";
+      return `${activeCliTurn.worker_name} · ${act} (${elapsedLabel})`;
+    }
     if (activeRun) {
       if (
         hasOwnApproval ||
@@ -623,16 +793,19 @@ export function ChatWorkspace({
         if (startedAt) {
           const startedSec = startedAt > 1_000_000_000_000 ? startedAt / 1000 : startedAt;
           const seconds = Math.max(0, Math.floor(nowMs / 1000 - startedSec));
+          if (boundCliWorker) {
+            return `${boundCliWorker.name} 执行中 (${seconds}s)`;
+          }
           return seconds >= 15
             ? t("activity.thinkingElapsed", { seconds })
             : t("activity.thinking");
         }
-        return t("activity.thinking");
+        return boundCliWorker ? `${boundCliWorker.name} 执行中…` : t("activity.thinking");
       }
       return null;
     }
     return computeReplyActivity(state, session, nowMs, t);
-  }, [activeRun, isDraftingNew, isV1Terminal, waitingForReports, nowMs, hasOwnApproval, modelStartedAt, session, state, t]);
+  }, [activeCliTurn, activeRun, boundCliWorker, isDraftingNew, isV1Terminal, waitingForReports, nowMs, hasOwnApproval, modelStartedAt, session, state, t]);
 
   const conversationBlocks = useMemo(
     () => (isDraftingNew ? [] : groupConversationMessages(state?.messages || [])),
@@ -662,11 +835,39 @@ export function ChatWorkspace({
     [conversationBlocks, isDraftingNew, isV1Terminal]
   );
 
-  const showWaitingBubble = Boolean(
+  const rawShowWaitingBubble = Boolean(
     !isV1Terminal &&
       replyActivity &&
       (!hasVisibleStreamingFinal || state?.activity?.retrying || state?.activity?.stalled)
   );
+  const prevHadStreamingFinalRef = useRef(hasVisibleStreamingFinal);
+  const [showWaitingBubble, setShowWaitingBubble] = useState(rawShowWaitingBubble);
+
+  useEffect(() => {
+    const hadStreaming = prevHadStreamingFinalRef.current;
+    prevHadStreamingFinalRef.current = hasVisibleStreamingFinal;
+    if (!rawShowWaitingBubble) {
+      setShowWaitingBubble(false);
+      return;
+    }
+    // Brief grace period right after a streaming bubble settles so normal turn completion
+    // or rapid back-to-back streaming steps never flash a ghost WaitingBubble.
+    const urgent = Boolean(state?.activity?.retrying || state?.activity?.stalled);
+    if (hadStreaming && !hasVisibleStreamingFinal && !urgent) {
+      const timer = window.setTimeout(() => {
+        setShowWaitingBubble(true);
+      }, 220);
+      return () => window.clearTimeout(timer);
+    }
+    setShowWaitingBubble(true);
+    return undefined;
+  }, [
+    hasVisibleStreamingFinal,
+    rawShowWaitingBubble,
+    state?.activity?.retrying,
+    state?.activity?.stalled,
+    streamKey,
+  ]);
 
   const showRecoveryCard = Boolean(
     !isDraftingNew &&
@@ -799,23 +1000,78 @@ export function ChatWorkspace({
   }, [matchedBlockIds, safeSearchIndex, scrollToBlock]);
 
   // Scroll management
+  const snapScrollToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    programmaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    if (programmaticScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRafRef.current);
+    }
+    programmaticScrollRafRef.current = window.requestAnimationFrame(() => {
+      programmaticScrollRef.current = false;
+      programmaticScrollRafRef.current = null;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (programmaticScrollRafRef.current !== null) {
+        window.cancelAnimationFrame(programmaticScrollRafRef.current);
+        programmaticScrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const cancelAutoScrollGuard = useCallback(() => {
+    smoothScrollTargetRef.current = false;
+    programmaticScrollRef.current = false;
+    if (programmaticScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRafRef.current);
+      programmaticScrollRafRef.current = null;
+    }
+  }, []);
+
   const scrollToBottom = useCallback((smooth = true) => {
     const el = scrollRef.current;
     if (!el) return;
     stickToBottomRef.current = true;
     setShowScrollBtn(false);
     setHasNewBelow(false);
-    el.scrollTo({
-      top: el.scrollHeight,
-      behavior: smooth ? "smooth" : "auto",
-    });
-  }, []);
+    if (smooth) {
+      smoothScrollTargetRef.current = true;
+      el.scrollTo({
+        top: el.scrollHeight,
+        behavior: "smooth",
+      });
+    } else {
+      smoothScrollTargetRef.current = false;
+      snapScrollToBottom();
+    }
+  }, [snapScrollToBottom]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom < 96;
+    if (programmaticScrollRef.current) {
+      if (nearBottom) {
+        stickToBottomRef.current = true;
+        setHasNewBelow(false);
+        setShowScrollBtn(false);
+      }
+      return;
+    }
+    if (smoothScrollTargetRef.current) {
+      if (distanceFromBottom < 24) {
+        smoothScrollTargetRef.current = false;
+        stickToBottomRef.current = true;
+        setHasNewBelow(false);
+        setShowScrollBtn(false);
+      }
+      return;
+    }
     stickToBottomRef.current = nearBottom;
     if (nearBottom) {
       setHasNewBelow(false);
@@ -826,26 +1082,25 @@ export function ChatWorkspace({
   // Snap to bottom & reset search/unread state when switching sessions
   useEffect(() => {
     stickToBottomRef.current = true;
+    smoothScrollTargetRef.current = false;
     setShowScrollBtn(false);
     setHasNewBelow(false);
     setSearchOpen(false);
     setSearchQuery("");
     setSearchIndex(0);
     const frame = window.requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (el) {
-        el.scrollTop = el.scrollHeight;
-      }
+      snapScrollToBottom();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [selectedSessionId, isDraftingNew]);
+  }, [selectedSessionId, isDraftingNew, snapScrollToBottom]);
 
   // Stick to bottom as messages stream or arrive, and flag new replies when scrolled up
   const lastMsg = state?.messages?.[state.messages.length - 1];
   const lastMsgStableId =
-    lastMsg?.role === "user" && lastMsg.request_id
+    lastMsg?.stable_key ||
+    (lastMsg?.role === "user" && lastMsg.request_id
       ? `user-req:${lastMsg.request_id}`
-      : lastMsg?.id || "";
+      : lastMsg?.id || "");
   const replySignature = `${state?.messages?.length || 0}:${lastMsgStableId}:${lastMsg?.text?.length || 0}`;
   const streamSignature = `${conversationBlocks.length}:${lastMsgStableId}:${lastMsg?.text?.length || 0}:${pendingRequests.length}:${showWaitingBubble ? 1 : 0}`;
 
@@ -869,16 +1124,24 @@ export function ChatWorkspace({
     }
   }, [isDraftingNew, replySignature, selectedSessionId]);
 
+  useLayoutEffect(() => {
+    if (!stickToBottomRef.current || loadingOlderRef.current) return;
+    snapScrollToBottom();
+  }, [streamSignature, snapScrollToBottom]);
+
+  // Observe asynchronous height growth inside the stream (streaming chunks, code blocks,
+  // auto-detected file cards, loaded images) so scrollTop stays glued to bottom without
+  // momentarily triggering the floating scroll-to-bottom button.
   useEffect(() => {
-    if (!stickToBottomRef.current) return;
-    const frame = window.requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (el) {
-        el.scrollTop = el.scrollHeight;
-      }
+    const node = streamRef.current;
+    if (!node || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (!stickToBottomRef.current || loadingOlderRef.current) return;
+      snapScrollToBottom();
     });
-    return () => window.cancelAnimationFrame(frame);
-  }, [streamSignature]);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [streamKey, isEmptyView, snapScrollToBottom]);
 
   const jumpedNonce = useRef(0);
   useEffect(() => {
@@ -1347,11 +1610,15 @@ export function ChatWorkspace({
 
   const activeError = operationError || localError || pollError;
 
-  // Stable visual key for user messages so optimistic -> input -> persisted msg
-  // promotions keep the same DOM element and play the send animation only once.
+  // Stable visual key for user (optimistic -> input -> persisted) and assistant
+  // (live stream -> persisted msg) promotions so React keeps the exact same DOM node
+  // and plays the entrance animation only once.
   const getBlockStableKey = useCallback(
     (block: (typeof conversationBlocks)[number]): string => {
       if (block.kind === "process") return block.id;
+      if (block.message.stable_key) {
+        return block.message.stable_key;
+      }
       if (block.message.role === "user" && block.message.request_id) {
         return `user-req:${block.message.request_id}`;
       }
@@ -1360,11 +1627,28 @@ export function ChatWorkspace({
     []
   );
 
+  const getBlockMaxSeq = useCallback(
+    (block: (typeof conversationBlocks)[number]): number | null => {
+      if (block.kind === "message") {
+        return typeof block.message.seq === "number" ? block.message.seq : null;
+      }
+      let maxSeq: number | null = null;
+      for (const msg of block.messages) {
+        if (typeof msg.seq === "number" && (maxSeq === null || msg.seq > maxSeq)) {
+          maxSeq = msg.seq;
+        }
+      }
+      return maxSeq;
+    },
+    []
+  );
+
   // Track newly sent / received message blocks per session so live messages animate
-  // smoothly without replaying animations when switching chats or loading history.
+  // smoothly without replaying animations when switching chats or loading older history.
   const blockEnterAnims = useMemo(() => {
     const result = new Map<string, "send" | "receive" | "process">();
     const seen = seenBlocksByStreamRef.current.get(streamKey);
+    const maxSeenSeq = maxSeenSeqByStreamRef.current.get(streamKey);
     const isPrimed = primedStreamsRef.current.has(streamKey);
     const recentFirstSend =
       !isPrimed &&
@@ -1378,7 +1662,13 @@ export function ChatWorkspace({
         result.set(stableKey, persisted);
         continue;
       }
-      const isNewLive = (isPrimed || recentFirstSend) && (!seen || !seen.has(stableKey));
+      const blockSeq = getBlockMaxSeq(block);
+      const isOlderPrepended =
+        blockSeq !== null && maxSeenSeq !== undefined && blockSeq <= maxSeenSeq;
+      const isNewLive =
+        (isPrimed || recentFirstSend) &&
+        !isOlderPrepended &&
+        (!seen || !seen.has(stableKey));
       if (isNewLive) {
         const anim: "send" | "receive" | "process" =
           block.kind === "process"
@@ -1390,7 +1680,7 @@ export function ChatWorkspace({
       }
     }
     return result;
-  }, [conversationBlocks, getBlockStableKey, streamKey]);
+  }, [conversationBlocks, getBlockMaxSeq, getBlockStableKey, streamKey]);
 
   useEffect(() => {
     enteredAnimRef.current.clear();
@@ -1405,14 +1695,22 @@ export function ChatWorkspace({
     for (const [key, anim] of blockEnterAnims.entries()) {
       enteredAnimRef.current.set(key, anim);
     }
+    let nextMaxSeq = maxSeenSeqByStreamRef.current.get(streamKey);
     for (const block of conversationBlocks) {
       const stableKey = getBlockStableKey(block);
       seen.add(stableKey);
+      const seq = getBlockMaxSeq(block);
+      if (seq !== null && (nextMaxSeq === undefined || seq > nextMaxSeq)) {
+        nextMaxSeq = seq;
+      }
+    }
+    if (nextMaxSeq !== undefined) {
+      maxSeenSeqByStreamRef.current.set(streamKey, nextMaxSeq);
     }
     if (conversationBlocks.length > 0) {
       primedStreamsRef.current.add(streamKey);
     }
-  }, [blockEnterAnims, conversationBlocks, getBlockStableKey, streamKey]);
+  }, [blockEnterAnims, conversationBlocks, getBlockMaxSeq, getBlockStableKey, streamKey]);
 
   const workspaceActivity = useMemo(() => {
     const tasks = state?.tasks ?? [];
@@ -1548,6 +1846,7 @@ export function ChatWorkspace({
       className={cn(
         "cy-chat-workspace",
         "cy-chat-bubbles",
+        "has-codex-header",
         paneDragging && "is-file-dragging",
         workConversation && "cy-coordinator-conversation"
       )}
@@ -1556,7 +1855,7 @@ export function ChatWorkspace({
       onDragLeave={handlePaneDragLeave}
       onDrop={handlePaneDrop}
     >
-      <header className="cy-chat-header">
+      <header className="cy-chat-header cy-chat-header-codex">
         <div className="cy-chat-header-left">
           {showWorkerBack && hierarchyNav?.onNavigateParent ? (
             <>
@@ -1578,17 +1877,6 @@ export function ChatWorkspace({
               </span>
             </>
           ) : null}
-          <span className="cy-chat-header-icon" aria-hidden="true">
-            {!isDraftingNew && session?.scope === "global" ? (
-              <IconGlobe size={16} />
-            ) : !isDraftingNew && session?.chat_kind === "agent" ? (
-              <IconBot size={16} />
-            ) : newTarget?.kind === "project" || (!isDraftingNew && session?.cwd) ? (
-              <IconFolder size={16} />
-            ) : (
-              <SubwakeMarkSmall size={16} />
-            )}
-          </span>
           <h1 className="cy-chat-title" title={headerTitle}>
             {headerTitle}
           </h1>
@@ -1610,7 +1898,27 @@ export function ChatWorkspace({
                 : t("delegation.roleManager")}
             </span>
           ) : null}
-          {headerStatusText ? (
+          {boundCliWorker || activeCliTurn ? (
+            <button
+              type="button"
+              className={cn(
+                "cy-pill cy-chat-cli-pill",
+                activeCliTurn?.state === "running" && "is-running"
+              )}
+              onClick={() => onOpenCliWorkers?.()}
+              title={`当前会话已绑定外部 CLI：${boundCliWorker?.name || activeCliTurn?.worker_name}（点击管理 CLI 连接）`}
+            >
+              {activeCliTurn?.state === "running" ? (
+                <span className="cy-status-dot is-breathing" data-tone="done" aria-hidden="true" />
+              ) : (
+                <IconTerminal size={11} />
+              )}
+              <span>{boundCliWorker?.name || activeCliTurn?.worker_name}</span>
+            </button>
+          ) : null}
+          {headerStatusText &&
+          effectiveStatusTone !== "done" &&
+          effectiveStatusTone !== "idle" ? (
             statusPillInteractive ? (
               <button
                 type="button"
@@ -1622,7 +1930,8 @@ export function ChatWorkspace({
                 <span
                   className={cn(
                     "cy-status-dot",
-                    workspaceActivity.runningCount > 0 && "is-breathing"
+                    (workspaceActivity.runningCount > 0 || effectiveStatusTone === "active") &&
+                      "is-breathing"
                   )}
                   data-tone={effectiveStatusTone}
                 />
@@ -1643,81 +1952,123 @@ export function ChatWorkspace({
           ) : null}
         </div>
 
-        <div className="cy-chat-header-actions">
+        <div className="cy-chat-header-actions cy-chat-header-actions-codex">
           {workConversation?.actions}
           {headerActions}
           {!isDraftingNew && session ? (
             <>
+              <div className="cy-chat-more-wrap" ref={headerMoreRef}>
+                <button
+                  type="button"
+                  className={cn(
+                    "cy-chat-hdr-btn",
+                    headerMoreOpen && "is-active"
+                  )}
+                  onClick={() => setHeaderMoreOpen((v) => !v)}
+                  title={t("chat.moreActions")}
+                  aria-label={t("chat.moreActions")}
+                  aria-haspopup="menu"
+                  aria-expanded={headerMoreOpen}
+                >
+                  <IconMore size={16} />
+                </button>
+                {headerMoreOpen && (
+                  <div className="cy-chat-more-menu" role="menu">
+                    <button
+                      type="button"
+                      className="cy-chat-more-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
+                        toggleSearchBar();
+                      }}
+                    >
+                      <IconSearch size={14} />
+                      <span>{t("chat.searchInChat")}</span>
+                      <kbd className="cy-chat-more-kbd">Ctrl+F</kbd>
+                    </button>
+                    <button
+                      type="button"
+                      className="cy-chat-more-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
+                        onOpenSummary(session);
+                      }}
+                    >
+                      <IconSummary size={14} />
+                      <span>{t("sidebar.summaryTitle")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="cy-chat-more-item"
+                      role="menuitem"
+                      disabled={exporting}
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
+                        void handleExportMarkdown();
+                      }}
+                    >
+                      <IconShare size={14} />
+                      <span>{t("chat.exportMarkdown")}</span>
+                    </button>
+                    <div className="cy-chat-more-sep" role="separator" />
+                    <button
+                      type="button"
+                      className="cy-chat-more-item"
+                      role="menuitem"
+                      onClick={() => {
+                        setHeaderMoreOpen(false);
+                        onOpenModels();
+                      }}
+                    >
+                      <IconCpu size={14} />
+                      <span>{t("sidebar.modelsAndConnections")}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <button
                 type="button"
-                className={cn("cy-icon-btn", searchOpen && "is-active")}
-                onClick={toggleSearchBar}
-                title={t("chat.searchInChat")}
-                aria-label={t("chat.searchInChat")}
-              >
-                <IconSearch size={14} />
-              </button>
-              <button
-                type="button"
-                className="cy-icon-btn"
+                className="cy-chat-hdr-btn"
                 disabled={exporting}
                 onClick={() => void handleExportMarkdown()}
                 title={t("chat.exportMarkdown")}
                 aria-label={t("chat.exportMarkdown")}
               >
-                <IconDownload size={14} />
-              </button>
-              <button
-                type="button"
-                className="cy-btn cy-btn-ghost cy-btn-sm"
-                onClick={() => onOpenSummary(session)}
-                title={t("sidebar.summaryTitle")}
-                aria-label={t("sidebar.summaryTitle")}
-              >
-                <IconSummary size={14} />
-                <span>{t("chat.openSummary")}</span>
+                <IconShare size={15.5} />
               </button>
             </>
           ) : null}
 
-          {asideMode === "collapsed" ? (
-            <>
-              {!isDraftingNew && session ? (
-                <span className="cy-chat-header-sep" aria-hidden="true" />
-              ) : null}
-              <button
-                type="button"
-                className={cn(
-                  "cy-btn cy-btn-ghost cy-btn-sm cy-workspace-toggle-btn",
-                  workspaceActivity.runningCount > 0 && "has-live"
-                )}
-                onClick={onShowAside}
-                title={t("chat.showWorkspace")}
-                aria-label={t("chat.showWorkspace")}
-              >
-                <IconSidebarRight size={15} />
-                {workspaceActivity.runningCount > 0 ? (
-                  <span
-                    className="cy-workspace-live-pill cy-tabular"
-                    aria-label={t("delegation.workspaceRunning", {
-                      count: workspaceActivity.runningCount,
-                    })}
-                  >
-                    <span
-                      className="cy-status-dot is-breathing"
-                      data-tone="active"
-                      aria-hidden="true"
-                    />
-                    <span>{workspaceActivity.runningCount}</span>
-                  </span>
-                ) : workspaceActivity.totalTasks > 0 ? (
-                  <span className="cy-workspace-count-pill cy-tabular">
-                    {workspaceActivity.totalTasks}
-                  </span>
-                ) : null}
-              </button>
-            </>
-          ) : null}
+          <button
+            type="button"
+            data-inspector-toggle="true"
+            className={cn(
+              "cy-chat-hdr-btn",
+              asideMode !== "collapsed" && "is-active",
+              workspaceActivity.runningCount > 0 && "has-live"
+            )}
+            onClick={() =>
+              onToggleAside ? onToggleAside() : onShowAside()
+            }
+            title={
+              asideMode === "collapsed"
+                ? t("chat.showWorkspace")
+                : t("chat.hideWorkspace")
+            }
+            aria-label={t("chat.toggleWorkspace")}
+            aria-pressed={asideMode !== "collapsed"}
+          >
+            <IconSidebarRight size={15.5} />
+            {workspaceActivity.runningCount > 0 && (
+              <span
+                className="cy-chat-hdr-live-dot"
+                aria-hidden="true"
+              />
+            )}
+          </button>
         </div>
       </header>
 
@@ -1749,6 +2100,18 @@ export function ChatWorkspace({
                 <IconAlert size={15} />
                 <span>{session.error}</span>
               </div>
+              {boundCliWorker ? (
+                <button
+                  type="button"
+                  className="cy-btn cy-btn-sm"
+                  disabled={resettingCliSession}
+                  onClick={() => void handleResetBoundCliSession()}
+                  title="清除旧的外部 CLI 会话绑定，下次发送将重新开启干净会话"
+                >
+                  <IconRefresh size={12} className={cn(resettingCliSession && "cy-spin")} />
+                  <span>重置 CLI 会话</span>
+                </button>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1838,6 +2201,9 @@ export function ChatWorkspace({
           ref={scrollRef}
           className="cy-chat-scroll"
           onScroll={handleScroll}
+          onWheel={cancelAutoScrollGuard}
+          onTouchStart={cancelAutoScrollGuard}
+          onPointerDown={cancelAutoScrollGuard}
         >
           {isEmptyView && displayedBlocks.length === 0 ? (
             workConversation ? (
@@ -1889,6 +2255,55 @@ export function ChatWorkspace({
                   </button>
                 </div>
               ) : null}
+              {isDraftingNew && enabledCliWorkers.length > 0 && (onChangeV1Settings || onStartCliChat) ? (
+                <div className="cy-empty-cli-bar">
+                  <span className="cy-empty-cli-label">
+                    <IconTerminal size={12} />
+                    <span>直接使用外部 CLI 开始：</span>
+                  </span>
+                  <div className="cy-empty-cli-pills">
+                    {enabledCliWorkers.slice(0, 6).map((worker) => {
+                      const selected = v1ChatSettings?.acp_worker_id === worker.id;
+                      return (
+                        <button
+                          key={worker.id}
+                          type="button"
+                          className={cn("cy-empty-cli-pill", selected && "is-selected")}
+                          onClick={() => {
+                            if (onChangeV1Settings && v1ChatSettings) {
+                              void onChangeV1Settings({
+                                ...v1ChatSettings,
+                                agent_mode: "subwake",
+                                acp_worker_id: selected ? null : worker.id,
+                              });
+                            } else if (onStartCliChat) {
+                              void onStartCliChat({
+                                workerId: worker.id,
+                                workerName: worker.name,
+                                projectId: newTarget?.kind === "project" ? newTarget.projectId ?? null : null,
+                                projectRoot: newTarget?.kind === "project" ? newTarget.cwd ?? null : null,
+                                projectLabel: newTarget?.kind === "project" ? newTarget.label ?? null : null,
+                              });
+                            }
+                          }}
+                        >
+                          <IconPlay size={10} />
+                          <span>{worker.name}</span>
+                        </button>
+                      );
+                    })}
+                    {onOpenCliWorkers ? (
+                      <button
+                        type="button"
+                        className="cy-empty-cli-pill is-manage"
+                        onClick={onOpenCliWorkers}
+                      >
+                        <span>管理 / 发起任务…</span>
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
               <div className="cy-empty-tips">
                 <div className="cy-empty-tip-card">
                   <span className="cy-empty-tip-icon" aria-hidden="true">
@@ -1914,7 +2329,18 @@ export function ChatWorkspace({
               </div>
             </section>
           ) : (
-            <div key={streamKey} className="cy-chat-stream">
+            <div
+              key={streamKey}
+              ref={streamRef}
+              className={cn("cy-chat-stream", streamSwitching && "is-switching")}
+              onAnimationEnd={
+                streamSwitching
+                  ? (e) => {
+                      if (e.target === e.currentTarget) setStreamSwitching(false);
+                    }
+                  : undefined
+              }
+            >
               {hasOlderMessages && onLoadOlderMessages && !isDraftingNew && !trimmedSearch ? (
                 <div style={{ display: "flex", justifyContent: "center", padding: "6px 0 12px" }}>
                   <button
@@ -2021,34 +2447,17 @@ export function ChatWorkspace({
                             onError={setLocalError}
                           />
                           {block.message.role === "user" && block.message.input_state ? (
-                            <div
-                              className={cn(
-                                "cy-msg-receipt-row",
-                                `is-${block.message.input_state}`
-                              )}
-                            >
-                              <span
-                                className={cn(
-                                  "cy-msg-receipt-pill",
-                                  `is-${block.message.input_state}`
-                                )}
-                              >
-                                {block.message.input_state === "applied" ? (
-                                  <IconCheck size={10} />
-                                ) : block.message.input_state === "closed" ? (
-                                  <IconAlert size={10} />
-                                ) : (
-                                  <IconClock size={10} />
-                                )}
-                                <span>
-                                  {block.message.input_state === "applied"
-                                    ? t("v1.inputApplied")
-                                    : block.message.input_state === "closed"
-                                      ? t("v1.inputClosed")
-                                      : t("v1.inputAccepted")}
-                                </span>
-                              </span>
-                            </div>
+                            <MessageReceiptRow
+                              inputState={block.message.input_state}
+                              isNew={enterAnim === "send"}
+                              label={
+                                block.message.input_state === "applied"
+                                  ? t("v1.inputApplied")
+                                  : block.message.input_state === "closed"
+                                    ? t("v1.inputClosed")
+                                    : t("v1.inputAccepted")
+                              }
+                            />
                           ) : null}
                         </>
                       )}
@@ -2183,6 +2592,50 @@ export function ChatWorkspace({
             </section>
           ) : null}
 
+          {activeCliTurn && activeCliTurn.state === "running" ? (
+            <div className="cy-chat-cli-live-bar" role="status" aria-live="polite">
+              <span className="cy-status-dot is-breathing" data-tone="done" aria-hidden="true" />
+              <div className="cy-chat-cli-live-copy">
+                <div className="cy-chat-cli-live-top">
+                  <strong className="cy-chat-cli-live-name">{activeCliTurn.worker_name}</strong>
+                  <span className="cy-chat-cli-live-step">{activeCliTurn.activity || "正在执行…"}</span>
+                </div>
+                <div className="cy-chat-cli-live-meta">
+                  <span>
+                    已运行{" "}
+                    {(() => {
+                      const s = Math.max(0, Math.floor((nowMs - activeCliTurn.started_at) / 1000));
+                      return s >= 60 ? `${Math.floor(s / 60)}分${(s % 60).toString().padStart(2, "0")}秒` : `${s}s`;
+                    })()}
+                  </span>
+                  <span>·</span>
+                  <span>
+                    {(() => {
+                      const idle = Math.max(0, Math.floor((nowMs - activeCliTurn.last_activity_at) / 1000));
+                      return idle < 5 ? "刚刚收到输出" : `上次输出 ${idle}s 前`;
+                    })()}
+                  </span>
+                  {activeCliTurn.step_count > 0 ? (
+                    <>
+                      <span>·</span>
+                      <span>第 {activeCliTurn.step_count} 步</span>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+              {activeRun && onCancelRun ? (
+                <button
+                  type="button"
+                  className="cy-btn cy-btn-sm cy-btn-danger"
+                  onClick={() => void handleCancelRun(activeRun.id)}
+                >
+                  <IconStop size={11} />
+                  <span>中止</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
           {dropNotice ? (
             <div className="cy-chat-drop-toast" role="status">
               <IconCheck size={13} />
@@ -2242,6 +2695,7 @@ export function ChatWorkspace({
             onOpenIntensitySettings={onOpenIntensitySettings}
             onChangePermissions={handleChangePermissions}
             onOpenModels={onOpenModels}
+            onOpenCliWorkers={onOpenCliWorkers}
             onSubmit={handleSubmit}
           />
         </div>

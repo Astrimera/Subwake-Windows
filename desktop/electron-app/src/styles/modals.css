@@ -172,6 +172,14 @@
   flex-shrink: 0;
 }
 
+[data-theme="prism"] .cy-history-filters {
+  background: rgba(18, 13, 42, 0.72);
+}
+
+[data-theme="prism-light"] .cy-history-filters {
+  background: rgba(250, 248, 255, 0.82);
+}
+
 .cy-history-filter-row {
   display: grid;
   grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.35fr);
@@ -789,6 +797,90 @@
 .cy-model-del-btn:hover:not(:disabled) {
   color: var(--tone-error);
   background: var(--tone-error-soft);
+}
+
+/* Batch Model Probe Progress & Per-Model Inline Error */
+.cy-probe-batch-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  animation: cy-fade-up var(--dur-fast) var(--ease-out-expo);
+}
+
+.cy-probe-batch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cy-probe-batch-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 560;
+  color: var(--fg-primary);
+}
+
+.cy-probe-batch-title svg {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.cy-probe-batch-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.cy-probe-batch-track {
+  width: 100%;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--border-hairline);
+  overflow: hidden;
+}
+
+.cy-probe-batch-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--tone-done);
+  transition: width 220ms var(--ease-smooth), background 220ms var(--ease-smooth);
+}
+
+.cy-probe-batch-fill.has-failures {
+  background: var(--tone-warn);
+}
+
+.cy-probe-batch-fill.all-failed {
+  background: var(--tone-error);
+}
+
+.cy-model-probe-error {
+  margin-top: 6px;
+  padding: 6px 9px;
+  border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--tone-error) 28%, transparent);
+  background: var(--tone-error-soft);
+  color: var(--tone-error);
+  font-size: 11.5px;
+  line-height: 1.45;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  word-break: break-word;
+}
+
+.cy-model-probe-error svg {
+  flex-shrink: 0;
+  margin-top: 1px;
 }
 
 /* Custom Model Add / Edit Form */

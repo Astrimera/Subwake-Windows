@@ -51,7 +51,8 @@
     0 2px 10px -2px rgba(var(--accent-rgb), 0.44);
 }
 
-[data-theme="light"] .cy-tb-3d-btn.is-active {
+[data-theme="light"] .cy-tb-3d-btn.is-active,
+[data-theme="prism-light"] .cy-tb-3d-btn.is-active {
   background: linear-gradient(180deg, #ffffff 0%, rgba(var(--accent-rgb), 0.1) 100%);
   border-color: rgba(var(--accent-rgb), 0.36);
   color: var(--accent);
@@ -116,7 +117,8 @@
     border-color var(--dur-fast) var(--ease-smooth);
 }
 
-[data-theme="light"] .cy-accent-dot {
+[data-theme="light"] .cy-accent-dot,
+[data-theme="prism-light"] .cy-accent-dot {
   border-color: rgba(15, 23, 42, 0.14);
 }
 
@@ -132,7 +134,8 @@
     0 0 0 3.8px var(--accent);
 }
 
-[data-theme="light"] .cy-accent-dot.is-active {
+[data-theme="light"] .cy-accent-dot.is-active,
+[data-theme="prism-light"] .cy-accent-dot.is-active {
   border-color: #ffffff;
   box-shadow:
     0 0 0 2px #ffffff,
@@ -162,6 +165,17 @@
   background: var(--bg-elevated);
   border: 1.5px solid rgba(255, 255, 255, 0.85);
   pointer-events: none;
+  transition: width 140ms var(--ease-smooth),
+    height 140ms var(--ease-smooth),
+    background 140ms var(--ease-smooth);
+}
+
+.cy-accent-dot-custom.is-active::after {
+  width: 11px;
+  height: 11px;
+  background: var(--bg-user-bubble);
+  border: 1.5px solid rgba(255, 255, 255, 0.94);
+  box-shadow: 0 0 0 0.5px rgba(15, 23, 42, 0.16);
 }
 
 .cy-accent-color-input {
@@ -250,6 +264,11 @@
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.25);
 }
 
+[data-theme="light"] .cy-settings-accent-preview-dot,
+[data-theme="prism-light"] .cy-settings-accent-preview-dot {
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.16);
+}
+
 .cy-settings-3d-controls {
   display: inline-flex;
   align-items: center;
@@ -272,7 +291,8 @@
     box-shadow var(--dur-fast) var(--ease-smooth);
 }
 
-[data-theme="light"] .cy-settings-3d-badge {
+[data-theme="light"] .cy-settings-3d-badge,
+[data-theme="prism-light"] .cy-settings-3d-badge {
   background: rgba(15, 23, 42, 0.055);
 }
 

@@ -81,6 +81,7 @@ export interface SessionSummary {
   is_responsibility?: boolean;
   project_id?: string | null;
   archived?: boolean;
+  acp_worker_id?: string | null;
 }
 
 export interface SessionsResponse {
@@ -119,6 +120,8 @@ export interface CoordinatorMessage {
   tool_call_id?: string;
   tool_output?: unknown;
   streaming?: boolean;
+  /** Stable visual React key across live streaming -> persisted message promotion. */
+  stable_key?: string;
 }
 
 export interface TaskOutputArtifact {
@@ -510,6 +513,14 @@ export interface BuiltinBrowserTabSummary {
   zoom_factor?: number;
 }
 
+export interface BuiltinBrowserViewportInfo {
+  width: number;
+  height: number;
+  display_width: number;
+  display_height: number;
+  scale: number;
+}
+
 export interface BuiltinBrowserStatus {
   ok: boolean;
   embedded?: boolean;
@@ -519,6 +530,7 @@ export interface BuiltinBrowserStatus {
   tab_count: number;
   tabs: BuiltinBrowserTabSummary[];
   cursor: { x: number; y: number };
+  viewport?: BuiltinBrowserViewportInfo;
   ai_busy: boolean;
   ai_action: string;
   rpc_port: number;
@@ -526,6 +538,7 @@ export interface BuiltinBrowserStatus {
 
 export interface BuiltinBrowserViewportRect {
   visible: boolean;
+  owner?: "page" | "dock";
   x?: number;
   y?: number;
   width?: number;
@@ -1795,6 +1808,65 @@ export interface V1CliProbeResult {
   version: string | null;
   effective_protocol: string;
   error: string | null;
+}
+
+export interface V1CachedCliProbe extends V1CliProbeResult {
+  probed_at: number;
+}
+
+export interface V1CliActiveTurn {
+  task_id: string;
+  worker_id: string;
+  worker_name: string;
+  worker_kind: string;
+  protocol: string;
+  run_id: string | null;
+  chat_id: string | null;
+  project_id: string | null;
+  external_session_id: string | null;
+  started_at: number;
+  last_activity_at: number;
+  idle_timeout_secs: number;
+  max_timeout_secs: number;
+  activity: string;
+  step_count: number;
+  output_chars: number;
+  recent_steps: string[];
+}
+
+export interface V1CliStatusSnapshot extends V1CliActiveTurn {
+  state: "running" | "succeeded" | "failed" | "timed_out" | "cancelled" | string;
+  elapsed_secs?: number;
+  idle_secs?: number;
+  error?: string | null;
+}
+
+export interface V1CliSessionOverview {
+  task_id: string;
+  worker_id: string;
+  worker_name: string;
+  worker_kind: string;
+  external_session_id: string;
+  session_verified: boolean;
+  chat_id: string | null;
+  chat_title: string | null;
+  project_id: string | null;
+  project_title: string | null;
+  run_id: string | null;
+  run_state: string | null;
+  run_error: string | null;
+  interrupted: boolean;
+  active: boolean;
+  last_checkpoint: string | null;
+  updated_at: number;
+}
+
+export interface V1AcpWorkersResponse {
+  items: V1AcpWorker[];
+  detected: V1DetectedCliAgent[];
+  active_turns?: V1CliActiveTurn[];
+  probes?: Record<string, V1CachedCliProbe>;
+  recent_sessions?: V1CliSessionOverview[];
 }
 
 export interface V1Approval {

@@ -219,6 +219,7 @@
   --fg-muted: #8d85b5;
   --fg-inverse: #0e0a1f;
 
+  --accent-rgb: 167, 139, 250;
   --accent: #a78bfa;
   --accent-hover: #c4b5fd;
   --accent-soft: rgba(167, 139, 250, 0.18);
@@ -287,6 +288,7 @@
   --fg-muted: #7c749e;
   --fg-inverse: #ffffff;
 
+  --accent-rgb: 124, 58, 237;
   --accent: #7c3aed;
   --accent-hover: #6d28d9;
   --accent-soft: rgba(124, 58, 237, 0.11);

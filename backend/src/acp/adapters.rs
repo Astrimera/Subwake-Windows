@@ -81,6 +81,20 @@ pub const CLI_CATALOG: &[CliCatalogEntry] = &[
         install_hint: "npm i -g @google/gemini-cli",
     },
     CliCatalogEntry {
+        kind: "antigravity",
+        name: "Google Antigravity CLI",
+        vendor: "Google",
+        description: "Google Antigravity terminal agent (`agy -p --output-format stream-json`, `--conversation` resume, `--mode plan`, and native `agy acp`).",
+        binaries: &["agy"],
+        default_protocol: "cli",
+        supports_acp: true,
+        acp_args: &["acp"],
+        supports_stream_json: true,
+        supports_resume: true,
+        supports_read_only: true,
+        install_hint: "irm https://antigravity.google/cli/install.ps1 | iex",
+    },
+    CliCatalogEntry {
         kind: "opencode",
         name: "OpenCode",
         vendor: "OpenCode",
@@ -369,6 +383,9 @@ pub fn normalize_kind(raw: &str) -> Option<&'static str> {
         "claude" | "claude-code" | "claudecode" | "anthropic" => "claude",
         "codex" | "codex-cli" | "openai-codex" => "codex",
         "gemini" | "gemini-cli" | "google-gemini" => "gemini",
+        "antigravity" | "antigravity-cli" | "google-antigravity" | "agy" | "agy-cli" => {
+            "antigravity"
+        }
         "opencode" | "opencode-ai" | "open-code" => "opencode",
         "kilo" | "kilocode" | "kilo-code" => "kilo",
         "qwen" | "qwen-code" | "qwencode" => "qwen",
@@ -449,6 +466,14 @@ pub fn cli_search_dirs() -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            for rel in ["agy\\bin", "Programs\\antigravity\\bin"] {
+                let p = PathBuf::from(&local_appdata).join(rel);
+                if p.is_dir() && !dirs.iter().any(|d| d == &p) {
+                    dirs.push(p);
+                }
+            }
+        }
         if let Some(appdata) = std::env::var_os("APPDATA") {
             let p = PathBuf::from(appdata).join("npm");
             if p.is_dir() && !dirs.iter().any(|d| d == &p) {
@@ -456,8 +481,24 @@ pub fn cli_search_dirs() -> Vec<PathBuf> {
             }
         }
         if let Some(profile) = std::env::var_os("USERPROFILE") {
-            for rel in [".local\\bin", ".cargo\\bin", "scoop\\shims"] {
+            for rel in [
+                ".antigravity\\bin",
+                ".local\\bin",
+                ".cargo\\bin",
+                "scoop\\shims",
+            ] {
                 let p = PathBuf::from(&profile).join(rel);
+                if p.is_dir() && !dirs.iter().any(|d| d == &p) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            for rel in [".local/bin", ".antigravity/bin"] {
+                let p = PathBuf::from(&home).join(rel);
                 if p.is_dir() && !dirs.iter().any(|d| d == &p) {
                     dirs.push(p);
                 }
@@ -518,6 +559,14 @@ pub fn build_cli_command(program: &str, extra_env: &BTreeMap<String, String>) ->
                 path_entries.push(pb);
             }
         }
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            for rel in ["agy\\bin", "Programs\\antigravity\\bin"] {
+                let pb = PathBuf::from(&local_appdata).join(rel);
+                if pb.is_dir() && !path_entries.iter().any(|d| d == &pb) {
+                    path_entries.push(pb);
+                }
+            }
+        }
     }
     if let Some(existing) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&existing) {
@@ -537,6 +586,12 @@ pub fn build_cli_command(program: &str, extra_env: &BTreeMap<String, String>) ->
         "WINDIR",
         "SystemDrive",
         "ComSpec",
+        "OS",
+        "COMPUTERNAME",
+        "USERNAME",
+        "USERDOMAIN",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
         "ProgramFiles",
         "ProgramFiles(x86)",
         "ProgramData",
@@ -577,6 +632,12 @@ pub fn build_cli_command(program: &str, extra_env: &BTreeMap<String, String>) ->
         "GEMINI_API_KEY",
         "GOOGLE_API_KEY",
         "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "ANTIGRAVITY_API_KEY",
+        "AGY_ACCOUNT",
+        "VERTEX_PROJECT",
+        "VERTEX_LOCATION",
         "DASHSCOPE_API_KEY",
         "OPENROUTER_API_KEY",
         "MISTRAL_API_KEY",
@@ -791,6 +852,32 @@ pub fn build_cli_invocation(p: CliRunParams<'_>) -> Result<CliInvocation> {
             }
             args.extend(p.user_args.iter().cloned());
             stdin_prompt = Some(p.prompt.to_owned());
+        }
+        "antigravity" => {
+            args.push("-p".into());
+            args.push(safe_arg_prompt(p.prompt, &mut temp_files)?);
+            args.push("--output-format".into());
+            args.push("stream-json".into());
+            if let Some(m) = model {
+                args.push("--model".into());
+                args.push(m.into());
+            }
+            if let Some(sid) = p.existing_session_id {
+                args.push("--conversation".into());
+                args.push(sid.into());
+            }
+            if !has_flag("--mode") && !has_flag("--dangerously-skip-permissions") {
+                if p.read_only {
+                    args.push("--mode".into());
+                    args.push("plan".into());
+                } else if p.full_access {
+                    args.push("--dangerously-skip-permissions".into());
+                } else {
+                    args.push("--mode".into());
+                    args.push("accept-edits".into());
+                }
+            }
+            args.extend(p.user_args.iter().cloned());
         }
         "opencode" | "kilo" => {
             args.push("run".into());
@@ -1226,8 +1313,47 @@ pub struct CliProbeResult {
     pub error: Option<String>,
 }
 
+/// Returns true for CLIs whose resumable session/conversation IDs are minted by the CLI itself
+/// (not chosen by Subwake), meaning a synthetic `"{kind}-{task_id}"` fallback must NEVER be passed
+/// to `--resume` / `--conversation`.
+pub fn uses_server_session_id(kind: &str) -> bool {
+    !matches!(kind, "aider" | "goose" | "kiro")
+}
+
+pub fn is_synthetic_session_id(kind: &str, task_id: &str, session_id: &str) -> bool {
+    let trimmed = session_id.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if !uses_server_session_id(kind) {
+        return false;
+    }
+    trimmed == format!("{kind}-{task_id}")
+}
+
+/// Resolve `(idle_timeout, max_total_timeout)` with optional per-worker environment overrides
+/// (`SUBWAKE_CLI_IDLE_TIMEOUT_SECS` and `SUBWAKE_CLI_MAX_TIMEOUT_SECS`).
+pub fn resolve_cli_timeouts(
+    extra_env: &BTreeMap<String, String>,
+    default_idle: Duration,
+    default_max: Duration,
+) -> (Duration, Duration) {
+    let parse_secs = |key: &str| -> Option<Duration> {
+        extra_env
+            .get(key)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&s| s >= 10)
+            .map(|s| Duration::from_secs(s.clamp(10, 14_400)))
+    };
+    let idle = parse_secs("SUBWAKE_CLI_IDLE_TIMEOUT_SECS").unwrap_or(default_idle);
+    let max_total = parse_secs("SUBWAKE_CLI_MAX_TIMEOUT_SECS")
+        .unwrap_or(default_max)
+        .max(idle);
+    (idle, max_total)
+}
+
 /// Non-intrusive health probe: verifies binary resolution and runs `<cmd> --version`
-/// with a tight 6-second timeout.
+/// with a Windows-friendly 15-second timeout.
 pub async fn probe_cli_worker(
     kind: &str,
     command: &str,
@@ -1268,7 +1394,7 @@ pub async fn probe_cli_worker(
         }
     };
 
-    match crate::process::collect_output(spawned, Duration::from_secs(6), 16 * 1024).await {
+    match crate::process::collect_output(spawned, Duration::from_secs(15), 16 * 1024).await {
         Ok(out) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -1313,6 +1439,9 @@ mod tests {
         assert_eq!(normalize_kind("Claude-Code"), Some("claude"));
         assert_eq!(normalize_kind("openai-codex"), Some("codex"));
         assert_eq!(normalize_kind("gemini-cli"), Some("gemini"));
+        assert_eq!(normalize_kind("agy"), Some("antigravity"));
+        assert_eq!(normalize_kind("Antigravity-CLI"), Some("antigravity"));
+        assert_eq!(normalize_kind("google-antigravity"), Some("antigravity"));
         assert_eq!(normalize_kind("kilocode"), Some("kilo"));
         assert_eq!(normalize_kind("factory-droid"), Some("droid"));
         assert_eq!(normalize_kind("mistral-vibe"), Some("vibe"));
@@ -1327,6 +1456,12 @@ mod tests {
         assert_eq!(effective_protocol("claude", "auto"), EffectiveProtocol::Cli);
         assert_eq!(effective_protocol("codex", "auto"), EffectiveProtocol::Cli);
         assert_eq!(effective_protocol("gemini", "acp"), EffectiveProtocol::Acp);
+        assert_eq!(effective_protocol("antigravity", "auto"), EffectiveProtocol::Cli);
+        assert_eq!(effective_protocol("antigravity", "acp"), EffectiveProtocol::Acp);
+        assert_eq!(
+            resolve_acp_command_and_args("antigravity", "agy", &[]),
+            ("agy".to_owned(), vec!["acp".to_owned()])
+        );
         assert_eq!(effective_protocol("custom", "cli"), EffectiveProtocol::Cli);
     }
 
@@ -1385,5 +1520,54 @@ mod tests {
         .unwrap();
         assert!(gemini.args.contains(&"--approval-mode".to_owned()));
         assert!(gemini.args.contains(&"plan".to_owned()));
+
+        let agy_plan = build_cli_invocation(CliRunParams {
+            kind: "antigravity",
+            command: "agy",
+            user_args: &[],
+            model: Some("gemini-3.1-pro"),
+            cwd,
+            task_id: "t4",
+            prompt: "review architecture",
+            existing_session_id: Some("conv-42"),
+            read_only: true,
+            full_access: false,
+        })
+        .unwrap();
+        assert_eq!(&agy_plan.args[0..2], &["-p", "review architecture"]);
+        assert!(agy_plan.args.contains(&"--output-format".to_owned()));
+        assert!(agy_plan.args.contains(&"stream-json".to_owned()));
+        assert!(agy_plan.args.contains(&"--model".to_owned()));
+        assert!(agy_plan.args.contains(&"gemini-3.1-pro".to_owned()));
+        assert!(agy_plan.args.contains(&"--conversation".to_owned()));
+        assert!(agy_plan.args.contains(&"conv-42".to_owned()));
+        assert!(agy_plan.args.contains(&"--mode".to_owned()));
+        assert!(agy_plan.args.contains(&"plan".to_owned()));
+        assert!(agy_plan.stdin_prompt.is_none());
+
+        let agy_yolo = build_cli_invocation(CliRunParams {
+            kind: "antigravity",
+            command: "agy",
+            user_args: &[],
+            model: None,
+            cwd,
+            task_id: "t5",
+            prompt: "apply patch",
+            existing_session_id: None,
+            read_only: false,
+            full_access: true,
+        })
+        .unwrap();
+        assert!(agy_yolo.args.contains(&"--dangerously-skip-permissions".to_owned()));
+        assert!(is_synthetic_session_id("antigravity", "t4", "antigravity-t4"));
+        assert!(!is_synthetic_session_id("antigravity", "t4", "92387ab0-0f56-41d2-afc9-3e600f274753"));
+        assert!(!is_synthetic_session_id("goose", "t4", "goose-t4"));
+
+        let mut env = BTreeMap::new();
+        env.insert("SUBWAKE_CLI_IDLE_TIMEOUT_SECS".into(), "900".into());
+        env.insert("SUBWAKE_CLI_MAX_TIMEOUT_SECS".into(), "4200".into());
+        let (idle, max_t) = resolve_cli_timeouts(&env, Duration::from_secs(600), Duration::from_secs(3600));
+        assert_eq!(idle, Duration::from_secs(900));
+        assert_eq!(max_t, Duration::from_secs(4200));
     }
 }

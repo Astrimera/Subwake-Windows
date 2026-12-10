@@ -101,7 +101,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             }
         ]
     });
-    let task = json!({"title":string,"brief":string,"target_chat_id":optional_string,"project_id":optional_string,
+    let task = json!({"title":string,"brief":{"type":"string","description":"Concise, plain-language goal for the subagent (typically 1-4 sentences, like a human briefing a capable engineer). Include only essential context or user-stated requirements—avoid walls of negative bans, boilerplate disclaimers, or micromanaging implementation details so the subagent can design and execute freely."},"target_chat_id":optional_string,"project_id":optional_string,
         "model_id":optional_string,"effort":optional_string,"role_id":optional_string,
         "model_intensity":{"type":["string","null"],"enum":["ultra_low","low","value","balanced","strong","flagship","max",null]},
         "task_precision":{"type":["string","null"],"enum":["rapid","quick","standard","thorough","meticulous","proactive","obsessive",null]},
@@ -115,7 +115,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         "checks":{"type":"array","items":check_item,"description":"Machine-verifiable shell command checks. Put human-readable prose in criteria or check.label, and put ONLY executable commands in command. Leave empty when no command verification is required."},
         "artifacts":names,"depends_on":names,
         "isolation":{"type":["string","null"],"enum":["shared","worktree",null],"description":"Workspace isolation mode for parallel workers. Use 'worktree' to provision an isolated git worktree and branch for this worker so concurrent edits and builds cannot collide."},
-        "cli":{"type":["string","null"],"description":"Optional external coding CLI to run this dispatched agent (e.g. 'claude', 'codex', 'gemini', 'opencode', 'kilo', 'qwen', 'cline', 'copilot', 'amp', 'auggie', 'droid', 'pi', 'iflow', 'crush', 'aider', 'vibe', 'kimi', 'goose', 'cursor', 'kiro', or a registered worker name/ID). Call list_cli_workers to inspect available CLIs."},
+        "cli":{"type":["string","null"],"description":"Optional external coding CLI to run this dispatched agent (e.g. 'claude', 'codex', 'gemini', 'antigravity'/'agy', 'opencode', 'kilo', 'qwen', 'cline', 'copilot', 'amp', 'auggie', 'droid', 'pi', 'iflow', 'crush', 'aider', 'vibe', 'kimi', 'goose', 'cursor', 'kiro', or a registered worker name/ID). Call list_cli_workers to inspect available CLIs."},
         "acp_worker_id":{"type":["string","null"],"description":"Optional registered external CLI / ACP worker ID (or CLI name/alias) to execute this delegated task."}});
     let mut list = vec![
         def(
@@ -126,7 +126,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "list_cli_workers",
-            "List registered external coding CLI / ACP workers and locally installed market CLIs (Claude Code, Codex, Gemini, OpenCode, Kilo, Qwen, Cline, Copilot, Amp, Auggie, Droid, Pi, iFlow, Crush, Aider, Mistral Vibe, Kimi, Goose, Cursor, Kiro, etc.) that can be specified via `cli` or `acp_worker_id` when dispatching agents.",
+            "List registered external coding CLI / ACP workers and locally installed market CLIs (Claude Code, Codex, Gemini, Antigravity CLI, OpenCode, Kilo, Qwen, Cline, Copilot, Amp, Auggie, Droid, Pi, iFlow, Crush, Aider, Mistral Vibe, Kimi, Goose, Cursor, Kiro, etc.) that can be specified via `cli` or `acp_worker_id` when dispatching agents. To add (including manual custom paths), edit, probe, sync, enable/disable, or delete external CLI workers, use `subwake_app` with group 'cli' (`cli.create`, `cli.update`, `cli.probe`, `cli.sync_detected`, `cli.remove`, `cli.run`).",
             json!({}),
             &[],
         ),
@@ -169,12 +169,12 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             json!({
                 "chat_id": optional_string,
                 "project_id": optional_string,
-                "text": {"type": "string", "description": "Natural follow-up message or instruction to send into the conversation."},
+                "text": {"type": "string", "description": "Short, natural human-style message stating what you want done next (usually 1-4 plain sentences). Focus on the real goal and give the assistant room to inspect, design, and solve it freely—never paste walls of negative rules, boilerplate disclaimers, or micromanaged step lists."},
                 "title": optional_string,
                 "new_chat": {"type": "boolean", "description": "Default false (reuse existing project chat). Set true ONLY to start a separate parallel conversation for an unrelated workstream."},
                 "model_id": optional_string,
                 "effort": optional_string,
-                "cli": {"type": ["string", "null"], "description": "Optional external coding CLI (e.g. 'claude', 'codex', 'gemini', 'opencode', 'aider', etc.) to run this project conversation."},
+                "cli": {"type": ["string", "null"], "description": "Optional external coding CLI (e.g. 'claude', 'codex', 'gemini', 'antigravity'/'agy', 'opencode', 'aider', etc.) to run this project conversation."},
                 "acp_worker_id": optional_string
             }),
             &["text"],
@@ -187,7 +187,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "spawn_agent",
-            "As a project manager, start a hands-on worker for an independent job. The coordinator uses this tool for work without a project. Include the goal, constraints and required evidence.",
+            "As a project manager, start a hands-on worker for an independent job. The coordinator uses this tool for work without a project. State the real goal clearly in plain language and give the worker room to explore and design the solution.",
             task.clone(),
             &["title", "brief"],
         ),
@@ -223,8 +223,8 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "follow_up_task",
-            "Add requirements to the active run, or start another run in the same task and target chat. For code_review tasks capped at max_rounds, request a one-time user approval with allow_extra_review_round=true.",
-            json!({"task_id":string,"text":string,"model_id":optional_string,"effort":optional_string,"allow_extra_review_round":{"type":"boolean"}}),
+            "Send a concise, natural follow-up to the active run or start another run in the same task and target chat. For code_review tasks capped at max_rounds, request a one-time user approval with allow_extra_review_round=true.",
+            json!({"task_id":string,"text":{"type":"string","description":"Concise, natural follow-up message describing what to adjust or continue—avoid repeating boilerplate rules or micromanaging how to implement it."},"model_id":optional_string,"effort":optional_string,"allow_extra_review_round":{"type":"boolean"}}),
             &["task_id", "text"],
         ),
         def(
@@ -393,7 +393,7 @@ pub fn schedule_followup() -> Definition {
         json!({
             "delay_minutes":{"type":"integer","minimum":1,"maximum":10080},
             "run_at_ms":{"type":"integer"},
-            "reason":{"type":"string"},
+            "reason":{"type":"string","description":"One short plain sentence noting what to check when woken (no pasted checklists or policy boilerplate)."},
             "responsibility_id":{"type":["string","null"]}
         }),
         &["reason"],

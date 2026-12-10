@@ -44,13 +44,103 @@ const {
 } = require("./humanTrajectory.cjs");
 
 const PARTITION_NAME = "persist:subwake-browser";
-const DEFAULT_WIDTH = 1200;
+const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 800;
+const MIN_LOGICAL_WIDTH = 640;
+const MAX_LOGICAL_WIDTH = 2560;
+const MIN_LOGICAL_HEIGHT = 480;
+const MAX_LOGICAL_HEIGHT = 1600;
+const MIN_ZOOM_FACTOR = 0.25;
+const MAX_ZOOM_FACTOR = 4.0;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_NETWORK_ENTRIES = 120;
 const MAX_CONSOLE_ENTRIES = 120;
 const MAX_BATCH_ACTIONS = 30;
 const RUNTIME_FILENAME = "browser-runtime.json";
+
+function gcdInt(a, b) {
+  let x = Math.abs(Math.round(a)) || 1;
+  let y = Math.abs(Math.round(b)) || 1;
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || 1;
+}
+
+function normalizeLogicalViewport(width, height) {
+  const rawW = Number(width);
+  const rawH = Number(height);
+  const w = Number.isFinite(rawW) && rawW > 0 ? Math.round(rawW) : DEFAULT_WIDTH;
+  const h = Number.isFinite(rawH) && rawH > 0 ? Math.round(rawH) : DEFAULT_HEIGHT;
+  return {
+    width: clamp(w, MIN_LOGICAL_WIDTH, MAX_LOGICAL_WIDTH),
+    height: clamp(h, MIN_LOGICAL_HEIGHT, MAX_LOGICAL_HEIGHT),
+  };
+}
+
+/**
+ * Fits a canonical logical viewport (e.g. 1280x800) inside an arbitrary host stage
+ * rectangle (standalone page or narrow sidebar dock) while preserving the exact
+ * aspect ratio. Snaps to clean integer ratio steps when losing <4% area so
+ * `bounds / zoomFactor` lands on exact logical CSS pixels even under 125%/150% DPI.
+ */
+function computeFittedViewportBounds(stage, logical) {
+  const norm = normalizeLogicalViewport(logical?.width, logical?.height);
+  const logicalW = norm.width;
+  const logicalH = norm.height;
+  const stageX = Math.max(0, Math.round(Number(stage?.x) || 0));
+  const stageY = Math.max(0, Math.round(Number(stage?.y) || 0));
+  const stageW = Math.max(80, Math.round(Number(stage?.width) || logicalW));
+  const stageH = Math.max(80, Math.round(Number(stage?.height) || logicalH));
+
+  const rawScale = Math.min(stageW / logicalW, stageH / logicalH);
+  let fitW = Math.max(80, Math.floor(logicalW * rawScale));
+  let fitH = Math.max(80, Math.floor(logicalH * rawScale));
+
+  const g = gcdInt(logicalW, logicalH);
+  const unitW = logicalW / g;
+  const unitH = logicalH / g;
+  let snapW = unitW;
+  let snapH = unitH;
+  if (unitW <= 16 && unitH <= 16) {
+    const mult = unitW <= 8 && unitH <= 8 ? 4 : 2;
+    if (Math.floor(stageW / (unitW * mult)) >= 1 && Math.floor(stageH / (unitH * mult)) >= 1) {
+      snapW = unitW * mult;
+      snapH = unitH * mult;
+    }
+  }
+  const maxStepCount = Math.min(Math.floor(stageW / snapW), Math.floor(stageH / snapH));
+  if (maxStepCount >= 1) {
+    const candW = maxStepCount * snapW;
+    const candH = maxStepCount * snapH;
+    if (candW >= fitW * 0.96 && candH >= fitH * 0.96) {
+      fitW = candW;
+      fitH = candH;
+    } else if (snapW !== unitW) {
+      const fineCount = Math.min(Math.floor(stageW / unitW), Math.floor(stageH / unitH));
+      if (fineCount >= 1 && fineCount * unitW >= fitW * 0.96 && fineCount * unitH >= fitH * 0.96) {
+        fitW = fineCount * unitW;
+        fitH = fineCount * unitH;
+      }
+    }
+  }
+
+  const scale = clamp(fitW / logicalW, MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
+  const x = stageX + Math.floor((stageW - fitW) / 2);
+  const y = stageY + Math.floor((stageH - fitH) / 2);
+
+  return {
+    x,
+    y,
+    width: fitW,
+    height: fitH,
+    scale,
+    logicalWidth: logicalW,
+    logicalHeight: logicalH,
+  };
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 
@@ -662,23 +752,39 @@ function createBuiltinBrowserManager({
   onStatusChanged,
   onRevealRequested,
 }) {
-  const { WebContentsView, session, Menu, clipboard, screen } = electron;
+  const { BrowserWindow, WebContentsView, session, Menu, clipboard, screen, nativeImage } = electron;
 
   /** @type {import("electron").BrowserWindow | null} */
   let attachedHostWin = null;
-  /** @type {Map<string, { id: string; view: any; cursor: { x: number; y: number; lastAngle: number | null; lastMoveAt: number; buttons: number; pressedButton: string | null; pageSynced: boolean }; cursorPaintSeq: number; network: Array<any>; console: Array<any>; cdpAttached: boolean; loading: boolean; favicon: string }>} */
+  /** @type {import("electron").BrowserWindow | null} */
+  let parkingWin = null;
+  /** @type {Map<string, { id: string; view: any; cursor: { x: number; y: number; lastAngle: number | null; lastMoveAt: number; buttons: number; pressedButton: string | null; pageSynced: boolean }; cursorPaintSeq: number; userZoomFactor: number; attachedToHost: boolean; parkedInHidden: boolean; network: Array<any>; console: Array<any>; cdpAttached: boolean; loading: boolean; favicon: string }>} */
   const tabs = new Map();
   let activeTabId = null;
   let tabSeq = 0;
   let aiBusyCount = 0;
   let aiCurrentAction = "";
   let sessionConfigured = false;
+  // Canonical logical CSS viewport shared identically across standalone page, sidebar dock,
+  // and off-tree/background execution so switching views never reflows pages or breaks AI steps.
+  let logicalViewport = {
+    width: DEFAULT_WIDTH,
+    height: DEFAULT_HEIGHT,
+  };
   let viewport = {
     visible: false,
+    owner: null,
     x: 0,
     y: 0,
     width: DEFAULT_WIDTH,
     height: DEFAULT_HEIGHT,
+  };
+  let fittedDisplay = {
+    x: 0,
+    y: 0,
+    width: DEFAULT_WIDTH,
+    height: DEFAULT_HEIGHT,
+    scale: 1,
   };
   // Persistent biomechanical mouse persona for this browser session (handedness, wrist arc,
   // tremor signature, grip damping, mousepad friction, and slow attention/fatigue rhythm)
@@ -724,11 +830,16 @@ function createBuiltinBrowserManager({
       const viewBounds = tab.view.getBounds();
       const relX = osPt.x - hostBounds.x - viewBounds.x;
       const relY = osPt.y - hostBounds.y - viewBounds.y;
-      if (relX >= 1 && relX <= vp.width - 1 && relY >= 1 && relY <= vp.height - 1) {
-        tab.cursor.x = Math.round(relX);
-        tab.cursor.y = Math.round(relY);
-        tab.cursor.pageSynced = true;
-        syncSharedCursorFromTab(tab);
+      if (relX >= 0 && relX <= viewBounds.width && relY >= 0 && relY <= viewBounds.height) {
+        const effZoom = getEffectiveZoomFactor(tab);
+        const cssX = relX / effZoom;
+        const cssY = relY / effZoom;
+        if (cssX >= 1 && cssX <= vp.width - 1 && cssY >= 1 && cssY <= vp.height - 1) {
+          tab.cursor.x = Math.round(cssX);
+          tab.cursor.y = Math.round(cssY);
+          tab.cursor.pageSynced = true;
+          syncSharedCursorFromTab(tab);
+        }
       }
     } catch {
       // ignore unavailable screen coordinates
@@ -788,6 +899,29 @@ function createBuiltinBrowserManager({
     return host;
   }
 
+  function getEffectiveZoomFactor(tab) {
+    const userZoom = clamp(Number(tab?.userZoomFactor) || 1, 0.5, 2.5);
+    const isVisibleActive = Boolean(
+      tab && tab.id === activeTabId && tab.attachedToHost && viewport.visible
+    );
+    const baseScale = isVisibleActive ? fittedDisplay.scale : 1;
+    return clamp(baseScale * userZoom, MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
+  }
+
+  function applyTabZoom(tab) {
+    const wc = tab?.view?.webContents;
+    if (!wc || wc.isDestroyed() || typeof wc.setZoomFactor !== "function") return;
+    const effective = getEffectiveZoomFactor(tab);
+    try {
+      const current = typeof wc.getZoomFactor === "function" ? Number(wc.getZoomFactor()) : NaN;
+      if (!Number.isFinite(current) || Math.abs(current - effective) > 0.0004) {
+        wc.setZoomFactor(effective);
+      }
+    } catch {
+      // ignore if webContents is mid-teardown
+    }
+  }
+
   function getTabsSummary() {
     const list = [];
     for (const tab of tabs.values()) {
@@ -804,7 +938,7 @@ function createBuiltinBrowserManager({
         loading: destroyed ? false : tab.loading || wc.isLoading(),
         can_go_back: destroyed ? false : wc.navigationHistory?.canGoBack?.() ?? wc.canGoBack(),
         can_go_forward: destroyed ? false : wc.navigationHistory?.canGoForward?.() ?? wc.canGoForward(),
-        zoom_factor: destroyed ? 1 : Number(wc.getZoomFactor?.() || 1),
+        zoom_factor: destroyed ? 1 : Number(tab.userZoomFactor || 1),
       });
     }
     return list;
@@ -812,6 +946,7 @@ function createBuiltinBrowserManager({
 
   function getStatus() {
     const active = activeTabId ? tabs.get(activeTabId) : null;
+    const scale = viewport.visible ? fittedDisplay.scale : 1;
     return {
       ok: true,
       embedded: true,
@@ -820,7 +955,14 @@ function createBuiltinBrowserManager({
       active_tab_id: activeTabId,
       tab_count: tabs.size,
       tabs: getTabsSummary(),
-      cursor: active ? { x: active.cursor.x, y: active.cursor.y } : { x: 640, y: 420 },
+      cursor: active ? { x: active.cursor.x, y: active.cursor.y } : { x: 640, y: 400 },
+      viewport: {
+        width: logicalViewport.width,
+        height: logicalViewport.height,
+        display_width: viewport.visible ? fittedDisplay.width : logicalViewport.width,
+        display_height: viewport.visible ? fittedDisplay.height : logicalViewport.height,
+        scale: Number(scale.toFixed(4)),
+      },
       ai_busy: aiBusyCount > 0,
       ai_action: aiCurrentAction,
       rpc_port: rpcPort,
@@ -838,27 +980,102 @@ function createBuiltinBrowserManager({
     }
   }
 
+  function ensureParkingWindow() {
+    if (typeof BrowserWindow !== "function") return null;
+    if (parkingWin && !parkingWin.isDestroyed()) return parkingWin;
+    try {
+      parkingWin = new BrowserWindow({
+        width: logicalViewport.width,
+        height: logicalViewport.height,
+        show: false,
+        opacity: 0,
+        skipTaskbar: true,
+        focusable: false,
+        frame: false,
+        hasShadow: false,
+        useContentSize: true,
+      });
+      if (typeof parkingWin.setIgnoreMouseEvents === "function") {
+        parkingWin.setIgnoreMouseEvents(true);
+      }
+      parkingWin.on("closed", () => {
+        parkingWin = null;
+        for (const tab of tabs.values()) {
+          tab.parkedInHidden = false;
+        }
+      });
+      return parkingWin;
+    } catch {
+      parkingWin = null;
+      return null;
+    }
+  }
+
   function layoutActiveView() {
     const host = resolveHostWindow();
-    const bounds = {
-      x: Math.max(0, Math.round(viewport.x)),
-      y: Math.max(0, Math.round(viewport.y)),
-      width: Math.max(240, Math.round(viewport.width || DEFAULT_WIDTH)),
-      height: Math.max(180, Math.round(viewport.height || DEFAULT_HEIGHT)),
-    };
     const canShow = Boolean(host && viewport.visible && viewport.width >= 80 && viewport.height >= 80);
+    if (canShow) {
+      const fitted = computeFittedViewportBounds(viewport, logicalViewport);
+      fittedDisplay = {
+        x: fitted.x,
+        y: fitted.y,
+        width: fitted.width,
+        height: fitted.height,
+        scale: fitted.scale,
+      };
+    } else {
+      fittedDisplay = {
+        x: 0,
+        y: 0,
+        width: logicalViewport.width,
+        height: logicalViewport.height,
+        scale: 1,
+      };
+    }
+    const visibleBounds = {
+      x: fittedDisplay.x,
+      y: fittedDisplay.y,
+      width: fittedDisplay.width,
+      height: fittedDisplay.height,
+    };
+    const offscreenBounds = {
+      x: 0,
+      y: 0,
+      width: logicalViewport.width,
+      height: logicalViewport.height,
+    };
+    const park = tabs.size > 0 ? ensureParkingWindow() : null;
+    if (park && !park.isDestroyed() && typeof park.setContentSize === "function") {
+      try {
+        const [pw, ph] = typeof park.getContentSize === "function" ? park.getContentSize() : [0, 0];
+        if (pw !== logicalViewport.width || ph !== logicalViewport.height) {
+          park.setContentSize(logicalViewport.width, logicalViewport.height);
+        }
+      } catch {
+        // ignore
+      }
+    }
     for (const tab of tabs.values()) {
       const isAct = tab.id === activeTabId;
       try {
         if (isAct && canShow) {
+          if (tab.parkedInHidden && park && !park.isDestroyed()) {
+            try {
+              park.contentView.removeChildView(tab.view);
+            } catch {
+              // ignore
+            }
+            tab.parkedInHidden = false;
+          }
           if (!tab.attachedToHost) {
             host.contentView.addChildView(tab.view);
             tab.attachedToHost = true;
           }
-          tab.view.setBounds(bounds);
+          // Apply fitted zoom & bounds together so logical CSS width/height stays constant.
+          applyTabZoom(tab);
+          tab.view.setBounds(visibleBounds);
           tab.view.setVisible(true);
         } else {
-          tab.view.setVisible(false);
           if (tab.attachedToHost && host && !host.isDestroyed()) {
             try {
               host.contentView.removeChildView(tab.view);
@@ -867,14 +1084,21 @@ function createBuiltinBrowserManager({
             }
             tab.attachedToHost = false;
           }
-          if (isAct) {
-            // Preserve valid off-tree layout dimensions so background AI snapshots/clicks keep full layout.
-            tab.view.setBounds({
-              x: 0,
-              y: 0,
-              width: bounds.width,
-              height: bounds.height,
-            });
+          if (park && !park.isDestroyed()) {
+            // Park hidden/background tabs inside an invisible hidden host window so
+            // Chromium retains a live Aura host and background CDP mouse/scroll actions
+            // never time out when the user hides the browser or switches to Chat.
+            if (!tab.parkedInHidden) {
+              park.contentView.addChildView(tab.view);
+              tab.parkedInHidden = true;
+            }
+            applyTabZoom(tab);
+            tab.view.setBounds(offscreenBounds);
+            tab.view.setVisible(true);
+          } else {
+            tab.view.setVisible(false);
+            applyTabZoom(tab);
+            tab.view.setBounds(offscreenBounds);
           }
         }
       } catch {
@@ -897,14 +1121,46 @@ function createBuiltinBrowserManager({
     } catch { return null; }
   }
 
+  function setLogicalViewportSize(width, height) {
+    const next = normalizeLogicalViewport(width, height);
+    const changed = next.width !== logicalViewport.width || next.height !== logicalViewport.height;
+    logicalViewport = next;
+    if (changed) {
+      const maxX = Math.max(1, logicalViewport.width - 1);
+      const maxY = Math.max(1, logicalViewport.height - 1);
+      sharedCursor.x = clamp(sharedCursor.x, 1, maxX);
+      sharedCursor.y = clamp(sharedCursor.y, 1, maxY);
+      for (const tab of tabs.values()) {
+        tab.cursor.x = clamp(tab.cursor.x, 1, maxX);
+        tab.cursor.y = clamp(tab.cursor.y, 1, maxY);
+      }
+    }
+    layoutActiveView();
+    broadcastChromeState();
+    return getStatus();
+  }
+
   function setViewport(rect) {
     if (!rect || typeof rect !== "object") {
       viewport.visible = false;
+      viewport.owner = null;
       layoutActiveView();
       broadcastChromeState();
       return getStatus();
     }
-    viewport.visible = Boolean(rect.visible);
+    const reqOwner = rect.owner === "page" || rect.owner === "dock" ? rect.owner : null;
+    const nextVisible = Boolean(rect.visible);
+    // Guard against stale cleanup `{ visible: false, owner: "page" }` overriding a newly
+    // mounted `{ visible: true, owner: "dock" }` during seamless page <-> dock handoff.
+    if (!nextVisible && reqOwner && viewport.visible && viewport.owner && viewport.owner !== reqOwner) {
+      return getStatus();
+    }
+    viewport.visible = nextVisible;
+    if (nextVisible) {
+      viewport.owner = reqOwner;
+    } else if (!reqOwner || viewport.owner === reqOwner) {
+      viewport.owner = null;
+    }
     if (
       typeof rect.width === "number" &&
       Number.isFinite(rect.width) &&
@@ -917,15 +1173,9 @@ function createBuiltinBrowserManager({
       viewport.y = typeof rect.y === "number" && Number.isFinite(rect.y) ? Math.max(0, Math.round(rect.y)) : 0;
       viewport.width = Math.round(rect.width);
       viewport.height = Math.round(rect.height);
-      const maxX = Math.max(1, viewport.width - 1);
-      const maxY = Math.max(1, viewport.height - 1);
-      sharedCursor.x = clamp(sharedCursor.x, 1, maxX);
-      sharedCursor.y = clamp(sharedCursor.y, 1, maxY);
-      for (const tab of tabs.values()) {
-        tab.cursor.x = clamp(tab.cursor.x, 1, maxX);
-        tab.cursor.y = clamp(tab.cursor.y, 1, maxY);
-      }
     }
+    // Cursor coordinates stay strictly in canonical logicalViewport space, so resizing
+    // the dock or switching page <-> dock NEVER clamps or teleports the AI pointer.
     layoutActiveView();
     broadcastChromeState();
     return getStatus();
@@ -1126,8 +1376,8 @@ function createBuiltinBrowserManager({
       },
     });
     const id = `tab-${++tabSeq}`;
-    const initW = viewport.width || DEFAULT_WIDTH;
-    const initH = viewport.height || DEFAULT_HEIGHT;
+    const initW = logicalViewport.width;
+    const initH = logicalViewport.height;
     const startCursorX = sharedCursor.initialized
       ? clamp(sharedCursor.x, 1, Math.max(1, initW - 1))
       : Math.round(initW * (0.36 + Math.random() * 0.28));
@@ -1147,18 +1397,23 @@ function createBuiltinBrowserManager({
         pageSynced: false,
       },
       cursorPaintSeq: 0,
+      userZoomFactor: 1,
       network: [],
       console: [],
       cdpAttached: false,
       cdpListenersBound: false,
       cdpDomEnabled: false,
       attachedToHost: false,
+      parkedInHidden: false,
       loading: false,
       favicon: "",
     };
     const wc = view.webContents;
     const cleanUa = buildCleanUserAgent(wc.getUserAgent());
     if (cleanUa) wc.setUserAgent(cleanUa);
+    if (typeof wc.setVisualZoomLevelLimits === "function") {
+      void Promise.resolve(wc.setVisualZoomLevelLimits(1, 1)).catch(() => {});
+    }
 
     // Open target="_blank" / window.open links cleanly as new tabs inside the embedded browser
     wc.setWindowOpenHandler(({ url }) => {
@@ -1168,13 +1423,26 @@ function createBuiltinBrowserManager({
       return { action: "deny" };
     });
 
+    // Re-enforce canonical viewport zoom across cross-origin navigations because Chromium's
+    // per-origin HostZoomMap otherwise resets zoomFactor to 1.0 on new origins.
+    wc.on("did-start-navigation", (_ev, _url, _isInPlace, isMainFrame) => {
+      if (isMainFrame !== false) applyTabZoom(tab);
+    });
     wc.on("did-start-loading", () => {
       tab.loading = true;
+      applyTabZoom(tab);
       broadcastChromeState();
     });
     wc.on("did-stop-loading", () => {
       tab.loading = false;
+      applyTabZoom(tab);
       broadcastChromeState();
+    });
+    wc.on("dom-ready", () => {
+      applyTabZoom(tab);
+    });
+    wc.on("did-finish-load", () => {
+      applyTabZoom(tab);
     });
     wc.on("page-favicon-updated", (_ev, favicons) => {
       if (Array.isArray(favicons) && favicons.length > 0 && typeof favicons[0] === "string") {
@@ -1188,16 +1456,20 @@ function createBuiltinBrowserManager({
       tab.cursor.pageSynced = false;
       tab.cursor.buttons = 0;
       tab.cursor.pressedButton = null;
+      applyTabZoom(tab);
       broadcastChromeState();
     });
-    wc.on("did-navigate-in-page", () => broadcastChromeState());
+    wc.on("did-navigate-in-page", () => {
+      applyTabZoom(tab);
+      broadcastChromeState();
+    });
     attachContextMenu(tab);
 
     view.setBounds({
       x: 0,
       y: 0,
-      width: Math.max(240, Math.round(viewport.width || DEFAULT_WIDTH)),
-      height: Math.max(180, Math.round(viewport.height || DEFAULT_HEIGHT)),
+      width: logicalViewport.width,
+      height: logicalViewport.height,
     });
     view.setVisible(false);
     tabs.set(id, tab);
@@ -1245,12 +1517,21 @@ function createBuiltinBrowserManager({
     const tab = tabs.get(tabId);
     if (!tab) throw new Error(`Tab not found: ${tabId}`);
     const host = resolveHostWindow();
-    if (host && !host.isDestroyed()) {
+    if (host && !host.isDestroyed() && tab.attachedToHost) {
       try {
         host.contentView.removeChildView(tab.view);
       } catch {
         // ignore
       }
+      tab.attachedToHost = false;
+    }
+    if (parkingWin && !parkingWin.isDestroyed() && tab.parkedInHidden) {
+      try {
+        parkingWin.contentView.removeChildView(tab.view);
+      } catch {
+        // ignore
+      }
+      tab.parkedInHidden = false;
     }
     try {
       if (!tab.view.webContents.isDestroyed()) {
@@ -1331,11 +1612,13 @@ function createBuiltinBrowserManager({
         }
       });
     }).then(async () => {
+      applyTabZoom(tab);
       if (waitUntil === "networkidle") {
         await waitForNetworkIdle(tab, Math.min(deadline, 10000));
       } else {
         await sleep(120);
       }
+      applyTabZoom(tab);
     });
   }
 
@@ -1356,10 +1639,10 @@ function createBuiltinBrowserManager({
   }
 
   function getViewportSize(tab) {
-    const bounds = tab.view.getBounds();
+    const userZoom = clamp(Number(tab?.userZoomFactor) || 1, 0.5, 2.5);
     return {
-      width: Math.max(320, bounds.width || DEFAULT_WIDTH),
-      height: Math.max(240, bounds.height || DEFAULT_HEIGHT),
+      width: Math.max(320, Math.round(logicalViewport.width / userZoom)),
+      height: Math.max(240, Math.round(logicalViewport.height / userZoom)),
     };
   }
 
@@ -2335,19 +2618,40 @@ function createBuiltinBrowserManager({
       }
       const mime = format === "png" ? "image/png" : "image/jpeg";
       const vp = getViewportSize(tab);
+      const effZoom = getEffectiveZoomFactor(tab);
+      // When the view is zoom-scaled (e.g. sidebar dock mode), CDP `clip` can mis-crop
+      // relative to the scaled surface; capture the full viewport and crop accurately in
+      // bitmap space when a clip rect was requested.
+      const useBitmapCrop = Boolean(clip && Math.abs(effZoom - 1) > 0.005 && nativeImage && typeof nativeImage.createFromBuffer === "function");
       try {
         const dbg = await ensureCdp(tab);
         const cdpRes = await cdpCommand(
           dbg,
           "Page.captureScreenshot",
           {
-            format,
-            quality: format === "jpeg" ? quality : undefined,
+            format: useBitmapCrop ? "png" : format,
+            quality: !useBitmapCrop && format === "jpeg" ? quality : undefined,
             captureBeyondViewport: Boolean(params.full_page),
-            clip,
+            clip: useBitmapCrop ? undefined : clip,
           },
           10000
         );
+        let outBase64 = cdpRes.data;
+        if (useBitmapCrop && clip) {
+          const fullImg = nativeImage.createFromBuffer(Buffer.from(cdpRes.data, "base64"));
+          const fullSize = fullImg.getSize();
+          if (fullSize.width > 0 && fullSize.height > 0) {
+            const sx = fullSize.width / vp.width;
+            const sy = fullSize.height / vp.height;
+            const cropX = clamp(Math.round(clip.x * sx), 0, Math.max(0, fullSize.width - 1));
+            const cropY = clamp(Math.round(clip.y * sy), 0, Math.max(0, fullSize.height - 1));
+            const cropW = clamp(Math.round(clip.width * sx), 1, Math.max(1, fullSize.width - cropX));
+            const cropH = clamp(Math.round(clip.height * sy), 1, Math.max(1, fullSize.height - cropY));
+            const cropped = fullImg.crop({ x: cropX, y: cropY, width: cropW, height: cropH });
+            const croppedBuf = format === "png" ? cropped.toPNG() : cropped.toJPEG(quality);
+            outBase64 = croppedBuf.toString("base64");
+          }
+        }
         return {
           ok: true,
           tab_id: tab.id,
@@ -2355,12 +2659,13 @@ function createBuiltinBrowserManager({
           title: wc.getTitle(),
           annotated: annotate,
           som_count: somCount,
+          viewport: vp,
           image: {
             format,
             mime,
             width: clip ? Math.round(clip.width) : vp.width,
             height: clip ? Math.round(clip.height) : vp.height,
-            base64: cdpRes.data,
+            base64: outBase64,
           },
         };
       } catch {
@@ -2374,6 +2679,7 @@ function createBuiltinBrowserManager({
           title: wc.getTitle(),
           annotated: annotate,
           som_count: somCount,
+          viewport: vp,
           image: {
             format,
             mime,
@@ -2545,6 +2851,15 @@ function createBuiltinBrowserManager({
         broadcastChromeState();
         return getStatus();
       }
+      if (cmd === "resize") {
+        if (typeof payload.width === "number" || typeof payload.height === "number") {
+          return setLogicalViewportSize(
+            payload.width ?? logicalViewport.width,
+            payload.height ?? logicalViewport.height
+          );
+        }
+        return getStatus();
+      }
       if (cmd === "devtools") {
         const tab = await resolveActiveTab(payload.tab_id);
         if (tab.view.webContents.isDevToolsOpened()) tab.view.webContents.closeDevTools();
@@ -2571,10 +2886,18 @@ function createBuiltinBrowserManager({
       return getStatus();
     }
 
+    if (action === "set_viewport_size") {
+      return setLogicalViewportSize(
+        payload.width ?? logicalViewport.width,
+        payload.height ?? logicalViewport.height
+      );
+    }
+
     if (action === "set_zoom") {
       const tab = await resolveActiveTab(payload.tab_id);
       const z = clamp(Number(payload.zoom_factor) || 1, 0.5, 2.5);
-      tab.view.webContents.setZoomFactor(z);
+      tab.userZoomFactor = z;
+      applyTabZoom(tab);
       broadcastChromeState();
       return { ok: true, zoom_factor: z };
     }
@@ -3160,7 +3483,10 @@ function createBuiltinBrowserManager({
     const host = attachedHostWin && !attachedHostWin.isDestroyed() ? attachedHostWin : null;
     for (const tab of tabs.values()) {
       try {
-        if (host) host.contentView.removeChildView(tab.view);
+        if (host && tab.attachedToHost) host.contentView.removeChildView(tab.view);
+        if (parkingWin && !parkingWin.isDestroyed() && tab.parkedInHidden) {
+          parkingWin.contentView.removeChildView(tab.view);
+        }
         if (!tab.view.webContents.isDestroyed()) {
           if (tab.cdpAttached) tab.view.webContents.debugger.detach();
           tab.view.webContents.close({ waitForBeforeUnload: false });
@@ -3169,6 +3495,14 @@ function createBuiltinBrowserManager({
         // ignore
       }
     }
+    if (parkingWin && !parkingWin.isDestroyed()) {
+      try {
+        parkingWin.destroy();
+      } catch {
+        // ignore
+      }
+    }
+    parkingWin = null;
     tabs.clear();
     activeTabId = null;
     attachedHostWin = null;
@@ -3179,6 +3513,7 @@ function createBuiltinBrowserManager({
     captureTabPreview,
     openForUser,
     setViewport,
+    setLogicalViewportSize,
     runAction,
     getStatus,
     shutdown,
@@ -3187,9 +3522,13 @@ function createBuiltinBrowserManager({
 
 module.exports = {
   createBuiltinBrowserManager,
+  computeFittedViewportBounds,
+  normalizeLogicalViewport,
   normalizeUrl,
   buildCleanUserAgent,
   resolveKeySpec,
+  DEFAULT_WIDTH,
+  DEFAULT_HEIGHT,
   PARTITION_NAME,
   RUNTIME_FILENAME,
 };

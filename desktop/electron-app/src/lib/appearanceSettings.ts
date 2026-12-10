@@ -85,6 +85,10 @@ interface Hsl {
   l: number;
 }
 
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
 function hexToRgb(hex: string): Rgb {
   const norm = normalizeAccentHex(hex).slice(1);
   return {
@@ -102,6 +106,19 @@ function rgbToHex({ r, g, b }: Rgb): string {
       .map((n) => n.toString(16).padStart(2, "0"))
       .join("")
   );
+}
+
+function mixRgb(a: Rgb, b: Rgb, t: number): Rgb {
+  const k = clamp(t, 0, 1);
+  return {
+    r: Math.round(a.r + (b.r - a.r) * k),
+    g: Math.round(a.g + (b.g - a.g) * k),
+    b: Math.round(a.b + (b.b - a.b) * k),
+  };
+}
+
+function rgbChroma({ r, g, b }: Rgb): number {
+  return (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
 }
 
 function rgbToHsl({ r, g, b }: Rgb): Hsl {
@@ -169,16 +186,6 @@ function hslToRgb({ h, s, l }: Hsl): Rgb {
   };
 }
 
-function hslHex(h: number, s: number, l: number): string {
-  return rgbToHex(
-    hslToRgb({
-      h: ((h % 360) + 360) % 360,
-      s: Math.max(0, Math.min(100, s)),
-      l: Math.max(4, Math.min(96, l)),
-    })
-  );
-}
-
 function relativeLuminance({ r, g, b }: Rgb): number {
   const lin = (c: number) => {
     const n = c / 255;
@@ -187,8 +194,229 @@ function relativeLuminance({ r, g, b }: Rgb): number {
   return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
 }
 
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
+function contrastRatio(a: Rgb, b: Rgb): number {
+  const l1 = relativeLuminance(a);
+  const l2 = relativeLuminance(b);
+  const hi = Math.max(l1, l2);
+  const lo = Math.min(l1, l2);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/**
+ * Derives a contrast-safe UI accent (icons, active borders, rings, links) from the
+ * user's chosen color without blowing up pale pastels into neon or tinting neutrals red.
+ */
+function deriveReadableAccent(baseRgb: Rgb, isLight: boolean, targetContrast: number): Rgb {
+  const bgRgb: Rgb = isLight ? { r: 255, g: 255, b: 255 } : { r: 16, g: 18, b: 26 };
+  if (contrastRatio(baseRgb, bgRgb) >= targetContrast) {
+    return baseRgb;
+  }
+
+  const chroma = rgbChroma(baseRgb);
+  const hsl = rgbToHsl(baseRgb);
+
+  // Neutral / near-neutral picks stay strictly achromatic (never introduce phantom red hue).
+  if (chroma < 0.03) {
+    let lo = isLight ? 14 : 52;
+    let hi = isLight ? 58 : 88;
+    let best = hslToRgb({ h: 0, s: 0, l: isLight ? 40 : 72 });
+    for (let i = 0; i < 12; i += 1) {
+      const mid = (lo + hi) / 2;
+      const cand = hslToRgb({ h: 0, s: 0, l: mid });
+      if (contrastRatio(cand, bgRgb) >= targetContrast) {
+        best = cand;
+        if (isLight) lo = mid;
+        else hi = mid;
+      } else {
+        if (isLight) hi = mid;
+        else lo = mid;
+      }
+    }
+    return best;
+  }
+
+  // Scale saturation from true RGB chroma rather than raw HSL saturation
+  // (e.g., #FFF0F7 has HSL S=100% but RGB chroma=0.059 -> stays soft dusty rose, not neon magenta).
+  const perceptualS = clamp(chroma * 220 + 20, 18, Math.min(hsl.s, 86));
+  let lo = isLight ? 20 : clamp(hsl.l, 48, 76);
+  let hi = isLight ? clamp(hsl.l, 30, 66) : 88;
+  let best = hslToRgb({ h: hsl.h, s: perceptualS, l: isLight ? 42 : 68 });
+  for (let i = 0; i < 12; i += 1) {
+    const mid = (lo + hi) / 2;
+    const cand = hslToRgb({ h: hsl.h, s: perceptualS, l: mid });
+    if (contrastRatio(cand, bgRgb) >= targetContrast) {
+      best = cand;
+      if (isLight) lo = mid;
+      else hi = mid;
+    } else {
+      if (isLight) hi = mid;
+      else lo = mid;
+    }
+  }
+  return best;
+}
+
+/**
+ * Shifts hue around a base color while preserving its exact RGB chroma & lightness,
+ * so pastel colors produce pastel Prism gradients and dark/neutral colors stay refined.
+ */
+function shiftHuePreservingChroma(baseRgb: Rgb, hueDelta: number): string {
+  const chroma = rgbChroma(baseRgb);
+  if (chroma < 0.03) {
+    return rgbToHex(
+      hueDelta < 0
+        ? mixRgb(baseRgb, { r: 255, g: 255, b: 255 }, 0.08)
+        : mixRgb(baseRgb, { r: 0, g: 0, b: 0 }, 0.08)
+    );
+  }
+  const hsl = rgbToHsl(baseRgb);
+  const lNorm = clamp(hsl.l / 100, 0.02, 0.98);
+  const maxChromaAtL = Math.max(0.001, 1 - Math.abs(2 * lNorm - 1));
+  const preservedS = clamp((chroma / maxChromaAtL) * 100, 0, 100);
+  return rgbToHex(
+    hslToRgb({
+      h: ((hsl.h + hueDelta) % 360 + 360) % 360,
+      s: preservedS,
+      l: hsl.l,
+    })
+  );
+}
+
+const WHITE: Rgb = { r: 255, g: 255, b: 255 };
+const BLACK: Rgb = { r: 0, g: 0, b: 0 };
+
+export interface DerivedAccentPalette {
+  hex: string;
+  isDefault: boolean;
+  bubbleHex: string;
+  bubbleHoverHex: string;
+  fgUserBubble: string;
+  bubbleBorder: string;
+  shadowUserBubble: string;
+  accentMain: string;
+  accentHover: string;
+  accentLink: string;
+  accentRgb: string;
+  sendDisabledLight: string;
+  accent3dTop: string;
+  accent3dBottom: string;
+  prismCustomGrad: string;
+}
+
+/**
+ * Computes a faithful, contrast-safe accent palette for the active theme.
+ * Custom colors preserve the user's exact hue, lightness, and pastel/dark character
+ * on bubbles & primary surfaces while keeping text, borders, and UI icons readable.
+ */
+export function computeAccentPalette(
+  rawHex: string,
+  resolvedTheme: ResolvedTheme
+): DerivedAccentPalette {
+  const hex = normalizeAccentHex(rawHex);
+  const isDefault = hex === DEFAULT_ACCENT_COLOR;
+  const isLight = resolvedTheme === "light" || resolvedTheme === "prism-light";
+
+  const baseRgb = hexToRgb(hex);
+  const baseLum = relativeLuminance(baseRgb);
+  const chroma = rgbChroma(baseRgb);
+
+  // Preserve exact legacy Dot-Studio violet values for the default accent;
+  // for every custom pick, honor the user's exact color directly on bubbles!
+  const bubbleHex = isDefault ? (isLight ? "#9b5cf6" : "#8c52eb") : hex;
+  const bubbleRgb = hexToRgb(bubbleHex);
+  const bubbleLum = relativeLuminance(bubbleRgb);
+
+  const accentMainRgb = isDefault
+    ? hexToRgb(isLight ? "#8b5cf6" : "#9b5cf6")
+    : deriveReadableAccent(baseRgb, isLight, isLight ? 3.2 : 4.2);
+  const accentMain = rgbToHex(accentMainRgb);
+
+  const accentHover = isDefault
+    ? isLight
+      ? "#7c3aed"
+      : "#ab74fa"
+    : rgbToHex(
+        isLight
+          ? mixRgb(accentMainRgb, BLACK, 0.14)
+          : mixRgb(accentMainRgb, WHITE, 0.14)
+      );
+
+  const accentLink = isDefault
+    ? isLight
+      ? "#8b5cf6"
+      : "#b794f6"
+    : rgbToHex(deriveReadableAccent(baseRgb, isLight, 4.5));
+
+  // Bubble hover: stay faithful in RGB space (gentle tint/shade, never HSL neon distortion)
+  const bubbleHoverHex = isDefault
+    ? isLight
+      ? "#9150f2"
+      : "#955cf0"
+    : bubbleLum > 0.55
+      ? rgbToHex(mixRgb(bubbleRgb, accentMainRgb, 0.14))
+      : bubbleLum < 0.08
+        ? rgbToHex(mixRgb(bubbleRgb, WHITE, 0.12))
+        : rgbToHex(mixRgb(bubbleRgb, isLight ? BLACK : WHITE, 0.09));
+
+  // Crisp readable foreground text on bubbles & primary buttons:
+  // Presets (max lum ~0.415) keep pure white; pastel/bright colors get deep harmonic ink.
+  const deepInkTint = chroma >= 0.03 ? deriveReadableAccent(baseRgb, true, 4.5) : null;
+  const fgUserBubble =
+    bubbleLum > 0.45
+      ? deepInkTint
+        ? rgbToHex(mixRgb({ r: 22, g: 24, b: 32 }, deepInkTint, 0.24))
+        : "#181a24"
+      : "#ffffff";
+
+  // Subtle hairline edge ONLY when a custom bubble is very close to the canvas luminance
+  // (e.g. pale pastel / white on Light mode, or near-black on Dark mode).
+  const rgbTriplet = `${accentMainRgb.r}, ${accentMainRgb.g}, ${accentMainRgb.b}`;
+  const needsLightEdge = !isDefault && isLight && bubbleLum > 0.72;
+  const needsDarkEdge = !isDefault && !isLight && bubbleLum < 0.06;
+  const bubbleBorder = needsLightEdge
+    ? chroma >= 0.03
+      ? `rgba(${rgbTriplet}, 0.28)`
+      : "rgba(15, 23, 42, 0.14)"
+    : needsDarkEdge
+      ? "rgba(255, 255, 255, 0.16)"
+      : "transparent";
+  const shadowUserBubble =
+    bubbleBorder !== "transparent" ? `inset 0 0 0 1px ${bubbleBorder}` : "none";
+
+  const sendDisabledLight = isDefault
+    ? "#ccb4fa"
+    : rgbToHex(mixRgb(accentMainRgb, WHITE, 0.62));
+
+  const accent3dTop = rgbToHex(mixRgb(bubbleRgb, WHITE, bubbleLum > 0.7 ? 0.28 : 0.2));
+  const accent3dBottom = rgbToHex(
+    mixRgb(bubbleRgb, bubbleLum > 0.55 ? accentMainRgb : BLACK, 0.18)
+  );
+
+  // Subtle multi-stop harmonic gradient for Prism centered on the user's exact bubble color
+  const prismStopA = shiftHuePreservingChroma(bubbleRgb, -15);
+  const prismStopB = bubbleHex;
+  const prismStopC = shiftHuePreservingChroma(bubbleRgb, 17);
+  const prismCustomGrad = `linear-gradient(135deg, ${prismStopA} 0%, ${prismStopB} 52%, ${prismStopC} 100%)`;
+
+  void baseLum;
+
+  return {
+    hex,
+    isDefault,
+    bubbleHex,
+    bubbleHoverHex,
+    fgUserBubble,
+    bubbleBorder,
+    shadowUserBubble,
+    accentMain,
+    accentHover,
+    accentLink,
+    accentRgb: rgbTriplet,
+    sendDisabledLight,
+    accent3dTop,
+    accent3dBottom,
+    prismCustomGrad,
+  };
 }
 
 const MANAGED_ACCENT_VARS = [
@@ -205,6 +433,8 @@ const MANAGED_ACCENT_VARS = [
   "--accent-3d-bottom",
   "--accent-prism-grad",
   "--bg-user-bubble",
+  "--bg-user-bubble-border",
+  "--shadow-user-bubble",
   "--fg-user-bubble",
   "--brand-mint",
   "--brand-mint-dim",
@@ -222,147 +452,74 @@ const MANAGED_ACCENT_VARS = [
 export function applyAccentToRoot(rawHex: string, resolvedTheme: ResolvedTheme): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  const hex = normalizeAccentHex(rawHex);
-  const isDefault = hex === DEFAULT_ACCENT_COLOR;
+  const palette = computeAccentPalette(rawHex, resolvedTheme);
   const isLight = resolvedTheme === "light" || resolvedTheme === "prism-light";
   const isPrism = resolvedTheme === "prism" || resolvedTheme === "prism-light";
 
-  if (isDefault) {
+  if (palette.isDefault) {
     delete root.dataset.accentCustom;
   } else {
     root.dataset.accentCustom = "1";
   }
 
-  // Always compute crisp derived palette values from the chosen hex
-  const baseRgb = hexToRgb(hex);
-  const hsl = rgbToHsl(baseRgb);
-
-  // For default violet, preserve exact legacy Dot-Studio hex values on Dark/Light
-  const bubbleHex = isDefault
-    ? isLight
-      ? "#9b5cf6"
-      : "#8c52eb"
-    : isLight
-      ? hslHex(hsl.h, clamp(hsl.s, 14, 92), clamp(hsl.l, 36, 56))
-      : hslHex(hsl.h, clamp(hsl.s, 14, 88), clamp(hsl.l - 4, 34, 54));
-
-  const bubbleHoverHex = isDefault
-    ? isLight
-      ? "#9150f2"
-      : "#955cf0"
-    : isLight
-      ? hslHex(hsl.h, clamp(hsl.s, 14, 92), clamp(hsl.l - 5, 30, 50))
-      : hslHex(hsl.h, clamp(hsl.s, 14, 88), clamp(hsl.l + 2, 38, 60));
-
-  const accentMain = isDefault
-    ? isLight
-      ? "#8b5cf6"
-      : "#9b5cf6"
-    : isLight
-      ? hslHex(hsl.h, clamp(hsl.s, 14, 90), clamp(hsl.l - 4, 34, 50))
-      : hslHex(hsl.h, clamp(hsl.s, 14, 90), clamp(hsl.l + 2, 46, 66));
-
-  const accentHover = isDefault
-    ? isLight
-      ? "#7c3aed"
-      : "#ab74fa"
-    : isLight
-      ? hslHex(hsl.h, clamp(hsl.s, 14, 92), clamp(hsl.l - 10, 28, 44))
-      : hslHex(hsl.h, clamp(hsl.s, 14, 92), clamp(hsl.l + 8, 52, 74));
-
-  const accentLink = isDefault
-    ? isLight
-      ? "#8b5cf6"
-      : "#b794f6"
-    : isLight
-      ? hslHex(hsl.h, clamp(hsl.s, 18, 90), clamp(hsl.l - 8, 30, 46))
-      : hslHex(hsl.h, clamp(hsl.s, 20, 88), clamp(hsl.l + 15, 64, 78));
-
-  const sendDisabledLight = isDefault
-    ? "#ccb4fa"
-    : hslHex(hsl.h, clamp(hsl.s * 0.72, 10, 68), 83);
-
-  const bubbleRgb = hexToRgb(bubbleHex);
-  const bubbleHsl = rgbToHsl(bubbleRgb);
-  const accent3dTop = hslHex(
-    bubbleHsl.h,
-    clamp(bubbleHsl.s + 4, 12, 95),
-    clamp(bubbleHsl.l + 11, 44, 74)
-  );
-  const accent3dBottom = hslHex(
-    bubbleHsl.h,
-    clamp(bubbleHsl.s + 3, 12, 95),
-    clamp(bubbleHsl.l - 11, 20, 48)
-  );
-
-  // Subtle multi-stop harmonic gradient for Prism when user chose a custom accent
-  const prismStopA = hslHex(bubbleHsl.h - 18, clamp(bubbleHsl.s + 6, 20, 94), clamp(bubbleHsl.l + 4, 42, 62));
-  const prismStopB = bubbleHex;
-  const prismStopC = hslHex(bubbleHsl.h + 22, clamp(bubbleHsl.s + 6, 20, 94), clamp(bubbleHsl.l + 2, 42, 62));
-  const prismCustomGrad = `linear-gradient(135deg, ${prismStopA} 0%, ${prismStopB} 52%, ${prismStopC} 100%)`;
-
-  // Ensure text inside user bubbles / primary buttons always has strong contrast
-  const fgUserBubble = relativeLuminance(bubbleRgb) > 0.52 ? "#14161f" : "#ffffff";
-
-  const accentRgbObj = hexToRgb(accentMain);
-  const rgbTriplet = `${accentRgbObj.r}, ${accentRgbObj.g}, ${accentRgbObj.b}`;
-
   // When on Prism with default violet, keep Prism's signature tokens untouched
-  if (isPrism && isDefault) {
+  if (isPrism && palette.isDefault) {
     for (const key of MANAGED_ACCENT_VARS) {
       root.style.removeProperty(key);
     }
-    root.style.setProperty("--accent-rgb", "155, 92, 246");
-    root.style.setProperty("--accent-bubble", "#8c52eb");
-    root.style.setProperty("--accent-bubble-hover", "#955cf0");
-    root.style.setProperty("--accent-link", isLight ? "#8b5cf6" : "#c4b5fd");
-    root.style.setProperty("--accent-send-disabled", sendDisabledLight);
-    root.style.setProperty("--accent-3d-top", "#a974ff");
-    root.style.setProperty("--accent-3d-bottom", "#6e38cc");
+    root.style.setProperty("--accent-rgb", isLight ? "124, 58, 237" : "167, 139, 250");
+    root.style.setProperty("--accent-bubble", isLight ? "#7c3aed" : "#8c52eb");
+    root.style.setProperty("--accent-bubble-hover", isLight ? "#6d28d9" : "#955cf0");
+    root.style.setProperty("--accent-link", isLight ? "#7c3aed" : "#c4b5fd");
+    root.style.setProperty("--accent-send-disabled", palette.sendDisabledLight);
+    root.style.setProperty("--accent-3d-top", isLight ? "#9764f5" : "#a974ff");
+    root.style.setProperty("--accent-3d-bottom", isLight ? "#5f26cc" : "#6e38cc");
     return;
   }
 
-  root.style.setProperty("--accent-rgb", rgbTriplet);
-  root.style.setProperty("--accent", accentMain);
-  root.style.setProperty("--accent-hover", accentHover);
+  root.style.setProperty("--accent-rgb", palette.accentRgb);
+  root.style.setProperty("--accent", palette.accentMain);
+  root.style.setProperty("--accent-hover", palette.accentHover);
   root.style.setProperty(
     "--accent-soft",
-    `rgba(${rgbTriplet}, ${isLight ? "0.1" : "0.15"})`
+    `rgba(${palette.accentRgb}, ${isLight ? "0.1" : "0.15"})`
   );
   root.style.setProperty(
     "--accent-border",
-    `rgba(${rgbTriplet}, ${isLight ? "0.28" : "0.34"})`
+    `rgba(${palette.accentRgb}, ${isLight ? "0.28" : "0.34"})`
   );
-  root.style.setProperty("--accent-bubble", bubbleHex);
-  root.style.setProperty("--accent-bubble-hover", bubbleHoverHex);
-  root.style.setProperty("--bg-user-bubble", bubbleHex);
-  root.style.setProperty("--fg-user-bubble", fgUserBubble);
-  root.style.setProperty("--accent-link", accentLink);
-  root.style.setProperty("--accent-send-disabled", sendDisabledLight);
-  root.style.setProperty("--accent-3d-top", accent3dTop);
-  root.style.setProperty("--accent-3d-bottom", accent3dBottom);
-  root.style.setProperty("--accent-prism-grad", prismCustomGrad);
+  root.style.setProperty("--accent-bubble", palette.bubbleHex);
+  root.style.setProperty("--accent-bubble-hover", palette.bubbleHoverHex);
+  root.style.setProperty("--bg-user-bubble", palette.bubbleHex);
+  root.style.setProperty("--bg-user-bubble-border", palette.bubbleBorder);
+  root.style.setProperty("--shadow-user-bubble", palette.shadowUserBubble);
+  root.style.setProperty("--fg-user-bubble", palette.fgUserBubble);
+  root.style.setProperty("--accent-link", palette.accentLink);
+  root.style.setProperty("--accent-send-disabled", palette.sendDisabledLight);
+  root.style.setProperty("--accent-3d-top", palette.accent3dTop);
+  root.style.setProperty("--accent-3d-bottom", palette.accent3dBottom);
+  root.style.setProperty("--accent-prism-grad", palette.prismCustomGrad);
 
-  root.style.setProperty("--brand-mint", accentMain);
+  root.style.setProperty("--brand-mint", palette.accentMain);
   root.style.setProperty(
     "--brand-mint-dim",
-    `rgba(${rgbTriplet}, ${isLight ? "0.1" : "0.14"})`
+    `rgba(${palette.accentRgb}, ${isLight ? "0.1" : "0.14"})`
   );
   root.style.setProperty(
     "--brand-mint-border",
-    `rgba(${rgbTriplet}, ${isLight ? "0.26" : "0.32"})`
+    `rgba(${palette.accentRgb}, ${isLight ? "0.26" : "0.32"})`
   );
-  root.style.setProperty("--tone-active", accentMain);
+  root.style.setProperty("--tone-active", palette.accentMain);
   root.style.setProperty(
     "--tone-active-soft",
-    `rgba(${rgbTriplet}, ${isLight ? "0.1" : "0.15"})`
+    `rgba(${palette.accentRgb}, ${isLight ? "0.1" : "0.15"})`
   );
   root.style.setProperty(
     "--shadow-glow-mint",
-    `0 0 18px -4px rgba(${rgbTriplet}, ${isLight ? "0.24" : "0.3"})`
+    `0 0 18px -4px rgba(${palette.accentRgb}, ${isLight ? "0.24" : "0.3"})`
   );
   root.style.setProperty(
     "--shadow-glow-accent",
-    `0 0 0 3px rgba(${rgbTriplet}, ${isLight ? "0.18" : "0.24"})`
+    `0 0 0 3px rgba(${palette.accentRgb}, ${isLight ? "0.18" : "0.24"})`
   );
 }

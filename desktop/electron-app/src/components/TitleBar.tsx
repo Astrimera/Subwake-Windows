@@ -138,6 +138,7 @@ export function TitleBar({
   const [openPopover, setOpenPopover] = useState<PopoverKind>(null);
   const { shown: paintedPopover, closingProps } = useRoomDisclosure(openPopover);
   const popoverHostRef = useRef<HTMLDivElement>(null);
+  const colorInputActivatedAtRef = useRef<number>(0);
 
   useEffect(() => {
     onPopoverOpenChange?.(openPopover !== null);
@@ -146,7 +147,14 @@ export function TitleBar({
   useEffect(() => {
     if (!openPopover) return;
     const onPointerDown = (e: PointerEvent) => {
-      if (popoverHostRef.current && !popoverHostRef.current.contains(e.target as Node)) {
+      const target = e.target as HTMLElement | null;
+      if (popoverHostRef.current?.contains(target)) {
+        if (target?.closest?.('input[type="color"], label:has(input[type="color"])')) {
+          colorInputActivatedAtRef.current = Date.now();
+        }
+        return;
+      }
+      if (popoverHostRef.current && !popoverHostRef.current.contains(target)) {
         setOpenPopover(null);
       }
     };
@@ -155,7 +163,18 @@ export function TitleBar({
         setOpenPopover(null);
       }
     };
-    const onBlur = () => setOpenPopover(null);
+    const onBlur = () => {
+      const active = document.activeElement;
+      if (
+        (active instanceof HTMLInputElement &&
+          active.type === "color" &&
+          popoverHostRef.current?.contains(active)) ||
+        Date.now() - colorInputActivatedAtRef.current < 800
+      ) {
+        return;
+      }
+      setOpenPopover(null);
+    };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("blur", onBlur);

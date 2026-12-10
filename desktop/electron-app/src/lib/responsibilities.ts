@@ -1,7 +1,9 @@
 import { v1Call } from "./v1Client";
 import type {
   V1AcpWorker,
+  V1AcpWorkersResponse,
   V1AgentNotice,
+  V1CachedCliProbe,
   V1CliProbeResult,
   V1DetectedCliAgent,
   V1ImChannelSummary,
@@ -314,7 +316,7 @@ export const workApi = {
   wakeups: (limit = 120) =>
     v1Call<V1WakeupAudit>("GET", `/wakeups?limit=${encodeURIComponent(String(limit))}`),
   acpWorkers: () =>
-    v1Call<{ items: V1AcpWorker[]; detected: V1DetectedCliAgent[] }>("GET", "/acp-workers"),
+    v1Call<V1AcpWorkersResponse>("GET", "/acp-workers"),
   createAcpWorker: (input: {
     name: string;
     kind: string;
@@ -344,16 +346,29 @@ export const workApi = {
     v1Call<{ worker_id: string; probe: V1CliProbeResult }>(
       "POST",
       `/acp-workers/${encodeURIComponent(id)}/probe`,
-      {}
+      {},
+      { timeout: 25_000 }
+    ),
+  probeAllAcpWorkers: () =>
+    v1Call<{ ok: boolean; probes: Record<string, V1CachedCliProbe> }>(
+      "POST",
+      "/acp-workers/probe-all",
+      {},
+      { timeout: 45_000 }
+    ),
+  resetAcpSession: (taskId: string) =>
+    v1Call<{ ok: boolean; deleted: boolean; task_id: string }>(
+      "DELETE",
+      `/acp-workers/sessions/${encodeURIComponent(taskId)}`
     ),
   syncDetectedAcpWorkers: () =>
-    v1Call<{
-      ok: boolean;
-      added_count: number;
-      added: V1AcpWorker[];
-      items: V1AcpWorker[];
-      detected: V1DetectedCliAgent[];
-    }>("POST", "/acp-workers/sync-detected", {}),
+    v1Call<
+      V1AcpWorkersResponse & {
+        ok: boolean;
+        added_count: number;
+        added: V1AcpWorker[];
+      }
+    >("POST", "/acp-workers/sync-detected", {}),
   runAcpWorker: (
     id: string,
     input: {
@@ -361,6 +376,7 @@ export const workApi = {
       task_id?: string;
       prompt: string;
       timeout_seconds?: number;
+      idle_timeout_seconds?: number;
       resume_after_interruption?: boolean;
       read_only?: boolean;
       model_override?: string;

@@ -1,10 +1,10 @@
 use super::adapters::{
     CliRunParams, EffectiveProtocol, build_cli_command, build_cli_invocation, effective_protocol,
-    resolve_acp_command_and_args,
+    is_synthetic_session_id, resolve_acp_command_and_args, resolve_cli_timeouts,
 };
-use super::protocol::{prompt_output, rpc_call, rpc_call_streaming};
+use super::protocol::{prompt_output, rpc_call, rpc_call_streaming_tracked};
 use super::stream_parser::{StreamAccumulator, strip_ansi};
-use super::{AcpSessionRecord, AcpTurnOutcome, AcpWorker};
+use super::{AcpSessionRecord, AcpTurnOutcome, AcpWorker, CliActiveTurn};
 use crate::error::{Fault, Result};
 use crate::store::Store;
 use crate::types::{Run, nonempty, now};
@@ -17,12 +17,138 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const MAX_STDERR_CAPTURE: usize = 16 * 1024;
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_CLI_MAX_TOTAL_SECS: u64 = 3600;
+const HEARTBEAT_INTERVAL_SECS: u64 = 10;
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CliTurnOptions {
     pub read_only: bool,
     pub model_override: Option<String>,
     pub resume_after_interruption: bool,
+    pub idle_timeout: Option<Duration>,
+    pub max_total_timeout: Option<Duration>,
+}
+
+pub(super) fn emit_cli_status_event(
+    store: &Store,
+    run: Option<&Run>,
+    turn: &CliActiveTurn,
+    state: &str,
+    error: Option<&str>,
+) {
+    let ts = now();
+    let elapsed_secs = ((ts - turn.started_at).max(0) / 1000) as u64;
+    let idle_secs = ((ts - turn.last_activity_at).max(0) / 1000) as u64;
+    let payload = json!({
+        "task_id": turn.task_id,
+        "worker_id": turn.worker_id,
+        "worker_name": turn.worker_name,
+        "worker_kind": turn.worker_kind,
+        "protocol": turn.protocol,
+        "run_id": turn.run_id,
+        "chat_id": turn.chat_id,
+        "project_id": turn.project_id,
+        "external_session_id": turn.external_session_id,
+        "state": state,
+        "activity": turn.activity,
+        "started_at": turn.started_at,
+        "last_activity_at": turn.last_activity_at,
+        "elapsed_secs": elapsed_secs,
+        "idle_secs": idle_secs,
+        "idle_timeout_secs": turn.idle_timeout_secs,
+        "max_timeout_secs": turn.max_timeout_secs,
+        "step_count": turn.step_count,
+        "output_chars": turn.output_chars,
+        "recent_steps": turn.recent_steps,
+        "error": error,
+    });
+    if let Some(r) = run {
+        store.emit_ephemeral(r, "cli.status", payload);
+    } else {
+        store.emit_ephemeral_ids(
+            turn.chat_id.as_deref(),
+            turn.run_id.as_deref(),
+            "cli.status",
+            payload,
+        );
+    }
+}
+
+struct ActiveCliTurnGuard {
+    store: Store,
+    task_id: String,
+    finished: bool,
+}
+
+impl ActiveCliTurnGuard {
+    fn start(
+        store: &Store,
+        run: Option<&Run>,
+        worker: &AcpWorker,
+        protocol: &str,
+        task_id: &str,
+        project_id: &str,
+        existing_sid: Option<&str>,
+        idle_timeout: Duration,
+        max_timeout: Duration,
+    ) -> Self {
+        let ts = now();
+        let initial_activity = format!("正在启动 {}…", worker.name);
+        let turn = CliActiveTurn {
+            task_id: task_id.to_owned(),
+            worker_id: worker.id.clone(),
+            worker_name: worker.name.clone(),
+            worker_kind: worker.kind.clone(),
+            protocol: protocol.to_owned(),
+            run_id: run.map(|r| r.id.clone()),
+            chat_id: run.map(|r| r.chat_id.clone()),
+            project_id: (project_id != "__global__").then(|| project_id.to_owned()),
+            external_session_id: existing_sid.map(str::to_owned),
+            started_at: ts,
+            last_activity_at: ts,
+            idle_timeout_secs: idle_timeout.as_secs(),
+            max_timeout_secs: max_timeout.as_secs(),
+            activity: initial_activity.clone(),
+            step_count: 0,
+            output_chars: 0,
+            recent_steps: vec![initial_activity],
+        };
+        store.cli_runtime.start_turn(turn.clone());
+        emit_cli_status_event(store, run, &turn, "running", None);
+        Self {
+            store: store.clone(),
+            task_id: task_id.to_owned(),
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, run: Option<&Run>, state: &str, error: Option<&str>) {
+        self.finished = true;
+        if let Some(mut turn) = self.store.cli_runtime.finish_turn(&self.task_id) {
+            if let Some(err) = error {
+                turn.activity = err.chars().take(160).collect();
+            } else if state == "succeeded" {
+                turn.activity = "已完成".into();
+            }
+            emit_cli_status_event(&self.store, run, &turn, state, error);
+        }
+    }
+}
+
+impl Drop for ActiveCliTurnGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Some(mut turn) = self.store.cli_runtime.finish_turn(&self.task_id) {
+                turn.activity = "已中止".into();
+                emit_cli_status_event(&self.store, None, &turn, "cancelled", Some("已中止执行"));
+            }
+        }
+    }
+}
+
+enum NativeAttemptOutcome {
+    Success(AcpTurnOutcome),
+    StaleSessionNotFound(String),
 }
 
 impl Store {
@@ -48,6 +174,8 @@ impl Store {
                 read_only: false,
                 model_override: None,
                 resume_after_interruption,
+                idle_timeout: None,
+                max_total_timeout: None,
             },
             timeout,
         )
@@ -77,6 +205,8 @@ impl Store {
                 read_only: false,
                 model_override: None,
                 resume_after_interruption,
+                idle_timeout: None,
+                max_total_timeout: None,
             },
             timeout,
         )
@@ -101,19 +231,55 @@ impl Store {
             .await
             .try_lock_owned()
             .map_err(|_| Fault::conflict("an external CLI turn for this task is already running"))?;
-        let existing = self.acp_session(task_id).await?;
+        let mut existing = self.acp_session(task_id).await?;
         let worker = self.enabled_acp_worker(worker_id).await?;
         let prompt_hash = format!("{:x}", Sha256::digest(prompt.as_bytes()));
+        let proto = effective_protocol(&worker.kind, &worker.protocol);
+
         if let Some(session) = &existing {
-            verify_scope(session, &worker, project_id)?;
-            if let Some(pending) = &session.pending_prompt_hash {
-                if !opts.resume_after_interruption || pending == &prompt_hash {
-                    return Err(uncertain(task_id));
+            if task_id.starts_with("chat:") && session.worker_id != worker.id {
+                // User switched this direct chat to a different CLI worker: start a fresh
+                // external session for the new worker instead of rejecting with a scope conflict.
+                let _ = sqlx::query("DELETE FROM acp_sessions WHERE task_id=?")
+                    .bind(task_id)
+                    .execute(&self.pool)
+                    .await;
+                existing = None;
+            } else {
+                verify_scope(session, &worker, project_id)?;
+                if let Some(pending) = &session.pending_prompt_hash {
+                    // For strict ACP JSON-RPC sessions, guard against accidental double-replay unless
+                    // explicitly resumed. For native CLIs, clear stale interruption flags cleanly on
+                    // user/supervisor follow-up so a prior timeout or crash never permanently bricks the chat.
+                    let block_acp = proto == EffectiveProtocol::Acp
+                        && (!opts.resume_after_interruption || pending == &prompt_hash);
+                    if block_acp {
+                        return Err(uncertain(task_id));
+                    }
+                    let _ = sqlx::query(
+                        "UPDATE acp_sessions SET pending_prompt_hash=NULL, updated_at=? WHERE task_id=?",
+                    )
+                    .bind(now())
+                    .bind(task_id)
+                    .execute(&self.pool)
+                    .await;
                 }
             }
         }
 
-        match effective_protocol(&worker.kind, &worker.protocol) {
+        let extra_env = worker.parsed_env();
+        let default_idle = opts.idle_timeout.unwrap_or(timeout);
+        let default_max = opts.max_total_timeout.unwrap_or_else(|| {
+            if timeout >= Duration::from_secs(60) {
+                timeout.max(Duration::from_secs(DEFAULT_CLI_MAX_TOTAL_SECS))
+            } else {
+                timeout
+            }
+        });
+        let (idle_timeout, max_timeout) =
+            resolve_cli_timeouts(&extra_env, default_idle, default_max);
+
+        match proto {
             EffectiveProtocol::Acp => {
                 self.execute_acp_protocol_turn(
                     run,
@@ -124,7 +290,8 @@ impl Store {
                     task_id,
                     prompt,
                     &prompt_hash,
-                    timeout,
+                    idle_timeout,
+                    max_timeout,
                 )
                 .await
             }
@@ -139,7 +306,8 @@ impl Store {
                     prompt,
                     &prompt_hash,
                     &opts,
-                    timeout,
+                    idle_timeout,
+                    max_timeout,
                 )
                 .await
             }
@@ -157,7 +325,8 @@ impl Store {
         task_id: &str,
         prompt: &str,
         prompt_hash: &str,
-        timeout: Duration,
+        idle_timeout: Duration,
+        max_timeout: Duration,
     ) -> Result<AcpTurnOutcome> {
         let user_args = worker.parsed_args();
         let (program, args) = resolve_acp_command_and_args(&worker.kind, &worker.command, &user_args);
@@ -168,7 +337,26 @@ impl Store {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, tree) = crate::process::spawn(&mut cmd)?;
+
+        let turn_guard = ActiveCliTurnGuard::start(
+            self,
+            run,
+            worker,
+            "acp",
+            task_id,
+            project_id,
+            existing.map(|s| s.external_session_id.as_str()),
+            idle_timeout,
+            max_timeout,
+        );
+
+        let (mut child, tree) = match crate::process::spawn(&mut cmd) {
+            Ok(pair) => pair,
+            Err(err) => {
+                turn_guard.finish(run, "failed", Some(&err.message));
+                return Err(err);
+            }
+        };
         let mut stdin = child
             .stdin
             .take()
@@ -189,6 +377,12 @@ impl Store {
         let mut reader = BufReader::new(stdout);
         let mut prompt_dispatched = false;
         let exec = async {
+            if let Some(snap) = self
+                .cli_runtime
+                .update_turn(task_id, Some("正在握手 ACP 协议…"), None, 0)
+            {
+                emit_cli_status_event(self, run, &snap, "running", None);
+            }
             rpc_call(
                 None,
                 &mut stdin,
@@ -244,12 +438,22 @@ impl Store {
                     sid.to_owned()
                 }
             };
+            if let Some(snap) = self.cli_runtime.update_turn(
+                task_id,
+                Some("已建立 ACP 会话，等待代理执行…"),
+                Some(&session_id),
+                0,
+            ) {
+                emit_cli_status_event(self, run, &snap, "running", None);
+            }
             self.mark_acp_pending(task_id, worker, project_id, &session_id, prompt_hash)
                 .await?;
             prompt_dispatched = true;
-            let result = rpc_call_streaming(
+            let result = rpc_call_streaming_tracked(
                 Some(self),
                 run,
+                Some(task_id),
+                Some(idle_timeout),
                 &mut stdin,
                 &mut reader,
                 3,
@@ -268,9 +472,15 @@ impl Store {
                 protocol_used: "acp".into(),
             })
         };
-        let result = tokio::time::timeout(timeout, exec)
+        let result = tokio::time::timeout(max_timeout, exec)
             .await
-            .unwrap_or_else(|_| Err(Fault::upstream_transport("ACP worker timed out")));
+            .unwrap_or_else(|_| {
+                Err(Fault::upstream_transport(format!(
+                    "{} ACP worker timed out after {}s",
+                    worker.name,
+                    max_timeout.as_secs()
+                )))
+            });
         drop(tree);
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -282,12 +492,27 @@ impl Store {
                 if !diag.is_empty() && !fault.message.contains(&diag) {
                     fault.message = format!("{} (stderr: {})", fault.message, diag);
                 }
+                let state = if fault.message.contains("timed out") || fault.message.contains("idle timeout") {
+                    "timed_out"
+                } else {
+                    "failed"
+                };
+                turn_guard.finish(run, state, Some(&fault.message));
                 return Err(fault);
             }
-            Err(_) => return Err(uncertain(task_id)),
+            Err(fault) => {
+                let state = if fault.message.contains("timed out") || fault.message.contains("idle timeout") {
+                    "timed_out"
+                } else {
+                    "failed"
+                };
+                turn_guard.finish(run, state, Some(&fault.message));
+                return Err(uncertain(task_id));
+            }
         };
         self.finish_acp_session(task_id, &outcome.external_session_id, &outcome.output_text)
             .await?;
+        turn_guard.finish(run, "succeeded", None);
         Ok(outcome)
     }
 
@@ -303,8 +528,94 @@ impl Store {
         prompt: &str,
         prompt_hash: &str,
         opts: &CliTurnOptions,
-        timeout: Duration,
+        idle_timeout: Duration,
+        max_timeout: Duration,
     ) -> Result<AcpTurnOutcome> {
+        // Never resume from a synthetic fallback session ID (e.g. `antigravity-<task_id>` left by
+        // an older failed first turn). Treat such rows as unverified and start cleanly.
+        let resumable_sid = existing
+            .map(|s| s.external_session_id.as_str())
+            .filter(|sid| !is_synthetic_session_id(&worker.kind, task_id, sid));
+
+        match self
+            .run_native_cli_once(
+                run,
+                worker,
+                resumable_sid,
+                project_id,
+                root,
+                task_id,
+                prompt,
+                prompt_hash,
+                opts,
+                idle_timeout,
+                max_timeout,
+            )
+            .await?
+        {
+            NativeAttemptOutcome::Success(outcome) => Ok(outcome),
+            NativeAttemptOutcome::StaleSessionNotFound(detail) => {
+                tracing::warn!(
+                    worker = %worker.name,
+                    task_id = %task_id,
+                    error = %detail,
+                    "external CLI reported saved session not found; resetting session and retrying fresh"
+                );
+                let _ = sqlx::query("DELETE FROM acp_sessions WHERE task_id = ?")
+                    .bind(task_id)
+                    .execute(&self.pool)
+                    .await;
+                if let Some(r) = run {
+                    self.emit_ephemeral(
+                        r,
+                        "model.reasoning",
+                        json!({
+                            "step": r.steps + 1,
+                            "text": format!("\n• 旧 {} 外部会话已失效，正在自动开启新会话重试…\n", worker.name)
+                        }),
+                    );
+                }
+                match self
+                    .run_native_cli_once(
+                        run,
+                        worker,
+                        None,
+                        project_id,
+                        root,
+                        task_id,
+                        prompt,
+                        prompt_hash,
+                        opts,
+                        idle_timeout,
+                        max_timeout,
+                    )
+                    .await?
+                {
+                    NativeAttemptOutcome::Success(outcome) => Ok(outcome),
+                    NativeAttemptOutcome::StaleSessionNotFound(err) => Err(Fault::upstream(format!(
+                        "{} ({}) failed: {}",
+                        worker.name, worker.kind, err
+                    ))),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_native_cli_once(
+        &self,
+        run: Option<&Run>,
+        worker: &AcpWorker,
+        resumable_sid: Option<&str>,
+        project_id: &str,
+        root: &std::path::Path,
+        task_id: &str,
+        prompt: &str,
+        prompt_hash: &str,
+        opts: &CliTurnOptions,
+        idle_timeout: Duration,
+        max_timeout: Duration,
+    ) -> Result<NativeAttemptOutcome> {
         let full_access = self.global_permissions().await?.full_access;
         let user_args = worker.parsed_args();
         let model = opts
@@ -319,10 +630,22 @@ impl Store {
             cwd: root,
             task_id,
             prompt,
-            existing_session_id: existing.map(|s| s.external_session_id.as_str()),
+            existing_session_id: resumable_sid,
             read_only: opts.read_only,
             full_access,
         })?;
+
+        let turn_guard = ActiveCliTurnGuard::start(
+            self,
+            run,
+            worker,
+            "cli",
+            task_id,
+            project_id,
+            resumable_sid,
+            idle_timeout,
+            max_timeout,
+        );
 
         let extra_env = worker.parsed_env();
         let mut cmd = build_cli_command(&invocation.program, &extra_env);
@@ -336,14 +659,21 @@ impl Store {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let (mut child, tree) = crate::process::spawn(&mut cmd)?;
+        let (mut child, tree) = match crate::process::spawn(&mut cmd) {
+            Ok(pair) => pair,
+            Err(err) => {
+                turn_guard.finish(run, "failed", Some(&err.message));
+                return Err(err);
+            }
+        };
 
-        // Mark pending before piping prompt so crash-safe resumption tracks this turn cleanly.
+        // Track pending prompt (using real resumable_sid when present, fallback otherwise; cleaned up
+        // automatically if this turn fails/times out without discovering a verified session ID).
         self.mark_acp_pending(
             task_id,
             worker,
             project_id,
-            &invocation.fallback_session_id,
+            resumable_sid.unwrap_or(&invocation.fallback_session_id),
             prompt_hash,
         )
         .await?;
@@ -359,12 +689,22 @@ impl Store {
                     drop(tree);
                     let _ = child.kill().await;
                     let _ = child.wait().await;
-                    return Err(Fault::upstream_transport(format!(
-                        "{} CLI stdin write failed: {err}",
-                        worker.name
-                    )));
+                    let msg = format!("{} CLI stdin write failed: {err}", worker.name);
+                    self.cleanup_failed_native_session(task_id, worker, resumable_sid, None, None)
+                        .await;
+                    turn_guard.finish(run, "failed", Some(&msg));
+                    return Err(Fault::upstream_transport(msg));
                 }
             }
+        }
+
+        if let Some(snap) = self.cli_runtime.update_turn(
+            task_id,
+            Some(&format!("已启动 {}，等待首条输出…", worker.name)),
+            resumable_sid,
+            0,
+        ) {
+            emit_cli_status_event(self, run, &snap, "running", None);
         }
 
         let stdout = child
@@ -372,86 +712,239 @@ impl Store {
             .take()
             .ok_or_else(|| Fault::internal("missing CLI stdout"))?;
         let stderr = child.stderr.take();
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            if let Some(err_stream) = stderr {
-                let _ = err_stream.take(MAX_STDERR_CAPTURE as u64).read_to_end(&mut buf).await;
-            }
-            buf
-        });
 
-        let exec = async {
-            let mut reader = BufReader::new(stdout);
-            let mut acc = StreamAccumulator::new(invocation.output_mode);
-            let mut raw = Vec::new();
-            loop {
-                raw.clear();
-                let count = (&mut reader)
-                    .take((MAX_LINE_BYTES + 1) as u64)
-                    .read_until(b'\n', &mut raw)
-                    .await
-                    .map_err(|e| {
-                        Fault::upstream_transport(format!("{} CLI read failed: {e}", worker.name))
-                    })?;
-                if count == 0 {
-                    break;
+        let mut stdout_reader = BufReader::new(stdout);
+        let mut stderr_reader = stderr.map(BufReader::new);
+        let mut stdout_open = true;
+        let mut stderr_open = stderr_reader.is_some();
+
+        let mut stdout_buf = Vec::new();
+        let mut stderr_buf = Vec::new();
+        let mut stderr_captured = Vec::new();
+        let mut acc = StreamAccumulator::new(invocation.output_mode);
+        let mut last_mirrored_activity: Option<String> = None;
+
+        let started_instant = tokio::time::Instant::now();
+        let max_deadline = started_instant + max_timeout;
+        let idle_sleep = tokio::time::sleep(idle_timeout);
+        tokio::pin!(idle_sleep);
+        let max_sleep = tokio::time::sleep_until(max_deadline);
+        tokio::pin!(max_sleep);
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        heartbeat.tick().await; // consume immediate t=0 tick
+
+        enum LoopStop {
+            Eof,
+            ReadError(Fault),
+            IdleTimeout,
+            MaxTimeout,
+        }
+
+        let stop_reason = loop {
+            if !stdout_open && !stderr_open {
+                break LoopStop::Eof;
+            }
+            stdout_buf.clear();
+            stderr_buf.clear();
+
+            tokio::select! {
+                res = async {
+                    (&mut stdout_reader)
+                        .take((MAX_LINE_BYTES + 1) as u64)
+                        .read_until(b'\n', &mut stdout_buf)
+                        .await
+                }, if stdout_open => {
+                    match res {
+                        Ok(0) => {
+                            stdout_open = false;
+                        }
+                        Ok(_) => {
+                            // Any stdout line proves the CLI is actively working -> reset idle deadline!
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                            let line = String::from_utf8_lossy(&stdout_buf);
+                            let feed = acc.feed_line_rich(&line);
+
+                            // Immediately persist real external session ID once discovered
+                            if let Some(ref discovered_sid) = feed.session_id_discovered
+                                && !is_synthetic_session_id(&worker.kind, task_id, discovered_sid)
+                            {
+                                let _ = sqlx::query(
+                                    "UPDATE acp_sessions SET external_session_id=?, updated_at=? WHERE task_id=?",
+                                )
+                                .bind(discovered_sid)
+                                .bind(now())
+                                .bind(task_id)
+                                .execute(&self.pool)
+                                .await;
+                            }
+
+                            let added_chars = feed.text_delta.as_ref().map_or(0, String::len);
+                            let updated_snap = self.cli_runtime.update_turn(
+                                task_id,
+                                feed.activity.as_deref(),
+                                feed.session_id_discovered.as_deref(),
+                                added_chars,
+                            );
+
+                            if let Some(ref snap) = updated_snap {
+                                if feed.activity.is_some() || feed.session_id_discovered.is_some() {
+                                    emit_cli_status_event(self, run, snap, "running", None);
+                                }
+                            }
+
+                            if let Some(r) = run {
+                                if let Some(ref act) = feed.activity
+                                    && should_mirror_activity_to_reasoning(act)
+                                    && last_mirrored_activity.as_deref() != Some(act.as_str())
+                                {
+                                    last_mirrored_activity = Some(act.clone());
+                                    self.emit_ephemeral(
+                                        r,
+                                        "model.reasoning",
+                                        json!({
+                                            "step": r.steps + 1,
+                                            "text": format!("\n• [{}] {}\n", worker.name, act)
+                                        }),
+                                    );
+                                }
+                                if let Some(reason) = feed.reasoning_delta {
+                                    self.emit_ephemeral(
+                                        r,
+                                        "model.reasoning",
+                                        json!({"step": r.steps + 1, "text": reason}),
+                                    );
+                                }
+                                if let Some(delta) = feed.text_delta {
+                                    self.emit_ephemeral(
+                                        r,
+                                        "model.delta",
+                                        json!({"step": r.steps + 1, "text": delta}),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            break LoopStop::ReadError(Fault::upstream_transport(format!(
+                                "{} CLI read failed: {e}",
+                                worker.name
+                            )));
+                        }
+                    }
                 }
-                let line = String::from_utf8_lossy(&raw);
-                let (text_delta, reasoning_delta) = acc.feed_line(&line);
-                if let Some(r) = run {
-                    if let Some(delta) = text_delta {
-                        self.emit_ephemeral(
-                            r,
-                            "model.delta",
-                            json!({"step": r.steps + 1, "text": delta}),
-                        );
+                res = async {
+                    if let Some(reader) = stderr_reader.as_mut() {
+                        reader
+                            .take((MAX_STDERR_CAPTURE + 1) as u64)
+                            .read_until(b'\n', &mut stderr_buf)
+                            .await
+                    } else {
+                        Ok(0)
                     }
-                    if let Some(reason) = reasoning_delta {
-                        self.emit_ephemeral(
-                            r,
-                            "model.reasoning",
-                            json!({"step": r.steps + 1, "text": reason}),
-                        );
+                }, if stderr_open => {
+                    match res {
+                        Ok(0) | Err(_) => {
+                            stderr_open = false;
+                        }
+                        Ok(_) => {
+                            idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
+                            if stderr_captured.len() < MAX_STDERR_CAPTURE {
+                                let remaining = MAX_STDERR_CAPTURE - stderr_captured.len();
+                                let take = remaining.min(stderr_buf.len());
+                                stderr_captured.extend_from_slice(&stderr_buf[..take]);
+                            }
+                            let _ = self.cli_runtime.update_turn(task_id, None, None, 0);
+                        }
                     }
+                }
+                _ = heartbeat.tick() => {
+                    if let Some(snap) = self.cli_runtime.snapshot_turn(task_id) {
+                        emit_cli_status_event(self, run, &snap, "running", None);
+                    }
+                }
+                _ = &mut idle_sleep => {
+                    break LoopStop::IdleTimeout;
+                }
+                _ = &mut max_sleep => {
+                    break LoopStop::MaxTimeout;
                 }
             }
-            let status = child.wait().await.map_err(|e| {
-                Fault::upstream_transport(format!("{} CLI wait failed: {e}", worker.name))
-            })?;
-            Ok::<_, Fault>((acc, status))
         };
 
-        let timed = tokio::time::timeout(timeout, exec).await;
-        drop(tree);
-        let stderr_bytes = match timed {
-            Ok(Ok((acc, status))) => {
-                let stderr_bytes = stderr_task.await.unwrap_or_default();
-                let stderr_diag = format_stderr_snippet(&stderr_bytes);
-                let sid = acc
-                    .session_id
+        let discovered_real_sid = acc
+            .session_id
+            .clone()
+            .filter(|sid| !is_synthetic_session_id(&worker.kind, task_id, sid));
+
+        match stop_reason {
+            LoopStop::Eof => {
+                let status = match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+                    Ok(Ok(s)) => {
+                        drop(tree);
+                        s
+                    }
+                    Ok(Err(e)) => {
+                        drop(tree);
+                        let msg = format!("{} CLI wait failed: {e}", worker.name);
+                        self.cleanup_failed_native_session(
+                            task_id,
+                            worker,
+                            resumable_sid,
+                            discovered_real_sid.as_deref(),
+                            None,
+                        )
+                        .await;
+                        turn_guard.finish(run, "failed", Some(&msg));
+                        return Err(Fault::upstream_transport(msg));
+                    }
+                    Err(_) => {
+                        drop(tree);
+                        let _ = child.kill().await;
+                        child.wait().await.map_err(|e| {
+                            Fault::upstream_transport(format!("{} CLI wait failed: {e}", worker.name))
+                        })?
+                    }
+                };
+
+                let stderr_diag = format_stderr_snippet(&stderr_captured);
+                let sid = discovered_real_sid
                     .clone()
+                    .or_else(|| resumable_sid.map(str::to_owned))
                     .unwrap_or_else(|| invocation.fallback_session_id.clone());
                 let stream_err = acc.error_message.clone();
+                let had_streamed_text = !acc.streamed_text.trim().is_empty();
                 let output_text = acc.into_final_text();
 
                 if !status.success() {
                     let detail = stream_err
                         .filter(|s| !s.trim().is_empty())
                         .or_else(|| (!stderr_diag.is_empty()).then_some(stderr_diag))
-                        .or_else(|| (!output_text.trim().is_empty()).then(|| output_text.chars().take(600).collect()))
+                        .or_else(|| {
+                            (!output_text.trim().is_empty())
+                                .then(|| output_text.chars().take(600).collect())
+                        })
                         .unwrap_or_else(|| format!("exit status {status}"));
-                    // Clear pending hash on deterministic CLI exit error (e.g. missing login/API key)
-                    let _ = sqlx::query(
-                        "UPDATE acp_sessions SET pending_prompt_hash=NULL, updated_at=? WHERE task_id=?",
+
+                    // Auto-heal stale external session when resuming produced zero output
+                    if resumable_sid.is_some()
+                        && !had_streamed_text
+                        && is_session_not_found_error(&detail)
+                    {
+                        turn_guard.finish(run, "running", None);
+                        return Ok(NativeAttemptOutcome::StaleSessionNotFound(detail));
+                    }
+
+                    self.cleanup_failed_native_session(
+                        task_id,
+                        worker,
+                        resumable_sid,
+                        discovered_real_sid.as_deref(),
+                        None,
                     )
-                    .bind(now())
-                    .bind(task_id)
-                    .execute(&self.pool)
                     .await;
-                    return Err(Fault::upstream(format!(
-                        "{} ({}) failed: {}",
-                        worker.name, worker.kind, detail
-                    )));
+                    let msg = format!("{} ({}) failed: {}", worker.name, worker.kind, detail);
+                    turn_guard.finish(run, "failed", Some(&msg));
+                    return Err(Fault::upstream(msg));
                 }
 
                 let final_text = if output_text.trim().is_empty() && !stderr_diag.is_empty() {
@@ -461,42 +954,113 @@ impl Store {
                 };
 
                 self.finish_acp_session(task_id, &sid, &final_text).await?;
-                return Ok(AcpTurnOutcome {
+                turn_guard.finish(run, "succeeded", None);
+                Ok(NativeAttemptOutcome::Success(AcpTurnOutcome {
                     external_session_id: sid,
-                    resumed_existing_session: existing.is_some(),
+                    resumed_existing_session: resumable_sid.is_some(),
                     output_text: final_text,
                     protocol_used: "cli".into(),
-                });
+                }))
             }
-            Ok(Err(fault)) => {
+            LoopStop::ReadError(mut fault) => {
+                drop(tree);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                let stderr_bytes = stderr_task.await.unwrap_or_default();
-                let diag = format_stderr_snippet(&stderr_bytes);
-                let mut f = fault;
+                let diag = format_stderr_snippet(&stderr_captured);
                 if !diag.is_empty() {
-                    f.message = format!("{} (stderr: {})", f.message, diag);
+                    fault.message = format!("{} (stderr: {})", fault.message, diag);
                 }
-                return Err(f);
+                self.cleanup_failed_native_session(
+                    task_id,
+                    worker,
+                    resumable_sid,
+                    discovered_real_sid.as_deref(),
+                    None,
+                )
+                .await;
+                turn_guard.finish(run, "failed", Some(&fault.message));
+                Err(fault)
             }
-            Err(_) => {
+            LoopStop::IdleTimeout | LoopStop::MaxTimeout => {
+                drop(tree);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                stderr_task.await.unwrap_or_default()
+                let diag = format_stderr_snippet(&stderr_captured);
+                let elapsed_secs = started_instant.elapsed().as_secs();
+                let last_act = acc
+                    .last_activity
+                    .as_deref()
+                    .unwrap_or("等待 CLI 输出");
+                let partial = (!acc.streamed_text.trim().is_empty()).then(|| acc.streamed_text.clone());
+
+                let base = match stop_reason {
+                    LoopStop::IdleTimeout => format!(
+                        "{} CLI 连续 {}s 无任何输出已超时（总耗时 {}s，最后状态：{}）",
+                        worker.name,
+                        idle_timeout.as_secs(),
+                        elapsed_secs,
+                        last_act
+                    ),
+                    _ => format!(
+                        "{} CLI 总耗时达到上限 {}s（最后状态：{}）",
+                        worker.name,
+                        max_timeout.as_secs(),
+                        last_act
+                    ),
+                };
+                let msg = if diag.is_empty() {
+                    base
+                } else {
+                    format!("{base} (stderr: {diag})")
+                };
+
+                self.cleanup_failed_native_session(
+                    task_id,
+                    worker,
+                    resumable_sid,
+                    discovered_real_sid.as_deref(),
+                    partial.as_deref(),
+                )
+                .await;
+                turn_guard.finish(run, "timed_out", Some(&msg));
+                Err(Fault::upstream_transport(msg))
             }
-        };
-        let diag = format_stderr_snippet(&stderr_bytes);
-        let msg = if diag.is_empty() {
-            format!("{} CLI timed out after {}s", worker.name, timeout.as_secs())
-        } else {
-            format!(
-                "{} CLI timed out after {}s (stderr: {})",
-                worker.name,
-                timeout.as_secs(),
-                diag
+        }
+    }
+
+    async fn cleanup_failed_native_session(
+        &self,
+        task_id: &str,
+        worker: &AcpWorker,
+        resumable_sid: Option<&str>,
+        discovered_real_sid: Option<&str>,
+        partial_text: Option<&str>,
+    ) {
+        let valid_sid = discovered_real_sid
+            .or(resumable_sid)
+            .filter(|sid| !is_synthetic_session_id(&worker.kind, task_id, sid));
+        if let Some(sid) = valid_sid {
+            let preview: Option<String> =
+                partial_text.map(|t| t.chars().take(240).collect());
+            let _ = sqlx::query(
+                "UPDATE acp_sessions
+                 SET external_session_id=?, pending_prompt_hash=NULL,
+                     last_checkpoint=COALESCE(?, last_checkpoint), updated_at=?
+                 WHERE task_id=?",
             )
-        };
-        Err(Fault::upstream_transport(msg))
+            .bind(sid)
+            .bind(preview)
+            .bind(now())
+            .bind(task_id)
+            .execute(&self.pool)
+            .await;
+        } else {
+            // Never leave an unverified synthetic placeholder ID behind to poison the next turn!
+            let _ = sqlx::query("DELETE FROM acp_sessions WHERE task_id=?")
+                .bind(task_id)
+                .execute(&self.pool)
+                .await;
+        }
     }
 
     async fn finish_acp_session(
@@ -531,7 +1095,10 @@ impl Store {
         sqlx::query(
             "INSERT INTO acp_sessions (task_id, worker_id, project_id, external_session_id, pending_prompt_hash, updated_at)
              VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET
-             pending_prompt_hash=excluded.pending_prompt_hash, updated_at=excluded.updated_at",
+             worker_id=excluded.worker_id,
+             project_id=excluded.project_id,
+             pending_prompt_hash=excluded.pending_prompt_hash,
+             updated_at=excluded.updated_at",
         )
         .bind(task_id)
         .bind(&worker.id)
@@ -543,6 +1110,21 @@ impl Store {
         .await?;
         Ok(())
     }
+}
+
+fn should_mirror_activity_to_reasoning(activity: &str) -> bool {
+    !activity.starts_with("正在生成回复")
+        && !activity.starts_with("正在思考")
+        && !activity.starts_with("已完成执行")
+}
+
+fn is_session_not_found_error(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    (lower.contains("conversation") || lower.contains("session") || lower.contains("thread"))
+        && (lower.contains("not found")
+            || lower.contains("does not exist")
+            || lower.contains("no such")
+            || lower.contains("invalid"))
 }
 
 fn format_stderr_snippet(bytes: &[u8]) -> String {

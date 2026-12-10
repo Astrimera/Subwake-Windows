@@ -13,6 +13,8 @@ import type {
   NewChatTarget,
   SessionSummary,
   StatusTone,
+  V1AcpWorker,
+  V1CliStatusSnapshot,
 } from "../types/protocol";
 import { useI18n } from "../i18n";
 import {
@@ -79,6 +81,9 @@ export interface SidebarProps {
   onCancelSessionRun: (session: SessionSummary) => void;
   onOpenRename: (session: SessionSummary) => void;
   onOpenSummary: (session: SessionSummary) => void;
+  cliWorkers?: V1AcpWorker[];
+  liveCliTurns?: Record<string, V1CliStatusSnapshot>;
+  onOpenCliWorkers?: () => void;
 }
 
 const COLLAPSED_STORAGE_KEY = "subwake-sidebar-collapsed";
@@ -656,6 +661,9 @@ export function Sidebar({
   onCancelSessionRun,
   onOpenRename,
   onOpenSummary,
+  cliWorkers,
+  liveCliTurns,
+  onOpenCliWorkers,
 }: SidebarProps) {
   const { t } = useI18n();
   const [filterOpen, setFilterOpen] = useState(false);
@@ -774,9 +782,55 @@ export function Sidebar({
     [projectActivityById, sessionsById]
   );
 
+  const cliWorkersById = useMemo(
+    () => new Map((cliWorkers || []).map((w) => [w.id, w])),
+    [cliWorkers]
+  );
+
+  const isDedicatedCliSession = useCallback(
+    (s: SessionSummary) => {
+      if (!s.acp_worker_id || s.scope === "global") return false;
+      if (s.project_id && projectActivityById?.[s.project_id]?.managerSessionId === s.id) {
+        return false;
+      }
+      return true;
+    },
+    [projectActivityById]
+  );
+
+  const cliSessions = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    return filteredSessions
+      .filter((s) => {
+        if (!isDedicatedCliSession(s)) return false;
+        if (!q) return true;
+        const worker = s.acp_worker_id ? cliWorkersById.get(s.acp_worker_id) : undefined;
+        return [s.title, worker?.name || "", worker?.kind || "", s.cwd || ""]
+          .join(" ")
+          .toLowerCase()
+          .includes(q);
+      })
+      .sort((a, b) => b.updated - a.updated);
+  }, [cliWorkersById, filterQuery, filteredSessions, isDedicatedCliSession]);
+
+  const activeCliCount = useMemo(() => {
+    let count = 0;
+    if (liveCliTurns) {
+      for (const turn of Object.values(liveCliTurns)) {
+        if (turn.state === "running") count += 1;
+      }
+    }
+    return Math.max(count, cliSessions.filter((s) => s.running).length);
+  }, [cliSessions, liveCliTurns]);
+
+  const nonCliFilteredSessions = useMemo(
+    () => filteredSessions.filter((s) => !isDedicatedCliSession(s)),
+    [filteredSessions, isDedicatedCliSession]
+  );
+
   const groups = useMemo(() => {
     const grouped = groupSessions(
-      filteredSessions,
+      nonCliFilteredSessions,
       projects,
       looseRoots,
       filterQuery
@@ -797,7 +851,7 @@ export function Sidebar({
       }),
     };
   }, [
-    filteredSessions,
+    nonCliFilteredSessions,
     projects,
     looseRoots,
     filterQuery,
@@ -958,13 +1012,17 @@ export function Sidebar({
 
   const pinnedOpen = isFiltering || !collapsed["section:pinned"];
   const projectsOpen = isFiltering || !collapsed["section:projects"];
+  const cliOpen = isFiltering || !collapsed["section:cli"];
   const looseOpen = isFiltering || !collapsed["section:loose"];
 
+  const enabledCliCount = (cliWorkers || []).filter((w) => w.enabled).length;
+  const showCliSection = cliSessions.length > 0 || (enabledCliCount > 0 && !isFiltering);
   const showLooseSection =
     groups.loose.length > 0 || newTarget?.kind === "loose";
   const hasAnyFilteredResults =
     groups.pinned.length > 0 ||
     groups.projects.length > 0 ||
+    cliSessions.length > 0 ||
     groups.loose.length > 0;
 
   const customApiCount = connections?.models?.length ?? 0;
@@ -978,6 +1036,14 @@ export function Sidebar({
     const isMenuOpen = menuState?.sessionId === session.id;
     const statusInfo = getSessionStatusDisplay(session);
     const title = session.title || t("chat.defaultTitle");
+    const boundWorker = session.acp_worker_id ? cliWorkersById.get(session.acp_worker_id) : undefined;
+    const liveTurn = liveCliTurns
+      ? Object.values(liveCliTurns).find(
+          (turn) =>
+            turn.state === "running" &&
+            (turn.chat_id === session.id || turn.task_id === `chat:${session.id}`)
+        )
+      : undefined;
 
     return (
       <div
@@ -994,12 +1060,25 @@ export function Sidebar({
           type="button"
           className="cy-sb-row-btn"
           onClick={() => onSelectSession(session.id)}
-          title={title}
+          title={liveTurn ? `${title} — ${liveTurn.activity}` : title}
           aria-current={isActive ? "page" : undefined}
         >
           <div className="cy-sb-row-main">
-            <span className="cy-sb-row-title">{title}</span>
-            {statusInfo.visible && (
+            <span className="cy-sb-row-title-line">
+              {session.acp_worker_id ? (
+                <span className="cy-sb-cli-tag" title={boundWorker?.name || "外部 CLI"}>
+                  <IconTerminal size={10} />
+                  <span>{boundWorker?.kind || "cli"}</span>
+                </span>
+              ) : null}
+              <span className="cy-sb-row-title">{title}</span>
+            </span>
+            {liveTurn ? (
+              <span className="cy-sb-row-status" data-tone="done">
+                <span className="cy-status-dot cy-sb-row-dot is-breathing" data-tone="done" aria-hidden="true" />
+                <span className="cy-sb-row-status-text">{liveTurn.activity}</span>
+              </span>
+            ) : statusInfo.visible ? (
               <span className="cy-sb-row-status" data-tone={statusInfo.tone}>
                 <span
                   className={cn(
@@ -1013,7 +1092,7 @@ export function Sidebar({
                   {t(statusInfo.key)}
                 </span>
               </span>
-            )}
+            ) : null}
           </div>
           {session.unread_count > 0 && (
             <span
@@ -1231,7 +1310,11 @@ export function Sidebar({
               onClick={onOpenGlobal}
               aria-current={isGlobalActive ? "page" : undefined}
             >
-              <span className="cy-sb-global-icon" aria-hidden="true">
+              <span
+                className="cy-sb-global-icon"
+                data-accent="indigo"
+                aria-hidden="true"
+              >
                 <IconGlobe size={15} />
               </span>
               <span className="cy-sb-global-text">
@@ -1427,6 +1510,7 @@ export function Sidebar({
                               >
                                 <span
                                   className="cy-sb-project-card-icon"
+                                  data-accent="blue"
                                   aria-hidden="true"
                                 >
                                   {isProjectActive || isChildActive ? (
@@ -1699,6 +1783,82 @@ export function Sidebar({
             </section>
           )}
 
+          {/* Dedicated External CLI Chats & Tasks Section */}
+          {showCliSection && (
+            <section className="cy-sb-section">
+              <div className="cy-sb-section-header-row">
+                <button
+                  type="button"
+                  className="cy-sb-section-header"
+                  onClick={() => toggleCollapsed("section:cli")}
+                  aria-expanded={cliOpen}
+                >
+                  <IconChevronRight
+                    size={12}
+                    className={cn("cy-sb-chevron", cliOpen && "is-open")}
+                  />
+                  <IconTerminal size={11} className="cy-sb-section-icon" />
+                  <span className="cy-sb-section-title">外部 CLI</span>
+                  {activeCliCount > 0 ? (
+                    <span className="cy-sb-cli-running-badge" title={`${activeCliCount} 个 CLI 运行中`}>
+                      <span className="cy-status-dot is-breathing" data-tone="done" aria-hidden="true" />
+                      <span>{activeCliCount}</span>
+                    </span>
+                  ) : cliSessions.length > 0 ? (
+                    <span className="cy-sb-section-count cy-tabular">
+                      {cliSessions.length}
+                    </span>
+                  ) : null}
+                </button>
+                {onOpenCliWorkers ? (
+                  <button
+                    type="button"
+                    className="cy-sb-section-add"
+                    onClick={onOpenCliWorkers}
+                    title="打开外部 CLI 接入中心 / 发起新 CLI 任务"
+                    aria-label="发起新 CLI 任务"
+                  >
+                    <IconPlus size={12} />
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="cy-accordion-body" data-open={cliOpen}>
+                <div className="cy-accordion-inner">
+                  <div className="cy-sb-list">
+                    {cliSessions.length === 0 && onOpenCliWorkers ? (
+                      <button
+                        type="button"
+                        className="cy-sb-project-empty"
+                        onClick={onOpenCliWorkers}
+                      >
+                        发起外部 CLI 对话 / 任务…
+                      </button>
+                    ) : (
+                      (isFiltering || expandedLists["cli"]
+                        ? cliSessions
+                        : cliSessions.slice(0, LOOSE_CHAT_LIMIT)
+                      ).map((s) => renderSessionRow(s, false))
+                    )}
+                    {!isFiltering && cliSessions.length > LOOSE_CHAT_LIMIT && (
+                      <button
+                        type="button"
+                        className="cy-sb-show-more"
+                        onClick={() => toggleListLimit("cli")}
+                      >
+                        {expandedLists["cli"]
+                          ? t("sidebar.showLess")
+                          : t("sidebar.showMore", {
+                              count: cliSessions.length - LOOSE_CHAT_LIMIT,
+                            })}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+
           {/* Loose Chats Section (shown if non-empty or drafting loose chat) */}
           {showLooseSection && (
             <section className="cy-sb-section">
@@ -1755,7 +1915,11 @@ export function Sidebar({
             className="cy-sb-models-card"
             onClick={onOpenModels}
           >
-            <span className="cy-sb-models-icon" aria-hidden="true">
+            <span
+              className="cy-sb-models-icon"
+              data-accent="emerald"
+              aria-hidden="true"
+            >
               <IconCpu size={15} />
             </span>
             <span className="cy-sb-models-main">

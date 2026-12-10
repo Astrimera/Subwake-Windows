@@ -1,0 +1,125 @@
+export interface BatchModelProbeOutcome {
+  modelId: string;
+  ok: boolean;
+  error?: string;
+  durationMs: number;
+}
+
+export interface BatchModelProbeProgress {
+  total: number;
+  completed: number;
+  passed: number;
+  failed: number;
+  activeIds: string[];
+  cancelled: boolean;
+}
+
+export interface BatchModelProbeResult extends BatchModelProbeProgress {
+  outcomes: BatchModelProbeOutcome[];
+}
+
+export interface RunBatchModelProbeOptions {
+  modelIds: readonly string[];
+  probe: (modelId: string) => Promise<unknown>;
+  concurrency?: number;
+  signal?: AbortSignal;
+  onProgress?: (
+    progress: BatchModelProbeProgress,
+    latest?: BatchModelProbeOutcome
+  ) => void;
+}
+
+export function formatBatchProbeError(err: unknown): string {
+  if (err instanceof Error && err.message.trim()) return err.message.trim();
+  if (typeof err === "string" && err.trim()) return err.trim();
+  if (err && typeof err === "object" && "message" in err) {
+    const msg = String((err as { message?: unknown }).message ?? "").trim();
+    if (msg) return msg;
+  }
+  return "Connection test failed";
+}
+
+/**
+ * Probes multiple registered models with bounded concurrency so large catalogs
+ * finish quickly without overwhelming upstream provider rate limits.
+ * Emits incremental progress as each model starts and settles, and stops
+ * dispatching queued models cleanly when `signal` is aborted.
+ */
+export async function runBatchModelProbe(
+  options: RunBatchModelProbeOptions
+): Promise<BatchModelProbeResult> {
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of options.modelIds) {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    uniqueIds.push(id);
+  }
+
+  const total = uniqueIds.length;
+  const active = new Set<string>();
+  const outcomes: BatchModelProbeOutcome[] = [];
+  let completed = 0;
+  let passed = 0;
+  let failed = 0;
+
+  const snapshot = (): BatchModelProbeProgress => ({
+    total,
+    completed,
+    passed,
+    failed,
+    activeIds: Array.from(active),
+    cancelled: Boolean(options.signal?.aborted),
+  });
+
+  if (total === 0) {
+    return { ...snapshot(), outcomes };
+  }
+
+  const concurrency = Math.max(
+    1,
+    Math.min(6, Math.floor(options.concurrency ?? 3), total)
+  );
+
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (true) {
+      if (options.signal?.aborted) return;
+      const idx = cursor++;
+      if (idx >= total) return;
+      const modelId = uniqueIds[idx];
+      active.add(modelId);
+      options.onProgress?.(snapshot());
+
+      const startedAt = Date.now();
+      let outcome: BatchModelProbeOutcome;
+      try {
+        await options.probe(modelId);
+        outcome = {
+          modelId,
+          ok: true,
+          durationMs: Math.max(0, Date.now() - startedAt),
+        };
+        passed += 1;
+      } catch (err) {
+        outcome = {
+          modelId,
+          ok: false,
+          error: formatBatchProbeError(err),
+          durationMs: Math.max(0, Date.now() - startedAt),
+        };
+        failed += 1;
+      } finally {
+        active.delete(modelId);
+      }
+
+      completed += 1;
+      outcomes.push(outcome);
+      options.onProgress?.(snapshot(), outcome);
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return { ...snapshot(), outcomes };
+}

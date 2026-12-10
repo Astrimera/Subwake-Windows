@@ -12,6 +12,8 @@
 
 [data-theme="prism"] .cy-workspace-shell,
 [data-theme="prism-light"] .cy-workspace-shell,
+[data-theme="prism"] .cy-spatial-viewport,
+[data-theme="prism-light"] .cy-spatial-viewport,
 [data-theme="prism"] .cy-boot-screen,
 [data-theme="prism-light"] .cy-boot-screen {
   position: relative;
@@ -90,45 +92,94 @@
 [data-theme="prism"] .cy-eco-page,
 [data-theme="prism"] .cy-page-detail-col,
 [data-theme="prism"] .cy-mcp-detail,
+[data-theme="prism"] .cy-mcp-inspector-pane,
+[data-theme="prism"] .cy-quick-shell,
+[data-theme="prism"] .cy-codex-page,
+[data-theme="prism"] .cy-cx-body,
+[data-theme="prism"] .cy-cx-memory-body,
+[data-theme="prism"] .cy-codex-plan-body,
+[data-theme="prism"] .cy-monitor-body,
+[data-theme="prism"] .cy-browser-root.is-docked,
 [data-theme="prism-light"] .cy-page-stage,
 [data-theme="prism-light"] .cy-page,
 [data-theme="prism-light"] .cy-eco-page,
 [data-theme="prism-light"] .cy-page-detail-col,
-[data-theme="prism-light"] .cy-mcp-detail {
+[data-theme="prism-light"] .cy-mcp-detail,
+[data-theme="prism-light"] .cy-mcp-inspector-pane,
+[data-theme="prism-light"] .cy-quick-shell,
+[data-theme="prism-light"] .cy-codex-page,
+[data-theme="prism-light"] .cy-cx-body,
+[data-theme="prism-light"] .cy-cx-memory-body,
+[data-theme="prism-light"] .cy-codex-plan-body,
+[data-theme="prism-light"] .cy-monitor-body,
+[data-theme="prism-light"] .cy-browser-root.is-docked {
   background: transparent;
 }
 
 [data-theme="prism"] .cy-eco-header,
 [data-theme="prism"] .cy-page-header,
+[data-theme="prism"] .cy-mp-header,
+[data-theme="prism"] .cy-work-panel.is-page > .cy-work-header,
+[data-theme="prism"] .cy-codex-header,
 [data-theme="prism"] .cy-page-toolbar,
 [data-theme="prism"] .cy-page-tabs,
-[data-theme="prism"] .cy-mcp-detail-head {
-  background: rgba(16, 12, 38, 0.46);
-  backdrop-filter: blur(20px) saturate(1.2);
+[data-theme="prism"] .cy-mcp-detail-head,
+[data-theme="prism"] .cy-mcp-inspector-head,
+[data-theme="prism"] .cy-browser-tabstrip,
+[data-theme="prism"] .cy-browser-toolbar {
+  background: rgba(16, 12, 38, 0.5);
+  border-color: rgba(196, 181, 253, 0.14);
+  backdrop-filter: blur(20px) saturate(1.22);
 }
 
 [data-theme="prism-light"] .cy-eco-header,
 [data-theme="prism-light"] .cy-page-header,
+[data-theme="prism-light"] .cy-mp-header,
+[data-theme="prism-light"] .cy-work-panel.is-page > .cy-work-header,
+[data-theme="prism-light"] .cy-codex-header,
 [data-theme="prism-light"] .cy-page-toolbar,
 [data-theme="prism-light"] .cy-page-tabs,
-[data-theme="prism-light"] .cy-mcp-detail-head {
-  background: rgba(255, 255, 255, 0.46);
-  backdrop-filter: blur(20px) saturate(1.25);
+[data-theme="prism-light"] .cy-mcp-detail-head,
+[data-theme="prism-light"] .cy-mcp-inspector-head,
+[data-theme="prism-light"] .cy-browser-tabstrip,
+[data-theme="prism-light"] .cy-browser-toolbar {
+  background: rgba(255, 255, 255, 0.54);
+  border-color: rgba(124, 58, 237, 0.11);
+  backdrop-filter: blur(20px) saturate(1.26);
 }
 
 [data-theme="prism"] .cy-page-list-col,
-[data-theme="prism"] .cy-mcp-list-pane {
-  background: rgba(15, 11, 35, 0.48);
-  backdrop-filter: blur(20px) saturate(1.2);
+[data-theme="prism"] .cy-mcp-list-pane,
+[data-theme="prism"] .cy-quick-sb,
+[data-theme="prism"] .cy-codex-sidebar,
+[data-theme="prism"] .cy-codex-rail,
+[data-theme="prism"] .cy-settings-rail {
+  background: linear-gradient(
+    180deg,
+    rgba(22, 16, 48, 0.6) 0%,
+    rgba(14, 10, 34, 0.54) 100%
+  );
+  backdrop-filter: blur(42px) saturate(1.9);
+  -webkit-backdrop-filter: blur(42px) saturate(1.9);
 }
 
 [data-theme="prism-light"] .cy-page-list-col,
-[data-theme="prism-light"] .cy-mcp-list-pane {
-  background: rgba(255, 255, 255, 0.46);
-  backdrop-filter: blur(20px) saturate(1.25);
+[data-theme="prism-light"] .cy-mcp-list-pane,
+[data-theme="prism-light"] .cy-quick-sb,
+[data-theme="prism-light"] .cy-codex-sidebar,
+[data-theme="prism-light"] .cy-codex-rail,
+[data-theme="prism-light"] .cy-settings-rail {
+  background: linear-gradient(
+    180deg,
+    rgba(249, 247, 255, 0.58) 0%,
+    rgba(242, 238, 255, 0.5) 100%
+  );
+  backdrop-filter: blur(42px) saturate(1.95);
+  -webkit-backdrop-filter: blur(42px) saturate(1.95);
 }
 
-[data-theme="prism"] .cy-chat-workspace {
+[data-theme="prism"] .cy-chat-workspace,
+[data-theme="prism"] .cy-chat-workspace.cy-chat-bubbles {
   background: linear-gradient(
     180deg,
     rgba(9, 6, 24, 0.14) 0%,
@@ -137,7 +188,8 @@
   );
 }
 
-[data-theme="prism-light"] .cy-chat-workspace {
+[data-theme="prism-light"] .cy-chat-workspace,
+[data-theme="prism-light"] .cy-chat-workspace.cy-chat-bubbles {
   background: linear-gradient(
     180deg,
     rgba(252, 250, 255, 0.12) 0%,
@@ -146,7 +198,8 @@
   );
 }
 
-[data-theme="prism"] .cy-composer-dock {
+[data-theme="prism"] .cy-composer-dock,
+[data-theme="prism"] .cy-chat-bubbles .cy-composer-dock {
   background: linear-gradient(
     to top,
     rgba(10, 7, 25, 0.68) 44%,
@@ -155,7 +208,8 @@
   );
 }
 
-[data-theme="prism-light"] .cy-composer-dock {
+[data-theme="prism-light"] .cy-composer-dock,
+[data-theme="prism-light"] .cy-chat-bubbles .cy-composer-dock {
   background: linear-gradient(
     to top,
     rgba(249, 247, 255, 0.68) 44%,
@@ -165,22 +219,30 @@
 }
 
 [data-theme="prism"] .cy-sidebar,
-[data-theme="prism"] .cy-inspector,
-[data-theme="prism"] .cy-work-panel {
-  background: rgba(15, 11, 35, 0.56);
-  backdrop-filter: blur(22px) saturate(1.25);
+[data-theme="prism"] .cy-work-panel:not(.is-embedded) {
+  background: linear-gradient(
+    180deg,
+    rgba(22, 16, 48, 0.6) 0%,
+    rgba(14, 10, 34, 0.54) 100%
+  );
+  backdrop-filter: blur(42px) saturate(1.9);
+  -webkit-backdrop-filter: blur(42px) saturate(1.9);
 }
 
 [data-theme="prism"] .cy-plugin-detail {
   background: rgba(15, 11, 35, 0.92);
-  backdrop-filter: blur(24px) saturate(1.25);
+  backdrop-filter: blur(28px) saturate(1.65);
 }
 
 [data-theme="prism-light"] .cy-sidebar,
-[data-theme="prism-light"] .cy-inspector,
-[data-theme="prism-light"] .cy-work-panel {
-  background: rgba(255, 255, 255, 0.52);
-  backdrop-filter: blur(22px) saturate(1.28);
+[data-theme="prism-light"] .cy-work-panel:not(.is-embedded) {
+  background: linear-gradient(
+    180deg,
+    rgba(249, 247, 255, 0.58) 0%,
+    rgba(242, 238, 255, 0.5) 100%
+  );
+  backdrop-filter: blur(42px) saturate(1.95);
+  -webkit-backdrop-filter: blur(42px) saturate(1.95);
 }
 
 [data-theme="prism-light"] .cy-plugin-detail {
@@ -188,14 +250,19 @@
   backdrop-filter: blur(24px) saturate(1.28);
 }
 
+[data-theme="prism"] .cy-plugin-detail-body,
+[data-theme="prism-light"] .cy-plugin-detail-body {
+  background: transparent;
+}
+
 [data-theme="prism"] .cy-work-header,
 [data-theme="prism"] .cy-plugin-detail-head {
-  background: rgba(18, 13, 42, 0.92);
+  background: rgba(18, 13, 42, 0.88);
 }
 
 [data-theme="prism-light"] .cy-work-header,
 [data-theme="prism-light"] .cy-plugin-detail-head {
-  background: rgba(255, 255, 255, 0.96);
+  background: rgba(255, 255, 255, 0.92);
 }
 
 [data-theme="prism"] .cy-titlebar {
@@ -209,25 +276,39 @@
 }
 
 [data-theme="prism"] .cy-tb-popover {
-  background: rgba(19, 14, 44, 0.94);
-  backdrop-filter: blur(24px) saturate(1.25);
+  background: linear-gradient(
+    180deg,
+    rgba(26, 19, 56, 0.84) 0%,
+    rgba(15, 11, 36, 0.8) 100%
+  );
+  backdrop-filter: blur(42px) saturate(1.9);
+  -webkit-backdrop-filter: blur(42px) saturate(1.9);
 }
 
 [data-theme="prism-light"] .cy-tb-popover {
-  background: rgba(255, 255, 255, 0.95);
-  backdrop-filter: blur(24px) saturate(1.25);
+  background: linear-gradient(
+    180deg,
+    rgba(252, 250, 255, 0.86) 0%,
+    rgba(245, 241, 255, 0.8) 100%
+  );
+  backdrop-filter: blur(42px) saturate(1.95);
+  -webkit-backdrop-filter: blur(42px) saturate(1.95);
 }
 
 /* Pure Dynamic Light mode: slightly crisper frosted glass so ambient glow halos stay subtle */
 [data-prism-effect="glow"][data-theme="prism"] .cy-sidebar,
-[data-prism-effect="glow"][data-theme="prism"] .cy-inspector,
-[data-prism-effect="glow"][data-theme="prism"] .cy-work-panel {
+[data-prism-effect="glow"][data-theme="prism"] .cy-work-panel:not(.is-embedded),
+[data-prism-effect="glow"][data-theme="prism"] .cy-quick-sb,
+[data-prism-effect="glow"][data-theme="prism"] .cy-codex-sidebar,
+[data-prism-effect="glow"][data-theme="prism"] .cy-settings-rail {
   background: rgba(13, 10, 30, 0.72);
 }
 
 [data-prism-effect="glow"][data-theme="prism-light"] .cy-sidebar,
-[data-prism-effect="glow"][data-theme="prism-light"] .cy-inspector,
-[data-prism-effect="glow"][data-theme="prism-light"] .cy-work-panel {
+[data-prism-effect="glow"][data-theme="prism-light"] .cy-work-panel:not(.is-embedded),
+[data-prism-effect="glow"][data-theme="prism-light"] .cy-quick-sb,
+[data-prism-effect="glow"][data-theme="prism-light"] .cy-codex-sidebar,
+[data-prism-effect="glow"][data-theme="prism-light"] .cy-settings-rail {
   background: rgba(255, 255, 255, 0.7);
 }
 
@@ -269,7 +350,7 @@
       rgba(var(--prism-c0-rgb, 34, 184, 154), 0.16) 100%
     );
   background-size: 100% 100%, 240% 100%;
-  animation: cy-prism-flow var(--prism-flow-dur, 120s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
@@ -325,81 +406,90 @@
   animation-duration: var(--prism-flow-dur-fast, 24s);
 }
 
-/* Flowing User Bubbles, Primary CTA & Ready Send Button (angle shifts with pointer) */
+/* Flowing User Bubbles, Primary CTA & Ready Send Button (adapts to active Prism palette + pointer tilt) */
 [data-theme="prism"] .cy-chat-bubbles .cy-msg-user-bubble,
 [data-theme="prism-light"] .cy-chat-bubbles .cy-msg-user-bubble,
 [data-theme="prism"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble,
 [data-theme="prism-light"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble {
   background: linear-gradient(
     var(--prism-tilt-angle, 132deg),
-    #3f78ff 0%,
-    #7f56ff 34%,
-    #b64cf7 66%,
-    #ec4899 100%
+    var(--prism-accent-1, #2a6fd4) 0%,
+    var(--prism-accent-2, #6d47d9) 52%,
+    var(--prism-accent-3, #c43f8e) 100%
   );
+  color: #ffffff;
   background-size: 215% 215%;
   animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
-[data-theme="prism"] .cy-btn-primary,
-[data-theme="prism-light"] .cy-btn-primary {
+[data-accent-custom="1"][data-theme="prism"] .cy-chat-bubbles .cy-msg-user-bubble,
+[data-accent-custom="1"][data-theme="prism-light"] .cy-chat-bubbles .cy-msg-user-bubble,
+[data-accent-custom="1"][data-theme="prism"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble,
+[data-accent-custom="1"][data-theme="prism-light"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble {
+  background: var(--accent-prism-grad);
+  color: var(--fg-user-bubble);
+  background-size: 215% 215%;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+[data-theme="prism"] .cy-btn-primary:not(:disabled),
+[data-theme="prism-light"] .cy-btn-primary:not(:disabled),
+[data-theme="prism"] .cy-btn-mint:not(:disabled),
+[data-theme="prism-light"] .cy-btn-mint:not(:disabled) {
   background: linear-gradient(
     var(--prism-tilt-angle, 132deg),
-    #38bdf8 0%,
-    #6366f1 34%,
-    #9333ea 68%,
-    #ec4899 100%
+    var(--prism-accent-1, #2a6fd4) 0%,
+    var(--prism-accent-2, #6d47d9) 52%,
+    var(--prism-accent-3, #c43f8e) 100%
   );
+  color: #ffffff;
+  background-size: 220% 220%;
+  animation: cy-prism-flow var(--prism-flow-dur, 34s) ease-in-out infinite;
+  animation-play-state: var(--prism-flow-play, running);
+}
+
+[data-accent-custom="1"][data-theme="prism"] .cy-btn-primary:not(:disabled),
+[data-accent-custom="1"][data-theme="prism-light"] .cy-btn-primary:not(:disabled),
+[data-accent-custom="1"][data-theme="prism"] .cy-btn-mint:not(:disabled),
+[data-accent-custom="1"][data-theme="prism-light"] .cy-btn-mint:not(:disabled) {
+  background: var(--accent-prism-grad);
+  color: var(--fg-user-bubble);
   background-size: 220% 220%;
   animation: cy-prism-flow var(--prism-flow-dur, 34s) ease-in-out infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
 [data-theme="prism"] .cy-composer-send.is-ready,
-[data-theme="prism-light"] .cy-composer-send.is-ready {
+[data-theme="prism-light"] .cy-composer-send.is-ready,
+[data-theme="prism"] .cy-composer-send.cy-composer-dot-send.is-ready,
+[data-theme="prism-light"] .cy-composer-send.cy-composer-dot-send.is-ready {
   background: linear-gradient(
     var(--prism-tilt-angle, 132deg),
-    #2be8be 0%,
-    #38bdf8 30%,
-    #8b5cf6 66%,
-    #ec4899 100%
+    var(--prism-accent-0, #1c8f78) 0%,
+    var(--prism-accent-1, #2a6fd4) 36%,
+    var(--prism-accent-2, #6d47d9) 70%,
+    var(--prism-accent-3, #c43f8e) 100%
   );
+  color: #ffffff;
   background-size: 220% 220%;
   animation: cy-prism-flow var(--prism-flow-dur-fast, 26s) ease-in-out infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
-/* Flowing Vertical Active Bars & Unread Badges */
-[data-theme="prism"] .cy-navrail-btn.is-active .cy-navrail-active-bar,
-[data-theme="prism-light"] .cy-navrail-btn.is-active .cy-navrail-active-bar,
-[data-theme="prism"] .cy-sb-global-card.is-active::before,
-[data-theme="prism-light"] .cy-sb-global-card.is-active::before,
-[data-theme="prism"] .cy-sb-row.is-active::before,
-[data-theme="prism-light"] .cy-sb-row.is-active::before,
-[data-theme="prism"] .cy-sb-project-card.is-active::before,
-[data-theme="prism-light"] .cy-sb-project-card.is-active::before,
-[data-theme="prism"] .cy-sb-project-card.is-child-active::before,
-[data-theme="prism-light"] .cy-sb-project-card.is-child-active::before {
-  background: linear-gradient(
-    180deg,
-    var(--prism-c0, #22b89a) 0%,
-    var(--prism-c1, #2f8cd6) 34%,
-    var(--prism-c2, #7454d6) 68%,
-    var(--prism-c3, #cc5d9b) 100%
-  );
-  background-size: 100% 240%;
-  animation: cy-prism-vertical-flow var(--prism-flow-dur-fast, 24s) ease-in-out infinite;
-  animation-play-state: var(--prism-flow-play, running);
-}
-
-[data-theme="prism"] .cy-sb-unread,
-[data-theme="prism-light"] .cy-sb-unread {
-  background: linear-gradient(135deg, #38bdf8 0%, #7c3aed 50%, #ec4899 100%);
-  background-size: 200% 200%;
+[data-accent-custom="1"][data-theme="prism"] .cy-composer-send.is-ready,
+[data-accent-custom="1"][data-theme="prism-light"] .cy-composer-send.is-ready,
+[data-accent-custom="1"][data-theme="prism"] .cy-composer-send.cy-composer-dot-send.is-ready,
+[data-accent-custom="1"][data-theme="prism-light"] .cy-composer-send.cy-composer-dot-send.is-ready {
+  background: var(--accent-prism-grad);
+  color: var(--fg-user-bubble);
+  background-size: 220% 220%;
   animation: cy-prism-flow var(--prism-flow-dur-fast, 26s) ease-in-out infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
+
+/* Apple Liquid Glass & System Red Unread Badges preserve clean hierarchy without vertical stripe bars */
 
 /* ============================================================================
    4. Mouse-Interactive Specular Glass Reflection on Cards, Bubbles & Composer
@@ -417,6 +507,14 @@
 [data-theme="prism-light"] .cy-work-editor,
 [data-theme="prism"] .cy-cu-session-card,
 [data-theme="prism-light"] .cy-cu-session-card,
+[data-theme="prism"] .cy-mp-kpi-card,
+[data-theme="prism-light"] .cy-mp-kpi-card,
+[data-theme="prism"] .cy-mp-thread-row,
+[data-theme="prism-light"] .cy-mp-thread-row,
+[data-theme="prism"] .cy-mp-panel,
+[data-theme="prism-light"] .cy-mp-panel,
+[data-theme="prism"] .cy-card,
+[data-theme="prism-light"] .cy-card,
 [data-theme="prism"] .cy-boot-card,
 [data-theme="prism-light"] .cy-boot-card {
   position: relative;
@@ -435,6 +533,10 @@
 [data-theme="prism"] .cy-work-card::after,
 [data-theme="prism"] .cy-work-editor::after,
 [data-theme="prism"] .cy-chat-work-proposal::after,
+[data-theme="prism"] .cy-mp-kpi-card::after,
+[data-theme="prism"] .cy-mp-thread-row::after,
+[data-theme="prism"] .cy-mp-panel::after,
+[data-theme="prism"] .cy-card::after,
 [data-theme="prism"] .cy-theme-card::after,
 [data-theme="prism"] .cy-boot-card::after {
   content: "";
@@ -466,6 +568,10 @@
 [data-theme="prism-light"] .cy-work-card::after,
 [data-theme="prism-light"] .cy-work-editor::after,
 [data-theme="prism-light"] .cy-chat-work-proposal::after,
+[data-theme="prism-light"] .cy-mp-kpi-card::after,
+[data-theme="prism-light"] .cy-mp-thread-row::after,
+[data-theme="prism-light"] .cy-mp-panel::after,
+[data-theme="prism-light"] .cy-card::after,
 [data-theme="prism-light"] .cy-theme-card::after,
 [data-theme="prism-light"] .cy-boot-card::after {
   content: "";

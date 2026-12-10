@@ -75,6 +75,21 @@ pub(super) async fn rpc_call_streaming(
     method: &str,
     params: Value,
 ) -> Result<Value> {
+    rpc_call_streaming_tracked(store, run, None, None, writer, reader, req_id, method, params).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn rpc_call_streaming_tracked(
+    store: Option<&crate::store::Store>,
+    run: Option<&crate::types::Run>,
+    task_id: Option<&str>,
+    idle_timeout: Option<std::time::Duration>,
+    writer: &mut (impl AsyncWrite + Unpin),
+    reader: &mut (impl AsyncBufRead + Unpin),
+    req_id: u64,
+    method: &str,
+    params: Value,
+) -> Result<Value> {
     write_frame(
         writer,
         json!({"jsonrpc":"2.0","id":req_id,"method":method,"params":params}),
@@ -86,11 +101,24 @@ pub(super) async fn rpc_call_streaming(
     let mut raw = Vec::new();
     loop {
         raw.clear();
-        let count = (&mut *reader)
-            .take((MAX_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut raw)
-            .await
-            .map_err(|e| Fault::upstream_transport(format!("ACP read failed on {method}: {e}")))?;
+        let mut limited = (&mut *reader).take((MAX_LINE_BYTES + 1) as u64);
+        let read_fut = limited.read_until(b'\n', &mut raw);
+        let count = match idle_timeout {
+            Some(idle) => tokio::time::timeout(idle, read_fut)
+                .await
+                .map_err(|_| {
+                    Fault::upstream_transport(format!(
+                        "ACP worker idle timeout after {}s on {method}",
+                        idle.as_secs()
+                    ))
+                })?
+                .map_err(|e| {
+                    Fault::upstream_transport(format!("ACP read failed on {method}: {e}"))
+                })?,
+            None => read_fut.await.map_err(|e| {
+                Fault::upstream_transport(format!("ACP read failed on {method}: {e}"))
+            })?,
+        };
         if count == 0 {
             return Err(Fault::upstream_transport(format!(
                 "ACP worker exited before replying to {method}"
@@ -131,7 +159,8 @@ pub(super) async fn rpc_call_streaming(
                     // before sending the new prompt, and return only this turn's text.
                     if method == "session/prompt" {
                         let update = &frame["params"]["update"];
-                        if update["sessionUpdate"] == "agent_message_chunk"
+                        let update_kind = update["sessionUpdate"].as_str().unwrap_or("");
+                        if update_kind == "agent_message_chunk"
                             && update["content"]["type"] == "text"
                             && let Some(chunk) = update["content"]["text"].as_str()
                         {
@@ -141,24 +170,83 @@ pub(super) async fn rpc_call_streaming(
                                 ));
                             }
                             text.push_str(chunk);
-                            if let (Some(st), Some(r)) = (store, run) {
-                                st.emit_ephemeral(
-                                    r,
-                                    "model.delta",
-                                    json!({"step": r.steps + 1, "text": chunk}),
-                                );
+                            if let Some(st) = store {
+                                if let Some(tid) = task_id {
+                                    if let Some(snap) = st.cli_runtime.update_turn(
+                                        tid,
+                                        Some("正在生成回复…"),
+                                        session,
+                                        chunk.len(),
+                                    ) {
+                                        super::lifecycle::emit_cli_status_event(
+                                            st, run, &snap, "running", None,
+                                        );
+                                    }
+                                }
+                                if let Some(r) = run {
+                                    st.emit_ephemeral(
+                                        r,
+                                        "model.delta",
+                                        json!({"step": r.steps + 1, "text": chunk}),
+                                    );
+                                }
                             }
-                        } else if update["sessionUpdate"] == "agent_thought_chunk"
+                        } else if update_kind == "agent_thought_chunk"
                             && update["content"]["type"] == "text"
                             && let Some(chunk) = update["content"]["text"].as_str()
                             && !chunk.is_empty()
                         {
-                            if let (Some(st), Some(r)) = (store, run) {
-                                st.emit_ephemeral(
-                                    r,
-                                    "model.reasoning",
-                                    json!({"step": r.steps + 1, "text": chunk}),
-                                );
+                            if let Some(st) = store {
+                                if let Some(tid) = task_id {
+                                    if let Some(snap) = st.cli_runtime.update_turn(
+                                        tid,
+                                        Some("正在深度思考…"),
+                                        session,
+                                        0,
+                                    ) {
+                                        super::lifecycle::emit_cli_status_event(
+                                            st, run, &snap, "running", None,
+                                        );
+                                    }
+                                }
+                                if let Some(r) = run {
+                                    st.emit_ephemeral(
+                                        r,
+                                        "model.reasoning",
+                                        json!({"step": r.steps + 1, "text": chunk}),
+                                    );
+                                }
+                            }
+                        } else if matches!(update_kind, "tool_call" | "tool_call_update") {
+                            let title = update["title"]
+                                .as_str()
+                                .or_else(|| update["name"].as_str())
+                                .unwrap_or("tool");
+                            let status = update["status"].as_str().unwrap_or("");
+                            let act = if status == "completed" {
+                                format!("完成工具: {title}")
+                            } else if status == "failed" {
+                                format!("工具失败: {title}")
+                            } else {
+                                format!("调用工具: {title}")
+                            };
+                            if let Some(st) = store {
+                                if let Some(tid) = task_id {
+                                    if let Some(snap) =
+                                        st.cli_runtime.update_turn(tid, Some(&act), session, 0)
+                                    {
+                                        super::lifecycle::emit_cli_status_event(
+                                            st, run, &snap, "running", None,
+                                        );
+                                    }
+                                }
+                                if let Some(r) = run {
+                                    st.emit_ephemeral(
+                                        r,
+                                        "model.reasoning",
+                                        json!({"step": r.steps + 1, "text": format!("\n• {act}\n")}),
+                                    );
+                                }
                             }
                         }
                     }

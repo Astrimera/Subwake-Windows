@@ -397,6 +397,13 @@ impl Service {
             // Present on every step, so the instruction prefix stays cache-stable.
             instructions.push_str(REPLY_FIRST_TURN);
         }
+        // Place anti-defensive style & high-trust delegation discipline at the very
+        // end of `instructions` (highest recency weight, static for 100% cache hit).
+        if matches!(tier, Tier::Coordinator | Tier::Manager) {
+            instructions.push_str(crate::agents::ANTI_DEFENSIVE_SUPERVISOR);
+        } else {
+            instructions.push_str(crate::agents::ANTI_DEFENSIVE_DIRECT);
+        }
         let definitions = serde_json::to_vec(tools_for_model)?.len();
         let bpt = super::context::calibration::bytes_per_token(&chat.id, &selected.model.id);
         let window = super::context::calibration::tokens_to_bytes(
@@ -1014,7 +1021,9 @@ impl Service {
                 crate::acp::CliTurnOptions {
                     read_only,
                     model_override: None,
-                    resume_after_interruption: run.steps > 0,
+                    resume_after_interruption: true,
+                    idle_timeout: Some(std::time::Duration::from_secs(600)),
+                    max_total_timeout: Some(std::time::Duration::from_secs(3600)),
                 },
                 std::time::Duration::from_secs(600),
             )
@@ -1332,7 +1341,7 @@ impl Service {
     }
 }
 
-const REPLY_FIRST_TURN: &str = "\n<reply_first_turn>\nWhen the latest input is a new human user message (rather than a tool result, run record, or `<reference_context_update>` block), reply briefly and naturally to the user first in their language (1-2 sentences acknowledging their message and stating your immediate next action) in that opening response—either alongside your first tool call or before starting multi-step work. Do not emit an empty text response and silently jump straight into tools. Keep that opening acknowledgement neutral and factual: do NOT issue premature refusals, policy disclaimers, or unverified assumptions about restrictions before reasoning and inspecting the actual situation. When continuing from tool results, do not repeat the opening acknowledgement or narrate routine tool calls—invoke tools directly unless you have a substantive update or final answer.\n</reply_first_turn>";
+const REPLY_FIRST_TURN: &str = "\n<reply_first_turn>\nWhen the latest input is a new human user message (rather than a tool result, run record, or `<reference_context_update>` block), reply briefly and naturally to the user first in their language (1-2 relaxed, direct sentences acknowledging what they want and stating your immediate next action) in that opening response—either alongside your first tool call or before starting multi-step work. Do not emit an empty text response and silently jump straight into tools. Keep your tone natural and non-defensive: do NOT issue premature refusals, policy disclaimers, CYA caveats, or unverified assumptions about restrictions before inspecting the actual situation. When continuing from tool results, do not repeat the opening acknowledgement or narrate routine tool calls—invoke tools directly unless you have a substantive update or final answer.\n</reply_first_turn>";
 
 /// Short hash of the cacheable request prefix, for diagnosing cache misses.
 fn prefix_fingerprint(instructions: &str, tools: &[provider::Definition]) -> String {

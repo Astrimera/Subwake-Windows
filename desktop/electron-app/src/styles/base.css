@@ -93,27 +93,27 @@ button:disabled {
 }
 
 .cy-btn-primary {
-  background: var(--accent);
-  border-color: transparent;
+  background: var(--bg-user-bubble);
+  border-color: var(--bg-user-bubble-border, transparent);
   color: var(--fg-user-bubble);
   box-shadow: none;
 }
 .cy-btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
-  border-color: transparent;
+  background: var(--accent-bubble-hover);
+  border-color: var(--bg-user-bubble-border, transparent);
   transform: translateY(-1px);
   box-shadow: var(--shadow-glow-mint);
 }
 
-[data-theme="prism"] .cy-btn-primary,
-[data-theme="prism-light"] .cy-btn-primary {
+[data-theme="prism"] .cy-btn-primary:not(:disabled),
+[data-theme="prism-light"] .cy-btn-primary:not(:disabled) {
   background: linear-gradient(135deg, #4f72ff 0%, #8b5cf6 54%, #ec4899 100%);
   border-color: rgba(244, 180, 255, 0.28);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26),
     0 6px 18px -6px rgba(139, 92, 246, 0.45);
 }
-[data-accent-custom="1"][data-theme="prism"] .cy-btn-primary,
-[data-accent-custom="1"][data-theme="prism-light"] .cy-btn-primary {
+[data-accent-custom="1"][data-theme="prism"] .cy-btn-primary:not(:disabled),
+[data-accent-custom="1"][data-theme="prism-light"] .cy-btn-primary:not(:disabled) {
   background: var(--accent-prism-grad);
   color: var(--fg-user-bubble);
   border-color: rgba(var(--accent-rgb), 0.34);
@@ -131,7 +131,8 @@ button:disabled {
   color: #c084fc;
 }
 
-[data-theme="light"] .cy-prism-accent-icon {
+[data-theme="light"] .cy-prism-accent-icon,
+[data-theme="prism-light"] .cy-prism-accent-icon {
   color: #8b5cf6;
 }
 

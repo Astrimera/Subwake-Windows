@@ -133,6 +133,7 @@ impl Store {
         let chat = if new.mode == ChatMode::Workspace
             && new.project_id.is_some()
             && new.settings.permission_ceiling.is_none()
+            && new.settings.acp_worker_id.is_none()
         {
             super::projects::project_manager(&mut tx, new, None).await?
         } else {

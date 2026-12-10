@@ -128,6 +128,8 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/im-channels\/[^/]+\/test$/, methods: new Set(["POST"]) },
   { pattern: /^\/acp-workers$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/acp-workers\/sync-detected$/, methods: new Set(["POST"]) },
+  { pattern: /^\/acp-workers\/probe-all$/, methods: new Set(["POST"]) },
+  { pattern: /^\/acp-workers\/sessions\/[^/]+$/, methods: new Set(["DELETE"]) },
   { pattern: /^\/acp-workers\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
   { pattern: /^\/acp-workers\/[^/]+\/(?:run|probe)$/, methods: new Set(["POST"]) },
   { pattern: /^\/work-memories$/, methods: new Set(["GET", "POST"]) },

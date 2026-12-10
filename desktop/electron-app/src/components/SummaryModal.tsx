@@ -16,6 +16,7 @@ import {
 export interface SummaryModalProps {
   session: SessionSummary | null;
   chatId?: string | null;
+  variant?: "modal" | "embedded";
   summaryRefreshNonce?: number;
   requesting: boolean;
   error: string;
@@ -31,12 +32,14 @@ function errorMessage(error: unknown): string {
 export function SummaryModal({
   session,
   chatId = null,
+  variant = "modal",
   summaryRefreshNonce = 0,
   requesting,
   error,
   onRetry,
   onClose,
 }: SummaryModalProps) {
+  const isEmbedded = variant === "embedded";
   const { t } = useI18n();
   const titleId = useId();
   const [copied, setCopied] = useState(false);
@@ -97,7 +100,7 @@ export function SummaryModal({
   }, [activeChatId, hasV1Bridge, summaryRefreshNonce, loadV1Summary]);
 
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen || isEmbedded) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -106,7 +109,7 @@ export function SummaryModal({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, isEmbedded, onClose]);
 
   useEffect(() => {
     if (!copied) return;
@@ -177,6 +180,135 @@ export function SummaryModal({
     }
   };
 
+  const summaryBody = (
+    <>
+      {(summaryModel || isUpdating) && (
+        <div className="cy-summary-meta-row">
+          {summaryModel && (
+            <span className="cy-pill cy-summary-model-pill" data-tone="done">
+              <IconSparkles size={11} />
+              <span>{t("sidebar.summaryModel", { model: summaryModel })}</span>
+            </span>
+          )}
+          {isUpdating && (
+            <span className="cy-summary-updating-badge" role="status">
+              <span className="cy-waiting-dots" aria-hidden="true">
+                <span />
+                <span />
+                <span />
+              </span>
+              <span>{t("sidebar.summaryUpdating")}</span>
+            </span>
+          )}
+        </div>
+      )}
+
+      {hasProgress && (
+        <div className="cy-summary-progress-strip">
+          <div className="cy-summary-progress-head">
+            <span className="cy-summary-progress-label cy-tabular">
+              {t("v1.summaryProgress", {
+                through: throughSeq,
+                target: targetSeq,
+              })}
+            </span>
+            {targetSeq > 0 && (
+              <span className="cy-summary-progress-pct cy-mono cy-tabular">
+                {`${progressPct}%`}
+              </span>
+            )}
+          </div>
+          <div className="cy-summary-progress-track" aria-hidden="true">
+            <div
+              className="cy-summary-progress-fill"
+              data-partial={isPartial ? "true" : "false"}
+              style={{ width: `${progressPct}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {displayError && !isUpdating && (
+        <div className="cy-alert" role="alert">
+          <div className="cy-summary-alert-text">
+            <IconAlert size={15} className="cy-summary-alert-icon" />
+            <span>{displayError}</span>
+          </div>
+          <button
+            type="button"
+            className="cy-btn cy-btn-sm cy-btn-danger"
+            onClick={() => void handleRefresh()}
+          >
+            <IconRefresh size={12} />
+            <span>{t("app.retry")}</span>
+          </button>
+        </div>
+      )}
+
+      {isUpdating && !summaryText && (
+        <div className="cy-summary-skeleton" aria-hidden="true">
+          <div className="cy-skeleton cy-summary-skel-line" style={{ width: "92%" }} />
+          <div className="cy-skeleton cy-summary-skel-line" style={{ width: "84%" }} />
+          <div className="cy-skeleton cy-summary-skel-line" style={{ width: "68%" }} />
+          <div className="cy-skeleton cy-summary-skel-line cy-summary-skel-gap" style={{ width: "88%" }} />
+          <div className="cy-skeleton cy-summary-skel-line" style={{ width: "54%" }} />
+        </div>
+      )}
+
+      {summaryText && (
+        <div className="cy-summary-content-card">
+          <div className="cy-summary-text">{summaryText}</div>
+        </div>
+      )}
+
+      {!isUpdating && !summaryText && !displayError && (
+        <div className="cy-summary-empty">
+          <span className="cy-summary-empty-icon" aria-hidden="true">
+            <IconSummary size={20} />
+          </span>
+          <p className="cy-summary-empty-text">{t("sidebar.summaryEmpty")}</p>
+        </div>
+      )}
+    </>
+  );
+
+  if (isEmbedded) {
+    return (
+      <div className="cy-summary-embedded">
+        <div className="cy-summary-embedded-actions">
+          <button
+            type="button"
+            className="cy-btn cy-btn-sm"
+            disabled={isUpdating}
+            onClick={() => void handleRefresh()}
+          >
+            <IconRefresh size={12.5} className={isUpdating ? "cy-spin" : undefined} />
+            <span>
+              {isPartial
+                ? t("v1.summaryContinue")
+                : displayError
+                  ? t("app.retry")
+                  : t("agentsPage.refresh")}
+            </span>
+          </button>
+          {summaryText && (
+            <button
+              type="button"
+              className="cy-btn cy-btn-ghost cy-btn-sm"
+              onClick={() => void handleCopy()}
+            >
+              {copied ? <IconCheck size={12.5} /> : <IconCopy size={12.5} />}
+              <span>{copied ? t("app.copied") : t("app.copy")}</span>
+            </button>
+          )}
+        </div>
+        <div className="cy-summary-body cy-summary-embedded-body">
+          {summaryBody}
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div
       className="cy-modal-backdrop"
@@ -216,93 +348,7 @@ export function SummaryModal({
         </div>
 
         <div className="cy-modal-body cy-summary-body">
-          {(summaryModel || isUpdating) && (
-            <div className="cy-summary-meta-row">
-              {summaryModel && (
-                <span className="cy-pill cy-summary-model-pill" data-tone="done">
-                  <IconSparkles size={11} />
-                  <span>{t("sidebar.summaryModel", { model: summaryModel })}</span>
-                </span>
-              )}
-              {isUpdating && (
-                <span className="cy-summary-updating-badge" role="status">
-                  <span className="cy-waiting-dots" aria-hidden="true">
-                    <span />
-                    <span />
-                    <span />
-                  </span>
-                  <span>{t("sidebar.summaryUpdating")}</span>
-                </span>
-              )}
-            </div>
-          )}
-
-          {hasProgress && (
-            <div className="cy-summary-progress-strip">
-              <div className="cy-summary-progress-head">
-                <span className="cy-summary-progress-label cy-tabular">
-                  {t("v1.summaryProgress", {
-                    through: throughSeq,
-                    target: targetSeq,
-                  })}
-                </span>
-                {targetSeq > 0 && (
-                  <span className="cy-summary-progress-pct cy-mono cy-tabular">
-                    {`${progressPct}%`}
-                  </span>
-                )}
-              </div>
-              <div className="cy-summary-progress-track" aria-hidden="true">
-                <div
-                  className="cy-summary-progress-fill"
-                  data-partial={isPartial ? "true" : "false"}
-                  style={{ width: `${progressPct}%` }}
-                />
-              </div>
-            </div>
-          )}
-
-          {displayError && !isUpdating && (
-            <div className="cy-alert" role="alert">
-              <div className="cy-summary-alert-text">
-                <IconAlert size={15} className="cy-summary-alert-icon" />
-                <span>{displayError}</span>
-              </div>
-              <button
-                type="button"
-                className="cy-btn cy-btn-sm cy-btn-danger"
-                onClick={() => void handleRefresh()}
-              >
-                <IconRefresh size={12} />
-                <span>{t("app.retry")}</span>
-              </button>
-            </div>
-          )}
-
-          {isUpdating && !summaryText && (
-            <div className="cy-summary-skeleton" aria-hidden="true">
-              <div className="cy-skeleton cy-summary-skel-line" style={{ width: "92%" }} />
-              <div className="cy-skeleton cy-summary-skel-line" style={{ width: "84%" }} />
-              <div className="cy-skeleton cy-summary-skel-line" style={{ width: "68%" }} />
-              <div className="cy-skeleton cy-summary-skel-line cy-summary-skel-gap" style={{ width: "88%" }} />
-              <div className="cy-skeleton cy-summary-skel-line" style={{ width: "54%" }} />
-            </div>
-          )}
-
-          {summaryText && (
-            <div className="cy-summary-content-card">
-              <div className="cy-summary-text">{summaryText}</div>
-            </div>
-          )}
-
-          {!isUpdating && !summaryText && !displayError && (
-            <div className="cy-summary-empty">
-              <span className="cy-summary-empty-icon" aria-hidden="true">
-                <IconSummary size={20} />
-              </span>
-              <p className="cy-summary-empty-text">{t("sidebar.summaryEmpty")}</p>
-            </div>
-          )}
+          {summaryBody}
         </div>
 
         <div className="cy-modal-footer cy-summary-footer">

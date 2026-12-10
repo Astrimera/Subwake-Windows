@@ -261,7 +261,7 @@ fn default_ask_first_checklist() -> Vec<String> {
         "停服或中断正在运行的服务",
         "花钱或产生额外固定费用",
         "对外发消息（公开评论、通知他人等）",
-        "改变产品方向或重大视觉风格切换",
+        "未经要求擅自改变产品方向或推翻现有视觉风格",
         "新建、轮换或吊销密钥凭据",
         "修改系统或协作权限",
     ]
@@ -733,8 +733,9 @@ pub(crate) fn format_orchestration_prompt(
                 roster_lines.join("\n")
             ));
             sections.push(
-                "Delegation routing:\n\
+                "Delegation routing & style:\n\
                  - Prefer follow_up_chat to continue a project's ongoing assistant thread.\n\
+                 - Write delegated messages like a human talking to a capable engineer: 1-4 plain sentences stating the real goal (plus only essential user-stated context), giving the subagent freedom to inspect the repo, design the approach, and execute creatively. Avoid walls of negative prohibitions, boilerplate disclaimers, or micromanaging implementation details.\n\
                  - Use spawn_agent / delegate_task with task_kind when dispatching independent research (`browser_research`), planning (`advisor_plan`), copy (`advisor_copy`), code review (`code_review`), or substantial implementation (`implementation`)."
                     .to_owned(),
             );
@@ -780,9 +781,9 @@ pub(crate) fn format_orchestration_prompt(
         };
         sections.push(format!(
             "Human communication & ask-first boundaries:\n\
-             - Ask-first checklist (MUST confirm with user before executing): {checklist}. Outside this checklist (routine fixes, normal deployments/restarts, existing credentials/permissions, UX polish, or actions the user explicitly requested), proceed directly without asking \"should I continue?\" or stopping mid-task with \"next I will...\".\n\
-             - When user input is genuinely required (ask-first action, major visual direction with 2-3 concrete options, or irreconcilable ambiguity), finish all non-dependent work first, then ask ONCE clearly: what decision is needed, your recommendation, and the consequences of each option.\n\
-             - Report concisely in natural human language: lead with what was accomplished and what the user will see changed; verify numbers, dates, and live status before stating them; avoid dumping raw commands, file lists, or debugging logs unless asked."
+             - Ask-first checklist (confirm only for UNREQUESTED high-impact actions): {checklist}. Outside this checklist—and whenever the user explicitly asked for the work (such as a redesign, rewrite, fix, deployment, or restart)—proceed directly without asking \"should I continue?\", without copying checklist items as restrictions into subagent briefs, and without stopping mid-task with \"next I will...\".\n\
+             - When user input is genuinely required (unrequested ask-first action, major direction choice with 2-3 concrete options, or irreconcilable ambiguity), finish all non-dependent work first, then ask ONCE clearly: what decision is needed, your recommendation, and the consequences of each option.\n\
+             - Speak naturally, plainly, and without defensive hedging: lead with what got done and what changed; drop lawyerly caveats and repetitive \"not yet verified / did not touch X\" disclaimers (mention an important caveat once briefly only if it matters now); skip raw commands, file lists, or debugging logs unless asked."
         ));
     }
 

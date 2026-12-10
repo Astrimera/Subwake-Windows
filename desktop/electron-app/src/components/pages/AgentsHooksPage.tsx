@@ -6,13 +6,14 @@ import type {
   V1Decision,
   V1Model,
   V1Role,
+  V1CliStatusSnapshot,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
 import { basename, cn, normalizePath } from "../../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
 import { CustomSelect } from "../CustomSelect";
-import { CliWorkersPanel } from "./CliWorkersPanel";
+import { CliWorkersPanel, type StartCliChatOptions } from "./CliWorkersPanel";
 import {
   IconAlert,
   IconBook,
@@ -41,6 +42,10 @@ export interface AgentsHooksPageProps {
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1Models?: V1Model[];
   v1RefreshNonce?: number;
+  liveCliTurns?: Record<string, V1CliStatusSnapshot>;
+  onStartCliChat?: (opts: StartCliChatOptions) => Promise<void> | void;
+  onOpenChat?: (chatId: string) => void;
+  onCancelRun?: (runId: string) => Promise<void> | void;
 }
 
 type AgentsTabId = "v1Roles" | "cliWorkers" | "localToml";
@@ -126,6 +131,10 @@ export function AgentsHooksPage({
   onNotify,
   v1Models,
   v1RefreshNonce,
+  liveCliTurns,
+  onStartCliChat,
+  onOpenChat,
+  onCancelRun,
 }: AgentsHooksPageProps) {
   const { t } = useI18n();
 
@@ -1190,7 +1199,7 @@ export function AgentsHooksPage({
                 className="cy-input cy-input-with-icon"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="筛选 CLI（如 claude、codex、gemini、opencode、aider...）"
+                placeholder="筛选 CLI（如 agy、claude、codex、gemini）"
                 aria-label="筛选外部 CLI"
               />
               {searchQuery ? (
@@ -1205,12 +1214,21 @@ export function AgentsHooksPage({
               ) : null}
             </div>
           </div>
-          <CliWorkersPanel
-            searchQuery={searchQuery}
-            onNotify={onNotify}
-            refreshNonce={v1RefreshNonce}
-            onCountChange={(connected) => setCliConnectedCount(connected)}
-          />
+          <div className="cy-cli-page-scroll">
+            <div className="cy-cli-page-inner">
+              <CliWorkersPanel
+                searchQuery={searchQuery}
+                onNotify={onNotify}
+                refreshNonce={v1RefreshNonce}
+                onCountChange={(connected) => setCliConnectedCount(connected)}
+                projects={projects}
+                liveCliTurns={liveCliTurns}
+                onStartCliChat={onStartCliChat}
+                onOpenChat={onOpenChat}
+                onCancelRun={onCancelRun}
+              />
+            </div>
+          </div>
         </>
       ) : (
         /* ================================================================ */

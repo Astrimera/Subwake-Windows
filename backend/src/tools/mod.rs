@@ -513,6 +513,6 @@ async fn list_cli_workers_output(store: &Store) -> Result<Value> {
         "ok": true,
         "workers": workers,
         "detected_available": available,
-        "usage": "Pass `cli` (e.g. 'claude', 'codex', 'gemini', 'opencode', 'kilo', 'qwen', 'cline', 'copilot', 'amp', 'auggie', 'droid', 'pi', 'iflow', 'crush', 'aider', 'vibe', 'kimi', 'goose', 'cursor', 'kiro') or `acp_worker_id` to spawn_agent / delegate_task / follow_up_chat."
+        "usage": "Pass `cli` (e.g. 'claude', 'codex', 'gemini', 'antigravity'/'agy', 'opencode', 'kilo', 'qwen', 'cline', 'copilot', 'amp', 'auggie', 'droid', 'pi', 'iflow', 'crush', 'aider', 'vibe', 'kimi', 'goose', 'cursor', 'kiro') or `acp_worker_id` to spawn_agent / delegate_task / follow_up_chat."
     }))
 }

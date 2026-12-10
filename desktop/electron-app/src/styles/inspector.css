@@ -1,64 +1,134 @@
 /* Right Workspace Inspector, Task DAG, Agent Groups, Event Timeline & Global Monitor Modal */
 
 /* ============================================================================
-   Right Workspace Inspector Shell
+   Right Inspector — Apple Liquid Glass Inset-Grouped Popover
    ============================================================================ */
 
 .cy-inspector {
-  position: relative;
-  flex-shrink: 0;
-  height: 100%;
-  width: var(--inspector-w);
-  background: var(--bg-sidebar);
-  border-left: 1px solid var(--border-hairline);
+  position: absolute;
+  top: 52px;
+  right: 16px;
+  z-index: 24;
+  display: flex;
+  flex-direction: column;
+  width: min(292px, calc(100% - 32px));
+  height: auto;
+  max-height: calc(100% - 68px);
+  border-radius: 22px;
+  border: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(28, 31, 42, 0.74) 0%,
+    rgba(19, 22, 30, 0.68) 100%
+  );
+  backdrop-filter: blur(42px) saturate(1.85);
+  -webkit-backdrop-filter: blur(42px) saturate(1.85);
+  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.15),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.04),
+    0 26px 64px -14px rgba(0, 0, 0, 0.64),
+    0 6px 18px -4px rgba(0, 0, 0, 0.36);
   overflow: hidden;
-  transition: width var(--dur-slow) var(--ease-out-expo),
-    opacity var(--dur-base) var(--ease-smooth),
-    border-color var(--dur-base) var(--ease-smooth);
-  will-change: width;
+  transform-origin: top right;
+  transition: opacity 200ms var(--ease-out-expo),
+    transform 280ms cubic-bezier(0.22, 1.06, 0.36, 1),
+    width 260ms var(--ease-out-expo),
+    visibility 200ms linear;
 }
 
-[data-theme="prism"] .cy-inspector,
+.cy-inspector:not([data-mode="collapsed"]) {
+  will-change: transform, opacity;
+}
+
+.cy-inspector:not([data-view="menu"]) {
+  width: min(388px, calc(100% - 32px));
+  height: calc(100% - 68px);
+}
+
+[data-theme="light"] .cy-inspector {
+  background: linear-gradient(
+    180deg,
+    rgba(239, 242, 248, 0.78) 0%,
+    rgba(233, 237, 245, 0.7) 100%
+  );
+  backdrop-filter: blur(42px) saturate(1.9);
+  -webkit-backdrop-filter: blur(42px) saturate(1.9);
+  box-shadow: 0 0 0 0.5px rgba(15, 23, 42, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.94),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.42),
+    0 22px 54px -14px rgba(15, 23, 42, 0.17),
+    0 4px 12px -2px rgba(15, 23, 42, 0.06);
+}
+
+[data-theme="prism"] .cy-inspector {
+  background: linear-gradient(
+    180deg,
+    rgba(26, 19, 56, 0.66) 0%,
+    rgba(15, 11, 36, 0.58) 100%
+  );
+  backdrop-filter: blur(44px) saturate(1.95);
+  -webkit-backdrop-filter: blur(44px) saturate(1.95);
+  box-shadow: 0 0 0 0.5px rgba(196, 181, 253, 0.24),
+    inset 0 1px 0 rgba(255, 255, 255, 0.16),
+    inset 0 0 0 1px rgba(196, 181, 253, 0.07),
+    0 26px 66px -14px rgba(6, 3, 24, 0.72),
+    0 6px 20px -4px rgba(96, 66, 196, 0.28);
+}
+
 [data-theme="prism-light"] .cy-inspector {
-  backdrop-filter: blur(22px);
+  background: linear-gradient(
+    180deg,
+    rgba(250, 248, 255, 0.62) 0%,
+    rgba(243, 239, 255, 0.54) 100%
+  );
+  backdrop-filter: blur(44px) saturate(2);
+  -webkit-backdrop-filter: blur(44px) saturate(2);
+  box-shadow: 0 0 0 0.5px rgba(124, 58, 237, 0.14),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.46),
+    0 22px 54px -14px rgba(88, 62, 168, 0.16),
+    0 4px 14px -3px rgba(15, 23, 42, 0.06);
 }
 
 .cy-inspector[data-mode="collapsed"] {
-  width: 0;
   opacity: 0;
-  border-left-color: transparent;
+  transform: translateY(-6px) scale(0.965);
+  visibility: hidden;
   pointer-events: none;
 }
 
 .cy-inspector[data-mode="normal"] {
-  width: var(--inspector-w);
   opacity: 1;
+  transform: translateY(0) scale(1);
+  visibility: visible;
+  pointer-events: auto;
 }
 
 .cy-inspector[data-mode="expanded"] {
-  width: min(56vw, 840px);
+  width: min(64vw, 820px);
+  height: calc(100% - 68px);
   opacity: 1;
-}
-
-body.cy-is-resizing .cy-inspector {
-  transition: none;
+  transform: translateY(0) scale(1);
+  visibility: visible;
+  pointer-events: auto;
 }
 
 .cy-inspector-inner {
   display: flex;
   flex-direction: column;
   width: 100%;
-  min-width: var(--inspector-w);
+  min-width: 0;
   height: 100%;
+  max-height: inherit;
 }
 
 .cy-inspector-header {
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  padding: 12px 12px 12px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-sidebar);
+  gap: 8px;
+  padding: 10px 10px 0;
+  border-bottom: 0;
+  background: transparent;
   flex-shrink: 0;
 }
 
@@ -92,7 +162,13 @@ body.cy-is-resizing .cy-inspector {
 .cy-inspector-actions {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 4px;
+}
+
+.cy-inspector-actions .cy-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
 }
 
 /* Workspace Path Row, Quick App Launchers & Git Branch Chip */
@@ -408,8 +484,500 @@ button.cy-git-branch-chip:active {
   padding: 14px;
 }
 
+.cy-inspector-body.is-menu {
+  padding: 8px;
+}
+
+.cy-inspector-header.is-detail {
+  padding: 10px 12px;
+  gap: 0;
+  border-bottom: 0.5px solid var(--border-hairline);
+}
+
+/* Drill-down Detail Header Bar */
+.cy-inspector-drill-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cy-inspector-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-weight: 540;
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    transform var(--dur-fast) var(--ease-spring);
+}
+
+[data-theme="light"] .cy-inspector-back-btn,
+[data-theme="prism-light"] .cy-inspector-back-btn {
+  background: rgba(15, 23, 42, 0.045);
+}
+
+.cy-inspector-back-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cy-inspector-back-btn:active {
+  transform: translateX(-1px) scale(0.97);
+}
+
+.cy-inspector-drill-title {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.cy-inspector-drill-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--brand-mint);
+  flex-shrink: 0;
+}
+
+.cy-inspector-drill-name {
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Apple Inset-Grouped Minimalist List with Sequoia Pill Hover & Jewel Squircle Icons */
+.cy-inspector-menu-stage {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cy-inspector[data-menu-entering="true"] .cy-inspector-menu-stage {
+  animation: cy-inspector-menu-in 210ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.cy-inspector-group {
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.055);
+  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.075),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+
+[data-theme="light"] .cy-inspector-group {
+  background: rgba(255, 255, 255, 0.86);
+  box-shadow: 0 0 0 0.5px rgba(15, 23, 42, 0.06),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.98),
+    0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+[data-theme="prism"] .cy-inspector-group {
+  background: rgba(255, 255, 255, 0.07);
+  box-shadow: 0 0 0 0.5px rgba(196, 181, 253, 0.13),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.08);
+}
+
+[data-theme="prism-light"] .cy-inspector-group {
+  background: rgba(255, 255, 255, 0.74);
+  box-shadow: 0 0 0 0.5px rgba(124, 58, 237, 0.075),
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.95),
+    0 1px 3px rgba(88, 62, 168, 0.035);
+}
+
+.cy-inspector-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 38px;
+  padding: 0 9px;
+  border-radius: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms var(--ease-smooth),
+    transform 160ms var(--ease-spring);
+}
+
+.cy-inspector[data-mode="normal"][data-menu-entering="true"] .cy-inspector-option {
+  animation: cy-inspector-row-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: calc(var(--item-idx, 0) * 14ms);
+}
+
+/* Signature Apple Inset Hairline Divider (hides seamlessly on pill hover) */
+.cy-inspector-option:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 43px;
+  right: 10px;
+  bottom: 0;
+  height: 0.5px;
+  background: rgba(255, 255, 255, 0.075);
+  pointer-events: none;
+  transition: opacity 120ms var(--ease-smooth);
+}
+
+[data-theme="light"] .cy-inspector-option:not(:last-child)::after {
+  background: rgba(15, 23, 42, 0.068);
+}
+
+[data-theme="prism"] .cy-inspector-option:not(:last-child)::after {
+  background: rgba(196, 181, 253, 0.11);
+}
+
+[data-theme="prism-light"] .cy-inspector-option:not(:last-child)::after {
+  background: rgba(124, 58, 237, 0.075);
+}
+
+.cy-inspector-option:hover::after,
+.cy-inspector-option:has(+ .cy-inspector-option:hover)::after {
+  opacity: 0;
+}
+
+.cy-inspector-option:hover {
+  background: rgba(255, 255, 255, 0.085);
+}
+
+.cy-inspector-option:active {
+  background: rgba(255, 255, 255, 0.125);
+  transform: scale(0.988);
+}
+
+.cy-inspector-option:focus-visible {
+  outline: 2px solid var(--brand-mint-border);
+  outline-offset: -1px;
+}
+
+[data-theme="light"] .cy-inspector-option:hover {
+  background: rgba(15, 23, 42, 0.048);
+}
+
+[data-theme="light"] .cy-inspector-option:active {
+  background: rgba(15, 23, 42, 0.082);
+}
+
+[data-theme="prism"] .cy-inspector-option:hover {
+  background: rgba(196, 181, 253, 0.13);
+}
+
+[data-theme="prism"] .cy-inspector-option:active {
+  background: rgba(196, 181, 253, 0.19);
+}
+
+[data-theme="prism-light"] .cy-inspector-option:hover {
+  background: rgba(124, 58, 237, 0.065);
+}
+
+[data-theme="prism-light"] .cy-inspector-option:active {
+  background: rgba(124, 58, 237, 0.11);
+}
+
+/* Jewel-Toned Apple Frosted Squircle Icons (24px) */
+.cy-inspector-option-icon,
+.cy-inspector-drill-icon[data-accent] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: 0;
+  flex-shrink: 0;
+  --sq-rgb: 148, 163, 184;
+  --sq-fg: #cbd5e1;
+  background: linear-gradient(
+    180deg,
+    rgba(var(--sq-rgb), 0.26) 0%,
+    rgba(var(--sq-rgb), 0.14) 100%
+  );
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.16),
+    0 0 0 0.5px rgba(var(--sq-rgb), 0.24);
+  color: var(--sq-fg);
+  transition: transform 160ms var(--ease-spring),
+    filter 140ms var(--ease-smooth);
+}
+
+.cy-inspector-drill-icon[data-accent] {
+  width: 22px;
+  height: 22px;
+  border-radius: 6.5px;
+}
+
+.cy-inspector-option:hover .cy-inspector-option-icon {
+  transform: scale(1.04);
+  filter: brightness(1.06);
+}
+
+[data-theme="light"] .cy-inspector-option-icon,
+[data-theme="light"] .cy-inspector-drill-icon[data-accent],
+[data-theme="prism-light"] .cy-inspector-option-icon,
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent] {
+  background: linear-gradient(
+    180deg,
+    rgba(var(--sq-rgb), 0.15) 0%,
+    rgba(var(--sq-rgb), 0.08) 100%
+  );
+  box-shadow: inset 0 0.5px 0 rgba(255, 255, 255, 0.8),
+    0 0 0 0.5px rgba(var(--sq-rgb), 0.18);
+}
+
+.cy-inspector-option-icon[data-accent="blue"],
+.cy-inspector-drill-icon[data-accent="blue"] {
+  --sq-rgb: 59, 130, 246;
+  --sq-fg: #60a5fa;
+}
+[data-theme="light"] .cy-inspector-option-icon[data-accent="blue"],
+[data-theme="light"] .cy-inspector-drill-icon[data-accent="blue"],
+[data-theme="prism-light"] .cy-inspector-option-icon[data-accent="blue"],
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent="blue"] {
+  --sq-fg: #2563eb;
+}
+
+.cy-inspector-option-icon[data-accent="indigo"],
+.cy-inspector-drill-icon[data-accent="indigo"] {
+  --sq-rgb: 99, 102, 241;
+  --sq-fg: #818cf8;
+}
+[data-theme="light"] .cy-inspector-option-icon[data-accent="indigo"],
+[data-theme="light"] .cy-inspector-drill-icon[data-accent="indigo"],
+[data-theme="prism-light"] .cy-inspector-option-icon[data-accent="indigo"],
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent="indigo"] {
+  --sq-fg: #4f46e5;
+}
+
+.cy-inspector-option-icon[data-accent="emerald"],
+.cy-inspector-drill-icon[data-accent="emerald"] {
+  --sq-rgb: 16, 185, 129;
+  --sq-fg: #34d399;
+}
+[data-theme="light"] .cy-inspector-option-icon[data-accent="emerald"],
+[data-theme="light"] .cy-inspector-drill-icon[data-accent="emerald"],
+[data-theme="prism-light"] .cy-inspector-option-icon[data-accent="emerald"],
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent="emerald"] {
+  --sq-fg: #059669;
+}
+
+.cy-inspector-option-icon[data-accent="amber"],
+.cy-inspector-drill-icon[data-accent="amber"] {
+  --sq-rgb: 245, 158, 11;
+  --sq-fg: #fbbf24;
+}
+[data-theme="light"] .cy-inspector-option-icon[data-accent="amber"],
+[data-theme="light"] .cy-inspector-drill-icon[data-accent="amber"],
+[data-theme="prism-light"] .cy-inspector-option-icon[data-accent="amber"],
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent="amber"] {
+  --sq-fg: #d97706;
+}
+
+.cy-inspector-option-icon[data-accent="cyan"],
+.cy-inspector-drill-icon[data-accent="cyan"] {
+  --sq-rgb: 14, 165, 233;
+  --sq-fg: #38bdf8;
+}
+[data-theme="light"] .cy-inspector-option-icon[data-accent="cyan"],
+[data-theme="light"] .cy-inspector-drill-icon[data-accent="cyan"],
+[data-theme="prism-light"] .cy-inspector-option-icon[data-accent="cyan"],
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent="cyan"] {
+  --sq-fg: #0284c7;
+}
+
+.cy-inspector-option-icon[data-accent="violet"],
+.cy-inspector-drill-icon[data-accent="violet"] {
+  --sq-rgb: 139, 92, 246;
+  --sq-fg: #a78bfa;
+}
+[data-theme="light"] .cy-inspector-option-icon[data-accent="violet"],
+[data-theme="light"] .cy-inspector-drill-icon[data-accent="violet"],
+[data-theme="prism-light"] .cy-inspector-option-icon[data-accent="violet"],
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent="violet"] {
+  --sq-fg: #7c3aed;
+}
+
+.cy-inspector-option-icon[data-accent="coral"],
+.cy-inspector-drill-icon[data-accent="coral"] {
+  --sq-rgb: 249, 115, 22;
+  --sq-fg: #fb923c;
+}
+[data-theme="light"] .cy-inspector-option-icon[data-accent="coral"],
+[data-theme="light"] .cy-inspector-drill-icon[data-accent="coral"],
+[data-theme="prism-light"] .cy-inspector-option-icon[data-accent="coral"],
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent="coral"] {
+  --sq-fg: #ea580c;
+}
+
+.cy-inspector-option-icon[data-accent="purple"],
+.cy-inspector-drill-icon[data-accent="purple"] {
+  --sq-rgb: 168, 85, 247;
+  --sq-fg: #c084fc;
+}
+[data-theme="light"] .cy-inspector-option-icon[data-accent="purple"],
+[data-theme="light"] .cy-inspector-drill-icon[data-accent="purple"],
+[data-theme="prism-light"] .cy-inspector-option-icon[data-accent="purple"],
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent="purple"] {
+  --sq-fg: #9333ea;
+}
+
+.cy-inspector-option-icon[data-accent="gold"],
+.cy-inspector-drill-icon[data-accent="gold"] {
+  --sq-rgb: 234, 179, 8;
+  --sq-fg: #facc15;
+}
+[data-theme="light"] .cy-inspector-option-icon[data-accent="gold"],
+[data-theme="light"] .cy-inspector-drill-icon[data-accent="gold"],
+[data-theme="prism-light"] .cy-inspector-option-icon[data-accent="gold"],
+[data-theme="prism-light"] .cy-inspector-drill-icon[data-accent="gold"] {
+  --sq-fg: #ca8a04;
+}
+
+.cy-inspector-option-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 510;
+  letter-spacing: -0.012em;
+  line-height: 1.25;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-inspector-option-tail {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  max-width: 44%;
+}
+
+.cy-inspector-option-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--fg-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cy-inspector-option-status[data-tone="live"] {
+  color: var(--brand-mint);
+}
+
+.cy-inspector-option-status[data-tone="warn"] {
+  color: var(--tone-warn);
+}
+
+.cy-inspector-live-pulse {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: currentColor;
+  box-shadow: 0 0 0 2.5px color-mix(in oklab, currentColor 22%, transparent);
+  animation: cy-dot-breathe 2s ease-in-out infinite;
+}
+
+.cy-inspector-unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #ff3b30;
+  box-shadow: 0 0 0 2px rgba(255, 59, 48, 0.14);
+  animation: cy-badge-pop 240ms var(--ease-spring);
+}
+
+.cy-inspector-option-chevron {
+  color: var(--fg-muted);
+  opacity: 0.42;
+  flex-shrink: 0;
+  transition: transform 160ms var(--ease-out-expo),
+    color 140ms var(--ease-smooth),
+    opacity 140ms var(--ease-smooth);
+}
+
+.cy-inspector-option:hover .cy-inspector-option-chevron {
+  transform: translateX(2px);
+  color: var(--fg-primary);
+  opacity: 0.85;
+}
+
+.cy-inspector-drill-stage,
 .cy-inspector-tab-stage {
-  animation: cy-panel-tab-in 190ms var(--ease-out-expo);
+  animation: cy-inspector-drill-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes cy-inspector-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes cy-inspector-menu-in {
+  from {
+    opacity: 0;
+    transform: translateX(-10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes cy-inspector-drill-in {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cy-inspector,
+  .cy-inspector-option,
+  .cy-inspector-menu-stage,
+  .cy-inspector-drill-stage,
+  .cy-inspector-tab-stage {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 /* Shared Empty State */
@@ -1880,6 +2448,131 @@ button.cy-git-branch-chip:active {
   background: var(--bg-surface);
   transition: border-color var(--dur-fast) var(--ease-smooth),
     box-shadow var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-git-file-row[data-open="false"] {
+  content-visibility: auto;
+  contain-intrinsic-size: 34px;
+}
+
+.cy-git-filter-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px 0 9px;
+  border-radius: 9px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  transition: border-color var(--dur-fast) var(--ease-smooth),
+    background var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-git-filter-row:focus-within {
+  border-color: var(--brand-mint-border);
+  background: var(--bg-elevated);
+}
+
+.cy-git-filter-icon {
+  flex-shrink: 0;
+  color: var(--fg-muted);
+}
+
+.cy-git-filter-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg-primary);
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.cy-git-filter-input::placeholder {
+  color: var(--fg-muted);
+}
+
+.cy-git-filter-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-git-filter-clear:hover {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cy-git-show-more-btn,
+.cy-git-diff-more-btn,
+.cy-events-more-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-subtle);
+  background: color-mix(in oklab, var(--bg-surface) 60%, transparent);
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  font-weight: 540;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-git-show-more-btn:hover,
+.cy-git-diff-more-btn:hover,
+.cy-events-more-btn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--fg-primary);
+}
+
+.cy-git-diff-more-btn {
+  width: calc(100% - 16px);
+  margin: 6px 8px 4px;
+  font-family: var(--font-sans);
+}
+
+.cy-timeline-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Embedded Conversation Summary inside Right Inspector */
+.cy-summary-embedded {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cy-summary-embedded-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cy-summary-embedded-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 0;
+  overflow: visible;
 }
 
 .cy-git-file-row:hover {

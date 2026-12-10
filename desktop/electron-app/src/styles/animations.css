@@ -62,19 +62,15 @@
   }
 }
 
-/* Waiting / Thinking Pill Elastic Pop-In */
+/* Waiting / Thinking Pill Calm Settle-In */
 @keyframes cy-waiting-in {
-  0% {
+  from {
     opacity: 0;
-    transform: translate3d(-6px, 10px, 0) scale(0.92);
+    transform: translate3d(0, 5px, 0);
   }
-  70% {
+  to {
     opacity: 1;
-    transform: translate3d(0, -1px, 0) scale(1.015);
-  }
-  100% {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0);
   }
 }
 

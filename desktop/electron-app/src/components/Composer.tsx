@@ -133,6 +133,7 @@ export interface ComposerProps {
   onOpenIntensitySettings?: () => void;
   onChangePermissions?: (perm: PermissionSelection) => void;
   onOpenModels?: () => void;
+  onOpenCliWorkers?: () => void;
   v1ChatSettings?: V1ChatSettings | null;
   globalPermissions?: V1GlobalPermissions | null;
   onChangeGlobalPermissions?: (patch: V1GlobalPermissionPatch) => void;
@@ -465,6 +466,7 @@ function DraftComposer({
   onOpenIntensitySettings,
   onChangePermissions,
   onOpenModels,
+  onOpenCliWorkers,
   v1ChatSettings,
   globalPermissions,
   onChangeGlobalPermissions,
@@ -2154,6 +2156,43 @@ function DraftComposer({
 
         {isDot ? (
           <div className="cy-composer-dot-actions">
+            {isV1PermMode && v1ChatSettings && onChangeV1Settings && (v1ChatSettings.acp_worker_id || cliWorkers.length > 0) ? (
+              <button
+                type="button"
+                className={cn(
+                  "cy-composer-dot-cli",
+                  Boolean(v1ChatSettings.acp_worker_id) && "is-bound",
+                  openMenu === "agentMode" && "is-active"
+                )}
+                disabled={disabled}
+                onClick={() => {
+                  if (openMenu === "agentMode") {
+                    setOpenMenu(null);
+                  } else {
+                    setDotToolsOpen(true);
+                    setOpenMenu("agentMode");
+                  }
+                }}
+                title={
+                  v1ChatSettings.acp_worker_id
+                    ? `当前使用外部 CLI：${activeCliWorker?.name || v1ChatSettings.acp_worker_id}（点击切换）`
+                    : `切换外部 CLI 代理（已接入 ${cliWorkers.length} 个）`
+                }
+                aria-label={
+                  v1ChatSettings.acp_worker_id
+                    ? `当前使用外部 CLI：${activeCliWorker?.name || v1ChatSettings.acp_worker_id}`
+                    : "切换外部 CLI 代理"
+                }
+              >
+                <IconTerminal size={13.5} />
+                {v1ChatSettings.acp_worker_id ? (
+                  <span className="cy-composer-dot-cli-label">
+                    {activeCliWorker?.name || "CLI"}
+                  </span>
+                ) : null}
+              </button>
+            ) : null}
+
             <button
               type="button"
               className={cn(
@@ -2788,8 +2827,8 @@ function DraftComposer({
                       }}
                     >
                       {detectedCliCount > 0
-                        ? `本机已检测到 ${detectedCliCount} 个 CLI，前往「代理 → 外部 CLI」一键接入。`
-                        : "暂无已接入的 CLI。前往「代理 → 外部 CLI」一键扫描接入 Claude / Codex / Gemini 等。"}
+                        ? `本机已检测到 ${detectedCliCount} 个 CLI，前往「设置 → 外部 CLI 连接」或「代理 → 外部 CLI」一键接入。`
+                        : "暂无已接入的 CLI。支持 Antigravity (agy) / Claude / Codex / Gemini 等。"}
                     </div>
                   ) : (
                     <div style={{ maxHeight: 220, overflowY: "auto" }}>
@@ -2835,6 +2874,31 @@ function DraftComposer({
                       })}
                     </div>
                   )}
+                  {onOpenCliWorkers ? (
+                    <>
+                      <div className="cy-popover-divider" />
+                      <button
+                        type="button"
+                        className="cy-popover-item"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenCliWorkers();
+                        }}
+                      >
+                        <div className="cy-popover-item-main">
+                          <span
+                            className="cy-popover-item-title"
+                            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+                          >
+                            <IconTerminal size={12} />
+                            {detectedCliCount > cliWorkers.length
+                              ? `接入 / 管理外部 CLI（发现 ${detectedCliCount} 个）`
+                              : "管理外部 CLI 连接…"}
+                          </span>
+                        </div>
+                      </button>
+                    </>
+                  ) : null}
                 </div>
               ) : null}
             </div>

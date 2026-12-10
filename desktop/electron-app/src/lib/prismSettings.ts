@@ -158,6 +158,89 @@ export function hexToRgb01(hex: string): [number, number, number] {
   return [r / 255, g / 255, b / 255];
 }
 
+/**
+ * Derives a vivid, WCAG-AA contrast-safe jewel tone from any Prism palette hex color
+ * so white text inside user bubbles, primary buttons, and badges stays crisp across
+ * both dark and pastel light presets as well as arbitrary custom 4-color palettes.
+ */
+export function toPrismAccentStop(hex: string): string {
+  const [r, g, b] = hexToRgb255(hex);
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  const l0 = (max + min) / 2;
+  let h = 0;
+  let s0 = 0;
+  if (d !== 0) {
+    s0 = d / (1 - Math.abs(2 * l0 - 1));
+    if (max === rn) h = ((gn - bn) / d) % 6;
+    else if (max === gn) h = (bn - rn) / d + 2;
+    else h = (rn - gn) / d + 4;
+    h = (h * 60 + 360) % 360;
+  }
+
+  const s = s0 < 0.14 ? s0 : Math.max(0.56, Math.min(0.86, s0 * 1.12));
+  let l =
+    h >= 42 && h <= 192
+      ? Math.min(0.42, Math.max(0.32, l0))
+      : Math.min(0.5, Math.max(0.36, l0));
+
+  const hslToRgb255 = (
+    hh: number,
+    ss: number,
+    ll: number
+  ): [number, number, number] => {
+    const c = (1 - Math.abs(2 * ll - 1)) * ss;
+    const x = c * (1 - Math.abs(((hh / 60) % 2) - 1));
+    const m = ll - c / 2;
+    let r1 = 0;
+    let g1 = 0;
+    let b1 = 0;
+    if (hh < 60) {
+      r1 = c;
+      g1 = x;
+    } else if (hh < 120) {
+      r1 = x;
+      g1 = c;
+    } else if (hh < 180) {
+      g1 = c;
+      b1 = x;
+    } else if (hh < 240) {
+      g1 = x;
+      b1 = c;
+    } else if (hh < 300) {
+      r1 = x;
+      b1 = c;
+    } else {
+      r1 = c;
+      b1 = x;
+    }
+    return [
+      Math.max(0, Math.min(255, Math.round((r1 + m) * 255))),
+      Math.max(0, Math.min(255, Math.round((g1 + m) * 255))),
+      Math.max(0, Math.min(255, Math.round((b1 + m) * 255))),
+    ];
+  };
+
+  const relLum = ([rr, gg, bb]: [number, number, number]): number => {
+    const lin = (v: number) => {
+      const n = v / 255;
+      return n <= 0.03928 ? n / 12.92 : Math.pow((n + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(rr) + 0.7152 * lin(gg) + 0.0722 * lin(bb);
+  };
+
+  let rgb = hslToRgb255(h, s, l);
+  for (let step = 0; step < 16 && 1.05 / (relLum(rgb) + 0.05) < 4.6 && l > 0.16; step++) {
+    l = Math.max(0.16, l - 0.02);
+    rgb = hslToRgb255(h, s, l);
+  }
+  return `#${rgb.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+}
+
 export function cloneDefaultPrismToneConfig(tone: PrismTone): PrismToneConfig {
   const base = DEFAULT_PRISM_SETTINGS[tone];
   return {

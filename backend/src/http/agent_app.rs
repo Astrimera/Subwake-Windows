@@ -46,9 +46,10 @@ fn validate_model_credentials(action: &str, body: &Value) -> Result<()> {
 pub(crate) fn definition() -> Definition {
     Definition {
         name: "subwake_app".into(),
-        description: "Operate the local Subwake application. Use action describe, optionally with group extensions, chats, work, models, or files, to discover operations and their arguments. For example extensions lists installed Skills, plugins and MCP servers, and extension.install_skill, extension.install_plugin, and extension.add_mcp install them. Use the regular delegation tools to assign work.".into(),
+        description: "Full control plane for the local Subwake application. Use action='describe' (optionally with group='cli'|'extensions'|'chats'|'work'|'memory'|'system'|'models'|'files'|'all') to discover all operations and arguments. Covers external coding CLI / ACP workers (cli.list/create/update/remove/probe/sync_detected/run), Skills/Plugins/MCP/Roles/QQ Bridge/Computer Use Ultra (extensions), projects/chats/checkpoints/rewind/fork/plans (chats), permissions/intensity/orchestration/runs/steer/diffs/tasks/worktrees/findings/responsibilities (work), work & episodic memories & sleep-time dreaming (memory), agent architecture/execpolicy/hooks/IM channels/notices/wakeups/terminals (system), models/services/ChatGPT multi-accounts/summary settings (models), and files/SVGs (files). Use regular delegation tools (follow_up_chat/delegate_task/spawn_agent) for routine project work.".into(),
         parameters: json!({"type":"object","additionalProperties":false,"required":["action"],
             "properties":{"action":{"type":"string"},"group":{"type":"string"},"id":{"type":"string"},
+             "seq":{"type":"integer"},
              "query":{"type":"object"},"body":{"type":"object"},
              "fields":{"type":"array","items":{"type":"string"}}}}),
     }
@@ -60,6 +61,7 @@ struct AppRequest {
     action: String,
     group: Option<String>,
     id: Option<String>,
+    seq: Option<i64>,
     query: Option<Map<String, Value>>,
     body: Option<Map<String, Value>>,
     fields: Option<Vec<String>>,
@@ -68,14 +70,24 @@ struct AppRequest {
 pub(crate) fn access(args: &Value) -> ToolAccess {
     match args["action"].as_str().and_then(actions::get) {
         Some(action)
-            if action.name == "responsibility.update"
+            if matches!(action.name, "responsibility.create" | "responsibility.update")
                 && args
                     .pointer("/body/plan/trigger/kind")
                     .is_some_and(|v| v == "command_probe") =>
         {
             ToolAccess::ScheduledShell
         }
-        Some(action) if matches!(action.name, "permissions.update" | "run.resolve_recovery") => {
+        Some(action) if action.name == "cli.run" => ToolAccess::Shell,
+        Some(action)
+            if matches!(
+                action.name,
+                "permissions.update"
+                    | "run.resolve_recovery"
+                    | "system.execpolicy_update"
+                    | "system.hooks_update"
+                    | "system.project_hooks_grant"
+            ) =>
+        {
             ToolAccess::Confirm
         }
         Some(action) if action.mcp => ToolAccess::Mcp(json!({
@@ -117,6 +129,12 @@ pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value, app
                     })
                     .ok_or_else(|| Fault::invalid("supply a Subwake entity id"))?;
                 path.push(id);
+            } else if part == "{seq}" {
+                let seq = args
+                    .seq
+                    .filter(|seq| *seq > 0)
+                    .ok_or_else(|| Fault::invalid("supply a positive integer seq"))?;
+                path.push(&seq.to_string());
             } else {
                 path.push(part);
             }
@@ -162,16 +180,23 @@ pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value, app
             "preview the plugin, then install with its preview_digest as expected_digest",
         ));
     }
-    if args.action == "run.cancel" {
+    if matches!(args.action.as_str(), "run.cancel" | "run.steer") {
         let target = service
             .store
             .run(args.id.as_deref().unwrap_or_default())
             .await?;
         if target.chat_id == chat.id {
             return Err(Fault::invalid(
-                "use the desktop stop button for the active coordinator run",
+                "cannot cancel or steer the active coordinator run from inside itself",
             ));
         }
+    }
+    if matches!(args.action.as_str(), "chat.rewind" | "chat.submit")
+        && args.id.as_deref() == Some(chat.id.as_str())
+    {
+        return Err(Fault::invalid(
+            "cannot rewind or submit a new run into the currently active coordinator chat",
+        ));
     }
     let uri = url
         .as_str()
@@ -218,12 +243,16 @@ fn redact(value: &mut Value) {
                     key.to_ascii_lowercase().as_str(),
                     "headers"
                         | "env"
+                        | "env_json"
                         | "api_key"
                         | "access_token"
                         | "refresh_token"
                         | "client_secret"
                         | "authorization"
                         | "secret"
+                        | "webhook_secret"
+                        | "onebot_token"
+                        | "event_secret"
                 )
             });
             for value in fields.values_mut() {
@@ -238,14 +267,82 @@ fn redact(value: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn installing_a_scheduled_command_requires_both_write_and_shell() {
-        let command = json!({"action":"responsibility.update","body":{"plan":{"trigger":{"kind":"command_probe"}}}});
-        let manual =
-            json!({"action":"responsibility.update","body":{"plan":{"trigger":{"kind":"manual"}}}});
-        assert!(matches!(access(&command), ToolAccess::ScheduledShell));
-        assert!(matches!(access(&manual), ToolAccess::Write));
+        for action in ["responsibility.create", "responsibility.update"] {
+            let command = json!({"action":action,"body":{"plan":{"trigger":{"kind":"command_probe"}}}});
+            let manual =
+                json!({"action":action,"body":{"plan":{"trigger":{"kind":"manual"}}}});
+            assert!(matches!(access(&command), ToolAccess::ScheduledShell));
+            assert!(matches!(access(&manual), ToolAccess::Write));
+        }
+    }
+
+    #[test]
+    fn action_catalog_has_unique_names_and_enforces_security_boundaries() {
+        let mut seen = HashSet::new();
+        for (group, _, actions) in actions::GROUPS {
+            assert!(!actions.is_empty(), "group {group} must not be empty");
+            for action in *actions {
+                assert!(
+                    seen.insert(action.name),
+                    "duplicate subwake_app action {}",
+                    action.name
+                );
+                assert!(
+                    !action.path.contains("approvals/") && !action.path.contains("admin/") && !action.path.contains("probe-decision"),
+                    "security-excluded path leaked into subwake_app: {}",
+                    action.path
+                );
+            }
+        }
+        // Key new actions exist and have strict access classifications.
+        assert!(matches!(access(&json!({"action":"cli.list"})), ToolAccess::Ordinary));
+        assert!(matches!(access(&json!({"action":"cli.create"})), ToolAccess::Write));
+        assert!(matches!(access(&json!({"action":"cli.run"})), ToolAccess::Shell));
+        assert!(matches!(
+            access(&json!({"action":"system.execpolicy_update"})),
+            ToolAccess::Confirm
+        ));
+        assert!(matches!(
+            access(&json!({"action":"system.hooks_update"})),
+            ToolAccess::Confirm
+        ));
+        assert!(matches!(
+            access(&json!({"action":"system.project_hooks_grant"})),
+            ToolAccess::Confirm
+        ));
+        assert!(actions::get("approval.resolve").is_none());
+
+        // `describe` payloads stay well below RESPONSE_LIMIT.
+        let all = actions::describe(Some("all"));
+        assert_eq!(all["ok"], true);
+        assert!(serde_json::to_vec(&all).unwrap().len() < RESPONSE_LIMIT);
+        let root = actions::describe(None);
+        assert!(root["groups"].as_array().unwrap().contains(&json!("cli")));
+        assert!(root["groups"].as_array().unwrap().contains(&json!("memory")));
+        assert!(root["groups"].as_array().unwrap().contains(&json!("system")));
+    }
+
+    #[test]
+    fn redacts_cli_env_json_and_bridge_tokens() {
+        let mut payload = json!({
+            "name": "Antigravity CLI",
+            "env_json": "{\"API_KEY\":\"secret\"}",
+            "onebot_token": "tok-123",
+            "event_secret": "ev-456",
+            "webhook_secret": "wh-789",
+            "nested": { "env": { "FOO": "BAR" }, "safe": "ok" }
+        });
+        redact(&mut payload);
+        assert!(payload.get("env_json").is_none());
+        assert!(payload.get("onebot_token").is_none());
+        assert!(payload.get("event_secret").is_none());
+        assert!(payload.get("webhook_secret").is_none());
+        assert!(payload["nested"].get("env").is_none());
+        assert_eq!(payload["nested"]["safe"], "ok");
     }
 
     #[test]

@@ -85,6 +85,7 @@ pub struct Store {
     pub live_events: broadcast::Sender<EphemeralEvent>,
     pub(crate) qq_delivery_lock: Arc<Mutex<()>>,
     pub(crate) terminal_grants: Arc<crate::process::terminal_grants::TerminalGrants>,
+    pub(crate) cli_runtime: Arc<crate::acp::CliRuntimeTracker>,
     operation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 }
 
@@ -124,6 +125,7 @@ impl Store {
             live_events,
             qq_delivery_lock: Arc::new(Mutex::new(())),
             terminal_grants: Arc::default(),
+            cli_runtime: Arc::default(),
             operation_locks: Arc::new(Mutex::new(HashMap::new())),
         };
         snapshots::repair_legacy_forks(&store).await?;

@@ -540,6 +540,7 @@ export function mapV1ChatToSessionSummary(
     is_responsibility: Boolean(chat.is_responsibility),
     project_id: chat.project_id ?? null,
     archived: Boolean(chat.archived),
+    acp_worker_id: chat.settings?.acp_worker_id ?? null,
   };
 }
 
@@ -773,6 +774,205 @@ export interface StreamingDeltaState {
   settledAt?: number | null;
 }
 
+export type StreamingDeltaMap = Record<string, StreamingDeltaState>;
+
+export function streamingDeltaKey(runId: string, step: number): string {
+  return `${runId}:${step}`;
+}
+
+export function streamingMessageStableKey(runId: string, step: number): string {
+  return `stream:${runId}:${step}`;
+}
+
+export function appendStreamingReasoning(
+  prev: StreamingDeltaMap,
+  params: { runId: string; chatId: string; step: number; text: string; updatedAt: number }
+): StreamingDeltaMap {
+  const { runId, chatId, step, text, updatedAt } = params;
+  if (!runId || !chatId || !text) return prev;
+  const key = streamingDeltaKey(runId, step);
+  const existing = prev[key];
+  if (existing && typeof existing.settledMessageSeq === "number") {
+    return prev;
+  }
+  return {
+    ...prev,
+    [key]: {
+      runId,
+      chatId,
+      step,
+      text: existing ? existing.text : "",
+      reasoning: existing ? (existing.reasoning || "") + text : text,
+      updatedAt,
+      settledMessageSeq: null,
+      settledAt: null,
+    },
+  };
+}
+
+export function appendStreamingText(
+  prev: StreamingDeltaMap,
+  params: { runId: string; chatId: string; step: number; text: string; updatedAt: number }
+): StreamingDeltaMap {
+  const { runId, chatId, step, text, updatedAt } = params;
+  if (!runId || !chatId || !text) return prev;
+  const key = streamingDeltaKey(runId, step);
+  const existing = prev[key];
+  if (existing && typeof existing.settledMessageSeq === "number") {
+    return prev;
+  }
+  return {
+    ...prev,
+    [key]: {
+      runId,
+      chatId,
+      step,
+      text: existing ? existing.text + text : text,
+      reasoning: existing ? existing.reasoning ?? null : null,
+      updatedAt,
+      settledMessageSeq: null,
+      settledAt: null,
+    },
+  };
+}
+
+/**
+ * Clears ONLY unsettled streaming buffers for a run, keeping any settled-but-not-yet-
+ * materialized bubbles visible until `syncChatTimeline` delivers their persisted `msg:seq`.
+ */
+export function clearUnsettledStreamingDeltasForRun(
+  prev: StreamingDeltaMap,
+  runId: string
+): StreamingDeltaMap {
+  let changed = false;
+  const next: StreamingDeltaMap = {};
+  for (const [key, delta] of Object.entries(prev)) {
+    if (delta.runId === runId && typeof delta.settledMessageSeq !== "number") {
+      changed = true;
+      continue;
+    }
+    next[key] = delta;
+  }
+  return changed ? next : prev;
+}
+
+export function clearAllStreamingDeltasForRun(
+  prev: StreamingDeltaMap,
+  runId: string
+): StreamingDeltaMap {
+  let changed = false;
+  const next: StreamingDeltaMap = {};
+  for (const [key, delta] of Object.entries(prev)) {
+    if (delta.runId === runId) {
+      changed = true;
+      continue;
+    }
+    next[key] = delta;
+  }
+  return changed ? next : prev;
+}
+
+export function settleStreamingDeltaForRun(
+  prev: StreamingDeltaMap,
+  params: {
+    runId: string;
+    step: number | null;
+    messageSeq: number | null;
+    isSilent: boolean;
+    nowMs: number;
+  }
+): {
+  next: StreamingDeltaMap;
+  settled: { chatId: string; messageSeq: number; stableKey: string } | null;
+} {
+  const { runId, step, messageSeq, isSilent, nowMs } = params;
+  let targetKey: string | null = null;
+  if (step != null) {
+    const exactKey = streamingDeltaKey(runId, step);
+    if (prev[exactKey]) {
+      targetKey = exactKey;
+    }
+  } else {
+    let bestStep = -Infinity;
+    for (const [key, delta] of Object.entries(prev)) {
+      if (delta.runId === runId && typeof delta.settledMessageSeq !== "number" && delta.step >= bestStep) {
+        bestStep = delta.step;
+        targetKey = key;
+      }
+    }
+  }
+
+  if (!targetKey) {
+    return { next: prev, settled: null };
+  }
+  const existing = prev[targetKey];
+  if (isSilent || messageSeq == null) {
+    const next = { ...prev };
+    delete next[targetKey];
+    return { next, settled: null };
+  }
+  const next: StreamingDeltaMap = {
+    ...prev,
+    [targetKey]: {
+      ...existing,
+      settledMessageSeq: messageSeq,
+      settledAt: nowMs,
+    },
+  };
+  const settled =
+    existing.text.trim().length > 0
+      ? {
+          chatId: existing.chatId,
+          messageSeq,
+          stableKey: streamingMessageStableKey(existing.runId, existing.step),
+        }
+      : null;
+  return { next, settled };
+}
+
+export function pruneMaterializedStreamingDeltas(
+  prev: StreamingDeltaMap,
+  chatId: string,
+  incomingMessages: V1Message[],
+  nowMs: number
+): StreamingDeltaMap {
+  const seqs = new Set(incomingMessages.map((m) => m.seq));
+  const maxSeq = incomingMessages.reduce((max, m) => Math.max(max, m.seq), -Infinity);
+  let changed = false;
+  const next: StreamingDeltaMap = { ...prev };
+  for (const [key, delta] of Object.entries(prev)) {
+    if (delta.chatId !== chatId) continue;
+    const settled = typeof delta.settledMessageSeq === "number";
+    const materialized =
+      settled && (seqs.has(delta.settledMessageSeq!) || maxSeq >= delta.settledMessageSeq!);
+    const expired = delta.settledAt != null && nowMs - delta.settledAt > 60_000;
+    if (materialized || expired) {
+      delete next[key];
+      changed = true;
+    }
+  }
+  return changed ? next : prev;
+}
+
+export function selectActiveStreamingDeltas(
+  deltasByKey: StreamingDeltaMap,
+  activeRun: V1Run | null | undefined,
+  chatId: string | null
+): StreamingDeltaState[] {
+  if (!activeRun || !chatId) return [];
+  const list: StreamingDeltaState[] = [];
+  for (const delta of Object.values(deltasByKey)) {
+    if (delta.runId !== activeRun.id || delta.chatId !== chatId) continue;
+    if (activeRun.state === "running" || typeof delta.settledMessageSeq === "number") {
+      list.push(delta);
+    }
+  }
+  if (list.length > 1) {
+    list.sort((a, b) => (a.step !== b.step ? a.step - b.step : a.updatedAt - b.updatedAt));
+  }
+  return list;
+}
+
 export interface OptimisticUserMessage {
   request_id: string;
   chat_id: string;
@@ -866,6 +1066,8 @@ export function buildV1ConversationMessages(params: {
   filesById: Map<string, V1File>;
   optimisticMessages?: OptimisticUserMessage[];
   streamingDelta?: StreamingDeltaState | null;
+  streamingDeltas?: StreamingDeltaState[] | null;
+  settledStreamKeysBySeq?: Record<number, string> | Map<number, string> | null;
   activeRun?: V1Run | null;
   supervisor?: boolean;
 }): CoordinatorMessage[] {
@@ -876,12 +1078,54 @@ export function buildV1ConversationMessages(params: {
     filesById,
     optimisticMessages,
     streamingDelta,
+    streamingDeltas,
+    settledStreamKeysBySeq,
     activeRun,
     supervisor,
   } = params;
   const out: CoordinatorMessage[] = [];
   const materializedMessageSeqs = new Set<number>();
   const seenRequestIds = new Set<string>();
+
+  const activeDeltaList: StreamingDeltaState[] = [];
+  if (Array.isArray(streamingDeltas) && streamingDeltas.length > 0) {
+    activeDeltaList.push(...streamingDeltas);
+  } else if (streamingDelta) {
+    activeDeltaList.push(streamingDelta);
+  }
+  if (activeDeltaList.length > 1) {
+    activeDeltaList.sort((a, b) =>
+      a.step !== b.step ? a.step - b.step : a.updatedAt - b.updatedAt
+    );
+  }
+
+  // Preserve visual identity across stream:runId:step -> persisted msg:seq so React
+  // updates the existing bubble in place instead of unmounting and replaying fly-in.
+  const resolvedStableKeyBySeq = new Map<number, string>();
+  if (settledStreamKeysBySeq instanceof Map) {
+    for (const [seq, key] of settledStreamKeysBySeq.entries()) {
+      if (key) resolvedStableKeyBySeq.set(seq, key);
+    }
+  } else if (settledStreamKeysBySeq) {
+    for (const [seqStr, key] of Object.entries(settledStreamKeysBySeq)) {
+      const seqNum = Number(seqStr);
+      if (Number.isFinite(seqNum) && key) {
+        resolvedStableKeyBySeq.set(seqNum, key);
+      }
+    }
+  }
+  for (const delta of activeDeltaList) {
+    if (
+      delta.chatId === chatId &&
+      typeof delta.settledMessageSeq === "number" &&
+      delta.text.trim().length > 0
+    ) {
+      resolvedStableKeyBySeq.set(
+        delta.settledMessageSeq,
+        streamingMessageStableKey(delta.runId, delta.step)
+      );
+    }
+  }
 
   // Map message_seq -> receipt so applied user messages show their delivery status cleanly
   const receiptByMsgSeq = new Map<number, V1InputReceipt>();
@@ -940,6 +1184,7 @@ export function buildV1ConversationMessages(params: {
       // Render every non-empty assistant prose reply as a top-level visible message in both
       // supervisor chats (matching QQ bridge 1:1) and hands-on Codex/Quick chats.
       if (trimmedText.length > 0) {
+        const stableKey = resolvedStableKeyBySeq.get(msg.seq);
         out.push({
           id: `msg:${msg.seq}`,
           session_id: chatId,
@@ -953,6 +1198,7 @@ export function buildV1ConversationMessages(params: {
           notification_sequence: msg.seq,
           seq: msg.seq,
           run_id: msg.run_id,
+          ...(stableKey ? { stable_key: stableKey } : {}),
         });
       }
       if (!supervisor && hasCalls) {
@@ -1107,62 +1353,60 @@ export function buildV1ConversationMessages(params: {
     return (a.seq ?? a.updated_revision) - (b.seq ?? b.updated_revision);
   });
 
-  // Append active (or recently settled, not-yet-materialized) streaming delta buffer
-  const deltaSettled = typeof streamingDelta?.settledMessageSeq === "number";
-  const deltaMaterialized =
-    deltaSettled &&
-    (materializedMessageSeqs.has(streamingDelta!.settledMessageSeq!) ||
-      maxMaterializedSeq >= streamingDelta!.settledMessageSeq!);
-  const deltaActive =
-    !activeRun ||
-    (streamingDelta?.runId === activeRun.id &&
-      (activeRun.state === "running" || deltaSettled));
-  // Append live reasoning summary as an isolated streaming process block while thinking
-  const liveReasoning = streamingDelta?.reasoning?.trim() || "";
-  if (
-    streamingDelta &&
-    !deltaSettled &&
-    streamingDelta.chatId === chatId &&
-    liveReasoning.length > 0 &&
-    (!activeRun || (streamingDelta.runId === activeRun.id && activeRun.state === "running"))
-  ) {
-    out.push({
-      id: `reasoning:${streamingDelta.runId}:${streamingDelta.step}`,
-      session_id: chatId,
-      thread_id: chatId,
-      role: "progress",
-      text: liveReasoning,
-      status: "streaming",
-      created: (streamingDelta.updatedAt - 1) / 1000,
-      phase: "commentary",
-      updated_revision: Number.MAX_SAFE_INTEGER - 2,
-      notification_sequence: 0,
-      run_id: streamingDelta.runId,
-      streaming: true,
-    });
-  }
+  // Append active (and recently settled, not-yet-materialized) streaming delta buffers
+  for (const delta of activeDeltaList) {
+    if (delta.chatId !== chatId) continue;
+    const deltaSettled = typeof delta.settledMessageSeq === "number";
+    const deltaMaterialized =
+      deltaSettled &&
+      (materializedMessageSeqs.has(delta.settledMessageSeq!) ||
+        maxMaterializedSeq >= delta.settledMessageSeq!);
+    const deltaActive =
+      !activeRun ||
+      (delta.runId === activeRun.id &&
+        (activeRun.state === "running" || deltaSettled));
 
-  if (
-    streamingDelta &&
-    !deltaMaterialized &&
-    streamingDelta.chatId === chatId &&
-    streamingDelta.text.trim().length > 0 &&
-    deltaActive
-  ) {
-    out.push({
-      id: `stream:${streamingDelta.runId}:${streamingDelta.step}`,
-      session_id: chatId,
-      thread_id: chatId,
-      role: "assistant",
-      text: streamingDelta.text,
-      status: deltaSettled ? "delivered" : "streaming",
-      created: streamingDelta.updatedAt / 1000,
-      phase: "final_answer",
-      updated_revision: Number.MAX_SAFE_INTEGER,
-      notification_sequence: 0,
-      run_id: streamingDelta.runId,
-      streaming: !deltaSettled,
-    });
+    // Append live reasoning summary as an isolated streaming process block while thinking
+    const liveReasoning = delta.reasoning?.trim() || "";
+    if (
+      !deltaSettled &&
+      liveReasoning.length > 0 &&
+      (!activeRun || (delta.runId === activeRun.id && activeRun.state === "running"))
+    ) {
+      out.push({
+        id: `reasoning:${delta.runId}:${delta.step}`,
+        session_id: chatId,
+        thread_id: chatId,
+        role: "progress",
+        text: liveReasoning,
+        status: "streaming",
+        created: (delta.updatedAt - 1) / 1000,
+        phase: "commentary",
+        updated_revision: Number.MAX_SAFE_INTEGER - 2,
+        notification_sequence: 0,
+        run_id: delta.runId,
+        streaming: true,
+      });
+    }
+
+    if (!deltaMaterialized && delta.text.trim().length > 0 && deltaActive) {
+      const stableKey = streamingMessageStableKey(delta.runId, delta.step);
+      out.push({
+        id: stableKey,
+        stable_key: stableKey,
+        session_id: chatId,
+        thread_id: chatId,
+        role: "assistant",
+        text: delta.text,
+        status: deltaSettled ? "delivered" : "streaming",
+        created: delta.updatedAt / 1000,
+        phase: "final_answer",
+        updated_revision: Number.MAX_SAFE_INTEGER,
+        notification_sequence: 0,
+        run_id: delta.runId,
+        streaming: !deltaSettled,
+      });
+    }
   }
 
   return out;

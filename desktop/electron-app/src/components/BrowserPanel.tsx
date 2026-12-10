@@ -4,14 +4,24 @@ import { cn } from "../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
 import type { BuiltinBrowserStatus, BuiltinBrowserTabSummary } from "../types/protocol";
 import {
+  BROWSER_VIEWPORT_PRESETS,
+  computeFittedViewport,
+  loadStoredBrowserViewport,
+  minDockWidthForViewport,
+  saveStoredBrowserViewport,
+} from "../lib/browserViewport";
+import {
   SubwakeMarkSmall,
   IconArrowLeft,
   IconArrowRight,
+  IconCheck,
+  IconChevronDown,
   IconChevronRight,
   IconExternalLink,
   IconGlobe,
   IconMaximize,
   IconMinimize,
+  IconMonitor,
   IconPanelRightClose,
   IconPlus,
   IconRefresh,
@@ -90,11 +100,18 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   const { t } = useI18n();
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const omniboxRef = useRef<HTMLInputElement | null>(null);
+  const resMenuRef = useRef<HTMLDivElement | null>(null);
   const unmountedRef = useRef(false);
   const [urlDraft, setUrlDraft] = useState("");
   const [omniboxFocused, setOmniboxFocused] = useState(false);
   const [startSearchDraft, setStartSearchDraft] = useState("");
   const [draggingDock, setDraggingDock] = useState(false);
+  const [resMenuOpen, setResMenuOpen] = useState(false);
+  const [preferredViewport, setPreferredViewport] = useState(() => loadStoredBrowserViewport());
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
 
   const tabs = status?.tabs ?? [];
   const activeTab = useMemo(
@@ -124,8 +141,35 @@ export const BrowserPanel = React.memo(function BrowserPanel({
     }).catch(() => {});
   }, [source, nativeVisible]);
 
+  const logicalWidth = status?.viewport?.width || preferredViewport.width;
+  const logicalHeight = status?.viewport?.height || preferredViewport.height;
+  const fittedViewport = useMemo(() => {
+    if (stageSize.width < 80 || stageSize.height < 80) return null;
+    return computeFittedViewport(stageSize.width, stageSize.height, logicalWidth, logicalHeight);
+  }, [stageSize.width, stageSize.height, logicalWidth, logicalHeight]);
+
   const showStartPage = isBlankTab(activeTab);
-  const shouldShowNativeView = active && !occluded && !showStartPage;
+  const effectiveOccluded = occluded || resMenuOpen;
+  const shouldShowNativeView = active && !effectiveOccluded && !showStartPage;
+
+  // Close resolution preset menu on outside click or Escape
+  useEffect(() => {
+    if (!resMenuOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      if (resMenuRef.current && !resMenuRef.current.contains(ev.target as Node)) {
+        setResMenuOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") setResMenuOpen(false);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [resMenuOpen]);
 
   // Sync omnibox text from active tab URL when user is not typing
   useEffect(() => {
@@ -149,30 +193,43 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   );
 
   const syncViewport = useCallback(() => {
-    if (!active || !hasDesktopBridge() || unmountedRef.current) return;
-    if (!shouldShowNativeView || !viewportRef.current) {
-      void desktopBridge.setBuiltinBrowserViewport({ visible: false }).catch(() => {});
+    if (!active || unmountedRef.current) return;
+    const el = viewportRef.current;
+    if (el) {
+      const rect = el.getBoundingClientRect();
+      const nextW = Math.round(rect.width);
+      const nextH = Math.round(rect.height);
+      setStageSize((prev) =>
+        prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }
+      );
+      if (!hasDesktopBridge()) return;
+      if (!shouldShowNativeView || nextW < 80 || nextH < 80) {
+        void desktopBridge
+          .setBuiltinBrowserViewport({ visible: false, owner: mode })
+          .catch(() => {});
+        return;
+      }
+      void desktopBridge
+        .setBuiltinBrowserViewport({
+          visible: true,
+          owner: mode,
+          x: Math.round(rect.left),
+          y: Math.round(rect.top),
+          width: nextW,
+          height: nextH,
+        })
+        .catch(() => {});
       return;
     }
-    const rect = viewportRef.current.getBoundingClientRect();
-    if (rect.width < 80 || rect.height < 80) {
-      void desktopBridge.setBuiltinBrowserViewport({ visible: false }).catch(() => {});
-      return;
+    if (hasDesktopBridge()) {
+      void desktopBridge
+        .setBuiltinBrowserViewport({ visible: false, owner: mode })
+        .catch(() => {});
     }
-    void desktopBridge
-      .setBuiltinBrowserViewport({
-        visible: true,
-        x: Math.round(rect.left),
-        y: Math.round(rect.top),
-        width: Math.round(rect.width),
-        height: Math.round(rect.height),
-      })
-      .catch(() => {});
-  }, [active, shouldShowNativeView]);
+  }, [active, mode, shouldShowNativeView]);
 
-  // Keep native Chromium WebContentsView pixel-locked to viewportRef
+  // Keep native Chromium WebContentsView pixel-locked to viewportRef (and measure stage size for framed bezel)
   useEffect(() => {
-    if (!hasDesktopBridge()) return;
     let rafId = 0;
     const schedule = () => {
       if (rafId) cancelAnimationFrame(rafId);
@@ -195,18 +252,27 @@ export const BrowserPanel = React.memo(function BrowserPanel({
       observer?.disconnect();
       window.removeEventListener("resize", schedule);
     };
-  }, [syncViewport, dockWidth, mode, activeTab?.id]);
+  }, [syncViewport, dockWidth, mode, activeTab?.id, logicalWidth, logicalHeight]);
 
-  // Ensure native view hides when this panel unmounts while active
+  const skipHideOnDeactivateRef = useRef(false);
+
+  // Ensure native view hides when this panel deactivates or unmounts while active
+  // (unless explicitly handing off directly between page <-> dock via onSwitchMode).
   useEffect(() => {
     unmountedRef.current = false;
+    if (active) {
+      skipHideOnDeactivateRef.current = false;
+    }
     return () => {
       unmountedRef.current = true;
-      if (active && hasDesktopBridge()) {
-        void desktopBridge.setBuiltinBrowserViewport({ visible: false }).catch(() => {});
+      if (active && !skipHideOnDeactivateRef.current && hasDesktopBridge()) {
+        void desktopBridge
+          .setBuiltinBrowserViewport({ visible: false, owner: mode })
+          .catch(() => {});
       }
+      skipHideOnDeactivateRef.current = false;
     };
-  }, [active]);
+  }, [active, mode]);
 
   const navigateTo = useCallback(
     (rawInput: string) => {
@@ -223,6 +289,26 @@ export const BrowserPanel = React.memo(function BrowserPanel({
     [runAction]
   );
 
+  const handleSelectViewportPreset = useCallback(
+    (width: number, height: number) => {
+      setResMenuOpen(false);
+      setPreferredViewport({ width, height });
+      saveStoredBrowserViewport(width, height);
+      if (mode === "dock" && onChangeDockWidth) {
+        const minW = minDockWidthForViewport(width);
+        if (dockWidth < minW) {
+          onChangeDockWidth(minW);
+        }
+      }
+      void runAction({
+        action: "set_viewport_size",
+        width,
+        height,
+      });
+    },
+    [dockWidth, mode, onChangeDockWidth, runAction]
+  );
+
   const handleDockResizeStart = useCallback(
     (e: React.PointerEvent) => {
       if (mode !== "dock" || !onChangeDockWidth) return;
@@ -230,9 +316,10 @@ export const BrowserPanel = React.memo(function BrowserPanel({
       setDraggingDock(true);
       const startX = e.clientX;
       const startW = dockWidth;
+      const minW = minDockWidthForViewport(logicalWidth);
       const onMove = (ev: PointerEvent) => {
         const maxW = Math.max(460, Math.floor(window.innerWidth * 0.68));
-        const next = Math.max(360, Math.min(maxW, Math.round(startW + (startX - ev.clientX))));
+        const next = Math.max(minW, Math.min(maxW, Math.round(startW + (startX - ev.clientX))));
         onChangeDockWidth(next);
       };
       const onUp = () => {
@@ -243,11 +330,27 @@ export const BrowserPanel = React.memo(function BrowserPanel({
       window.addEventListener("pointermove", onMove);
       window.addEventListener("pointerup", onUp);
     },
-    [mode, dockWidth, onChangeDockWidth]
+    [mode, dockWidth, logicalWidth, onChangeDockWidth]
   );
 
   const zoomPct = Math.round((activeTab?.zoom_factor ?? 1) * 100);
+  const displayScalePct = Math.round((fittedViewport?.scale ?? status?.viewport?.scale ?? 1) * 100);
   const canOpenExternal = Boolean(activeTab?.url && /^https?:\/\//i.test(activeTab.url));
+  const presetLabel = useCallback(
+    (id: string) => {
+      switch (id) {
+        case "1280x960":
+          return t("browser.viewportPresetTall");
+        case "1440x900":
+          return t("browser.viewportPresetWide");
+        case "1920x1080":
+          return t("browser.viewportPresetFhd");
+        default:
+          return t("browser.viewportPresetDefault");
+      }
+    },
+    [t]
+  );
 
   return (
     <section
@@ -431,6 +534,57 @@ export const BrowserPanel = React.memo(function BrowserPanel({
           />
         </form>
 
+        <div className="cy-browser-res-wrap" ref={resMenuRef}>
+          <button
+            type="button"
+            className={cn("cy-browser-res-btn", resMenuOpen && "is-open")}
+            title={`${t("browser.viewportResolution")} (${logicalWidth}×${logicalHeight} · ${displayScalePct}%)\n${t("browser.viewportResolutionHint")}`}
+            aria-label={t("browser.viewportResolution")}
+            aria-haspopup="menu"
+            aria-expanded={resMenuOpen}
+            onClick={() => setResMenuOpen((v) => !v)}
+          >
+            <IconMonitor size={12} />
+            <span className="cy-tabular">
+              {logicalWidth}×{logicalHeight}
+            </span>
+            <IconChevronDown size={11} className="cy-browser-res-caret" />
+          </button>
+
+          {resMenuOpen ? (
+            <div className="cy-browser-res-menu" role="menu" aria-label={t("browser.viewportResolution")}>
+              <div className="cy-browser-res-menu-head">
+                <span className="cy-browser-res-menu-title">{t("browser.viewportResolution")}</span>
+                <span className="cy-browser-res-menu-sub">{t("browser.viewportLockNote")}</span>
+              </div>
+              {BROWSER_VIEWPORT_PRESETS.map((preset) => {
+                const isSelected =
+                  preset.width === logicalWidth && preset.height === logicalHeight;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isSelected}
+                    className={cn("cy-browser-res-item", isSelected && "is-selected")}
+                    onClick={() => handleSelectViewportPreset(preset.width, preset.height)}
+                  >
+                    <span className="cy-browser-res-item-main">
+                      <span className="cy-browser-res-item-dim cy-tabular">
+                        {preset.width} × {preset.height}
+                      </span>
+                      <span className="cy-browser-res-item-desc">
+                        {presetLabel(preset.id)} · {preset.ratioLabel}
+                      </span>
+                    </span>
+                    {isSelected ? <IconCheck size={13} className="cy-browser-res-check" /> : null}
+                  </button>
+                );
+              })}
+            </div>
+          ) : null}
+        </div>
+
         {zoomPct !== 100 && !showStartPage ? (
           <button
             type="button"
@@ -448,7 +602,10 @@ export const BrowserPanel = React.memo(function BrowserPanel({
             className="cy-browser-icon-btn"
             title={mode === "page" ? t("browser.dockSideBySide") : t("browser.expandFull")}
             aria-label={mode === "page" ? t("browser.dockSideBySide") : t("browser.expandFull")}
-            onClick={onSwitchMode}
+            onClick={() => {
+              skipHideOnDeactivateRef.current = true;
+              onSwitchMode();
+            }}
           >
             {mode === "page" ? <IconMinimize size={14} /> : <IconMaximize size={14} />}
           </button>
@@ -507,7 +664,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
       </div>
 
       {/* Embedded Native Chromium Viewport Stage */}
-      <div className="cy-browser-stage">
+      <div className={cn("cy-browser-stage", !showStartPage && "is-framed")}>
         <div ref={viewportRef} className="cy-browser-viewport-host">
           {showStartPage ? (
             <div className="cy-browser-start">
@@ -556,11 +713,43 @@ export const BrowserPanel = React.memo(function BrowserPanel({
             preview && preview.id === tabId && preview.url === tabUrl
               ? <img className="cy-room-browser-frame" src={preview.image} alt={activeTab?.title || ""} />
               : <div className="cy-browser-occluded"><IconGlobe size={22} /><span>{activeTab?.title || tabUrl}</span></div>
-          ) : occluded ? (
+          ) : effectiveOccluded ? (
             <div className="cy-browser-occluded">
               <IconGlobe size={22} />
               <span>{t("browser.pausedForModal")}</span>
             </div>
+          ) : fittedViewport ? (
+            <>
+              <div
+                className="cy-browser-viewport-frame"
+                style={{
+                  left: `${fittedViewport.offsetX}px`,
+                  top: `${fittedViewport.offsetY}px`,
+                  width: `${fittedViewport.width}px`,
+                  height: `${fittedViewport.height}px`,
+                }}
+                aria-hidden="true"
+              />
+              {mode === "dock" &&
+              stageSize.height - (fittedViewport.offsetY + fittedViewport.height) >= 40 ? (
+                <div
+                  className="cy-browser-viewport-caption"
+                  style={{
+                    top: `${fittedViewport.offsetY + fittedViewport.height + 12}px`,
+                  }}
+                >
+                  <span className="cy-tabular">
+                    {t("browser.viewportScaleMeta", {
+                      width: logicalWidth,
+                      height: logicalHeight,
+                      scale: displayScalePct,
+                    })}
+                  </span>
+                  <span className="cy-browser-viewport-caption-sep" aria-hidden="true">·</span>
+                  <span>{t("browser.viewportLockNote")}</span>
+                </div>
+              ) : null}
+            </>
           ) : null}
         </div>
       </div>

@@ -26,6 +26,7 @@ import type {
   UiScale,
   V1Capabilities,
   V1ChatgptAuthStatus,
+  V1CliStatusSnapshot,
   V1CoordinatorProfile,
   V1GlobalIntensitySettings,
   V1Health,
@@ -54,6 +55,11 @@ import {
   makeRequestId,
 } from "../../lib/ipc";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
+import {
+  formatBatchProbeError,
+  runBatchModelProbe,
+  type BatchModelProbeProgress,
+} from "../../lib/modelBatchProbe";
 import {
   parseTopLevelTomlStrings,
   saveDefaultPolicyPrefs,
@@ -117,6 +123,7 @@ import {
   IconSliders,
   IconSparkles,
   IconSun,
+  IconTerminal,
   IconTrash,
   IconUsers,
   IconX,
@@ -127,6 +134,7 @@ import { CustomSelect, type CustomSelectOption } from "../CustomSelect";
 import { PermissionMatrix } from "../PermissionMatrix";
 import { ProjectHookPermission } from "./ProjectHookPermission";
 import { AgentArchitectureSettingsSection } from "./AgentArchitectureSettingsSection";
+import { CliWorkersPanel, type StartCliChatOptions } from "./CliWorkersPanel";
 import { IntensitySettingsSection } from "./IntensitySettingsSection";
 import { OrchestrationSettingsSection } from "./OrchestrationSettingsSection";
 import "../../styles/modals.css";
@@ -176,11 +184,16 @@ export interface SettingsPageProps {
   onOrchestrationSettingsSaved?: (settings: V1OrchestrationSettings) => void;
   onModelPreferencesSaved?: (slots: (string | null)[]) => void;
   onV1Refresh?: () => Promise<void> | void;
+  liveCliTurns?: Record<string, V1CliStatusSnapshot>;
+  onStartCliChat?: (opts: StartCliChatOptions) => Promise<void> | void;
+  onOpenChat?: (chatId: string) => void;
+  onCancelRun?: (runId: string) => Promise<void> | void;
 }
 
 type SettingsSectionId =
   | "account"
   | "models"
+  | "cli"
   | "intensity"
   | "orchestration"
   | "architecture"
@@ -726,6 +739,10 @@ export function SettingsPage({
   onOrchestrationSettingsSaved,
   onModelPreferencesSaved,
   onV1Refresh,
+  liveCliTurns,
+  onStartCliChat,
+  onOpenChat,
+  onCancelRun,
 }: SettingsPageProps) {
   const { t, locale, preference, setPreference } = useI18n();
   const bi = useCallback(
@@ -736,6 +753,12 @@ export function SettingsPage({
   const [section, setSection] = useState<SettingsSectionId>("models");
   const lastRequestedSectionNonceRef = useRef<number | null>(null);
   const [prismStudioExpanded, setPrismStudioExpanded] = useState<boolean>(false);
+
+  useEffect(() => {
+    if (themePref !== "prism") {
+      setPrismStudioExpanded(false);
+    }
+  }, [themePref]);
   const [coordinatorNameDraft, setCoordinatorNameDraft] = useState<string>(
     () => v1CoordinatorProfile?.name || ""
   );
@@ -917,7 +940,16 @@ export function SettingsPage({
   const [svcRegisteringKey, setSvcRegisteringKey] = useState<string | null>(null);
 
   // V1 Per-Model Probe & Capabilities UI state
-  const [v1ProbingModelId, setV1ProbingModelId] = useState<string | null>(null);
+  const [v1ProbingModelIds, setV1ProbingModelIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [v1BatchProbeRunning, setV1BatchProbeRunning] = useState(false);
+  const [v1BatchProbeProgress, setV1BatchProbeProgress] =
+    useState<BatchModelProbeProgress | null>(null);
+  const [v1ProbeErrorsByModel, setV1ProbeErrorsByModel] = useState<
+    Record<string, string>
+  >({});
+  const v1BatchProbeAbortRef = useRef<AbortController | null>(null);
   const [v1OpenCapsId, setV1OpenCapsId] = useState<string | null>(null);
   const [v1CapsByModel, setV1CapsByModel] = useState<Record<string, V1ModelCapabilities>>({});
   const [v1LoadingCapsId, setV1LoadingCapsId] = useState<string | null>(null);
@@ -1840,21 +1872,132 @@ export function SettingsPage({
     [v1Summary, t]
   );
 
+  useEffect(() => {
+    return () => {
+      v1BatchProbeAbortRef.current?.abort();
+      v1BatchProbeAbortRef.current = null;
+    };
+  }, []);
+
   const handleProbeV1Model = useCallback(
     async (modelId: string) => {
-      setV1ProbingModelId(modelId);
+      setV1ProbingModelIds((prev) => {
+        const next = new Set(prev);
+        next.add(modelId);
+        return next;
+      });
+      setV1ProbeErrorsByModel((prev) => {
+        if (!(modelId in prev)) return prev;
+        const next = { ...prev };
+        delete next[modelId];
+        return next;
+      });
       try {
         await v1Api.probeModel(modelId);
         notifyRef.current?.(t("v1.probeModelOk"), "success");
       } catch (err) {
-        notifyRef.current?.(errorMessage(err), "error");
+        const msg = errorMessage(err);
+        setV1ProbeErrorsByModel((prev) => ({ ...prev, [modelId]: msg }));
+        notifyRef.current?.(msg, "error");
       } finally {
-        setV1ProbingModelId(null);
+        setV1ProbingModelIds((prev) => {
+          const next = new Set(prev);
+          next.delete(modelId);
+          return next;
+        });
         void loadV1ModelsSection();
       }
     },
     [loadV1ModelsSection, t]
   );
+
+  const handleCancelProbeAllV1Models = useCallback(() => {
+    v1BatchProbeAbortRef.current?.abort();
+  }, []);
+
+  const handleProbeAllV1Models = useCallback(async () => {
+    const ids = v1ModelsList.map((m) => m.id);
+    if (ids.length === 0 || v1BatchProbeRunning) return;
+
+    v1BatchProbeAbortRef.current?.abort();
+    const controller = new AbortController();
+    v1BatchProbeAbortRef.current = controller;
+
+    setV1BatchProbeRunning(true);
+    setV1BatchProbeProgress({
+      total: ids.length,
+      completed: 0,
+      passed: 0,
+      failed: 0,
+      activeIds: [],
+      cancelled: false,
+    });
+    setV1ProbeErrorsByModel((prev) => {
+      const next = { ...prev };
+      for (const id of ids) delete next[id];
+      return next;
+    });
+
+    try {
+      const result = await runBatchModelProbe({
+        modelIds: ids,
+        concurrency: 3,
+        signal: controller.signal,
+        probe: (id) => v1Api.probeModel(id),
+        onProgress: (progress, latest) => {
+          if (v1BatchProbeAbortRef.current !== controller) return;
+          setV1BatchProbeProgress(progress);
+          setV1ProbingModelIds(new Set(progress.activeIds));
+          if (latest) {
+            setV1ProbeErrorsByModel((prev) => {
+              const next = { ...prev };
+              if (latest.ok) {
+                delete next[latest.modelId];
+              } else {
+                next[latest.modelId] =
+                  latest.error || formatBatchProbeError(null);
+              }
+              return next;
+            });
+          }
+        },
+      });
+      if (v1BatchProbeAbortRef.current !== controller) return;
+      setV1BatchProbeProgress(result);
+      if (result.cancelled) {
+        notifyRef.current?.(
+          t("v1.probeAllCancelled", {
+            completed: result.completed,
+            total: result.total,
+            passed: result.passed,
+            failed: result.failed,
+          }),
+          "info"
+        );
+      } else if (result.failed === 0) {
+        notifyRef.current?.(
+          t("v1.probeAllOk", { total: result.total }),
+          "success"
+        );
+      } else {
+        notifyRef.current?.(
+          t("v1.probeAllPartial", {
+            passed: result.passed,
+            failed: result.failed,
+          }),
+          "error"
+        );
+      }
+    } finally {
+      if (v1BatchProbeAbortRef.current === controller) {
+        v1BatchProbeAbortRef.current = null;
+        setV1BatchProbeRunning(false);
+        setV1ProbingModelIds(new Set());
+        void loadV1ModelsSection();
+        void onV1RefreshRef.current?.();
+      }
+    }
+  }, [v1ModelsList, v1BatchProbeRunning, loadV1ModelsSection, t]);
 
   const handleToggleV1CapsDrawer = useCallback(
     async (modelId: string) => {
@@ -2680,24 +2823,72 @@ export function SettingsPage({
   const navItems: Array<{
     id: SettingsSectionId;
     label: string;
+    accent:
+      | "blue"
+      | "indigo"
+      | "emerald"
+      | "amber"
+      | "cyan"
+      | "violet"
+      | "coral"
+      | "purple"
+      | "gold";
     icon: React.ReactNode;
   }> = [
-    { id: "models", label: t("settings.navModels"), icon: <IconCpu size={15} /> },
-    { id: "intensity", label: t("settings.navIntensity"), icon: <IconGauge size={15} /> },
+    {
+      id: "models",
+      label: t("settings.navModels"),
+      accent: "emerald",
+      icon: <IconCpu size={14} />,
+    },
+    {
+      id: "cli",
+      label: t("settings.navCli"),
+      accent: "cyan",
+      icon: <IconTerminal size={14} />,
+    },
+    {
+      id: "intensity",
+      label: t("settings.navIntensity"),
+      accent: "coral",
+      icon: <IconGauge size={14} />,
+    },
     {
       id: "orchestration",
       label: t("settings.navOrchestration"),
-      icon: <IconUsers size={15} />,
+      accent: "indigo",
+      icon: <IconUsers size={14} />,
     },
-    { id: "architecture", label: t("settings.architecture.title"), icon: <IconLayers size={15} /> },
-    { id: "general", label: t("settings.navGeneral"), icon: <IconSliders size={15} /> },
+    {
+      id: "architecture",
+      label: t("settings.architecture.title"),
+      accent: "purple",
+      icon: <IconLayers size={14} />,
+    },
+    {
+      id: "general",
+      label: t("settings.navGeneral"),
+      accent: "blue",
+      icon: <IconSliders size={14} />,
+    },
     {
       id: "permissions",
       label: t("settings.navPermissions"),
-      icon: <IconShield size={15} />,
+      accent: "amber",
+      icon: <IconShield size={14} />,
     },
-    { id: "projects", label: t("settings.navProjects"), icon: <IconFolder size={15} /> },
-    { id: "memory", label: t("settings.navMemory"), icon: <IconDatabase size={15} /> },
+    {
+      id: "projects",
+      label: t("settings.navProjects"),
+      accent: "gold",
+      icon: <IconFolder size={14} />,
+    },
+    {
+      id: "memory",
+      label: t("settings.navMemory"),
+      accent: "violet",
+      icon: <IconDatabase size={14} />,
+    },
   ];
 
   /* ------------------------------------------------------------------------ */
@@ -4494,6 +4685,43 @@ export function SettingsPage({
           </div>
 
           <div className="cy-page-card-actions">
+            {hasV1Bridge && v1ModelsList.length > 0 && (
+              v1BatchProbeRunning ? (
+                <>
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-sm"
+                    disabled
+                  >
+                    <IconRefresh size={12} className="cy-spin" />
+                    <span className="cy-tabular">
+                      {t("v1.probeAllProbing", {
+                        completed: v1BatchProbeProgress?.completed ?? 0,
+                        total: v1BatchProbeProgress?.total ?? v1ModelsList.length,
+                      })}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-ghost cy-btn-sm"
+                    onClick={handleCancelProbeAllV1Models}
+                  >
+                    <IconX size={12} />
+                    <span>{t("v1.probeAllCancel")}</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  className="cy-btn cy-btn-sm"
+                  disabled={modelsBusy || v1ProbingModelIds.size > 0}
+                  onClick={() => void handleProbeAllV1Models()}
+                >
+                  <IconZap size={12} />
+                  <span>{t("v1.probeAllModelsBtn")}</span>
+                </button>
+              )
+            )}
             <button
               type="button"
               className="cy-btn cy-btn-primary cy-btn-sm"
@@ -4504,6 +4732,87 @@ export function SettingsPage({
             </button>
           </div>
         </div>
+
+        {hasV1Bridge && v1BatchProbeProgress && (
+          <div className="cy-probe-batch-bar" role="status" aria-live="polite">
+            <div className="cy-probe-batch-top">
+              <span className="cy-probe-batch-title">
+                {v1BatchProbeRunning ? (
+                  <IconRefresh size={13} className="cy-spin" />
+                ) : v1BatchProbeProgress.failed > 0 ? (
+                  <IconAlert size={13} />
+                ) : (
+                  <IconCheck size={13} />
+                )}
+                <span className="cy-tabular">
+                  {v1BatchProbeRunning
+                    ? t("v1.probeAllSummaryRunning", {
+                        completed: v1BatchProbeProgress.completed,
+                        total: v1BatchProbeProgress.total,
+                      })
+                    : v1BatchProbeProgress.cancelled
+                      ? t("v1.probeAllCancelled", {
+                          completed: v1BatchProbeProgress.completed,
+                          total: v1BatchProbeProgress.total,
+                          passed: v1BatchProbeProgress.passed,
+                          failed: v1BatchProbeProgress.failed,
+                        })
+                      : t("v1.probeAllSummaryDone", {
+                          passed: v1BatchProbeProgress.passed,
+                          total: v1BatchProbeProgress.total,
+                        })}
+                </span>
+              </span>
+              <div className="cy-probe-batch-stats">
+                <span className="cy-pill cy-tabular" data-tone="done">
+                  {t("v1.probeAllPassedCount", {
+                    count: v1BatchProbeProgress.passed,
+                  })}
+                </span>
+                {v1BatchProbeProgress.failed > 0 && (
+                  <span className="cy-pill cy-tabular" data-tone="error">
+                    {t("v1.probeAllFailedCount", {
+                      count: v1BatchProbeProgress.failed,
+                    })}
+                  </span>
+                )}
+                {!v1BatchProbeRunning && (
+                  <button
+                    type="button"
+                    className="cy-icon-btn"
+                    aria-label={t("app.close")}
+                    title={t("app.close")}
+                    onClick={() => setV1BatchProbeProgress(null)}
+                  >
+                    <IconX size={12} />
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="cy-probe-batch-track">
+              <div
+                className={cn(
+                  "cy-probe-batch-fill",
+                  v1BatchProbeProgress.failed > 0 &&
+                    (v1BatchProbeProgress.passed === 0
+                      ? "all-failed"
+                      : "has-failures")
+                )}
+                style={{
+                  width: `${
+                    v1BatchProbeProgress.total > 0
+                      ? Math.round(
+                          (v1BatchProbeProgress.completed /
+                            v1BatchProbeProgress.total) *
+                            100
+                        )
+                      : 0
+                  }%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         {hasV1Bridge ? (
           v1ModelsList.length === 0 ? (
@@ -4522,7 +4831,8 @@ export function SettingsPage({
                   ? v1ServicesById.get(model.service_id)
                   : undefined;
                 const isRemoving = removingModelId === model.id;
-                const isProbing = v1ProbingModelId === model.id;
+                const isProbing = v1ProbingModelIds.has(model.id);
+                const probeError = v1ProbeErrorsByModel[model.id];
                 const isCapsOpen = v1OpenCapsId === model.id;
                 const caps = v1CapsByModel[model.id];
                 const isLoadingCaps = v1LoadingCapsId === model.id;
@@ -4600,6 +4910,12 @@ export function SettingsPage({
                             </span>
                           )}
                         </div>
+                        {probeError && (
+                          <div className="cy-model-probe-error" role="alert">
+                            <IconAlert size={12} />
+                            <span>{probeError}</span>
+                          </div>
+                        )}
                       </div>
 
                       <div className="cy-custom-model-actions">
@@ -4630,7 +4946,7 @@ export function SettingsPage({
                             <button
                               type="button"
                               className="cy-btn cy-btn-sm"
-                              disabled={modelsBusy || isProbing}
+                              disabled={modelsBusy || isProbing || v1BatchProbeRunning}
                               onClick={() => void handleProbeV1Model(model.id)}
                             >
                               {isProbing ? (
@@ -7015,22 +7331,30 @@ export function SettingsPage({
         </div>
 
         <nav className="cy-settings-nav" role="tablist" aria-orientation="vertical">
-          {navItems.map((item) => {
-            const active = section === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                className={cn("cy-settings-nav-item", active && "is-active")}
-                onClick={() => setSection(item.id)}
-              >
-                {item.icon}
-                <span className="cy-settings-nav-label">{item.label}</span>
-              </button>
-            );
-          })}
+          <div className="cy-settings-nav-group">
+            {navItems.map((item) => {
+              const active = section === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={cn("cy-settings-nav-item", active && "is-active")}
+                  onClick={() => setSection(item.id)}
+                >
+                  <span
+                    className="cy-settings-nav-icon"
+                    data-accent={item.accent}
+                    aria-hidden="true"
+                  >
+                    {item.icon}
+                  </span>
+                  <span className="cy-settings-nav-label">{item.label}</span>
+                </button>
+              );
+            })}
+          </div>
         </nav>
 
         <div className="cy-settings-rail-footer">
@@ -7048,11 +7372,38 @@ export function SettingsPage({
         </div>
       </aside>
 
-      {/* Right Scrollable Settings Content Pane (max-width 820px) */}
+      {/* Right Scrollable Settings Content Pane */}
       <main className="cy-settings-content">
-        <div key={section} className="cy-settings-container">
+        <div
+          key={section}
+          className={cn(
+            "cy-settings-container",
+            section === "cli" && "is-wide"
+          )}
+        >
           {section === "account" && renderAccountSection()}
           {section === "models" && renderModelsSection()}
+          {section === "cli" && (
+            <>
+              <div className="cy-settings-section-header">
+                <div>
+                  <h1 className="cy-settings-section-title">{t("settings.cliTitle")}</h1>
+                  <p className="cy-settings-section-subtitle">
+                    {t("settings.cliSubtitle")}
+                  </p>
+                </div>
+              </div>
+              <CliWorkersPanel
+                showSearch
+                onNotify={onNotify}
+                projects={projects}
+                liveCliTurns={liveCliTurns}
+                onStartCliChat={onStartCliChat}
+                onOpenChat={onOpenChat}
+                onCancelRun={onCancelRun}
+              />
+            </>
+          )}
           {section === "intensity" && (
             <IntensitySettingsSection
               v1Capabilities={effectiveV1Caps}

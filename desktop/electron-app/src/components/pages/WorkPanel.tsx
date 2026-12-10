@@ -224,7 +224,7 @@ export type WorkPanelTab = "work" | "memory" | "credentials";
 
 interface Props {
   tab: WorkPanelTab;
-  variant?: "panel" | "page";
+  variant?: "panel" | "page" | "embedded";
   onSelectTab?: (tab: WorkPanelTab) => void;
   coordinatorName?: string | null;
   memoryChat?: Pick<V1Chat, "id" | "project_id">;
@@ -394,6 +394,7 @@ export function WorkPanel({
   onPickProject, onOpenChat, onClose, onPlanInChat, onCreated, onRefreshWork,
 }: Props) {
   const isPage = variant === "page";
+  const isEmbedded = variant === "embedded";
   const { locale } = useI18n();
   const chinese = locale === "zh-CN";
   const displayName = coordinatorName?.trim() || "Subwake";
@@ -932,61 +933,72 @@ export function WorkPanel({
 
   return (
     <aside
-      className={isPage ? "cy-work-panel is-page" : "cy-work-panel"}
+      className={isEmbedded ? "cy-work-panel is-embedded" : isPage ? "cy-work-panel is-page" : "cy-work-panel"}
       id={isPage ? "cy-automations-work-page" : "cy-coordinator-work-panel"}
-      aria-labelledby={isPage ? "cy-work-page-heading" : "cy-work-heading"}
+      aria-labelledby={isEmbedded ? undefined : isPage ? "cy-work-page-heading" : "cy-work-heading"}
       onKeyDown={(event) => {
-        if (!isPage && event.key === "Escape" && !event.defaultPrevented) {
+        if (event.key !== "Escape" || event.defaultPrevented) return;
+        if (isEmbedded) {
+          if (editor) {
+            event.preventDefault();
+            event.stopPropagation();
+            setEditor(null);
+          }
+          return;
+        }
+        if (!isPage) {
           event.preventDefault();
           event.stopPropagation();
           onClose();
         }
       }}
     >
-      <header className="cy-work-header">
-        <div className="cy-work-header-title">
-          <h2 ref={headingRef} id={isPage ? "cy-work-page-heading" : "cy-work-heading"} tabIndex={-1}>
-            {isPage ? copy.pageTitle : copy[tab]}
-          </h2>
-          {isPage && onSelectTab && (
-            <div className="cy-coordinator-tools cy-work-page-tabs" role="tablist" aria-label={copy.pageTitle}>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "work"}
-                className={tab === "work" ? "cy-btn cy-btn-ghost cy-btn-sm is-active" : "cy-btn cy-btn-ghost cy-btn-sm"}
-                onClick={() => { setEditor(null); onSelectTab("work"); }}
-              >
-                <IconCalendar size={14} /><span>{copy.work} ({items.length})</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "memory"}
-                className={tab === "memory" ? "cy-btn cy-btn-ghost cy-btn-sm is-active" : "cy-btn cy-btn-ghost cy-btn-sm"}
-                onClick={() => { setEditor(null); onSelectTab("memory"); }}
-              >
-                <IconDatabase size={14} /><span>{copy.memory}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === "credentials"}
-                className={tab === "credentials" ? "cy-btn cy-btn-ghost cy-btn-sm is-active" : "cy-btn cy-btn-ghost cy-btn-sm"}
-                onClick={() => { setEditor(null); onSelectTab("credentials"); }}
-              >
-                <IconKey size={14} /><span>{copy.credentials}</span>
-              </button>
-            </div>
+      {!isEmbedded && (
+        <header className="cy-work-header">
+          <div className="cy-work-header-title">
+            <h2 ref={headingRef} id={isPage ? "cy-work-page-heading" : "cy-work-heading"} tabIndex={-1}>
+              {isPage ? copy.pageTitle : copy[tab]}
+            </h2>
+            {isPage && onSelectTab && (
+              <div className="cy-coordinator-tools cy-work-page-tabs" role="tablist" aria-label={copy.pageTitle}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "work"}
+                  className={tab === "work" ? "cy-btn cy-btn-ghost cy-btn-sm is-active" : "cy-btn cy-btn-ghost cy-btn-sm"}
+                  onClick={() => { setEditor(null); onSelectTab("work"); }}
+                >
+                  <IconCalendar size={14} /><span>{copy.work} ({items.length})</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "memory"}
+                  className={tab === "memory" ? "cy-btn cy-btn-ghost cy-btn-sm is-active" : "cy-btn cy-btn-ghost cy-btn-sm"}
+                  onClick={() => { setEditor(null); onSelectTab("memory"); }}
+                >
+                  <IconDatabase size={14} /><span>{copy.memory}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === "credentials"}
+                  className={tab === "credentials" ? "cy-btn cy-btn-ghost cy-btn-sm is-active" : "cy-btn cy-btn-ghost cy-btn-sm"}
+                  onClick={() => { setEditor(null); onSelectTab("credentials"); }}
+                >
+                  <IconKey size={14} /><span>{copy.credentials}</span>
+                </button>
+              </div>
+            )}
+          </div>
+          {!isPage && (
+            <button type="button" className="cy-icon-btn" onClick={onClose} aria-label={copy.dismiss} title={copy.dismiss}>
+              <IconX size={16} />
+            </button>
           )}
-        </div>
-        {!isPage && (
-          <button type="button" className="cy-icon-btn" onClick={onClose} aria-label={copy.dismiss} title={copy.dismiss}>
-            <IconX size={16} />
-          </button>
-        )}
-      </header>
-      <div className="cy-work-inner">
+        </header>
+      )}
+      <div className={isEmbedded ? "cy-work-inner is-embedded" : "cy-work-inner"}>
         {(error || (tab === "work" && workError)) && <div className="cy-work-banner cy-work-error" role="alert">
           <span>{error || workError}</span>
           {error && <button type="button" className="cy-btn cy-btn-sm" onClick={() => setError("")}>{copy.dismiss}</button>}

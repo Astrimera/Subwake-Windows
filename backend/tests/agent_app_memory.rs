@@ -415,6 +415,162 @@ async fn coordinator_uses_the_saved_model_connection_without_rebinding_its_crede
     Ok(())
 }
 
+#[tokio::test]
+async fn coordinator_controls_cli_workers_system_memory_and_bridges_via_subwake_app() -> Result<()> {
+    let mock = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(request): Json<Value>| async move {
+            let last = last_chat_tool(&request);
+            let answer = match last.as_ref().map(|(id, _)| *id) {
+                None => call(
+                    "desc_cli",
+                    "subwake_app",
+                    json!({"action": "describe", "group": "cli"}),
+                ),
+                Some("desc_cli") => {
+                    assert_eq!(last.as_ref().unwrap().1["ok"], true);
+                    call(
+                        "cli_create",
+                        "subwake_app",
+                        json!({
+                            "action": "cli.create",
+                            "body": {
+                                "name": "Antigravity Custom",
+                                "kind": "antigravity",
+                                "command": "C:\\Tools\\agy.exe",
+                                "protocol": "auto",
+                                "env": {"ANTIGRAVITY_API_KEY": "FIXTURE_CLI_SECRET_KEY"},
+                                "enabled": true
+                            }
+                        }),
+                    )
+                }
+                Some("cli_create") => {
+                    let res = &last.as_ref().unwrap().1;
+                    assert_eq!(res["ok"], true, "{res}");
+                    assert!(
+                        !res.to_string().contains("FIXTURE_CLI_SECRET_KEY"),
+                        "cli.create response must redact env_json"
+                    );
+                    let worker_id = res["data"]["id"].as_str().expect("worker id");
+                    call(
+                        "cli_update",
+                        "subwake_app",
+                        json!({
+                            "action": "cli.update",
+                            "id": worker_id,
+                            "body": {"model": "gemini-2.5-pro", "enabled": false}
+                        }),
+                    )
+                }
+                Some("cli_update") => {
+                    assert_eq!(last.as_ref().unwrap().1["ok"], true);
+                    call("cli_list", "subwake_app", json!({"action": "cli.list"}))
+                }
+                Some("cli_list") => {
+                    let res = &last.as_ref().unwrap().1;
+                    assert_eq!(res["ok"], true, "{res}");
+                    assert!(
+                        !res.to_string().contains("FIXTURE_CLI_SECRET_KEY"),
+                        "cli.list response must redact env_json"
+                    );
+                    call(
+                        "arch_update",
+                        "subwake_app",
+                        json!({
+                            "action": "system.agent_architecture_update",
+                            "body": {
+                                "architecture": "codex",
+                                "compact_after_tokens": 48000,
+                                "retain_recent_tokens": 12000
+                            }
+                        }),
+                    )
+                }
+                Some("arch_update") => {
+                    assert_eq!(last.as_ref().unwrap().1["ok"], true);
+                    call(
+                        "dream_update",
+                        "subwake_app",
+                        json!({
+                            "action": "memory.dream_update",
+                            "body": {"enabled": true, "idle_minutes": 45}
+                        }),
+                    )
+                }
+                Some("dream_update") => {
+                    assert_eq!(last.as_ref().unwrap().1["ok"], true);
+                    call(
+                        "qq_status",
+                        "subwake_app",
+                        json!({"action": "extension.qq_status"}),
+                    )
+                }
+                Some("qq_status") => {
+                    assert_eq!(last.as_ref().unwrap().1["ok"], true);
+                    call(
+                        "self_rewind",
+                        "subwake_app",
+                        json!({
+                            "action": "chat.rewind",
+                            "id": "top",
+                            "body": {"target_message_seq": 1}
+                        }),
+                    )
+                }
+                Some("self_rewind") => {
+                    assert_eq!(last.as_ref().unwrap().1["ok"], false);
+                    Answer::Text("All controls verified.")
+                }
+                _ => Answer::Text("Done."),
+            };
+            chat_sse(answer)
+        }),
+    ))
+    .await?;
+
+    let tmp = tempfile::tempdir()?;
+    let back = Backend::start(&tmp.path().join("data"), &tmp.path().join("unused")).await?;
+    back.add_model(&mock.url, "coordinator", "chat_completions")
+        .await?;
+    back.put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    back.patch("/permissions", json!({"write":"allow"})).await?;
+
+    let top_run = run(&back, "top", "exercise full subwake control plane").await?;
+
+    let cli = back.get("/acp-workers").await?;
+    let workers = array(&cli["items"]);
+    assert_eq!(workers.len(), 1);
+    assert_eq!(workers[0]["name"], "Antigravity Custom");
+    assert_eq!(workers[0]["kind"], "antigravity");
+    assert_eq!(workers[0]["command"], "C:\\Tools\\agy.exe");
+    assert_eq!(workers[0]["model"], "gemini-2.5-pro");
+    assert_eq!(workers[0]["enabled"], false);
+
+    let arch = back.get("/agent-architecture").await?;
+    assert_eq!(arch["architecture"], "codex");
+    assert_eq!(arch["compact_after_tokens"], 48000);
+
+    let dream = back.get("/memory/dream-settings").await?;
+    assert_eq!(dream["idle_minutes"], 45);
+
+    let messages = back.get("/chats/top/messages").await?;
+    let all_json = messages.to_string();
+    assert!(
+        !all_json.contains("FIXTURE_CLI_SECRET_KEY"),
+        "secret CLI env var must never appear in chat transcript"
+    );
+    let tool_outputs: Vec<_> = array(&messages["messages"])
+        .iter()
+        .filter(|m| m["run_id"] == top_run && m["item"]["type"] == "tool")
+        .collect();
+    assert_eq!(tool_outputs.len(), 8);
+
+    back.stop().await?;
+    Ok(())
+}
+
 async fn run(back: &Backend, chat: &str, input: &str) -> Result<String> {
     let receipt = back
         .post(

@@ -20,6 +20,11 @@ import { useI18n } from "../i18n";
 import { ModelProbeStatus } from "./ModelProbeStatus";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
 import { hasV1Feature, v1Api } from "../lib/v1Client";
+import {
+  formatBatchProbeError,
+  runBatchModelProbe,
+  type BatchModelProbeProgress,
+} from "../lib/modelBatchProbe";
 import { cn } from "../lib/format";
 import { ChatgptSubscriptionCard } from "./ChatgptSubscriptionCard";
 import { CustomSelect } from "./CustomSelect";
@@ -246,7 +251,16 @@ export function ModelsModal({
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [savedModelId, setSavedModelId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
-  const [probingModelId, setProbingModelId] = useState<string | null>(null);
+  const [probingModelIds, setProbingModelIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [batchProbeRunning, setBatchProbeRunning] = useState(false);
+  const [batchProbeProgress, setBatchProbeProgress] =
+    useState<BatchModelProbeProgress | null>(null);
+  const [probeErrorsByModel, setProbeErrorsByModel] = useState<
+    Record<string, string>
+  >({});
+  const batchProbeAbortRef = useRef<AbortController | null>(null);
 
   // Shared Model Services state
   const [addingService, setAddingService] = useState(false);
@@ -592,24 +606,138 @@ export function ModelsModal({
   /* Model CRUD & Probe                                                       */
   /* ------------------------------------------------------------------------ */
 
+  useEffect(() => {
+    if (!open) {
+      batchProbeAbortRef.current?.abort();
+      batchProbeAbortRef.current = null;
+      setBatchProbeRunning(false);
+      setProbingModelIds(new Set());
+    }
+    return () => {
+      batchProbeAbortRef.current?.abort();
+      batchProbeAbortRef.current = null;
+    };
+  }, [open]);
+
   const handleProbeModel = useCallback(
     async (modelId: string) => {
-      setProbingModelId(modelId);
+      setProbingModelIds((prev) => {
+        const next = new Set(prev);
+        next.add(modelId);
+        return next;
+      });
+      setProbeErrorsByModel((prev) => {
+        if (!(modelId in prev)) return prev;
+        const next = { ...prev };
+        delete next[modelId];
+        return next;
+      });
       setError("");
       try {
         await v1Api.probeModel(modelId);
         onToast(t("v1.probeModelOk"), "done");
       } catch (err) {
         const msg = errorMessage(err);
+        setProbeErrorsByModel((prev) => ({ ...prev, [modelId]: msg }));
         setError(msg);
         onToast(msg, "error");
       } finally {
-        setProbingModelId(null);
+        setProbingModelIds((prev) => {
+          const next = new Set(prev);
+          next.delete(modelId);
+          return next;
+        });
         void fetchCatalog();
       }
     },
     [fetchCatalog, onToast, t]
   );
+
+  const handleCancelProbeAllModels = useCallback(() => {
+    batchProbeAbortRef.current?.abort();
+  }, []);
+
+  const handleProbeAllModels = useCallback(async () => {
+    const ids = models.map((m) => m.id);
+    if (ids.length === 0 || batchProbeRunning) return;
+
+    batchProbeAbortRef.current?.abort();
+    const controller = new AbortController();
+    batchProbeAbortRef.current = controller;
+
+    setBatchProbeRunning(true);
+    setError("");
+    setBatchProbeProgress({
+      total: ids.length,
+      completed: 0,
+      passed: 0,
+      failed: 0,
+      activeIds: [],
+      cancelled: false,
+    });
+    setProbeErrorsByModel((prev) => {
+      const next = { ...prev };
+      for (const id of ids) delete next[id];
+      return next;
+    });
+
+    try {
+      const result = await runBatchModelProbe({
+        modelIds: ids,
+        concurrency: 3,
+        signal: controller.signal,
+        probe: (id) => v1Api.probeModel(id),
+        onProgress: (progress, latest) => {
+          if (batchProbeAbortRef.current !== controller) return;
+          setBatchProbeProgress(progress);
+          setProbingModelIds(new Set(progress.activeIds));
+          if (latest) {
+            setProbeErrorsByModel((prev) => {
+              const next = { ...prev };
+              if (latest.ok) {
+                delete next[latest.modelId];
+              } else {
+                next[latest.modelId] =
+                  latest.error || formatBatchProbeError(null);
+              }
+              return next;
+            });
+          }
+        },
+      });
+      if (batchProbeAbortRef.current !== controller) return;
+      setBatchProbeProgress(result);
+      if (result.cancelled) {
+        onToast(
+          t("v1.probeAllCancelled", {
+            completed: result.completed,
+            total: result.total,
+            passed: result.passed,
+            failed: result.failed,
+          }),
+          "info"
+        );
+      } else if (result.failed === 0) {
+        onToast(t("v1.probeAllOk", { total: result.total }), "done");
+      } else {
+        onToast(
+          t("v1.probeAllPartial", {
+            passed: result.passed,
+            failed: result.failed,
+          }),
+          "error"
+        );
+      }
+    } finally {
+      if (batchProbeAbortRef.current === controller) {
+        batchProbeAbortRef.current = null;
+        setBatchProbeRunning(false);
+        setProbingModelIds(new Set());
+        void fetchCatalog();
+        void notifyParentRefresh();
+      }
+    }
+  }, [models, batchProbeRunning, fetchCatalog, notifyParentRefresh, onToast, t]);
 
   const handleSubmitModelForm = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
@@ -1363,10 +1491,10 @@ export function ModelsModal({
           <button
             type="button"
             className="cy-btn cy-btn-sm cy-probe-inline-btn"
-            disabled={busy || probingModelId === editingId}
+            disabled={busy || probingModelIds.has(editingId) || batchProbeRunning}
             onClick={() => void handleProbeModel(editingId)}
           >
-            {probingModelId === editingId ? (
+            {probingModelIds.has(editingId) ? (
               <IconRefresh size={12} className="cy-spin" />
             ) : models.find((model) => model.id === editingId)?.last_probe?.ok ? (
               <IconCheck size={12} />
@@ -2115,6 +2243,43 @@ export function ModelsModal({
 
                   {!adding && !editingId && (
                     <div className="cy-page-card-actions">
+                      {models.length > 0 && (
+                        batchProbeRunning ? (
+                          <>
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-sm"
+                              disabled
+                            >
+                              <IconRefresh size={12} className="cy-spin" />
+                              <span className="cy-tabular">
+                                {t("v1.probeAllProbing", {
+                                  completed: batchProbeProgress?.completed ?? 0,
+                                  total: batchProbeProgress?.total ?? models.length,
+                                })}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-ghost cy-btn-sm"
+                              onClick={handleCancelProbeAllModels}
+                            >
+                              <IconX size={12} />
+                              <span>{t("v1.probeAllCancel")}</span>
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="cy-btn cy-btn-sm"
+                            disabled={busy || probingModelIds.size > 0}
+                            onClick={() => void handleProbeAllModels()}
+                          >
+                            <IconZap size={12} />
+                            <span>{t("v1.probeAllModelsBtn")}</span>
+                          </button>
+                        )
+                      )}
                       {hasDesktopBridge() && models.length > 0 && (
                         <button
                           type="button"
@@ -2139,6 +2304,87 @@ export function ModelsModal({
                   )}
                 </div>
 
+                {batchProbeProgress && (
+                  <div className="cy-probe-batch-bar" role="status" aria-live="polite">
+                    <div className="cy-probe-batch-top">
+                      <span className="cy-probe-batch-title">
+                        {batchProbeRunning ? (
+                          <IconRefresh size={13} className="cy-spin" />
+                        ) : batchProbeProgress.failed > 0 ? (
+                          <IconAlert size={13} />
+                        ) : (
+                          <IconCheck size={13} />
+                        )}
+                        <span className="cy-tabular">
+                          {batchProbeRunning
+                            ? t("v1.probeAllSummaryRunning", {
+                                completed: batchProbeProgress.completed,
+                                total: batchProbeProgress.total,
+                              })
+                            : batchProbeProgress.cancelled
+                              ? t("v1.probeAllCancelled", {
+                                  completed: batchProbeProgress.completed,
+                                  total: batchProbeProgress.total,
+                                  passed: batchProbeProgress.passed,
+                                  failed: batchProbeProgress.failed,
+                                })
+                              : t("v1.probeAllSummaryDone", {
+                                  passed: batchProbeProgress.passed,
+                                  total: batchProbeProgress.total,
+                                })}
+                        </span>
+                      </span>
+                      <div className="cy-probe-batch-stats">
+                        <span className="cy-pill cy-tabular" data-tone="done">
+                          {t("v1.probeAllPassedCount", {
+                            count: batchProbeProgress.passed,
+                          })}
+                        </span>
+                        {batchProbeProgress.failed > 0 && (
+                          <span className="cy-pill cy-tabular" data-tone="error">
+                            {t("v1.probeAllFailedCount", {
+                              count: batchProbeProgress.failed,
+                            })}
+                          </span>
+                        )}
+                        {!batchProbeRunning && (
+                          <button
+                            type="button"
+                            className="cy-icon-btn"
+                            aria-label={t("app.close")}
+                            title={t("app.close")}
+                            onClick={() => setBatchProbeProgress(null)}
+                          >
+                            <IconX size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="cy-probe-batch-track">
+                      <div
+                        className={cn(
+                          "cy-probe-batch-fill",
+                          batchProbeProgress.failed > 0 &&
+                            (batchProbeProgress.passed === 0
+                              ? "all-failed"
+                              : "has-failures")
+                        )}
+                        style={{
+                          width: `${
+                            batchProbeProgress.total > 0
+                              ? Math.round(
+                                  (batchProbeProgress.completed /
+                                    batchProbeProgress.total) *
+                                    100
+                                )
+                              : 0
+                          }%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
                 {models.length === 0 && !adding ? (
                   <div className="cy-models-empty">
                     <p>{t("models.customModelsEmpty")}</p>
@@ -2158,7 +2404,8 @@ export function ModelsModal({
                         : undefined;
                       const isRemoving = removingId === model.id;
                       const isCardEditing = editingId === model.id;
-                      const isProbing = probingModelId === model.id;
+                      const isProbing = probingModelIds.has(model.id);
+                      const probeError = probeErrorsByModel[model.id];
                       const isCapsOpen = openCapsModelId === model.id;
                       const caps = capsByModelId[model.id];
                       const isLoadingCaps = loadingCapsId === model.id;
@@ -2269,6 +2516,12 @@ export function ModelsModal({
                                   </span>
                                 )}
                               </div>
+                              {probeError && (
+                                <div className="cy-model-probe-error" role="alert">
+                                  <IconAlert size={12} />
+                                  <span>{probeError}</span>
+                                </div>
+                              )}
                             </div>
 
                             <div className="cy-custom-model-actions">
@@ -2297,7 +2550,7 @@ export function ModelsModal({
                                   <button
                                     type="button"
                                     className="cy-btn cy-btn-sm"
-                                    disabled={busy || isProbing}
+                                    disabled={busy || isProbing || batchProbeRunning}
                                     title={t("v1.probeModelBtn")}
                                     onClick={() => void handleProbeModel(model.id)}
                                   >

@@ -12,8 +12,17 @@ pub struct ParsedLine {
     pub session_id: Option<String>,
     pub text_delta: Option<String>,
     pub reasoning_delta: Option<String>,
+    pub activity: Option<String>,
     pub final_result: Option<String>,
     pub error_message: Option<String>,
+}
+
+#[derive(Default, Debug)]
+pub struct StreamFeed {
+    pub text_delta: Option<String>,
+    pub reasoning_delta: Option<String>,
+    pub activity: Option<String>,
+    pub session_id_discovered: Option<String>,
 }
 
 pub struct StreamAccumulator {
@@ -22,6 +31,8 @@ pub struct StreamAccumulator {
     pub streamed_text: String,
     pub final_result: Option<String>,
     pub error_message: Option<String>,
+    pub last_activity: Option<String>,
+    pub step_count: u64,
     plain_lines: Vec<String>,
 }
 
@@ -33,24 +44,38 @@ impl StreamAccumulator {
             streamed_text: String::new(),
             final_result: None,
             error_message: None,
+            last_activity: None,
+            step_count: 0,
             plain_lines: Vec::new(),
         }
     }
 
     /// Feed a single stdout line and return incremental `(text_delta, reasoning_delta)` for live SSE.
+    #[allow(dead_code)]
     pub fn feed_line(&mut self, raw_line: &str) -> (Option<String>, Option<String>) {
+        let f = self.feed_line_rich(raw_line);
+        (f.text_delta, f.reasoning_delta)
+    }
+
+    /// Feed a single stdout line and return rich streaming deltas, live tool/step activity,
+    /// and any newly discovered external session ID.
+    pub fn feed_line_rich(&mut self, raw_line: &str) -> StreamFeed {
         let cleaned = strip_ansi(raw_line);
         let trimmed = cleaned.trim();
         if trimmed.is_empty() {
-            return (None, None);
+            return StreamFeed::default();
         }
 
         if self.mode == CliOutputMode::StreamJson && trimmed.starts_with('{') {
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
                 let parsed = parse_json_event(&val);
+                let mut session_id_discovered = None;
                 if let Some(sid) = parsed.session_id
                     && !sid.trim().is_empty()
                 {
+                    if self.session_id.as_deref() != Some(sid.as_str()) {
+                        session_id_discovered = Some(sid.clone());
+                    }
                     self.session_id = Some(sid);
                 }
                 if let Some(err) = parsed.error_message {
@@ -65,8 +90,20 @@ impl StreamAccumulator {
                 if let Some(ref delta) = text_delta {
                     self.streamed_text.push_str(delta);
                 }
-                let reasoning = parsed.reasoning_delta.filter(|s| !s.is_empty());
-                return (text_delta, reasoning);
+                let reasoning_delta = parsed.reasoning_delta.filter(|s| !s.is_empty());
+                let activity = parsed.activity.filter(|s| !s.trim().is_empty());
+                if let Some(ref act) = activity {
+                    if self.last_activity.as_deref() != Some(act.as_str()) {
+                        self.step_count += 1;
+                        self.last_activity = Some(act.clone());
+                    }
+                }
+                return StreamFeed {
+                    text_delta,
+                    reasoning_delta,
+                    activity,
+                    session_id_discovered,
+                };
             }
         }
 
@@ -83,10 +120,18 @@ impl StreamAccumulator {
                     format!("\n{trimmed}")
                 };
                 self.streamed_text.push_str(&chunk);
-                return (Some(chunk), None);
+                let preview = clip_status(trimmed, 96);
+                self.last_activity = Some(preview.clone());
+                self.step_count += 1;
+                return StreamFeed {
+                    text_delta: Some(chunk),
+                    reasoning_delta: None,
+                    activity: Some(preview),
+                    session_id_discovered: None,
+                };
             }
         }
-        (None, None)
+        StreamFeed::default()
     }
 
     pub fn into_final_text(self) -> String {
@@ -158,7 +203,16 @@ fn extract_session_id(v: &Value) -> Option<String> {
             return Some(s.to_owned());
         }
     }
-    for nested in ["session", "thread", "data", "part", "metadata"] {
+    for nested in [
+        "session",
+        "thread",
+        "data",
+        "part",
+        "metadata",
+        "init",
+        "result",
+        "step_update",
+    ] {
         if let Some(obj) = v.get(nested)
             && obj.is_object()
             && let Some(sid) = extract_session_id(obj)
@@ -169,9 +223,58 @@ fn extract_session_id(v: &Value) -> Option<String> {
     None
 }
 
-fn extract_content_blocks(blocks: &[Value]) -> (String, String) {
+fn clip_status(raw: &str, max_chars: usize) -> String {
+    let single: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if single.chars().count() <= max_chars {
+        single
+    } else {
+        let prefix: String = single.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
+    }
+}
+
+fn summarize_tool_params(params: &Value) -> Option<String> {
+    let obj = params.as_object()?;
+    for key in [
+        "CommandLine",
+        "command",
+        "cmd",
+        "Path",
+        "path",
+        "file_path",
+        "TargetFile",
+        "AbsolutePath",
+        "DirectoryPath",
+        "Query",
+        "query",
+        "pattern",
+        "Url",
+        "url",
+        "SearchPath",
+    ] {
+        if let Some(val) = obj.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(clip_status(val, 72));
+        }
+    }
+    None
+}
+
+fn format_tool_activity(verb: &str, name: &str, params: &Value) -> String {
+    let clean_name = name.trim();
+    if let Some(summary) = summarize_tool_params(params) {
+        format!("{verb}: {clean_name} ({summary})")
+    } else {
+        format!("{verb}: {clean_name}")
+    }
+}
+
+fn extract_content_blocks(blocks: &[Value]) -> (String, String, Option<String>) {
     let mut text = String::new();
     let mut reasoning = String::new();
+    let mut tool_activity = None;
     for b in blocks {
         let btype = b["type"].as_str().unwrap_or("");
         match btype {
@@ -185,10 +288,16 @@ fn extract_content_blocks(blocks: &[Value]) -> (String, String) {
                     reasoning.push_str(t);
                 }
             }
+            "tool_use" | "tool_call" => {
+                if let Some(name) = b["name"].as_str().filter(|s| !s.trim().is_empty()) {
+                    let params = b.get("input").or_else(|| b.get("arguments")).unwrap_or(&Value::Null);
+                    tool_activity = Some(format_tool_activity("调用工具", name, params));
+                }
+            }
             _ => {}
         }
     }
-    (text, reasoning)
+    (text, reasoning, tool_activity)
 }
 
 fn parse_json_event(v: &Value) -> ParsedLine {
@@ -197,14 +306,22 @@ fn parse_json_event(v: &Value) -> ParsedLine {
         ..Default::default()
     };
 
-    let ev_type = v["type"].as_str().unwrap_or("");
+    let ev_type = v["type"]
+        .as_str()
+        .or_else(|| v["event"].as_str())
+        .unwrap_or("");
 
-    // 1. Error events across CLIs
-    if ev_type == "error" || v["is_error"].as_bool() == Some(true) {
+    // 1. Error events across CLIs (including Antigravity CLI `result.status == "ERROR"`)
+    let agy_error_status = v["status"].as_str() == Some("ERROR")
+        || v["result"]["status"].as_str() == Some("ERROR");
+    if ev_type == "error" || v["is_error"].as_bool() == Some(true) || agy_error_status {
         if let Some(msg) = v["error"]
             .as_str()
             .or_else(|| v["error"]["message"].as_str())
+            .or_else(|| v["result"]["error"].as_str())
+            .or_else(|| v["result"]["error"]["message"].as_str())
             .or_else(|| v["message"].as_str())
+            .or_else(|| v["result"]["response"].as_str())
             .or_else(|| v["result"].as_str())
         {
             out.error_message = Some(msg.to_owned());
@@ -212,6 +329,74 @@ fn parse_json_event(v: &Value) -> ParsedLine {
     }
 
     match ev_type {
+        "init" | "system" | "thread.started" => {
+            if ev_type == "init"
+                || ev_type == "thread.started"
+                || v["subtype"].as_str() == Some("init")
+            {
+                out.activity = Some("已连接 CLI 会话，正在分析请求…".into());
+            }
+        }
+        // Google Antigravity CLI (`agy --output-format stream-json`) incremental step_update event
+        "step_update" => {
+            let su = v.get("step_update").filter(|x| x.is_object()).unwrap_or(v);
+            let step_type = su["step_type"].as_str().unwrap_or("");
+            let state = su["state"].as_str().unwrap_or("");
+            if step_type == "tool" {
+                let tool_name = su["tool_name"]
+                    .as_str()
+                    .or_else(|| su["tool_info"]["name"].as_str())
+                    .unwrap_or("tool");
+                let params = su
+                    .get("tool_info")
+                    .and_then(|info| info.get("parameters"))
+                    .unwrap_or(&Value::Null);
+                let act = match state {
+                    "ERROR" | "FAILED" => {
+                        let err_msg = su["tool_info"]["error"]["message"]
+                            .as_str()
+                            .map(|m| clip_status(m, 80))
+                            .unwrap_or_else(|| "执行失败".into());
+                        format!("工具失败: {tool_name} ({err_msg})")
+                    }
+                    "DONE" | "COMPLETED" => {
+                        if let Some(dur) = su["duration_seconds"].as_f64() {
+                            format!("完成工具: {tool_name} ({dur:.1}s)")
+                        } else {
+                            format!("完成工具: {tool_name}")
+                        }
+                    }
+                    _ => format_tool_activity("调用工具", tool_name, params),
+                };
+                out.activity = Some(act);
+            } else if step_type == "thinking" {
+                out.activity = Some("正在深度思考…".into());
+            }
+            if let Some(delta) = su["text_delta"]
+                .as_str()
+                .or_else(|| su["delta"].as_str())
+                .or_else(|| {
+                    (step_type == "agent_response")
+                        .then(|| su["text"].as_str())
+                        .flatten()
+                })
+            {
+                out.text_delta = Some(delta.to_owned());
+                if out.activity.is_none() && !delta.trim().is_empty() {
+                    out.activity = Some("正在生成回复…".into());
+                }
+            }
+            if let Some(thinking) = su["thinking_delta"]
+                .as_str()
+                .or_else(|| su["thought_delta"].as_str())
+                .or_else(|| su["reasoning_delta"].as_str())
+            {
+                out.reasoning_delta = Some(thinking.to_owned());
+                if out.activity.is_none() {
+                    out.activity = Some("正在思考…".into());
+                }
+            }
+        }
         // Claude Code / Anthropic stream_event
         "stream_event" => {
             let ev = &v["event"];
@@ -222,17 +407,27 @@ fn parse_json_event(v: &Value) -> ParsedLine {
                 } else if delta["type"] == "thinking_delta" {
                     out.reasoning_delta = delta["thinking"].as_str().map(str::to_owned);
                 }
+            } else if ev["type"] == "content_block_start" {
+                let block = &ev["content_block"];
+                if block["type"] == "tool_use"
+                    && let Some(name) = block["name"].as_str()
+                {
+                    out.activity = Some(format!("调用工具: {name}"));
+                }
             }
         }
         // Claude Code / Droid / Vibe / Cursor assistant turn message
         "assistant" => {
             if let Some(blocks) = v["message"]["content"].as_array() {
-                let (t, r) = extract_content_blocks(blocks);
+                let (t, r, tool_act) = extract_content_blocks(blocks);
                 if !t.is_empty() {
                     out.text_delta = Some(t);
                 }
                 if !r.is_empty() {
                     out.reasoning_delta = Some(r);
+                }
+                if tool_act.is_some() {
+                    out.activity = tool_act;
                 }
             } else if let Some(s) = v["message"]["content"]
                 .as_str()
@@ -242,10 +437,14 @@ fn parse_json_event(v: &Value) -> ParsedLine {
                 out.text_delta = Some(s.to_owned());
             }
         }
-        // Claude Code / Gemini / Qwen / Cursor final result event
+        // Claude Code / Gemini / Antigravity / Qwen / Cursor final result event
         "result" | "completion" | "done" => {
+            out.activity = Some("已完成执行".into());
             if let Some(res) = v["result"]
                 .as_str()
+                .or_else(|| v["result"]["response"].as_str())
+                .or_else(|| v["result"]["text"].as_str())
+                .or_else(|| v["result"]["output"].as_str())
                 .or_else(|| v["response"].as_str())
                 .or_else(|| v["text"].as_str())
                 .or_else(|| v["output"].as_str())
@@ -253,29 +452,84 @@ fn parse_json_event(v: &Value) -> ParsedLine {
                 out.final_result = Some(res.to_owned());
             }
         }
-        // Codex CLI (`codex exec --json`): item.completed / item.updated / item.delta
-        "item.completed" | "item.updated" => {
+        // Codex CLI (`codex exec --json`): item.started / item.completed / item.updated
+        "item.started" | "item.completed" | "item.updated" => {
             let item = &v["item"];
             let itype = item["type"].as_str().unwrap_or("");
+            let started = ev_type == "item.started";
             if matches!(itype, "agent_message" | "assistant_message" | "message") {
-                if let Some(t) = item["text"].as_str() {
-                    out.final_result = Some(t.to_owned());
-                    out.text_delta = Some(t.to_owned());
-                } else if let Some(blocks) = item["content"].as_array() {
-                    let (t, r) = extract_content_blocks(blocks);
-                    if !t.is_empty() {
-                        out.final_result = Some(t.clone());
-                        out.text_delta = Some(t);
-                    }
-                    if !r.is_empty() {
-                        out.reasoning_delta = Some(r);
+                if !started {
+                    if let Some(t) = item["text"].as_str() {
+                        out.final_result = Some(t.to_owned());
+                        out.text_delta = Some(t.to_owned());
+                    } else if let Some(blocks) = item["content"].as_array() {
+                        let (t, r, tool_act) = extract_content_blocks(blocks);
+                        if !t.is_empty() {
+                            out.final_result = Some(t.clone());
+                            out.text_delta = Some(t);
+                        }
+                        if !r.is_empty() {
+                            out.reasoning_delta = Some(r);
+                        }
+                        if tool_act.is_some() {
+                            out.activity = tool_act;
+                        }
                     }
                 }
             } else if itype == "reasoning" {
                 if let Some(t) = item["text"].as_str() {
                     out.reasoning_delta = Some(t.to_owned());
                 }
+                out.activity = Some("正在推理…".into());
+            } else if itype == "command_execution" {
+                let cmd = item["command"].as_str().map(|c| clip_status(c, 72));
+                out.activity = Some(match (started, cmd) {
+                    (true, Some(c)) => format!("执行命令: {c}"),
+                    (false, Some(c)) => format!("命令完成: {c}"),
+                    (true, None) => "正在执行命令…".into(),
+                    (false, None) => "命令执行完成".into(),
+                });
+            } else if itype == "file_change" {
+                out.activity = Some(if started {
+                    "正在修改文件…".into()
+                } else {
+                    "已完成文件修改".into()
+                });
+            } else if itype == "mcp_tool_call" {
+                let name = item["tool"].as_str().or_else(|| item["name"].as_str()).unwrap_or("mcp");
+                out.activity = Some(if started {
+                    format!("调用 MCP: {name}")
+                } else {
+                    format!("完成 MCP: {name}")
+                });
+            } else if itype == "web_search" {
+                out.activity = Some("正在联网检索…".into());
             }
+        }
+        "tool_use" | "tool_call" => {
+            let name = v["tool_name"]
+                .as_str()
+                .or_else(|| v["name"].as_str())
+                .or_else(|| v["tool"]["name"].as_str())
+                .unwrap_or("tool");
+            let params = v
+                .get("parameters")
+                .or_else(|| v.get("input"))
+                .or_else(|| v.get("arguments"))
+                .unwrap_or(&Value::Null);
+            out.activity = Some(format_tool_activity("调用工具", name, params));
+        }
+        "tool_result" => {
+            let name = v["tool_name"]
+                .as_str()
+                .or_else(|| v["name"].as_str())
+                .unwrap_or("tool");
+            let status = v["status"].as_str().unwrap_or("ok");
+            out.activity = Some(if status.eq_ignore_ascii_case("error") {
+                format!("工具报错: {name}")
+            } else {
+                format!("完成工具: {name}")
+            });
         }
         // Gemini / Qwen / Goose / Vibe / Pi message & text events
         "message" | "message_update" | "text" | "content_delta" | "agent_message" => {
@@ -296,12 +550,15 @@ fn parse_json_event(v: &Value) -> ParsedLine {
                     .as_array()
                     .or_else(|| v["message"]["content"].as_array())
                 {
-                    let (t, r) = extract_content_blocks(blocks);
+                    let (t, r, tool_act) = extract_content_blocks(blocks);
                     if !t.is_empty() {
                         out.text_delta = Some(t);
                     }
                     if !r.is_empty() {
                         out.reasoning_delta = Some(r);
+                    }
+                    if tool_act.is_some() {
+                        out.activity = tool_act;
                     }
                 }
             }
@@ -315,6 +572,7 @@ fn parse_json_event(v: &Value) -> ParsedLine {
             {
                 out.reasoning_delta = Some(t.to_owned());
             }
+            out.activity = Some("正在思考…".into());
         }
         _ => {
             // OpenCode / Kilo / Cline / Copilot / Amp / Auggie generic JSON envelopes
@@ -325,6 +583,19 @@ fn parse_json_event(v: &Value) -> ParsedLine {
                     }
                     Some("reasoning") => {
                         out.reasoning_delta = part["text"].as_str().map(str::to_owned);
+                        out.activity = Some("正在思考…".into());
+                    }
+                    Some("tool" | "tool-invocation" | "tool_use") => {
+                        let name = part["tool"]
+                            .as_str()
+                            .or_else(|| part["name"].as_str())
+                            .unwrap_or("tool");
+                        let params = part
+                            .get("state")
+                            .and_then(|s| s.get("input"))
+                            .or_else(|| part.get("input"))
+                            .unwrap_or(&Value::Null);
+                        out.activity = Some(format_tool_activity("调用工具", name, params));
                     }
                     _ => {}
                 }
@@ -391,5 +662,61 @@ mod tests {
         let (p1, _) = plain.feed_line("\x1b[32mAll tests passed\x1b[0m");
         assert_eq!(p1.as_deref(), Some("All tests passed"));
         assert_eq!(plain.into_final_text(), "All tests passed");
+    }
+
+    #[test]
+    fn parses_antigravity_cli_stream_json_events() {
+        let mut acc = StreamAccumulator::new(CliOutputMode::StreamJson);
+        acc.feed_line(r#"{"event":"init","init":{"conversation_id":"055a398f-db14-4c5f-abbb-1bf03f8120a7"}}"#);
+        let (_, r1) = acc.feed_line(
+            r#"{"event":"step_update","step_update":{"step_type":"thinking","thinking_delta":"planning refactor"}}"#,
+        );
+        assert_eq!(r1.as_deref(), Some("planning refactor"));
+        let (d1, _) = acc.feed_line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Updated "}}"#,
+        );
+        let (d2, _) = acc.feed_line(
+            r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"adapters.rs"}}"#,
+        );
+        assert_eq!(d1.as_deref(), Some("Updated "));
+        assert_eq!(d2.as_deref(), Some("adapters.rs"));
+        acc.feed_line(
+            r#"{"event":"result","result":{"conversation_id":"055a398f-db14-4c5f-abbb-1bf03f8120a7","status":"SUCCESS","response":"Updated adapters.rs cleanly."}}"#,
+        );
+        assert_eq!(
+            acc.session_id.as_deref(),
+            Some("055a398f-db14-4c5f-abbb-1bf03f8120a7")
+        );
+        assert!(acc.error_message.is_none());
+        assert_eq!(acc.into_final_text(), "Updated adapters.rs cleanly.");
+
+        let mut err_acc = StreamAccumulator::new(CliOutputMode::StreamJson);
+        err_acc.feed_line(
+            r#"{"event":"result","result":{"conversation_id":"c-err","status":"ERROR","error":"auth expired"}}"#,
+        );
+        assert_eq!(err_acc.error_message.as_deref(), Some("auth expired"));
+
+        let mut tool_acc = StreamAccumulator::new(CliOutputMode::StreamJson);
+        let f_init = tool_acc.feed_line_rich(
+            r#"{"event":"init","conversation_id":"f2ab8a9c-2d17-4e42-a956-7e8df47f2279","init":{"cwd":"F:\\codey"}}"#,
+        );
+        assert_eq!(
+            f_init.session_id_discovered.as_deref(),
+            Some("f2ab8a9c-2d17-4e42-a956-7e8df47f2279")
+        );
+        assert!(f_init.activity.as_deref().unwrap_or("").contains("已连接"));
+
+        let f_tool = tool_acc.feed_line_rich(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"name":"read_file","parameters":{"Path":"F:\\codey\\README.md"}}}}"#,
+        );
+        assert_eq!(
+            f_tool.activity.as_deref(),
+            Some("调用工具: read_file (F:\\codey\\README.md)")
+        );
+        let f_done = tool_acc.feed_line_rich(
+            r#"{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"tool","tool_name":"read_file","duration_seconds":0.26}}"#,
+        );
+        assert_eq!(f_done.activity.as_deref(), Some("完成工具: read_file (0.3s)"));
+        assert!(tool_acc.step_count >= 3);
     }
 }

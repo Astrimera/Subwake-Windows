@@ -26,11 +26,17 @@ const {
   humanVelocityProgress,
 } = require(path.join(appRoot, "electron", "humanTrajectory.cjs"));
 
+const { buildSync } = require("esbuild");
+
 const {
   createBuiltinBrowserManager,
+  computeFittedViewportBounds,
+  normalizeLogicalViewport,
   normalizeUrl,
   buildCleanUserAgent,
   resolveKeySpec,
+  DEFAULT_WIDTH,
+  DEFAULT_HEIGHT,
   PARTITION_NAME,
   RUNTIME_FILENAME,
 } = require(path.join(appRoot, "electron", "builtinBrowser.cjs"));
@@ -992,6 +998,202 @@ describe("electron/builtinBrowser.cjs helpers and IPC contract", () => {
     const cursorAfterTab = mgr.getStatus().cursor;
     assert.equal(cursorAfterTab.x, cursorBeforeTab.x);
     assert.equal(cursorAfterTab.y, cursorBeforeTab.y);
+
+    await mgr.shutdown();
+  });
+
+  it("unifies logical viewport across standalone page, sidebar dock, and hidden mode without clamping cursor or drifting layout", async () => {
+    const { EventEmitter } = await import("node:events");
+
+    // 1. Verify exact math parity between Electron main (`builtinBrowser.cjs`) and React (`browserViewport.ts`)
+    const tsBuild = buildSync({
+      entryPoints: [path.join(appRoot, "src", "lib", "browserViewport.ts")],
+      bundle: true,
+      write: false,
+      format: "esm",
+      platform: "node",
+      target: "node20",
+    });
+    const tsMod = await import(
+      `data:text/javascript;base64,${Buffer.from(tsBuild.outputFiles[0].text, "utf8").toString("base64")}`
+    );
+
+    const stages = [
+      { x: 52, y: 122, width: 1484, height: 742 },  // standalone page (1080p @ 125%)
+      { x: 52, y: 122, width: 1868, height: 958 },  // standalone page (1080p @ 100%)
+      { x: 996, y: 122, width: 540, height: 742 },  // default sidebar dock
+      { x: 976, y: 122, width: 560, height: 820 },  // sidebar dock 560px
+      { x: 816, y: 122, width: 720, height: 820 },  // wider sidebar dock
+    ];
+    for (const preset of tsMod.BROWSER_VIEWPORT_PRESETS) {
+      for (const stage of stages) {
+        const mainFit = computeFittedViewportBounds(stage, preset);
+        const uiFit = tsMod.computeFittedViewport(stage.width, stage.height, preset.width, preset.height);
+        assert.equal(mainFit.width, uiFit.width, `width parity for ${preset.id} in ${stage.width}x${stage.height}`);
+        assert.equal(mainFit.height, uiFit.height, `height parity for ${preset.id} in ${stage.width}x${stage.height}`);
+        assert.equal(mainFit.x, stage.x + uiFit.offsetX);
+        assert.equal(mainFit.y, stage.y + uiFit.offsetY);
+        assert.ok(mainFit.width <= stage.width && mainFit.height <= stage.height);
+        // Logical width & height reconstructed from bounds / scale stay exact within <= 1px
+        assert.ok(Math.abs(mainFit.width / mainFit.scale - preset.width) <= 0.5);
+        assert.ok(Math.abs(mainFit.height / mainFit.scale - preset.height) <= 1.0);
+      }
+    }
+
+    // 2. Verify manager keeps exact 1280x800 logical resolution across dock <-> page <-> hidden transitions
+    const zoomHistory = [];
+    const boundsHistory = [];
+    class ZoomFakeWebContents extends EventEmitter {
+      constructor() {
+        super();
+        this._url = "https://example.test/app";
+        this._title = "App";
+        this._destroyed = false;
+        this._attached = false;
+        this._zoom = 1;
+        this.debugger = Object.assign(new EventEmitter(), {
+          attach: () => { this._attached = true; },
+          detach: () => { this._attached = false; },
+          isAttached: () => this._attached,
+          sendCommand: () => Promise.resolve({}),
+        });
+      }
+      isDestroyed() { return this._destroyed; }
+      getUserAgent() { return "Mozilla/5.0 Chrome/136.0.0.0"; }
+      setUserAgent() {}
+      setVisualZoomLevelLimits() { return Promise.resolve(); }
+      setWindowOpenHandler() {}
+      getURL() { return this._url; }
+      getTitle() { return this._title; }
+      isLoading() { return false; }
+      canGoBack() { return false; }
+      canGoForward() { return false; }
+      getZoomFactor() { return this._zoom; }
+      setZoomFactor(z) {
+        this._zoom = z;
+        zoomHistory.push(z);
+      }
+      async loadURL(url) {
+        this._url = url;
+        // Simulate Chromium resetting zoom to 1.0 on cross-origin navigation before did-navigate fires
+        this._zoom = 1;
+        queueMicrotask(() => {
+          this.emit("did-start-navigation", {}, url, false, true);
+          this.emit("did-navigate");
+          this.emit("dom-ready");
+          this.emit("did-finish-load");
+        });
+      }
+      async executeJavaScript() { return {}; }
+      close() { this._destroyed = true; this.emit("destroyed"); }
+    }
+
+    let createdView = null;
+    class ZoomFakeView {
+      constructor() {
+        this.webContents = new ZoomFakeWebContents();
+        this._bounds = { x: 0, y: 0, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT };
+        createdView = this;
+      }
+      setBounds(b) {
+        this._bounds = b;
+        boundsHistory.push(b);
+      }
+      getBounds() { return this._bounds; }
+      setVisible() {}
+    }
+
+    const fakeHost = {
+      isDestroyed: () => false,
+      isMinimized: () => false,
+      isVisible: () => true,
+      getContentBounds: () => ({ x: 0, y: 0, width: 1536, height: 864 }),
+      contentView: { addChildView() {}, removeChildView() {} },
+    };
+
+    const mgr = createBuiltinBrowserManager({
+      electron: {
+        WebContentsView: ZoomFakeView,
+        session: {
+          fromPartition: () => ({
+            getUserAgent: () => "Mozilla/5.0 Chrome/136.0.0.0",
+            setUserAgent() {},
+            setPermissionRequestHandler() {},
+            setPermissionCheckHandler() {},
+          }),
+        },
+        Menu: null,
+        clipboard: null,
+      },
+      getDataDir: () => appRoot,
+      getHostWindow: () => fakeHost,
+      onStatusChanged: () => {},
+      onRevealRequested: () => {},
+    });
+
+    await mgr.runAction({ action: "navigate", url: "https://example.test/page", include_snapshot: false });
+    assert.ok(createdView);
+
+    // Move cursor to right side of 1280x800 canvas (x = 1150, beyond dock physical width 540!)
+    await mgr.runAction({ action: "move", x: 1150, y: 620, humanize: false });
+    assert.equal(mgr.getStatus().cursor.x, 1150);
+    assert.equal(mgr.getStatus().cursor.y, 620);
+
+    // Switch to narrow sidebar dock (540x742): bounds scale down, zoom scales down, logical viewport stays 1280x800, cursor is NOT clamped!
+    const dockStatus = mgr.setViewport({ visible: true, x: 996, y: 122, width: 540, height: 742 });
+    assert.equal(dockStatus.viewport.width, 1280);
+    assert.equal(dockStatus.viewport.height, 800);
+    assert.equal(dockStatus.cursor.x, 1150, "switching to narrow dock must NOT clamp AI cursor x");
+    assert.equal(dockStatus.cursor.y, 620, "switching to narrow dock must NOT clamp AI cursor y");
+    const dockBounds = createdView.getBounds();
+    const dockZoom = createdView.webContents.getZoomFactor();
+    assert.ok(dockBounds.width <= 540 && dockBounds.height <= 742);
+    assert.ok(Math.abs(dockBounds.width / dockZoom - 1280) <= 0.5);
+    assert.ok(Math.abs(dockBounds.height / dockZoom - 800) <= 0.5);
+    // User zoom_factor reported to toolbar stays 1 (not polluted by fit scale)
+    assert.equal(dockStatus.tabs[0].zoom_factor, 1);
+
+    // Cross-origin navigation while docked re-enforces dock fit zoom automatically
+    await mgr.runAction({ action: "navigate", url: "https://another.example/next", include_snapshot: false });
+    assert.ok(
+      Math.abs(createdView.webContents.getZoomFactor() - dockZoom) < 0.001,
+      "cross-origin navigation in dock mode must keep fitted viewport zoom"
+    );
+
+    // Switch to standalone full page (1484x742): logical resolution stays exact 1280x800
+    const pageStatus = mgr.setViewport({ visible: true, x: 52, y: 122, width: 1484, height: 742 });
+    assert.equal(pageStatus.viewport.width, 1280);
+    assert.equal(pageStatus.viewport.height, 800);
+    const pageBounds = createdView.getBounds();
+    const pageZoom = createdView.webContents.getZoomFactor();
+    assert.ok(Math.abs(pageBounds.width / pageZoom - 1280) <= 0.5);
+    assert.ok(Math.abs(pageBounds.height / pageZoom - 800) <= 0.5);
+
+    // Hide browser (background AI): resets off-tree bounds to 1280x800 @ 1.0 zoom
+    const hiddenStatus = mgr.setViewport({ visible: false });
+    assert.equal(hiddenStatus.viewport.width, 1280);
+    assert.equal(hiddenStatus.viewport.height, 800);
+    assert.deepEqual(createdView.getBounds(), { x: 0, y: 0, width: 1280, height: 800 });
+    assert.equal(createdView.webContents.getZoomFactor(), 1);
+
+    // Seamless owner handoff: stale `{ visible: false, owner: "page" }` must NOT hide an active `owner: "dock"` viewport
+    mgr.setViewport({ visible: true, owner: "dock", x: 996, y: 122, width: 540, height: 742 });
+    const afterStalePageCleanup = mgr.setViewport({ visible: false, owner: "page" });
+    assert.equal(afterStalePageCleanup.window_visible, true, "stale page cleanup must not hide active dock viewport");
+    const afterRealDockHide = mgr.setViewport({ visible: false, owner: "dock" });
+    assert.equal(afterRealDockHide.window_visible, false);
+
+    // User zoom multiplies cleanly with display scale and reports userZoomFactor independently
+    mgr.setViewport({ visible: true, x: 996, y: 122, width: 540, height: 742 });
+    await mgr.runAction({ action: "set_zoom", zoom_factor: 1.25 });
+    assert.equal(mgr.getStatus().tabs[0].zoom_factor, 1.25);
+    assert.ok(Math.abs(createdView.webContents.getZoomFactor() - dockZoom * 1.25) < 0.002);
+
+    // Changing unified preset via set_viewport_size / window resize updates all modes cleanly
+    const resized = await mgr.runAction({ action: "window", operation: "resize", width: 1440, height: 900 });
+    assert.equal(resized.viewport.width, 1440);
+    assert.equal(resized.viewport.height, 900);
+    assert.deepEqual(normalizeLogicalViewport(200, 100), { width: 640, height: 480 });
 
     await mgr.shutdown();
   });

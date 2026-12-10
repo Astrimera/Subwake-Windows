@@ -408,6 +408,19 @@ impl Service {
             .collect();
         let shell = detect_default_shell();
         let network_enabled = sandbox == CodexSandboxMode::DangerFullAccess;
+        // Inject Subwake's anti-defensiveness & concise-delegation discipline into
+        // Codex's `role: "developer"` instructions (cache-stable across the session).
+        let anti_defensive = crate::agents::ANTI_DEFENSIVE_DIRECT.trim();
+        cfg.developer_instructions = Some(match cfg.developer_instructions.take() {
+            Some(existing) if !existing.trim().is_empty() => {
+                if existing.contains("<communication_and_delegation_discipline") {
+                    existing
+                } else {
+                    format!("{}\n\n{anti_defensive}", existing.trim())
+                }
+            }
+            _ => anti_defensive.to_owned(),
+        });
 
         let world_state = WorldStateSnapshot::build(
             &selected.model.spec.model,

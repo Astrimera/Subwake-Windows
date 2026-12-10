@@ -270,6 +270,7 @@ fn is_developer_system_notice(text: &str) -> bool {
         "[project_instructions]",
         "[nested_project_instructions]",
         "[collaboration_mode]",
+        "[communication_style]",
         "[stop_hook_feedback]",
         "[context_compaction]",
         "[mcp_catalog]",
@@ -346,5 +347,20 @@ fn append_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>, responses
             json!({"type":kind,"text":"Image attachments returned by the preceding tools (data)."}),
         );
         input.push(json!({"role":"user","content":std::mem::take(images)}));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn communication_style_anchor_is_classified_as_developer_system_notice() {
+        assert!(is_developer_system_notice(
+            crate::agents::TURN_STYLE_DEVELOPER_ANCHOR
+        ));
+        assert!(is_developer_system_notice(
+            crate::agents::TURN_STYLE_DEVELOPER_ANCHOR_DIRECT
+        ));
     }
 }

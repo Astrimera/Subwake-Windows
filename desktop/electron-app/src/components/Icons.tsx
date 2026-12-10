@@ -150,3 +150,20 @@ export const IconBox3d = (p: IconProps) => (
     <path d="M12 12 20 7.4M12 12 4 7.4M12 12v9.2" />
   </Svg>
 );
+export const IconShare = (p: IconProps) => (
+  <Svg {...p}>
+    <path d="M12 3v12" />
+    <path d="m7.5 7.5 4.5-4.5 4.5 4.5" />
+    <path d="M5 15v3.5A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V15" />
+  </Svg>
+);
+export const IconSlidersHorizontal = (p: IconProps) => (
+  <Svg {...p}>
+    <circle cx="8" cy="8.5" r="2.2" />
+    <path d="M10.2 8.5H19.5" />
+    <path d="M4.5 8.5H5.8" />
+    <circle cx="16" cy="15.5" r="2.2" />
+    <path d="M4.5 15.5H13.8" />
+    <path d="M18.2 15.5H19.5" />
+  </Svg>
+);

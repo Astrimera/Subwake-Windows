@@ -34,6 +34,11 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/im-channels/{id}/test", post(test_im_channel))
         .route("/acp-workers", get(list_acp_workers).post(create_acp_worker))
         .route("/acp-workers/sync-detected", post(sync_detected_acp_workers))
+        .route("/acp-workers/probe-all", post(probe_all_acp_workers))
+        .route(
+            "/acp-workers/sessions/{task_id}",
+            axum::routing::delete(reset_acp_session),
+        )
         .route(
             "/acp-workers/{id}",
             put(update_acp_worker).delete(delete_acp_worker),
@@ -139,9 +144,15 @@ async fn list_acp_workers(State(s): State<Arc<Service>>) -> Result<Json<Value>> 
     let detected = tokio::task::spawn_blocking(detect_local_cli_agents)
         .await
         .map_err(Fault::internal)?;
+    let active_turns = s.store.cli_active_turns();
+    let probes = s.store.cli_cached_probes();
+    let recent_sessions = s.store.recent_cli_sessions(40).await.unwrap_or_default();
     Ok(Json(json!({
         "items": items,
-        "detected": detected
+        "detected": detected,
+        "active_turns": active_turns,
+        "probes": probes,
+        "recent_sessions": recent_sessions,
     })))
 }
 
@@ -179,18 +190,44 @@ async fn probe_acp_worker(
     })))
 }
 
+async fn probe_all_acp_workers(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
+    let probes = s.store.probe_all_acp_workers().await?;
+    Ok(Json(json!({
+        "ok": true,
+        "probes": probes
+    })))
+}
+
+async fn reset_acp_session(
+    State(s): State<Arc<Service>>,
+    Path(task_id): Path<String>,
+) -> Result<Json<Value>> {
+    let deleted = s.store.reset_acp_session(&task_id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "task_id": task_id
+    })))
+}
+
 async fn sync_detected_acp_workers(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
     let created = s.store.sync_detected_cli_workers().await?;
     let items = s.store.acp_workers().await?;
     let detected = tokio::task::spawn_blocking(detect_local_cli_agents)
         .await
         .map_err(Fault::internal)?;
+    let active_turns = s.store.cli_active_turns();
+    let probes = s.store.cli_cached_probes();
+    let recent_sessions = s.store.recent_cli_sessions(40).await.unwrap_or_default();
     Ok(Json(json!({
         "ok": true,
         "added_count": created.len(),
         "added": created,
         "items": items,
-        "detected": detected
+        "detected": detected,
+        "active_turns": active_turns,
+        "probes": probes,
+        "recent_sessions": recent_sessions,
     })))
 }
 
@@ -201,6 +238,7 @@ struct AcpRunRequest {
     task_id: Option<String>,
     prompt: String,
     timeout_seconds: Option<u64>,
+    idle_timeout_seconds: Option<u64>,
     #[serde(default)]
     resume_after_interruption: bool,
     #[serde(default)]
@@ -216,7 +254,11 @@ async fn run_acp_worker(
     crate::types::nonempty(&input.prompt, 64 * 1024, "prompt")?;
     let root = s.store.project_root(&input.project_id).await?;
     let task_id = input.task_id.unwrap_or_else(crate::types::id);
-    let timeout = Duration::from_secs(input.timeout_seconds.unwrap_or(120).clamp(5, 600));
+    let max_secs = input.timeout_seconds.unwrap_or(1800).clamp(5, 3600);
+    let idle_secs = input
+        .idle_timeout_seconds
+        .unwrap_or_else(|| input.timeout_seconds.unwrap_or(600).min(max_secs))
+        .clamp(5, 3600);
     let outcome = s
         .store
         .run_acp_turn_with_options(
@@ -230,8 +272,10 @@ async fn run_acp_worker(
                 read_only: input.read_only,
                 model_override: input.model_override,
                 resume_after_interruption: input.resume_after_interruption,
+                idle_timeout: Some(Duration::from_secs(idle_secs)),
+                max_total_timeout: Some(Duration::from_secs(max_secs)),
             },
-            timeout,
+            Duration::from_secs(idle_secs),
         )
         .await?;
     Ok(Json(json!({

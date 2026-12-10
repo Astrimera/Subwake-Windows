@@ -184,6 +184,31 @@ export const MessageItem = React.memo(function MessageItem({
   const hasAttachments = Boolean(message.attachments && message.attachments.length > 0);
   const exactTime = formatTimeShort(message.created, locale);
 
+  // One-shot entrance animation: remove the animation class (and its will-change layer)
+  // as soon as the entrance completes so keep-alive tab switches or theme toggles never
+  // replay fly-in animations on existing messages.
+  const [activeEnterAnim, setActiveEnterAnim] = useState<"send" | "receive" | null>(
+    enterAnimation
+  );
+
+  useEffect(() => {
+    if (!enterAnimation) {
+      setActiveEnterAnim(null);
+      return;
+    }
+    setActiveEnterAnim(enterAnimation);
+    const timer = window.setTimeout(() => {
+      setActiveEnterAnim(null);
+    }, 460);
+    return () => window.clearTimeout(timer);
+  }, [enterAnimation]);
+
+  const handleEnterAnimEnd = useCallback((event: React.AnimationEvent<HTMLElement>) => {
+    if (event.target === event.currentTarget) {
+      setActiveEnterAnim(null);
+    }
+  }, []);
+
   if (message.role === "user") {
     const showStatus =
       message.status === "queued" ||
@@ -196,12 +221,13 @@ export const MessageItem = React.memo(function MessageItem({
       <article
         className={cn(
           "cy-msg-row cy-msg-user",
-          enterAnimation === "send" && "cy-msg-enter-send",
+          activeEnterAnim === "send" && "cy-msg-enter-send",
           searchHighlight && "is-search-match",
           searchActive && "is-search-active"
         )}
         data-block-id={message.id}
         aria-label={t("chat.you")}
+        onAnimationEnd={activeEnterAnim ? handleEnterAnimEnd : undefined}
       >
         <div className="cy-msg-user-col">
           {displayText ? (
@@ -247,7 +273,7 @@ export const MessageItem = React.memo(function MessageItem({
     <article
       className={cn(
         "cy-msg-row cy-msg-assistant",
-        enterAnimation === "receive" && "cy-msg-enter-receive",
+        activeEnterAnim === "receive" && "cy-msg-enter-receive",
         streamingActive && "is-streaming",
         searchHighlight && "is-search-match",
         searchActive && "is-search-active"
@@ -255,6 +281,7 @@ export const MessageItem = React.memo(function MessageItem({
       data-block-id={message.id}
       aria-label={assistantName?.trim() || t("app.name")}
       title={exactTime || undefined}
+      onAnimationEnd={activeEnterAnim ? handleEnterAnimEnd : undefined}
     >
       <div className={cn("cy-msg-avatar", streamingActive && "is-streaming")} aria-hidden="true">
         <SubwakeMarkSmall size={17} />
@@ -359,6 +386,26 @@ export const ProcessGroupItem = React.memo(function ProcessGroupItem({
 }: ProcessGroupItemProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
+  const [entering, setEntering] = useState(isNew);
+
+  useEffect(() => {
+    if (!isNew) {
+      setEntering(false);
+      return;
+    }
+    setEntering(true);
+    const timer = window.setTimeout(() => {
+      setEntering(false);
+    }, 380);
+    return () => window.clearTimeout(timer);
+  }, [isNew]);
+
+  const handleEnterAnimEnd = useCallback((event: React.AnimationEvent<HTMLDivElement>) => {
+    if (event.target === event.currentTarget) {
+      setEntering(false);
+    }
+  }, []);
+
   const title =
     summary && summary.trim()
       ? summary.trim()
@@ -369,12 +416,13 @@ export const ProcessGroupItem = React.memo(function ProcessGroupItem({
       className={cn(
         "cy-process-group",
         isStreaming && "is-streaming",
-        isNew && "cy-process-enter",
+        entering && "cy-process-enter",
         searchHighlight && "is-search-match",
         searchActive && "is-search-active"
       )}
       data-open={open ? "true" : "false"}
       data-block-id={blockId}
+      onAnimationEnd={entering ? handleEnterAnimEnd : undefined}
     >
       <button
         type="button"
@@ -464,12 +512,31 @@ export interface WaitingBubbleProps {
 }
 
 export function WaitingBubble({ label }: WaitingBubbleProps) {
+  const [entering, setEntering] = useState(true);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setEntering(false);
+    }, 280);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const handleAnimEnd = useCallback((event: React.AnimationEvent<HTMLDivElement>) => {
+    if (event.target === event.currentTarget) {
+      setEntering(false);
+    }
+  }, []);
+
   return (
     <div
-      className="cy-msg-row cy-msg-assistant cy-waiting-bubble"
+      className={cn(
+        "cy-msg-row cy-msg-assistant cy-waiting-bubble",
+        entering && "is-entering"
+      )}
       role="status"
       aria-live="polite"
       aria-label={label}
+      onAnimationEnd={entering ? handleAnimEnd : undefined}
     >
       <div className="cy-msg-avatar is-streaming" aria-hidden="true">
         <SubwakeMarkSmall size={17} />

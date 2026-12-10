@@ -1001,6 +1001,205 @@ process.stdin.on("end", () => {
         "expected dispatched CLI worker reply, got: {final_reply:?}"
     );
 
+    // Verify dedicated CLI chat creation inside an existing project does NOT hijack manager_chat_id
+    let cli_chat = backend
+        .post(
+            "/chats",
+            json!({
+                "title": "Direct Claude Chat",
+                "project_id": id(&project),
+                "settings": { "acp_worker_id": worker_id }
+            }),
+        )
+        .await?;
+    assert_ne!(
+        id(&cli_chat),
+        id(&manager),
+        "dedicated CLI chat must be separate from project manager chat"
+    );
+    assert_eq!(cli_chat["settings"]["acp_worker_id"], worker_id);
+
+    // Verify probe-all, enriched GET /acp-workers status snapshot, and session reset endpoint
+    let probe_all = backend.post("/acp-workers/probe-all", json!({})).await?;
+    assert_eq!(probe_all["probes"][&worker_id]["ok"], true);
+
+    let overview = backend.get("/acp-workers").await?;
+    assert!(overview["active_turns"].is_array());
+    assert_eq!(overview["probes"][&worker_id]["ok"], true);
+    assert!(
+        array(&overview["recent_sessions"])
+            .iter()
+            .any(|s| s["task_id"] == "cli-task-1" && s["worker_id"] == worker_id),
+        "expected cli-task-1 in recent_sessions: {overview}"
+    );
+
+    let reset_resp = backend
+        .client
+        .delete(format!("{}/acp-workers/sessions/cli-task-1", backend.url))
+        .bearer_auth(&backend.token)
+        .send()
+        .await?;
+    assert_eq!(reset_resp.status(), StatusCode::OK);
+    let reset_json: Value = reset_resp.json().await?;
+    assert_eq!(reset_json["deleted"], true);
+
+    backend.stop().await
+}
+
+/// Verifies activity-based idle timeout reset, clean recovery after timeout (no stuck
+/// `acp_result_uncertain`), and automatic stale-session self-healing on "conversation not found".
+#[tokio::test]
+async fn cli_worker_idle_timeout_reset_recovery_and_stale_session_self_heal() -> Result<()> {
+    let node_bin = std::env::var_os("PATH")
+        .and_then(|path_var| {
+            std::env::split_paths(&path_var).find_map(|dir| {
+                for ext in ["", ".exe"] {
+                    let cand = dir.join(format!("node{ext}"));
+                    if cand.is_file() {
+                        return Some(cand.to_string_lossy().into_owned());
+                    }
+                }
+                None
+            })
+        })
+        .expect("node executable must be on PATH");
+
+    let temp = tempfile::tempdir()?;
+    let project_dir = temp.path().join("proj");
+    tokio::fs::create_dir(&project_dir).await?;
+    let mock_agy = project_dir.join("mock_agy.js");
+    std::fs::write(
+        &mock_agy,
+        r#"
+const args = process.argv.slice(2);
+if (args.includes("--version")) {
+  console.log("1.5.27");
+  process.exit(0);
+}
+const pIdx = args.indexOf("-p");
+const prompt = pIdx >= 0 ? args[pIdx + 1] : "";
+const cIdx = args.indexOf("--conversation");
+const conv = cIdx >= 0 ? args[cIdx + 1] : null;
+
+if (prompt.includes("STREAM_ACTIVE")) {
+  console.log(JSON.stringify({ event: "init", conversation_id: "real-conv-1" }));
+  setTimeout(() => {
+    console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "tool", state: "ACTIVE", tool_name: "read_file", tool_info: { parameters: { Path: "a.ts" } } } }));
+  }, 2200);
+  setTimeout(() => {
+    console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "tool", state: "DONE", tool_name: "read_file", duration_seconds: 2.0 } }));
+  }, 4400);
+  setTimeout(() => {
+    console.log(JSON.stringify({ event: "result", result: { conversation_id: "real-conv-1", status: "SUCCESS", response: "STREAM_OK" } }));
+    process.exit(0);
+  }, 6200);
+} else if (prompt.includes("HANG_SILENT")) {
+  console.log(JSON.stringify({ event: "init", conversation_id: "real-conv-1" }));
+  // Stay silent beyond idle timeout
+  setTimeout(() => process.exit(0), 30000);
+} else if (conv === "real-conv-1" && prompt.includes("TRIGGER_STALE")) {
+  console.error('conversation "real-conv-1" not found');
+  process.exit(1);
+} else {
+  const nextConv = conv || "fresh-conv-2";
+  console.log(JSON.stringify({ event: "init", conversation_id: nextConv }));
+  console.log(JSON.stringify({ event: "result", result: { conversation_id: nextConv, status: "SUCCESS", response: `RECOVERED(${nextConv}): ${prompt}` } }));
+  process.exit(0);
+}
+"#,
+    )?;
+    #[cfg(windows)]
+    let wrapper = {
+        let p = project_dir.join("mock-agy.cmd");
+        std::fs::write(&p, format!("@echo off\r\n\"{}\" \"{}\" %*\r\n", node_bin, mock_agy.display()))?;
+        p.to_string_lossy().into_owned()
+    };
+    #[cfg(not(windows))]
+    let wrapper = {
+        let p = project_dir.join("mock-agy.sh");
+        std::fs::write(&p, format!("#!/bin/sh\nexec \"{}\" \"{}\" \"$@\"\n", node_bin, mock_agy.display()))?;
+        p.to_string_lossy().into_owned()
+    };
+
+    let backend = Backend::start(&temp.path().join("data"), &temp.path().join("ex")).await?;
+    let project = backend
+        .post("/projects", json!({"title": "AgyProj", "root": project_dir}))
+        .await?;
+    let worker = backend
+        .post(
+            "/acp-workers",
+            json!({
+                "name": "Mock Agy",
+                "kind": "antigravity",
+                "command": wrapper,
+                "protocol": "cli"
+            }),
+        )
+        .await?;
+    let worker_id = id(&worker).to_owned();
+
+    let long_http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+
+    // 1. Active stream lasting 6.2s (> 5s idle timeout!) MUST SUCCEED because tool steps reset idle timer
+    let active_ok: Value = long_http
+        .post(format!("{}/acp-workers/{worker_id}/run", backend.url))
+        .bearer_auth(&backend.token)
+        .json(&json!({
+            "project_id": id(&project),
+            "task_id": "agy-task-1",
+            "prompt": "STREAM_ACTIVE",
+            "idle_timeout_seconds": 5,
+            "timeout_seconds": 20
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(active_ok["outcome"]["output_text"], "STREAM_OK");
+    assert_eq!(active_ok["outcome"]["external_session_id"], "real-conv-1");
+
+    // 2. Truly silent hang MUST time out cleanly at 5s idle AND NOT permanently wedge next turn
+    let timed_out = long_http
+        .post(format!("{}/acp-workers/{worker_id}/run", backend.url))
+        .bearer_auth(&backend.token)
+        .json(&json!({
+            "project_id": id(&project),
+            "task_id": "agy-task-1",
+            "prompt": "HANG_SILENT",
+            "idle_timeout_seconds": 5,
+            "timeout_seconds": 20
+        }))
+        .send()
+        .await?;
+    assert!(!timed_out.status().is_success());
+    let timeout_body = timed_out.text().await?;
+    assert!(
+        timeout_body.contains("无任何输出已超时"),
+        "expected idle timeout diagnostic, got: {timeout_body}"
+    );
+
+    // 3. Follow-up on SAME task immediately after timeout MUST work without `acp_result_uncertain`,
+    //    AND when the saved external conversation returns "not found", it MUST auto-heal & retry fresh!
+    let healed: Value = long_http
+        .post(format!("{}/acp-workers/{worker_id}/run", backend.url))
+        .bearer_auth(&backend.token)
+        .json(&json!({
+            "project_id": id(&project),
+            "task_id": "agy-task-1",
+            "prompt": "TRIGGER_STALE"
+        }))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(healed["outcome"]["external_session_id"], "fresh-conv-2");
+    assert_eq!(healed["outcome"]["resumed_existing_session"], false);
+    assert_eq!(healed["outcome"]["output_text"], "RECOVERED(fresh-conv-2): TRIGGER_STALE");
+
     backend.stop().await
 }
 

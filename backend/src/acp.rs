@@ -2,8 +2,8 @@
 //!
 //! Supports both:
 //! - Native headless streaming CLI protocols (Claude Code, Codex CLI, Gemini CLI,
-//!   OpenCode, Kilo, Qwen Code, Cline, Copilot, Amp, Auggie, Droid, Pi, iFlow,
-//!   Crush, Aider, Mistral Vibe, Kimi, Goose, Cursor, Kiro, Roo Code, OpenHands)
+//!   Antigravity CLI, OpenCode, Kilo, Qwen Code, Cline, Copilot, Amp, Auggie, Droid,
+//!   Pi, iFlow, Crush, Aider, Mistral Vibe, Kimi, Goose, Cursor, Kiro, Roo Code, OpenHands)
 //! - Standard ACP JSON-RPC 2.0 stdio workers with crash-safe `session/load` resumption.
 
 pub mod adapters;
@@ -16,10 +16,14 @@ pub(crate) use lifecycle::CliTurnOptions;
 use crate::error::{Fault, Result};
 use crate::store::{Store, emit};
 use crate::types::{id, nonempty, now};
-use adapters::{CLI_CATALOG, CliProbeResult, detect_entry_command, normalize_kind, normalize_protocol};
+use adapters::{
+    CLI_CATALOG, CliProbeResult, detect_entry_command, is_synthetic_session_id, normalize_kind,
+    normalize_protocol,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex as StdMutex;
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct AcpWorker {
@@ -144,6 +148,161 @@ pub struct AcpTurnOutcome {
     pub protocol_used: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct CliActiveTurn {
+    pub task_id: String,
+    pub worker_id: String,
+    pub worker_name: String,
+    pub worker_kind: String,
+    pub protocol: String,
+    pub run_id: Option<String>,
+    pub chat_id: Option<String>,
+    pub project_id: Option<String>,
+    pub external_session_id: Option<String>,
+    pub started_at: i64,
+    pub last_activity_at: i64,
+    pub idle_timeout_secs: u64,
+    pub max_timeout_secs: u64,
+    pub activity: String,
+    pub step_count: u64,
+    pub output_chars: usize,
+    pub recent_steps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CachedCliProbe {
+    #[serde(flatten)]
+    pub probe: CliProbeResult,
+    pub probed_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CliSessionOverview {
+    pub task_id: String,
+    pub worker_id: String,
+    pub worker_name: String,
+    pub worker_kind: String,
+    pub external_session_id: String,
+    pub session_verified: bool,
+    pub chat_id: Option<String>,
+    pub chat_title: Option<String>,
+    pub project_id: Option<String>,
+    pub project_title: Option<String>,
+    pub run_id: Option<String>,
+    pub run_state: Option<String>,
+    pub run_error: Option<String>,
+    pub interrupted: bool,
+    pub active: bool,
+    pub last_checkpoint: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Default)]
+struct CliRuntimeState {
+    active_turns: BTreeMap<String, CliActiveTurn>,
+    cached_probes: HashMap<String, CachedCliProbe>,
+}
+
+#[derive(Default)]
+pub(crate) struct CliRuntimeTracker {
+    state: StdMutex<CliRuntimeState>,
+}
+
+impl CliRuntimeTracker {
+    pub(crate) fn start_turn(&self, turn: CliActiveTurn) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.active_turns.insert(turn.task_id.clone(), turn);
+        }
+    }
+
+    pub(crate) fn update_turn(
+        &self,
+        task_id: &str,
+        activity: Option<&str>,
+        session_id: Option<&str>,
+        added_output_chars: usize,
+    ) -> Option<CliActiveTurn> {
+        let mut guard = self.state.lock().ok()?;
+        let turn = guard.active_turns.get_mut(task_id)?;
+        turn.last_activity_at = now();
+        if added_output_chars > 0 {
+            turn.output_chars = turn.output_chars.saturating_add(added_output_chars);
+        }
+        if let Some(sid) = session_id
+            && !sid.trim().is_empty()
+        {
+            turn.external_session_id = Some(sid.to_owned());
+        }
+        if let Some(act) = activity
+            && !act.trim().is_empty()
+        {
+            let clean = act.trim().to_owned();
+            if turn.activity != clean {
+                turn.activity = clean.clone();
+                turn.step_count += 1;
+                if turn.recent_steps.last().map(String::as_str) != Some(clean.as_str()) {
+                    turn.recent_steps.push(clean);
+                    if turn.recent_steps.len() > 8 {
+                        turn.recent_steps.remove(0);
+                    }
+                }
+            }
+        }
+        Some(turn.clone())
+    }
+
+    pub(crate) fn snapshot_turn(&self, task_id: &str) -> Option<CliActiveTurn> {
+        self.state.lock().ok()?.active_turns.get(task_id).cloned()
+    }
+
+    pub(crate) fn finish_turn(&self, task_id: &str) -> Option<CliActiveTurn> {
+        self.state.lock().ok()?.active_turns.remove(task_id)
+    }
+
+    pub(crate) fn active_turns(&self) -> Vec<CliActiveTurn> {
+        self.state
+            .lock()
+            .map(|g| g.active_turns.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn is_active(&self, task_id: &str) -> bool {
+        self.state
+            .lock()
+            .map(|g| g.active_turns.contains_key(task_id))
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn record_probe(&self, worker_id: &str, probe: CliProbeResult) -> CachedCliProbe {
+        let entry = CachedCliProbe {
+            probe,
+            probed_at: now(),
+        };
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cached_probes.insert(worker_id.to_owned(), entry.clone());
+        }
+        entry
+    }
+
+    pub(crate) fn cached_probes(&self) -> BTreeMap<String, CachedCliProbe> {
+        self.state
+            .lock()
+            .map(|g| {
+                g.cached_probes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn remove_probe(&self, worker_id: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.cached_probes.remove(worker_id);
+        }
+    }
+}
+
 fn sanitize_env_map(env: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
     if env.len() > 32 {
         return Err(Fault::invalid("at most 32 custom environment variables allowed per CLI worker"));
@@ -252,7 +411,7 @@ impl Store {
     pub async fn save_acp_worker(&self, input: AcpWorkerInput) -> Result<AcpWorker> {
         let kind = normalize_kind(&input.kind).ok_or_else(|| {
             Fault::invalid(
-                "unsupported CLI worker kind; choose a supported CLI (claude, codex, gemini, opencode, kilo, qwen, cline, copilot, amp, auggie, droid, pi, iflow, crush, aider, vibe, kimi, goose, cursor, kiro, roocode, openhands) or custom",
+                "unsupported CLI worker kind; choose a supported CLI (claude, codex, gemini, antigravity, opencode, kilo, qwen, cline, copilot, amp, auggie, droid, pi, iflow, crush, aider, vibe, kimi, goose, cursor, kiro, roocode, openhands) or custom",
             )
         })?;
         nonempty(&input.name, 120, "worker name")?;
@@ -398,7 +557,9 @@ impl Store {
             return Err(Fault::missing("acp worker"));
         }
         emit(&mut tx, "acp_workers.changed", json!({"id": worker_id})).await?;
-        self.commit(tx).await
+        self.commit(tx).await?;
+        self.cli_runtime.remove_probe(worker_id);
+        Ok(())
     }
 
     /// One-click register every locally installed coding CLI not yet present in `acp_workers`.
@@ -435,7 +596,151 @@ impl Store {
     pub async fn probe_acp_worker(&self, worker_id: &str) -> Result<CliProbeResult> {
         let worker = self.acp_worker(worker_id).await?;
         let env = worker.parsed_env();
-        Ok(adapters::probe_cli_worker(&worker.kind, &worker.command, &worker.protocol, &env).await)
+        let probe =
+            adapters::probe_cli_worker(&worker.kind, &worker.command, &worker.protocol, &env).await;
+        self.cli_runtime.record_probe(worker_id, probe.clone());
+        Ok(probe)
+    }
+
+    /// Probe all enabled CLI workers concurrently (bounded to 4 parallel probes) and cache results.
+    pub async fn probe_all_acp_workers(&self) -> Result<BTreeMap<String, CachedCliProbe>> {
+        let workers: Vec<AcpWorker> = self
+            .acp_workers()
+            .await?
+            .into_iter()
+            .filter(|w| w.enabled)
+            .collect();
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+        let mut set = tokio::task::JoinSet::new();
+        for w in workers {
+            let permit = sem.clone().acquire_owned().await.map_err(Fault::internal)?;
+            let store = self.clone();
+            set.spawn(async move {
+                let _permit = permit;
+                let env = w.parsed_env();
+                let res = adapters::probe_cli_worker(&w.kind, &w.command, &w.protocol, &env).await;
+                let cached = store.cli_runtime.record_probe(&w.id, res);
+                (w.id, cached)
+            });
+        }
+        let mut out = BTreeMap::new();
+        while let Some(joined) = set.join_next().await {
+            if let Ok((wid, cached)) = joined {
+                out.insert(wid, cached);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn cli_active_turns(&self) -> Vec<CliActiveTurn> {
+        self.cli_runtime.active_turns()
+    }
+
+    pub fn cli_cached_probes(&self) -> BTreeMap<String, CachedCliProbe> {
+        self.cli_runtime.cached_probes()
+    }
+
+    pub async fn recent_cli_sessions(&self, limit: i64) -> Result<Vec<CliSessionOverview>> {
+        #[derive(sqlx::FromRow)]
+        struct SessionJoinRow {
+            task_id: String,
+            worker_id: String,
+            worker_name: String,
+            worker_kind: String,
+            external_session_id: String,
+            chat_id: Option<String>,
+            chat_title: Option<String>,
+            project_id: Option<String>,
+            project_title: Option<String>,
+            run_id: Option<String>,
+            run_state: Option<String>,
+            run_error: Option<String>,
+            pending_prompt_hash: Option<String>,
+            last_checkpoint: Option<String>,
+            updated_at: i64,
+        }
+
+        let rows: Vec<SessionJoinRow> = sqlx::query_as(
+            "SELECT
+                s.task_id,
+                s.worker_id,
+                COALESCE(w.name, s.worker_id) AS worker_name,
+                COALESCE(w.kind, 'custom') AS worker_kind,
+                s.external_session_id,
+                COALESCE(t.target_chat_id, CASE WHEN s.task_id LIKE 'chat:%' THEN substr(s.task_id, 6) ELSE NULL END) AS chat_id,
+                c.title AS chat_title,
+                COALESCE(s.project_id, c.project_id) AS project_id,
+                p.title AS project_title,
+                r.id AS run_id,
+                r.state AS run_state,
+                r.error AS run_error,
+                s.pending_prompt_hash,
+                s.last_checkpoint,
+                s.updated_at
+             FROM acp_sessions s
+             LEFT JOIN acp_workers w ON w.id = s.worker_id
+             LEFT JOIN tasks t ON t.id = s.task_id
+             LEFT JOIN chats c ON c.id = COALESCE(t.target_chat_id, CASE WHEN s.task_id LIKE 'chat:%' THEN substr(s.task_id, 6) ELSE NULL END)
+             LEFT JOIN projects p ON p.id = COALESCE(s.project_id, c.project_id)
+             LEFT JOIN runs r ON r.id = COALESCE(
+                t.active_run_id,
+                (SELECT r2.id FROM runs r2 WHERE r2.chat_id = c.id ORDER BY r2.seq DESC LIMIT 1)
+             )
+             ORDER BY s.updated_at DESC
+             LIMIT ?",
+        )
+        .bind(limit.clamp(1, 100))
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let active = self.cli_runtime.is_active(&r.task_id);
+                let session_verified =
+                    !is_synthetic_session_id(&r.worker_kind, &r.task_id, &r.external_session_id);
+                let interrupted = !active && r.pending_prompt_hash.is_some();
+                CliSessionOverview {
+                    task_id: r.task_id,
+                    worker_id: r.worker_id,
+                    worker_name: r.worker_name,
+                    worker_kind: r.worker_kind,
+                    external_session_id: r.external_session_id,
+                    session_verified,
+                    chat_id: r.chat_id,
+                    chat_title: r.chat_title,
+                    project_id: r.project_id,
+                    project_title: r.project_title,
+                    run_id: r.run_id,
+                    run_state: r.run_state,
+                    run_error: r.run_error,
+                    interrupted,
+                    active,
+                    last_checkpoint: r.last_checkpoint,
+                    updated_at: r.updated_at,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn reset_acp_session(&self, task_id: &str) -> Result<bool> {
+        if self.cli_runtime.is_active(task_id) {
+            return Err(Fault::conflict(
+                "cannot reset an external CLI session while a turn is actively running",
+            ));
+        }
+        let mut tx = self.write().await?;
+        let deleted = sqlx::query("DELETE FROM acp_sessions WHERE task_id = ?")
+            .bind(task_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if deleted {
+            emit(&mut tx, "acp_workers.changed", json!({"reset_task_id": task_id})).await?;
+        }
+        self.commit(tx).await?;
+        Ok(deleted)
     }
 
     pub async fn acp_session(&self, task_id: &str) -> Result<Option<AcpSessionRecord>> {

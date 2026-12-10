@@ -125,39 +125,73 @@ impl Service {
             completed_budget,
             active_budget,
         );
-        let mut history = Vec::with_capacity(cleaned.len() + 1);
+        let first_active_seq = messages
+            .iter()
+            .find(|m| m.run_id.as_deref() == Some(active_run.id.as_str()))
+            .map(|m| m.seq);
         let splice_seq = latest_user.map(|(seq, _)| seq);
-        let mut spliced = false;
-
-        for (seq, item) in cleaned {
-            if !spliced
-                && !turn_context_block.is_empty()
-                && splice_seq == Some(seq)
-                && matches!(item, Item::User { .. })
-            {
-                history.push(Item::Notice {
-                    text: format!(
-                        "<reference_context_update authority=\"advisory_only\">\n{turn_context_block}\n</reference_context_update>"
-                    ),
-                });
-                spliced = true;
-            }
-            history.push(item);
-        }
-
-        if !spliced && !turn_context_block.is_empty() {
-            history.insert(
-                0,
-                Item::Notice {
-                    text: format!(
-                        "<reference_context_update authority=\"advisory_only\">\n{turn_context_block}\n</reference_context_update>"
-                    ),
-                },
-            );
-        }
-
-        Ok(history)
+        Ok(assemble_personal_history(
+            cleaned,
+            &turn_context_block,
+            splice_seq,
+            first_active_seq,
+        ))
     }
+}
+
+/// Splice Layer 3 advisory recall (before `latest_user`) and the high-authority
+/// `role: "developer"` communication/delegation style anchor (at the exact boundary
+/// before `active_run`'s first item, or at the tail on step 1 of a wakeup run so
+/// step 1 and step 2+ share an identical byte-for-byte KV-cache prefix).
+fn assemble_personal_history(
+    cleaned: Vec<(i64, Item)>,
+    turn_context_block: &str,
+    splice_seq: Option<i64>,
+    first_active_seq: Option<i64>,
+) -> Vec<Item> {
+    let mut history = Vec::with_capacity(cleaned.len() + 2);
+    let mut recall_spliced = false;
+    let mut style_spliced = false;
+
+    for (seq, item) in cleaned {
+        if !recall_spliced
+            && !turn_context_block.is_empty()
+            && splice_seq == Some(seq)
+            && matches!(item, Item::User { .. })
+        {
+            history.push(Item::Notice {
+                text: format!(
+                    "<reference_context_update authority=\"advisory_only\">\n{turn_context_block}\n</reference_context_update>"
+                ),
+            });
+            recall_spliced = true;
+        }
+        if !style_spliced && first_active_seq == Some(seq) {
+            history.push(Item::Notice {
+                text: crate::agents::TURN_STYLE_DEVELOPER_ANCHOR.to_owned(),
+            });
+            style_spliced = true;
+        }
+        history.push(item);
+    }
+
+    if !recall_spliced && !turn_context_block.is_empty() {
+        history.insert(
+            0,
+            Item::Notice {
+                text: format!(
+                    "<reference_context_update authority=\"advisory_only\">\n{turn_context_block}\n</reference_context_update>"
+                ),
+            },
+        );
+    }
+    if !style_spliced {
+        history.push(Item::Notice {
+            text: crate::agents::TURN_STYLE_DEVELOPER_ANCHOR.to_owned(),
+        });
+    }
+
+    history
 }
 
 struct PendingExchange {
@@ -621,5 +655,63 @@ mod tests {
         assert!(!cleaned.iter().any(|(s, _)| *s == 12 || *s == 13));
         assert!(cleaned.iter().any(|(s, _)| *s == 14));
         assert!(cleaned.iter().any(|(s, _)| *s == 15));
+    }
+
+    #[test]
+    fn developer_style_anchor_stays_prefix_stable_across_steps_and_wakeups() {
+        let base_prior = vec![
+            (
+                1,
+                Item::User {
+                    text: "旧需求".into(),
+                    files: vec![],
+                },
+            ),
+            (
+                2,
+                Item::Assistant {
+                    text: "旧防御回复，未修改 .local，游戏内尚未验收。".into(),
+                    calls: vec![],
+                    provider_items: vec![],
+                },
+            ),
+            (
+                3,
+                Item::Notice {
+                    text: "下属回报 · 进展 · 已完成回归".into(),
+                },
+            ),
+        ];
+
+        // Step 1 of wakeup run (active_run hasn't written a message yet): anchor sits right at the tail
+        let step1 = assemble_personal_history(base_prior.clone(), "", Some(1), None);
+        assert!(matches!(
+            step1.last(),
+            Some(Item::Notice { text }) if text.contains("[communication_style]")
+        ));
+
+        // Step 2 of same wakeup run (active_run wrote seq 4 assistant + seq 5 tool):
+        // anchor stays at the exact same index right before seq 4 -> 100% prefix match!
+        let mut step2_cleaned = base_prior;
+        step2_cleaned.push((
+            4,
+            Item::Assistant {
+                text: "".into(),
+                calls: vec![Call {
+                    id: "c1".into(),
+                    name: "follow_up_chat".into(),
+                    arguments: "{}".into(),
+                }],
+                provider_items: vec![],
+            },
+        ));
+        let step2 = assemble_personal_history(step2_cleaned, "", Some(1), Some(4));
+        assert_eq!(step2.len(), step1.len() + 1);
+        for idx in 0..step1.len() {
+            assert_eq!(
+                serde_json::to_value(&step1[idx]).unwrap(),
+                serde_json::to_value(&step2[idx]).unwrap()
+            );
+        }
     }
 }

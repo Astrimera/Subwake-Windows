@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo, useState } from "react";
 import type { SessionEvent, StatusTone } from "../types/protocol";
 import { useI18n } from "../i18n";
 import { formatTimeShort } from "../lib/format";
@@ -7,6 +7,9 @@ import { IconClock } from "./Icons";
 export interface EventTimelineProps {
   events: SessionEvent[];
 }
+
+const INITIAL_VISIBLE_EVENTS = 80;
+const SHOW_MORE_EVENTS_STEP = 100;
 
 function eventTone(event: SessionEvent): StatusTone {
   const kind = (event.kind || "").toLowerCase();
@@ -44,6 +47,19 @@ function eventTone(event: SessionEvent): StatusTone {
 
 export function EventTimeline({ events }: EventTimelineProps) {
   const { t, locale } = useI18n();
+  const [visibleLimit, setVisibleLimit] = useState(INITIAL_VISIBLE_EVENTS);
+
+  const isDescending = useMemo(() => {
+    if (!events || events.length < 2) return false;
+    return (events[0].seq ?? 0) > (events[events.length - 1].seq ?? 0);
+  }, [events]);
+
+  const visibleEvents = useMemo(() => {
+    if (!events || events.length <= visibleLimit) return events ?? [];
+    return isDescending
+      ? events.slice(0, visibleLimit)
+      : events.slice(events.length - visibleLimit);
+  }, [events, visibleLimit, isDescending]);
 
   if (!events || events.length === 0) {
     return (
@@ -56,46 +72,62 @@ export function EventTimeline({ events }: EventTimelineProps) {
     );
   }
 
+  const hiddenCount = Math.max(0, events.length - visibleEvents.length);
+  const showMoreBtn =
+    hiddenCount > 0 ? (
+      <button
+        type="button"
+        className="cy-events-more-btn"
+        onClick={() => setVisibleLimit((prev) => prev + SHOW_MORE_EVENTS_STEP)}
+      >
+        {t("inspector.eventsShowEarlier", { count: hiddenCount })}
+      </button>
+    ) : null;
+
   return (
-    <ol className="cy-timeline" role="list">
-      {events.map((item, idx) => {
-        const tone = eventTone(item);
-        const isLast = idx === events.length - 1;
-        const timeStr = formatTimeShort(item.created, locale);
-        const isoTime =
-          item.created && Number.isFinite(item.created)
-            ? new Date(item.created * 1000).toISOString()
-            : undefined;
+    <div className="cy-timeline-wrap">
+      {!isDescending && showMoreBtn}
+      <ol className="cy-timeline" role="list">
+        {visibleEvents.map((item, idx) => {
+          const tone = eventTone(item);
+          const isLast = idx === visibleEvents.length - 1;
+          const timeStr = formatTimeShort(item.created, locale);
+          const isoTime =
+            item.created && Number.isFinite(item.created)
+              ? new Date(item.created * 1000).toISOString()
+              : undefined;
 
-        return (
-          <li
-            key={item.seq}
-            className="cy-timeline-item"
-            data-tone={tone}
-            data-kind={item.kind}
-            data-last={isLast ? "true" : "false"}
-          >
-            <div className="cy-timeline-rail" aria-hidden="true">
-              <span className="cy-timeline-dot" data-tone={tone} />
-              {!isLast && <span className="cy-timeline-spine" />}
-            </div>
-
-            <div className="cy-timeline-content">
-              <div className="cy-timeline-meta">
-                {timeStr && (
-                  <time
-                    className="cy-timeline-time cy-mono cy-tabular"
-                    dateTime={isoTime}
-                  >
-                    {timeStr}
-                  </time>
-                )}
+          return (
+            <li
+              key={item.seq}
+              className="cy-timeline-item"
+              data-tone={tone}
+              data-kind={item.kind}
+              data-last={isLast ? "true" : "false"}
+            >
+              <div className="cy-timeline-rail" aria-hidden="true">
+                <span className="cy-timeline-dot" data-tone={tone} />
+                {!isLast && <span className="cy-timeline-spine" />}
               </div>
-              <p className="cy-timeline-text">{item.text}</p>
-            </div>
-          </li>
-        );
-      })}
-    </ol>
+
+              <div className="cy-timeline-content">
+                <div className="cy-timeline-meta">
+                  {timeStr && (
+                    <time
+                      className="cy-timeline-time cy-mono cy-tabular"
+                      dateTime={isoTime}
+                    >
+                      {timeStr}
+                    </time>
+                  )}
+                </div>
+                <p className="cy-timeline-text">{item.text}</p>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      {isDescending && showMoreBtn}
+    </div>
   );
 }

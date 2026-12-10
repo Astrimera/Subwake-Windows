@@ -27,6 +27,7 @@ import {
   IconSidebarRight,
   IconSparkles,
   IconSun,
+  IconTerminal,
   IconUsers,
   IconZap,
 } from "./Icons";
@@ -43,6 +44,7 @@ export interface CommandPaletteProps {
   onOpenGlobal: () => void;
   onOpenHistory: () => void;
   onOpenModels: () => void;
+  onOpenCliWorkers?: () => void;
   onOpenMonitor: () => void;
   onOpenHarnessImport?: () => void;
   onToggleSidebar: () => void;
@@ -82,6 +84,7 @@ export function CommandPalette({
   onOpenGlobal,
   onOpenHistory,
   onOpenModels,
+  onOpenCliWorkers,
   onOpenMonitor,
   onOpenHarnessImport,
   onToggleSidebar,
@@ -148,6 +151,19 @@ export function CommandPalette({
         icon: <IconCpu size={15} />,
         run: onOpenModels,
       },
+      ...(onOpenCliWorkers
+        ? [
+            {
+              id: "act:cli-workers",
+              group: "actions" as const,
+              label: t("command.openCliWorkers"),
+              keywords:
+                "cli acp worker antigravity agy claude codex gemini opencode aider 外部 终端 连接 接入",
+              icon: <IconTerminal size={15} />,
+              run: onOpenCliWorkers,
+            },
+          ]
+        : []),
       {
         id: "act:monitor",
         group: "actions",
@@ -357,6 +373,7 @@ export function CommandPalette({
     onOpenGlobal,
     onOpenHistory,
     onOpenModels,
+    onOpenCliWorkers,
     onOpenMonitor,
     onNavigatePage,
     onToggleSidebar,

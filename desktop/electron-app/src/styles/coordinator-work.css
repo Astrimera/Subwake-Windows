@@ -45,8 +45,9 @@
   transform: scale(0.96);
 }
 
-[data-theme="light"] .cy-coordinator-tools .cy-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.65);
+[data-theme="light"] .cy-coordinator-tools .cy-btn:hover:not(:disabled),
+[data-theme="prism-light"] .cy-coordinator-tools .cy-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.72);
 }
 
 .cy-coordinator-tools .cy-btn.is-active {
@@ -151,6 +152,24 @@
   box-shadow: inset 0 1px 0 #ffffff,
     0 2px 8px -2px rgba(15, 23, 42, 0.08),
     0 8px 22px -12px rgba(15, 23, 42, 0.14);
+}
+
+[data-theme="prism"] .cy-coordinator-welcome > .cy-btn {
+  border-color: rgba(196, 181, 253, 0.24);
+  background: rgba(28, 21, 58, 0.78);
+  backdrop-filter: blur(18px);
+  color: var(--fg-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    0 8px 24px -10px rgba(6, 3, 24, 0.62);
+}
+
+[data-theme="prism-light"] .cy-coordinator-welcome > .cy-btn {
+  border-color: rgba(124, 58, 237, 0.16);
+  background: rgba(255, 255, 255, 0.88);
+  backdrop-filter: blur(18px);
+  color: var(--fg-primary);
+  box-shadow: inset 0 1px 0 #ffffff,
+    0 4px 16px -6px rgba(96, 66, 196, 0.16);
 }
 
 .cy-coordinator-welcome > .cy-btn svg {
@@ -278,6 +297,18 @@
   background: var(--bg-sidebar);
 }
 
+[data-theme="prism"] .cy-chat-work-proposal dl,
+[data-theme="prism"] .cy-work-days {
+  background: rgba(16, 12, 38, 0.56);
+  border-color: rgba(196, 181, 253, 0.14);
+}
+
+[data-theme="prism-light"] .cy-chat-work-proposal dl,
+[data-theme="prism-light"] .cy-work-days {
+  background: rgba(246, 243, 255, 0.72);
+  border-color: rgba(124, 58, 237, 0.11);
+}
+
 .cy-chat-work-proposal dl > div {
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -378,6 +409,23 @@
   overflow: auto;
   overscroll-behavior: contain;
   padding: 16px 16px 28px;
+}
+
+.cy-work-panel.is-embedded {
+  position: static;
+  inset: auto;
+  z-index: auto;
+  flex: none;
+  width: 100%;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  animation: none;
+}
+
+.cy-work-inner.is-embedded {
+  overflow: visible;
+  padding: 0 0 12px;
 }
 
 .cy-work-card > header {

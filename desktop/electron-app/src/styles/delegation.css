@@ -269,8 +269,13 @@ details[open] > summary .cy-disclosure-chevron,
   transition: border-color var(--dur-fast) var(--ease-smooth);
 }
 
-[data-theme="light"] .cy-task-report {
+[data-theme="light"] .cy-task-report,
+[data-theme="prism-light"] .cy-task-report {
   background: var(--bg-sidebar);
+}
+
+[data-theme="prism"] .cy-task-report {
+  background: rgba(16, 12, 38, 0.54);
 }
 
 .cy-task-report:hover {

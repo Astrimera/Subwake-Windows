@@ -77,6 +77,19 @@ pub(crate) async fn change_state(
             .execute(&mut *db)
             .await?;
     }
+    if state == "cancelled" {
+        let chat_key = format!("chat:{}", run.chat_id);
+        let task_key = run.task_id.as_deref().unwrap_or(&chat_key);
+        sqlx::query(
+            "UPDATE acp_sessions SET pending_prompt_hash=NULL, updated_at=?
+             WHERE (task_id=? OR task_id=?) AND pending_prompt_hash IS NOT NULL",
+        )
+        .bind(now())
+        .bind(task_key)
+        .bind(&chat_key)
+        .execute(&mut *db)
+        .await?;
+    }
     run_event(
         db,
         run,

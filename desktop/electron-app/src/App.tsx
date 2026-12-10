@@ -21,11 +21,13 @@ import type {
   TaskPrecision,
   ThemePreference,
   UiScale,
+  V1AcpWorker,
   V1Approval,
   V1Capabilities,
   V1ChatgptAuthStatus,
   V1ChatListRow,
   V1ChatSettings,
+  V1CliStatusSnapshot,
   V1CoordinatorProfile,
   V1Event,
   V1ExtensionsCatalog,
@@ -42,6 +44,7 @@ import type {
   V1Project,
   V1Role,
   V1Run,
+  V1RunState,
   V1StreamStatusPayload,
   V1SummarySettings,
   V1Task,
@@ -67,6 +70,10 @@ import {
   canSteerV1Run,
   classifyFileKind,
   defaultV1ChatSettings,
+  appendStreamingReasoning,
+  appendStreamingText,
+  clearAllStreamingDeltasForRun,
+  clearUnsettledStreamingDeltasForRun,
   filterModelEffortsByCapabilities,
   intensityToMaxSteps,
   isV1RunActive,
@@ -82,11 +89,14 @@ import {
   mergeV1MessagesMonotonic,
   normalizeChatgptServiceTier,
   normalizeTaskIntensity,
+  pruneMaterializedStreamingDeltas,
   resolveV1ModelReference,
   saveLocalChatExtras,
+  selectActiveStreamingDeltas,
   selectV1ChatRun,
+  settleStreamingDeltaForRun,
   type OptimisticUserMessage,
-  type StreamingDeltaState,
+  type StreamingDeltaMap,
 } from "./lib/v1Adapters";
 import { delegationRole } from "./lib/v1Delegation";
 import { basename, cn, isSvgPath, normalizePath } from "./lib/format";
@@ -98,7 +108,8 @@ import { ChatWorkspace } from "./components/ChatWorkspace";
 import { WorkPanel, type WorkPanelTab } from "./components/pages/WorkPanel";
 import { useResponsibilities } from "./components/useResponsibilities";
 import { WorkProposalCard } from "./components/WorkProposalCard";
-import type { WorkProposal } from "./lib/responsibilities";
+import { workApi, type WorkProposal } from "./lib/responsibilities";
+import type { StartCliChatOptions } from "./components/pages/CliWorkersPanel";
 import { RightInspector } from "./components/RightInspector";
 import { SummaryModal } from "./components/SummaryModal";
 import { RenameModal } from "./components/RenameModal";
@@ -112,6 +123,10 @@ import {
 import { ArtifactPreviewModal } from "./components/ArtifactPreviewModal";
 import { SvgEditorModal } from "./components/svg/SvgEditorModal";
 import { BrowserPanel } from "./components/BrowserPanel";
+import {
+  DEFAULT_BROWSER_VIEWPORT,
+  loadStoredBrowserViewport,
+} from "./lib/browserViewport";
 import { PrismAtmosphere } from "./components/PrismAtmosphere";
 import { SpatialRoomStage } from "./components/SpatialRoomStage";
 import { RoomStation } from "./components/room/RoomStation";
@@ -135,7 +150,7 @@ import {
   saveUi3dMode,
 } from "./lib/appearanceSettings";
 import { ErrorBoundary, ToastStack, type ToastItem, type ToastTone } from "./components/ErrorBoundary";
-import { SubwakeMarkLarge, IconAlert, IconCalendar, IconDatabase, IconKey, IconRefresh } from "./components/Icons";
+import { SubwakeMarkLarge, IconAlert, IconRefresh } from "./components/Icons";
 
 const SkillsPage = React.lazy(() =>
   import("./components/pages/SkillsPage").then((m) => ({ default: m.SkillsPage }))
@@ -327,6 +342,19 @@ export function App() {
     void desktopBridge.getBuiltinBrowserStatus().then((status) => {
       if (active && !receivedBrowserEvent && status) setBuiltinBrowserStatus(status);
     }).catch(() => {});
+    const storedViewport = loadStoredBrowserViewport();
+    if (
+      storedViewport.width !== DEFAULT_BROWSER_VIEWPORT.width ||
+      storedViewport.height !== DEFAULT_BROWSER_VIEWPORT.height
+    ) {
+      void desktopBridge
+        .runBuiltinBrowserAction({
+          action: "set_viewport_size",
+          width: storedViewport.width,
+          height: storedViewport.height,
+        })
+        .catch(() => {});
+    }
     return () => {
       active = false;
       unsubscribe();
@@ -382,8 +410,10 @@ export function App() {
     section:
       | "account"
       | "models"
+      | "cli"
       | "intensity"
       | "orchestration"
+      | "architecture"
       | "general"
       | "permissions"
       | "projects"
@@ -449,6 +479,11 @@ export function App() {
 
   const handleOpenIntensitySettings = useCallback(() => {
     setSettingsSectionRequest({ section: "intensity", nonce: Date.now() });
+    setActivePage("settings");
+  }, []);
+
+  const handleOpenCliSettings = useCallback(() => {
+    setSettingsSectionRequest({ section: "cli", nonce: Date.now() });
     setActivePage("settings");
   }, []);
 
@@ -608,6 +643,37 @@ export function App() {
   const [v1SummarySettings, setV1SummarySettings] = useState<V1SummarySettings | null>(null);
   const [v1Extensions, setV1Extensions] = useState<V1ExtensionsCatalog | null>(null);
   const [v1Roles, setV1Roles] = useState<V1Role[]>([]);
+  const [v1CliWorkers, setV1CliWorkers] = useState<V1AcpWorker[]>([]);
+  const [liveCliTurns, setLiveCliTurns] = useState<Record<string, V1CliStatusSnapshot>>({});
+
+  const refreshCliWorkersState = useCallback(async () => {
+    if (!hasDesktopBridge()) return;
+    try {
+      const res = await workApi.acpWorkers();
+      if (Array.isArray(res?.items)) {
+        setV1CliWorkers(res.items);
+      }
+      if (Array.isArray(res?.active_turns)) {
+        setLiveCliTurns((prev) => {
+          const next: Record<string, V1CliStatusSnapshot> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (v.state !== "running") next[k] = v;
+          }
+          for (const turn of res.active_turns || []) {
+            next[turn.task_id] = { ...turn, state: "running" };
+          }
+          return next;
+        });
+      }
+    } catch {
+      // ignore if backend does not support acp-workers yet
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!backendReady) return;
+    void refreshCliWorkersState();
+  }, [backendReady, refreshCliWorkersState]);
 
   // Per-chat caches (messages, input receipts, optimistic sends, files, streaming deltas, recovery calls, recent events)
   const [messagesByChat, setMessagesByChat] = useState<Record<string, V1Message[]>>({});
@@ -627,9 +693,30 @@ export function App() {
   const messageJumpNonce = useRef(0);
   const [modelStartedByRun, setModelStartedByRun] = useState<Record<string, number>>({});
   const [filesById, setFilesById] = useState<Record<string, V1File>>({});
-  const [streamingDeltasByRun, setStreamingDeltasByRun] = useState<
-    Record<string, StreamingDeltaState>
-  >({});
+  const [streamingDeltasByRun, setStreamingDeltasByRun] = useState<StreamingDeltaMap>({});
+  const streamingDeltasRef = useRef<StreamingDeltaMap>({});
+  const settledStreamKeysByChatRef = useRef<Map<string, Map<number, string>>>(new Map());
+  const updateStreamingDeltas = useCallback(
+    (updater: (prev: StreamingDeltaMap) => StreamingDeltaMap) => {
+      const next = updater(streamingDeltasRef.current);
+      if (next === streamingDeltasRef.current) return;
+      streamingDeltasRef.current = next;
+      setStreamingDeltasByRun(next);
+    },
+    []
+  );
+  const recordSettledStreamKey = useCallback((chatId: string, seq: number, stableKey: string) => {
+    let chatMap = settledStreamKeysByChatRef.current.get(chatId);
+    if (!chatMap) {
+      chatMap = new Map<number, string>();
+      settledStreamKeysByChatRef.current.set(chatId, chatMap);
+    }
+    chatMap.set(seq, stableKey);
+    if (chatMap.size > 250) {
+      const oldest = chatMap.keys().next().value;
+      if (oldest !== undefined) chatMap.delete(oldest);
+    }
+  }, []);
   const [recoveryCallsByRun, setRecoveryCallsByRun] = useState<Record<string, V1UncertainCall[]>>(
     {}
   );
@@ -1084,27 +1171,12 @@ export function App() {
 
   const pruneSettledStreamingDeltas = useCallback(
     (chatId: string, incomingMessages: V1Message[]) => {
-      const seqs = new Set(incomingMessages.map((m) => m.seq));
-      const maxSeq = incomingMessages.reduce((max, m) => Math.max(max, m.seq), -Infinity);
       const nowMs = Date.now();
-      setStreamingDeltasByRun((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const [runId, delta] of Object.entries(prev)) {
-          if (delta.chatId !== chatId) continue;
-          const settled = typeof delta.settledMessageSeq === "number";
-          const materialized =
-            settled && (seqs.has(delta.settledMessageSeq!) || maxSeq >= delta.settledMessageSeq!);
-          const expired = delta.settledAt != null && nowMs - delta.settledAt > 60_000;
-          if (materialized || expired) {
-            delete next[runId];
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
+      updateStreamingDeltas((prev) =>
+        pruneMaterializedStreamingDeltas(prev, chatId, incomingMessages, nowMs)
+      );
     },
-    []
+    [updateStreamingDeltas]
   );
 
   const syncChatTimeline = useCallback(
@@ -1572,7 +1644,7 @@ export function App() {
       setSseStatus(status);
       if (status.state === "resync") {
         // Clear stale streaming buffers and recover from fresh snapshot
-        setStreamingDeltasByRun({});
+        updateStreamingDeltas(() => ({}));
         setModelStartedByRun({});
         void refreshV1Snapshot({ startStream: false }).then(() => {
           if (activeChatIdRef.current) {
@@ -1602,7 +1674,8 @@ export function App() {
         ev.kind === "model.delta" ||
         ev.kind === "model.reasoning" ||
         ev.kind === "turn.diff" ||
-        ev.kind === "model.preempted";
+        ev.kind === "model.preempted" ||
+        ev.kind === "cli.status";
       if (!isEphemeral) {
         setRecentEvents((prev) => [
           ...prev.slice(-119),
@@ -1629,26 +1702,15 @@ export function App() {
           const step = typeof ev.data?.step === "number" ? ev.data.step : 0;
           const summaryText = typeof ev.data?.text === "string" ? ev.data.text : "";
           if (runId && chatId && summaryText) {
-            setStreamingDeltasByRun((prev) => {
-              const existing = prev[runId];
-              const sameStep =
-                existing && existing.step === step && existing.settledMessageSeq == null;
-              return {
-                ...prev,
-                [runId]: {
-                  runId,
-                  chatId,
-                  step,
-                  text: sameStep ? existing.text : "",
-                  reasoning: sameStep
-                    ? (existing.reasoning || "") + summaryText
-                    : summaryText,
-                  updatedAt: ev.created_at || Date.now(),
-                  settledMessageSeq: null,
-                  settledAt: null,
-                },
-              };
-            });
+            updateStreamingDeltas((prev) =>
+              appendStreamingReasoning(prev, {
+                runId,
+                chatId,
+                step,
+                text: summaryText,
+                updatedAt: ev.created_at || Date.now(),
+              })
+            );
           }
           break;
         }
@@ -1657,61 +1719,40 @@ export function App() {
           const runId = ev.run_id;
           const chatId = ev.chat_id;
           if (runId && ev.data?.reset === true) {
-            setStreamingDeltasByRun((prev) => {
-              if (!prev[runId]) return prev;
-              const next = { ...prev };
-              delete next[runId];
-              return next;
-            });
+            updateStreamingDeltas((prev) => clearUnsettledStreamingDeltasForRun(prev, runId));
             break;
           }
           const step = typeof ev.data?.step === "number" ? ev.data.step : 0;
           const deltaText = typeof ev.data?.text === "string" ? ev.data.text : "";
           if (runId && chatId && deltaText) {
-            setStreamingDeltasByRun((prev) => {
-              const existing = prev[runId];
-              const sameStep =
-                existing && existing.step === step && existing.settledMessageSeq == null;
-              const nextText = sameStep ? existing.text + deltaText : deltaText;
-              return {
-                ...prev,
-                [runId]: {
-                  runId,
-                  chatId,
-                  step,
-                  text: nextText,
-                  reasoning: sameStep ? existing.reasoning ?? null : null,
-                  updatedAt: ev.created_at || Date.now(),
-                  settledMessageSeq: null,
-                  settledAt: null,
-                },
-              };
-            });
+            updateStreamingDeltas((prev) =>
+              appendStreamingText(prev, {
+                runId,
+                chatId,
+                step,
+                text: deltaText,
+                updatedAt: ev.created_at || Date.now(),
+              })
+            );
           }
           break;
         }
 
         case "model.started": {
           if (ev.run_id) {
-            setModelStartedByRun((prev) => ({ ...prev, [ev.run_id!]: ev.created_at || Date.now() }));
-            setStreamingDeltasByRun((prev) => {
-              if (!prev[ev.run_id!]) return prev;
-              const next = { ...prev };
-              delete next[ev.run_id!];
-              return next;
-            });
+            const runId = ev.run_id;
+            setModelStartedByRun((prev) => ({ ...prev, [runId]: ev.created_at || Date.now() }));
+            // Only clear unsettled buffers from prior steps; keep settled-but-unmaterialized
+            // bubbles visible until syncChatTimeline delivers their persisted msg:seq.
+            updateStreamingDeltas((prev) => clearUnsettledStreamingDeltasForRun(prev, runId));
           }
           break;
         }
 
         case "run.silent": {
           if (ev.run_id) {
-            setStreamingDeltasByRun((prev) => {
-              if (!prev[ev.run_id!]) return prev;
-              const next = { ...prev };
-              delete next[ev.run_id!];
-              return next;
-            });
+            const runId = ev.run_id;
+            updateStreamingDeltas((prev) => clearUnsettledStreamingDeltasForRun(prev, runId));
           }
           if (ev.chat_id && ev.chat_id === activeId) {
             void syncChatTimeline(ev.chat_id);
@@ -1726,24 +1767,20 @@ export function App() {
             typeof ev.data?.message_seq === "number" ? ev.data.message_seq : null;
           const step = typeof ev.data?.step === "number" ? ev.data.step : null;
           if (runId) {
-            setStreamingDeltasByRun((prev) => {
-              const existing = prev[runId];
-              if (!existing) return prev;
-              if (isSilent || messageSeq == null) {
-                const next = { ...prev };
-                delete next[runId];
-                return next;
-              }
-              if (step != null && existing.step !== step) return prev;
-              return {
-                ...prev,
-                [runId]: {
-                  ...existing,
-                  settledMessageSeq: messageSeq,
-                  settledAt: Date.now(),
-                },
-              };
+            const { next, settled } = settleStreamingDeltaForRun(streamingDeltasRef.current, {
+              runId,
+              step,
+              messageSeq,
+              isSilent,
+              nowMs: Date.now(),
             });
+            if (settled) {
+              recordSettledStreamKey(settled.chatId, settled.messageSeq, settled.stableKey);
+            }
+            if (next !== streamingDeltasRef.current) {
+              streamingDeltasRef.current = next;
+              setStreamingDeltasByRun(next);
+            }
           }
           if (ev.chat_id && ev.chat_id === activeId) {
             void syncChatTimeline(ev.chat_id);
@@ -1791,14 +1828,34 @@ export function App() {
               [ev.run_id!]: ev.created_at || Date.now(),
             }));
           }
-          if (ev.kind === "run.state" && ev.run_id && ev.data.state !== "running") {
-            const stoppedId = ev.run_id;
-            setModelStartedByRun((prev) => {
-              if (prev[stoppedId] == null) return prev;
-              const next = { ...prev };
-              delete next[stoppedId];
-              return next;
-            });
+          if (ev.kind === "run.state" && ev.run_id) {
+            const eventState = typeof ev.data?.state === "string" ? (ev.data.state as V1RunState) : null;
+            if (eventState) {
+              const targetRunId = ev.run_id;
+              // Optimistically patch run state immediately on the SSE frame (preserving updated_at
+              // so the authoritative getRun() response always overwrites cleanly) to avoid a
+              // 50-150ms stale "running" window that flashes WaitingBubble right as a reply ends.
+              setV1Runs((prev) => {
+                let changed = false;
+                const next = prev.map((r) => {
+                  if (r.id === targetRunId && r.state !== eventState) {
+                    changed = true;
+                    return { ...r, state: eventState };
+                  }
+                  return r;
+                });
+                return changed ? next : prev;
+              });
+            }
+            if (ev.data.state !== "running") {
+              const stoppedId = ev.run_id;
+              setModelStartedByRun((prev) => {
+                if (prev[stoppedId] == null) return prev;
+                const next = { ...prev };
+                delete next[stoppedId];
+                return next;
+              });
+            }
           }
           if (ev.run_id) {
             void v1Api
@@ -1810,20 +1867,9 @@ export function App() {
                   return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
                 });
                 if (run.state === "failed" || run.state === "cancelled") {
-                  setStreamingDeltasByRun((prev) => {
-                    if (!prev[run.id]) return prev;
-                    const next = { ...prev };
-                    delete next[run.id];
-                    return next;
-                  });
+                  updateStreamingDeltas((prev) => clearAllStreamingDeltasForRun(prev, run.id));
                 } else if (run.state !== "running") {
-                  setStreamingDeltasByRun((prev) => {
-                    const existing = prev[run.id];
-                    if (!existing || typeof existing.settledMessageSeq === "number") return prev;
-                    const next = { ...prev };
-                    delete next[run.id];
-                    return next;
-                  });
+                  updateStreamingDeltas((prev) => clearUnsettledStreamingDeltasForRun(prev, run.id));
                   if (run.state === "succeeded" && run.chat_id === activeChatIdRef.current) {
                     void syncChatTimeline(run.chat_id);
                   }
@@ -2121,8 +2167,50 @@ export function App() {
           break;
         }
 
+        case "cli.status": {
+          const data = ev.data as Record<string, unknown> | undefined;
+          const taskId = typeof data?.task_id === "string" ? data.task_id : null;
+          if (taskId) {
+            const snap: V1CliStatusSnapshot = {
+              task_id: taskId,
+              worker_id: typeof data?.worker_id === "string" ? data.worker_id : "",
+              worker_name: typeof data?.worker_name === "string" ? data.worker_name : "CLI",
+              worker_kind: typeof data?.worker_kind === "string" ? data.worker_kind : "custom",
+              protocol: typeof data?.protocol === "string" ? data.protocol : "cli",
+              run_id: typeof data?.run_id === "string" ? data.run_id : ev.run_id ?? null,
+              chat_id: typeof data?.chat_id === "string" ? data.chat_id : ev.chat_id ?? null,
+              project_id: typeof data?.project_id === "string" ? data.project_id : null,
+              external_session_id:
+                typeof data?.external_session_id === "string" ? data.external_session_id : null,
+              started_at:
+                typeof data?.started_at === "number" ? data.started_at : ev.created_at || Date.now(),
+              last_activity_at:
+                typeof data?.last_activity_at === "number"
+                  ? data.last_activity_at
+                  : ev.created_at || Date.now(),
+              idle_timeout_secs:
+                typeof data?.idle_timeout_secs === "number" ? data.idle_timeout_secs : 600,
+              max_timeout_secs:
+                typeof data?.max_timeout_secs === "number" ? data.max_timeout_secs : 3600,
+              activity: typeof data?.activity === "string" ? data.activity : "",
+              step_count: typeof data?.step_count === "number" ? data.step_count : 0,
+              output_chars: typeof data?.output_chars === "number" ? data.output_chars : 0,
+              recent_steps: Array.isArray(data?.recent_steps)
+                ? data.recent_steps.filter((s): s is string => typeof s === "string")
+                : [],
+              state: typeof data?.state === "string" ? data.state : "running",
+              elapsed_secs: typeof data?.elapsed_secs === "number" ? data.elapsed_secs : undefined,
+              idle_secs: typeof data?.idle_secs === "number" ? data.idle_secs : undefined,
+              error: typeof data?.error === "string" ? data.error : null,
+            };
+            setLiveCliTurns((prev) => ({ ...prev, [taskId]: snap }));
+          }
+          break;
+        }
+
         case "acp_workers.changed": {
           setRolesRefreshNonce((n) => n + 1);
+          void refreshCliWorkersState();
           break;
         }
 
@@ -2224,7 +2312,7 @@ export function App() {
       offStatus();
       offEvent();
     };
-  }, [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, pushToast, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId]);
+  }, [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, pushToast, recordSettledStreamKey, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId, updateStreamingDeltas]);
 
   /* ============================================================================
    * Derived View Models (Projects, Sessions, Connections, Active CoordState)
@@ -2269,7 +2357,10 @@ export function App() {
         chatsById.get(s.id)?.kind !== "agent" &&
         !chatsById.get(s.id)?.is_responsibility &&
         !s.is_responsibility &&
-        (!singleProjectManager || !s.project_id || projectsById.get(s.project_id)?.manager_chat_id === s.id)
+        (!singleProjectManager ||
+          !s.project_id ||
+          projectsById.get(s.project_id)?.manager_chat_id === s.id ||
+          Boolean(s.acp_worker_id))
       ),
     [allSessions, chatsById, projectsById, singleProjectManager]
   );
@@ -2296,7 +2387,8 @@ export function App() {
     activeSession && activeChat && activeChat.mode !== "quick" && activeChat.kind !== "agent"
     ? activeChat : null;
   const openWorkPanel =
-    isCoordinatorChat || (managerMemory && (workPanel?.tab === "memory" || workPanel?.tab === "credentials"))
+    activePage === "subwake" &&
+    (isCoordinatorChat || Boolean(managerMemory) || responsibilitiesSupported || longTermMemorySupported || credentialsSupported)
       ? workPanel
       : null;
   const workOverview = useResponsibilities(responsibilitiesSupported && backendReady);
@@ -2308,7 +2400,7 @@ export function App() {
       }).length,
     [workOverview.items]
   );
-  const activeAsideMode = openWorkPanel ? "collapsed" : globalChatActive ? coordinatorAsideMode : asideMode;
+  const activeAsideMode = globalChatActive ? coordinatorAsideMode : asideMode;
 
   useEffect(() => {
     setWorkPanel(null);
@@ -2316,8 +2408,10 @@ export function App() {
   }, [globalChatActive, activeSession?.id]);
 
   const changeActiveAside = useCallback((mode: AsideMode) => {
-    if (globalChatActive) {
+    if (mode === "collapsed") {
       setWorkPanel(null);
+    }
+    if (globalChatActive) {
       setCoordinatorAsideMode(mode);
     } else {
       handleChangeAsideMode(mode);
@@ -2325,38 +2419,21 @@ export function App() {
   }, [globalChatActive, handleChangeAsideMode]);
 
   function showWorkPanel(tab: WorkPanelTab, proposal?: WorkProposal) {
-    if (!proposal && openWorkPanel?.tab === tab) {
+    if (!proposal && openWorkPanel?.tab === tab && activeAsideMode !== "collapsed") {
       setWorkPanel(null);
       return;
     }
     workPanelOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setWorkPanel({ tab, proposal });
+    if (activeAsideMode === "collapsed") {
+      changeActiveAside("normal");
+    }
   }
 
   function closeWorkPanel() {
     setWorkPanel(null);
     workPanelOpener.current?.focus();
   }
-
-  const memoryButton = (
-    <button type="button" className={cn("cy-btn cy-btn-ghost cy-btn-sm", openWorkPanel?.tab === "memory" && "is-active")}
-      aria-label={t("workChat.memory")} title={t("workChat.memory")}
-      aria-expanded={openWorkPanel?.tab === "memory"}
-      aria-controls={openWorkPanel?.tab === "memory" ? "cy-coordinator-work-panel" : undefined}
-      onClick={() => showWorkPanel("memory")}>
-      <IconDatabase size={15} /><span>{t("workChat.memory")}</span>
-    </button>
-  );
-
-  const credentialsButton = credentialsSupported ? (
-    <button type="button" className={cn("cy-btn cy-btn-ghost cy-btn-sm", openWorkPanel?.tab === "credentials" && "is-active")}
-      aria-label={t("workChat.credentials")} title={t("workChat.credentials")}
-      aria-expanded={openWorkPanel?.tab === "credentials"}
-      aria-controls={openWorkPanel?.tab === "credentials" ? "cy-coordinator-work-panel" : undefined}
-      onClick={() => showWorkPanel("credentials")}>
-      <IconKey size={15} /><span>{t("workChat.credentials")}</span>
-    </button>
-  ) : null;
 
   function planWorkInChat() {
     setWorkPanel(null);
@@ -2395,13 +2472,8 @@ export function App() {
   const coordState = useMemo<CoordinatorState | null>(() => {
     if (!backendReady) return null;
     const cid = activeChat?.id || null;
-    const rawActiveDelta = activeChatRun ? streamingDeltasByRun[activeChatRun.id] ?? null : null;
-    const activeDelta =
-      rawActiveDelta &&
-      (activeChatRun?.state === "running" ||
-        typeof rawActiveDelta.settledMessageSeq === "number")
-        ? rawActiveDelta
-        : null;
+    const activeDeltas = selectActiveStreamingDeltas(streamingDeltasByRun, activeChatRun, cid);
+    const settledKeys = cid ? settledStreamKeysByChatRef.current.get(cid) ?? null : null;
     const role = delegationRole(activeChat);
     const supervisor = delegationSupported && (role === "coordinator" || role === "manager");
     const history = cid ? messagesByChat[cid] || [] : [];
@@ -2415,7 +2487,8 @@ export function App() {
           inputs: inputsByChat[cid] || [],
           optimisticMessages: optimisticMessagesByChat[cid],
           filesById: filesMap,
-          streamingDelta: activeDelta,
+          streamingDeltas: activeDeltas,
+          settledStreamKeysBySeq: settledKeys,
           activeRun: activeChatRun,
           supervisor,
         })
@@ -3146,6 +3219,119 @@ export function App() {
       return out;
     },
     []
+  );
+
+  const handleStartCliChat = useCallback(
+    async (opts: StartCliChatOptions) => {
+      setOperationError("");
+      let projectId: string | null = opts.projectId ?? null;
+      if (!projectId && opts.projectRoot) {
+        const matched = v1Projects.find(
+          (p) => normalizePath(p.root) === normalizePath(opts.projectRoot!)
+        );
+        if (matched) {
+          projectId = matched.id;
+        } else {
+          const createdProj = await v1Api.createProject(
+            opts.projectLabel || basename(opts.projectRoot),
+            opts.projectRoot
+          );
+          setV1Projects((prev) => [...prev, createdProj]);
+          projectId = createdProj.id;
+        }
+      }
+
+      const worker = v1CliWorkers.find((w) => w.id === opts.workerId);
+      const workerLabel = opts.workerName || worker?.name || "外部 CLI";
+      const projLabel =
+        opts.projectLabel ||
+        (projectId ? projectsById.get(projectId)?.title : null) ||
+        null;
+      const promptTrimmed = opts.prompt?.trim() || "";
+      const defaultTitle =
+        opts.title?.trim() ||
+        (promptTrimmed
+          ? `${workerLabel} · ${promptTrimmed.slice(0, 36)}`
+          : projLabel
+            ? `${workerLabel} · ${projLabel}`
+            : `${workerLabel} 对话`);
+
+      const initialSettings: V1ChatSettings = {
+        ...defaultV1ChatSettings(v1IntensitySettings),
+        agent_mode: "subwake",
+        acp_worker_id: opts.workerId,
+        ...(opts.readOnly ? { collaboration_mode: "plan" as const } : {}),
+      };
+      const settings = prepareV1SettingsForWire(initialSettings);
+      const savedChat = await v1Api.createChat({
+        title: defaultTitle,
+        project_id: projectId,
+        settings,
+        mode: "workspace",
+      });
+
+      mergeV1ChatRows([
+        {
+          ...savedChat,
+          unread: 0,
+          run_state: null,
+        },
+      ]);
+      setIsNewDraft(false);
+      setSelectedSessionId(savedChat.id);
+      setActivePage("subwake");
+
+      if (promptTrimmed) {
+        const reqId = makeRequestId();
+        const optimisticEntry: OptimisticUserMessage = {
+          request_id: reqId,
+          chat_id: savedChat.id,
+          text: promptTrimmed,
+          created_at: Date.now(),
+        };
+        setOptimisticMessagesByChat((prev) => ({
+          ...prev,
+          [savedChat.id]: [...(prev[savedChat.id] || []), optimisticEntry],
+        }));
+        try {
+          const run = await v1Api.submitRun(savedChat.id, {
+            request_id: reqId,
+            input: { text: promptTrimmed, files: [] },
+          });
+          setV1Runs((prev) => {
+            const map = new Map(prev.map((r) => [r.id, r]));
+            map.set(run.id, run);
+            return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
+          });
+        } catch (err) {
+          setOptimisticMessagesByChat((prev) => {
+            const list = prev[savedChat.id];
+            if (!list) return prev;
+            const nextList = list.filter((item) => item.request_id !== reqId);
+            const next = { ...prev };
+            if (nextList.length === 0) delete next[savedChat.id];
+            else next[savedChat.id] = nextList;
+            return next;
+          });
+          throw err;
+        }
+      }
+      void loadChatDetails(savedChat.id);
+      pushToast(
+        promptTrimmed ? `已通过 ${workerLabel} 启动任务` : `已打开 ${workerLabel} 对话`,
+        "done"
+      );
+    },
+    [
+      loadChatDetails,
+      mergeV1ChatRows,
+      prepareV1SettingsForWire,
+      projectsById,
+      pushToast,
+      v1CliWorkers,
+      v1IntensitySettings,
+      v1Projects,
+    ]
   );
 
   // Persist complete V1ChatSettings object (always preserving role_id!)
@@ -4061,6 +4247,9 @@ export function App() {
                   setRenameSession(s);
                 }}
                 onOpenSummary={handleOpenSummary}
+                cliWorkers={v1CliWorkers}
+                liveCliTurns={liveCliTurns}
+                onOpenCliWorkers={handleOpenCliSettings}
               />
             </ErrorBoundary>
 
@@ -4122,6 +4311,9 @@ export function App() {
                   onToast={pushToast}
                   onClearError={() => setOperationError("")}
                   onShowAside={() => changeActiveAside("normal")}
+                  onToggleAside={() =>
+                    changeActiveAside(activeAsideMode === "collapsed" ? "normal" : "collapsed")
+                  }
                   onOpenSummary={handleOpenSummary}
                   onChangeNewChatTarget={handleStartNewChat}
                   onPickNewChatProject={() => void handleCreateProject()}
@@ -4130,6 +4322,10 @@ export function App() {
                     setModelsEditId(null);
                     setModelsOpen(true);
                   }}
+                  onOpenCliWorkers={handleOpenCliSettings}
+                  cliWorkers={v1CliWorkers}
+                  liveCliTurns={liveCliTurns}
+                  onStartCliChat={handleStartCliChat}
                   onOpenSvg={setSvgDocument}
                   onOpenArtifactPreview={setArtifactPreview}
                   onRetryMessage={async () => {
@@ -4142,26 +4338,7 @@ export function App() {
                   }
                   onReplyRequest={handleReplyRequest}
                   onChangeSettings={handleChangeSettings}
-                  headerActions={managerMemory ? (
-                    <div className="cy-coordinator-tools">
-                      {longTermMemorySupported && memoryButton}
-                      {credentialsButton}
-                    </div>
-                  ) : undefined}
                   workConversation={isCoordinatorChat ? {
-                    actions: (
-                      <div className="cy-coordinator-tools">
-                        <button type="button" className={cn("cy-btn cy-btn-ghost cy-btn-sm", openWorkPanel?.tab === "work" && "is-active")}
-                          aria-label={t("workChat.work")} title={t("workChat.work")}
-                          aria-expanded={openWorkPanel?.tab === "work"}
-                          aria-controls={openWorkPanel?.tab === "work" ? "cy-coordinator-work-panel" : undefined}
-                          onClick={() => showWorkPanel("work")}>
-                          <IconCalendar size={15} /><span>{t("workChat.work")}</span>
-                        </button>
-                        {memoryButton}
-                        {credentialsButton}
-                      </div>
-                    ),
                     onPlanInChat: proposalsSupported ? planWorkInChat : undefined,
                     renderProposal: (proposal) => {
                       const created = workOverview.items.find((item) => item.request_id === proposal.request_id);
@@ -4177,57 +4354,7 @@ export function App() {
                   onSendMessage={handleSendMessage}
                 />
               </ErrorBoundary>
-              {openWorkPanel && (
-                <ErrorBoundary label="WorkPanel">
-                  <WorkPanel
-                    key={openWorkPanel.proposal?.request_id || `${activeSession?.id}-${openWorkPanel.tab}`}
-                    tab={openWorkPanel.tab}
-                    coordinatorName={coordinatorName}
-                    memoryChat={managerMemory || undefined}
-                    proposal={openWorkPanel.proposal}
-                    items={workOverview.items}
-                    workLoading={workOverview.loading}
-                    workError={workOverview.error}
-                    projects={v1Projects}
-                    models={v1Models}
-                    approvals={v1Approvals}
-                    chats={v1Chats}
-                    onPickProject={async () => (await handleCreateProject("work"))?.id}
-                    onOpenChat={(id) => {
-                      setWorkPanel(null);
-                      handleSelectSession(id);
-                    }}
-                    onClose={closeWorkPanel}
-                    onPlanInChat={proposalsSupported ? planWorkInChat : undefined}
-                    onCreated={workOverview.created}
-                    onRefreshWork={workOverview.refresh}
-                  />
-                </ErrorBoundary>
-              )}
-            </div>
 
-            {!openWorkPanel && activeAsideMode === "normal" ? (
-              <div
-                role="separator"
-                aria-orientation="vertical"
-                aria-label={t("inspector.title")}
-                className={cn(
-                  "cy-resize-handle",
-                  draggingHandle === "inspector" && "is-dragging"
-                )}
-                onPointerDown={(e) => startPaneResize("inspector", e)}
-                onDoubleClick={() => {
-                  setInspectorWidth(DEFAULT_INSPECTOR_W);
-                  try {
-                    localStorage.setItem(LS_INSPECTOR_W, String(DEFAULT_INSPECTOR_W));
-                  } catch {
-                    // ignore
-                  }
-                }}
-              />
-            ) : null}
-
-            {!openWorkPanel && (
               <ErrorBoundary label="RightInspector">
                 <RightInspector
                   mode={activeAsideMode}
@@ -4237,6 +4364,61 @@ export function App() {
                   connections={connections}
                   workspacePath={effectiveWorkspacePath}
                   delegationEnabled={delegationSupported}
+                  summaryRefreshNonce={summaryRefreshNonce}
+                  workDrawer={{
+                    showWork: responsibilitiesSupported,
+                    showMemory: longTermMemorySupported,
+                    showCredentials: credentialsSupported,
+                    workCount: workOverview.items.length,
+                    runningWorkCount: runningResponsibilitiesCount,
+                    workSignature: workOverview.loading
+                      ? undefined
+                      : workOverview.items
+                          .map(
+                            (item) =>
+                              `${item.id}:${item.paused ? 1 : 0}:${item.runs[0]?.seq ?? 0}:${item.runs[0]?.run_state ?? ""}:${item.updated_at ?? 0}`
+                          )
+                          .join("|"),
+                    activeTab: openWorkPanel?.tab ?? null,
+                    onActiveTabChange: (tab) => {
+                      if (tab) {
+                        setWorkPanel((prev) => (prev?.tab === tab ? prev : { tab }));
+                      } else {
+                        setWorkPanel(null);
+                      }
+                    },
+                    renderPanel: (tab) => (
+                      <ErrorBoundary label="WorkPanel">
+                        <WorkPanel
+                          key={
+                            (openWorkPanel?.tab === tab ? openWorkPanel.proposal?.request_id : undefined) ||
+                            `${activeSession?.id || "global"}-${tab}`
+                          }
+                          variant="embedded"
+                          tab={tab}
+                          coordinatorName={coordinatorName}
+                          memoryChat={managerMemory || undefined}
+                          proposal={openWorkPanel?.tab === tab ? openWorkPanel.proposal : undefined}
+                          items={workOverview.items}
+                          workLoading={workOverview.loading}
+                          workError={workOverview.error}
+                          projects={v1Projects}
+                          models={v1Models}
+                          approvals={v1Approvals}
+                          chats={v1Chats}
+                          onPickProject={async () => (await handleCreateProject("work"))?.id}
+                          onOpenChat={(id) => {
+                            setWorkPanel(null);
+                            handleSelectSession(id);
+                          }}
+                          onClose={closeWorkPanel}
+                          onPlanInChat={proposalsSupported ? planWorkInChat : undefined}
+                          onCreated={workOverview.created}
+                          onRefreshWork={workOverview.refresh}
+                        />
+                      </ErrorBoundary>
+                    ),
+                  }}
                   onInterruptAgent={handleInterruptAgent}
                   onOpenSvg={setSvgDocument}
                   onOpenArtifact={handleOpenArtifact}
@@ -4247,7 +4429,7 @@ export function App() {
                   onReviewGitChanges={handleReviewGitChanges}
                 />
               </ErrorBoundary>
-            )}
+            </div>
           </RoomStation>
 
           {/* Keep-Alive: Quick Chat (mode="quick") reusing ChatWorkspace & Composer */}
@@ -4343,6 +4525,11 @@ export function App() {
                     onToast={pushToast}
                     onClearError={() => setOperationError("")}
                     onShowAside={() => handleChangeQuickAsideMode("normal")}
+                    onToggleAside={() =>
+                      handleChangeQuickAsideMode(
+                        quickAsideMode === "collapsed" ? "normal" : "collapsed"
+                      )
+                    }
                     onOpenSummary={handleOpenSummary}
                     onOpenImportChats={() => handleOpenHarnessImport("chats")}
                     onChangeNewChatTarget={(target) => handleStartNewQuickChat(target)}
@@ -4352,6 +4539,10 @@ export function App() {
                       setModelsEditId(null);
                       setModelsOpen(true);
                     }}
+                    onOpenCliWorkers={handleOpenCliSettings}
+                    cliWorkers={v1CliWorkers}
+                    liveCliTurns={liveCliTurns}
+                    onStartCliChat={handleStartCliChat}
                     onOpenSvg={setSvgDocument}
                     onOpenArtifactPreview={setArtifactPreview}
                     onRetryMessage={async () => {
@@ -4369,49 +4560,29 @@ export function App() {
                     onSendMessage={handleSendMessage}
                   />
                 </ErrorBoundary>
+
+                <ErrorBoundary label="QuickRightInspector">
+                  <RightInspector
+                    mode={quickAsideMode}
+                    onChangeMode={handleChangeQuickAsideMode}
+                    state={isQuickView ? coordState : null}
+                    session={isQuickView ? activeSession : null}
+                    connections={connections}
+                    workspacePath={effectiveWorkspacePath}
+                    delegationEnabled={delegationSupported}
+                    summaryRefreshNonce={summaryRefreshNonce}
+                    preferAgentsTab={true}
+                    onInterruptAgent={handleInterruptAgent}
+                    onOpenSvg={setSvgDocument}
+                    onOpenArtifact={handleOpenArtifact}
+                    onOpenChat={handleOpenChatMessage}
+                    onOpenV1File={(fileId, name) => void handleOpenV1File(fileId, name)}
+                    onFollowUpTask={handleFollowUpTask}
+                    onReviewTask={handleReviewTask}
+                    onReviewGitChanges={handleReviewGitChanges}
+                  />
+                </ErrorBoundary>
               </div>
-
-              {quickAsideMode === "normal" ? (
-                <div
-                  role="separator"
-                  aria-orientation="vertical"
-                  aria-label={t("inspector.title")}
-                  className={cn(
-                    "cy-resize-handle",
-                    draggingHandle === "inspector" && "is-dragging"
-                  )}
-                  onPointerDown={(e) => startPaneResize("inspector", e)}
-                  onDoubleClick={() => {
-                    setInspectorWidth(DEFAULT_INSPECTOR_W);
-                    try {
-                      localStorage.setItem(LS_INSPECTOR_W, String(DEFAULT_INSPECTOR_W));
-                    } catch {
-                      // ignore
-                    }
-                  }}
-                />
-              ) : null}
-
-              <ErrorBoundary label="QuickRightInspector">
-                <RightInspector
-                  mode={quickAsideMode}
-                  onChangeMode={handleChangeQuickAsideMode}
-                  state={isQuickView ? coordState : null}
-                  session={isQuickView ? activeSession : null}
-                  connections={connections}
-                  workspacePath={effectiveWorkspacePath}
-                  delegationEnabled={delegationSupported}
-                  preferAgentsTab={true}
-                  onInterruptAgent={handleInterruptAgent}
-                  onOpenSvg={setSvgDocument}
-                  onOpenArtifact={handleOpenArtifact}
-                  onOpenChat={handleOpenChatMessage}
-                  onOpenV1File={(fileId, name) => void handleOpenV1File(fileId, name)}
-                  onFollowUpTask={handleFollowUpTask}
-                  onReviewTask={handleReviewTask}
-                  onReviewGitChanges={handleReviewGitChanges}
-                />
-              </ErrorBoundary>
             </RoomStation>
           ) : null}
 
@@ -4483,6 +4654,10 @@ export function App() {
                     v1Models={v1Models}
                     v1RefreshNonce={rolesRefreshNonce}
                     onNotify={handlePageNotify}
+                    liveCliTurns={liveCliTurns}
+                    onStartCliChat={handleStartCliChat}
+                    onOpenChat={handleSelectSession}
+                    onCancelRun={handleCancelRun}
                   />
                 </ErrorBoundary>
               </RoomStation>
@@ -4591,6 +4766,10 @@ export function App() {
                       setModelsOpen(true);
                     }}
                     onNotify={handlePageNotify}
+                    liveCliTurns={liveCliTurns}
+                    onStartCliChat={handleStartCliChat}
+                    onOpenChat={handleSelectSession}
+                    onCancelRun={handleCancelRun}
                   />
                 </ErrorBoundary>
               </RoomStation>
@@ -4683,6 +4862,7 @@ export function App() {
           setModelsEditId(null);
           setModelsOpen(true);
         }}
+        onOpenCliWorkers={handleOpenCliSettings}
         onOpenMonitor={() => setActivePage("monitor")}
         onOpenHarnessImport={() => handleOpenHarnessImport("chats")}
         onToggleSidebar={handleToggleSidebar}
