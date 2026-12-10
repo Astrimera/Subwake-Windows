@@ -19,7 +19,7 @@ use toml::Value as TomlValue;
 pub const DEFAULT_PROJECT_DOC_MAX_BYTES: usize = 32 * 1024;
 pub const DEFAULT_MCP_STARTUP_TIMEOUT_SECS: f64 = 30.0;
 pub const DEFAULT_MCP_TOOL_TIMEOUT_SECS: f64 = 300.0;
-pub const DEFAULT_MCP_OPTIONAL_STARTUP_GRACE_MS: u64 = 1_000;
+pub const DEFAULT_MCP_OPTIONAL_STARTUP_GRACE_MS: u64 = 5_000;
 pub const DEFAULT_COMPACT_TOOL_SCHEMA_BYTES: usize = 5_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

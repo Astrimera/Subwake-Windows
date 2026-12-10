@@ -24,6 +24,10 @@ fn secret_field(key: &str) -> bool {
             | "authorization"
             | "headers"
             | "env"
+            | "env_json"
+            | "webhook_secret"
+            | "onebot_token"
+            | "event_secret"
     )
 }
 

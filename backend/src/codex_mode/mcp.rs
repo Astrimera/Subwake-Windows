@@ -4,7 +4,7 @@
 //! - Streamable HTTP transport (`bearer_token_env_var`, `http_headers`,
 //!   `env_http_headers`, `mcp-session-id`, JSON & SSE replies)
 //! - Parallel startup (`startup_timeout_sec` default 30s, `mcp_optional_startup_grace_ms`
-//!   default 1000ms, `required` enforcement) & cross-turn connection reuse
+//!   default 5000ms, `required` enforcement) & cross-turn connection reuse
 //! - Exact Codex tool filtering (`enabled_tools`, `disabled_tools`, `_meta.ui.visibility`)
 //! - Exact Codex namespaced naming (`mcp__<sanitized_server>` + `<sanitized_tool>`,
 //!   128-byte cap + 12-hex collision suffixes, flat `mcp__<server>__<tool>`)
