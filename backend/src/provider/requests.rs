@@ -48,15 +48,18 @@ pub fn request(
         if is_official_openai {
             body["prompt_cache_retention"] = json!("24h");
         }
-        if is_chatgpt {
+        if is_chatgpt || is_official_openai {
             body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+        if is_chatgpt {
             body["parallel_tool_calls"] = json!(true);
             body["tool_choice"] = json!("auto");
             if let Some(tier) = normalize_chatgpt_service_tier(service_tier, model) {
                 body["service_tier"] = json!(tier);
             }
         }
-        if let Some(level) = effort {
+        let effective_effort = effort.or(model.default_reasoning_level.as_deref());
+        if let Some(level) = effective_effort {
             let mut reasoning = json!({"effort":level});
             if (is_chatgpt || is_official_openai) && !matches!(level, "none" | "minimal") {
                 reasoning["summary"] = json!("auto");
@@ -355,12 +358,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn communication_style_anchor_is_classified_as_developer_system_notice() {
+    fn system_context_update_is_classified_as_developer_system_notice() {
         assert!(is_developer_system_notice(
-            crate::agents::TURN_STYLE_DEVELOPER_ANCHOR
+            "<system_context_update>\n[collaboration_mode]\nDefault\n</system_context_update>"
         ));
-        assert!(is_developer_system_notice(
-            crate::agents::TURN_STYLE_DEVELOPER_ANCHOR_DIRECT
+        assert!(!is_developer_system_notice(
+            "<reference_context_update authority=\"advisory_only\">\nmemory\n</reference_context_update>"
         ));
     }
 }

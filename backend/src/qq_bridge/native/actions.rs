@@ -32,8 +32,8 @@ impl NativeClient {
                     .map(str::to_owned)
                     .or_else(|| params["user_id"].as_u64().map(|value| value.to_string()))
                     .ok_or_else(|| Fault::invalid("缺少 QQ 收件人"))?;
-                if !cfg.enabled || !cfg.allowed_users.contains(&uin) {
-                    return Err(Fault::conflict("QQ 发送未启用或收件人不在白名单"));
+                if !cfg.enabled || !config::is_authorized_qq_user(&store, &cfg, &uin).await? {
+                    return Err(Fault::conflict("QQ 发送未启用或收件人不在白名单/项目链接列表"));
                 }
                 if !cfg.qq_account.is_empty()
                     && snapshot["uin"].as_str() != Some(cfg.qq_account.as_str())
@@ -91,7 +91,7 @@ impl NativeClient {
                 let reference: Value = serde_json::from_str(&raw)?;
                 let user = reference["user_id"].as_str().unwrap_or("");
                 if !cfg.enabled
-                    || !cfg.allowed_users.iter().any(|allowed| allowed == user)
+                    || !config::is_authorized_qq_user(&store, &cfg, user).await?
                     || reference["self_uin"] != snapshot["uin"]
                 {
                     return Err(Fault::conflict("QQ 附件所属账号或收件权限已变化"));
@@ -127,8 +127,8 @@ impl NativeClient {
                     .map(str::to_owned)
                     .or_else(|| params["user_id"].as_u64().map(|value| value.to_string()))
                     .unwrap_or_default();
-                if !cfg.enabled || !cfg.allowed_users.contains(&uin) {
-                    return Err(Fault::conflict("QQ 历史查询用户不在白名单"));
+                if !cfg.enabled || !config::is_authorized_qq_user(&store, &cfg, &uin).await? {
+                    return Err(Fault::conflict("QQ 历史查询用户不在白名单/项目链接列表"));
                 }
                 let response = self
                     .call("history", json!({"uin":uin,"count":params["count"]}))

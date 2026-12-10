@@ -21,8 +21,9 @@ use super::agents_md::{DiscoveredAgentsMd, format_removal_diff, format_replaceme
 use super::config::{CodexApprovalPolicy, CodexConfig, CodexSandboxMode};
 use super::environment::{DetectedShell, render_environment_context};
 use super::prompts::{
-    LOCAL_COMPACT_SUMMARY_PREFIX, render_base_instructions, render_collaboration_mode,
-    render_model_switch, render_permissions_instructions,
+    LOCAL_COMPACT_SUMMARY_PREFIX, render_base_instructions, render_base_instructions_for_model,
+    render_collaboration_mode, render_collaboration_mode_with_override, render_model_switch,
+    render_permissions_instructions,
 };
 use super::truncate::{TruncationPolicy, estimate_wire_items_tokens, truncate_text};
 use crate::types::{Chat, Item};
@@ -58,6 +59,7 @@ pub struct WorldStateSnapshot {
     pub model_base_instructions: String,
     pub developer_instructions: Option<String>,
     pub skills_catalog: Option<String>,
+    pub tools_fragment: Option<String>,
     pub permissions_fragment: String,
     pub collaboration_mode: String,
     pub collaboration_fragment: String,
@@ -105,6 +107,7 @@ impl WorldStateSnapshot {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             skills_catalog,
+            tools_fragment: None,
             permissions_fragment,
             collaboration_mode: collaboration_mode.to_owned(),
             collaboration_fragment,
@@ -112,6 +115,27 @@ impl WorldStateSnapshot {
             agents_md_dir: agents_md.directory.clone(),
             environment_xml,
         }
+    }
+
+    /// Apply server-delivered model instructions (`model_messages.instructions_template`
+    /// and `model_messages.collaboration_modes.default`) when available on `ModelSpec`.
+    pub fn with_model_overrides(
+        mut self,
+        cfg: &CodexConfig,
+        model_base_instructions: Option<&str>,
+        collaboration_mode_default: Option<&str>,
+    ) -> Self {
+        if model_base_instructions.is_some() {
+            self.model_base_instructions =
+                render_base_instructions_for_model(&self.model_slug, model_base_instructions, cfg);
+        }
+        if collaboration_mode_default.is_some() {
+            self.collaboration_fragment = render_collaboration_mode_with_override(
+                &self.collaboration_mode,
+                collaboration_mode_default,
+            );
+        }
+        self
     }
 
     /// Assemble canonical Codex initial context messages (without `BaseInstructionsFragment`,
@@ -129,6 +153,11 @@ impl WorldStateSnapshot {
             && !skills.is_empty()
         {
             dev_parts.push(json!({"type": "input_text", "text": skills}));
+        }
+        if let Some(tools) = &self.tools_fragment
+            && !tools.is_empty()
+        {
+            dev_parts.push(json!({"type": "input_text", "text": tools}));
         }
         dev_parts.push(json!({"type": "input_text", "text": self.permissions_fragment}));
         dev_parts.push(json!({"type": "input_text", "text": self.collaboration_fragment}));
@@ -179,6 +208,12 @@ impl WorldStateSnapshot {
             && !skills.is_empty()
         {
             dev_parts.push(json!({"type": "input_text", "text": skills}));
+        }
+        if self.tools_fragment != prev.tools_fragment
+            && let Some(tools) = &self.tools_fragment
+            && !tools.is_empty()
+        {
+            dev_parts.push(json!({"type": "input_text", "text": tools}));
         }
         if self.permissions_fragment != prev.permissions_fragment {
             dev_parts.push(json!({"type": "input_text", "text": self.permissions_fragment}));

@@ -16,22 +16,63 @@ struct Card {
     remote_message_id: Option<String>,
 }
 
-async fn cards_for(db: &mut SqliteConnection, user: &str, at: i64) -> Result<Vec<Card>> {
-    Ok(sqlx::query_as(
-        "SELECT a.id,r.chat_id,json_extract(a.detail,'$.kind') AS kind,a.detail,a.state,o.remote_message_id
-         FROM approvals a JOIN runs r ON r.id=a.run_id
-         JOIN qq_bridge_outgoing o ON o.dedup_key='approval_card:' || a.id
-         WHERE o.qq_user=? AND o.status='sent' AND o.updated_at <= ?
-           AND (a.state='pending' OR a.resolved_at >= ?)
-           AND EXISTS (SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
-                       WHERE c.id=1 AND c.enabled AND c.forward_approvals AND u.value=o.qq_user)
-         ORDER BY a.created_at,a.id",
-    ).bind(user).bind(at).bind(at).fetch_all(db).await?)
+async fn cards_for(
+    db: &mut SqliteConnection,
+    user: &str,
+    target_chat_id: &str,
+    at: i64,
+) -> Result<Vec<Card>> {
+    if target_chat_id == "top" {
+        Ok(sqlx::query_as(
+            "SELECT a.id,r.chat_id,json_extract(a.detail,'$.kind') AS kind,a.detail,a.state,o.remote_message_id
+             FROM approvals a JOIN runs r ON r.id=a.run_id
+             JOIN qq_bridge_outgoing o ON o.dedup_key='approval_card:' || a.id
+             WHERE o.qq_user=? AND COALESCE(o.target_chat_id, 'top')='top'
+               AND o.status='sent' AND o.updated_at <= ?
+               AND (a.state='pending' OR a.resolved_at >= ?)
+               AND EXISTS (SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
+                           WHERE c.id=1 AND c.enabled AND c.forward_approvals AND u.value=o.qq_user)
+             ORDER BY a.created_at,a.id",
+        )
+        .bind(user)
+        .bind(at)
+        .bind(at)
+        .fetch_all(db)
+        .await?)
+    } else {
+        Ok(sqlx::query_as(
+            "SELECT a.id,r.chat_id,json_extract(a.detail,'$.kind') AS kind,a.detail,a.state,o.remote_message_id
+             FROM approvals a JOIN runs r ON r.id=a.run_id
+             JOIN qq_bridge_outgoing o ON o.dedup_key='approval_card:' || a.id
+             WHERE o.qq_user=? AND o.target_chat_id=? AND r.chat_id=?
+               AND o.status='sent' AND o.updated_at <= ?
+               AND (a.state='pending' OR a.resolved_at >= ?)
+               AND EXISTS (
+                   SELECT 1 FROM qq_bridge_config c
+                   JOIN qq_bridge_chat_bindings b ON b.qq_user = o.qq_user AND b.chat_id = r.chat_id
+                   JOIN chats ch ON ch.id = b.chat_id AND ch.archived = 0
+                   WHERE c.id=1 AND c.enabled
+                     AND (json_extract(a.detail,'$.kind') = 'question' OR b.forward_approvals = 1)
+               )
+             ORDER BY a.created_at,a.id",
+        )
+        .bind(user)
+        .bind(target_chat_id)
+        .bind(target_chat_id)
+        .bind(at)
+        .bind(at)
+        .fetch_all(db)
+        .await?)
+    }
 }
 
-pub(super) async fn pending_count(store: &Store, user: &str) -> Result<usize> {
+pub(super) async fn pending_count(
+    store: &Store,
+    user: &str,
+    target_chat_id: &str,
+) -> Result<usize> {
     let mut db = store.pool.acquire().await?;
-    Ok(cards_for(&mut db, user, i64::MAX).await?.len())
+    Ok(cards_for(&mut db, user, target_chat_id, i64::MAX).await?.len())
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +119,7 @@ fn select<'a>(
     intent: &Intent<'_>,
     prefix: &str,
     quotes: &[String],
+    target_chat_id: &str,
 ) -> Selection<'a> {
     let text_reply = matches!(intent, Intent::Natural(_, None));
     if matches!(intent, Intent::Natural(text, _) if text.starts_with('/')) {
@@ -99,7 +141,7 @@ fn select<'a>(
     if text_reply
         && !candidates
             .iter()
-            .any(|c| c.kind == "question" && (addressed || c.chat_id == "top"))
+            .any(|c| c.kind == "question" && (addressed || c.chat_id == target_chat_id))
     {
         return Selection::Chat;
     }
@@ -201,6 +243,7 @@ async fn received_at(
 pub(super) async fn handle(
     store: &Store,
     user: &str,
+    target_chat_id: &str,
     text: &str,
     quotes: &[String],
     key: &str,
@@ -212,10 +255,10 @@ pub(super) async fn handle(
         return Ok(serde_json::from_str(&previous)?);
     }
     let at = received_at(&mut tx, key, user, sent_at).await?;
-    let cards = cards_for(&mut tx, user, at).await?;
+    let cards = cards_for(&mut tx, user, target_chat_id, at).await?;
     let result = match parse(text) {
         Err(error) => Some(("question".into(), Some(error.message))),
-        Ok((intent, prefix)) => match select(&cards, &intent, prefix, quotes) {
+        Ok((intent, prefix)) => match select(&cards, &intent, prefix, quotes, target_chat_id) {
             Selection::Chat => None,
             Selection::Notice(msg) => Some(("approval".into(), Some(msg))),
             Selection::Card(card) => resolve(&mut tx, user, card, intent).await?,
@@ -230,18 +273,34 @@ pub(super) async fn handle(
 pub(super) async fn cancel_target(
     store: &Store,
     user: &str,
+    target_chat_id: &str,
     key: &str,
     sent_at: Option<i64>,
 ) -> Result<Option<String>> {
     let mut tx = store.write().await?;
     let receipt_key = format!("cancel_target:{key}");
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
-                       WHERE c.id=1 AND c.enabled AND u.value=?)",
-    )
-    .bind(user)
-    .fetch_one(&mut *tx)
-    .await?;
+    let allowed: bool = if target_chat_id == "top" {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
+                           WHERE c.id=1 AND c.enabled AND u.value=?)",
+        )
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM qq_bridge_config c
+                JOIN qq_bridge_chat_bindings b ON b.qq_user = ? AND b.chat_id = ?
+                JOIN chats ch ON ch.id = b.chat_id AND ch.archived = 0
+                WHERE c.id=1 AND c.enabled
+            )",
+        )
+        .bind(user)
+        .bind(target_chat_id)
+        .fetch_one(&mut *tx)
+        .await?
+    };
     if !allowed {
         return Ok(None);
     }
@@ -250,10 +309,11 @@ pub(super) async fn cancel_target(
     }
     let at = received_at(&mut tx, key, user, sent_at).await?;
     let target: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM runs WHERE chat_id='top' AND created_at<=?
+        "SELECT id FROM runs WHERE chat_id=? AND created_at<=?
            AND state IN ('queued','running','waiting_workers','waiting_approval')
            AND cancel_requested=0 ORDER BY seq DESC LIMIT 1",
     )
+    .bind(target_chat_id)
     .bind(at)
     .fetch_optional(&mut *tx)
     .await?;

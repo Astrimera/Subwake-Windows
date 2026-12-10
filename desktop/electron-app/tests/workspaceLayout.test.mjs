@@ -180,7 +180,9 @@ describe("Workspace layout & performance regressions", () => {
     assert.match(chatWs, /cy-chat-cli-live-bar/);
     assert.match(chatWs, /cy-chat-cli-pill/);
     assert.match(chatWs, /cy-empty-cli-bar/);
-    assert.match(composer, /cy-composer-dot-cli/);
+    assert.match(composer, /cy-model-arch-seg/);
+    assert.doesNotMatch(composer, /data-cy-popover="agentMode"/);
+    assert.match(composer, /!isTopCoordinator/);
     assert.match(sidebar, /section:cli/);
     assert.match(sidebar, /cy-sb-cli-tag/);
   });

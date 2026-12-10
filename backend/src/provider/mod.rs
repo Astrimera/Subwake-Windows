@@ -94,6 +94,25 @@ pub struct Reply {
     pub usage: Value,
     pub streamed: bool,
     pub response_id: Option<String>,
+    /// Upstream Responses API `response.completed.response.end_turn` (or `Some(false)` on
+    /// `response.incomplete` with `reason == "interrupted"`), matching `codex-rs`.
+    pub end_turn: Option<bool>,
+    /// Last assistant message `phase` (`commentary` | `partial_answer` | `final_answer`).
+    pub last_phase: Option<String>,
+}
+
+impl Reply {
+    /// Returns true when the model explicitly signaled that it has not finished the turn
+    /// (`end_turn == Some(false)` or `commentary`/`partial_answer` phase without tool calls),
+    /// matching `codex-rs/core/src/session/turn.rs:3637-3639`.
+    pub fn requests_continuation(&self) -> bool {
+        self.calls.is_empty()
+            && (self.end_turn == Some(false)
+                || matches!(
+                    self.last_phase.as_deref(),
+                    Some("commentary" | "partial_answer")
+                ))
+    }
 }
 
 pub struct Prompt<'a> {
@@ -820,13 +839,18 @@ where
 }
 
 fn validate_reply(reply: &Reply) -> Result<()> {
-    let has_compaction = reply.provider_items.iter().any(|p| {
-        p["items"].as_array().is_some_and(|arr| {
-            arr.iter()
-                .any(|it| matches!(it["type"].as_str(), Some("compaction" | "context_compaction")))
-        })
-    });
-    if reply.text.is_empty() && reply.calls.is_empty() && !has_compaction {
+    let has_non_text_progress = reply.end_turn == Some(false)
+        || reply.provider_items.iter().any(|p| {
+            p["items"].as_array().is_some_and(|arr| {
+                arr.iter().any(|it| {
+                    matches!(
+                        it["type"].as_str(),
+                        Some("compaction" | "context_compaction" | "web_search_call")
+                    )
+                })
+            })
+        });
+    if reply.text.is_empty() && reply.calls.is_empty() && !has_non_text_progress {
         let item_types: Vec<&str> = reply
             .provider_items
             .iter()

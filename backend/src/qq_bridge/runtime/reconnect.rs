@@ -73,6 +73,7 @@ impl QqBridge {
         // A stop, manual login or transport change may have won the race with this timer.
         let _apply = self.inner.login_apply_lock.lock().await;
         let cfg = load_config(&service.store).await?;
+        let has_recipients = has_any_recipients(&service.store, &cfg).await?;
         let attempt = {
             let mut state = self.inner.state.lock().await;
             if service.shutdown.is_cancelled()
@@ -80,7 +81,7 @@ impl QqBridge {
                 || !state.running
                 || !cfg.enabled
                 || cfg.qq_account.is_empty()
-                || cfg.allowed_users.is_empty()
+                || !has_recipients
                 || !state
                     .login_cancel
                     .as_ref()

@@ -135,3 +135,37 @@ async fn chatgpt_failover_never_downgrades_paid_to_free_and_upgrades_free_to_pai
     );
     Ok(())
 }
+
+#[test]
+fn parses_chatgpt_catalog_model_messages_and_token_truncation() {
+    let body = serde_json::json!({
+        "models": [{
+            "slug": "gpt-6.1-sol",
+            "display_name": "GPT-6.1-Sol",
+            "context_window": 500000,
+            "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}, {"effort": "max"}],
+            "default_reasoning_level": "medium",
+            "default_verbosity": "low",
+            "supports_search_tool": true,
+            "truncation_policy": {"mode": "tokens", "limit": 10000},
+            "base_instructions": "",
+            "model_messages": {
+                "instructions_template": "You are Codex, based on GPT-6. Persist until done.",
+                "persistent_instructions": "Be extremely persistent.",
+                "collaboration_modes": {
+                    "default": "# Collaboration Mode: Default\nExecute decisively."
+                }
+            }
+        }]
+    });
+    let specs = parse_chatgpt_models_catalog(&body, "https://chatgpt.com/backend-api/codex");
+    assert_eq!(specs.len(), 1);
+    let spec = &specs[0];
+    assert_eq!(spec.truncation_tokens, Some(10000));
+    assert_eq!(spec.truncation_bytes, None);
+    assert_eq!(spec.default_reasoning_level.as_deref(), Some("medium"));
+    assert_eq!(spec.supports_search_tool, Some(true));
+    assert!(spec.base_instructions.as_deref().unwrap().contains("based on GPT-6"));
+    assert!(spec.persistent_instructions.as_deref().unwrap().contains("extremely persistent"));
+    assert!(spec.collaboration_mode_default.as_deref().unwrap().contains("Execute decisively"));
+}

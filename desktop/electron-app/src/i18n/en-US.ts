@@ -1071,7 +1071,7 @@ export const enUS: DeepString<I18nSchema> = {
     navOrchestration: "Multi-Model Roles",
     architecture: {
       title: "Agent Architecture",
-      subtitle: "Saved settings apply to all native Subwake chats starting with their next model request.",
+      subtitle: "Saved settings apply to all project and work chats starting with their next model request (the top coordinator always uses its own independent personal-memory and dreaming architecture).",
       mode: "Agent & context architecture",
       codex: "Codex Native Mode (100% Codex Parity)",
       codexHint: "Full native re-implementation of the OpenAI Codex agent runtime localized to Subwake: Codex prompts & WorldState diff context, Remote V2 / Local compaction, freeform Lark apply_patch, Unified Exec terminals, Subwake MCP extensions & .subwake/config.toml (namespaced tools, resource tools, BM25 tool_search), and progressive-disclosure Skills ($skill mentions).",

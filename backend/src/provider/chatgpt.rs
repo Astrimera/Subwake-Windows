@@ -983,7 +983,13 @@ fn fallback_chatgpt_models(base_url: &str) -> Vec<ModelSpec> {
             stream: true,
             verbosity: None,
             truncation_bytes: None,
+            truncation_tokens: None,
             auto_compact_tokens: None,
+            default_reasoning_level: None,
+            supports_search_tool: None,
+            base_instructions: None,
+            persistent_instructions: None,
+            collaboration_mode_default: None,
         })
         .collect()
 }
@@ -1100,6 +1106,41 @@ fn parse_chatgpt_models_catalog(body: &Value, base_url: &str) -> Vec<ModelSpec> 
             }
         }
 
+        let (truncation_bytes, truncation_tokens) = match item.get("truncation_policy") {
+            Some(policy) => {
+                let limit = policy
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .filter(|&n| n > 0);
+                let mode = policy
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .unwrap_or("bytes");
+                if mode.eq_ignore_ascii_case("tokens") {
+                    (None, limit)
+                } else {
+                    (limit, None)
+                }
+            }
+            None => (None, None),
+        };
+        let model_messages = item.get("model_messages");
+        let base_instructions = model_messages
+            .and_then(|mm| non_empty_str(mm.get("instructions_template")))
+            .or_else(|| non_empty_str(item.get("base_instructions")))
+            .filter(|s| s.len() <= 256 * 1024);
+        let persistent_instructions = model_messages
+            .and_then(|mm| non_empty_str(mm.get("persistent_instructions")))
+            .filter(|s| s.len() <= 256 * 1024);
+        let collaboration_mode_default = model_messages
+            .and_then(|mm| mm.get("collaboration_modes"))
+            .and_then(|cm| non_empty_str(cm.get("default")))
+            .filter(|s| s.len() <= 256 * 1024);
+        let default_reasoning_level = non_empty_str(item.get("default_reasoning_level"))
+            .filter(|s| s.len() <= 32);
+        let supports_search_tool = item.get("supports_search_tool").and_then(Value::as_bool);
+
         let spec = ModelSpec {
             name,
             model: slug,
@@ -1118,15 +1159,17 @@ fn parse_chatgpt_models_catalog(body: &Value, base_url: &str) -> Vec<ModelSpec> 
                 .get("default_verbosity")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            truncation_bytes: item
-                .get("truncation_policy")
-                .and_then(|v| v.get("limit"))
-                .and_then(Value::as_u64)
-                .map(|n| n as usize),
+            truncation_bytes,
+            truncation_tokens,
             auto_compact_tokens: item
                 .get("auto_compact_token_limit")
                 .and_then(Value::as_u64)
                 .map(|n| n as usize),
+            default_reasoning_level,
+            supports_search_tool,
+            base_instructions,
+            persistent_instructions,
+            collaboration_mode_default,
         };
         if spec.validate().is_ok() {
             specs.push(spec);

@@ -281,15 +281,19 @@ async fn codex_mode_full_wire_protocol_skills_agents_md_apply_patch_and_exec_com
 
     // 7. Step 2 received exact Codex `exec_command` output (`Chunk ID` + `Process exited with code 0` + `CODEX_SKILL_MARKER`)
     let input2 = reqs[2]["input"].as_array().unwrap();
-    assert!(input2.iter().any(|it| {
-        it["type"] == "function_call_output"
-            && it["call_id"] == "exec_1"
-            && it["output"].as_str().is_some_and(|s| {
+    let exec_out = input2
+        .iter()
+        .find(|it| it["type"] == "function_call_output" && it["call_id"] == "exec_1");
+    assert!(
+        exec_out
+            .and_then(|it| it["output"].as_str())
+            .is_some_and(|s| {
                 s.contains("Chunk ID: ")
                     && s.contains("Process exited with code 0")
                     && s.contains("CODEX_SKILL_MARKER")
-            })
-    }));
+            }),
+        "unexpected exec_1 output: {exec_out:?}"
+    );
 
     // 8. Prompt cache stability: `input[0]` byte-identical across all 3 steps!
     assert_eq!(reqs[0]["input"][0], reqs[1]["input"][0]);
@@ -573,24 +577,37 @@ async fn codex_mode_per_chat_toggle_mcp_tool_search_and_resources() -> Result<()
     let reqs = &captured[1..];
     assert_eq!(reqs.len(), 3);
 
-    // Check MCP namespace + resource tools + tool_search spec
+    // Check upstream Codex deferred MCP wire contract:
+    // deferred `mcp__docs` is omitted from top-level `tools` (loaded on demand via
+    // `tool_search_output`), while `tool_search` + MCP resource tools + `<tools>`
+    // developer context expose the `mcp__docs` namespace upfront.
     let tools = reqs[0]["tools"].as_array().unwrap();
-    assert!(tools.iter().any(|t| t["type"] == "tool_search" && t["execution"] == "client"));
+    let ts_spec = tools
+        .iter()
+        .find(|t| t["type"] == "tool_search" && t["execution"] == "client")
+        .expect("tool_search spec present");
+    assert!(
+        ts_spec["description"]
+            .as_str()
+            .is_some_and(|s| s.contains("mcp__docs") && s.contains("fetch_doc"))
+    );
     assert!(tools.iter().any(|t| t["name"] == "list_mcp_resources"));
     assert!(tools.iter().any(|t| t["name"] == "read_mcp_resource"));
-    let ns_spec = tools
-        .iter()
-        .find(|t| t["type"] == "namespace" && t["name"] == "mcp__docs")
-        .unwrap();
-    assert_eq!(ns_spec["tools"][0]["name"], "fetch_doc");
-    assert_eq!(ns_spec["tools"][0]["defer_loading"], true);
+    assert!(
+        tools
+            .iter()
+            .all(|t| !(t["type"] == "namespace" && t["name"] == "mcp__docs")),
+        "deferred MCP namespaces should not be duplicated in top-level tools when tool_search is enabled"
+    );
 
-    // Verify step 1 got `tool_search_output` with matching namespace!
+    // Verify step 1 got `tool_search_output` with matching namespace and `defer_loading: true`!
     let input1 = reqs[1]["input"].as_array().unwrap();
     assert!(input1.iter().any(|it| {
         it["type"] == "tool_search_output"
             && it["call_id"] == "ts_1"
             && it["tools"][0]["name"] == "mcp__docs"
+            && it["tools"][0]["tools"][0]["name"] == "fetch_doc"
+            && it["tools"][0]["tools"][0]["defer_loading"] == true
     }));
 
     // Verify step 2 got MCP resource outputs AND `Wall time:` formatted MCP tool call!

@@ -16,7 +16,8 @@ use super::Service;
 use crate::error::{Fault, Result};
 use crate::provider::{self, Prompt};
 use crate::store::episodes::{
-    NewPersonalEpisode, is_prohibited_preference_candidate, term_overlap_stats,
+    NewPersonalEpisode, is_prohibited_preference_candidate, is_refusal_contaminated_episode,
+    term_overlap_stats,
 };
 use crate::types::{Item, now};
 use serde::{Deserialize, Serialize};
@@ -54,7 +55,7 @@ STRICT CONSOLIDATION & ANTI-POISONING RULES:
 2. LIFECYCLE HYGIENE: Mark finished/submitted/deployed topics as `\"status\": \"resolved\"`, and add any other clearly completed or superseded ids from `<existing_active_episodes>` to `resolve_ids`.
 3. NO DUPLICATE PREFERENCES: Check `<existing_global_preferences>` first. Do NOT emit a preference if it is already captured. If the user refined an existing preference, reuse its exact `key`.
 4. ANTI-POISONING: Extract into `preferences` ONLY durable preferences explicitly stated by the user (language, timezone, default model choice, communication style, recurring likes/dislikes). NEVER put task-specific operational bans, read-only patrol checklists, refusal disclaimers, anti-cheating/CAPTCHA rules, or one-off debugging restrictions into `preferences`.
-5. Keep `episodes` strictly factual and neutral. If there are no new durable preferences, return `\"preferences\": []`.";
+5. Keep `episodes` strictly factual and neutral: capture ONLY objective user intent and verified project/task facts—NEVER store model refusal statements, safety caveats, or speculated restrictions in `episodes`. If there are no new durable preferences, return `\"preferences\": []`.";
 
 const RECONCILE_INSTRUCTIONS: &str = "\
 You are Subwake's memory hygiene reconciler for the user's personal assistant chat (`top`). \
@@ -436,7 +437,10 @@ impl Service {
 
         let mut episodes_saved = 0usize;
         for ep in parsed.episodes.into_iter().take(8) {
-            if ep.topic.trim().is_empty() || ep.summary.trim().is_empty() {
+            if ep.topic.trim().is_empty()
+                || ep.summary.trim().is_empty()
+                || is_refusal_contaminated_episode(&ep.summary)
+            {
                 continue;
             }
             match self

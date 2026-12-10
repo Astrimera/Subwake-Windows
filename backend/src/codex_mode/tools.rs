@@ -69,6 +69,7 @@ pub fn build_codex_wire_tools(
     collaboration_mode: &str,
     web_search_enabled_on_chat: bool,
     is_root_thread: bool,
+    qq_bridge_enabled: bool,
 ) -> Vec<Value> {
     let mut specs = Vec::new();
 
@@ -107,6 +108,9 @@ pub fn build_codex_wire_tools(
     }
     specs.push(crate::browser::codex_wire_spec());
     specs.push(crate::tools::present_files::codex_wire_spec());
+    if qq_bridge_enabled {
+        specs.push(crate::qq_bridge::codex_wire_spec());
+    }
 
     // 4. Multi-agent V1 tools (`multi_agent_v1` namespace sorted alphabetically)
     if is_root_thread {
@@ -129,12 +133,15 @@ pub fn build_codex_wire_tools(
         }
     }
 
-    // 5. MCP tools + `tool_search`
+    // 5. MCP tools + `tool_search` (matches `codex-rs/core/src/tools/spec_plan.rs:696-700`:
+    //    when deferred via `tool_search`, omit deferred MCP namespaces from top-level `tools`
+    //    and load them on demand via `tool_search_output`!)
     let defer_mcp = is_responses_api && supports_search_tool && mcp.has_tools();
     if is_responses_api {
-        specs.extend(mcp.build_wire_namespace_specs(defer_mcp));
         if defer_mcp {
             specs.push(mcp.build_tool_search_spec());
+        } else {
+            specs.extend(mcp.build_wire_namespace_specs(false));
         }
     } else {
         specs.extend(mcp.build_flat_function_specs());
@@ -1426,6 +1433,7 @@ mod tests {
             "default",
             false,
             true,
+            false,
         );
         let names: Vec<&str> = tools
             .iter()

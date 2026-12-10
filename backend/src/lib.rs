@@ -81,8 +81,39 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
     let deferred = store.recover_startup(restart_id.as_deref()).await?;
     write_connection(&root, listener.local_addr()?, &token)?;
     let restart_store = store.clone();
+    let sync_store = store.clone();
+    let sync_stop = shutdown.clone();
     let stopping = shutdown.clone();
     let scheduler_app = app.clone();
+    tokio::spawn(async move {
+        // One-shot background refresh of ChatGPT model catalog when stored models
+        // predate server-delivered `model_messages.instructions_template` metadata.
+        let needs_sync = sync_store
+            .models()
+            .await
+            .ok()
+            .is_some_and(|list| {
+                list.iter().any(|m| {
+                    m.spec.auth == provider::registry::ModelAuth::Chatgpt
+                        && m.spec.base_instructions.is_none()
+                })
+            });
+        if needs_sync {
+            let client = reqwest::Client::new();
+            tokio::select! {
+                _ = sync_stop.cancelled() => {},
+                res = sync_store.sync_chatgpt_models(&client) => {
+                    match res {
+                        Ok(val) => tracing::info!(
+                            synced = val["synced_count"].as_u64().unwrap_or(0),
+                            "Refreshed ChatGPT model catalog with server base_instructions"
+                        ),
+                        Err(err) => tracing::debug!(%err, "Background ChatGPT catalog refresh skipped"),
+                    }
+                }
+            }
+        }
+    });
     let mut scheduler = tokio::spawn(async move {
         let restart = async move {
             if let Some((run, request)) = deferred {

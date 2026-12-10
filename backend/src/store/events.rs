@@ -205,7 +205,7 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<Message>> {
         self.chat(chat).await?;
-        self.message_range(chat, 0, before.unwrap_or(i64::MAX), limit.clamp(1, 300))
+        self.message_range(chat, 0, before.unwrap_or(i64::MAX), limit.clamp(1, 1000))
             .await
     }
 

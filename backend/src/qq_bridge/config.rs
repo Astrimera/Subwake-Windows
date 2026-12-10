@@ -81,10 +81,6 @@ impl QqBridgeConfig {
             updated_at: self.updated_at,
         }
     }
-
-    pub(crate) fn is_ready_to_start(&self) -> bool {
-        !self.allowed_users.is_empty() && !self.event_secret.is_empty()
-    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -147,6 +143,8 @@ pub struct IncomingRecord {
     pub status: String,
     pub error: Option<String>,
     pub created_at: i64,
+    #[serde(default)]
+    pub target_chat_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -165,6 +163,61 @@ pub struct OutgoingRecord {
     pub last_error: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default)]
+    pub target_chat_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct ChatBinding {
+    pub qq_user: String,
+    pub chat_id: String,
+    pub label: String,
+    pub forward_approvals: bool,
+    pub sync_all_replies: bool,
+    pub watermark_seq: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct ChatBindingView {
+    pub qq_user: String,
+    pub chat_id: String,
+    pub chat_title: String,
+    pub chat_kind: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub is_manager: bool,
+    pub label: String,
+    pub forward_approvals: bool,
+    pub sync_all_replies: bool,
+    pub watermark_seq: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
+pub struct BindableChatView {
+    pub chat_id: String,
+    pub chat_title: String,
+    pub chat_kind: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub is_manager: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatBindingUpsert {
+    pub qq_user: String,
+    pub chat_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub forward_approvals: Option<bool>,
+    #[serde(default)]
+    pub sync_all_replies: Option<bool>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -345,6 +398,21 @@ async fn write_config(store: &Store, cfg: &QqBridgeConfig) -> Result<QqBridgeCon
     let max_attachment_mb = cfg.max_attachment_mb.clamp(1, 200);
 
     let mut tx = store.write().await?;
+    for user in &allowed_users {
+        let conflict: Option<String> = sqlx::query_scalar(
+            "SELECT c.title FROM qq_bridge_chat_bindings b
+             JOIN chats c ON c.id = b.chat_id
+             WHERE b.qq_user = ?",
+        )
+        .bind(user)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(title) = conflict {
+            return Err(Fault::conflict(format!(
+                "QQ 号 {user} 已链接到项目对话「{title}」，请先解除该绑定后再加入总控白名单"
+            )));
+        }
+    }
     sqlx::query(
         "INSERT INTO qq_bridge_config (
             id, enabled, auto_start, auto_launch_napcat, forward_approvals, sync_all_replies,
@@ -525,6 +593,388 @@ pub(crate) async fn ensure_top_watermark(store: &Store) -> Result<i64> {
     Ok(current_max)
 }
 
+pub(crate) async fn list_chat_bindings(store: &Store) -> Result<Vec<ChatBinding>> {
+    Ok(sqlx::query_as(
+        "SELECT b.qq_user, b.chat_id, b.label, b.forward_approvals, b.sync_all_replies,
+                b.watermark_seq, b.created_at, b.updated_at
+         FROM qq_bridge_chat_bindings b
+         JOIN chats c ON c.id = b.chat_id
+         WHERE c.archived = 0 AND c.kind != 'top' AND c.kind != 'agent' AND c.is_responsibility = 0
+         ORDER BY b.created_at ASC, b.qq_user ASC",
+    )
+    .fetch_all(&store.pool)
+    .await?)
+}
+
+pub(crate) async fn list_chat_binding_views(
+    store: &Store,
+    chat_id: Option<&str>,
+) -> Result<Vec<ChatBindingView>> {
+    Ok(sqlx::query_as(
+        "SELECT b.qq_user, b.chat_id, c.title AS chat_title, c.kind AS chat_kind,
+                c.project_id, p.title AS project_name,
+                CASE WHEN p.manager_chat_id = c.id THEN 1 ELSE 0 END AS is_manager,
+                b.label, b.forward_approvals, b.sync_all_replies,
+                b.watermark_seq, b.created_at, b.updated_at
+         FROM qq_bridge_chat_bindings b
+         JOIN chats c ON c.id = b.chat_id
+         LEFT JOIN projects p ON p.id = c.project_id
+         WHERE c.archived = 0 AND c.kind != 'top' AND c.kind != 'agent' AND c.is_responsibility = 0
+           AND (? IS NULL OR b.chat_id = ?)
+         ORDER BY is_manager DESC, b.created_at ASC, b.qq_user ASC",
+    )
+    .bind(chat_id)
+    .bind(chat_id)
+    .fetch_all(&store.pool)
+    .await?)
+}
+
+pub(crate) async fn list_bindable_chats(store: &Store) -> Result<Vec<BindableChatView>> {
+    Ok(sqlx::query_as(
+        "SELECT c.id AS chat_id, c.title AS chat_title, c.kind AS chat_kind,
+                c.project_id, p.title AS project_name,
+                CASE WHEN p.manager_chat_id = c.id THEN 1 ELSE 0 END AS is_manager,
+                c.updated_at
+         FROM chats c
+         LEFT JOIN projects p ON p.id = c.project_id
+         WHERE c.archived = 0
+           AND c.kind IN ('project', 'standalone')
+           AND c.is_responsibility = 0
+         ORDER BY is_manager DESC, (c.project_id IS NOT NULL) DESC, c.updated_at DESC
+         LIMIT 100",
+    )
+    .fetch_all(&store.pool)
+    .await?)
+}
+
+pub(crate) async fn find_chat_binding_by_user(
+    store: &Store,
+    qq_user: &str,
+) -> Result<Option<ChatBinding>> {
+    Ok(sqlx::query_as(
+        "SELECT b.qq_user, b.chat_id, b.label, b.forward_approvals, b.sync_all_replies,
+                b.watermark_seq, b.created_at, b.updated_at
+         FROM qq_bridge_chat_bindings b
+         JOIN chats c ON c.id = b.chat_id
+         WHERE b.qq_user = ?
+           AND c.archived = 0 AND c.kind != 'top' AND c.kind != 'agent' AND c.is_responsibility = 0",
+    )
+    .bind(qq_user)
+    .fetch_optional(&store.pool)
+    .await?)
+}
+
+pub(crate) async fn list_bindings_for_chat(
+    store: &Store,
+    chat_id: &str,
+) -> Result<Vec<ChatBinding>> {
+    if chat_id == "top" {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as(
+        "SELECT b.qq_user, b.chat_id, b.label, b.forward_approvals, b.sync_all_replies,
+                b.watermark_seq, b.created_at, b.updated_at
+         FROM qq_bridge_chat_bindings b
+         JOIN chats c ON c.id = b.chat_id
+         WHERE b.chat_id = ?
+           AND c.archived = 0 AND c.kind != 'top' AND c.kind != 'agent' AND c.is_responsibility = 0
+         ORDER BY b.created_at ASC, b.qq_user ASC",
+    )
+    .bind(chat_id)
+    .fetch_all(&store.pool)
+    .await?)
+}
+
+pub(crate) async fn has_any_chat_bindings(store: &Store) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM qq_bridge_chat_bindings b
+             JOIN chats c ON c.id = b.chat_id
+             WHERE c.archived = 0 AND c.kind != 'top' AND c.kind != 'agent' AND c.is_responsibility = 0
+         )",
+    )
+    .fetch_one(&store.pool)
+    .await?)
+}
+
+pub(crate) async fn has_any_recipients(store: &Store, cfg: &QqBridgeConfig) -> Result<bool> {
+    if !cfg.allowed_users.is_empty() {
+        return Ok(true);
+    }
+    has_any_chat_bindings(store).await
+}
+
+pub(crate) async fn is_authorized_qq_user(
+    store: &Store,
+    cfg: &QqBridgeConfig,
+    qq_user: &str,
+) -> Result<bool> {
+    if qq_user.is_empty() {
+        return Ok(false);
+    }
+    if cfg.allowed_users.iter().any(|u| u == qq_user) {
+        return Ok(true);
+    }
+    Ok(find_chat_binding_by_user(store, qq_user).await?.is_some())
+}
+
+pub(crate) async fn is_bridge_ready(store: &Store, cfg: &QqBridgeConfig) -> Result<bool> {
+    Ok(has_any_recipients(store, cfg).await? && !cfg.event_secret.is_empty())
+}
+
+pub(crate) async fn advance_binding_watermark(
+    store: &Store,
+    qq_user: &str,
+    chat_id: &str,
+    seq: i64,
+) -> Result<()> {
+    let mut tx = store.write().await?;
+    sqlx::query(
+        "UPDATE qq_bridge_chat_bindings
+         SET watermark_seq = ?, updated_at = ?
+         WHERE qq_user = ? AND chat_id = ? AND watermark_seq < ?",
+    )
+    .bind(seq)
+    .bind(now())
+    .bind(qq_user)
+    .bind(chat_id)
+    .bind(seq)
+    .execute(&mut *tx)
+    .await?;
+    store.commit(tx).await
+}
+
+pub(crate) async fn upsert_chat_binding(
+    store: &Store,
+    req: ChatBindingUpsert,
+) -> Result<ChatBindingView> {
+    let _guard = store.qq_delivery_lock.lock().await;
+    let qq_user = validate_qq_id(&req.qq_user, "qq_user")?;
+    let chat_id = req.chat_id.trim().to_owned();
+    if chat_id.is_empty() {
+        return Err(Fault::invalid("请选择要链接的项目经理对话"));
+    }
+    if chat_id == "top" {
+        return Err(Fault::invalid(
+            "顶层总控请直接添加到总控白名单，无需作为项目对话链接",
+        ));
+    }
+    let cfg = load_config(store).await?;
+    if !cfg.qq_account.is_empty() && cfg.qq_account == qq_user {
+        return Err(Fault::invalid("不能将机器人小号自身链接为联系人 QQ"));
+    }
+    if cfg.allowed_users.iter().any(|u| u == &qq_user) {
+        return Err(Fault::conflict(format!(
+            "QQ 号 {qq_user} 已在总控白名单中，请先从总控白名单移除后再链接到项目对话"
+        )));
+    }
+
+    let ts = now();
+    let now_secs = ts / 1000;
+    let mut tx = store.write().await?;
+
+    let target_meta: Option<(String, i64, i64)> = sqlx::query_as(
+        "SELECT kind, is_responsibility, archived FROM chats WHERE id = ?",
+    )
+    .bind(&chat_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((kind, is_resp, archived)) = target_meta else {
+        return Err(Fault::missing("目标项目对话"));
+    };
+    if kind == "top" || kind == "agent" || is_resp != 0 {
+        return Err(Fault::invalid(
+            "仅支持链接项目经理或项目对话，不支持链接子代理或长期事项",
+        ));
+    }
+    if archived != 0 {
+        return Err(Fault::conflict("目标对话已归档，请先取消归档"));
+    }
+
+    let existing: Option<ChatBinding> = sqlx::query_as(
+        "SELECT qq_user, chat_id, label, forward_approvals, sync_all_replies,
+                watermark_seq, created_at, updated_at
+         FROM qq_bridge_chat_bindings WHERE qq_user = ?",
+    )
+    .bind(&qq_user)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if existing.is_none() {
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM qq_bridge_chat_bindings")
+            .fetch_one(&mut *tx)
+            .await?;
+        if count >= 64 {
+            return Err(Fault::invalid("最多支持配置 64 个项目对话 QQ 链接"));
+        }
+    }
+
+    let same_chat = existing.as_ref().is_some_and(|e| e.chat_id == chat_id);
+    let label = match req.label {
+        Some(raw) => truncate_chars(raw.trim(), 48),
+        None => existing.as_ref().map(|e| e.label.clone()).unwrap_or_default(),
+    };
+    let forward_approvals = req.forward_approvals.unwrap_or_else(|| {
+        if same_chat {
+            existing.as_ref().is_some_and(|e| e.forward_approvals)
+        } else {
+            false
+        }
+    });
+    let sync_all_replies = req.sync_all_replies.unwrap_or_else(|| {
+        if same_chat {
+            existing.as_ref().is_none_or(|e| e.sync_all_replies)
+        } else {
+            true
+        }
+    });
+    let (watermark_seq, created_at) = if same_chat {
+        let prev = existing.as_ref().unwrap();
+        (prev.watermark_seq, prev.created_at)
+    } else {
+        let current_max: i64 =
+            sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM messages WHERE chat_id = ?")
+                .bind(&chat_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        // Anchor history reconciliation at bind time so pre-binding QQ messages never replay into this chat.
+        let rec_key = format!("recovery_since:{qq_user}");
+        let prev_since: i64 = sqlx::query_scalar("SELECT value FROM qq_bridge_state WHERE key = ?")
+            .bind(&rec_key)
+            .fetch_optional(&mut *tx)
+            .await?
+            .and_then(|s: String| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let next_since = prev_since.max(now_secs);
+        sqlx::query(
+            "INSERT INTO qq_bridge_state (key, value, updated_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        )
+        .bind(&rec_key)
+        .bind(next_since.to_string())
+        .bind(ts)
+        .execute(&mut *tx)
+        .await?;
+        (current_max, ts)
+    };
+
+    sqlx::query(
+        "INSERT INTO qq_bridge_chat_bindings (
+             qq_user, chat_id, label, forward_approvals, sync_all_replies,
+             watermark_seq, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(qq_user) DO UPDATE SET
+             chat_id = excluded.chat_id,
+             label = excluded.label,
+             forward_approvals = excluded.forward_approvals,
+             sync_all_replies = excluded.sync_all_replies,
+             watermark_seq = excluded.watermark_seq,
+             created_at = excluded.created_at,
+             updated_at = excluded.updated_at",
+    )
+    .bind(&qq_user)
+    .bind(&chat_id)
+    .bind(&label)
+    .bind(if forward_approvals { 1 } else { 0 })
+    .bind(if sync_all_replies { 1 } else { 0 })
+    .bind(watermark_seq)
+    .bind(created_at)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+
+    // Ensure qq_bridge_config has generated secrets if this is the very first QQ recipient configured.
+    if cfg.event_secret.is_empty() || cfg.onebot_token.is_empty() {
+        let token = if cfg.onebot_token.is_empty() {
+            generate_secret()
+        } else {
+            cfg.onebot_token.clone()
+        };
+        let secret = if cfg.event_secret.is_empty() {
+            generate_secret()
+        } else {
+            cfg.event_secret.clone()
+        };
+        let token_blob = protect_secret(&token)?;
+        let secret_blob = protect_secret(&secret)?;
+        sqlx::query(
+            "INSERT INTO qq_bridge_config (
+                id, enabled, auto_start, auto_launch_napcat, forward_approvals, sync_all_replies,
+                qq_account, allowed_users, onebot_url, listen_port, napcat_dir, send_roots,
+                onebot_token_blob, event_secret_blob, max_attachments, max_attachment_mb, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                onebot_token_blob = COALESCE(qq_bridge_config.onebot_token_blob, excluded.onebot_token_blob),
+                event_secret_blob = COALESCE(qq_bridge_config.event_secret_blob, excluded.event_secret_blob),
+                updated_at = excluded.updated_at",
+        )
+        .bind(if cfg.enabled { 1 } else { 0 })
+        .bind(if cfg.auto_start { 1 } else { 0 })
+        .bind(if cfg.auto_launch_napcat { 1 } else { 0 })
+        .bind(if cfg.forward_approvals { 1 } else { 0 })
+        .bind(if cfg.sync_all_replies { 1 } else { 0 })
+        .bind(&cfg.qq_account)
+        .bind(serde_json::to_string(&cfg.allowed_users)?)
+        .bind(&cfg.onebot_url)
+        .bind(i64::from(cfg.listen_port))
+        .bind(&cfg.napcat_dir)
+        .bind(serde_json::to_string(&cfg.send_roots)?)
+        .bind(token_blob)
+        .bind(secret_blob)
+        .bind(cfg.max_attachments)
+        .bind(cfg.max_attachment_mb)
+        .bind(ts)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    cancel_unauthorized_outgoing(&mut tx).await?;
+    emit(
+        &mut tx,
+        "qq_bridge.changed",
+        json!({"reason":"bindings","qq_user":qq_user,"chat_id":chat_id}),
+    )
+    .await?;
+    store.commit(tx).await?;
+
+    let view: ChatBindingView = sqlx::query_as(
+        "SELECT b.qq_user, b.chat_id, c.title AS chat_title, c.kind AS chat_kind,
+                c.project_id, p.title AS project_name,
+                CASE WHEN p.manager_chat_id = c.id THEN 1 ELSE 0 END AS is_manager,
+                b.label, b.forward_approvals, b.sync_all_replies,
+                b.watermark_seq, b.created_at, b.updated_at
+         FROM qq_bridge_chat_bindings b
+         JOIN chats c ON c.id = b.chat_id
+         LEFT JOIN projects p ON p.id = c.project_id
+         WHERE b.qq_user = ?",
+    )
+    .bind(&qq_user)
+    .fetch_one(&store.pool)
+    .await?;
+    Ok(view)
+}
+
+pub(crate) async fn delete_chat_binding(store: &Store, raw_qq: &str) -> Result<bool> {
+    let _guard = store.qq_delivery_lock.lock().await;
+    let qq_user = validate_qq_id(raw_qq, "qq_user")?;
+    let mut tx = store.write().await?;
+    let removed = sqlx::query("DELETE FROM qq_bridge_chat_bindings WHERE qq_user = ?")
+        .bind(&qq_user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected()
+        > 0;
+    cancel_unauthorized_outgoing(&mut tx).await?;
+    emit(
+        &mut tx,
+        "qq_bridge.changed",
+        json!({"reason":"bindings_deleted","qq_user":qq_user}),
+    )
+    .await?;
+    store.commit(tx).await?;
+    Ok(removed)
+}
+
 pub(crate) struct OutgoingDraft {
     pub dedup_key: String,
     pub qq_user: String,
@@ -533,6 +983,7 @@ pub(crate) struct OutgoingDraft {
     pub file_path: Option<String>,
     pub display_name: Option<String>,
     pub source_seq: Option<i64>,
+    pub target_chat_id: Option<String>,
 }
 
 pub(crate) async fn enqueue_outgoing(store: &Store, items: Vec<OutgoingDraft>) -> Result<usize> {
@@ -552,12 +1003,20 @@ pub(crate) async fn enqueue_outgoing_in(
     let mut inserted = 0usize;
     let ts = now();
     for item in items {
+        let scope_chat = item.target_chat_id.as_deref().unwrap_or("top");
         let rows = sqlx::query(
             "INSERT OR IGNORE INTO qq_bridge_outgoing
              (id, dedup_key, qq_user, kind, text_content, file_path, display_name, source_seq,
-              status, attempts, created_at, updated_at)
-             SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?
-             WHERE ? IN (SELECT u.value FROM qq_bridge_config c, json_each(c.allowed_users) u WHERE c.id=1)",
+              status, attempts, created_at, updated_at, target_chat_id)
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, ?, ?, ?
+             WHERE (
+                 (? = 'top' AND ? IN (SELECT u.value FROM qq_bridge_config c, json_each(c.allowed_users) u WHERE c.id=1))
+                 OR (? != 'top' AND EXISTS (
+                     SELECT 1 FROM qq_bridge_chat_bindings b
+                     JOIN chats ch ON ch.id = b.chat_id AND ch.archived = 0
+                     WHERE b.qq_user = ? AND b.chat_id = ?
+                 ))
+             )",
         )
         .bind(id())
         .bind(&item.dedup_key)
@@ -569,7 +1028,12 @@ pub(crate) async fn enqueue_outgoing_in(
         .bind(item.source_seq)
         .bind(ts)
         .bind(ts)
+        .bind(scope_chat)
+        .bind(scope_chat)
         .bind(&item.qq_user)
+        .bind(scope_chat)
+        .bind(&item.qq_user)
+        .bind(scope_chat)
         .execute(&mut *db)
         .await?
         .rows_affected();
@@ -589,9 +1053,17 @@ async fn cancel_unauthorized_outgoing(db: &mut sqlx::SqliteConnection) -> Result
          last_error = CASE WHEN status = 'uncertain' THEN '重试授权已撤销，原投递结果未知'
                       ELSE '投递授权已撤销' END
          WHERE status IN ('queued','uncertain') AND (
-             NOT EXISTS (SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
-                         WHERE c.id=1 AND u.value=qq_bridge_outgoing.qq_user)
-             OR (dedup_key GLOB 'top_msg:*' AND kind IN ('image','file'))
+             (COALESCE(target_chat_id, 'top') = 'top' AND NOT EXISTS (
+                 SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
+                 WHERE c.id=1 AND u.value=qq_bridge_outgoing.qq_user
+             ))
+             OR (COALESCE(target_chat_id, 'top') != 'top' AND NOT EXISTS (
+                 SELECT 1 FROM qq_bridge_chat_bindings b
+                 JOIN chats ch ON ch.id = b.chat_id AND ch.archived = 0
+                 WHERE b.qq_user = qq_bridge_outgoing.qq_user
+                   AND b.chat_id = qq_bridge_outgoing.target_chat_id
+             ))
+             OR ((dedup_key GLOB 'top_msg:*' OR dedup_key GLOB 'chat_msg:*') AND kind IN ('image','file'))
          )",
     )
     .bind(now())
@@ -802,6 +1274,31 @@ pub(crate) async fn allowed_send_roots(store: &Store, cfg: &QqBridgeConfig) -> R
     }
     for root in &cfg.send_roots {
         roots.push(PathBuf::from(root));
+    }
+    Ok(roots)
+}
+
+pub(crate) async fn allowed_send_roots_for_chat(
+    store: &Store,
+    cfg: &QqBridgeConfig,
+    chat_id: &str,
+) -> Result<Vec<PathBuf>> {
+    if chat_id == "top" {
+        return allowed_send_roots(store, cfg).await;
+    }
+    let mut roots = vec![store.root.join("qq-bridge").join("outbox")];
+    let project_root: Option<String> = sqlx::query_scalar(
+        "SELECT p.root FROM chats c
+         JOIN projects p ON p.id = c.project_id
+         WHERE c.id = ? AND p.workspace_trusted = 1",
+    )
+    .bind(chat_id)
+    .fetch_optional(&store.pool)
+    .await?;
+    if let Some(root) = project_root
+        && let Ok(path) = crate::files::paths::approved_directory(&root)
+    {
+        roots.push(path);
     }
     Ok(roots)
 }

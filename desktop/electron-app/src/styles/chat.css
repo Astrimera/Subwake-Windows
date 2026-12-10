@@ -512,6 +512,324 @@
   background: var(--border-hairline);
 }
 
+/* ==========================================================================
+   Project Manager QQ Bridge Header Pill & Popover
+   ========================================================================== */
+
+.cy-qq-hdr-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  font-size: 11.75px;
+  font-weight: 560;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-qq-hdr-pill:hover {
+  background: var(--bg-surface-hover);
+}
+
+.cy-qq-hdr-pill[data-tone="mint"] {
+  border-color: var(--brand-mint-border);
+  background: var(--brand-mint-dim);
+}
+
+.cy-qq-hdr-pill.is-active {
+  border-color: var(--brand-mint-border);
+  background: var(--brand-mint-dim);
+}
+
+.cy-qq-hdr-label {
+  max-width: 112px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-qq-hdr-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fg-muted);
+  flex-shrink: 0;
+}
+
+.cy-qq-hdr-dot[data-tone="mint"] {
+  background: var(--brand-mint);
+}
+
+.cy-qq-hdr-dot[data-tone="warn"] {
+  background: var(--tone-warn);
+}
+
+.cy-qq-chat-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 70;
+  width: 344px;
+  max-width: calc(100vw - 32px);
+  padding: 13px;
+  border-radius: 14px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
+  box-shadow: var(--shadow-lg, var(--shadow-md));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transform-origin: top right;
+  animation: cy-popover-down 160ms var(--ease-spring-soft);
+}
+
+[data-theme="light"] .cy-qq-chat-popover,
+[data-theme="prism-light"] .cy-qq-chat-popover {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(15, 23, 42, 0.1);
+  box-shadow: 0 12px 34px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.05);
+}
+
+.cy-qq-chat-pop-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cy-qq-chat-pop-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cy-qq-chat-pop-title {
+  font-size: 13px;
+  font-weight: 620;
+  color: var(--fg-primary);
+}
+
+.cy-qq-chat-pop-sub {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-qq-chat-state-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 560;
+  color: var(--fg-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cy-qq-chat-state-pill[data-tone="mint"] {
+  color: var(--brand-mint);
+  background: var(--brand-mint-dim);
+  border-color: var(--brand-mint-border);
+}
+
+.cy-qq-chat-pop-status-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--tone-warn) 32%, transparent);
+  background: color-mix(in srgb, var(--tone-warn) 10%, transparent);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--fg-primary);
+}
+
+.cy-qq-chat-pop-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cy-qq-chat-pop-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.cy-qq-chat-pop-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.cy-qq-chat-pop-banner.is-error {
+  color: var(--tone-error);
+  background: color-mix(in srgb, var(--tone-error) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--tone-error) 30%, transparent);
+}
+
+.cy-qq-chat-pop-banner.is-success {
+  color: var(--brand-mint);
+  background: var(--brand-mint-dim);
+  border: 1px solid var(--brand-mint-border);
+}
+
+.cy-qq-chat-binding-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.cy-qq-chat-binding-empty {
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-hairline);
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--fg-muted);
+}
+
+.cy-qq-chat-binding-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  background: color-mix(in srgb, var(--bg-surface) 72%, transparent);
+}
+
+.cy-qq-chat-binding-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cy-qq-chat-binding-id {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cy-qq-chat-binding-id strong {
+  font-size: 12.25px;
+  font-weight: 600;
+  color: var(--fg-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-qq-chat-binding-id span {
+  font-size: 11.25px;
+  color: var(--fg-muted);
+}
+
+.cy-qq-chat-binding-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.cy-qq-mini-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--fg-muted);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth);
+}
+
+.cy-qq-mini-icon-btn:hover:not(:disabled) {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cy-qq-mini-icon-btn.is-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--tone-error) 14%, transparent);
+  color: var(--tone-error);
+}
+
+.cy-qq-chat-binding-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.cy-qq-mini-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.25px;
+  color: var(--fg-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.cy-qq-mini-toggle input {
+  margin: 0;
+  accent-color: var(--brand-mint);
+}
+
+.cy-qq-chat-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.cy-qq-chat-add-inputs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.cy-qq-chat-add-inputs .cy-input {
+  min-width: 0;
+  height: 30px;
+  font-size: 12px;
+}
+
+.cy-qq-chat-add-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 @container (max-width: 620px) {
   .cy-chat-project-tag {
     display: none;
@@ -5261,7 +5579,8 @@
 }
 
 .cy-popover-models {
-  min-width: 270px;
+  min-width: 288px;
+  max-height: min(70vh, 460px);
 }
 
 .cy-popover-compact {
@@ -7198,41 +7517,100 @@
   color: var(--fg-tertiary);
 }
 
-.cy-composer-dot-cli {
+.cy-composer-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.01em;
+}
+
+.cy-model-arch-box {
+  padding: 4px 5px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cy-model-arch-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cy-model-arch-label {
+  padding: 0 !important;
+}
+
+.cy-model-arch-hint {
+  font-size: 10.5px;
+  color: var(--fg-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cy-model-arch-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-code);
+}
+
+.cy-model-arch-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 30px;
-  min-width: 30px;
-  padding: 0 7px;
-  border: 0;
-  border-radius: 999px;
+  min-height: 26px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid transparent;
   background: transparent;
-  color: var(--fg-tertiary);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
   cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-standard),
-    color var(--dur-fast) var(--ease-standard);
+  transition: background var(--dur-fast) var(--ease-smooth),
+    border-color var(--dur-fast) var(--ease-smooth),
+    color var(--dur-fast) var(--ease-smooth),
+    box-shadow var(--dur-fast) var(--ease-smooth);
 }
 
-.cy-composer-dot-cli:hover,
-.cy-composer-dot-cli.is-active {
-  background: var(--bg-hover);
+.cy-model-arch-btn:hover:not(.is-active) {
+  background: var(--bg-surface-hover);
   color: var(--fg-primary);
 }
 
-.cy-composer-dot-cli.is-bound {
-  padding: 0 10px;
-  background: rgba(16, 185, 129, 0.13);
-  color: var(--tone-done);
+.cy-model-arch-btn.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--accent-border);
+  color: var(--fg-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
 }
 
-.cy-composer-dot-cli-label {
+.cy-model-cli-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cy-model-cli-empty {
+  padding: 5px 8px 6px;
   font-size: 11.5px;
-  font-weight: 600;
-  max-width: 120px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  color: var(--fg-tertiary);
+  line-height: 1.45;
 }
 

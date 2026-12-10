@@ -1197,6 +1197,61 @@ impl CodexMcpManager {
             .collect()
     }
 
+    /// Render a compact `<tools>` developer WorldState fragment listing deferred MCP
+    /// namespaces (mirroring `codex-rs/core/src/context/world_state/tools.rs`, capped
+    /// at 4 KiB) so models immediately see connected MCP sources like `mcp__REA` in
+    /// their developer context alongside `tool_search`.
+    pub fn render_tools_world_state_fragment(&self) -> Option<String> {
+        if self.namespaces.is_empty() || self.tools.is_empty() {
+            return None;
+        }
+        const MAX_FRAGMENT_BYTES: usize = 4 * 1024;
+        let mut lines = Vec::new();
+        let mut used = 0usize;
+        for (ns, desc) in &self.namespaces {
+            let ns_tools: Vec<&str> = self
+                .tools
+                .iter()
+                .filter(|t| t.callable_namespace == *ns)
+                .map(|t| t.callable_name.as_str())
+                .collect();
+            if ns_tools.is_empty() {
+                continue;
+            }
+            let preview: Vec<&str> = ns_tools.iter().copied().take(8).collect();
+            let suffix = if ns_tools.len() > 8 { ", ..." } else { "" };
+            let trimmed = desc.trim();
+            let summary = if trimmed.is_empty() {
+                format!("- {ns} ({} tools, e.g. {}{})", ns_tools.len(), preview.join(", "), suffix)
+            } else {
+                let short_desc = if trimmed.len() > 220 {
+                    let end = trimmed.floor_char_boundary(220);
+                    format!("{}...", trimmed[..end].trim_end())
+                } else {
+                    trimmed.to_owned()
+                };
+                format!(
+                    "- {ns}: {short_desc} ({} tools, e.g. {}{})",
+                    ns_tools.len(),
+                    preview.join(", "),
+                    suffix
+                )
+            };
+            if used + summary.len() + 1 > MAX_FRAGMENT_BYTES {
+                break;
+            }
+            used += summary.len() + 1;
+            lines.push(summary);
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "<tools>\nDeferred MCP tool namespaces available via `tool_search`:\n{}\n</tools>",
+            lines.join("\n")
+        ))
+    }
+
     /// Build the exact Codex `tool_search` wire spec (`type: "tool_search"`, `execution: "client"`).
     pub fn build_tool_search_spec(&self) -> Value {
         let sources_block = if self.namespaces.is_empty() {
@@ -1205,10 +1260,24 @@ impl CodexMcpManager {
             self.namespaces
                 .iter()
                 .map(|(ns, desc)| {
-                    if desc.trim().is_empty() {
-                        format!("- {ns}")
+                    let ns_tools: Vec<&str> = self
+                        .tools
+                        .iter()
+                        .filter(|t| t.callable_namespace == *ns)
+                        .map(|t| t.callable_name.as_str())
+                        .collect();
+                    let sample = if ns_tools.is_empty() {
+                        String::new()
                     } else {
-                        format!("- {ns}: {}", desc.trim())
+                        let preview: Vec<&str> = ns_tools.iter().copied().take(8).collect();
+                        let suffix = if ns_tools.len() > 8 { ", ..." } else { "" };
+                        format!(" ({} tools, e.g. {}{})", ns_tools.len(), preview.join(", "), suffix)
+                    };
+                    let trimmed = desc.trim();
+                    if trimmed.is_empty() {
+                        format!("- {ns}{sample}")
+                    } else {
+                        format!("- {ns}: {trimmed}{sample}")
                     }
                 })
                 .collect::<Vec<_>>()
@@ -1476,8 +1545,8 @@ impl CodexMcpManager {
 }
 
 const MAX_CATALOG_SERVERS: usize = 32;
-const MAX_SERVER_TOOLS: usize = 128;
-const MAX_SERVER_CATALOG_BYTES: usize = 256 * 1024;
+const MAX_SERVER_TOOLS: usize = 512;
+const MAX_SERVER_CATALOG_BYTES: usize = 1024 * 1024;
 
 fn connection_fingerprint(cfg: &CodexMcpServerConfig, cwd: Option<&Path>) -> String {
     crate::types::digest(&serde_json::to_vec(&(cfg, cwd)).expect("serializable MCP configuration"))
@@ -2307,5 +2376,49 @@ mod tests {
         mgr.sync(&cfg, &client, None, &scopes).await.unwrap();
         assert_eq!(mgr.unavailable, vec!["broken"]);
         assert!(mgr.newly_unavailable.is_empty());
+    }
+
+    #[test]
+    fn tool_search_spec_includes_deferred_namespace_tool_counts_and_samples() {
+        let tools = normalize_mcp_tools(vec![
+            RawDiscoveredTool {
+                server_name: "REA".into(),
+                raw_tool_name: "binary_overview".into(),
+                description: "Summarize binary sections and entrypoints".into(),
+                title: "Binary Overview".into(),
+                server_instructions: None,
+                parameters: json!({"type": "object", "properties": {}}),
+                supports_parallel: true,
+                tool_timeout_sec: 60.0,
+            },
+            RawDiscoveredTool {
+                server_name: "REA".into(),
+                raw_tool_name: "analyze_function".into(),
+                description: "Decompile and inspect a native function".into(),
+                title: "Analyze Function".into(),
+                server_instructions: None,
+                parameters: json!({"type": "object", "properties": {}}),
+                supports_parallel: true,
+                tool_timeout_sec: 60.0,
+            },
+        ]);
+
+        let mut mgr = CodexMcpManager::default();
+        for (i, t) in tools.iter().enumerate() {
+            mgr.namespaces
+                .entry(t.callable_namespace.clone())
+                .or_insert_with(|| t.namespace_description.to_string());
+            mgr.flat_index.insert(t.flat_name.clone(), i);
+        }
+        mgr.tools = tools;
+
+        let spec = mgr.build_tool_search_spec();
+        let desc = spec["description"].as_str().unwrap_or("");
+        assert!(desc.contains("mcp__REA"), "desc missing namespace: {desc}");
+        assert!(desc.contains("2 tools"), "desc missing tool count: {desc}");
+        assert!(
+            desc.contains("binary_overview") && desc.contains("analyze_function"),
+            "desc missing sample tool names: {desc}"
+        );
     }
 }

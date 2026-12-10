@@ -13,6 +13,7 @@ pub(super) async fn record(
     store: &Store,
     key: &str,
     user: &str,
+    target_chat_id: &str,
     message_id: Option<&str>,
     preview: &str,
     attachments: &str,
@@ -21,8 +22,8 @@ pub(super) async fn record(
     let mut tx = store.write().await?;
     let new = sqlx::query(
         "INSERT OR IGNORE INTO qq_bridge_incoming
-         (dedup_key,qq_user,message_id,text_preview,attachments_json,action,status,created_at)
-         VALUES(?,?,?,?,?,'chat','received',?)",
+         (dedup_key,qq_user,message_id,text_preview,attachments_json,action,status,created_at,target_chat_id)
+         VALUES(?,?,?,?,?,'chat','received',?,?)",
     )
     .bind(key)
     .bind(user)
@@ -30,6 +31,7 @@ pub(super) async fn record(
     .bind(truncate_chars(preview, 240))
     .bind(attachments)
     .bind(now())
+    .bind(target_chat_id)
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -50,8 +52,9 @@ pub(super) async fn record(
         }
         let prior_run: Option<String> = sqlx::query_scalar(
             "SELECT i.run_id FROM inputs i JOIN runs r ON r.id=i.run_id
-             WHERE r.chat_id='top' AND i.request_key=? LIMIT 1",
+             WHERE r.chat_id=? AND i.request_key=? LIMIT 1",
         )
+        .bind(target_chat_id)
         .bind(request_key(key))
         .fetch_optional(&mut *tx)
         .await?;
@@ -119,6 +122,7 @@ pub(super) async fn finish_reply(
     store: &Store,
     key: &str,
     user: &str,
+    target_chat_id: &str,
     action: &str,
     status: &str,
     error: Option<&str>,
@@ -136,6 +140,7 @@ pub(super) async fn finish_reply(
                 file_path: None,
                 display_name: None,
                 source_seq: None,
+                target_chat_id: Some(target_chat_id.to_owned()),
             }],
         )
         .await?;
@@ -145,11 +150,12 @@ pub(super) async fn finish_reply(
 }
 
 // Commit queue input, recipient and receipt together. On a crash the entire receipt is either
-// still available for retry, or both it and its single matching Coordinator input are complete.
+// still available for retry, or both it and its single matching chat input are complete.
 pub(super) async fn submit(
     store: &Store,
     key: &str,
     user: &str,
+    target_chat_id: &str,
     account: &str,
     input: Input,
 ) -> Result<()> {
@@ -161,20 +167,42 @@ pub(super) async fn submit(
     if !pending {
         return Ok(());
     }
-    let allowed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
-        WHERE c.id=1 AND c.enabled=1 AND (c.qq_account='' OR ?='' OR c.qq_account=?) AND u.value=?)",
-    )
-    .bind(account).bind(account).bind(user).fetch_one(&mut *tx).await?;
+    let allowed: bool = if target_chat_id == "top" {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
+            WHERE c.id=1 AND c.enabled=1 AND (c.qq_account='' OR ?='' OR c.qq_account=?) AND u.value=?)",
+        )
+        .bind(account)
+        .bind(account)
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM qq_bridge_config c
+                JOIN qq_bridge_chat_bindings b ON b.qq_user = ? AND b.chat_id = ?
+                JOIN chats ch ON ch.id = b.chat_id AND ch.archived = 0
+                WHERE c.id=1 AND c.enabled=1 AND (c.qq_account='' OR ?='' OR c.qq_account=?)
+            )",
+        )
+        .bind(user)
+        .bind(target_chat_id)
+        .bind(account)
+        .bind(account)
+        .fetch_one(&mut *tx)
+        .await?
+    };
     if !allowed {
         finish(&mut tx, key, "chat", None, "revoked", None).await?;
         return store.commit(tx).await;
     }
     let active: Option<Run> = sqlx::query_as(
         "SELECT r.* FROM runs r JOIN qq_bridge_state s ON s.key='run_target:'||r.id
-         WHERE r.chat_id='top' AND r.state IN ('queued','running','waiting_workers')
+         WHERE r.chat_id=? AND r.state IN ('queued','running','waiting_workers')
            AND r.cancel_requested=0 AND s.value=? ORDER BY r.seq DESC LIMIT 1",
     )
+    .bind(target_chat_id)
     .bind(user)
     .fetch_optional(&mut *tx)
     .await?;
@@ -183,10 +211,10 @@ pub(super) async fn submit(
         steer(&mut tx, &run, &request_id, input, true).await?;
         (run.id, "steer")
     } else {
-        let top = require_chat(&mut tx, "top").await?;
+        let target_chat = require_chat(&mut tx, target_chat_id).await?;
         let run = insert_submission(
             &mut tx,
-            &top,
+            &target_chat,
             None,
             true,
             Submission {
@@ -202,7 +230,9 @@ pub(super) async fn submit(
         (run.id, "chat")
     };
     set_state(&mut tx, &format!("run_target:{id}"), user).await?;
-    set_state(&mut tx, "last_active_qq_user", user).await?;
+    if target_chat_id == "top" {
+        set_state(&mut tx, "last_active_qq_user", user).await?;
+    }
     finish(&mut tx, key, action, Some(&id), "submitted", None).await?;
     store.commit(tx).await
 }

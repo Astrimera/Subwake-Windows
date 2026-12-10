@@ -45,7 +45,7 @@ impl Service {
                 },
                 other => other,
             };
-            let mut history = match effective {
+            let history = match effective {
                 AgentArchitecture::Checkpoint => {
                     self.checkpoint_history(chat, budget, selected, settings)
                         .await?
@@ -60,7 +60,6 @@ impl Service {
             };
             // A settings save can race with the auxiliary model request.
             if self.store.agent_architecture().await? == settings {
-                splice_turn_style_anchor(&mut history, crate::agents::Tier::of(chat));
                 return Ok(history);
             }
         }
@@ -125,95 +124,4 @@ fn trim_probe_row(messages: &mut Vec<Message>) -> bool {
         messages.remove(0);
     }
     limited
-}
-
-/// Insert a high-authority `role: "developer"` style anchor immediately before
-/// the latest `Item::User` in non-`personal` Subwake native histories (Ledger /
-/// Checkpoint / Rolling) so older defensive turns in existing project/worker
-/// chats do not override the anti-defensiveness instructions via in-context
-/// imitation, while keeping the prefix 100% cache-stable across all tool steps
-/// of the active run.
-fn splice_turn_style_anchor(history: &mut Vec<Item>, tier: crate::agents::Tier) {
-    if history.iter().any(|item| {
-        matches!(item, Item::Notice { text } if text.contains("[communication_style]"))
-    }) {
-        return;
-    }
-    let anchor = if matches!(
-        tier,
-        crate::agents::Tier::Coordinator | crate::agents::Tier::Manager
-    ) {
-        crate::agents::TURN_STYLE_DEVELOPER_ANCHOR
-    } else {
-        crate::agents::TURN_STYLE_DEVELOPER_ANCHOR_DIRECT
-    };
-    let notice = Item::Notice {
-        text: anchor.to_owned(),
-    };
-    if let Some(pos) = history
-        .iter()
-        .rposition(|item| matches!(item, Item::User { .. }))
-    {
-        history.insert(pos, notice);
-    } else {
-        history.push(notice);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn native_history_style_anchor_sits_before_latest_user_and_stays_cache_stable() {
-        let mut step1 = vec![
-            Item::User {
-                text: "old".into(),
-                files: vec![],
-            },
-            Item::Assistant {
-                text: "旧防御回复，不启动客户端，也不扩展注入机制。".into(),
-                calls: vec![],
-                provider_items: vec![],
-            },
-            Item::User {
-                text: "继续把架点练习做成真正能用的程序".into(),
-                files: vec![],
-            },
-        ];
-        splice_turn_style_anchor(&mut step1, crate::agents::Tier::Quick);
-        assert!(matches!(
-            &step1[2],
-            Item::Notice { text } if text.contains("[communication_style]")
-        ));
-
-        let mut step2 = vec![
-            Item::User {
-                text: "old".into(),
-                files: vec![],
-            },
-            Item::Assistant {
-                text: "旧防御回复，不启动客户端，也不扩展注入机制。".into(),
-                calls: vec![],
-                provider_items: vec![],
-            },
-            Item::User {
-                text: "继续把架点练习做成真正能用的程序".into(),
-                files: vec![],
-            },
-            Item::Assistant {
-                text: "好，我先查调度链路。".into(),
-                calls: vec![],
-                provider_items: vec![],
-            },
-        ];
-        splice_turn_style_anchor(&mut step2, crate::agents::Tier::Quick);
-        assert_eq!(step2.len(), step1.len() + 1);
-        for idx in 0..step1.len() {
-            assert_eq!(
-                serde_json::to_value(&step1[idx]).unwrap(),
-                serde_json::to_value(&step2[idx]).unwrap()
-            );
-        }
-    }
 }

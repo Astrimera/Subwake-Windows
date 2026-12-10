@@ -200,6 +200,24 @@ pub(super) const GROUPS: &[(&str, &str, &[Action])] = &[
                 "Import existing NapCat / QQ Bridge configuration. Body {path?}."
             ),
             a!(
+                "extension.qq_bindings",
+                "GET",
+                "extensions/qq-bridge/bindings",
+                "List per-chat / Project Manager QQ bindings and bindable chats. Query {chat_id?}."
+            ),
+            a!(
+                "extension.qq_binding_upsert",
+                "PUT",
+                "extensions/qq-bridge/bindings",
+                "Link a QQ number to a specific Project Manager / project chat. Body {qq_user, chat_id, label?, forward_approvals?, sync_all_replies?}."
+            ),
+            a!(
+                "extension.qq_binding_delete",
+                "DELETE",
+                "extensions/qq-bridge/bindings/{qq_user}",
+                "Unlink a QQ number from its bound Project Manager / project chat."
+            ),
+            a!(
                 "extension.computer_status",
                 "GET",
                 "extensions/computer-use-ultra/session",

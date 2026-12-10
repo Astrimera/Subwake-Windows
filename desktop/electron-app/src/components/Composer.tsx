@@ -98,6 +98,7 @@ export interface ComposerPrefill {
 export interface ComposerProps {
   mode: "coordinator" | "history" | "codex";
   variant?: "default" | "dot";
+  isTopCoordinator?: boolean;
   draftKey: string;
   disabled?: boolean;
   sending?: boolean;
@@ -148,7 +149,7 @@ export interface ComposerProps {
   }) => Promise<void>;
 }
 
-type PopoverKind = "model" | "effort" | "speed" | "intensity" | "agentMode" | "permissions" | "target" | null;
+type PopoverKind = "model" | "effort" | "speed" | "intensity" | "permissions" | "target" | null;
 
 interface MentionTrigger {
   start: number;
@@ -431,6 +432,7 @@ export function Composer(props: ComposerProps) {
 function DraftComposer({
   mode,
   variant = "default",
+  isTopCoordinator = false,
   draftKey,
   disabled = false,
   sending = false,
@@ -1126,10 +1128,10 @@ function DraftComposer({
   }, [loadCliWorkers, v1ChatSettings?.acp_worker_id]);
 
   useEffect(() => {
-    if (openMenu === "agentMode") {
+    if (openMenu === "model" && !isTopCoordinator) {
       loadCliWorkers();
     }
-  }, [loadCliWorkers, openMenu]);
+  }, [isTopCoordinator, loadCliWorkers, openMenu]);
 
   const activeCliWorker = useMemo(() => {
     const boundId = v1ChatSettings?.acp_worker_id;
@@ -2156,43 +2158,6 @@ function DraftComposer({
 
         {isDot ? (
           <div className="cy-composer-dot-actions">
-            {isV1PermMode && v1ChatSettings && onChangeV1Settings && (v1ChatSettings.acp_worker_id || cliWorkers.length > 0) ? (
-              <button
-                type="button"
-                className={cn(
-                  "cy-composer-dot-cli",
-                  Boolean(v1ChatSettings.acp_worker_id) && "is-bound",
-                  openMenu === "agentMode" && "is-active"
-                )}
-                disabled={disabled}
-                onClick={() => {
-                  if (openMenu === "agentMode") {
-                    setOpenMenu(null);
-                  } else {
-                    setDotToolsOpen(true);
-                    setOpenMenu("agentMode");
-                  }
-                }}
-                title={
-                  v1ChatSettings.acp_worker_id
-                    ? `当前使用外部 CLI：${activeCliWorker?.name || v1ChatSettings.acp_worker_id}（点击切换）`
-                    : `切换外部 CLI 代理（已接入 ${cliWorkers.length} 个）`
-                }
-                aria-label={
-                  v1ChatSettings.acp_worker_id
-                    ? `当前使用外部 CLI：${activeCliWorker?.name || v1ChatSettings.acp_worker_id}`
-                    : "切换外部 CLI 代理"
-                }
-              >
-                <IconTerminal size={13.5} />
-                {v1ChatSettings.acp_worker_id ? (
-                  <span className="cy-composer-dot-cli-label">
-                    {activeCliWorker?.name || "CLI"}
-                  </span>
-                ) : null}
-              </button>
-            ) : null}
-
             <button
               type="button"
               className={cn(
@@ -2346,112 +2311,304 @@ function DraftComposer({
             </>
           ) : null}
 
-          {/* Model selector */}
+          {/* Model selector (includes per-chat Agent Architecture & External CLI for non-top chats) */}
           <div className="cy-popover-anchor" data-cy-popover="model">
-            <button
-              type="button"
-              className={cn("cy-composer-trigger", openMenu === "model" && "is-open")}
-              disabled={disabled}
-              aria-haspopup="listbox"
-              aria-expanded={openMenu === "model"}
-              onClick={() => toggleMenu("model")}
-              title={activeModelLabel}
-            >
-              <IconCpu size={13} />
-              <span className="cy-composer-trigger-label">{activeModelLabel}</span>
-              <IconChevronDown size={12} className="cy-composer-trigger-caret" />
-            </button>
+            {(() => {
+              const showChatRuntimeControls =
+                !isTopCoordinator &&
+                isV1PermMode &&
+                Boolean(v1ChatSettings) &&
+                Boolean(onChangeV1Settings);
+              const boundCliId = showChatRuntimeControls
+                ? v1ChatSettings?.acp_worker_id || null
+                : null;
+              const explicitArchBadge =
+                showChatRuntimeControls && !boundCliId
+                  ? v1ChatSettings?.agent_mode === "codex"
+                    ? "Codex"
+                    : v1ChatSettings?.agent_mode === "subwake"
+                      ? "Subwake"
+                      : null
+                  : null;
+              return (
+                <>
+                  <button
+                    type="button"
+                    className={cn(
+                      "cy-composer-trigger",
+                      openMenu === "model" && "is-open",
+                      Boolean(boundCliId) && "is-accent"
+                    )}
+                    disabled={disabled}
+                    aria-haspopup="listbox"
+                    aria-expanded={openMenu === "model"}
+                    onClick={() => toggleMenu("model")}
+                    title={
+                      boundCliId
+                        ? `外部 CLI：${activeCliWorker?.name || boundCliId}`
+                        : explicitArchBadge
+                          ? `${activeModelLabel} · ${explicitArchBadge}`
+                          : activeModelLabel
+                    }
+                  >
+                    {boundCliId ? <IconTerminal size={13} /> : <IconCpu size={13} />}
+                    <span className="cy-composer-trigger-label">
+                      {boundCliId ? activeCliWorker?.name || boundCliId : activeModelLabel}
+                    </span>
+                    {explicitArchBadge ? (
+                      <span className="cy-composer-mode-badge">{explicitArchBadge}</span>
+                    ) : null}
+                    <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+                  </button>
 
-            {paintedMenu === "model" ? (
-              <div
-                {...closingProps}
-                className="cy-popover-menu cy-popover-models"
-                role="listbox"
-                aria-label={t("chat.modelDefault")}
-              >
-                <button
-                  type="button"
-                  role="option"
-                  aria-selected={!modelReference}
-                  className={cn("cy-popover-item", !modelReference && "is-selected")}
-                  onClick={() => {
-                    onChangeModel("");
-                    setOpenMenu(null);
-                  }}
-                >
-                  <div className="cy-popover-item-main">
-                    <span className="cy-popover-item-title">{t("chat.modelDefault")}</span>
-                  </div>
-                  {!modelReference ? <IconCheck size={13} className="cy-popover-check" /> : null}
-                </button>
-
-                {modelOptions.length > 0 ? (
-                  <div className="cy-popover-divider" />
-                ) : (
-                  <div className="cy-popover-empty">
-                    {mode === "coordinator" && !connections
-                      ? t("chat.loadingConnections")
-                      : t("chat.noOtherModels")}
-                  </div>
-                )}
-
-                {modelOptions.map((opt) => {
-                  const isSelected = Boolean(modelReference && activeModelOption?.id === opt.id);
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      className={cn("cy-popover-item", isSelected && "is-selected")}
-                      onClick={() => {
-                        onChangeModel(opt.id);
-                        setOpenMenu(null);
-                      }}
+                  {paintedMenu === "model" ? (
+                    <div
+                      {...closingProps}
+                      className="cy-popover-menu cy-popover-models"
+                      role="listbox"
+                      aria-label={t("chat.modelDefault")}
                     >
-                      <div className="cy-popover-item-main">
-                        <div className="cy-popover-item-head">
-                          <span className="cy-popover-item-title">{opt.label}</span>
-                          <span
-                            className={cn(
-                              "cy-source-pill",
-                              opt.source === "api" ? "is-api" : "is-openai"
-                            )}
-                          >
-                            {opt.isChatgpt
-                              ? t("models.sourceChatgpt")
-                              : opt.source === "api"
-                                ? t("models.sourceApi")
-                                : t("models.sourceOpenai")}
-                          </span>
+                      {showChatRuntimeControls && v1ChatSettings ? (
+                        <>
+                          <div className="cy-model-arch-box">
+                            <div className="cy-model-arch-head">
+                              <span className="cy-popover-section-label cy-model-arch-label">
+                                代理架构
+                              </span>
+                              <span className="cy-model-arch-hint">
+                                {v1ChatSettings.agent_mode === "codex"
+                                  ? "原生 Codex 运行时"
+                                  : v1ChatSettings.agent_mode === "subwake"
+                                    ? "Subwake 原生运行时"
+                                    : "跟随全局架构设置"}
+                              </span>
+                            </div>
+                            <div className="cy-model-arch-seg" role="group" aria-label="代理架构">
+                              {(
+                                [
+                                  { value: null, label: "自动" },
+                                  { value: "codex" as const, label: "Codex" },
+                                  { value: "subwake" as const, label: "Subwake" },
+                                ] as const
+                              ).map((opt) => {
+                                const currentArch = v1ChatSettings.agent_mode || null;
+                                const active = !boundCliId && currentArch === opt.value;
+                                return (
+                                  <button
+                                    key={opt.value ?? "auto"}
+                                    type="button"
+                                    aria-pressed={active}
+                                    className={cn(
+                                      "cy-model-arch-btn",
+                                      active && "is-active"
+                                    )}
+                                    onClick={() => {
+                                      emitV1Settings((prev) => {
+                                        const next: V1ChatSettings = { ...prev };
+                                        delete next.acp_worker_id;
+                                        if (opt.value) {
+                                          next.agent_mode = opt.value;
+                                        } else {
+                                          delete next.agent_mode;
+                                        }
+                                        return next;
+                                      });
+                                    }}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                          <div className="cy-popover-divider" />
+                        </>
+                      ) : null}
+
+                      <div className="cy-popover-section-label">{t("chat.modelDefault")}</div>
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={!boundCliId && !modelReference}
+                        className={cn(
+                          "cy-popover-item",
+                          !boundCliId && !modelReference && "is-selected"
+                        )}
+                        onClick={() => {
+                          if (boundCliId) {
+                            emitV1Settings((prev) => {
+                              const next: V1ChatSettings = { ...prev };
+                              delete next.acp_worker_id;
+                              return next;
+                            });
+                          }
+                          onChangeModel("");
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <div className="cy-popover-item-main">
+                          <span className="cy-popover-item-title">{t("chat.modelDefault")}</span>
                         </div>
-                        {opt.sublabel ? (
-                          <span className="cy-popover-item-desc cy-mono">{opt.sublabel}</span>
+                        {!boundCliId && !modelReference ? (
+                          <IconCheck size={13} className="cy-popover-check" />
                         ) : null}
-                      </div>
-                      {isSelected ? <IconCheck size={13} className="cy-popover-check" /> : null}
-                    </button>
-                  );
-                })}
+                      </button>
 
-                {mode === "coordinator" && onOpenModels ? (
-                  <>
-                    <div className="cy-popover-divider" />
-                    <button
-                      type="button"
-                      className="cy-popover-item cy-popover-footer-action"
-                      onClick={() => {
-                        setOpenMenu(null);
-                        onOpenModels();
-                      }}
-                    >
-                      <IconSparkles size={13} />
-                      <span>{t("chat.configureModels")}</span>
-                    </button>
-                  </>
-                ) : null}
-              </div>
-            ) : null}
+                      {modelOptions.length > 0 ? (
+                        <div className="cy-popover-divider" />
+                      ) : (
+                        <div className="cy-popover-empty">
+                          {mode === "coordinator" && !connections
+                            ? t("chat.loadingConnections")
+                            : t("chat.noOtherModels")}
+                        </div>
+                      )}
+
+                      {modelOptions.map((opt) => {
+                        const isSelected = Boolean(
+                          !boundCliId && modelReference && activeModelOption?.id === opt.id
+                        );
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="option"
+                            aria-selected={isSelected}
+                            className={cn("cy-popover-item", isSelected && "is-selected")}
+                            onClick={() => {
+                              if (boundCliId) {
+                                emitV1Settings((prev) => {
+                                  const next: V1ChatSettings = { ...prev };
+                                  delete next.acp_worker_id;
+                                  return next;
+                                });
+                              }
+                              onChangeModel(opt.id);
+                              setOpenMenu(null);
+                            }}
+                          >
+                            <div className="cy-popover-item-main">
+                              <div className="cy-popover-item-head">
+                                <span className="cy-popover-item-title">{opt.label}</span>
+                                <span
+                                  className={cn(
+                                    "cy-source-pill",
+                                    opt.source === "api" ? "is-api" : "is-openai"
+                                  )}
+                                >
+                                  {opt.isChatgpt
+                                    ? t("models.sourceChatgpt")
+                                    : opt.source === "api"
+                                      ? t("models.sourceApi")
+                                      : t("models.sourceOpenai")}
+                                </span>
+                              </div>
+                              {opt.sublabel ? (
+                                <span className="cy-popover-item-desc cy-mono">{opt.sublabel}</span>
+                              ) : null}
+                            </div>
+                            {isSelected ? (
+                              <IconCheck size={13} className="cy-popover-check" />
+                            ) : null}
+                          </button>
+                        );
+                      })}
+
+                      {showChatRuntimeControls ? (
+                        <>
+                          <div className="cy-popover-divider" />
+                          <div className="cy-popover-section-label">
+                            外部 CLI 代理 ({cliWorkers.length})
+                          </div>
+                          {cliWorkers.length === 0 ? (
+                            <div className="cy-model-cli-empty">
+                              {detectedCliCount > 0
+                                ? `检测到 ${detectedCliCount} 个本地 CLI，可在设置中一键接入`
+                                : "暂无已接入 CLI（支持 agy / Claude / Codex / Gemini 等）"}
+                            </div>
+                          ) : (
+                            cliWorkers.map((worker) => {
+                              const isSelected = boundCliId === worker.id;
+                              const protoTag = (worker.protocol || "cli").toUpperCase();
+                              const descParts = [worker.kind, protoTag];
+                              if (worker.model) descParts.push(worker.model);
+                              return (
+                                <button
+                                  key={worker.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isSelected}
+                                  className={cn("cy-popover-item", isSelected && "is-selected")}
+                                  onClick={() => {
+                                    emitV1Settings((prev) => {
+                                      const next: V1ChatSettings = { ...prev };
+                                      next.acp_worker_id = worker.id;
+                                      next.agent_mode = "subwake";
+                                      return next;
+                                    });
+                                    setOpenMenu(null);
+                                  }}
+                                >
+                                  <div className="cy-popover-item-main">
+                                    <span className="cy-popover-item-title cy-model-cli-title">
+                                      <IconTerminal size={12} />
+                                      <span>{worker.name}</span>
+                                    </span>
+                                    <span className="cy-popover-item-desc">
+                                      {descParts.join(" · ")}
+                                    </span>
+                                  </div>
+                                  {isSelected ? (
+                                    <IconCheck size={13} className="cy-popover-check" />
+                                  ) : null}
+                                </button>
+                              );
+                            })
+                          )}
+                        </>
+                      ) : null}
+
+                      {(mode === "coordinator" && onOpenModels) ||
+                      (showChatRuntimeControls && onOpenCliWorkers) ? (
+                        <>
+                          <div className="cy-popover-divider" />
+                          {mode === "coordinator" && onOpenModels ? (
+                            <button
+                              type="button"
+                              className="cy-popover-item cy-popover-footer-action"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onOpenModels();
+                              }}
+                            >
+                              <IconSparkles size={13} />
+                              <span>{t("chat.configureModels")}</span>
+                            </button>
+                          ) : null}
+                          {showChatRuntimeControls && onOpenCliWorkers ? (
+                            <button
+                              type="button"
+                              className="cy-popover-item cy-popover-footer-action"
+                              onClick={() => {
+                                setOpenMenu(null);
+                                onOpenCliWorkers();
+                              }}
+                            >
+                              <IconTerminal size={13} />
+                              <span>
+                                {detectedCliCount > cliWorkers.length
+                                  ? `接入 / 管理外部 CLI（发现 ${detectedCliCount} 个）`
+                                  : "管理外部 CLI 连接…"}
+                              </span>
+                            </button>
+                          ) : null}
+                        </>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              );
+            })()}
           </div>
 
           {/* Reasoning effort selector */}
@@ -2702,203 +2859,6 @@ function DraftComposer({
                     onChangeModelIntensity={handleSelectModelIntensity}
                     onChangeTaskPrecision={handleSelectTaskPrecision}
                   />
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {/* Per-chat Agent Runtime Mode & External CLI selector */}
-          {isV1PermMode && v1ChatSettings && onChangeV1Settings ? (
-            <div className="cy-popover-anchor" data-cy-popover="agentMode">
-              <button
-                type="button"
-                className={cn(
-                  "cy-composer-trigger",
-                  openMenu === "agentMode" && "is-open",
-                  (Boolean(v1ChatSettings.acp_worker_id) ||
-                    v1ChatSettings.agent_mode === "codex") &&
-                    "is-accent"
-                )}
-                disabled={disabled}
-                aria-haspopup="listbox"
-                aria-expanded={openMenu === "agentMode"}
-                onClick={() => toggleMenu("agentMode")}
-                title={
-                  v1ChatSettings.acp_worker_id
-                    ? `外部 CLI 代理: ${activeCliWorker?.name || v1ChatSettings.acp_worker_id}`
-                    : "Agent Runtime Mode (Subwake / Codex / External CLI)"
-                }
-              >
-                {v1ChatSettings.acp_worker_id ? (
-                  <IconTerminal size={13} />
-                ) : (
-                  <IconBot size={13} />
-                )}
-                <span className="cy-composer-trigger-label">
-                  {v1ChatSettings.acp_worker_id
-                    ? activeCliWorker?.name || v1ChatSettings.acp_worker_id
-                    : v1ChatSettings.agent_mode === "codex"
-                      ? "Codex"
-                      : v1ChatSettings.agent_mode === "subwake"
-                        ? "Subwake"
-                        : "Auto"}
-                </span>
-                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
-              </button>
-
-              {paintedMenu === "agentMode" ? (
-                <div
-                  {...closingProps}
-                  className="cy-popover-menu cy-popover-compact"
-                  role="listbox"
-                  aria-label="Agent Runtime Mode"
-                  style={{ minWidth: 270 }}
-                >
-                  <div className="cy-popover-section-label">Agent Mode</div>
-                  {(
-                    [
-                      {
-                        value: null,
-                        title: "Auto (Follow Global)",
-                        desc: "Follow Settings → Agent Architecture",
-                      },
-                      {
-                        value: "codex" as const,
-                        title: "Codex (100% Native)",
-                        desc: "Codex context, WorldState, tools, MCP & Skills",
-                      },
-                      {
-                        value: "subwake" as const,
-                        title: "Subwake Native",
-                        desc: "Subwake multi-tier coordinator & ledger/checkpoint",
-                      },
-                    ]
-                  ).map((opt) => {
-                    const current = v1ChatSettings.agent_mode || null;
-                    const isSelected =
-                      !v1ChatSettings.acp_worker_id && current === opt.value;
-                    return (
-                      <button
-                        key={opt.value ?? "auto"}
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        className={cn("cy-popover-item", isSelected && "is-selected")}
-                        onClick={() => {
-                          emitV1Settings((prev) => {
-                            const next: V1ChatSettings = { ...prev };
-                            delete next.acp_worker_id;
-                            if (opt.value) {
-                              next.agent_mode = opt.value;
-                            } else {
-                              delete next.agent_mode;
-                            }
-                            return next;
-                          });
-                          setOpenMenu(null);
-                        }}
-                      >
-                        <div className="cy-popover-item-main">
-                          <span className="cy-popover-item-title">{opt.title}</span>
-                          <span className="cy-popover-item-desc">{opt.desc}</span>
-                        </div>
-                        {isSelected ? <IconCheck size={13} className="cy-popover-check" /> : null}
-                      </button>
-                    );
-                  })}
-
-                  <div
-                    className="cy-popover-section-label"
-                    style={{
-                      marginTop: 6,
-                      paddingTop: 6,
-                      borderTop: "1px solid var(--border-subtle)",
-                    }}
-                  >
-                    外部 CLI 代理 ({cliWorkers.length})
-                  </div>
-                  {cliWorkers.length === 0 ? (
-                    <div
-                      style={{
-                        padding: "6px 10px 8px",
-                        fontSize: 11.5,
-                        color: "var(--text-tertiary)",
-                        lineHeight: 1.45,
-                      }}
-                    >
-                      {detectedCliCount > 0
-                        ? `本机已检测到 ${detectedCliCount} 个 CLI，前往「设置 → 外部 CLI 连接」或「代理 → 外部 CLI」一键接入。`
-                        : "暂无已接入的 CLI。支持 Antigravity (agy) / Claude / Codex / Gemini 等。"}
-                    </div>
-                  ) : (
-                    <div style={{ maxHeight: 220, overflowY: "auto" }}>
-                      {cliWorkers.map((worker) => {
-                        const isSelected = v1ChatSettings.acp_worker_id === worker.id;
-                        const protoTag = (worker.protocol || "cli").toUpperCase();
-                        const descParts = [worker.kind, protoTag];
-                        if (worker.model) descParts.push(worker.model);
-                        return (
-                          <button
-                            key={worker.id}
-                            type="button"
-                            role="option"
-                            aria-selected={isSelected}
-                            className={cn("cy-popover-item", isSelected && "is-selected")}
-                            onClick={() => {
-                              emitV1Settings((prev) => {
-                                const next: V1ChatSettings = { ...prev };
-                                next.acp_worker_id = worker.id;
-                                next.agent_mode = "subwake";
-                                return next;
-                              });
-                              setOpenMenu(null);
-                            }}
-                          >
-                            <div className="cy-popover-item-main">
-                              <span
-                                className="cy-popover-item-title"
-                                style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                              >
-                                <IconTerminal size={12} />
-                                {worker.name}
-                              </span>
-                              <span className="cy-popover-item-desc">
-                                {descParts.join(" · ")}
-                              </span>
-                            </div>
-                            {isSelected ? (
-                              <IconCheck size={13} className="cy-popover-check" />
-                            ) : null}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                  {onOpenCliWorkers ? (
-                    <>
-                      <div className="cy-popover-divider" />
-                      <button
-                        type="button"
-                        className="cy-popover-item"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          onOpenCliWorkers();
-                        }}
-                      >
-                        <div className="cy-popover-item-main">
-                          <span
-                            className="cy-popover-item-title"
-                            style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
-                          >
-                            <IconTerminal size={12} />
-                            {detectedCliCount > cliWorkers.length
-                              ? `接入 / 管理外部 CLI（发现 ${detectedCliCount} 个）`
-                              : "管理外部 CLI 连接…"}
-                          </span>
-                        </div>
-                      </button>
-                    </>
-                  ) : null}
                 </div>
               ) : null}
             </div>

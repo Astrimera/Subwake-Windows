@@ -38,6 +38,7 @@ export interface PluginsPageProps {
   activeWorkspace: string;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1RefreshNonce?: number;
+  focusPluginRequest?: { id: string; nonce: number } | null;
 }
 
 interface PendingPluginPreview {
@@ -200,6 +201,7 @@ function renderMcpTransportDetails(
 export function PluginsPage({
   onNotify,
   v1RefreshNonce,
+  focusPluginRequest,
 }: PluginsPageProps) {
   const { t, locale } = useI18n();
 
@@ -221,7 +223,15 @@ export function PluginsPage({
   );
 
   // Selected plugin detail drawer
-  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(null);
+  const [selectedPluginId, setSelectedPluginId] = useState<string | null>(
+    () => focusPluginRequest?.id ?? null
+  );
+
+  useEffect(() => {
+    if (focusPluginRequest?.id) {
+      setSelectedPluginId(focusPluginRequest.id);
+    }
+  }, [focusPluginRequest]);
 
   // 2-step delete confirmation
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);

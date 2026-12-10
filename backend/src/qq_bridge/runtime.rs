@@ -1,10 +1,14 @@
 use super::config::{
-    ImportRequest, OutgoingDraft, QqBridgeConfig, QqBridgeConfigPatch, allowed_send_roots,
-    apply_patch, claim_next_outgoing, clear_uncertain_outgoing, enqueue_outgoing,
-    ensure_top_watermark, finish_outgoing_sent, finish_outgoing_uncertain, import_config_from_path,
-    load_config, read_napcat_webui_url, recent_incoming, recent_outgoing,
-    recover_inflight_outgoing, retry_uncertain_outgoing, save_imported_config, set_enabled,
-    state_get, state_set, truncate_chars, uncertain_outgoing, write_napcat_onebot_config,
+    ChatBinding, ChatBindingUpsert, ImportRequest, OutgoingDraft, QqBridgeConfig,
+    QqBridgeConfigPatch, advance_binding_watermark, allowed_send_roots,
+    allowed_send_roots_for_chat, apply_patch, claim_next_outgoing, clear_uncertain_outgoing,
+    delete_chat_binding, enqueue_outgoing, ensure_top_watermark, find_chat_binding_by_user,
+    finish_outgoing_sent, finish_outgoing_uncertain, has_any_chat_bindings, has_any_recipients,
+    import_config_from_path, is_bridge_ready, list_bindable_chats, list_bindings_for_chat,
+    list_chat_binding_views, list_chat_bindings, load_config, read_napcat_webui_url,
+    recent_incoming, recent_outgoing, recover_inflight_outgoing, retry_uncertain_outgoing,
+    save_imported_config, set_enabled, state_get, state_set, truncate_chars, uncertain_outgoing,
+    upsert_chat_binding, write_napcat_onebot_config,
 };
 use super::crypto::verify_event_auth;
 use super::media::{
@@ -85,12 +89,41 @@ pub struct ControlRequest {
     pub password: Option<String>,
     pub path: Option<String>,
     pub user_id: Option<String>,
+    pub chat_id: Option<String>,
     pub text: Option<String>,
     pub outgoing_id: Option<String>,
     #[serde(default)]
     pub overwrite: bool,
     #[serde(default)]
     pub fresh: bool,
+}
+
+enum IncomingRoute {
+    Top,
+    BoundChat(ChatBinding),
+}
+
+impl IncomingRoute {
+    fn chat_id(&self) -> &str {
+        match self {
+            Self::Top => "top",
+            Self::BoundChat(b) => &b.chat_id,
+        }
+    }
+}
+
+async fn resolve_incoming_route(
+    store: &Store,
+    cfg: &QqBridgeConfig,
+    qq_user: &str,
+) -> Result<Option<IncomingRoute>> {
+    if cfg.allowed_users.iter().any(|u| u == qq_user) {
+        return Ok(Some(IncomingRoute::Top));
+    }
+    if let Some(binding) = find_chat_binding_by_user(store, qq_user).await? {
+        return Ok(Some(IncomingRoute::BoundChat(binding)));
+    }
+    Ok(None)
 }
 
 impl QqBridge {
@@ -151,6 +184,10 @@ impl QqBridge {
 
     pub(crate) async fn status(&self, store: &Store) -> Result<Value> {
         let cfg = load_config(store).await?;
+        let chat_bindings = list_chat_binding_views(store, None).await?;
+        let bindable_chats = list_bindable_chats(store).await?;
+        let ready = (!cfg.allowed_users.is_empty() || !chat_bindings.is_empty())
+            && !cfg.event_secret.is_empty();
         let incoming = recent_incoming(store, 20).await?;
         let outgoing = recent_outgoing(store, 20).await?;
         let uncertain = uncertain_outgoing(store).await?;
@@ -181,7 +218,9 @@ impl QqBridge {
             "id": super::ID,
             "transport": if self.inner.client.native.selected() { "native_sdk" } else { "onebot_legacy" },
             "config": cfg.view(),
-            "ready": cfg.is_ready_to_start(),
+            "chat_bindings": chat_bindings,
+            "bindable_chats": bindable_chats,
+            "ready": ready,
             "running": running,
             "bound_port": bound_port,
             "event_endpoint": format!("http://127.0.0.1:{effective_port}/events"),
@@ -201,11 +240,77 @@ impl QqBridge {
                 "incoming": incoming.len(),
                 "outgoing": outgoing.len(),
                 "uncertain": uncertain.len(),
+                "bindings": chat_bindings.len(),
             },
             "recent_incoming": incoming,
             "recent_outgoing": outgoing,
             "uncertain_outgoing": uncertain,
         }))
+    }
+
+    pub(crate) async fn list_bindings(
+        &self,
+        store: &Store,
+        chat_id: Option<&str>,
+    ) -> Result<Value> {
+        let bindings = list_chat_binding_views(store, chat_id).await?;
+        let bindable_chats = list_bindable_chats(store).await?;
+        Ok(json!({
+            "chat_bindings": bindings,
+            "bindable_chats": bindable_chats,
+        }))
+    }
+
+    pub(crate) async fn upsert_binding(
+        &self,
+        service: Arc<Service>,
+        req: ChatBindingUpsert,
+    ) -> Result<Value> {
+        let _login_apply = self.inner.login_apply_lock.lock().await;
+        let (was_running, already_online) = {
+            let st = self.inner.state.lock().await;
+            (
+                st.running,
+                st.last_probe
+                    .as_ref()
+                    .is_some_and(|p| p.reachable && p.online),
+            )
+        };
+        let binding = upsert_chat_binding(&service.store, req).await?;
+        let mut cfg = load_config(&service.store).await?;
+        let ready = is_bridge_ready(&service.store, &cfg).await?;
+        if !cfg.enabled && already_online && ready {
+            cfg = set_enabled(&service.store, true).await?;
+        }
+        if cfg.enabled && ready && (was_running || cfg.auto_start || already_online) && !was_running {
+            if self.wants_native(&service.store).await {
+                let _ = self.start_native_login(service.clone(), NativeLogin::Resume).await;
+            }
+            if let Err(err) = self.start_listener(service.clone()).await {
+                self.set_last_error(Some(err.message.clone())).await;
+            }
+        }
+        self.inner.wake.notify_waiters();
+        let mut status = self.status(&service.store).await?;
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert("binding".into(), serde_json::to_value(binding)?);
+        }
+        Ok(status)
+    }
+
+    pub(crate) async fn remove_binding(
+        &self,
+        service: Arc<Service>,
+        qq_user: &str,
+    ) -> Result<Value> {
+        let _login_apply = self.inner.login_apply_lock.lock().await;
+        let removed = delete_chat_binding(&service.store, qq_user).await?;
+        self.inner.wake.notify_waiters();
+        let mut status = self.status(&service.store).await?;
+        if let Some(obj) = status.as_object_mut() {
+            obj.insert("removed".into(), json!(removed));
+        }
+        Ok(status)
     }
 
     pub(crate) async fn update_config(
@@ -247,11 +352,12 @@ impl QqBridge {
                 self.inner.client.native.use_legacy().await;
             }
         }
-        // If bot QQ is already logged in and user just saved a valid whitelist, auto-enable seamlessly!
-        if !explicit_disabled && !cfg.enabled && already_online && cfg.is_ready_to_start() {
+        // If bot QQ is already logged in and user just saved a valid recipient, auto-enable seamlessly!
+        let ready = is_bridge_ready(&service.store, &cfg).await?;
+        if !explicit_disabled && !cfg.enabled && already_online && ready {
             cfg = set_enabled(&service.store, true).await?;
         }
-        if cfg.enabled && cfg.is_ready_to_start() {
+        if cfg.enabled && ready {
             if was_running || cfg.auto_start || already_online {
                 if self.wants_native(&service.store).await {
                     self.start_native_login(service.clone(), NativeLogin::Resume).await?;
@@ -287,7 +393,7 @@ impl QqBridge {
         state_set(&service.store, "transport", "onebot_legacy").await?;
         self.cancel_active_login().await;
         self.inner.client.native.use_legacy().await;
-        if saved.enabled && saved.is_ready_to_start() {
+        if saved.enabled && is_bridge_ready(&service.store, &saved).await? {
             if let Err(err) = self.start_listener(service.clone()).await {
                 self.set_last_error(Some(err.message.clone())).await;
             }
@@ -320,8 +426,10 @@ impl QqBridge {
                     .path
                     .as_deref()
                     .ok_or_else(|| Fault::invalid("缺少附件路径"))?;
-                self.proactive_send_media(
+                self.proactive_send_media_for_chat(
                     &service.store,
+                    req.chat_id.as_deref().unwrap_or("top"),
+                    None,
                     if req.action == "send_image" {
                         "image"
                     } else {
@@ -383,8 +491,10 @@ impl QqBridge {
             "start" => {
                 let _login_apply = self.inner.login_apply_lock.lock().await;
                 let mut cfg = load_config(&service.store).await?;
-                if cfg.allowed_users.is_empty() {
-                    return Err(Fault::invalid("启动前请至少配置一个白名单 QQ 号"));
+                if !has_any_recipients(&service.store, &cfg).await? {
+                    return Err(Fault::invalid(
+                        "启动前请至少配置一个总控白名单 QQ 号或项目经理 QQ 链接",
+                    ));
                 }
                 if !cfg.enabled {
                     cfg = set_enabled(&service.store, true).await?;
@@ -472,17 +582,20 @@ impl QqBridge {
             "send_test" => {
                 let delivery = service.store.qq_delivery_lock.lock().await;
                 let cfg = load_config(&service.store).await?;
-                let target = self
-                    .resolve_target_user(&service.store, &cfg, req.user_id.as_deref())
+                let (target, default_text) = self
+                    .resolve_test_target(
+                        &service.store,
+                        &cfg,
+                        req.user_id.as_deref(),
+                        req.chat_id.as_deref(),
+                    )
                     .await?;
                 let text = req
                     .text
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or(
-                        "【Subwake QQ 总控桥接】连接测试成功！现在可以直接在这里给总控发消息。",
-                    );
+                    .unwrap_or(&default_text);
                 let msg_id = self
                     .inner
                     .client
@@ -572,7 +685,7 @@ impl QqBridge {
             if let Ok(cfg) = load_config(&service.store).await
                 && cfg.enabled
                 && cfg.auto_start
-                && cfg.is_ready_to_start()
+                && is_bridge_ready(&service.store, &cfg).await.unwrap_or(false)
             {
                 if self.wants_native(&service.store).await {
                     if let Err(err) = self.start_native_login(service.clone(), NativeLogin::Resume).await {
@@ -626,7 +739,11 @@ impl QqBridge {
                     if let Err(err) = self.collect_top_replies(&service.store, &cfg).await {
                         tracing::warn!(%err, "qq-bridge collect_top_replies failed");
                     }
-                    if cfg.forward_approvals
+                    if let Err(err) = self.collect_bound_chat_replies(&service.store, &cfg).await {
+                        tracing::warn!(%err, "qq-bridge collect_bound_chat_replies failed");
+                    }
+                    let has_bindings = has_any_chat_bindings(&service.store).await.unwrap_or(false);
+                    if (cfg.forward_approvals || has_bindings)
                         && let Err(err) = self.collect_pending_approvals(&service.store, &cfg).await
                     {
                         tracing::warn!(%err, "qq-bridge collect_pending_approvals failed");
@@ -639,7 +756,7 @@ impl QqBridge {
                     }
                     let is_running = self.inner.state.lock().await.running;
                     if is_running
-                        && !cfg.allowed_users.is_empty()
+                        && (!cfg.allowed_users.is_empty() || has_bindings)
                         && last_reconcile.elapsed() >= HISTORY_RECONCILE_INTERVAL
                     {
                         last_reconcile = Instant::now();
@@ -663,9 +780,9 @@ impl QqBridge {
 
     pub(crate) async fn start_listener(&self, service: Arc<Service>) -> Result<()> {
         let cfg = load_config(&service.store).await?;
-        if cfg.allowed_users.is_empty() {
+        if !has_any_recipients(&service.store, &cfg).await? {
             return Err(Fault::invalid(
-                "启动前请至少配置一个白名单 QQ 号 (allowed_users)",
+                "启动前请至少配置一个总控白名单 QQ 号或项目经理 QQ 链接",
             ));
         }
         if !self.inner.client.native.selected() && cfg.event_secret.trim().is_empty() {
@@ -1201,8 +1318,8 @@ impl QqBridge {
             error: None,
         });
 
-        // If user already configured whitelist, auto-enable and start the bridge seamlessly!
-        if !cfg.allowed_users.is_empty() {
+        // If user already configured whitelist or project chat bindings, auto-enable and start seamlessly!
+        if has_any_recipients(store, &cfg).await.unwrap_or(false) {
             if !cfg.enabled {
                 let _ = set_enabled(store, true).await;
             }
@@ -1333,17 +1450,112 @@ impl QqBridge {
             .ok_or_else(|| Fault::invalid("尚未配置白名单 QQ 号 (allowed_users)"))
     }
 
-    pub(crate) async fn proactive_send_text(
+    pub(crate) async fn resolve_target_user_for_chat(
         &self,
         store: &Store,
+        cfg: &QqBridgeConfig,
+        chat_id: &str,
+        run_id: Option<&str>,
+        explicit: Option<&str>,
+    ) -> Result<String> {
+        if chat_id == "top" {
+            return self.resolve_target_user(store, cfg, explicit).await;
+        }
+        let bindings = list_bindings_for_chat(store, chat_id).await?;
+        if bindings.is_empty() {
+            return Err(Fault::invalid("当前项目对话尚未链接任何 QQ 号"));
+        }
+        if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+            if !bindings.iter().any(|b| b.qq_user == raw) {
+                return Err(Fault::invalid(format!(
+                    "安全限制：目标 QQ {raw} 未链接到当前项目对话"
+                )));
+            }
+            return Ok(raw.to_owned());
+        }
+        if let Some(rid) = run_id
+            && let Some(user) = state_get(store, &format!("run_target:{rid}")).await?
+            && bindings.iter().any(|b| b.qq_user == user)
+        {
+            return Ok(user);
+        }
+        Ok(bindings[0].qq_user.clone())
+    }
+
+    async fn resolve_test_target(
+        &self,
+        store: &Store,
+        cfg: &QqBridgeConfig,
+        explicit_user: Option<&str>,
+        explicit_chat: Option<&str>,
+    ) -> Result<(String, String)> {
+        let top_msg =
+            "【Subwake QQ 总控桥接】连接测试成功！现在可以直接在这里给总控发消息。".to_owned();
+        if let Some(raw) = explicit_user.map(str::trim).filter(|s| !s.is_empty()) {
+            if cfg.allowed_users.iter().any(|u| u == raw) {
+                return Ok((raw.to_owned(), top_msg));
+            }
+            if let Some(binding) = find_chat_binding_by_user(store, raw).await? {
+                let title = chat_display_name(store, &binding.chat_id).await;
+                return Ok((
+                    binding.qq_user,
+                    format!(
+                        "【Subwake QQ 项目桥接】连接测试成功！现在可以直接在这里与「{title}」对话。"
+                    ),
+                ));
+            }
+            return Err(Fault::invalid(format!(
+                "安全限制：目标 QQ {raw} 不在总控白名单或项目对话链接列表中"
+            )));
+        }
+        if let Some(cid) = explicit_chat
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "top")
+        {
+            let bindings = list_bindings_for_chat(store, cid).await?;
+            let Some(first) = bindings.first() else {
+                return Err(Fault::invalid("当前项目对话尚未链接 QQ 号"));
+            };
+            let title = chat_display_name(store, cid).await;
+            return Ok((
+                first.qq_user.clone(),
+                format!(
+                    "【Subwake QQ 项目桥接】连接测试成功！现在可以直接在这里与「{title}」对话。"
+                ),
+            ));
+        }
+        if !cfg.allowed_users.is_empty() {
+            let user = self.resolve_target_user(store, cfg, None).await?;
+            return Ok((user, top_msg));
+        }
+        let bindings = list_chat_bindings(store).await?;
+        if let Some(first) = bindings.first() {
+            let title = chat_display_name(store, &first.chat_id).await;
+            return Ok((
+                first.qq_user.clone(),
+                format!(
+                    "【Subwake QQ 项目桥接】连接测试成功！现在可以直接在这里与「{title}」对话。"
+                ),
+            ));
+        }
+        Err(Fault::invalid("尚未配置总控白名单或项目经理 QQ 链接"))
+    }
+
+    pub(crate) async fn proactive_send_text_for_chat(
+        &self,
+        store: &Store,
+        chat_id: &str,
+        run_id: Option<&str>,
         user_id: Option<&str>,
         text: &str,
     ) -> Result<Value> {
         let cfg = load_config(store).await?;
         if !cfg.enabled {
-            return Err(Fault::conflict("QQ 总控桥接尚未启用"));
+            return Err(Fault::conflict("QQ 桥接尚未启用"));
         }
-        let target = self.resolve_target_user(store, &cfg, user_id).await?;
+        let target = self
+            .resolve_target_user_for_chat(store, &cfg, chat_id, run_id, user_id)
+            .await?;
         let chunks = chunk_text(text, MAX_TEXT_CHUNK_CHARS);
         if chunks.is_empty() {
             return Err(Fault::invalid("消息内容不能为空"));
@@ -1360,25 +1572,29 @@ impl QqBridge {
                 file_path: None,
                 display_name: None,
                 source_seq: None,
+                target_chat_id: Some(chat_id.to_owned()),
             })
             .collect();
         let count = enqueue_outgoing(store, drafts).await?;
         if count == 0 {
-            return Err(Fault::conflict("收件人已被移出白名单"));
+            return Err(Fault::conflict("收件人已被移出白名单或已解除绑定"));
         }
         let delivered = self.drain_outgoing_queue(store).await?;
         Ok(json!({
             "ok": true,
             "user_id": target,
+            "chat_id": chat_id,
             "queued_parts": count,
             "sent_now": delivered.sent,
             "uncertain_now": delivered.uncertain
         }))
     }
 
-    pub(crate) async fn proactive_send_media(
+    pub(crate) async fn proactive_send_media_for_chat(
         &self,
         store: &Store,
+        chat_id: &str,
+        run_id: Option<&str>,
         kind: &str,
         user_id: Option<&str>,
         raw_path: &str,
@@ -1386,10 +1602,16 @@ impl QqBridge {
     ) -> Result<Value> {
         let cfg = load_config(store).await?;
         if !cfg.enabled {
-            return Err(Fault::conflict("QQ 总控桥接尚未启用"));
+            return Err(Fault::conflict("QQ 桥接尚未启用"));
         }
-        let target = self.resolve_target_user(store, &cfg, user_id).await?;
-        let allowed_roots = allowed_send_roots(store, &cfg).await?;
+        let target = self
+            .resolve_target_user_for_chat(store, &cfg, chat_id, run_id, user_id)
+            .await?;
+        let allowed_roots = if chat_id == "top" {
+            allowed_send_roots(store, &cfg).await?
+        } else {
+            allowed_send_roots_for_chat(store, &cfg, chat_id).await?
+        };
         let spool_dir = Self::spool_dir(store);
         let max_bytes = (cfg.max_attachment_mb.clamp(1, 200) as u64) * 1024 * 1024;
         let path_buf = PathBuf::from(raw_path.trim());
@@ -1421,6 +1643,7 @@ impl QqBridge {
                     file_path: None,
                     display_name: None,
                     source_seq: None,
+                    target_chat_id: Some(chat_id.to_owned()),
                 });
             }
         }
@@ -1432,14 +1655,16 @@ impl QqBridge {
             file_path: Some(spooled.spool_path.to_string_lossy().into_owned()),
             display_name: Some(spooled.display_name.clone()),
             source_seq: None,
+            target_chat_id: Some(chat_id.to_owned()),
         });
         if enqueue_outgoing(store, drafts).await? == 0 {
-            return Err(Fault::conflict("收件人已被移出白名单"));
+            return Err(Fault::conflict("收件人已被移出白名单或已解除绑定"));
         }
         let delivered = self.drain_outgoing_queue(store).await?;
         Ok(json!({
             "ok": true,
             "user_id": target,
+            "chat_id": chat_id,
             "kind": spooled.kind,
             "name": spooled.display_name,
             "sent_now": delivered.sent,
@@ -1524,6 +1749,7 @@ impl QqBridge {
                     file_path: None,
                     display_name: None,
                     source_seq: Some(msg.seq),
+                    target_chat_id: Some("top".into()),
                 })
                 .collect();
             if !drafts.is_empty() {
@@ -1533,6 +1759,98 @@ impl QqBridge {
 
         if last_seq > watermark {
             state_set(store, "top_watermark_seq", &last_seq.to_string()).await?;
+        }
+        Ok(())
+    }
+
+    async fn collect_bound_chat_replies(&self, store: &Store, _cfg: &QqBridgeConfig) -> Result<()> {
+        let bindings = list_chat_bindings(store).await?;
+        if bindings.is_empty() {
+            return Ok(());
+        }
+        for binding in bindings {
+            let messages: Vec<Message> = sqlx::query_as(
+                "SELECT * FROM messages WHERE chat_id = ? AND seq > ? ORDER BY seq ASC LIMIT 50",
+            )
+            .bind(&binding.chat_id)
+            .bind(binding.watermark_seq)
+            .fetch_all(&store.pool)
+            .await?;
+            if messages.is_empty() {
+                continue;
+            }
+            let mut last_seq = binding.watermark_seq;
+            for msg in messages {
+                if let Some(rid) = msg.run_id.as_deref() {
+                    let run_meta: Option<(String, i64, Option<String>)> = sqlx::query_as(
+                        "SELECT state, silent, wakeup_cause FROM runs WHERE id = ?",
+                    )
+                    .bind(rid)
+                    .fetch_optional(&store.pool)
+                    .await?;
+                    if let Some((state, silent, wakeup_cause)) = run_meta {
+                        if silent != 0 {
+                            last_seq = msg.seq;
+                            continue;
+                        }
+                        if crate::store::responsibilities::is_scheduled_wakeup_cause(
+                            wakeup_cause.as_deref(),
+                        ) && !matches!(
+                            state.as_str(),
+                            "succeeded"
+                                | "failed"
+                                | "cancelled"
+                                | "waiting_approval"
+                                | "waiting_workers"
+                                | "needs_recovery"
+                        ) {
+                            break;
+                        }
+                    }
+                }
+                last_seq = msg.seq;
+                let Item::Assistant { text, .. } = msg.item else {
+                    continue;
+                };
+                if text.trim().is_empty() || crate::store::responsibilities::is_silent_reply(&text) {
+                    continue;
+                }
+                let run_target = match msg.run_id.as_deref() {
+                    Some(rid) => state_get(store, &format!("run_target:{rid}")).await?,
+                    None => None,
+                };
+                let should_send = match run_target.as_deref() {
+                    Some(u) => u == binding.qq_user,
+                    None => binding.sync_all_replies,
+                };
+                if !should_send {
+                    continue;
+                }
+                let drafts: Vec<_> = chunk_text(&mirrored_reply_text(&text), MAX_TEXT_CHUNK_CHARS)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, chunk)| OutgoingDraft {
+                        dedup_key: format!(
+                            "chat_msg:{}:{}:{}:part:{idx}",
+                            binding.chat_id, binding.qq_user, msg.seq
+                        ),
+                        qq_user: binding.qq_user.clone(),
+                        kind: "text".into(),
+                        text_content: Some(chunk),
+                        file_path: None,
+                        display_name: None,
+                        source_seq: Some(msg.seq),
+                        target_chat_id: Some(binding.chat_id.clone()),
+                    })
+                    .collect();
+                if !drafts.is_empty() {
+                    enqueue_outgoing(store, drafts).await?;
+                }
+            }
+            if last_seq > binding.watermark_seq {
+                advance_binding_watermark(store, &binding.qq_user, &binding.chat_id, last_seq)
+                    .await?;
+            }
         }
         Ok(())
     }
@@ -1588,7 +1906,8 @@ impl QqBridge {
     }
 
     async fn collect_pending_approvals(&self, store: &Store, cfg: &QqBridgeConfig) -> Result<()> {
-        if cfg.allowed_users.is_empty() {
+        let bindings = list_chat_bindings(store).await?;
+        if cfg.allowed_users.is_empty() && bindings.is_empty() {
             return Ok(());
         }
         let pending = store.approvals(true).await?;
@@ -1607,14 +1926,63 @@ impl QqBridge {
                 continue;
             }
             let run_id = entry.get("run_id").and_then(Value::as_str);
-            let Some(qq_user) = self.target_for_run(store, cfg, run_id).await? else {
-                continue;
-            };
             let detail = entry.get("detail").unwrap_or(&Value::Null);
             let kind = detail
                 .get("kind")
                 .and_then(Value::as_str)
                 .unwrap_or("permission");
+            let run_chat: Option<(String, String)> = if let Some(rid) = run_id {
+                sqlx::query_as(
+                    "SELECT r.chat_id, c.title FROM runs r JOIN chats c ON c.id = r.chat_id WHERE r.id = ?",
+                )
+                .bind(rid)
+                .fetch_optional(&store.pool)
+                .await?
+            } else {
+                None
+            };
+            let run_chat_id = run_chat
+                .as_ref()
+                .map(|(cid, _)| cid.as_str())
+                .unwrap_or("top");
+            let run_target = if let Some(rid) = run_id {
+                state_get(store, &format!("run_target:{rid}")).await?
+            } else {
+                None
+            };
+
+            let (qq_user, target_chat_scope, show_chat_context) = if run_chat_id != "top" {
+                let matched_binding = run_target.as_deref().and_then(|u| {
+                    bindings
+                        .iter()
+                        .find(|b| b.chat_id == run_chat_id && b.qq_user == u)
+                });
+                if kind == "question"
+                    && let Some(b) = matched_binding
+                {
+                    (b.qq_user.clone(), b.chat_id.clone(), false)
+                } else if kind == "permission"
+                    && let Some(b) = matched_binding
+                    && b.forward_approvals
+                {
+                    (b.qq_user.clone(), b.chat_id.clone(), false)
+                } else if cfg.forward_approvals && !cfg.allowed_users.is_empty() {
+                    let Some(owner) = self.target_for_run(store, cfg, run_id).await? else {
+                        continue;
+                    };
+                    (owner, "top".to_owned(), true)
+                } else {
+                    continue;
+                }
+            } else if cfg.forward_approvals && !cfg.allowed_users.is_empty() {
+                let Some(owner) = self.target_for_run(store, cfg, run_id).await? else {
+                    continue;
+                };
+                (owner, "top".to_owned(), false)
+            } else {
+                continue;
+            };
+
             let short_id = &approval_id[..approval_id.len().min(8)];
 
             let card = if kind == "question" {
@@ -1632,7 +2000,7 @@ impl QqBridge {
                     .get("text")
                     .or_else(|| detail.get("question"))
                     .and_then(Value::as_str)
-                    .unwrap_or("总控需要你的确认或补充信息。");
+                    .unwrap_or("需要你的确认或补充信息。");
                 let recommend = detail
                     .get("recommend")
                     .and_then(Value::as_str)
@@ -1648,6 +2016,11 @@ impl QqBridge {
                     Some(t) => format!("【Subwake 询问 · {t}】\n"),
                     None => "【Subwake 询问】\n".to_owned(),
                 };
+                if show_chat_context
+                    && let Some((_, chat_title)) = &run_chat
+                {
+                    msg.push_str(&format!("对话：{chat_title}\n"));
+                }
                 if let Some(ab) = about {
                     msg.push_str(&format!("关联：{ab}\n"));
                 }
@@ -1684,9 +2057,16 @@ impl QqBridge {
                     .and_then(Value::as_str)
                     .map(|s| truncate_chars(s, 220))
                     .unwrap_or_else(|| truncate_chars(&detail.to_string(), 220));
+                let chat_line = if show_chat_context
+                    && let Some((_, chat_title)) = &run_chat
+                {
+                    format!("对话：{chat_title}\n")
+                } else {
+                    String::new()
+                };
                 format!(
-                    "【Subwake 审批请求】\n工具：{}\n详情：{}\n\n编号：{}\n回复「同意」或「/approve {}」批准；回复「拒绝」或「/deny {}」拒绝。",
-                    tool, summary, short_id, short_id, short_id
+                    "【Subwake 审批请求】\n{}工具：{}\n详情：{}\n\n编号：{}\n回复「同意」或「/approve {}」批准；回复「拒绝」或「/deny {}」拒绝。",
+                    chat_line, tool, summary, short_id, short_id, short_id
                 )
             };
 
@@ -1700,6 +2080,7 @@ impl QqBridge {
                     file_path: None,
                     display_name: None,
                     source_seq: None,
+                    target_chat_id: Some(target_chat_scope),
                 }],
             )
             .await?;
@@ -1741,6 +2122,7 @@ impl QqBridge {
                     file_path: None,
                     display_name: None,
                     source_seq: None,
+                    target_chat_id: Some("top".into()),
                 }],
             )
             .await?;
@@ -1820,7 +2202,13 @@ impl QqBridge {
 
     async fn reconcile_history(&self, service: Arc<Service>, cfg: &QqBridgeConfig) -> Result<()> {
         let now_secs = now() / 1000;
-        for qq_user in &cfg.allowed_users {
+        let mut users: Vec<String> = cfg.allowed_users.clone();
+        for binding in list_chat_bindings(&service.store).await? {
+            if !users.iter().any(|u| u == &binding.qq_user) {
+                users.push(binding.qq_user);
+            }
+        }
+        for qq_user in &users {
             let key = format!("recovery_since:{qq_user}");
             let since: i64 = match state_get(&service.store, &key).await? {
                 Some(v) => v.parse::<i64>().unwrap_or(now_secs - 5),
@@ -1974,10 +2362,13 @@ pub(super) async fn native_state_changed(service: &Arc<Service>, state: &Value, 
         }
         if let Some(uin) = state["uin"].as_str() {
             if let Ok(cfg) = load_config(&service.store).await {
+                let has_recipients = has_any_recipients(&service.store, &cfg)
+                    .await
+                    .unwrap_or(!cfg.allowed_users.is_empty());
                 let saved = apply_patch(
                     &service.store,
                     QqBridgeConfigPatch {
-                        enabled: Some(!cfg.allowed_users.is_empty()),
+                        enabled: Some(has_recipients),
                         qq_account: Some(uin.to_owned()),
                         regenerate_secrets: cfg.onebot_token.is_empty()
                             || cfg.event_secret.is_empty(),
@@ -1987,7 +2378,7 @@ pub(super) async fn native_state_changed(service: &Arc<Service>, state: &Value, 
                 .await;
                 if let Err(error) = saved {
                     service.qq_bridge.fail_login_session(&error.message).await;
-                } else if !cfg.allowed_users.is_empty() {
+                } else if has_recipients {
                     if let Err(error) = service.qq_bridge.start_listener(service.clone()).await {
                         service.qq_bridge.set_last_error(Some(error.message)).await;
                     }
@@ -2034,9 +2425,9 @@ pub(super) async fn ingest_onebot_event(
     if !cfg.qq_account.is_empty() && !self_id.is_empty() && self_id != cfg.qq_account {
         return Ok(());
     }
-    if !cfg.allowed_users.iter().any(|allowed| allowed == &user_id) {
+    let Some(route) = resolve_incoming_route(&service.store, cfg, &user_id).await? else {
         return Ok(());
-    }
+    };
 
     let message_id = json_id(event.get("message_id"));
     let parsed = parse_incoming_message(&event, &self_id);
@@ -2063,6 +2454,7 @@ pub(super) async fn ingest_onebot_event(
         &service.store,
         &dedup_key,
         &user_id,
+        route.chat_id(),
         message_id.as_deref(),
         &preview,
         &attachments_json,
@@ -2103,12 +2495,23 @@ async fn drain_inbox(service: &Arc<Service>) -> Result<bool> {
         }
         let event: Value = serde_json::from_str(&raw)?;
         let account = json_id(event.get("self_id")).unwrap_or_default();
-        if !cfg.allowed_users.contains(&user)
+        let route = resolve_incoming_route(&service.store, &cfg, &user).await?;
+        if route.is_none()
             || (!cfg.qq_account.is_empty() && !account.is_empty() && cfg.qq_account != account)
         {
-            super::inbox::finish_reply(&service.store, &key, &user, "chat", "revoked", None, None)
-                .await?;
+            super::inbox::finish_reply(
+                &service.store,
+                &key,
+                &user,
+                "top",
+                "chat",
+                "revoked",
+                None,
+                None,
+            )
+            .await?;
         } else {
+            let route = route.unwrap();
             let parsed = parse_incoming_message(&event, &account);
             let nick = event
                 .pointer("/sender/card")
@@ -2117,7 +2520,8 @@ async fn drain_inbox(service: &Arc<Service>) -> Result<bool> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            process_incoming_message(service, &cfg, &key, &user, &account, nick, parsed).await?;
+            process_incoming_message(service, &cfg, &route, &key, &user, &account, nick, parsed)
+                .await?;
         }
         drained = true;
     }
@@ -2127,6 +2531,7 @@ async fn drain_inbox(service: &Arc<Service>) -> Result<bool> {
 async fn process_incoming_message(
     service: &Arc<Service>,
     cfg: &QqBridgeConfig,
+    route: &IncomingRoute,
     dedup_key: &str,
     qq_user: &str,
     account: &str,
@@ -2134,13 +2539,23 @@ async fn process_incoming_message(
     parsed: super::media::ParsedIncomingMessage,
 ) -> Result<()> {
     let store = &service.store;
+    let target_chat_id = route.chat_id();
 
     if parsed.media.is_empty()
         && let Some((action, reply)) =
-            try_handle_command_or_approval(service, cfg, qq_user, &parsed, dedup_key).await?
+            try_handle_command_or_approval(service, cfg, route, qq_user, &parsed, dedup_key).await?
     {
-        super::inbox::finish_reply(store, dedup_key, qq_user, &action, "handled", None, reply)
-            .await?;
+        super::inbox::finish_reply(
+            store,
+            dedup_key,
+            qq_user,
+            target_chat_id,
+            &action,
+            "handled",
+            None,
+            reply,
+        )
+        .await?;
         service.qq_bridge.inner.wake.notify_one();
         return Ok(());
     }
@@ -2191,7 +2606,7 @@ async fn process_incoming_message(
                     && attached_bytes + bytes.len() <= ATTACH_STORE_BUDGET
                 {
                     match store
-                        .store_file("top", None, name.clone(), None, bytes)
+                        .store_file(target_chat_id, None, name.clone(), None, bytes)
                         .await
                     {
                         Ok(stored) => {
@@ -2216,10 +2631,26 @@ async fn process_incoming_message(
         }
     }
 
-    // 3. Build natural Coordinator prompt text.
-    let sender_label = match sender_nick {
-        Some(nick) => format!("{nick}({qq_user})"),
-        None => qq_user.to_owned(),
+    // 3. Build natural prompt text identifying the QQ sender clearly.
+    let sender_label = match route {
+        IncomingRoute::Top => match sender_nick {
+            Some(nick) => format!("{nick}({qq_user})"),
+            None => qq_user.to_owned(),
+        },
+        IncomingRoute::BoundChat(binding) => {
+            let display = if !binding.label.trim().is_empty() {
+                binding.label.trim().to_owned()
+            } else if let Some(nick) = sender_nick {
+                nick
+            } else {
+                String::new()
+            };
+            if display.is_empty() {
+                format!("联系人 {qq_user}")
+            } else {
+                format!("联系人 {display}({qq_user})")
+            }
+        }
     };
     let mut prompt_text = if parsed.text.is_empty() {
         format!("[QQ {sender_label}] 发送了附件，请查看并回复。")
@@ -2243,15 +2674,20 @@ async fn process_incoming_message(
         text: prompt_text,
         files: attached_file_ids,
     };
-    match super::inbox::submit(store, dedup_key, qq_user, account, input).await {
+    match super::inbox::submit(store, dedup_key, qq_user, target_chat_id, account, input).await {
         // Retain receipts for storage failures. Invalid or unserviceable submissions get a
         // durable failure receipt and a matching QQ reply in the same transaction.
         Err(err) if err.code != "internal" => {
-            let reply = format!("Subwake 总控未能接收此消息：{}", err.message);
+            let reply = if target_chat_id == "top" {
+                format!("Subwake 总控未能接收此消息：{}", err.message)
+            } else {
+                format!("当前项目对话未能接收此消息：{}", err.message)
+            };
             super::inbox::finish_reply(
                 store,
                 dedup_key,
                 qq_user,
+                target_chat_id,
                 "chat",
                 "failed",
                 Some(&err.message),
@@ -2263,9 +2699,28 @@ async fn process_incoming_message(
     }
 }
 
+async fn chat_display_name(store: &Store, chat_id: &str) -> String {
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT c.title, p.title FROM chats c LEFT JOIN projects p ON p.id = c.project_id WHERE c.id = ?",
+    )
+    .bind(chat_id)
+    .fetch_optional(&store.pool)
+    .await
+    .ok()
+    .flatten();
+    match row {
+        Some((title, Some(project))) if !project.trim().is_empty() && title != project => {
+            format!("{project} · {title}")
+        }
+        Some((title, _)) if !title.trim().is_empty() => title,
+        _ => "项目经理对话".to_owned(),
+    }
+}
+
 async fn try_handle_command_or_approval(
     service: &Arc<Service>,
     _cfg: &QqBridgeConfig,
+    route: &IncomingRoute,
     qq_user: &str,
     parsed: &super::media::ParsedIncomingMessage,
     dedup_key: &str,
@@ -2275,68 +2730,107 @@ async fn try_handle_command_or_approval(
         return Ok(None);
     }
     let lower = parsed.text.trim().to_ascii_lowercase();
+    let target_chat_id = route.chat_id();
 
     // Slash commands
     if matches!(lower.as_str(), "/help" | "/qq-help") {
-        return Ok(Some((
-            "command".into(),
-            Some(
+        let help = match route {
+            IncomingRoute::Top => {
                 "【Subwake QQ 总控指令】\n\
                  - 直接发文字/图片/文件：对话总控并同步处理\n\
                  - /status：查看总控当前运行与待审批状态\n\
                  - /cancel：取消总控正在执行的回合\n\
                  - 同意 / 拒绝（或 /approve /deny）：处理待审批请求\n\
                  - /answer <编号> <回答>：回答指定待确认问题"
-                    .into(),
-            ),
-        )));
+                    .to_owned()
+            }
+            IncomingRoute::BoundChat(binding) => {
+                let title = chat_display_name(&service.store, &binding.chat_id).await;
+                let mut text = format!(
+                    "【Subwake 项目经理对话 · {title}】\n\
+                     - 直接发文字/图片/文件：与当前项目经理对话\n\
+                     - /status：查看当前项目对话的运行状态\n\
+                     - /cancel：取消当前项目对话正在执行的回合\n\
+                     - /answer <编号> <回答>：回答项目经理的待确认问题"
+                );
+                if binding.forward_approvals {
+                    text.push_str("\n- 同意 / 拒绝（或 /approve /deny）：处理当前项目待审批请求");
+                }
+                text
+            }
+        };
+        return Ok(Some(("command".into(), Some(help))));
     }
 
     if matches!(lower.as_str(), "/status" | "/qq-status") {
-        let active_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM runs WHERE state IN ('queued','running','waiting_workers','waiting_approval')",
-        )
-        .fetch_one(&service.store.pool)
-        .await
-        .unwrap_or(0);
         let pending_approvals =
-            super::approval_cards::pending_count(&service.store, qq_user).await?;
-        let top_state: Option<String> = sqlx::query_scalar(
-            "SELECT state FROM runs WHERE chat_id = 'top' ORDER BY seq DESC LIMIT 1",
-        )
-        .fetch_optional(&service.store.pool)
-        .await
-        .ok()
-        .flatten();
-        let name = service
-            .store
-            .coordinator_name()
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| "Subwake 总控".into());
-        return Ok(Some((
-            "command".into(),
-            Some(format!(
-                "【{name} 状态】\n总控最近回合：{}\n全部活跃运行：{active_count}\n待处理审批/询问：{pending_approvals}",
-                top_state.as_deref().unwrap_or("空闲")
-            )),
-        )));
+            super::approval_cards::pending_count(&service.store, qq_user, target_chat_id).await?;
+        let msg = match route {
+            IncomingRoute::Top => {
+                let active_count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM runs WHERE state IN ('queued','running','waiting_workers','waiting_approval')",
+                )
+                .fetch_one(&service.store.pool)
+                .await
+                .unwrap_or(0);
+                let top_state: Option<String> = sqlx::query_scalar(
+                    "SELECT state FROM runs WHERE chat_id = 'top' ORDER BY seq DESC LIMIT 1",
+                )
+                .fetch_optional(&service.store.pool)
+                .await
+                .ok()
+                .flatten();
+                let name = service
+                    .store
+                    .coordinator_name()
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "Subwake 总控".into());
+                format!(
+                    "【{name} 状态】\n总控最近回合：{}\n全部活跃运行：{active_count}\n待处理审批/询问：{pending_approvals}",
+                    top_state.as_deref().unwrap_or("空闲")
+                )
+            }
+            IncomingRoute::BoundChat(binding) => {
+                let title = chat_display_name(&service.store, &binding.chat_id).await;
+                let chat_state: Option<String> = sqlx::query_scalar(
+                    "SELECT state FROM runs WHERE chat_id = ? ORDER BY seq DESC LIMIT 1",
+                )
+                .bind(&binding.chat_id)
+                .fetch_optional(&service.store.pool)
+                .await
+                .ok()
+                .flatten();
+                format!(
+                    "【{title} 状态】\n最近回合：{}\n待处理确认：{pending_approvals}",
+                    chat_state.as_deref().unwrap_or("空闲")
+                )
+            }
+        };
+        return Ok(Some(("command".into(), Some(msg))));
     }
 
     if matches!(lower.as_str(), "/cancel" | "/stop") {
         let run_id = super::approval_cards::cancel_target(
             &service.store,
             qq_user,
+            target_chat_id,
             dedup_key,
             parsed.sent_at_upper_ms,
         )
         .await?;
         let reply = if let Some(id) = run_id {
             service.cancel(&id).await?;
-            "已请求取消总控当前正在执行的回合。"
-        } else {
+            if target_chat_id == "top" {
+                "已请求取消总控当前正在执行的回合。"
+            } else {
+                "已请求取消当前项目对话正在执行的回合。"
+            }
+        } else if target_chat_id == "top" {
             "当前总控没有正在执行的回合。"
+        } else {
+            "当前项目对话没有正在执行的回合。"
         };
         return Ok(Some(("command".into(), Some(reply.into()))));
     }
@@ -2344,6 +2838,7 @@ async fn try_handle_command_or_approval(
     super::approval_cards::handle(
         &service.store,
         qq_user,
+        target_chat_id,
         trimmed,
         &parsed.reply_ids,
         dedup_key,

@@ -32,7 +32,7 @@ async fn quick_chat_and_explicit_transcript_import_work_without_a_codex_installa
     assert_eq!(array(&b.get("/chats").await?["chats"]).len(), 1);
     assert!(array(&b.get("/chats?mode=quick").await?["chats"]).is_empty());
     let caps = b.get("/capabilities").await?;
-    assert_eq!(caps["schema_version"], 19);
+    assert_eq!(caps["schema_version"], 20);
     assert!(array(&caps["features"]).contains(&json!("harness_chat_import")));
     let quick = b
         .post("/chats", json!({"mode":"quick","title":"Quick draft"}))

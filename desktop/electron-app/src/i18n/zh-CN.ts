@@ -1065,7 +1065,7 @@ export const zhCN = {
     navOrchestration: "多模型协同",
     architecture: {
       title: "代理架构",
-      subtitle: "保存后，所有 Subwake 原生对话会从下一次模型请求起使用新设置。",
+      subtitle: "保存后，所有工作对话与项目代理将从下一次模型请求起使用新设置（总控固定使用独立的个人记忆与做梦体系，不受此项影响）。",
       mode: "代理与上下文架构",
       codex: "Codex 原生模式（100% 复刻 Codex）",
       codexHint: "完整复刻 OpenAI Codex 代理运行时并彻底本地化至 Subwake：Codex 提示词与 WorldState 增量上下文、Remote V2 / Local 自动压缩、Freeform Lark 语法 apply_patch、Unified Exec 终端、Subwake MCP 扩展与 .subwake/config.toml（命名空间、资源工具、BM25 tool_search）及渐进式 Skill（$skill 显式调用）。",

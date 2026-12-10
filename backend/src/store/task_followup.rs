@@ -15,12 +15,19 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
+fn default_forward_user_message() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatFollowUp {
     pub chat_id: Option<String>,
     pub project_id: Option<String>,
-    pub text: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default = "default_forward_user_message")]
+    pub forward_user_message: bool,
     pub title: Option<String>,
     #[serde(default)]
     pub new_chat: bool,
@@ -30,6 +37,40 @@ pub struct ChatFollowUp {
     pub cli: Option<String>,
     #[serde(default)]
     pub acp_worker_id: Option<String>,
+}
+
+/// Mechanical verbatim-passthrough resolver for Coordinator -> project chat routing.
+/// Eliminates "telephone game" distortion and mid-layer scope narrowing:
+/// - On a direct user turn with `forward_user_message == true`:
+///   - If `text` is omitted OR `new_chat == true`, forwards the user's exact raw
+///     message verbatim so the coding session inspects the real repo directly.
+///   - Otherwise (continuing an existing chat with an added note), preserves the
+///     user's verbatim message upfront followed by the note.
+/// - On autonomous wakeup runs (no direct user message in this run), uses `text`.
+fn resolve_followup_text(
+    origin_user_text: Option<&str>,
+    note: Option<&str>,
+    new_chat: bool,
+    forward_user_message: bool,
+) -> Result<(String, bool)> {
+    let raw = origin_user_text.map(str::trim).filter(|s| !s.is_empty());
+    let note = note.map(str::trim).filter(|s| !s.is_empty());
+    match (raw, note) {
+        (Some(raw), None) if forward_user_message => Ok((raw.to_owned(), true)),
+        (Some(raw), Some(_)) if forward_user_message && new_chat => Ok((raw.to_owned(), true)),
+        (Some(raw), Some(note)) if forward_user_message => {
+            if note.contains(raw) {
+                Ok((note.to_owned(), true))
+            } else {
+                Ok((format!("{raw}\n\n{note}"), true))
+            }
+        }
+        (_, Some(note)) => Ok((note.to_owned(), false)),
+        (Some(raw), None) => Ok((raw.to_owned(), true)),
+        (None, None) => Err(Fault::invalid(
+            "follow-up text is required when not forwarding a direct user turn",
+        )),
+    }
 }
 
 impl Store {
@@ -233,7 +274,6 @@ impl Store {
         call_id: &str,
         request: ChatFollowUp,
     ) -> Result<Value> {
-        nonempty(&request.text, 96 * 1024, "follow-up text")?;
         if let Some(title) = request.title.as_deref() {
             nonempty(title, 256, "chat title")?;
         }
@@ -264,6 +304,28 @@ impl Store {
                 super::responsibilities::MAX_WAKEUP_HOPS
             )));
         }
+
+        let origin_user_text: Option<String> = if source.kind == "top" {
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT json_extract(item, '$.text') FROM messages
+                 WHERE chat_id=? AND run_id=? AND json_extract(item, '$.type')='user'
+                 ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(&source.id)
+            .bind(&actor.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .flatten()
+        } else {
+            None
+        };
+        let (effective_text, forwarded_verbatim) = resolve_followup_text(
+            origin_user_text.as_deref(),
+            request.text.as_deref(),
+            request.new_chat,
+            request.forward_user_message,
+        )?;
+        nonempty(&effective_text, 96 * 1024, "follow-up text")?;
 
         let explicit_chat_id = request
             .chat_id
@@ -394,7 +456,7 @@ impl Store {
                 .title
                 .clone()
                 .unwrap_or_else(|| target.title.clone()),
-            brief: request.text.clone(),
+            brief: effective_text.clone(),
             target_chat_id: Some(target.id.clone()),
             project_id: target.project_id.clone(),
             model_id: request.model_id.clone(),
@@ -471,7 +533,7 @@ impl Store {
                 &live_run,
                 &request_key,
                 Input {
-                    text: request.text,
+                    text: effective_text,
                     files: Vec::new(),
                 },
                 false,
@@ -488,13 +550,14 @@ impl Store {
                 "run_state": updated_run.state,
                 "reused_chat": reused_chat,
                 "steered": true,
+                "forwarded_verbatim": forwarded_verbatim,
             }));
         }
 
         let submission = Submission {
             request_id: request_key,
             input: Input {
-                text: request.text.clone(),
+                text: effective_text.clone(),
                 files: Vec::new(),
             },
             model_id: request.model_id.clone(),
@@ -595,6 +658,7 @@ impl Store {
             "run_state": run.state,
             "reused_chat": reused_chat,
             "steered": false,
+            "forwarded_verbatim": forwarded_verbatim,
         }))
     }
 }
@@ -649,4 +713,65 @@ pub(super) async fn attach_run(db: &mut SqliteConnection, task: &Task, run: &Run
     )
     .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn followup_text_forwards_user_verbatim_and_blocks_fresh_chat_rewrites() {
+        // 1. Omitted `text` on a direct user turn forwards exact user words verbatim.
+        let (msg, verbatim) = resolve_followup_text(
+            Some("你新开一个对话接着搞valoranttrainer，交付我能用的程序。"),
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(verbatim);
+        assert_eq!(msg, "你新开一个对话接着搞valoranttrainer，交付我能用的程序。");
+
+        // 2. Even if Coordinator attempts to rewrite/narrow `text` on `new_chat=true`,
+        //    the mechanical passthrough preserves ONLY the user's exact verbatim request.
+        let (msg, verbatim) = resolve_followup_text(
+            Some("你新开一个对话接着搞valoranttrainer，交付我能用的程序。"),
+            Some("只改界面和安装器，独立运行端等用户确认"),
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(verbatim);
+        assert_eq!(msg, "你新开一个对话接着搞valoranttrainer，交付我能用的程序。");
+
+        // 3. Continuing an existing chat prepends the user's verbatim request ahead of note.
+        let (msg, verbatim) = resolve_followup_text(
+            Some("把阻塞过掉接着做"),
+            Some("顺便补一下测试"),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(verbatim);
+        assert!(msg.starts_with("把阻塞过掉接着做"));
+        assert!(msg.contains("顺便补一下测试"));
+
+        // 4. Autonomous wakeup (no direct user message) uses coordinator note directly.
+        let (msg, verbatim) =
+            resolve_followup_text(None, Some("很好，再补一份简短的发布说明。"), false, true)
+                .unwrap();
+        assert!(!verbatim);
+        assert_eq!(msg, "很好，再补一份简短的发布说明。");
+
+        // 5. Explicit `forward_user_message=false` allows targeted multi-project splitting.
+        let (msg, verbatim) = resolve_followup_text(
+            Some("修 A 项目登录，再修 B 项目构建"),
+            Some("修一下登录问题"),
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(!verbatim);
+        assert_eq!(msg, "修一下登录问题");
+    }
 }

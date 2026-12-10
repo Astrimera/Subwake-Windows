@@ -50,6 +50,14 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/extensions/qq-bridge/config", put(qq_bridge_config))
         .route("/extensions/qq-bridge/control", post(qq_bridge_control))
         .route("/extensions/qq-bridge/import", post(qq_bridge_import))
+        .route(
+            "/extensions/qq-bridge/bindings",
+            get(qq_bridge_bindings).put(qq_bridge_upsert_binding),
+        )
+        .route(
+            "/extensions/qq-bridge/bindings/{qq_user}",
+            delete(qq_bridge_delete_binding),
+        )
         .route("/extensions/{kind}/{id}", delete(remove_extension))
 }
 
@@ -232,6 +240,36 @@ async fn qq_bridge_import(
     Body(input): Body<crate::qq_bridge::ImportRequest>,
 ) -> Result<Json<Value>> {
     Ok(Json(s.qq_bridge.import_config(s.clone(), input).await?))
+}
+
+#[derive(serde::Deserialize)]
+struct QqBindingQuery {
+    chat_id: Option<String>,
+}
+
+async fn qq_bridge_bindings(
+    State(s): State<Arc<Service>>,
+    Query(query): Query<QqBindingQuery>,
+) -> Result<Json<Value>> {
+    Ok(Json(
+        s.qq_bridge
+            .list_bindings(&s.store, query.chat_id.as_deref())
+            .await?,
+    ))
+}
+
+async fn qq_bridge_upsert_binding(
+    State(s): State<Arc<Service>>,
+    Body(input): Body<crate::qq_bridge::ChatBindingUpsert>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.qq_bridge.upsert_binding(s.clone(), input).await?))
+}
+
+async fn qq_bridge_delete_binding(
+    State(s): State<Arc<Service>>,
+    Path(qq_user): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.qq_bridge.remove_binding(s.clone(), &qq_user).await?))
 }
 #[derive(serde::Deserialize)]
 struct SkillQuery {

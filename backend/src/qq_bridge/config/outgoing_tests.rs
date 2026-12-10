@@ -9,6 +9,20 @@ fn draft(key: &str, user: &str, kind: &str) -> OutgoingDraft {
         file_path: None,
         display_name: None,
         source_seq: None,
+        target_chat_id: None,
+    }
+}
+
+fn chat_draft(key: &str, user: &str, chat_id: &str, kind: &str) -> OutgoingDraft {
+    OutgoingDraft {
+        dedup_key: key.into(),
+        qq_user: user.into(),
+        kind: kind.into(),
+        text_content: None,
+        file_path: None,
+        display_name: None,
+        source_seq: None,
+        target_chat_id: Some(chat_id.into()),
     }
 }
 
@@ -110,6 +124,101 @@ async fn old_outbox_entries_are_checked_at_recovery_retry_and_claim() -> Result<
         claim_next_outgoing(&store).await?.unwrap().dedup_key,
         "tool:approved"
     );
+    assert!(claim_next_outgoing(&store).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn bound_chat_outgoing_is_strictly_scoped_and_revoked_on_unbind_or_rebind() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path().into()).await?;
+    let owner = "100001";
+    let guest = "200002";
+    replace_recipients(&store, &[owner]).await?;
+
+    let chat_a = store
+        .create_chat(crate::store::NewChat {
+            title: Some("项目经理 A".into()),
+            ..Default::default()
+        })
+        .await?;
+    let chat_b = store
+        .create_chat(crate::store::NewChat {
+            title: Some("项目经理 B".into()),
+            ..Default::default()
+        })
+        .await?;
+
+    // Binding the owner's QQ to a project chat must fail with conflict.
+    assert!(
+        upsert_chat_binding(
+            &store,
+            ChatBindingUpsert {
+                qq_user: owner.into(),
+                chat_id: chat_a.id.clone(),
+                label: Some("冲突".into()),
+                forward_approvals: None,
+                sync_all_replies: None,
+            }
+        )
+        .await
+        .is_err()
+    );
+
+    let bound = upsert_chat_binding(
+        &store,
+        ChatBindingUpsert {
+            qq_user: guest.into(),
+            chat_id: chat_a.id.clone(),
+            label: Some("合作伙伴".into()),
+            forward_approvals: None,
+            sync_all_replies: None,
+        },
+    )
+    .await?;
+    assert_eq!(bound.chat_id, chat_a.id);
+    assert!(!bound.forward_approvals);
+    assert!(bound.sync_all_replies);
+
+    // Guest cannot receive top-scoped messages or chat_b messages; only chat_a.
+    assert_eq!(
+        enqueue_outgoing(&store, vec![draft("top_msg:1:part:0", guest, "text")]).await?,
+        0
+    );
+    assert_eq!(
+        enqueue_outgoing(&store, vec![chat_draft("b_msg", guest, &chat_b.id, "text")]).await?,
+        0
+    );
+    assert_eq!(
+        enqueue_outgoing(&store, vec![chat_draft("a_msg", guest, &chat_a.id, "text")]).await?,
+        1
+    );
+
+    // Rebinding guest from chat_a to chat_b immediately revokes chat_a's queued outbox!
+    upsert_chat_binding(
+        &store,
+        ChatBindingUpsert {
+            qq_user: guest.into(),
+            chat_id: chat_b.id.clone(),
+            label: Some("合作伙伴".into()),
+            forward_approvals: None,
+            sync_all_replies: None,
+        },
+    )
+    .await?;
+    assert!(claim_next_outgoing(&store).await?.is_none());
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM qq_bridge_outgoing WHERE dedup_key = 'a_msg'")
+            .fetch_one(&store.pool)
+            .await?;
+    assert_eq!(status, "revoked");
+
+    // Chat B now works, and deleting the binding revokes chat B's outbox.
+    assert_eq!(
+        enqueue_outgoing(&store, vec![chat_draft("b_msg_2", guest, &chat_b.id, "text")]).await?,
+        1
+    );
+    assert!(delete_chat_binding(&store, guest).await?);
     assert!(claim_next_outgoing(&store).await?.is_none());
     Ok(())
 }

@@ -40,6 +40,24 @@ impl Tools {
         roles: &RoleScope,
     ) -> Result<Self> {
         let mut catalog = store.catalog(&chat.settings).await?;
+        let is_personal_surface = chat.kind == "top" || chat.is_responsibility;
+        if chat.settings.role_id.is_none()
+            && ((catalog.skills.is_empty() && chat.settings.skills.is_empty())
+                || (!is_personal_surface
+                    && catalog.servers.is_empty()
+                    && chat.settings.mcp_servers.is_empty()))
+        {
+            let installed = store.installed_catalog().await?;
+            if catalog.skills.is_empty() && chat.settings.skills.is_empty() {
+                catalog.skills = installed.skills;
+            }
+            if !is_personal_surface
+                && catalog.servers.is_empty()
+                && chat.settings.mcp_servers.is_empty()
+            {
+                catalog.servers = installed.servers;
+            }
+        }
         catalog
             .servers
             .retain(|entry| mcp_access != Decision::Deny && roles.allows_server(&entry.id));
@@ -128,7 +146,9 @@ impl Tools {
             definitions.push(crate::computer::definition());
         }
         if crate::qq_bridge::is_enabled(store).await
-            && (roles.full_access || tier == Tier::Coordinator
+            && (roles.full_access
+                || tier == Tier::Coordinator
+                || crate::qq_bridge::chat_has_bindings(store, &chat.id).await
                 || chat
                     .settings
                     .plugins

@@ -151,6 +151,8 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/extensions\/qq-bridge\/config$/, methods: new Set(["PUT"]) },
   { pattern: /^\/extensions\/qq-bridge\/control$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/qq-bridge\/import$/, methods: new Set(["POST"]) },
+  { pattern: /^\/extensions\/qq-bridge\/bindings$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/extensions\/qq-bridge\/bindings\/[^/]+$/, methods: new Set(["DELETE"]) },
   { pattern: /^\/extensions\/skills$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/skills\/import$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/skills\/[^/]+\/document$/, methods: new Set(["GET"]) },

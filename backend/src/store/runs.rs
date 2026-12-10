@@ -342,6 +342,18 @@ impl Store {
         calls: &[Call],
         usage: Value,
     ) -> Result<()> {
+        self.record_reply_with_continuation(run, item, calls, usage, false)
+            .await
+    }
+
+    pub async fn record_reply_with_continuation(
+        &self,
+        run: &Run,
+        item: &Item,
+        calls: &[Call],
+        usage: Value,
+        needs_follow_up: bool,
+    ) -> Result<()> {
         let mut tx = self.write().await?;
         let current = require_run(&mut tx, &run.id).await?;
         if current.state != "running" || current.cancel_requested {
@@ -415,13 +427,14 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
+        let answer_ready = calls.is_empty() && !needs_follow_up;
         sqlx::query("UPDATE runs SET steps=steps+1,answer_ready=?,silent=0,updated_at=? WHERE id=?")
-            .bind(calls.is_empty())
+            .bind(answer_ready)
             .bind(now())
             .bind(&run.id)
             .execute(&mut *tx)
             .await?;
-        if calls.is_empty() {
+        if answer_ready {
             sqlx::query("UPDATE responsibility_runs SET silent=0,error=NULL WHERE run_id=?")
                 .bind(&run.id)
                 .execute(&mut *tx)

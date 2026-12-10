@@ -731,3 +731,286 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
     back.stop().await?;
     Ok(())
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn qq_bridge_project_manager_binding_routes_and_isolates_guest() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("data");
+    let alpha_dir = tmp.path().join("alpha-project");
+    std::fs::create_dir_all(&alpha_dir)?;
+
+    let recorded_calls = Arc::new(Mutex::new(Vec::<RecordedOneBotCall>::new()));
+    let onebot_calls = recorded_calls.clone();
+    let onebot = Server::start(
+        Router::new()
+            .route(
+                "/get_login_info",
+                post(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": { "user_id": 100000001i64, "nickname": "SubwakeBot" }
+                    }))
+                }),
+            )
+            .route(
+                "/get_status",
+                post(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": { "online": true, "good": true }
+                    }))
+                }),
+            )
+            .route(
+                "/get_friend_msg_history",
+                post(|| async {
+                    Json(json!({
+                        "status": "ok",
+                        "retcode": 0,
+                        "data": { "messages": [] }
+                    }))
+                }),
+            )
+            .route(
+                "/send_private_msg",
+                post({
+                    let calls = onebot_calls.clone();
+                    move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let calls = calls.clone();
+                        async move {
+                            let idx = {
+                                let mut lock = calls.lock().unwrap();
+                                lock.push(RecordedOneBotCall {
+                                    action: "send_private_msg".into(),
+                                    auth: headers
+                                        .get("authorization")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::to_owned),
+                                    body,
+                                });
+                                lock.len()
+                            };
+                            Json(json!({
+                                "status": "ok",
+                                "retcode": 0,
+                                "data": { "message_id": 9500 + idx }
+                            }))
+                        }
+                    }
+                }),
+            ),
+    )
+    .await?;
+
+    let model_server = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let messages = body["messages"].as_array().cloned().unwrap_or_default();
+            let last_user = messages
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "user")
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or("");
+            let reply = if last_user.contains("Alpha 进度") {
+                "Alpha 项目经理收到，当前进度一切正常。"
+            } else {
+                "总控已收到。"
+            };
+            Json(json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": reply },
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 8 }
+            }))
+        }),
+    ))
+    .await?;
+
+    let back = Backend::start(&root, &alpha_dir).await?;
+    let model_id = back
+        .add_model(&model_server.url, "mock-pm", "chat_completions")
+        .await?;
+    back.put("/summary-settings", json!({"automatic": false}))
+        .await?;
+    back.patch("/chats/top", json!({"settings": {"model_id": model_id}}))
+        .await?;
+
+    // Register a project and create its Project Manager chat.
+    let project = back
+        .post(
+            "/projects",
+            json!({
+                "title": "Alpha",
+                "root": alpha_dir.to_string_lossy()
+            }),
+        )
+        .await?;
+    let project_id = project["id"].as_str().unwrap().to_owned();
+    let pm_chat = back
+        .post(
+            "/chats",
+            json!({
+                "title": "Alpha 项目经理",
+                "project_id": project_id,
+                "mode": "workspace",
+                "settings": {"model_id": model_id}
+            }),
+        )
+        .await?;
+    let pm_chat_id = pm_chat["id"].as_str().unwrap().to_owned();
+
+    // Configure QQ bridge with owner 100000002 in top whitelist.
+    let event_secret = "pm_test_event_secret_123456";
+    let status = back
+        .put(
+            "/extensions/qq-bridge/config",
+            json!({
+                "enabled": true,
+                "qq_account": "100000001",
+                "allowed_users": ["100000002"],
+                "onebot_url": onebot.url,
+                "onebot_token": "tok_pm_test",
+                "event_secret": event_secret,
+                "listen_port": 0,
+                "auto_start": true
+            }),
+        )
+        .await?;
+    let event_url = status["event_endpoint"].as_str().unwrap().to_owned();
+
+    // Link guest 200000008 ("小王") to Alpha's Project Manager chat.
+    let bound_status = back
+        .put(
+            "/extensions/qq-bridge/bindings",
+            json!({
+                "qq_user": "200000008",
+                "chat_id": pm_chat_id,
+                "label": "小王",
+                "forward_approvals": false,
+                "sync_all_replies": true
+            }),
+        )
+        .await?;
+    assert_eq!(bound_status["binding"]["qq_user"], "200000008");
+    assert_eq!(bound_status["binding"]["chat_id"], pm_chat_id);
+    assert_eq!(bound_status["binding"]["label"], "小王");
+    assert_eq!(bound_status["binding"]["is_manager"], true);
+    assert_eq!(bound_status["chat_bindings"].as_array().unwrap().len(), 1);
+
+    // Send a test message specifically to the bound guest.
+    let test_res = back
+        .post(
+            "/extensions/qq-bridge/control",
+            json!({ "action": "send_test", "user_id": "200000008" }),
+        )
+        .await?;
+    assert_eq!(test_res["test_result"]["user_id"], "200000008");
+    assert!(recorded_calls.lock().unwrap().iter().any(|c| {
+        c.action == "send_private_msg"
+            && c.body["user_id"] == 200000008i64
+            && c.body["message"][0]["data"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("QQ 项目桥接"))
+    }));
+
+    // Guest sends a private message to the bot -> must route to Alpha PM chat, NOT top!
+    let http = reqwest::Client::new();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    let guest_payload = serde_json::to_vec(&json!({
+        "post_type": "message",
+        "message_type": "private",
+        "self_id": 100000001i64,
+        "user_id": 200000008i64,
+        "message_id": 7001,
+        "time": now_secs,
+        "sender": { "nickname": "Wang" },
+        "message": [{"type": "text", "data": {"text": "帮我看下 Alpha 进度"}}]
+    }))?;
+    let sig = format!("sha1={}", hmac_sha1_hex(event_secret, &guest_payload));
+    let resp = http
+        .post(&event_url)
+        .header("X-Signature", sig)
+        .body(guest_payload)
+        .send()
+        .await?;
+    assert_eq!(resp.status(), reqwest::StatusCode::NO_CONTENT);
+
+    // Reply must arrive back to guest 200000008 and NEVER leak to owner 100000002.
+    wait_for("guest PM reply delivered", Duration::from_secs(8), || {
+        recorded_calls.lock().unwrap().iter().any(|c| {
+            c.action == "send_private_msg"
+                && c.body["user_id"] == 200000008i64
+                && c.body["message"][0]["data"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Alpha 项目经理收到"))
+        })
+    })
+    .await?;
+
+    // Verify owner never received the guest's PM reply.
+    assert!(!recorded_calls.lock().unwrap().iter().any(|c| {
+        c.action == "send_private_msg"
+            && c.body["user_id"] == 100000002i64
+            && c.body["message"][0]["data"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Alpha 项目经理收到"))
+    }));
+
+    // Verify top chat never received the guest's message and last_active_user was not hijacked.
+    let top_msgs = back.get("/chats/top/messages").await?;
+    assert!(
+        top_msgs["messages"].as_array().unwrap().is_empty(),
+        "top chat must remain untouched by guest messages"
+    );
+    let pm_msgs = back.get(&format!("/chats/{pm_chat_id}/messages")).await?;
+    assert!(pm_msgs["messages"].as_array().unwrap().iter().any(|m| {
+        m["item"]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("[QQ 联系人 小王(200000008)]"))
+    }));
+    let live_status = back.get("/extensions/qq-bridge/status").await?;
+    assert!(live_status["last_active_user"].is_null());
+
+    // Guest sends `/status` -> must only report Alpha PM status, never global active runs!
+    let status_payload = serde_json::to_vec(&json!({
+        "post_type": "message",
+        "message_type": "private",
+        "self_id": 100000001i64,
+        "user_id": 200000008i64,
+        "message_id": 7002,
+        "time": now_secs + 1,
+        "message": [{"type": "text", "data": {"text": "/status"}}]
+    }))?;
+    let status_sig = format!("sha1={}", hmac_sha1_hex(event_secret, &status_payload));
+    http.post(&event_url)
+        .header("X-Signature", status_sig)
+        .body(status_payload)
+        .send()
+        .await?;
+
+    wait_for("guest /status scoped reply", Duration::from_secs(8), || {
+        recorded_calls.lock().unwrap().iter().any(|c| {
+            c.action == "send_private_msg"
+                && c.body["user_id"] == 200000008i64
+                && c.body["message"][0]["data"]["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Alpha") && !t.contains("全部活跃运行"))
+        })
+    })
+    .await?;
+
+    // Unlink guest and confirm binding is gone.
+    let unlinked = back.delete("/extensions/qq-bridge/bindings/200000008").await?;
+    assert_eq!(unlinked["removed"], true);
+    assert!(unlinked["chat_bindings"].as_array().unwrap().is_empty());
+
+    back.stop().await?;
+    Ok(())
+}

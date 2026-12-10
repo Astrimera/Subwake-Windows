@@ -35,15 +35,42 @@ Another language model started to solve this problem and produced a summary of i
 
 pub const TURN_ABORTED_BODY: &str = "\nThe user interrupted the previous turn on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed.\n";
 
+pub const DEFAULT_PERSISTENT_INSTRUCTIONS: &str = "\
+## Persistence & Follow-Through
+
+Be persistent and thorough in fulfilling the user's request. Keep working until you have achieved and verified the concrete outcome the user asked for. Partial progress, initial read-only checks, writing an audit note, or encountering routine obstacles are not reasons to stop.
+
+Before ending your turn, ask yourself what you would do next if the user simply replied \"keep going.\" Take the most promising authorized next steps, verify the results, and continue until the requested goal is genuinely complete or truly requires user input.";
+
 fn lf(s: &str) -> String {
     s.replace("\r\n", "\n")
 }
 
-/// Select and render Codex base instructions for `model_slug`, honoring config
-/// overrides (`base_instructions`, `personality = "none"`, and `update_plan_enabled`).
+/// Select and render Codex base instructions for `model_slug`, prioritizing:
+/// 1. Explicit `.subwake/config.toml` `base_instructions`
+/// 2. Server-delivered `model_messages.instructions_template` / `base_instructions`
+///    cached from `/backend-api/codex/models`
+/// 3. Bundled fallback prompt (`gpt-5.2-codex_prompt.md` or upgraded `prompt.md`).
 pub fn render_base_instructions(model_slug: &str, cfg: &CodexConfig) -> String {
+    render_base_instructions_for_model(model_slug, None, cfg)
+}
+
+pub fn render_base_instructions_for_model(
+    model_slug: &str,
+    model_base_instructions: Option<&str>,
+    cfg: &CodexConfig,
+) -> String {
     let mut text = if let Some(custom) = &cfg.base_instructions {
         lf(custom)
+    } else if let Some(server_template) = model_base_instructions
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut rendered = lf(server_template);
+        if cfg.personality_none {
+            rendered = strip_personality_section(&rendered);
+        }
+        rendered
     } else {
         let slug = model_slug.to_ascii_lowercase();
         let raw = if slug.contains("codex") && (slug.contains("5.2") || slug.contains("5.3")) {
@@ -193,8 +220,22 @@ pub fn render_permissions_instructions(
 
 /// Render exact Codex `<collaboration_mode>...</collaboration_mode>` fragment.
 pub fn render_collaboration_mode(mode: &str) -> String {
+    render_collaboration_mode_with_override(mode, None)
+}
+
+/// Render `<collaboration_mode>...</collaboration_mode>`, preferring server-delivered
+/// `model_messages.collaboration_modes.default` when present for Default mode.
+pub fn render_collaboration_mode_with_override(
+    mode: &str,
+    default_override: Option<&str>,
+) -> String {
     let body = if mode.eq_ignore_ascii_case("plan") {
         lf(RAW_COLLAB_PLAN)
+    } else if let Some(server_default) = default_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lf(server_default)
     } else {
         lf(RAW_COLLAB_DEFAULT)
     };
@@ -230,6 +271,19 @@ mod tests {
 
         let codex_52 = render_base_instructions("gpt-5.2-codex", &CodexConfig::default());
         assert!(codex_52.contains("You are Codex, based on GPT-5."));
+
+        // Upgraded fallback removes legacy on-request hold-off rule & includes autonomy
+        assert!(default_prompt.contains("## Autonomy and persistence"));
+        assert!(!default_prompt.contains("hold off on running tests"));
+
+        // Server-delivered `model_messages.instructions_template` takes precedence over fallback
+        let from_server = render_base_instructions_for_model(
+            "gpt-6.1-sol",
+            Some("You are Codex, an agent based on GPT-6.\n\n# Autonomy and persistence\nPersist."),
+            &CodexConfig::default(),
+        );
+        assert!(from_server.contains("based on GPT-6"));
+        assert!(!from_server.contains("Codex CLI"));
     }
 
     #[test]

@@ -169,9 +169,13 @@ pub fn discover_skills(
     }
 
     // 2. Subwake user skills: `~/.subwake/skills` + `<data_dir>/skills`
+    //    + standard user-level cross-agent `~/.agents/skills` (keeps `~/.codex` isolated).
     push_root(cfg.subwake_home.join("skills"), SkillScope::User);
     if let Some(data_dir) = &cfg.data_dir {
         push_root(data_dir.join("skills"), SkillScope::User);
+    }
+    if let Some(home) = cfg.subwake_home.parent() {
+        push_root(home.join(".agents").join("skills"), SkillScope::User);
     }
 
     // 3. Subwake DB-registered skill roots (chat-selected or globally installed in Subwake)

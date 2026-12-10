@@ -241,21 +241,19 @@ impl Service {
 
     /// Returns true if `chat` should execute using the 100% Codex-compatible native agent runtime.
     pub async fn is_codex_mode(&self, chat: &crate::types::Chat) -> Result<bool> {
+        // Always keep the Global Coordinator (`top`) and isolated background responsibility
+        // runners (`responsibility`) in native Subwake runtime even when the global
+        // architecture is `Codex` or `agent_mode = "codex"` was accidentally persisted on
+        // the chat, so they NEVER lose encrypted credentials, personal memory/dreaming,
+        // `subwake_app`, or cross-project supervision.
+        if chat.kind == "top" || chat.is_responsibility {
+            return Ok(false);
+        }
         match chat.settings.agent_mode.as_deref().map(str::trim) {
             Some(m) if m.eq_ignore_ascii_case("codex") => Ok(true),
             Some(m) if m.eq_ignore_ascii_case("subwake") => Ok(false),
-            _ => {
-                // Keep the Global Coordinator (`top`) and isolated background responsibility
-                // runners (`responsibility`) in native Subwake runtime even when the global
-                // architecture is `Codex`, so they retain cross-project supervision, browser/
-                // desktop automation, encrypted credentials, and scoped memory while project
-                // and worker chats execute in 100% Codex mode.
-                if chat.kind == "top" || chat.is_responsibility {
-                    return Ok(false);
-                }
-                Ok(self.store.agent_architecture().await?.architecture
-                    == crate::store::agent_architecture::AgentArchitecture::Codex)
-            }
+            _ => Ok(self.store.agent_architecture().await?.architecture
+                == crate::store::agent_architecture::AgentArchitecture::Codex),
         }
     }
 }

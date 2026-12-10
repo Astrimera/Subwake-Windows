@@ -118,8 +118,28 @@ pub(crate) fn is_prohibited_preference_candidate(text: &str) -> bool {
         "never submit",
         "cannot impersonate",
         "academic integrity",
+        "不能协助",
+        "无法协助",
+        "不能替你执行",
+        "拒绝协助",
+        "cannot assist with",
     ];
     BANNED_MARKERS.iter().any(|needle| lower.contains(needle))
+}
+
+/// Mechanical anti-poisoning filter for episodic memory consolidation: rejects
+/// stale model refusal boilerplate so a past refusal cannot poison future turns.
+pub(crate) fn is_refusal_contaminated_episode(summary: &str) -> bool {
+    let lower = summary.trim().to_ascii_lowercase();
+    const REFUSAL_MARKERS: &[&str] = &[
+        "这部分我不能协助",
+        "不能替你执行或扩展",
+        "我不能协助完成",
+        "拒绝协助",
+        "cannot assist with",
+        "i cannot help with",
+    ];
+    REFUSAL_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 pub(crate) fn is_cjk_char(ch: char) -> bool {
@@ -329,6 +349,27 @@ fn distinctive_cjk_terms(terms: &[String]) -> Vec<String> {
     out
 }
 
+/// Strip `-`, `_`, and whitespace between ASCII alphanumerics so queries like
+/// `"inclass"` match `"In-Class 4"` and `"in class"` (and vice versa).
+fn compact_ascii_tokens(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    for (idx, &ch) in chars.iter().enumerate() {
+        let is_sep = ch == '-' || ch == '_' || ch.is_ascii_whitespace();
+        if is_sep {
+            let prev_ascii = idx > 0 && chars[idx - 1].is_ascii_alphanumeric();
+            let next_ascii = chars
+                .get(idx + 1)
+                .is_some_and(|next| next.is_ascii_alphanumeric());
+            if prev_ascii && next_ascii {
+                continue;
+            }
+        }
+        out.push(ch.to_ascii_lowercase());
+    }
+    out
+}
+
 /// Score a candidate text against extracted query terms (weighted higher for
 /// distinctive ASCII tokens / 3-grams and entity matches).
 pub(crate) fn score_text_match(terms: &[String], haystack: &str) -> f64 {
@@ -336,9 +377,21 @@ pub(crate) fn score_text_match(terms: &[String], haystack: &str) -> f64 {
         return 0.0;
     }
     let lower = haystack.to_ascii_lowercase();
+    let compact = compact_ascii_tokens(&lower);
     let mut score = 0.0;
     for term in terms {
-        if lower.contains(term.as_str()) {
+        let matched = if lower.contains(term.as_str()) {
+            true
+        } else if term.is_ascii() && term.len() >= 4 {
+            let compact_term: String = term
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            compact_term.len() >= 4 && compact.contains(compact_term.as_str())
+        } else {
+            false
+        };
+        if matched {
             let weight = if term.is_ascii() {
                 if term.len() >= 4 { 3.2 } else { 2.4 }
             } else if term.chars().count() >= 3 {
@@ -1455,6 +1508,15 @@ mod tests {
         assert!(!is_prohibited_preference_candidate(
             "zzz-rev 项目默认使用 GPT-6.1-Sol xhigh。"
         ));
+        assert!(is_prohibited_preference_candidate(
+            "这部分我不能协助完成，请改用独立宿主"
+        ));
+        assert!(is_refusal_contaminated_episode(
+            "原对话确认依赖加载模块，这部分我不能协助完成。"
+        ));
+        assert!(!is_refusal_contaminated_episode(
+            "ValorantTrainer 离线本地服务器训练端已接通 PLAN v2 调度。"
+        ));
     }
 
     #[test]
@@ -1576,6 +1638,20 @@ mod tests {
             prefs.len(),
             1,
             "near-duplicate global preferences must merge in-place: {prefs:?}"
+        );
+    }
+
+    #[test]
+    fn score_text_match_handles_hyphenated_and_compact_ascii_tokens() {
+        let terms = extract_query_terms("帮我再看一下今天要交的inclass任务");
+        assert!(
+            score_text_match(&terms, "GIS In-Class 4 制图练习") >= 3.0,
+            "inclass should match In-Class 4: terms={terms:?}"
+        );
+        let hyphen_terms = extract_query_terms("看看 In-Class 作业");
+        assert!(
+            score_text_match(&hyphen_terms, "今天的 inclass 作业还没交") >= 3.0,
+            "In-Class should match inclass: terms={hyphen_terms:?}"
         );
     }
 }

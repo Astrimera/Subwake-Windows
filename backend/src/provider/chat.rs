@@ -96,6 +96,8 @@ impl ChatEvents {
             usage: self.usage,
             streamed: false,
             response_id: None,
+            end_turn: None,
+            last_phase: None,
         })
     }
 }
@@ -139,6 +141,8 @@ pub fn json_result(response: &Value, model: &str) -> Result<Reply> {
         usage: response["usage"].clone(),
         streamed: false,
         response_id: None,
+        end_turn: None,
+        last_phase: None,
     })
 }
 

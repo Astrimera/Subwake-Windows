@@ -85,6 +85,7 @@ async fn disconnected_native_runtime_leaves_file_delivery_pending() {
             ),
             display_name: Some("frozen-file.bin".into()),
             source_seq: None,
+            target_chat_id: None,
         }],
     )
     .await

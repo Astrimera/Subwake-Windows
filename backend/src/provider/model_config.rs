@@ -75,9 +75,27 @@ pub struct ModelSpec {
     /// Optional per-model tool output truncation ceiling in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncation_bytes: Option<usize>,
+    /// Optional per-model tool output truncation ceiling in tokens (from `/models` `truncation_policy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truncation_tokens: Option<usize>,
     /// Optional per-model auto-compaction trigger token threshold override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_compact_tokens: Option<usize>,
+    /// Optional server-delivered default reasoning effort (`low` | `medium` | `high` | ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_level: Option<String>,
+    /// Optional server capability flag for Responses API client `tool_search`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_search_tool: Option<bool>,
+    /// Optional server-delivered model base instructions (`model_messages.instructions_template` or `base_instructions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_instructions: Option<String>,
+    /// Optional server-delivered persistent-mode instructions (`model_messages.persistent_instructions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_instructions: Option<String>,
+    /// Optional server-delivered default collaboration mode text (`model_messages.collaboration_modes.default`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collaboration_mode_default: Option<String>,
 }
 
 pub fn normalize_chatgpt_service_tier(raw: Option<&str>, model: &ModelSpec) -> Option<String> {
@@ -223,6 +241,20 @@ impl ModelSpec {
         }
         if let Some(env) = &self.api_key_env {
             secret::validate_env(env)?;
+        }
+        if let Some(level) = &self.default_reasoning_level {
+            nonempty(level, 32, "default reasoning level")?;
+        }
+        for (label, text) in [
+            ("model base instructions", &self.base_instructions),
+            ("model persistent instructions", &self.persistent_instructions),
+            ("model collaboration mode default", &self.collaboration_mode_default),
+        ] {
+            if let Some(val) = text
+                && val.len() > 256 * 1024
+            {
+                return Err(Fault::invalid(format!("{label} is too long")));
+            }
         }
         Ok(())
     }

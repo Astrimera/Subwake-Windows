@@ -125,33 +125,24 @@ impl Service {
             completed_budget,
             active_budget,
         );
-        let first_active_seq = messages
-            .iter()
-            .find(|m| m.run_id.as_deref() == Some(active_run.id.as_str()))
-            .map(|m| m.seq);
         let splice_seq = latest_user.map(|(seq, _)| seq);
         Ok(assemble_personal_history(
             cleaned,
             &turn_context_block,
             splice_seq,
-            first_active_seq,
         ))
     }
 }
 
-/// Splice Layer 3 advisory recall (before `latest_user`) and the high-authority
-/// `role: "developer"` communication/delegation style anchor (at the exact boundary
-/// before `active_run`'s first item, or at the tail on step 1 of a wakeup run so
-/// step 1 and step 2+ share an identical byte-for-byte KV-cache prefix).
+/// Splice Layer 3 advisory recall cleanly right before `latest_user` so every
+/// tool step in the active turn shares an identical byte-for-byte KV-cache prefix.
 fn assemble_personal_history(
     cleaned: Vec<(i64, Item)>,
     turn_context_block: &str,
     splice_seq: Option<i64>,
-    first_active_seq: Option<i64>,
 ) -> Vec<Item> {
-    let mut history = Vec::with_capacity(cleaned.len() + 2);
+    let mut history = Vec::with_capacity(cleaned.len() + 1);
     let mut recall_spliced = false;
-    let mut style_spliced = false;
 
     for (seq, item) in cleaned {
         if !recall_spliced
@@ -166,12 +157,6 @@ fn assemble_personal_history(
             });
             recall_spliced = true;
         }
-        if !style_spliced && first_active_seq == Some(seq) {
-            history.push(Item::Notice {
-                text: crate::agents::TURN_STYLE_DEVELOPER_ANCHOR.to_owned(),
-            });
-            style_spliced = true;
-        }
         history.push(item);
     }
 
@@ -184,11 +169,6 @@ fn assemble_personal_history(
                 ),
             },
         );
-    }
-    if !style_spliced {
-        history.push(Item::Notice {
-            text: crate::agents::TURN_STYLE_DEVELOPER_ANCHOR.to_owned(),
-        });
     }
 
     history
@@ -658,19 +638,19 @@ mod tests {
     }
 
     #[test]
-    fn developer_style_anchor_stays_prefix_stable_across_steps_and_wakeups() {
+    fn personal_history_assembly_stays_prefix_stable_without_style_anchor_bloat() {
         let base_prior = vec![
             (
                 1,
                 Item::User {
-                    text: "旧需求".into(),
+                    text: "帮我看看项目状态".into(),
                     files: vec![],
                 },
             ),
             (
                 2,
                 Item::Assistant {
-                    text: "旧防御回复，未修改 .local，游戏内尚未验收。".into(),
+                    text: "我先查一下。".into(),
                     calls: vec![],
                     provider_items: vec![],
                 },
@@ -683,15 +663,11 @@ mod tests {
             ),
         ];
 
-        // Step 1 of wakeup run (active_run hasn't written a message yet): anchor sits right at the tail
-        let step1 = assemble_personal_history(base_prior.clone(), "", Some(1), None);
-        assert!(matches!(
-            step1.last(),
-            Some(Item::Notice { text }) if text.contains("[communication_style]")
-        ));
+        let recall = "project A summary";
+        let step1 = assemble_personal_history(base_prior.clone(), recall, Some(1));
+        assert!(matches!(&step1[0], Item::Notice { text } if text.contains(recall)));
+        assert!(!step1.iter().any(|it| matches!(it, Item::Notice { text } if text.contains("[communication_style]"))));
 
-        // Step 2 of same wakeup run (active_run wrote seq 4 assistant + seq 5 tool):
-        // anchor stays at the exact same index right before seq 4 -> 100% prefix match!
         let mut step2_cleaned = base_prior;
         step2_cleaned.push((
             4,
@@ -705,7 +681,7 @@ mod tests {
                 provider_items: vec![],
             },
         ));
-        let step2 = assemble_personal_history(step2_cleaned, "", Some(1), Some(4));
+        let step2 = assemble_personal_history(step2_cleaned, recall, Some(1));
         assert_eq!(step2.len(), step1.len() + 1);
         for idx in 0..step1.len() {
             assert_eq!(

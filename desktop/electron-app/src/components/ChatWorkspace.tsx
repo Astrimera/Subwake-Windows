@@ -73,6 +73,7 @@ import type {
   V1UncertainCall,
 } from "../types/protocol";
 import { ApprovalCard } from "./ApprovalCard";
+import { ChatQqBridgePopover } from "./ChatQqBridgePopover";
 import { Composer } from "./Composer";
 import {
   SubwakeMarkLarge,
@@ -139,6 +140,8 @@ export interface ChatWorkspaceProps {
   onOpenSummary: (session: SessionSummary) => void;
   onOpenModels: () => void;
   onOpenCliWorkers?: () => void;
+  onOpenQqBridgeSettings?: () => void;
+  qqBridgeRefreshNonce?: number;
   cliWorkers?: V1AcpWorker[];
   liveCliTurns?: Record<string, V1CliStatusSnapshot>;
   onStartCliChat?: (opts: StartCliChatOptions) => Promise<void> | void;
@@ -453,6 +456,8 @@ export function ChatWorkspace({
   hierarchyNav,
   onOpenChat,
   onOpenImportChats,
+  onOpenQqBridgeSettings,
+  qqBridgeRefreshNonce = 0,
   workConversation,
   headerActions,
   onSendMessage,
@@ -1955,6 +1960,25 @@ export function ChatWorkspace({
         <div className="cy-chat-header-actions cy-chat-header-actions-codex">
           {workConversation?.actions}
           {headerActions}
+          {!isDraftingNew &&
+          session &&
+          session.id !== "top" &&
+          session.scope !== "global" &&
+          hierarchyNav?.role !== "worker" ? (
+            <ChatQqBridgePopover
+              chatId={session.id}
+              chatTitle={
+                hierarchyNav?.projectLabel &&
+                session.title &&
+                session.title !== hierarchyNav.projectLabel
+                  ? `${hierarchyNav.projectLabel} · ${session.title}`
+                  : session.title || hierarchyNav?.projectLabel || t("chat.projectChat")
+              }
+              refreshNonce={qqBridgeRefreshNonce}
+              onOpenQqSettings={onOpenQqBridgeSettings}
+              onToast={onToast}
+            />
+          ) : null}
           {!isDraftingNew && session ? (
             <>
               <div className="cy-chat-more-wrap" ref={headerMoreRef}>
@@ -2646,6 +2670,12 @@ export function ChatWorkspace({
           <Composer
             mode="coordinator"
             variant="dot"
+            isTopCoordinator={
+              !isDraftingNew &&
+              (session?.id === "top" ||
+                selectedSessionId === "top" ||
+                session?.scope === "global")
+            }
             draftKey={draftKey}
             sending={sending}
             connections={connections}

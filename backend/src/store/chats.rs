@@ -151,8 +151,13 @@ impl Store {
             nonempty(&title, 256, "chat title")?;
             chat.title = title;
         }
-        if let Some(settings) = change.settings {
+        if let Some(mut settings) = change.settings {
             super::requests::validate_chat_settings(&mut tx, &settings).await?;
+            if (chat.kind == "top" || chat.is_responsibility) && settings.agent_mode.is_some() {
+                // Coordinator and responsibility runners use their own independent Personal Memory /
+                // Dreaming architecture and never use workspace `agent_mode` overrides.
+                settings.agent_mode = None;
+            }
             chat.settings = settings;
         }
         if change.archived == Some(true) && chat.kind == "top" {

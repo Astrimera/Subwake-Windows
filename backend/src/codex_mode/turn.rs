@@ -80,6 +80,7 @@ struct PreparedTurnContext {
     model_context_window: usize,
     selected: RegistryReply,
     binding: String,
+    qq_bridge_enabled: bool,
 }
 
 impl PreparedTurnContext {
@@ -102,7 +103,8 @@ impl Service {
         let run_id = claimed.id;
         let mut doom_loop = crate::engine::context::world_state::DoomLoopGuard::default();
         let mut stop_hook_blocks = 0usize;
-        let mut cached_prep: Option<((i64, String, i64), PreparedTurnContext)> = None;
+        let mut consecutive_continuations = 0usize;
+        let mut cached_prep: Option<((String, String, i64), PreparedTurnContext)> = None;
 
         loop {
             let run = self.store.run(&run_id).await?;
@@ -114,7 +116,11 @@ impl Service {
             }
             let chat = self.store.chat(&run.chat_id).await?;
             let rev = self.store.codex_context_revision().await?;
-            let cache_key = (chat.updated_at, run.model_id.clone(), rev);
+            let chat_cfg_digest = crate::types::digest(
+                &serde_json::to_vec(&(&chat.settings, &chat.project_id, &chat.mode))
+                    .unwrap_or_default(),
+            );
+            let cache_key = (chat_cfg_digest, run.model_id.clone(), rev);
             let need_prepare = cached_prep
                 .as_ref()
                 .is_none_or(|(k, p)| *k != cache_key || p.mcp_policy.is_cancelled());
@@ -221,21 +227,23 @@ impl Service {
 
             // Sync persisted messages (including any drained steered inputs & tool outputs) once before sampling
             {
-                let persisted = self.store.messages(&chat.id, None, 400).await?;
+                let persisted = self.store.messages(&chat.id, None, 1000).await?;
                 let items_slice: Vec<Item> = persisted.iter().map(|m| m.item.clone()).collect();
                 let files = self
                     .store
                     .context_files(&chat.id, &items_slice, prep.selected.model.spec.image_input)
                     .await?;
                 let mut sess = session_arc.lock().await;
+                let mut live_ws = prep.world_state.clone();
+                live_ws.tools_fragment = sess.mcp.render_tools_world_state_fragment();
                 if sess.binding.as_deref() != Some(&prep.binding) {
-                    sess.context = CodexContextState::new(chat.id.clone(), prep.world_state.model_base_instructions.clone());
+                    sess.context = CodexContextState::new(chat.id.clone(), live_ws.model_base_instructions.clone());
                     sess.binding = Some(prep.binding.clone());
                     sess.pending_usage = None;
                 }
                 let is_fresh = sess.context.baseline.is_none();
                 if is_fresh {
-                    sess.context.record_world_state(prep.world_state.clone());
+                    sess.context.record_world_state(live_ws.clone());
                 }
                 sess.context.sync_from_store_messages(
                     &persisted,
@@ -247,7 +255,7 @@ impl Service {
                     sess.context.record_server_usage(&usage);
                 }
                 if !is_fresh {
-                    sess.context.record_world_state(prep.world_state.clone());
+                    sess.context.record_world_state(live_ws);
                 }
                 // Inject explicit `$skill` mentions from the latest unseen user message!
                 if let Some(last_user) = persisted.iter().rev().find(|m| matches!(m.item, Item::User { .. }))
@@ -273,7 +281,7 @@ impl Service {
                 tokio::select! {
                     biased;
                     _ = notified => true,
-                    res = self.codex_sample_step(&current_run, &chat, prep, &session_arc) => {
+                    res = self.codex_sample_step(&current_run, &chat, prep, &session_arc, &mut consecutive_continuations) => {
                         res?;
                         false
                     }
@@ -408,19 +416,53 @@ impl Service {
             .collect();
         let shell = detect_default_shell();
         let network_enabled = sandbox == CodexSandboxMode::DangerFullAccess;
-        // Inject Subwake's anti-defensiveness & concise-delegation discipline into
-        // Codex's `role: "developer"` instructions (cache-stable across the session).
-        let anti_defensive = crate::agents::ANTI_DEFENSIVE_DIRECT.trim();
-        cfg.developer_instructions = Some(match cfg.developer_instructions.take() {
-            Some(existing) if !existing.trim().is_empty() => {
-                if existing.contains("<communication_and_delegation_discipline") {
-                    existing
-                } else {
-                    format!("{}\n\n{anti_defensive}", existing.trim())
-                }
+        // Keep Codex mode 100% pure and faithful to upstream `codex-rs`:
+        // rely on the model's native server `instructions_template` + standard Codex
+        // permissions / collaboration / skills / <tools> without injecting custom
+        // Subwake style patches. Only append explicit non-default `task_precision`
+        // (and official `persistent_instructions` on Proactive / Obsessive tiers).
+        let mut subwake_dev_parts: Vec<String> = Vec::new();
+        if let Ok(global_intensity) = self.store.intensity_settings().await {
+            let effective = global_intensity.resolve(None, None, &chat.settings);
+            if effective.precision != crate::intensity::TaskPrecision::Standard {
+                let precision_text = global_intensity.precision_prompt(effective.precision);
+                subwake_dev_parts.push(format!(
+                    "<task_precision tier=\"{}\" level=\"{}/7\">\n{}\n</task_precision>",
+                    effective.precision.as_str(),
+                    effective.precision.level(),
+                    precision_text,
+                ));
             }
-            _ => anti_defensive.to_owned(),
-        });
+            if matches!(
+                effective.precision,
+                crate::intensity::TaskPrecision::Proactive
+                    | crate::intensity::TaskPrecision::Obsessive
+            ) {
+                let persistent = selected
+                    .model
+                    .spec
+                    .persistent_instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(super::prompts::DEFAULT_PERSISTENT_INSTRUCTIONS);
+                subwake_dev_parts.push(persistent.to_owned());
+            }
+        }
+        let qq_hint = crate::qq_bridge::prompt_hint_for_chat(&self.store, &chat.id).await;
+        let qq_bridge_enabled = !qq_hint.is_empty();
+        if qq_bridge_enabled {
+            subwake_dev_parts.push(qq_hint.trim().to_owned());
+        }
+        if !subwake_dev_parts.is_empty() {
+            let subwake_dev_block = subwake_dev_parts.join("\n\n");
+            cfg.developer_instructions = Some(match cfg.developer_instructions.take() {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{}\n\n{subwake_dev_block}", existing.trim())
+                }
+                _ => subwake_dev_block,
+            });
+        }
 
         let world_state = WorldStateSnapshot::build(
             &selected.model.spec.model,
@@ -435,10 +477,17 @@ impl Service {
             skills_catalog,
             &agents_md,
             &[],
+        )
+        .with_model_overrides(
+            &cfg,
+            selected.model.spec.base_instructions.as_deref(),
+            selected.model.spec.collaboration_mode_default.as_deref(),
         );
 
         let truncation = if let Some(limit) = cfg.tool_output_token_limit {
             TruncationPolicy::Tokens(limit)
+        } else if let Some(tokens) = selected.model.spec.truncation_tokens {
+            TruncationPolicy::Tokens(tokens)
         } else if selected.model.spec.wire == Wire::Responses {
             match selected.model.spec.truncation_bytes {
                 Some(bytes) if (bytes as usize) > TruncationPolicy::default().byte_budget() => {
@@ -466,6 +515,7 @@ impl Service {
             model_context_window,
             selected,
             binding,
+            qq_bridge_enabled,
         })
     }
 
@@ -475,8 +525,15 @@ impl Service {
         chat: &Chat,
         prep: &PreparedTurnContext,
         session_arc: &Arc<AsyncMutex<CodexSession>>,
+        consecutive_continuations: &mut usize,
     ) -> Result<()> {
         let is_responses = prep.selected.model.spec.wire == Wire::Responses;
+        let supports_search_tool = prep
+            .selected
+            .model
+            .spec
+            .supports_search_tool
+            .unwrap_or(is_responses);
         let can_spawn_subagents = chat.kind == "project" || chat.parent_id.is_none();
 
         let (wire_input, wire_tools) = {
@@ -489,18 +546,23 @@ impl Service {
                 &sess.mcp,
                 is_responses,
                 prep.selected.model.spec.image_input,
-                is_responses,
+                supports_search_tool,
                 &prep.sandbox,
                 &prep.collaboration_mode,
                 chat.settings.web_search_enabled,
                 can_spawn_subagents,
+                prep.qq_bridge_enabled,
             );
             (input, tools)
         };
 
+        let effective_effort = run
+            .effort
+            .as_deref()
+            .or(prep.selected.model.spec.default_reasoning_level.as_deref());
         let request = build_codex_request_json(
             &prep.selected,
-            run.effort.as_deref(),
+            effective_effort,
             chat.settings.service_tier.as_deref(),
             Some(chat.id.as_str()),
             wire_input,
@@ -539,6 +601,23 @@ impl Service {
         .await?;
 
         // Replay only the redacted, committed history on the next iteration.
+        let needs_follow_up = if reply.requests_continuation() && *consecutive_continuations < 6 {
+            *consecutive_continuations += 1;
+            tracing::debug!(
+                run = %run.id,
+                step,
+                end_turn = ?reply.end_turn,
+                phase = ?reply.last_phase,
+                consecutive = *consecutive_continuations,
+                "Continuing Codex turn after non-terminal commentary / end_turn=false response"
+            );
+            true
+        } else {
+            if !reply.calls.is_empty() {
+                *consecutive_continuations = 0;
+            }
+            false
+        };
         let usage = reply.usage;
         let assistant_item = Item::Assistant {
             text: reply.text,
@@ -546,7 +625,13 @@ impl Service {
             provider_items: reply.provider_items,
         };
         self.store
-            .record_reply(run, &assistant_item, &reply.calls, usage.clone())
+            .record_reply_with_continuation(
+                run,
+                &assistant_item,
+                &reply.calls,
+                usage.clone(),
+                needs_follow_up,
+            )
             .await?;
         session_arc.lock().await.pending_usage = Some(usage);
         Ok(())
@@ -713,6 +798,16 @@ impl Service {
                     .filter_map(|(name,_)| prep.cfg.mcp_binding(name)).collect();
                 ToolAccess::Mcp(json!({"server_id": selected.map(server_id), "server_ids": servers, "bindings":bindings}))
             }
+            "qq_bridge" => {
+                if !prep.qq_bridge_enabled {
+                    return Ok(GateOutcome::Immediate(CodexToolOutcome::wire_text(
+                        call,
+                        "qq_bridge is not enabled for this conversation".into(),
+                        false,
+                    )));
+                }
+                crate::qq_bridge::access(&args)
+            }
             "exec_command" | "write_stdin" | "view_image" | "subwake_browser" | "present_files" | "apply_patch"
             | "update_plan" | "request_user_input" | "spawn_agent" | "send_input"
             | "resume_agent" | "wait_agent" | "close_agent" => {
@@ -764,7 +859,11 @@ impl Service {
         let sandbox = if matches!(name, "exec_command" | "write_stdin" | "apply_patch" | "view_image") {
             let (policy, scope) = self.store.execution_policy(run).await?;
             let live = self.store.chat(&run.chat_id).await?;
-            if !scope.allows_tier(crate::agents::Tier::of(&live), name) || !scope.allows(name, None, None) {
+            // In Codex mode, hands-on workspace chats (`Tier::Manager` / `Quick` / `Worker`)
+            // are direct coding threads just like upstream `codex-rs`; only enforce explicit
+            // role allow/deny scopes and sandbox/shell policies here rather than blocking
+            // `exec_command`/`apply_patch` via `Tier::Manager`.
+            if !scope.allows(name, None, None) {
                 return Err(Fault::invalid("tool is outside the current role's permissions"));
             }
             if matches!(name, "exec_command" | "write_stdin") && (policy.shell == crate::types::Decision::Deny || (scope.read_only && !scope.review_shell)) {
@@ -939,6 +1038,26 @@ impl Service {
                 .await
                 .map_err(Fault::internal)??;
                 let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                let raw_json = serde_json::to_string(&res)
+                    .unwrap_or_else(|_| "{\"ok\":true}".to_owned());
+                let (compact_text, _) = formatted_truncate_text(&raw_json, prep.truncation);
+                let wire_item = json!({
+                    "type": "function_call_output",
+                    "call_id": call.call.id,
+                    "output": compact_text,
+                });
+                let mut store_val = res;
+                if let Some(obj) = store_val.as_object_mut() {
+                    obj.insert("__codex_wire_item".into(), wire_item);
+                }
+                Ok(CodexToolOutcome {
+                    store_value: store_val,
+                    ok,
+                })
+            }
+            "qq_bridge" => {
+                let res = crate::qq_bridge::execute(self, run, args).await?;
+                let ok = res.get("ok").and_then(Value::as_bool).unwrap_or(true);
                 let raw_json = serde_json::to_string(&res)
                     .unwrap_or_else(|_| "{\"ok\":true}".to_owned());
                 let (compact_text, _) = formatted_truncate_text(&raw_json, prep.truncation);
@@ -1155,6 +1274,7 @@ impl Service {
                     &prep.collaboration_mode,
                     chat.settings.web_search_enabled,
                     chat.kind == "project" || chat.parent_id.is_none(),
+                    prep.qq_bridge_enabled,
                 );
                 (inp, tools)
             };

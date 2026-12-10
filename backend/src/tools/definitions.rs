@@ -165,19 +165,20 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         ),
         def(
             "follow_up_chat",
-            "PREFERRED for Coordinator project work: continue or start a persistent hands-on coding conversation (such as a Codex chat) just like a human replying in the same thread. Pass chat_id to follow up in an existing conversation, or project_id to automatically reuse that project's ongoing assistant chat (creating one on first use). Never opens a new chat unless new_chat=true. Automatically delivers all human-visible assistant replies from that turn back to you when done, without requiring review_task.",
+            "PREFERRED for Coordinator project work: route a user request straight to a persistent hands-on project coding conversation (Codex chat). Pass chat_id or project_id (creates one on first use; set new_chat=true when the user asks to open a fresh conversation or start an independent workstream). On a direct user turn, Subwake automatically forwards the user's original message verbatim so nothing is rewritten, filtered, or narrowed; omit `text` when simply routing the user's request, and pass `text` when following up autonomously after a worker report.",
             json!({
                 "chat_id": optional_string,
                 "project_id": optional_string,
-                "text": {"type": "string", "description": "Short, natural human-style message stating what you want done next (usually 1-4 plain sentences). Focus on the real goal and give the assistant room to inspect, design, and solve it freely—never paste walls of negative rules, boilerplate disclaimers, or micromanaged step lists."},
+                "text": {"type": ["string", "null"], "description": "Optional brief note (1-3 plain sentences). Omit on direct user turns to forward the user's exact request verbatim; required when following up autonomously after a worker report."},
+                "forward_user_message": {"type": "boolean", "description": "Default true: automatically forwards the user's verbatim message from this turn to the project chat (and on new_chat=true uses the verbatim message without coordinator rewrites). Set false only when splitting a multi-project request so this chat receives only `text`."},
                 "title": optional_string,
-                "new_chat": {"type": "boolean", "description": "Default false (reuse existing project chat). Set true ONLY to start a separate parallel conversation for an unrelated workstream."},
+                "new_chat": {"type": "boolean", "description": "Default false (reuse existing project chat). Set true when the user asks for a fresh conversation or an unrelated parallel workstream—opens a clean chat with zero old-chat carryover."},
                 "model_id": optional_string,
                 "effort": optional_string,
                 "cli": {"type": ["string", "null"], "description": "Optional external coding CLI (e.g. 'claude', 'codex', 'gemini', 'antigravity'/'agy', 'opencode', 'aider', etc.) to run this project conversation."},
                 "acp_worker_id": optional_string
             }),
-            &["text"],
+            &[],
         ),
         def(
             "delegate_task",

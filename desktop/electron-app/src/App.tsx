@@ -725,6 +725,11 @@ export function App() {
   // Refresh nonces driven by SSE events
   const [summaryRefreshNonce, setSummaryRefreshNonce] = useState<number>(0);
   const [extensionsRefreshNonce, setExtensionsRefreshNonce] = useState<number>(0);
+  const [qqBridgeRefreshNonce, setQqBridgeRefreshNonce] = useState<number>(0);
+  const [focusPluginRequest, setFocusPluginRequest] = useState<{
+    id: string;
+    nonce: number;
+  } | null>(null);
   const [rolesRefreshNonce, setRolesRefreshNonce] = useState<number>(0);
   const [v1OAuthEvent, setV1OAuthEvent] = useState<{
     serverId: string;
@@ -2255,6 +2260,11 @@ export function App() {
               .then((c) => setV1CapabilitiesByModel((prev) => ({ ...prev, [modelId]: c })))
               .catch(() => {});
           }
+          break;
+        }
+
+        case "qq_bridge.changed": {
+          setQqBridgeRefreshNonce((n) => n + 1);
           break;
         }
 
@@ -4323,6 +4333,11 @@ export function App() {
                     setModelsOpen(true);
                   }}
                   onOpenCliWorkers={handleOpenCliSettings}
+                  onOpenQqBridgeSettings={() => {
+                    setFocusPluginRequest({ id: "qq-bridge", nonce: Date.now() });
+                    setActivePage("plugins");
+                  }}
+                  qqBridgeRefreshNonce={qqBridgeRefreshNonce}
                   cliWorkers={v1CliWorkers}
                   liveCliTurns={liveCliTurns}
                   onStartCliChat={handleStartCliChat}
@@ -4540,6 +4555,11 @@ export function App() {
                       setModelsOpen(true);
                     }}
                     onOpenCliWorkers={handleOpenCliSettings}
+                  onOpenQqBridgeSettings={() => {
+                    setFocusPluginRequest({ id: "qq-bridge", nonce: Date.now() });
+                    setActivePage("plugins");
+                  }}
+                  qqBridgeRefreshNonce={qqBridgeRefreshNonce}
                     cliWorkers={v1CliWorkers}
                     liveCliTurns={liveCliTurns}
                     onStartCliChat={handleStartCliChat}
@@ -4626,6 +4646,7 @@ export function App() {
                     projects={projects}
                     activeWorkspace={effectiveWorkspacePath}
                     v1RefreshNonce={extensionsRefreshNonce}
+                    focusPluginRequest={focusPluginRequest}
                     onNotify={handlePageNotify}
                   />
                 </ErrorBoundary>

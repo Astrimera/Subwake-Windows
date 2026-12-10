@@ -27,7 +27,10 @@ pub(super) async fn normalize(
         return Ok(None);
     }
     let sender = string_id(&record["senderUin"]);
-    if sender.is_empty() || sender == self_uin || !cfg.allowed_users.contains(&sender) {
+    if sender.is_empty()
+        || sender == self_uin
+        || !config::is_authorized_qq_user(store, cfg, &sender).await?
+    {
         return Ok(None);
     }
     let msg_id = string_id(&record["msgId"]);
@@ -155,5 +158,42 @@ mod tests {
             .unwrap();
         assert_eq!(reply["message"][0]["data"]["id"], "1234567890123456777");
         assert_eq!(reply["message"][1]["data"]["text"], "批准");
+
+        // Bound project-chat guest QQ (outside top allowed_users) must also pass native normalize,
+        // while an unbound stranger stays rejected.
+        let pm_chat = store
+            .create_chat(crate::store::NewChat {
+                title: Some("Native PM".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        config::upsert_chat_binding(
+            &store,
+            config::ChatBindingUpsert {
+                qq_user: "3640403372".into(),
+                chat_id: pm_chat.id.clone(),
+                label: Some("zxq".into()),
+                forward_approvals: None,
+                sync_all_replies: None,
+            },
+        )
+        .await
+        .unwrap();
+        let guest_record = json!({
+            "chatType": 1,
+            "senderUin": "3640403372",
+            "msgId": "9988776655",
+            "peerUid": "u_guest_peer",
+            "elements": [{"textElement": {"content": "你好项目经理"}}]
+        });
+        let guest_event = normalize(&store, &config, "123456789", &guest_record)
+            .await
+            .unwrap()
+            .expect("bound project-chat QQ must be accepted by native SDK normalize");
+        assert_eq!(guest_event["user_id"], "3640403372");
+        assert_eq!(guest_event["message"][0]["data"]["text"], "你好项目经理");
+        assert!(config::is_authorized_qq_user(&store, &config, "3640403372").await.unwrap());
+        assert!(!config::is_authorized_qq_user(&store, &config, "111112222").await.unwrap());
     }
 }

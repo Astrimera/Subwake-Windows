@@ -8,7 +8,7 @@ pub(crate) mod napcat;
 pub(crate) mod onebot;
 pub(crate) mod runtime;
 
-pub(crate) use config::{ImportRequest, QqBridgeConfigPatch};
+pub(crate) use config::{ChatBindingUpsert, ImportRequest, QqBridgeConfigPatch};
 pub(crate) use runtime::{ControlRequest, QqBridge};
 
 use crate::error::{Fault, Result};
@@ -23,19 +23,30 @@ pub(crate) const TOOL: &str = "qq_bridge";
 pub(crate) fn installed() -> Value {
     json!({
         "id": ID,
-        "name": "QQ 总控桥接",
+        "name": "QQ 桥接",
         "format": "builtin",
         "enabled_by_default": "coordinator",
-        "description": "通过独立原生 QQ 接口把私聊连接到 Subwake 顶层总控。支持双向收发文字、图片和文件，保留旧 OneBot 配置兼容入口。",
+        "description": "通过独立原生 QQ 接口把私聊连接到 Subwake 总控，并支持将指定 QQ 号直接链接到单个项目经理对话。支持双向收发文字、图片和文件，保留旧 OneBot 配置兼容入口。",
         "skills": [],
         "mcp_servers": []
+    })
+}
+
+pub(crate) fn codex_wire_spec() -> Value {
+    let def = definition();
+    json!({
+        "type": "function",
+        "name": def.name,
+        "description": def.description,
+        "strict": false,
+        "parameters": def.parameters,
     })
 }
 
 pub(crate) fn definition() -> Definition {
     Definition {
         name: TOOL.into(),
-        description: "Interact with Subwake's built-in QQ Coordinator Bridge. Normal replies in the Global Coordinator chat are mirrored to QQ automatically when the bridge is active. Use this tool to inspect QQ bridge status or proactively push messages, images, or files to whitelisted QQ users. Allowed files must live under the bridge outbox directory, a registered Subwake project root, or configured send_roots.".into(),
+        description: "Interact with Subwake's built-in QQ Bridge. Normal replies in a QQ-bridged chat are mirrored back to its authorized QQ user(s) automatically when the bridge is active. Use this tool to inspect bridge status or proactively push messages, images, or files to an authorized QQ user for the current chat. In a project chat bound to specific QQ user(s), sending is strictly restricted to that chat's bound QQ user(s) and that project's workspace root or the bridge outbox.".into(),
         parameters: json!({
             "type": "object",
             "additionalProperties": false,
@@ -46,7 +57,7 @@ pub(crate) fn definition() -> Definition {
                 },
                 "user_id": {
                     "type": "string",
-                    "description": "Optional whitelisted QQ user ID. Omit to send to the last active whitelisted QQ user."
+                    "description": "Optional authorized QQ user ID for this chat. Omit to send to the active QQ user for this chat."
                 },
                 "text": {
                     "type": "string",
@@ -79,25 +90,51 @@ pub(crate) fn access(args: &Value) -> ToolAccess {
 
 pub(crate) async fn execute(
     service: &crate::engine::Service,
-    _run: &Run,
+    run: &Run,
     args: Value,
 ) -> Result<Value> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
         .ok_or_else(|| Fault::invalid("missing qq_bridge action"))?;
+    let chat_id = run.chat_id.as_str();
     match action {
         "status" => {
             let cfg = config::load_config(&service.store).await?;
             let status = service.qq_bridge.status(&service.store).await?;
-            Ok(json!({
-                "ok": true,
-                "enabled": cfg.enabled,
-                "running": status["running"],
-                "allowed_users": cfg.allowed_users,
-                "outbox_dir": status["outbox_dir"],
-                "probe": status["probe"]
-            }))
+            if chat_id == "top" {
+                Ok(json!({
+                    "ok": true,
+                    "enabled": cfg.enabled,
+                    "running": status["running"],
+                    "allowed_users": cfg.allowed_users,
+                    "chat_bindings": status["chat_bindings"],
+                    "outbox_dir": status["outbox_dir"],
+                    "probe": status["probe"]
+                }))
+            } else {
+                let bindings = config::list_bindings_for_chat(&service.store, chat_id).await?;
+                let bound_users: Vec<Value> = bindings
+                    .iter()
+                    .map(|b| {
+                        json!({
+                            "qq_user": b.qq_user,
+                            "label": b.label,
+                            "sync_all_replies": b.sync_all_replies,
+                            "forward_approvals": b.forward_approvals,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "enabled": cfg.enabled,
+                    "running": status["running"],
+                    "chat_id": chat_id,
+                    "bound_users": bound_users,
+                    "outbox_dir": status["outbox_dir"],
+                    "probe": status["probe"]
+                }))
+            }
         }
         "send_message" => {
             let text = args
@@ -107,7 +144,7 @@ pub(crate) async fn execute(
             let user_id = args.get("user_id").and_then(Value::as_str);
             service
                 .qq_bridge
-                .proactive_send_text(&service.store, user_id, text)
+                .proactive_send_text_for_chat(&service.store, chat_id, Some(&run.id), user_id, text)
                 .await
         }
         "send_image" => {
@@ -119,7 +156,15 @@ pub(crate) async fn execute(
             let caption = args.get("caption").and_then(Value::as_str);
             service
                 .qq_bridge
-                .proactive_send_media(&service.store, "image", user_id, path, caption)
+                .proactive_send_media_for_chat(
+                    &service.store,
+                    chat_id,
+                    Some(&run.id),
+                    "image",
+                    user_id,
+                    path,
+                    caption,
+                )
                 .await
         }
         "send_file" => {
@@ -131,7 +176,15 @@ pub(crate) async fn execute(
             let caption = args.get("caption").and_then(Value::as_str);
             service
                 .qq_bridge
-                .proactive_send_media(&service.store, "file", user_id, path, caption)
+                .proactive_send_media_for_chat(
+                    &service.store,
+                    chat_id,
+                    Some(&run.id),
+                    "file",
+                    user_id,
+                    path,
+                    caption,
+                )
                 .await
         }
         _ => Err(Fault::invalid(
@@ -147,7 +200,17 @@ pub(crate) async fn is_enabled(store: &Store) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) async fn prompt_hint(store: &Store) -> String {
+pub(crate) async fn chat_has_bindings(store: &Store, chat_id: &str) -> bool {
+    if chat_id == "top" {
+        return false;
+    }
+    config::list_bindings_for_chat(store, chat_id)
+        .await
+        .map(|list| !list.is_empty())
+        .unwrap_or(false)
+}
+
+pub(crate) async fn prompt_hint_for_chat(store: &Store, chat_id: &str) -> String {
     let Ok(cfg) = config::load_config(store).await else {
         return String::new();
     };
@@ -155,8 +218,34 @@ pub(crate) async fn prompt_hint(store: &Store) -> String {
         return String::new();
     }
     let outbox = QqBridge::outbox_dir(store);
+    if chat_id == "top" {
+        if cfg.allowed_users.is_empty() {
+            return String::new();
+        }
+        return format!(
+            "\n<qq_bridge>\nQQ Coordinator Bridge is ENABLED. Messages prefixed with `[QQ ...]` arrive from the user's QQ private chat, and your replies in this global chat are forwarded back to QQ automatically. For images and files, call the qq_bridge tool with send_image or send_file and the intended recipient. Plain text and Markdown links never attach a local file. Allowed roots for approved sends include the bridge outbox at {}, registered project roots, and configured send_roots.\n</qq_bridge>",
+            outbox.display()
+        );
+    }
+    let Ok(bindings) = config::list_bindings_for_chat(store, chat_id).await else {
+        return String::new();
+    };
+    if bindings.is_empty() {
+        return String::new();
+    }
+    let participants = bindings
+        .iter()
+        .map(|b| {
+            if b.label.trim().is_empty() {
+                b.qq_user.clone()
+            } else {
+                format!("{} ({})", b.label.trim(), b.qq_user)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "\n<qq_bridge>\nQQ Coordinator Bridge is ENABLED. Messages prefixed with `[QQ ...]` arrive from the user's QQ private chat, and your replies in this global chat are forwarded back to QQ automatically. For images and files, call the qq_bridge tool with send_image or send_file and the intended recipient. Plain text and Markdown links never attach a local file. Allowed roots for approved sends include the bridge outbox at {}, registered project roots, and configured send_roots.\n</qq_bridge>",
+        "\n<qq_bridge>\nQQ Project Chat Bridge is ENABLED for this conversation. Linked QQ participant(s): {participants}. Messages prefixed with `[QQ ...]` arrive directly from their QQ private chat, and your visible replies in this conversation are forwarded back to their QQ automatically. To send an image or file directly to this chat's linked QQ user, call the `qq_bridge` tool with `send_image` or `send_file` (files must stay within this project's workspace root or {}). Plain text and Markdown links never attach a local file on QQ.\n</qq_bridge>",
         outbox.display()
     )
 }

@@ -729,16 +729,9 @@ pub(crate) fn format_orchestration_prompt(
         }
         if tier == Tier::Coordinator {
             sections.push(format!(
-                "Specialist role roster (pass task_kind on delegate_task/spawn_agent to auto-route and enforce read-only guards):\n{}",
+                "Specialist role roster (pass task_kind on delegate_task/spawn_agent when explicitly using specialist workflows):\n{}",
                 roster_lines.join("\n")
             ));
-            sections.push(
-                "Delegation routing & style:\n\
-                 - Prefer follow_up_chat to continue a project's ongoing assistant thread.\n\
-                 - Write delegated messages like a human talking to a capable engineer: 1-4 plain sentences stating the real goal (plus only essential user-stated context), giving the subagent freedom to inspect the repo, design the approach, and execute creatively. Avoid walls of negative prohibitions, boilerplate disclaimers, or micromanaging implementation details.\n\
-                 - Use spawn_agent / delegate_task with task_kind when dispatching independent research (`browser_research`), planning (`advisor_plan`), copy (`advisor_copy`), code review (`code_review`), or substantial implementation (`implementation`)."
-                    .to_owned(),
-            );
         } else if tier == Tier::Responsibility {
             sections.push(format!(
                 "Specialist role roster (pass task_kind on delegate_task/spawn_agent if delegating):\n{}",
@@ -773,7 +766,7 @@ pub(crate) fn format_orchestration_prompt(
         }
     }
 
-    if tier.supervises() || tier == Tier::Quick {
+    if matches!(tier, Tier::Manager | Tier::Quick) {
         let checklist = if settings.ask_first_checklist.is_empty() {
             "none configured".to_owned()
         } else {
@@ -848,7 +841,13 @@ mod tests {
                 stream: true,
                 verbosity: None,
                 truncation_bytes: None,
+                truncation_tokens: None,
                 auto_compact_tokens: None,
+                default_reasoning_level: None,
+                supports_search_tool: None,
+                base_instructions: None,
+                persistent_instructions: None,
+                collaboration_mode_default: None,
             },
             encrypted_key: false,
             service_id: None,

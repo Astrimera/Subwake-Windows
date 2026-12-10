@@ -117,6 +117,18 @@ pub(crate) async fn read_global(db: &mut SqliteConnection) -> Result<Coordinator
 }
 
 pub(crate) async fn initialize(db: &mut SqliteConnection, data_dir: &Path) -> Result<()> {
+    // Clean any legacy/accidental `agent_mode` override on `top` (Global Coordinator)
+    // and `is_responsibility` chats, which run their own independent Personal Memory /
+    // Sleep-Time Dreaming architecture and must never be switched into workspace Codex mode.
+    sqlx::query(
+        "UPDATE chats
+         SET settings = json_remove(settings, '$.agent_mode')
+         WHERE (id = 'top' OR is_responsibility = 1)
+           AND json_extract(settings, '$.agent_mode') IS NOT NULL",
+    )
+    .execute(&mut *db)
+    .await?;
+
     let mut current = read_global(db).await?;
     if let Some((seed_name, seed_ts)) = load_installer_seed(data_dir) {
         let should_apply = current.name.trim().is_empty()

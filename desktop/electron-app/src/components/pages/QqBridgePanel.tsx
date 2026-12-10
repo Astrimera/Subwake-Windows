@@ -4,6 +4,13 @@ import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Call } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
 import {
+  deleteQqChatBinding,
+  formatBindableChatOption,
+  upsertQqChatBinding,
+  type QqBindableChatView,
+  type QqChatBindingView,
+} from "../../lib/qqBridge";
+import {
   IconActivity,
   IconAlert,
   IconChat,
@@ -66,6 +73,7 @@ interface IncomingRecord {
   status: string;
   error?: string | null;
   created_at: number;
+  target_chat_id?: string | null;
 }
 
 interface OutgoingRecord {
@@ -81,6 +89,7 @@ interface OutgoingRecord {
   last_error?: string | null;
   created_at: number;
   updated_at: number;
+  target_chat_id?: string | null;
 }
 
 interface InstallProgress {
@@ -106,6 +115,8 @@ interface LoginSessionSnapshot {
 interface QqBridgeStatus {
   id: string;
   config: QqBridgeConfigView;
+  chat_bindings?: QqChatBindingView[];
+  bindable_chats?: QqBindableChatView[];
   ready: boolean;
   running: boolean;
   bound_port?: number | null;
@@ -194,6 +205,9 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
   const [status, setStatus] = useState<QqBridgeStatus | null>(null);
   const [form, setForm] = useState<DraftForm | null>(null);
   const [whitelistInput, setWhitelistInput] = useState("");
+  const [bindingChatId, setBindingChatId] = useState("");
+  const [bindingQqInput, setBindingQqInput] = useState("");
+  const [bindingLabelInput, setBindingLabelInput] = useState("");
   const [dirty, setDirty] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -309,6 +323,82 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
       "allowed_users",
       form.allowed_users.filter((u) => u !== qq)
     );
+  }
+
+  async function handleAddChatBinding() {
+    const targetChatId = bindingChatId || status?.bindable_chats?.[0]?.chat_id || "";
+    const qq = bindingQqInput.trim();
+    if (!targetChatId) {
+      setError(zh ? "请先选择一个项目经理对话" : "Please select a Project Manager chat first");
+      return;
+    }
+    if (!/^\d{5,16}$/.test(qq)) {
+      setError(
+        zh ? `QQ 号「${qq}」格式不正确（应为 5-16 位纯数字）` : `Invalid QQ number: ${qq}`
+      );
+      return;
+    }
+    setBusyAction("binding_save");
+    setError("");
+    setNotice("");
+    try {
+      const next = (await upsertQqChatBinding({
+        qq_user: qq,
+        chat_id: targetChatId,
+        label: bindingLabelInput.trim(),
+      })) as unknown as QqBridgeStatus;
+      applyStatus(next, false);
+      setBindingQqInput("");
+      setBindingLabelInput("");
+      showToast(
+        zh ? `已将 QQ ${qq} 链接到指定项目经理对话` : `Linked QQ ${qq} to project manager`,
+        "success"
+      );
+    } catch (failure) {
+      showToast(failure instanceof Error ? failure.message : String(failure), "error");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleToggleChatBinding(
+    binding: QqChatBindingView,
+    patch: { sync_all_replies?: boolean; forward_approvals?: boolean }
+  ) {
+    setBusyAction("binding_save");
+    setError("");
+    try {
+      const next = (await upsertQqChatBinding({
+        qq_user: binding.qq_user,
+        chat_id: binding.chat_id,
+        label: binding.label,
+        sync_all_replies: patch.sync_all_replies ?? binding.sync_all_replies,
+        forward_approvals: patch.forward_approvals ?? binding.forward_approvals,
+      })) as unknown as QqBridgeStatus;
+      applyStatus(next, false);
+    } catch (failure) {
+      showToast(failure instanceof Error ? failure.message : String(failure), "error");
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleDeleteChatBinding(binding: QqChatBindingView) {
+    setBusyAction("binding_delete");
+    setError("");
+    setNotice("");
+    try {
+      const next = (await deleteQqChatBinding(binding.qq_user)) as unknown as QqBridgeStatus;
+      applyStatus(next, false);
+      showToast(
+        zh ? `已解除 QQ ${binding.qq_user} 的项目对话链接` : `Unlinked QQ ${binding.qq_user}`,
+        "info"
+      );
+    } catch (failure) {
+      showToast(failure instanceof Error ? failure.message : String(failure), "error");
+    } finally {
+      setBusyAction(null);
+    }
   }
 
   async function saveDraft(options?: {
@@ -687,8 +777,26 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
   const uncertainItems = status?.uncertain_outgoing || [];
   const incomingItems = status?.recent_incoming || [];
   const outgoingItems = status?.recent_outgoing || [];
+  const chatBindings = status?.chat_bindings || [];
+  const bindableChats = status?.bindable_chats || [];
+  const selectedBindableChatId =
+    bindingChatId && bindableChats.some((c) => c.chat_id === bindingChatId)
+      ? bindingChatId
+      : bindableChats[0]?.chat_id || "";
+  const chatTitleById = new Map<string, string>();
+  for (const b of chatBindings) {
+    chatTitleById.set(b.chat_id, formatBindableChatOption(b, zh));
+  }
+  for (const c of bindableChats) {
+    if (!chatTitleById.has(c.chat_id)) {
+      chatTitleById.set(c.chat_id, formatBindableChatOption(c, zh));
+    }
+  }
   const canStart = Boolean(
-    status?.ready || (form && form.allowed_users.length > 0) || whitelistInput.trim().length >= 5
+    status?.ready ||
+      chatBindings.length > 0 ||
+      (form && form.allowed_users.length > 0) ||
+      whitelistInput.trim().length >= 5
   );
 
   return (
@@ -706,12 +814,12 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
             </span>
             <div className="cy-cu-session-heading">
               <h3 className="cy-cu-session-title">
-                {zh ? "QQ 远程连接总控" : "QQ Remote Coordinator"}
+                {zh ? "QQ 桥接" : "QQ Bridge"}
               </h3>
               <span className="cy-cu-session-sub">
                 {zh
-                  ? "用 QQ 私聊随时给总控发消息、看结果、点审批"
-                  : "Chat with the Coordinator and approve actions from QQ"}
+                  ? "用 QQ 私聊连接总控，并可将指定 QQ 号直接链接到单个项目经理对话"
+                  : "Connect QQ private chats to the Coordinator or link peers directly to specific Project Managers"}
               </span>
             </div>
           </div>
@@ -1014,7 +1122,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
             <div className="cy-cu-subcard-head">
               <div className="cy-cu-subcard-title">
                 <IconUsers size={13} />
-                <span>{zh ? "白名单 QQ 号" : "Allowed QQ Numbers"}</span>
+                <span>{zh ? "总控白名单 QQ 号（你的主号）" : "Coordinator Whitelist (Your QQ)"}</span>
               </div>
               <span className="cy-cu-scope-hint">
                 {zh ? `已允许 ${form.allowed_users.length} 个` : `${form.allowed_users.length} allowed`}
@@ -1023,8 +1131,8 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
 
             <p className="cy-cu-scope-hint">
               {zh
-                ? "只有这里添加的 QQ 号（通常是你的主号）能向总控发消息，其他人的私聊会被自动忽略。"
-                : "Only QQ accounts listed here (usually your main QQ) can message the Coordinator."}
+                ? "这里的 QQ 号直接连接顶层总控（Kevin），拥有总控对话与全局审批能力；若要让其他人仅与某个项目经理对话，请在下方添加项目经理链接。"
+                : "QQ accounts listed here talk to the top Coordinator directly. To let another person chat only with a specific Project Manager, add a link below."}
             </p>
 
             {form.allowed_users.length > 0 ? (
@@ -1092,6 +1200,163 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
               >
                 <IconCheck size={12} />
                 <span>{zh ? "保存设置" : "Save"}</span>
+              </button>
+            </div>
+          </section>
+
+          {/* 3. Project Manager QQ Links Card */}
+          <section className="cy-cu-subcard" aria-label={zh ? "项目经理 QQ 链接" : "Project Manager QQ Links"}>
+            <div className="cy-cu-subcard-head">
+              <div className="cy-cu-subcard-title">
+                <IconChat size={13} />
+                <span>{zh ? "项目经理 QQ 链接" : "Project Manager QQ Links"}</span>
+              </div>
+              <span className="cy-cu-scope-hint">
+                {zh ? `已链接 ${chatBindings.length} 个` : `${chatBindings.length} linked`}
+              </span>
+            </div>
+
+            <p className="cy-cu-scope-hint">
+              {zh
+                ? "把其他人的 QQ 号直接链接到指定项目经理对话。对方私聊你的 QQ 小号时，消息只会进入对应项目经理并自动回传回复，不会触及总控或其他项目。"
+                : "Link another person's QQ number directly to a designated Project Manager chat. Messages stay strictly isolated from the Coordinator and other projects."}
+            </p>
+
+            {chatBindings.length > 0 ? (
+              <div className="cy-qq-binding-list">
+                {chatBindings.map((b) => (
+                  <div key={b.qq_user} className="cy-qq-binding-row">
+                    <div className="cy-qq-binding-main">
+                      <div className="cy-qq-binding-who">
+                        <strong>{b.label?.trim() || (zh ? "已链接联系人" : "Linked Peer")}</strong>
+                        <span className="cy-mono">{b.qq_user}</span>
+                        <span className="cy-qq-binding-arrow" aria-hidden="true">→</span>
+                        <span className="cy-tag" data-tone={b.is_manager ? "mint" : undefined}>
+                          {formatBindableChatOption(b, zh)}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="cy-qq-binding-foot">
+                      <div className="cy-qq-binding-toggles">
+                        <label className="cy-qq-mini-toggle">
+                          <input
+                            type="checkbox"
+                            checked={b.sync_all_replies}
+                            disabled={busy}
+                            onChange={(e) =>
+                              void handleToggleChatBinding(b, {
+                                sync_all_replies: e.target.checked,
+                              })
+                            }
+                          />
+                          <span>{zh ? "同步全部回复" : "Sync all replies"}</span>
+                        </label>
+                        <label className="cy-qq-mini-toggle">
+                          <input
+                            type="checkbox"
+                            checked={b.forward_approvals}
+                            disabled={busy}
+                            onChange={(e) =>
+                              void handleToggleChatBinding(b, {
+                                forward_approvals: e.target.checked,
+                              })
+                            }
+                          />
+                          <span>{zh ? "允许对方审批" : "Allow approvals"}</span>
+                        </label>
+                      </div>
+                      <div className="cy-qq-binding-actions">
+                        <button
+                          type="button"
+                          className="cy-btn cy-btn-sm"
+                          disabled={busy}
+                          title={zh ? "发测试消息给此联系人" : "Send test message"}
+                          onClick={() =>
+                            void runControl("send_test", {
+                              user_id: b.qq_user,
+                              chat_id: b.chat_id,
+                            })
+                          }
+                        >
+                          <IconSend size={11} />
+                          <span>{zh ? "测试" : "Test"}</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="cy-btn cy-btn-sm"
+                          disabled={busy}
+                          onClick={() => void handleDeleteChatBinding(b)}
+                        >
+                          <IconX size={11} />
+                          <span>{zh ? "解绑" : "Unlink"}</span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="cy-qq-chip-empty">
+                {zh ? "暂未链接任何项目经理联系人" : "No Project Manager QQ links yet"}
+              </div>
+            )}
+
+            <div className="cy-qq-binding-add-grid">
+              <select
+                className="cy-input"
+                aria-label={zh ? "选择项目经理对话" : "Select Project Manager chat"}
+                value={selectedBindableChatId}
+                disabled={busy || bindableChats.length === 0}
+                onChange={(e) => setBindingChatId(e.target.value)}
+              >
+                {bindableChats.length === 0 ? (
+                  <option value="">
+                    {zh ? "暂无可链接的项目对话（请先在侧边栏创建项目）" : "No project chats available"}
+                  </option>
+                ) : (
+                  bindableChats.map((c) => (
+                    <option key={c.chat_id} value={c.chat_id}>
+                      {formatBindableChatOption(c, zh)}
+                    </option>
+                  ))
+                )}
+              </select>
+              <input
+                type="text"
+                className="cy-input cy-mono"
+                value={bindingQqInput}
+                disabled={busy || bindableChats.length === 0}
+                placeholder={zh ? "对方 QQ 号" : "Peer QQ number"}
+                onChange={(e) => setBindingQqInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleAddChatBinding();
+                  }
+                }}
+              />
+              <input
+                type="text"
+                className="cy-input"
+                value={bindingLabelInput}
+                disabled={busy || bindableChats.length === 0}
+                placeholder={zh ? "备注（可选）" : "Label (optional)"}
+                onChange={(e) => setBindingLabelInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void handleAddChatBinding();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="cy-btn cy-btn-sm cy-btn-primary"
+                disabled={busy || !selectedBindableChatId || !bindingQqInput.trim()}
+                onClick={() => void handleAddChatBinding()}
+              >
+                <IconPlus size={12} />
+                <span>{zh ? "添加链接" : "Add Link"}</span>
               </button>
             </div>
           </section>
@@ -1525,6 +1790,11 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                         </span>
                       </div>
                       <div className="cy-cu-activity-tags">
+                        {item.target_chat_id && item.target_chat_id !== "top" ? (
+                          <span className="cy-tag" title={item.target_chat_id}>
+                            {chatTitleById.get(item.target_chat_id) || (zh ? "项目对话" : "Project")}
+                          </span>
+                        ) : null}
                         <span
                           className="cy-tag"
                           data-tone={item.status === "failed" ? "error" : "mint"}
@@ -1565,6 +1835,11 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                       </span>
                     </div>
                     <div className="cy-cu-activity-tags">
+                      {item.target_chat_id && item.target_chat_id !== "top" ? (
+                        <span className="cy-tag" title={item.target_chat_id}>
+                          {chatTitleById.get(item.target_chat_id) || (zh ? "项目对话" : "Project")}
+                        </span>
+                      ) : null}
                       <span
                         className="cy-tag"
                         data-tone={
