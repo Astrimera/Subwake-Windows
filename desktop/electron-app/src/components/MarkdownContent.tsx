@@ -4,6 +4,7 @@ import { Marked, Renderer, type Tokens } from "marked";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 import { highlightCode } from "../lib/highlight";
+import { cleanCandidatePath, localLinkPath } from "../lib/chatFiles";
 import { desktopBridge } from "../lib/ipc";
 
 export interface MarkdownContentProps {
@@ -96,6 +97,7 @@ function extractLocalFilePath(rawText: string): string | null {
   if (/[<>"|?*()[\]{}'`;,=]/.test(trimmed)) return null;
   // Reject UNC / Windows device paths and protocol-relative URLs
   if (trimmed.startsWith("\\\\") || trimmed.startsWith("//")) return null;
+  if (trimmed.startsWith("/") && /\s/.test(trimmed)) return cleanCandidatePath(trimmed);
 
   const stripped = trimmed.replace(LINE_SUFFIX_RE, "");
   if (!stripped || stripped.length < 2) return null;
@@ -370,6 +372,10 @@ function renderMarkdownToSafeHtml(
       link(this: Renderer, token: Tokens.Link): string {
         const label = this.parser.parseInline(token.tokens);
         const href = (token.href || "").trim();
+        const local = localLinkPath(href);
+        if (local) {
+          return `<code class="cy-local-path-code" data-local-path="${escapeAttr(local)}" title="${safeOpenHint}">${label}</code>`;
+        }
         if (!isAllowedHref(href)) {
           return label;
         }

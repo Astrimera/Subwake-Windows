@@ -460,26 +460,24 @@ class AutomationsManager {
 
   async _loadFromDisk() {
     const now = this._nowFn();
+    let raw;
     try {
-      const raw = await fs.promises.readFile(this._storagePath, "utf8");
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) {
-        const seen = new Set();
-        const items = [];
-        for (const entry of parsed) {
-          if (items.length >= MAX_AUTOMATIONS) break;
-          const sanitized = sanitizeStoredAutomation(entry, now);
-          if (!sanitized || seen.has(sanitized.id)) continue;
-          seen.add(sanitized.id);
-          items.push(sanitized);
-        }
-        this._items = items;
-      } else {
-        this._items = [];
-      }
-    } catch {
-      this._items = [];
+      raw = await fs.promises.readFile(this._storagePath, "utf8");
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
     }
+    const parsed = raw === undefined ? [] : JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length > MAX_AUTOMATIONS) {
+      throw new Error("Invalid automation file. Original data preserved.");
+    }
+    const seen = new Set();
+    this._items = parsed.map((entry) => {
+      const item = sanitizeStoredAutomation(entry, now);
+      if (!item || seen.has(item.id)) throw new Error("Invalid or duplicate automation. Original data preserved.");
+      seen.add(item.id);
+      return item;
+    });
+    this._diskSnapshot = raw;
     this._loaded = true;
   }
 
@@ -488,15 +486,24 @@ class AutomationsManager {
     const targetPath = this._storagePath;
 
     const writeOp = async () => {
+      await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
       const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random()
         .toString(36)
         .slice(2, 8)}.tmp`;
-      await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-      await fs.promises.writeFile(tmpPath, snapshot, "utf8");
       try {
+        await fs.promises.writeFile(tmpPath, snapshot, { flag: "wx", mode: 0o600 });
+        if (this._diskSnapshot !== undefined) {
+          const backup = tmpPath + ".bak";
+          try {
+            await fs.promises.writeFile(backup, this._diskSnapshot, { flag: "wx", mode: 0o600 });
+            await fs.promises.rename(backup, targetPath + ".bak");
+          } finally {
+            await fs.promises.unlink(backup).catch(() => {});
+          }
+        }
         await fs.promises.rename(tmpPath, targetPath);
-      } catch {
-        await fs.promises.writeFile(targetPath, snapshot, "utf8");
+        this._diskSnapshot = snapshot;
+      } finally {
         await fs.promises.unlink(tmpPath).catch(() => {});
       }
     };
@@ -535,9 +542,9 @@ class AutomationsManager {
         const run = item.runs.find((r) => r.backend === "v1" && r.status === "running" && r.threadId);
         if (run) this._watchV1(item, run);
       }
-    });
+    }).catch((error) => console.warn("Automation load failed:", error.message));
     this._timer = setInterval(() => {
-      void this.tick();
+      void this.tick().catch((error) => console.warn("Automation tick failed:", error.message));
     }, this._tickIntervalMs);
     if (typeof this._timer.unref === "function") {
       this._timer.unref();
@@ -560,8 +567,16 @@ class AutomationsManager {
   }
 
   async tick() {
+    const wasLoaded = this._loaded;
     await this._ensureLoaded();
     const now = this._nowFn();
+    if (this._v1Request) {
+      for (const item of this._items) {
+        if (item.lastStatus !== "running") continue;
+        const run = item.runs.find((r) => r.backend === "v1" && r.status === "running" && r.threadId);
+        if (run && (run.error || !wasLoaded) && !this._activeCleanups.has(item.id)) this._watchV1(item, run);
+      }
+    }
     const dueItems = this._items.filter(
       (item) =>
         item.enabled &&
@@ -571,7 +586,9 @@ class AutomationsManager {
     );
 
     for (const item of dueItems) {
-      void this._executeItem(item, { scheduled: true }).catch(() => {});
+      void this._executeItem(item, { scheduled: true }).catch((error) => {
+        this._emitNotify({ title: item.name, body: error.message, urgent: true, page: "automations" });
+      });
     }
   }
 
@@ -766,7 +783,7 @@ class AutomationsManager {
       this._watchV1(item, record);
       return { ok: true, run: { ...record } };
     } catch (err) {
-      if (record.threadId && record.pendingInput && this._retryableV1(err)) {
+      if (record.turnId || (record.threadId && record.pendingInput && this._retryableV1(err))) {
         this._watchV1(item, record);
         return { ok: true, run: { ...record } };
       }
@@ -797,32 +814,61 @@ class AutomationsManager {
     let timer;
     const stop = () => { stopped = true; clearTimeout(timer); };
     this._activeCleanups.set(item.id, stop);
+    const deadline = record.startedAt + this._runTimeoutMs;
+    let failures = 0;
     const poll = async () => {
+      let run;
       try {
         if (!record.turnId) await this._submitV1(record);
-        const run = await this._v1Request("GET", `/runs/${encodeURIComponent(record.turnId)}`);
         if (stopped) return;
-        if (["succeeded", "failed", "cancelled"].includes(run.state)) {
-          let summary = null;
-          if (run.state === "succeeded") {
-            const history = await this._v1Request("GET", `/chats/${encodeURIComponent(record.threadId)}/messages?limit=50`);
-            summary = history.messages.slice().reverse().find((m) => m.run_id === run.id && m.item.type === "assistant" && m.item.text)?.item.text.slice(0, 500) || null;
-          }
-          if (!stopped) await this._finishV1(item, record, run.state === "succeeded" ? "completed" : "failed", summary, run.error || (run.state === "cancelled" ? "Run cancelled" : null));
-          return;
-        }
+        run = await this._v1Request("GET", `/runs/${encodeURIComponent(record.turnId)}`);
+        if (stopped) return;
+        failures = 0;
       } catch (err) {
-        if (!stopped && !this._retryableV1(err)) {
+        if (stopped) return;
+        if (!this._retryableV1(err)) {
           await this._finishV1(item, record, "failed", null, err.message);
           return;
         }
+        failures++;
       }
-      if (!stopped) {
-        timer = setTimeout(poll, 1500);
-        timer.unref?.();
+      if (run && ["succeeded", "failed", "cancelled"].includes(run.state)) {
+        const succeeded = run.state === "succeeded";
+        let summary = null;
+        if (succeeded) {
+          // Optional metadata must never turn a successful run into a failure or another poll.
+          try {
+            const history = await this._v1Request("GET", `/chats/${encodeURIComponent(record.threadId)}/messages?limit=50`, undefined, { timeout: 5000 });
+            const message = history.messages.slice().reverse().find((m) => m.run_id === run.id && m.item.type === "assistant" && m.item.text);
+            summary = message?.item.text.slice(0, 500) || null;
+          } catch (error) {
+            console.warn("Automation summary unavailable:", error.message);
+          }
+        }
+        if (!stopped) await this._finishV1(item, record, succeeded ? "completed" : "failed", summary,
+          run.error || (run.state === "cancelled" ? "Run cancelled" : null));
+        return;
       }
+      const remaining = deadline - this._nowFn();
+      if (remaining <= 0) {
+        // Keep the original request ID for reconciliation. Never launch a second run
+        // while the backend may still be executing the first.
+        stop();
+        this._activeCleanups.delete(item.id);
+        if (record.error) return;
+        item.lastError = record.error = "Monitoring timed out. Waiting to verify the original run.";
+        this._emitUpdate();
+        await this._persist();
+        return;
+      }
+      timer = setTimeout(check, Math.min(remaining, 60000, 1500 * 2 ** Math.min(failures, 6)));
+      timer.unref?.();
     };
-    void poll();
+    const check = () => void poll().catch((error) => {
+      item.lastError = error.message;
+      this._emitUpdate();
+    });
+    check();
   }
 
   async _finishV1(item, record, status, summary, error) {
@@ -855,6 +901,8 @@ class AutomationsManager {
       error: null,
     };
 
+    const previous = { lastStatus: item.lastStatus, lastRunAt: item.lastRunAt,
+      nextRunAt: item.nextRunAt, updatedAt: item.updatedAt, runs: item.runs };
     item.lastStatus = "running";
     item.lastRunAt = startedAt;
     item.lastError = null;
@@ -865,7 +913,14 @@ class AutomationsManager {
     item.runs = [runRecord, ...item.runs].slice(0, MAX_RUNS_HISTORY);
 
     if (this._v1Request) runRecord.backend = "v1";
-    await this._persist();
+    try {
+      await this._persist();
+    } catch (error) {
+      Object.assign(item, previous);
+      item.lastError = error.message;
+      this._emitUpdate();
+      throw error;
+    }
     this._emitUpdate();
     if (this._v1Request) return this._launchV1(item, runRecord);
 

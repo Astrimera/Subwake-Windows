@@ -1937,7 +1937,22 @@ function reserveBackendRestart() {
 
 function releaseBackendRestart() { restartReserved = false; }
 
+let suspendedStream = null;
+
+async function recoverAfterUpdate() {
+  v1ShuttingDown = false;
+  const stream = suspendedStream;
+  const result = await ensureBackend();
+  if (stream && !activeSseSession) {
+    startEventStream({ afterSeq: stream.cursor, onEvent: stream.onEvent,
+      onStatus: stream.onStatus, dataDir: stream.dataDir });
+  }
+  suspendedStream = null;
+  return result;
+}
+
 async function shutdownBackend({ preserveResponsibilities = false, cancelAgents = false, forUpdate = false } = {}) {
+  if (forUpdate) suspendedStream = activeSseSession;
   v1ShuttingDown = true;
   clearV1RestartTimer();
   if (inFlightEnsure) await inFlightEnsure.catch(() => {});
@@ -1997,6 +2012,7 @@ async function shutdownBackend({ preserveResponsibilities = false, cancelAgents 
     }
   } catch (error) {
     if (cancelAgents || forUpdate) {
+      if (forUpdate) stopEventStream();
       v1ShuttingDown = false;
       throw error;
     }
@@ -2063,6 +2079,7 @@ module.exports = {
   reserveBackendRestart,
   releaseBackendRestart,
   shutdownBackend,
+  recoverAfterUpdate,
   getV1DataDir,
   resolveBackendBinary,
   readV1Connection,

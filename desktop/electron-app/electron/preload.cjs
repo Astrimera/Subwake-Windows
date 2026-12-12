@@ -149,6 +149,7 @@ const subwakeBridge = Object.freeze({
       }
     };
     ipcRenderer.on("subwake:menu-command", handler);
+    ipcRenderer.send("subwake:navigation-ready", "subwake:menu-command");
     return () => {
       ipcRenderer.removeListener("subwake:menu-command", handler);
     };
@@ -290,6 +291,7 @@ const subwakeBridge = Object.freeze({
       }
     };
     ipcRenderer.on("subwake:notification-click", handler);
+    ipcRenderer.send("subwake:navigation-ready", "subwake:notification-click");
     return () => {
       ipcRenderer.removeListener("subwake:notification-click", handler);
     };

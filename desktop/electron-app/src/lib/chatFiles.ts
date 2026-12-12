@@ -20,8 +20,22 @@ const LOCAL_MD_LINK_RE = /!?\[[^\]\n]*\]\((<[^>\n]+>|(?:[^()\n]|\([^()\n]*\))+)\
 
 const TRAILING_PUNCT_RE = /[.,;:!?]+$/;
 
-function cleanCandidatePath(raw: string): string | null {
+function isAbsoluteCandidate(value: string): boolean {
+  return /^(?:[A-Za-z]:[\\/]|\/(?!\/)|file:\/\/\/)/i.test(value);
+}
+
+export function localLinkPath(href: string): string | null {
+  if (!isAbsoluteCandidate(href)) return null;
+  try {
+    return cleanCandidatePath(/^file:/i.test(href) ? href : decodeURIComponent(href));
+  } catch {
+    return null;
+  }
+}
+
+export function cleanCandidatePath(raw: string): string | null {
   let value = raw.trim().replace(/^["'<>]+|["'<>]+$/g, "").trim();
+  if (!isAbsoluteCandidate(value)) return null;
   if (/^file:\/\//i.test(value)) {
     try {
       let decoded = decodeURIComponent(value.replace(/^file:\/\//i, ""));
@@ -34,6 +48,12 @@ function cleanCandidatePath(raw: string): string | null {
   if (!value || value.length < 3 || value.length > 512) return null;
   if (value.startsWith("\\\\") || value.startsWith("//")) return null;
   if (/^(?:https?|ftp|mailto|file|data|ws|wss):/i.test(value)) return null;
+
+  if (/[\x00-\x1f]/.test(value)) return null;
+  if (value.startsWith("/")) {
+    const posix = value.replace(/(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)$/, "").replace(/\/+$/, "");
+    return posix.length > 1 && !posix.includes("\\") ? posix : null;
+  }
 
   // Strip line-number suffix like :42 or :42:10 (only after drive letter)
   if (/^[A-Za-z]:[\\/]/.test(value)) {
@@ -56,7 +76,9 @@ function cleanCandidatePath(raw: string): string | null {
 }
 
 function normalizePathKey(p: string): string {
-  return p.trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+  const value = p.trim();
+  if (value.startsWith("/")) return value.replace(/\/+$/, "");
+  return value.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
 }
 
 /**
@@ -121,7 +143,7 @@ export function readPresentedChatFiles(output: unknown): PresentedChatFilesPaylo
 }
 
 /**
- * Extracts explicit absolute local Windows file/folder paths mentioned in an
+ * Extracts explicit absolute local file/folder paths mentioned in an
  * assistant message (fenced path blocks, inline code, and prose) so Electron
  * can verify which ones actually exist on disk and render interactive file/folder cards.
  */
@@ -150,9 +172,8 @@ export function extractMentionedLocalPaths(markdownText: string): string[] {
   let lm: RegExpExecArray | null;
   while ((lm = LOCAL_MD_LINK_RE.exec(markdownText)) !== null) {
     const rawTarget = (lm[1] || "").trim().replace(/^<|>$/g, "");
-    if (/^(?:[A-Za-z]:[\\/]|file:\/\/)/i.test(rawTarget)) {
-      push(rawTarget);
-    }
+    const target = localLinkPath(rawTarget);
+    if (target) push(target);
   }
 
   // 1. Plain/text fenced code blocks containing 1..6 path lines (e.g. ```text\nF:\...\n```)
@@ -165,7 +186,7 @@ export function extractMentionedLocalPaths(markdownText: string): string[] {
         .filter(Boolean);
       if (lines.length > 0 && lines.length <= 6) {
         for (const line of lines) {
-          if (/^[A-Za-z]:[\\/]/.test(line)) {
+          if (isAbsoluteCandidate(line)) {
             push(line);
           }
         }
@@ -177,14 +198,15 @@ export function extractMentionedLocalPaths(markdownText: string): string[] {
   // 2. Inline code spans (supports paths with spaces, e.g. `F:\dir\My Report.docx`)
   const withoutInlineCode = withoutCodeBlocks.replace(INLINE_CODE_RE, (_full, inner: string) => {
     const trimmed = inner.trim();
-    if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    if (isAbsoluteCandidate(trimmed)) {
       push(trimmed);
     }
     return " ";
   });
 
   // 3. Plain prose absolute paths (backslashes and forward slashes)
-  for (const re of [WINDOWS_ABS_PATH_RE, WINDOWS_FWD_PATH_RE]) {
+  const posixPath = /(?:^|[\s"'（【：])((?:\/(?!\/)|file:\/\/\/)[^\s<>"'`()[\]，。；！？]+\/[^\s<>"'`()[\]，。；！？]+)/g;
+  for (const re of [WINDOWS_ABS_PATH_RE, WINDOWS_FWD_PATH_RE, posixPath]) {
     re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(withoutInlineCode)) !== null) {
@@ -193,6 +215,7 @@ export function extractMentionedLocalPaths(markdownText: string): string[] {
         let candidate = m[1].trim();
         // If prose continues after a space with non-extension plain words (e.g. "F:\foo\bar is ready"),
         // keep either full path ending with file extension OR first whitespace-delimited token
+        if (re === posixPath) candidate = candidate.replace(TRAILING_PUNCT_RE, "");
         if (candidate.includes(" ") && !/\.[A-Za-z0-9]{1,8}$/.test(candidate)) {
           candidate = candidate.split(/\s+/)[0];
         }

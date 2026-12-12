@@ -1328,6 +1328,7 @@ export const enUS: DeepString<I18nSchema> = {
     disabled: "Paused",
     runNow: "Run Now",
     running: "Running…",
+    verifying: "Awaiting run verification",
     delete: "Delete",
     confirmDelete: "Confirm Delete",
     save: "Save Automation",

@@ -1322,6 +1322,7 @@ export const zhCN = {
     disabled: "已暂停",
     runNow: "立即运行",
     running: "运行中…",
+    verifying: "等待核对执行结果",
     delete: "删除",
     confirmDelete: "确认删除",
     save: "保存任务",

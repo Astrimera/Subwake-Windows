@@ -39,6 +39,7 @@ const {
   releaseBackendRestart,
   getV1DataDir,
   shutdownBackend,
+  recoverAfterUpdate,
   v1Request,
   v1RequestBinary,
   getBackendCapabilities,
@@ -702,10 +703,7 @@ function showDesktopNotification(payload) {
     notif.on("click", () => {
       clearTimeout(gcTimer);
       releaseNotif();
-      showMainWindow();
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send("subwake:notification-click", clickPayload);
-      }
+      dispatchNavigation("subwake:notification-click", clickPayload);
     });
     notif.on("close", () => {
       clearTimeout(gcTimer);
@@ -1803,9 +1801,26 @@ function broadcastWindowState() {
   mainWindow.webContents.send("subwake:window-state", getWindowStateInfo());
 }
 
+const pendingNavigation = [];
+const readyChannels = new Set();
+
+function flushNavigation() {
+  while (pendingNavigation.length && mainWindow && !mainWindow.isDestroyed()) {
+    const [channel, payload] = pendingNavigation[0];
+    if (!readyChannels.has(channel)) return;
+    mainWindow.webContents.send(channel, payload);
+    pendingNavigation.shift();
+  }
+}
+
+function dispatchNavigation(channel, payload) {
+  showMainWindow();
+  pendingNavigation.push([channel, payload]);
+  flushNavigation();
+}
+
 function emitMenuCommand(command) {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send("subwake:menu-command", command);
+  dispatchNavigation("subwake:menu-command", command);
 }
 
 function showMainWindow() {
@@ -1880,14 +1895,12 @@ function installSystemTray() {
       {
         label: "Global Agents Monitor",
         click: () => {
-          showMainWindow();
           emitMenuCommand("open-monitor");
         },
       },
       {
         label: "Settings",
         click: () => {
-          showMainWindow();
           emitMenuCommand("open-settings");
         },
       },
@@ -2078,6 +2091,12 @@ function installApplicationMenu() {
 }
 
 function registerIpcHandlers() {
+  ipcMain.on("subwake:navigation-ready", (event, channel) => {
+    if (channel !== "subwake:menu-command" && channel !== "subwake:notification-click") return;
+    try { assertTrustedSender(event); } catch { return; }
+    readyChannels.add(channel);
+    flushNavigation();
+  });
   if (ipcRegistered) return;
   ipcRegistered = true;
 
@@ -3039,6 +3058,7 @@ async function handlePickSingleFile(options) {
 }
 
 function createMainWindow() {
+  readyChannels.clear();
   const initialState = loadWindowState(app, screen);
   const iconPath = resolveAppIcon();
 
@@ -3221,6 +3241,9 @@ function createMainWindow() {
   mainWindow.on("restore", broadcastWindowState);
   mainWindow.on("enter-full-screen", broadcastWindowState);
   mainWindow.on("leave-full-screen", broadcastWindowState);
+  mainWindow.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) readyChannels.clear();
+  });
   mainWindow.webContents.on("did-finish-load", broadcastWindowState);
 
   let shown = false;
@@ -3296,16 +3319,30 @@ if (!gotSingleInstanceLock) {
         if (quitFromTray && !options.cancelAgents && !update) await shutdownBackend({ cancelAgents: true });
         if (update?.diskImage) {
           const error = await shell.openPath(update.diskImage);
-          if (error) {
-            void ensureBackend().catch(() => {});
-            throw new Error(error);
-          }
+          if (error) throw new Error(error);
         }
         update?.installer?.unref();
         backendShutdownDone = true;
         app.quit();
       }).catch(async (error) => {
         if (update) {
+          if (update.diskImage) {
+            const result = await recoverAfterUpdate().catch((cause) => ({ ok: false, error: cause.message }));
+            if (!result.ok) {
+              const choice = dialog.showMessageBoxSync({
+                type: "error", buttons: ["Restart Subwake", "Stay open"], cancelId: 1,
+                message: "Failed to restore the backend after update cancellation.",
+                detail: result.error || result.status || "Backend unavailable",
+              });
+              if (choice === 0) {
+                pendingDesktopUpdate = null;
+                backendShutdownDone = true;
+                app.relaunch();
+                app.quit();
+                return;
+              }
+            }
+          }
           await update.cancel?.();
           pendingDesktopUpdate = null;
           desktopUpdater.installFailed(error.code === "update_busy" ? "busy" : "install");
@@ -3404,6 +3441,6 @@ if (!gotSingleInstanceLock) {
     getAutomationsManager().start();
     await getAccountsManager().init().catch(() => {});
     getAccountsManager().startAutoMonitor();
-    createMainWindow();
+    if (!mainWindow || mainWindow.isDestroyed()) createMainWindow();
   });
 }

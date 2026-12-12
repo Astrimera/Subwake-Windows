@@ -824,7 +824,7 @@ export function AutomationsPage({
               const tone = automationStatusTone(isRunning ? "running" : item.lastStatus);
               const scheduleSummary = formatScheduleSummary(item.schedule, locale, t);
               const nextRunLabel = isRunning
-                ? t("automations.running")
+                ? t(item.lastError ? "automations.verifying" : "automations.running")
                 : !item.enabled
                   ? t("automations.disabled")
                   : formatScheduleTimestamp(item.nextRunAt, locale) || t("automations.neverRun");
@@ -984,7 +984,7 @@ export function AutomationsPage({
                             )}
                           />
                           <span>
-                            {t(
+                            {isSelectedRunning && selectedItem.lastError ? t("automations.verifying") : t(
                               statusLabelKey(
                                 isSelectedRunning ? "running" : selectedItem.lastStatus
                               )
