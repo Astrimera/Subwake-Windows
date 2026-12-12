@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import {
   closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync,
-  readFileSync, readSync, renameSync, symlinkSync, unlinkSync, writeFileSync,
+  readFileSync, readSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { createRequire } from "node:module";
@@ -72,19 +72,25 @@ function signApp(app, identity, entitlements) {
     ...(identifier ? ["--identifier", identifier] : []),
     ...(isApplication ? ["--entitlements", entitlements] : []), file,
   ]);
-  const signChildren = (dir) => {
+  const signChildren = (dir, frameworkExecutable) => {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const file = join(dir, entry.name);
       if (entry.isDirectory()) {
-        signChildren(file);
-        if (entry.name.endsWith(".app")) sign(file, true);
-        if (entry.name.endsWith(".framework")) sign(file);
-      } else if (entry.isFile() && isMachO(file)) {
+        if (entry.name.endsWith(".framework")) {
+          // Signing the main binary directly can seal the framework before its helpers.
+          const executable = entry.name.slice(0, -".framework".length);
+          signChildren(file, realpathSync(join(file, executable)));
+          sign(file);
+        } else {
+          signChildren(file, frameworkExecutable);
+          if (entry.name.endsWith(".app")) sign(file, true);
+        }
+      } else if (entry.isFile() && file !== frameworkExecutable && isMachO(file)) {
         sign(file);
       }
     }
   };
-  signChildren(join(app, "Contents", "Frameworks"));
+  signChildren(realpathSync(join(app, "Contents", "Frameworks")));
   sign(join(app, "Contents", "MacOS", "subwake-backend"), false, id + ".backend");
   sign(app, true);
   run("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", app]);
