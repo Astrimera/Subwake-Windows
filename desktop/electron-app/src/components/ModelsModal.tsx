@@ -79,6 +79,15 @@ interface ServiceDraft extends ModelCredentialDraft {
   url: string;
 }
 
+// Most reasoning-capable OpenAI-compatible APIs accept these common levels.
+// Keep the selection editable so providers with a different contract can be
+// configured precisely in the advanced settings.
+const AUTO_REASONING_EFFORTS: readonly ReasoningEffort[] = [
+  "low",
+  "medium",
+  "high",
+];
+
 const BLANK_MODEL_DRAFT: ModelDraft = {
   name: "",
   model: "",
@@ -92,7 +101,7 @@ const BLANK_MODEL_DRAFT: ModelDraft = {
   context_tokens: "128000",
   input_price: "",
   output_price: "",
-  efforts: [],
+  efforts: [...AUTO_REASONING_EFFORTS],
   image_input: false,
 };
 
@@ -829,7 +838,7 @@ export function ModelsModal({
             url: service.url,
             wire: discoverWire,
             context_tokens: 64000,
-            efforts: efforts ?? [],
+            efforts: efforts ?? [...AUTO_REASONING_EFFORTS],
             image_input: false,
             stream: true,
           },

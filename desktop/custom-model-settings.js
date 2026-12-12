@@ -3,7 +3,7 @@ globalThis.CodeYCustomModels = globalThis.CodeYCustomModels || (() => {
   const components = new WeakMap();
   const request = (path, body) => window.codeyBridge.request({ path, body });
   const blank = { name: "", model: "", url: "", protocol: "", api_key: "", context_window: "32768",
-    input_price: "", output_price: "", efforts: [], vision: false };
+    input_price: "", output_price: "", efforts: ["low", "medium", "high"], vision: false };
   const providers = [
     ["OpenAI", "https://api.openai.com/v1", "responses"],
     ["Anthropic", "https://api.anthropic.com/v1", "chat_completions"],
