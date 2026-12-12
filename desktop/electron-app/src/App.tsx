@@ -265,8 +265,10 @@ function formatEventText(ev: V1Event): string {
 export function App() {
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus | null>(null);
   const [builtinBrowserStatus, setBuiltinBrowserStatus] = useState<BuiltinBrowserStatus | null>(null);
+  const browserProjectRef = useRef<string | null | undefined>(undefined);
   const [browserDockOpen, setBrowserDockOpen] = useState(false);
   const browserDockDismissedRef = useRef(false);
+  const pushToastRef = useRef<((message: string, tone?: ToastTone) => void) | null>(null);
   const closeBrowserDock = useCallback(() => {
     browserDockDismissedRef.current = true;
     setBrowserDockOpen(false);
@@ -329,9 +331,13 @@ export function App() {
       if (req.mode === "user" || req.focus) {
         browserDockDismissedRef.current = false;
       }
+      if (req.reason === "human_verification") {
+        pushToastRef.current?.("检测到网页需要人工验证，已为你打开内置浏览器，请手动完成验证", "info");
+      }
       setActivePage((curr) => {
         if (curr === "browser") return curr;
         if (curr === "subwake" || curr === "quick") {
+          if (req.mode === "auto" && req.project_id !== undefined && req.project_id !== browserProjectRef.current) return curr;
           setBrowserDockOpen(true);
           return curr;
         }
@@ -692,6 +698,9 @@ export function App() {
   const [messageJump, setMessageJump] = useState<ChatMessageJump | null>(null);
   const messageJumpNonce = useRef(0);
   const [modelStartedByRun, setModelStartedByRun] = useState<Record<string, number>>({});
+  const [modelRetryingByRun, setModelRetryingByRun] = useState<
+    Record<string, { attempt: number; maxAttempts?: number; waitMs?: number; reason?: string }>
+  >({});
   const [filesById, setFilesById] = useState<Record<string, V1File>>({});
   const [streamingDeltasByRun, setStreamingDeltasByRun] = useState<StreamingDeltaMap>({});
   const streamingDeltasRef = useRef<StreamingDeltaMap>({});
@@ -782,6 +791,7 @@ export function App() {
     }, 3600);
     toastTimers.current.set(id, timer);
   }, []);
+  pushToastRef.current = pushToast;
 
   const permissionWrites = useRef(Promise.resolve());
   const handleChangeGlobalPermissions = useCallback((patch: V1GlobalPermissionPatch) => {
@@ -1651,6 +1661,7 @@ export function App() {
         // Clear stale streaming buffers and recover from fresh snapshot
         updateStreamingDeltas(() => ({}));
         setModelStartedByRun({});
+        setModelRetryingByRun({});
         void refreshV1Snapshot({ startStream: false }).then(() => {
           if (activeChatIdRef.current) {
             void loadChatDetails(activeChatIdRef.current);
@@ -1678,6 +1689,7 @@ export function App() {
         (ev as unknown as { ephemeral?: boolean }).ephemeral === true ||
         ev.kind === "model.delta" ||
         ev.kind === "model.reasoning" ||
+        ev.kind === "model.retrying" ||
         ev.kind === "turn.diff" ||
         ev.kind === "model.preempted" ||
         ev.kind === "cli.status";
@@ -1701,12 +1713,39 @@ export function App() {
       const activeId = activeChatIdRef.current;
 
       switch (ev.kind) {
+        case "model.retrying": {
+          const runId = ev.run_id;
+          if (runId) {
+            const attempt = typeof ev.data?.attempt === "number" ? ev.data.attempt : 1;
+            const maxAttempts =
+              typeof ev.data?.max_attempts === "number" ? ev.data.max_attempts : undefined;
+            const waitMs = typeof ev.data?.wait_ms === "number" ? ev.data.wait_ms : undefined;
+            const reason = typeof ev.data?.reason === "string" ? ev.data.reason : undefined;
+            setModelRetryingByRun((prev) => ({
+              ...prev,
+              [runId]: { attempt, maxAttempts, waitMs, reason },
+            }));
+          }
+          break;
+        }
+
         case "model.reasoning": {
           const runId = ev.run_id;
           const chatId = ev.chat_id;
           const step = typeof ev.data?.step === "number" ? ev.data.step : 0;
-          const summaryText = typeof ev.data?.text === "string" ? ev.data.text : "";
+          const summaryText =
+            typeof ev.data?.text === "string"
+              ? ev.data.text
+              : typeof ev.data?.delta === "string"
+                ? ev.data.delta
+                : "";
           if (runId && chatId && summaryText) {
+            setModelRetryingByRun((prev) => {
+              if (!prev[runId]) return prev;
+              const next = { ...prev };
+              delete next[runId];
+              return next;
+            });
             updateStreamingDeltas((prev) =>
               appendStreamingReasoning(prev, {
                 runId,
@@ -1728,8 +1767,19 @@ export function App() {
             break;
           }
           const step = typeof ev.data?.step === "number" ? ev.data.step : 0;
-          const deltaText = typeof ev.data?.text === "string" ? ev.data.text : "";
+          const deltaText =
+            typeof ev.data?.text === "string"
+              ? ev.data.text
+              : typeof ev.data?.delta === "string"
+                ? ev.data.delta
+                : "";
           if (runId && chatId && deltaText) {
+            setModelRetryingByRun((prev) => {
+              if (!prev[runId]) return prev;
+              const next = { ...prev };
+              delete next[runId];
+              return next;
+            });
             updateStreamingDeltas((prev) =>
               appendStreamingText(prev, {
                 runId,
@@ -1743,10 +1793,30 @@ export function App() {
           break;
         }
 
+        case "model.preempted": {
+          if (ev.run_id) {
+            const runId = ev.run_id;
+            setModelRetryingByRun((prev) => {
+              if (!prev[runId]) return prev;
+              const next = { ...prev };
+              delete next[runId];
+              return next;
+            });
+            updateStreamingDeltas((prev) => clearUnsettledStreamingDeltasForRun(prev, runId));
+          }
+          break;
+        }
+
         case "model.started": {
           if (ev.run_id) {
             const runId = ev.run_id;
             setModelStartedByRun((prev) => ({ ...prev, [runId]: ev.created_at || Date.now() }));
+            setModelRetryingByRun((prev) => {
+              if (!prev[runId]) return prev;
+              const next = { ...prev };
+              delete next[runId];
+              return next;
+            });
             // Only clear unsettled buffers from prior steps; keep settled-but-unmaterialized
             // bubbles visible until syncChatTimeline delivers their persisted msg:seq.
             updateStreamingDeltas((prev) => clearUnsettledStreamingDeltasForRun(prev, runId));
@@ -1772,6 +1842,12 @@ export function App() {
             typeof ev.data?.message_seq === "number" ? ev.data.message_seq : null;
           const step = typeof ev.data?.step === "number" ? ev.data.step : null;
           if (runId) {
+            setModelRetryingByRun((prev) => {
+              if (!prev[runId]) return prev;
+              const next = { ...prev };
+              delete next[runId];
+              return next;
+            });
             const { next, settled } = settleStreamingDeltaForRun(streamingDeltasRef.current, {
               runId,
               step,
@@ -1856,6 +1932,12 @@ export function App() {
               const stoppedId = ev.run_id;
               setModelStartedByRun((prev) => {
                 if (prev[stoppedId] == null) return prev;
+                const next = { ...prev };
+                delete next[stoppedId];
+                return next;
+              });
+              setModelRetryingByRun((prev) => {
+                if (!prev[stoppedId]) return prev;
                 const next = { ...prev };
                 delete next[stoppedId];
                 return next;
@@ -2330,6 +2412,21 @@ export function App() {
 
   const projectsById = useMemo(() => new Map(v1Projects.map((p) => [p.id, p])), [v1Projects]);
   const chatsById = useMemo(() => new Map(v1Chats.map((c) => [c.id, c])), [v1Chats]);
+  // Keep the originating conversation when expanding the dock or visiting another workspace page.
+  const browserChatPage = useRef<"subwake" | "quick">("subwake");
+  if (activePage === "subwake" || activePage === "quick") browserChatPage.current = activePage;
+  const browserQuick = browserChatPage.current === "quick";
+  const browserDraft = browserQuick ? isNewQuickDraft : isNewDraft;
+  const browserTarget = browserQuick ? quickNewTarget : newTarget;
+  const browserChatId = browserQuick ? selectedQuickChatId : selectedSessionId || topChatId;
+  let browserProjectId: string | null | undefined = null;
+  if (!browserDraft && browserChatId) {
+    browserProjectId = chatsById.get(browserChatId)?.project_id;
+  } else if (browserDraft && browserTarget?.kind === "project") {
+    browserProjectId = browserTarget.projectId ??
+      v1Projects.find(p => normalizePath(p.root) === normalizePath(browserTarget.cwd))?.id ?? null;
+  }
+  browserProjectRef.current = browserProjectId;
   const tasksById = useMemo(() => new Map(v1Tasks.map((t) => [t.id, t])), [v1Tasks]);
   const runsById = useMemo(() => new Map(v1Runs.map((run) => [run.id, run])), [v1Runs]);
 
@@ -2616,6 +2713,11 @@ export function App() {
               id: activeChatRun.id,
               status: activeChatRun.state,
               activity: activeChatRun.state,
+              retrying: Boolean(modelRetryingByRun[activeChatRun.id]),
+              retries: modelRetryingByRun[activeChatRun.id]?.attempt,
+              retry_max_attempts: modelRetryingByRun[activeChatRun.id]?.maxAttempts,
+              retry_wait_ms: modelRetryingByRun[activeChatRun.id]?.waitMs,
+              retry_error: modelRetryingByRun[activeChatRun.id]?.reason,
               started_at:
                 (modelStartedByRun[activeChatRun.id] ??
                   (activeChatRun.steps > 0 ? activeChatRun.updated_at : null) ??
@@ -2641,6 +2743,7 @@ export function App() {
     singleProjectManager,
     messageJump,
     modelStartedByRun,
+    modelRetryingByRun,
     streamingDeltasByRun,
     messagesByChat,
     inputsByChat,
@@ -4102,7 +4205,7 @@ export function App() {
         onToggleBrowserDock={() => {
           if (activePage === "browser") {
             browserDockDismissedRef.current = false;
-            setActivePage("subwake");
+            setActivePage(browserChatPage.current);
             setBrowserDockOpen(true);
           } else if (browserDockOpen) {
             closeBrowserDock();
@@ -4805,11 +4908,13 @@ export function App() {
                   roomPlacement={ui3dMode ? (roomFocus === "browser" && settledStation === "browser" ? "focused" : "wall") : undefined}
                   occluded={browserOccluded}
                   mode="page"
+                  projectId={browserProjectId}
+                  projects={projectsById}
                   coordinatorName={coordinatorName}
                   status={builtinBrowserStatus}
                   onStatusChange={setBuiltinBrowserStatus}
                   onSwitchMode={() => {
-                    setActivePage("subwake");
+                    setActivePage(browserChatPage.current);
                     setBrowserDockOpen(true);
                   }}
                 />
@@ -4824,6 +4929,8 @@ export function App() {
                 active={true}
                 occluded={browserOccluded}
                 mode="dock"
+                projectId={browserProjectId}
+                projects={projectsById}
                 coordinatorName={coordinatorName}
                 dockWidth={browserDockWidth}
                 onChangeDockWidth={handleChangeBrowserDockWidth}

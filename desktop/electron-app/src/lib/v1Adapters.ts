@@ -632,6 +632,7 @@ export function mapV1ModelsToNativeList(
       id: m.id,
       model: m.spec.model,
       displayName: m.spec.name,
+      contextTokens: m.spec.context_tokens,
       auth: m.spec.auth ?? "api",
       serviceTiers: m.spec.service_tiers || [],
       supportedReasoningEfforts: efforts.map((e) => ({ reasoningEffort: e })),

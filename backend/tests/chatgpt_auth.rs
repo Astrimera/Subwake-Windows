@@ -32,6 +32,186 @@ struct MockState {
 
 #[cfg(windows)]
 #[tokio::test]
+async fn subscription_refresh_tracks_stable_cli_releases_and_keeps_a_working_catalog() -> Result<()>
+{
+    use axum::extract::Query;
+    use std::collections::HashMap;
+
+    #[derive(Default)]
+    struct Catalog {
+        npm: Option<&'static str>,
+        github: Option<&'static str>,
+        empty: bool,
+        versions: Vec<String>,
+    }
+
+    type Shared = Arc<Mutex<Catalog>>;
+    async fn release(
+        State(state): State<Shared>,
+        axum::extract::Path(source): axum::extract::Path<String>,
+        headers: HeaderMap,
+    ) -> axum::response::Response {
+        assert!(!headers.contains_key(header::AUTHORIZATION));
+        assert!(!headers.contains_key("ChatGPT-Account-ID"));
+        let state = state.lock().unwrap();
+        let version = match source.as_str() {
+            "npm" => state
+                .npm
+                .map(|v| json!({"name":"@openai/codex","version":v})),
+            "github" => state
+                .github
+                .map(|v| json!({"tag_name":format!("rust-v{v}"),"draft":false,"prerelease":false})),
+            _ => None,
+        };
+        match version {
+            Some(body) => Json(body).into_response(),
+            None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+
+    async fn models(
+        State(state): State<Shared>,
+        Query(params): Query<HashMap<String, String>>,
+        headers: HeaderMap,
+    ) -> Json<Value> {
+        let version = &params["client_version"];
+        assert_eq!(
+            headers[header::USER_AGENT],
+            format!("codex_cli_rs/{version}")
+        );
+        let mut state = state.lock().unwrap();
+        state.versions.push(version.clone());
+        if state.empty || version == "42.3.0" {
+            return Json(json!({"models":[]}));
+        }
+        let mut models = vec![json!({"slug":"older","base_instructions":"existing instructions"})];
+        if version == "42.2.0" {
+            models.push(json!({"slug":"gpt-6.3-astra","visibility":"list",
+                "context_window":272000, "max_context_window":872000,
+                "effective_context_window_percent":95,
+                "supported_reasoning_levels":[{"effort":"medium"},{"effort":"ultra"}]}));
+        }
+        Json(json!({"models":models}))
+    }
+
+    let shared = Shared::default();
+    shared.lock().unwrap().npm = Some("42.1.0");
+    let server = Server::start(
+        Router::new()
+            .route("/codex-version/{source}", get(release))
+            .route("/codex/models", get(models))
+            .with_state(shared.clone()),
+    )
+    .await?;
+    let temp = tempfile::tempdir()?;
+    let data = temp.path().join("data");
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home)?;
+    let env = [("SUBWAKE_TEST_CHATGPT_API_BASE", server.url.as_str())];
+    let backend = Backend::start_with_env(&data, &home, &env).await?;
+    std::fs::write(
+        home.join("auth.json"),
+        serde_json::to_vec(&json!({
+            "auth_mode":"chatgpt","tokens":{
+                "account_id":"fixture","access_token":fake_jwt(json!({"exp":4102444800_i64})),
+                "refresh_token":"fixture"
+            }
+        }))?,
+    )?;
+    let imported = backend
+        .post("/auth/chatgpt/import-codex", json!({}))
+        .await?;
+    assert_eq!(imported["models_synced"], 1);
+    assert_eq!(shared.lock().unwrap().versions, ["42.1.0"]);
+    backend.stop().await?;
+
+    {
+        let mut state = shared.lock().unwrap();
+        state.npm = Some("42.3.0-alpha.1");
+        state.github = Some("42.2.0");
+    }
+    let backend = Backend::start_with_env(&data, &home, &env).await?;
+    let refreshed = backend
+        .poll("/models", |v| array(&v["models"]).len() == 2)
+        .await?;
+    let astra = array(&refreshed["models"])
+        .iter()
+        .find(|m| m["spec"]["model"] == "gpt-6.3-astra")
+        .unwrap();
+    assert_eq!(astra["spec"]["efforts"], json!(["medium", "ultra"]));
+    assert_eq!(shared.lock().unwrap().versions, ["42.1.0", "42.2.0"]);
+
+    let path = format!("/models/{}", astra["id"].as_str().unwrap());
+    assert_eq!(astra["spec"]["context_tokens"], 272000);
+    assert_eq!(astra["spec"]["context_policy"]["max_tokens"], 872000);
+    let mut spec = astra["spec"].clone();
+    spec["context_policy"]["max_tokens"] = json!(9999999);
+    assert!(
+        backend
+            .put(
+                &path,
+                json!({"spec":spec,"context_selection":{"mode":"custom","tokens":872001}})
+            )
+            .await
+            .is_err()
+    );
+    let maximum = backend
+        .put(
+            &path,
+            json!({"spec":spec,"context_selection":{"mode":"maximum"}}),
+        )
+        .await?;
+    assert_eq!(maximum["spec"]["context_tokens"], 872000);
+    assert_eq!(maximum["spec"]["context_policy"]["max_tokens"], 872000);
+    let sync = "/auth/chatgpt/models/sync";
+    shared.lock().unwrap().npm = Some("42.3.0");
+    let retried = backend.post(sync, json!({})).await?;
+    assert_eq!(retried["client_version"], "42.2.0");
+    let synced = array(&retried["models"])
+        .iter()
+        .find(|m| m["id"] == astra["id"])
+        .unwrap();
+    assert_eq!(synced["spec"]["context_tokens"], 872000);
+    let custom = backend
+        .put(
+            &path,
+            json!({"spec":spec,"context_selection":{"mode":"custom","tokens":400000}}),
+        )
+        .await?;
+    assert_eq!(custom["spec"]["context_tokens"], 400000);
+    {
+        let mut state = shared.lock().unwrap();
+        assert_eq!(state.versions, ["42.1.0", "42.2.0", "42.3.0", "42.2.0"]);
+        state.npm = None;
+        state.github = None;
+    }
+    let cached = backend.post(sync, json!({})).await?;
+    assert_eq!(cached["client_version"], "42.2.0");
+    let synced = array(&cached["models"])
+        .iter()
+        .find(|m| m["id"] == astra["id"])
+        .unwrap();
+    assert_eq!(synced["spec"]["context_tokens"], 400000);
+    let reset = backend
+        .put(
+            &path,
+            json!({"spec":spec,"context_selection":{"mode":"default"}}),
+        )
+        .await?;
+    assert_eq!(reset["spec"]["context_tokens"], 272000);
+    shared.lock().unwrap().empty = true;
+    assert!(backend.post(sync, json!({})).await.is_err());
+    let preserved = backend.get("/models").await?;
+    assert!(
+        array(&preserved["models"])
+            .iter()
+            .any(|m| m["id"] == astra["id"])
+    );
+    backend.stop().await
+}
+
+#[cfg(windows)]
+#[tokio::test]
 async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh() -> Result<()> {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?

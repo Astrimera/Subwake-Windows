@@ -7,7 +7,7 @@ use super::agents_md::discover_agents_md;
 use super::apply_patch::apply_codex_patch;
 use super::compact::{
     build_local_compacted_history, build_v2_compacted_history, local_compaction_prompt_item,
-    remote_compaction_trigger_item, should_auto_compact, trim_trailing_outputs_for_remote_compact,
+    remote_compaction_trigger_item, compaction_limits, trim_trailing_outputs_for_remote_compact,
 };
 use super::config::{
     CodexApprovalPolicy, CodexConfig, CodexSandboxMode, load_codex_config,
@@ -46,7 +46,6 @@ use tokio::sync::Mutex as AsyncMutex;
 /// Persistent in-memory Codex session state held per `chat_id`.
 pub struct CodexSession {
     binding: Option<String>,
-    pending_usage: Option<Value>,
     pub context: CodexContextState,
     pub mcp: CodexMcpManager,
     pub exec_pool: Arc<CodexExecPool>,
@@ -57,7 +56,6 @@ impl CodexSession {
     pub fn new(chat_id: String, base_instructions: String) -> Self {
         Self {
             binding: None,
-            pending_usage: None,
             context: CodexContextState::new(chat_id, base_instructions),
             mcp: CodexMcpManager::default(),
             exec_pool: Arc::new(CodexExecPool::default()),
@@ -77,10 +75,11 @@ struct PreparedTurnContext {
     world_state: WorldStateSnapshot,
     skills: super::skills::DiscoveredSkills,
     truncation: TruncationPolicy,
-    model_context_window: usize,
+    checkpoint_key: String,
     selected: RegistryReply,
     binding: String,
     qq_bridge_enabled: bool,
+    project_chat_tools: Vec<crate::provider::Definition>,
 }
 
 impl PreparedTurnContext {
@@ -225,53 +224,7 @@ impl Service {
                 )));
             }
 
-            // Sync persisted messages (including any drained steered inputs & tool outputs) once before sampling
-            {
-                let persisted = self.store.messages(&chat.id, None, 1000).await?;
-                let items_slice: Vec<Item> = persisted.iter().map(|m| m.item.clone()).collect();
-                let files = self
-                    .store
-                    .context_files(&chat.id, &items_slice, prep.selected.model.spec.image_input)
-                    .await?;
-                let mut sess = session_arc.lock().await;
-                let mut live_ws = prep.world_state.clone();
-                live_ws.tools_fragment = sess.mcp.render_tools_world_state_fragment();
-                if sess.binding.as_deref() != Some(&prep.binding) {
-                    sess.context = CodexContextState::new(chat.id.clone(), live_ws.model_base_instructions.clone());
-                    sess.binding = Some(prep.binding.clone());
-                    sess.pending_usage = None;
-                }
-                let is_fresh = sess.context.baseline.is_none();
-                if is_fresh {
-                    sess.context.record_world_state(live_ws.clone());
-                }
-                sess.context.sync_from_store_messages(
-                    &persisted,
-                    &files,
-                    &prep.binding,
-                    prep.truncation,
-                );
-                if let Some(usage) = sess.pending_usage.take() {
-                    sess.context.record_server_usage(&usage);
-                }
-                if !is_fresh {
-                    sess.context.record_world_state(live_ws);
-                }
-                // Inject explicit `$skill` mentions from the latest unseen user message!
-                if let Some(last_user) = persisted.iter().rev().find(|m| matches!(m.item, Item::User { .. }))
-                    && last_user.seq > sess.context.last_injected_user_seq
-                    && let Item::User { text, .. } = &last_user.item
-                {
-                    for (_, item) in build_explicit_skill_injection_items(text, &prep.skills) {
-                        sess.context.push_item(item, prep.truncation);
-                    }
-                    sess.context.last_injected_user_seq = last_user.seq;
-                }
-            }
-
-            // Pre-sampling Codex auto-compaction check
-            self.maybe_codex_auto_compact(&current_run, &chat, prep, &session_arc)
-                .await?;
+            let wire_tools = self.sync_codex_window(&current_run, &chat, prep, &session_arc).await?;
 
             // Sample next model turn with stream preemption support
             let preempted = {
@@ -281,7 +234,7 @@ impl Service {
                 tokio::select! {
                     biased;
                     _ = notified => true,
-                    res = self.codex_sample_step(&current_run, &chat, prep, &session_arc, &mut consecutive_continuations) => {
+                    res = self.codex_sample_step(&current_run, &chat, prep, &session_arc, wire_tools, &mut consecutive_continuations) => {
                         res?;
                         false
                     }
@@ -328,6 +281,16 @@ impl Service {
             .copied()
             .unwrap_or(selected.model.spec.stream);
         let binding = provider::model_binding(&selected)?;
+        // Opaque compaction data must stay within its originating model and account.
+        let account = selected
+            .chatgpt
+            .as_ref()
+            .map(|a| a.row_id.as_str())
+            .unwrap_or_default();
+        let checkpoint_key = format!(
+            "codex_window_v1:{}",
+            crate::types::digest(format!("{binding}\0{account}").as_bytes(),)
+        );
 
         let (cwd, workspace_trusted) = if let Some(pid) = &chat.project_id {
             let root = self.store.workspace(chat).await?;
@@ -422,6 +385,17 @@ impl Service {
         // Subwake style patches. Only append explicit non-default `task_precision`
         // (and official `persistent_instructions` on Proactive / Obsessive tiers).
         let mut subwake_dev_parts: Vec<String> = Vec::new();
+        let mut project_chat_tools = Vec::new();
+        if self.store.is_project_manager(&chat.id).await? {
+            use crate::tools::definitions;
+            project_chat_tools.extend([
+                definitions::search_chats(), definitions::read_chat(),
+                definitions::project_follow_up(), definitions::project_recheck(),
+            ].into_iter().filter(|tool| scopes.allows(&tool.name, None, None)));
+            if !project_chat_tools.is_empty() {
+                subwake_dev_parts.push(crate::tools::chat::MANAGER_HINT.to_owned());
+            }
+        }
         if let Ok(global_intensity) = self.store.intensity_settings().await {
             let effective = global_intensity.resolve(None, None, &chat.settings);
             if effective.precision != crate::intensity::TaskPrecision::Standard {
@@ -512,10 +486,11 @@ impl Service {
             world_state,
             skills,
             truncation,
-            model_context_window,
+            checkpoint_key,
             selected,
             binding,
             qq_bridge_enabled,
+            project_chat_tools,
         })
     }
 
@@ -525,36 +500,11 @@ impl Service {
         chat: &Chat,
         prep: &PreparedTurnContext,
         session_arc: &Arc<AsyncMutex<CodexSession>>,
+        wire_tools: Vec<Value>,
         consecutive_continuations: &mut usize,
     ) -> Result<()> {
-        let is_responses = prep.selected.model.spec.wire == Wire::Responses;
-        let supports_search_tool = prep
-            .selected
-            .model
-            .spec
-            .supports_search_tool
-            .unwrap_or(is_responses);
-        let can_spawn_subagents = chat.kind == "project" || chat.parent_id.is_none();
-
-        let (wire_input, wire_tools) = {
-            let sess = session_arc.lock().await;
-            let input = sess
-                .context
-                .build_wire_input(prep.selected.model.spec.image_input);
-            let tools = build_codex_wire_tools(
-                &prep.cfg,
-                &sess.mcp,
-                is_responses,
-                prep.selected.model.spec.image_input,
-                supports_search_tool,
-                &prep.sandbox,
-                &prep.collaboration_mode,
-                chat.settings.web_search_enabled,
-                can_spawn_subagents,
-                prep.qq_bridge_enabled,
-            );
-            (input, tools)
-        };
+        let wire_input = session_arc.lock().await.context
+            .build_wire_input(prep.selected.model.spec.image_input);
 
         let effective_effort = run
             .effort
@@ -585,7 +535,7 @@ impl Service {
                 self.store.emit_ephemeral(
                     run,
                     "model.delta",
-                    json!({"step": step, "delta": delta}),
+                    json!({"step": step, "text": delta}),
                 );
                 std::future::ready(Ok(()))
             },
@@ -593,7 +543,7 @@ impl Service {
                 self.store.emit_ephemeral(
                     run,
                     "model.reasoning",
-                    json!({"step": step, "delta": delta}),
+                    json!({"step": step, "text": delta}),
                 );
                 std::future::ready(Ok(()))
             },
@@ -624,7 +574,7 @@ impl Service {
             calls: reply.calls.clone(),
             provider_items: reply.provider_items,
         };
-        self.store
+        let reply_seq = self.store
             .record_reply_with_continuation(
                 run,
                 &assistant_item,
@@ -633,7 +583,7 @@ impl Service {
                 needs_follow_up,
             )
             .await?;
-        session_arc.lock().await.pending_usage = Some(usage);
+        session_arc.lock().await.context.pending_usage = reply_seq.map(|seq| (seq, usage));
         Ok(())
     }
 
@@ -798,6 +748,16 @@ impl Service {
                     .filter_map(|(name,_)| prep.cfg.mcp_binding(name)).collect();
                 ToolAccess::Mcp(json!({"server_id": selected.map(server_id), "server_ids": servers, "bindings":bindings}))
             }
+            "search_chats" | "read_chat" | "follow_up_chat" | "schedule_followup" => {
+                if !prep.project_chat_tools.iter().any(|tool| tool.name == name)
+                    || !self.store.is_project_manager(&run.chat_id).await?
+                {
+                    return Ok(GateOutcome::Immediate(CodexToolOutcome::wire_text(
+                        call, "project management tool unavailable for this conversation".into(), false,
+                    )));
+                }
+                ToolAccess::classify(name, &args, Value::Null)
+            }
             "qq_bridge" => {
                 if !prep.qq_bridge_enabled {
                     return Ok(GateOutcome::Immediate(CodexToolOutcome::wire_text(
@@ -889,6 +849,21 @@ impl Service {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
         match name {
+            "search_chats" | "read_chat" | "follow_up_chat" | "schedule_followup" => {
+                use crate::tools::chat::{ChatAccess, project_follow_up, project_recheck};
+                if matches!(name, "follow_up_chat" | "schedule_followup")
+                    && let Some(previous) = self.store.prior_dispatch_output(run, call, &args).await?
+                {
+                    return Ok(CodexToolOutcome { ok: previous["ok"] == true, store_value: previous });
+                }
+                let result = match name {
+                    "search_chats" => ChatAccess::ManagedProject.search(&self.store, chat, &args).await?,
+                    "read_chat" => ChatAccess::ManagedProject.read_chat(&self.store, chat, &args).await?,
+                    "follow_up_chat" => project_follow_up(&self.store, run, &call.id, args).await?,
+                    _ => project_recheck(&self.store, run, &call.id, args).await?,
+                };
+                Ok(CodexToolOutcome::wire_text(call, result.to_string(), true))
+            }
             "exec_command" => {
                 if sandbox != CodexSandboxMode::DangerFullAccess && prep.cwd.is_none() {
                     return Err(Fault::invalid("a restricted command requires a workspace"));
@@ -1216,25 +1191,153 @@ impl Service {
         }
     }
 
-    async fn maybe_codex_auto_compact(
+    async fn sync_codex_window(
+        &self,
+        run: &Run,
+        chat: &Chat,
+        prep: &PreparedTurnContext,
+        session: &Arc<AsyncMutex<CodexSession>>,
+    ) -> Result<Vec<Value>> {
+        let model = &prep.selected.model.spec;
+        let (trigger, usable) = compaction_limits(model, prep.cfg.model_auto_compact_token_limit);
+        let mut world = prep.world_state.clone();
+        let (mut cursor, tools) = {
+            let mut sess = session.lock().await;
+            world.tools_fragment = sess.mcp.render_tools_world_state_fragment();
+            if sess.binding.as_deref() != Some(&prep.checkpoint_key) {
+                let mut ctx =
+                    CodexContextState::new(chat.id.clone(), world.model_base_instructions.clone());
+                ctx.restore_window(&self.store, &prep.checkpoint_key, &world)
+                    .await?;
+                sess.context = ctx;
+                sess.binding = Some(prep.checkpoint_key.clone());
+            }
+            sess.context.record_world_state(world.clone());
+            let responses = model.wire == Wire::Responses;
+            let tools = build_codex_wire_tools(
+                &prep.cfg,
+                &sess.mcp,
+                responses,
+                model.image_input,
+                model.supports_search_tool.unwrap_or(responses),
+                &prep.sandbox,
+                &prep.collaboration_mode,
+                chat.settings.web_search_enabled,
+                chat.kind == "project" || chat.parent_id.is_none(),
+                prep.qq_bridge_enabled,
+                &prep.project_chat_tools,
+            );
+            sess.context.tool_definition_tokens =
+                super::truncate::approx_tokens_from_bytes(serde_json::to_vec(&tools)?.len());
+            (sess.context.synced_through_seq, tools)
+        };
+
+        // Read forward from the last durable boundary. Never skip early messages
+        // just because a chat contains more than one page after a restart.
+        const PAGE: i64 = 64;
+        let mut latest_user = None;
+        loop {
+            let batch = self
+                .store
+                .message_range_asc(&chat.id, cursor, i64::MAX, PAGE + 1)
+                .await?;
+            let page = &batch[..batch.len().min(PAGE as usize)];
+            let items: Vec<_> = page.iter().map(|m| m.item.clone()).collect();
+            let files = self
+                .store
+                .context_files(&chat.id, &items, model.image_input)
+                .await?;
+            let (more, needs_compact) = {
+                let mut sess = session.lock().await;
+                let ctx = &mut sess.context;
+                let mut estimate = ctx.estimated_total_tokens();
+                let mut more = false;
+                for (index, msg) in page.iter().enumerate() {
+                    let before = ctx.items.len();
+                    let at_reply = ctx
+                        .pending_usage
+                        .as_ref()
+                        .is_some_and(|(seq, _)| *seq == msg.seq);
+                    ctx.sync_from_store_messages(
+                        std::slice::from_ref(msg),
+                        &files,
+                        &prep.binding,
+                        prep.truncation,
+                    );
+                    if let Item::User { text, .. } = &msg.item {
+                        latest_user = Some((msg.seq, text.clone()));
+                    }
+                    // Scale by newly appended bytes, not the size of the whole chat.
+                    // Keep calls with their results across page boundaries.
+                    estimate = if at_reply {
+                        ctx.estimated_total_tokens()
+                    } else {
+                        estimate.saturating_add(super::truncate::estimate_wire_items_tokens(
+                            &ctx.items[before..],
+                        ))
+                    };
+                    more = index + 1 < batch.len();
+                    if estimate >= trigger
+                        && !batch
+                            .get(index + 1)
+                            .is_some_and(|next| matches!(next.item, Item::Tool { .. }))
+                    {
+                        break;
+                    }
+                }
+                cursor = ctx.synced_through_seq;
+                if !more
+                    && let Some((seq, text)) = latest_user.take()
+                    && seq > ctx.last_injected_user_seq
+                {
+                    for (_, item) in build_explicit_skill_injection_items(&text, &prep.skills) {
+                        ctx.push_item(item, prep.truncation);
+                    }
+                    ctx.last_injected_user_seq = seq;
+                }
+                let inside_batch = more
+                    && batch
+                        .iter()
+                        .find(|msg| msg.seq > cursor)
+                        .is_some_and(|next| matches!(next.item, Item::Tool { .. }));
+                (
+                    more,
+                    !inside_batch && ctx.estimated_total_tokens() >= trigger,
+                )
+            };
+            if needs_compact {
+                self.compact_codex_window(run, chat, prep, session, &world, &tools)
+                    .await?;
+            }
+            if !more {
+                break;
+            }
+            let current = self.store.run(&run.id).await?;
+            if current.cancel_requested || current.state != "running" {
+                return Err(Fault::conflict("run stopped while restoring context"));
+            }
+        }
+        let used = session.lock().await.context.estimated_total_tokens();
+        self.store.emit_ephemeral(
+            run,
+            "context.estimated",
+            json!({
+                "model_id": run.model_id, "used": used, "window": model.context_tokens,
+                "trigger": trigger, "usable": usable,
+            }),
+        );
+        Ok(tools)
+    }
+
+    async fn compact_codex_window(
         &self,
         run: &Run,
         chat: &Chat,
         prep: &PreparedTurnContext,
         session_arc: &Arc<AsyncMutex<CodexSession>>,
+        world: &WorldStateSnapshot,
+        tools: &[Value],
     ) -> Result<()> {
-        let needs_compact = {
-            let sess = session_arc.lock().await;
-            should_auto_compact(
-                &sess.context,
-                prep.model_context_window,
-                prep.cfg.model_auto_compact_token_limit,
-            )
-        };
-        if !needs_compact {
-            return Ok(());
-        }
-
         let _ = self
             .store
             .run_hooks(
@@ -1259,26 +1362,11 @@ impl Service {
 
         // 1. Try Remote Compaction V2 on OpenAI / ChatGPT Responses endpoints
         if supports_remote_v2 {
-            let (mut compact_input, wire_tools) = {
-                let sess = session_arc.lock().await;
-                let inp = sess
-                    .context
-                    .build_wire_input(prep.selected.model.spec.image_input);
-                let tools = build_codex_wire_tools(
-                    &prep.cfg,
-                    &sess.mcp,
-                    true,
-                    prep.selected.model.spec.image_input,
-                    true,
-                    &prep.sandbox,
-                    &prep.collaboration_mode,
-                    chat.settings.web_search_enabled,
-                    chat.kind == "project" || chat.parent_id.is_none(),
-                    prep.qq_bridge_enabled,
-                );
-                (inp, tools)
-            };
-            trim_trailing_outputs_for_remote_compact(&mut compact_input, prep.model_context_window);
+            let mut compact_input = session_arc.lock().await.context
+                .build_wire_input(prep.selected.model.spec.image_input);
+            let (_, usable) = compaction_limits(&prep.selected.model.spec, prep.cfg.model_auto_compact_token_limit);
+            let tool_tokens = session_arc.lock().await.context.tool_definition_tokens;
+            trim_trailing_outputs_for_remote_compact(&mut compact_input, usable.saturating_sub(tool_tokens));
             compact_input.push(remote_compaction_trigger_item());
             let req = build_codex_request_json(
                 &prep.selected,
@@ -1286,7 +1374,7 @@ impl Service {
                 chat.settings.service_tier.as_deref(),
                 Some(chat.id.as_str()),
                 compact_input,
-                wire_tools,
+                tools.to_vec(),
                 true,
             );
             if let Ok(reply) = provider::generate_raw_stream(
@@ -1314,21 +1402,11 @@ impl Service {
                     let replaced = build_v2_compacted_history(
                         &sess.context.items,
                         comp_item,
-                        &prep.world_state,
+                        world,
                     );
-                    sess.context.items = replaced;
-                    sess.context.baseline = Some(prep.world_state.clone());
-                    sess.context.window_number += 1;
-                    sess.context.last_server_total_tokens = None;
-                    sess.context.last_server_item_count = 0;
-                    let _ = self
-                        .store
-                        .emit_run(
-                            run,
-                            "context.compacted",
-                            json!({"mode": "codex_remote_v2", "window": sess.context.window_number}),
-                        )
-                        .await;
+                    sess.context.commit_window(
+                        &self.store, run, &prep.checkpoint_key, "codex_remote_v2", replaced, world,
+                    ).await?;
                     let _ = self
                         .store
                         .run_hooks(
@@ -1391,20 +1469,10 @@ impl Service {
         }
         let mut sess = session_arc.lock().await;
         let replaced =
-            build_local_compacted_history(&sess.context.items, &summary_text, &prep.world_state);
-        sess.context.items = replaced;
-        sess.context.baseline = Some(prep.world_state.clone());
-        sess.context.window_number += 1;
-        sess.context.last_server_total_tokens = None;
-        sess.context.last_server_item_count = 0;
-        let _ = self
-            .store
-            .emit_run(
-                run,
-                "context.compacted",
-                json!({"mode": "codex_local", "window": sess.context.window_number}),
-            )
-            .await;
+            build_local_compacted_history(&sess.context.items, &summary_text, world);
+        sess.context.commit_window(
+            &self.store, run, &prep.checkpoint_key, "codex_local", replaced, world,
+        ).await?;
         let _ = self
             .store
             .run_hooks(

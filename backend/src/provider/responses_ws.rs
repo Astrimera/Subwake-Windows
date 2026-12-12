@@ -46,7 +46,7 @@ struct PooledWs {
     last_used: Instant,
 }
 
-static WS_CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+static WS_CLIENT: OnceLock<Mutex<Option<(String, reqwest::Client)>>> = OnceLock::new();
 static WS_POOL: OnceLock<Mutex<HashMap<PoolKey, PooledWs>>> = OnceLock::new();
 static WS_COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
@@ -54,7 +54,12 @@ static WS_COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 pub(super) enum WsAttempt {
     Completed(Reply),
     /// Handshake or pre-output transport failed cleanly; caller should fall back to HTTP SSE.
-    FallbackToHttp(String),
+    FallbackToHttp {
+        reason: String,
+        /// True when fallback happened due to a live transport/network/empty failure rather than
+        /// protocol-level WebSocket non-support (e.g. HTTP 404/405/426).
+        transient_failure: bool,
+    },
 }
 
 /// Whether WebSocket transport should be attempted for this endpoint.
@@ -108,23 +113,77 @@ fn mark_cooldown(endpoint: &Url) {
     guard.insert(endpoint_key(endpoint), Instant::now() + UNSUPPORTED_COOLDOWN);
 }
 
-fn ws_http1_client(endpoint: &Url) -> Result<&'static reqwest::Client> {
+pub(super) fn reset_all_for_proxy_change() {
+    if let Some(slot) = WS_CLIENT.get() {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+    if let Some(pool) = WS_POOL.get() {
+        pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(cooldown) = WS_COOLDOWN.get() {
+        cooldown.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+fn build_ws_http1_client(local: bool) -> std::result::Result<reqwest::Client, String> {
+    use crate::extensions::http_endpoint;
+    let builder = if local {
+        http_endpoint::direct_builder()
+    } else {
+        super::system_proxy::apply_dynamic_proxy(reqwest::Client::builder())
+    };
+    builder
+        .http1_only()
+        .connect_timeout(HANDSHAKE_TIMEOUT)
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn ws_http1_client(endpoint: &Url) -> Result<reqwest::Client> {
     use crate::extensions::http_endpoint;
     static DIRECT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
     let local = http_endpoint::loopback_http(endpoint);
-    let clients = if local { &DIRECT } else { &WS_CLIENT };
-    let cell = clients.get_or_init(|| {
-        let builder = if local { http_endpoint::direct_builder() } else { reqwest::Client::builder() };
-        builder
-            .http1_only()
-            .connect_timeout(HANDSHAKE_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| e.to_string())
-    });
-    match cell {
-        Ok(client) => Ok(client),
-        Err(err) => Err(Fault::internal(format!("WebSocket HTTP/1.1 client unavailable: {err}"))),
+    if local {
+        return DIRECT
+            .get_or_init(|| build_ws_http1_client(true))
+            .as_ref()
+            .cloned()
+            .map_err(|err| {
+                Fault::internal(format!("WebSocket HTTP/1.1 client unavailable: {err}"))
+            });
+    }
+    let live_fp = super::system_proxy::current_fingerprint();
+    let slot = WS_CLIENT.get_or_init(|| Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_fp, client)) = guard.as_ref()
+        && *cached_fp == live_fp
+    {
+        return Ok(client.clone());
+    }
+    if guard.is_some() {
+        if let Some(pool) = WS_POOL.get() {
+            pool.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if let Some(cooldown) = WS_COOLDOWN.get() {
+            cooldown.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+    let fresh = build_ws_http1_client(false).map_err(|err| {
+        Fault::internal(format!("WebSocket HTTP/1.1 client unavailable: {err}"))
+    })?;
+    *guard = Some((live_fp, fresh.clone()));
+    Ok(fresh)
+}
+
+fn reset_ws_http1_client(endpoint: &Url) {
+    if !crate::extensions::http_endpoint::loopback_http(endpoint) {
+        super::system_proxy::invalidate_cache();
+        if let Some(slot) = WS_CLIENT.get() {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
     }
 }
 
@@ -232,10 +291,17 @@ async fn connect_ws(
         req = req.bearer_auth(secret);
     }
 
-    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, req.send())
-        .await
-        .map_err(|_| ("WebSocket handshake timed out".to_owned(), false))?
-        .map_err(|e| (format!("WebSocket handshake failed: {e}"), false))?;
+    let response = match tokio::time::timeout(HANDSHAKE_TIMEOUT, req.send()).await {
+        Err(_) => {
+            reset_ws_http1_client(endpoint);
+            return Err(("WebSocket handshake timed out".to_owned(), false));
+        }
+        Ok(Err(e)) => {
+            reset_ws_http1_client(endpoint);
+            return Err((format!("WebSocket handshake failed: {e}"), false));
+        }
+        Ok(Ok(resp)) => resp,
+    };
 
     if let Some(access) = access {
         chatgpt_affinity::observe_response(
@@ -352,7 +418,10 @@ where
                     mark_cooldown(endpoint);
                 }
                 tracing::debug!(endpoint = %endpoint, reason = %reason, "Responses WebSocket unavailable; falling back to HTTP SSE");
-                return Ok(WsAttempt::FallbackToHttp(reason));
+                return Ok(WsAttempt::FallbackToHttp {
+                    reason,
+                    transient_failure: !unsupported,
+                });
             }
         },
     };
@@ -374,9 +443,10 @@ where
                     if let Err(err2) =
                         write_ws_frame(&mut fresh, 0x1, full_payload.to_string().as_bytes()).await
                     {
-                        return Ok(WsAttempt::FallbackToHttp(format!(
-                            "WebSocket fresh write failed: {err2}"
-                        )));
+                        return Ok(WsAttempt::FallbackToHttp {
+                            reason: format!("WebSocket fresh write failed: {err2}"),
+                            transient_failure: true,
+                        });
                     }
                     stream = fresh;
                 }
@@ -384,11 +454,17 @@ where
                     if unsupported {
                         mark_cooldown(endpoint);
                     }
-                    return Ok(WsAttempt::FallbackToHttp(reason2));
+                    return Ok(WsAttempt::FallbackToHttp {
+                        reason: reason2,
+                        transient_failure: !unsupported,
+                    });
                 }
             }
         } else {
-            return Ok(WsAttempt::FallbackToHttp(reason));
+            return Ok(WsAttempt::FallbackToHttp {
+                reason,
+                transient_failure: true,
+            });
         }
     }
 
@@ -397,6 +473,8 @@ where
     let mut pending_reasoning = String::new();
     let mut received_text = 0usize;
     let mut emitted_any_text = false;
+    let mut saw_any_frame = false;
+    let mut retried_stale_socket = false;
     let mut last_flush = tokio::time::Instant::now();
     let mut last_reasoning_flush = tokio::time::Instant::now();
     let mut last_progress = tokio::time::Instant::now();
@@ -409,9 +487,10 @@ where
                 msg = read_ws_message(&mut stream) => msg,
                 _ = tokio::time::sleep_until(progress_deadline) => {
                     if !emitted_any_text {
-                        return Ok(WsAttempt::FallbackToHttp(
-                            "WebSocket made no semantic progress before its idle deadline".into(),
-                        ));
+                        return Ok(WsAttempt::FallbackToHttp {
+                            reason: "WebSocket made no semantic progress before its idle deadline".into(),
+                            transient_failure: true,
+                        });
                     }
                     return Err(Fault::upstream_transport(
                         "upstream WebSocket made no semantic progress before its idle deadline",
@@ -432,9 +511,10 @@ where
                 msg = read_ws_message(&mut stream) => msg,
                 _ = tokio::time::sleep_until(progress_deadline) => {
                     if !emitted_any_text {
-                        return Ok(WsAttempt::FallbackToHttp(
-                            "WebSocket made no semantic progress before its idle deadline".into(),
-                        ));
+                        return Ok(WsAttempt::FallbackToHttp {
+                            reason: "WebSocket made no semantic progress before its idle deadline".into(),
+                            transient_failure: true,
+                        });
                     }
                     return Err(Fault::upstream_transport(
                         "upstream WebSocket made no semantic progress before its idle deadline",
@@ -456,28 +536,78 @@ where
         };
 
         let msg = match msg {
-            Ok(Some(text_frame)) => text_frame,
+            Ok(Some(text_frame)) => {
+                saw_any_frame = true;
+                text_frame
+            }
             Ok(None) => {
+                // If a reused pooled WS socket was half-closed by upstream/proxy before returning
+                // even a single frame, reconnect once with the full payload before falling back.
+                if reused_connection && !saw_any_frame && !retried_stale_socket && !emitted_any_text {
+                    retried_stale_socket = true;
+                    if let Ok(mut fresh) = connect_ws(endpoint, selected, access, prompt).await {
+                        let (full_payload, _) = build_create_payload(
+                            request,
+                            None,
+                            &instructions_hash,
+                            &tools_hash,
+                            &input_hashes,
+                        );
+                        if write_ws_frame(&mut fresh, 0x1, full_payload.to_string().as_bytes())
+                            .await
+                            .is_ok()
+                        {
+                            stream = fresh;
+                            last_progress = tokio::time::Instant::now();
+                            continue;
+                        }
+                    }
+                }
                 if !emitted_any_text && !events.done() {
-                    return Ok(WsAttempt::FallbackToHttp(
-                        "WebSocket closed before response completed".into(),
-                    ));
+                    return Ok(WsAttempt::FallbackToHttp {
+                        reason: "WebSocket closed before response completed".into(),
+                        transient_failure: true,
+                    });
                 }
                 break;
             }
             Err(err) if err.kind() != std::io::ErrorKind::Other => {
-                if !emitted_any_text {
-                    return Ok(WsAttempt::FallbackToHttp(format!(
-                        "WebSocket read error: {err}"
-                    )));
+                if reused_connection && !saw_any_frame && !retried_stale_socket && !emitted_any_text {
+                    retried_stale_socket = true;
+                    if let Ok(mut fresh) = connect_ws(endpoint, selected, access, prompt).await {
+                        let (full_payload, _) = build_create_payload(
+                            request,
+                            None,
+                            &instructions_hash,
+                            &tools_hash,
+                            &input_hashes,
+                        );
+                        if write_ws_frame(&mut fresh, 0x1, full_payload.to_string().as_bytes())
+                            .await
+                            .is_ok()
+                        {
+                            stream = fresh;
+                            last_progress = tokio::time::Instant::now();
+                            continue;
+                        }
+                    }
                 }
-                return Err(Fault::upstream_transport("upstream WebSocket disconnected"));
+                if !emitted_any_text {
+                    return Ok(WsAttempt::FallbackToHttp {
+                        reason: format!("WebSocket read error: {err}"),
+                        transient_failure: true,
+                    });
+                }
+                return Err(Fault::upstream_transport(format!(
+                    "upstream WebSocket disconnected ({err})"
+                )));
             }
             Err(_) => {
                 if !emitted_any_text {
-                    return Ok(WsAttempt::FallbackToHttp(
-                        "WebSocket read timed out before first token".into(),
-                    ));
+                    return Ok(WsAttempt::FallbackToHttp {
+                        reason: "WebSocket read timed out before first token".into(),
+                        transient_failure: true,
+                    });
                 }
                 return Err(Fault::upstream_transport("upstream WebSocket timed out"));
             }
@@ -487,9 +617,10 @@ where
             Ok(v) => v,
             Err(_) => {
                 if !emitted_any_text {
-                    return Ok(WsAttempt::FallbackToHttp(
-                        "WebSocket returned non-JSON frame".into(),
-                    ));
+                    return Ok(WsAttempt::FallbackToHttp {
+                        reason: "WebSocket returned non-JSON frame".into(),
+                        transient_failure: true,
+                    });
                 }
                 return Err(Fault::upstream("invalid JSON from upstream WebSocket"));
             }
@@ -500,8 +631,12 @@ where
             Err(err) => {
                 // If an incremental `previous_response_id` was rejected before output started,
                 // seamlessly fall back to HTTP SSE with full history.
-                if !emitted_any_text && (incremental || reused_connection) {
-                    return Ok(WsAttempt::FallbackToHttp(err.message));
+                if !emitted_any_text && (incremental || reused_connection) && !err.is_rate_limited() {
+                    let transient_failure = err.is_transient_transport();
+                    return Ok(WsAttempt::FallbackToHttp {
+                        reason: err.message,
+                        transient_failure,
+                    });
                 }
                 return Err(err);
             }
@@ -575,13 +710,22 @@ where
 
     let mut reply = match events.result(binding) {
         Ok(reply) => reply,
-        Err(err) if !emitted_any_text => return Ok(WsAttempt::FallbackToHttp(err.message)),
+        Err(err) if !emitted_any_text => {
+            let transient_failure = err.is_transient_transport();
+            return Ok(WsAttempt::FallbackToHttp {
+                reason: err.message,
+                transient_failure,
+            });
+        }
         Err(err) => return Err(err),
     };
     reply.streamed = true;
     if let Err(err) = validate_reply(&reply) {
         if super::is_empty_reply_error(&err) {
-            return Ok(WsAttempt::FallbackToHttp(err.message));
+            return Ok(WsAttempt::FallbackToHttp {
+                reason: err.message,
+                transient_failure: true,
+            });
         }
         return Err(err);
     }
@@ -998,7 +1142,9 @@ mod tests {
         .await?;
         let reply1 = match res1 {
             WsAttempt::Completed(r) => r,
-            WsAttempt::FallbackToHttp(msg) => panic!("unexpected fallback on step 1: {msg}"),
+            WsAttempt::FallbackToHttp { reason: msg, .. } => {
+                panic!("unexpected fallback on step 1: {msg}")
+            }
         };
         assert_eq!(reply1.response_id.as_deref(), Some("resp_step_1"));
         assert_eq!(texts1.concat(), "Step 1");
@@ -1038,7 +1184,9 @@ mod tests {
         .await?;
         let reply2 = match res2 {
             WsAttempt::Completed(r) => r,
-            WsAttempt::FallbackToHttp(msg) => panic!("unexpected fallback on step 2: {msg}"),
+            WsAttempt::FallbackToHttp { reason: msg, .. } => {
+                panic!("unexpected fallback on step 2: {msg}")
+            }
         };
         assert_eq!(reply2.text, "Done!");
         assert_eq!(texts2.concat(), "Done!");

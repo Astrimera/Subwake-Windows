@@ -1,8 +1,8 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
-import type { BuiltinBrowserStatus, BuiltinBrowserTabSummary } from "../types/protocol";
+import type { BuiltinBrowserStatus, BuiltinBrowserTabSummary, V1Project } from "../types/protocol";
 import {
   BROWSER_VIEWPORT_PRESETS,
   computeFittedViewport,
@@ -18,6 +18,7 @@ import {
   IconChevronDown,
   IconChevronRight,
   IconExternalLink,
+  IconFolder,
   IconGlobe,
   IconMaximize,
   IconMinimize,
@@ -40,6 +41,8 @@ export interface BrowserPanelProps {
   roomPlacement?: "wall" | "focused";
   /** Display mode: full workspace page or right-side split dock alongside chat. */
   mode: "page" | "dock";
+  projectId: string | null | undefined;
+  projects: ReadonlyMap<string, V1Project>;
   /** Coordinator display name (e.g. "Kevin") for personalized start page title. */
   coordinatorName?: string | null;
   /** Dock width in pixels (only used when mode === "dock"). */
@@ -89,6 +92,8 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   occluded,
   roomPlacement,
   mode,
+  projectId,
+  projects,
   coordinatorName = null,
   dockWidth = 560,
   onChangeDockWidth,
@@ -101,7 +106,6 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const omniboxRef = useRef<HTMLInputElement | null>(null);
   const resMenuRef = useRef<HTMLDivElement | null>(null);
-  const unmountedRef = useRef(false);
   const [urlDraft, setUrlDraft] = useState("");
   const [omniboxFocused, setOmniboxFocused] = useState(false);
   const [startSearchDraft, setStartSearchDraft] = useState("");
@@ -113,11 +117,24 @@ export const BrowserPanel = React.memo(function BrowserPanel({
     height: 0,
   });
 
-  const tabs = status?.tabs ?? [];
-  const activeTab = useMemo(
-    () => tabs.find((item) => item.active) ?? tabs[0] ?? null,
-    [tabs]
-  );
+  const [pickedProject, setPickedProject] = useState<string | null | undefined>();
+  useEffect(() => {
+    if (!active && mode === "page") setPickedProject(undefined);
+  }, [active, mode]);
+  const groupId = mode === "page" && pickedProject !== undefined ? pickedProject : projectId;
+  const groups = useMemo(() => {
+    const result = new Map<string | null, BuiltinBrowserTabSummary[]>([[null, []]]);
+    for (const tab of status?.tabs ?? []) {
+      const id = tab.project_id ?? null;
+      if (!result.has(id)) result.set(id, []);
+      result.get(id)!.push(tab);
+    }
+    if (groupId !== undefined && !result.has(groupId)) result.set(groupId, []);
+    return result;
+  }, [status?.tabs, groupId]);
+  const tabs = groupId === undefined ? [] : groups.get(groupId) ?? [];
+  const activeTab = tabs.find(tab => tab.selected_in_project) ?? tabs.find(tab => tab.active) ?? tabs[0] ?? null;
+  const groupName = (id: string | null) => id === null ? t("browser.noProject") : projects.get(id)?.title || id;
 
   const tabId = activeTab?.id;
   const tabUrl = activeTab?.url;
@@ -151,6 +168,12 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   const showStartPage = isBlankTab(activeTab);
   const effectiveOccluded = occluded || resMenuOpen;
   const shouldShowNativeView = active && !effectiveOccluded && !showStartPage;
+  useLayoutEffect(() => {
+    omniboxRef.current?.blur();
+    setOmniboxFocused(false);
+    setStartSearchDraft("");
+    setResMenuOpen(false);
+  }, [groupId]);
 
   // Close resolution preset menu on outside click or Escape
   useEffect(() => {
@@ -172,7 +195,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   }, [resMenuOpen]);
 
   // Sync omnibox text from active tab URL when user is not typing
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (omniboxFocused) return;
     const rawUrl = activeTab?.url || "";
     setUrlDraft(rawUrl === "about:blank" ? "" : rawUrl);
@@ -180,20 +203,20 @@ export const BrowserPanel = React.memo(function BrowserPanel({
 
   const runAction = useCallback(
     async (payload: Record<string, unknown>) => {
-      if (!hasDesktopBridge()) return;
+      if (!hasDesktopBridge() || groupId === undefined) return;
       try {
-        await desktopBridge.runBuiltinBrowserAction(payload);
+        await desktopBridge.runBuiltinBrowserAction({ project_id: groupId, tab_id: tabId, ...payload });
         const fresh = await desktopBridge.getBuiltinBrowserStatus();
         if (fresh && onStatusChange) onStatusChange(fresh);
       } catch {
         // non-fatal UI command error
       }
     },
-    [onStatusChange]
+    [onStatusChange, groupId, tabId]
   );
 
   const syncViewport = useCallback(() => {
-    if (!active || unmountedRef.current) return;
+    if (!active) return;
     const el = viewportRef.current;
     if (el) {
       const rect = el.getBoundingClientRect();
@@ -205,7 +228,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
       if (!hasDesktopBridge()) return;
       if (!shouldShowNativeView || nextW < 80 || nextH < 80) {
         void desktopBridge
-          .setBuiltinBrowserViewport({ visible: false, owner: mode })
+          .setBuiltinBrowserViewport({ visible: false, owner: mode, project_id: groupId })
           .catch(() => {});
         return;
       }
@@ -213,6 +236,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
         .setBuiltinBrowserViewport({
           visible: true,
           owner: mode,
+          project_id: groupId,
           x: Math.round(rect.left),
           y: Math.round(rect.top),
           width: nextW,
@@ -223,13 +247,13 @@ export const BrowserPanel = React.memo(function BrowserPanel({
     }
     if (hasDesktopBridge()) {
       void desktopBridge
-        .setBuiltinBrowserViewport({ visible: false, owner: mode })
+        .setBuiltinBrowserViewport({ visible: false, owner: mode, project_id: groupId })
         .catch(() => {});
     }
-  }, [active, mode, shouldShowNativeView]);
+  }, [active, mode, shouldShowNativeView, groupId]);
 
   // Keep native Chromium WebContentsView pixel-locked to viewportRef (and measure stage size for framed bezel)
-  useEffect(() => {
+  useLayoutEffect(() => {
     let rafId = 0;
     const schedule = () => {
       if (rafId) cancelAnimationFrame(rafId);
@@ -238,7 +262,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
         syncViewport();
       });
     };
-    schedule();
+    syncViewport();
 
     const el = viewportRef.current;
     let observer: ResizeObserver | null = null;
@@ -258,13 +282,11 @@ export const BrowserPanel = React.memo(function BrowserPanel({
 
   // Ensure native view hides when this panel deactivates or unmounts while active
   // (unless explicitly handing off directly between page <-> dock via onSwitchMode).
-  useEffect(() => {
-    unmountedRef.current = false;
+  useLayoutEffect(() => {
     if (active) {
       skipHideOnDeactivateRef.current = false;
     }
     return () => {
-      unmountedRef.current = true;
       if (active && !skipHideOnDeactivateRef.current && hasDesktopBridge()) {
         void desktopBridge
           .setBuiltinBrowserViewport({ visible: false, owner: mode })
@@ -368,8 +390,26 @@ export const BrowserPanel = React.memo(function BrowserPanel({
         />
       ) : null}
 
-      {/* Top Tab Strip */}
+      {mode === "page" && (
+        <nav className="cy-browser-groups" aria-label={t("browser.projectGroups")}>
+          {[...groups].map(([id, items]) => (
+            <button type="button" key={id ?? ""} aria-pressed={id === groupId}
+              title={id ? projects.get(id)?.root || groupName(id) : groupName(id)}
+              onClick={() => setPickedProject(id)}>
+              {id ? <IconFolder size={14} /> : <IconGlobe size={14} />}
+              <span className="cy-browser-group-title">{groupName(id)}</span>
+              <span className="cy-browser-group-count">{items.length}</span>
+            </button>
+          ))}
+        </nav>
+      )}
       <div className="cy-browser-tabstrip">
+        {mode === "dock" && groupId !== undefined && (
+          <span className="cy-browser-dock-group" title={groupName(groupId)}>
+            {groupId ? <IconFolder size={14} /> : <IconGlobe size={14} />}
+            <span className="cy-browser-group-title">{groupName(groupId)}</span>
+          </span>
+        )}
         <div className="cy-browser-tabs-scroll" role="tablist">
           {tabs.length === 0 ? (
             <button
@@ -392,9 +432,9 @@ export const BrowserPanel = React.memo(function BrowserPanel({
                   key={tab.id}
                   role="tab"
                   tabIndex={0}
-                  aria-selected={tab.active}
+                  aria-selected={tab.id === tabId}
                   title={tab.url || title}
-                  className={cn("cy-browser-tab", tab.active && "is-active")}
+                  className={cn("cy-browser-tab", tab.id === tabId && "is-active")}
                   onClick={() => void runAction({ action: "switch_tab", tab_id: tab.id })}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.key === " ") {
@@ -644,7 +684,6 @@ export const BrowserPanel = React.memo(function BrowserPanel({
               aria-label={t("browser.collapseDock")}
               onClick={(e) => {
                 e.stopPropagation();
-                unmountedRef.current = true;
                 if (hasDesktopBridge()) {
                   void desktopBridge.setBuiltinBrowserViewport({ visible: false }).catch(() => {});
                 }
@@ -666,7 +705,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
       {/* Embedded Native Chromium Viewport Stage */}
       <div className={cn("cy-browser-stage", !showStartPage && "is-framed")}>
         <div ref={viewportRef} className="cy-browser-viewport-host">
-          {showStartPage ? (
+          {groupId === undefined ? <div className="cy-browser-occluded">{t("app.loading")}</div> : showStartPage ? (
             <div className="cy-browser-start">
               <div className="cy-browser-start-inner">
                 <div className="cy-browser-start-brand">

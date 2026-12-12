@@ -145,7 +145,21 @@ function pickHumanPointInRect(rect, opts = {}) {
   const rand = createRng(opts.seed);
 
   const tag = typeof opts.tag === "string" ? opts.tag.toLowerCase() : "";
-  const isTextField = (tag === "input" || tag === "textarea") && w >= 88;
+  const inputType = typeof opts.inputType === "string" ? opts.inputType.toLowerCase() : "";
+  const nonTextInputTypes = new Set([
+    "range",
+    "checkbox",
+    "radio",
+    "button",
+    "submit",
+    "reset",
+    "color",
+    "file",
+    "image",
+    "hidden",
+  ]);
+  const isTextField =
+    (tag === "textarea" || (tag === "input" && !nonTextInputTypes.has(inputType))) && w >= 88;
   const cx = isTextField
     ? left + w * (0.24 + rand() * 0.20)
     : left + w * 0.5;

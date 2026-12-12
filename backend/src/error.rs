@@ -49,6 +49,16 @@ impl Fault {
             ..Self::upstream(message)
         }
     }
+    pub fn upstream_transport_with_retry_after(
+        message: impl Into<String>,
+        retry_after_ms: Option<i64>,
+    ) -> Self {
+        Self {
+            transient_transport: true,
+            retry_after_ms,
+            ..Self::upstream(message)
+        }
+    }
     pub fn rate_limited(message: impl Into<String>, retry_after_ms: Option<i64>) -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,

@@ -1,3 +1,5 @@
+mod catalog_version;
+
 use super::{
     model_config::{ModelAuth, ModelSpec, Wire},
     registry::{Model, delete_model_record, select_models},
@@ -30,7 +32,6 @@ use tokio_util::sync::CancellationToken;
 pub const DEFAULT_ISSUER: &str = "https://auth.openai.com";
 pub const DEFAULT_API_BASE: &str = "https://chatgpt.com/backend-api";
 pub const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-pub const CLIENT_VERSION: &str = "0.167.0";
 pub const ORIGINATOR: &str = "codex_cli_rs";
 pub const OAUTH_SCOPES: &str =
     "openid profile email offline_access api.connectors.read api.connectors.invoke";
@@ -158,6 +159,7 @@ pub struct ChatgptAccess {
     pub row_id: String,
     pub access_token: String,
     pub account_id: String,
+    pub client_version: String,
 }
 
 #[derive(Clone)]
@@ -557,19 +559,61 @@ async fn exchange_authorization_code(
     code: &str,
 ) -> Result<StoredTokens> {
     let token_url = format!("{}/oauth/token", issuer.trim_end_matches('/'));
-    let response = client
-        .post(&token_url)
-        .timeout(Duration::from_secs(30))
-        .form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", CLIENT_ID),
-            ("code", code),
-            ("redirect_uri", redirect_uri),
-            ("code_verifier", verifier),
-        ])
-        .send()
-        .await
-        .map_err(|_| Fault::upstream("failed to reach OpenAI OAuth token endpoint"))?;
+    let parsed_url = Url::parse(&token_url).ok();
+    let base_client = parsed_url
+        .as_ref()
+        .and_then(|u| super::effective_client(client, u).ok());
+    let mut response = None;
+    let mut last_err = None;
+    for attempt in 1..=2u32 {
+        let retry_client = if attempt > 1 {
+            parsed_url
+                .as_ref()
+                .and_then(|u| super::build_fresh_retry_client(u, false))
+        } else {
+            None
+        };
+        let active_client = retry_client
+            .as_ref()
+            .or(base_client.as_ref())
+            .unwrap_or(client);
+        match active_client
+            .post(&token_url)
+            .timeout(Duration::from_secs(30))
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", CLIENT_ID),
+                ("code", code),
+                ("redirect_uri", redirect_uri),
+                ("code_verifier", verifier),
+            ])
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                response = Some(resp);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    let response = match response {
+        Some(resp) => resp,
+        None => {
+            let cause = last_err
+                .as_ref()
+                .map(super::describe_transport_cause)
+                .unwrap_or_default();
+            let msg = if cause.is_empty() {
+                "failed to reach OpenAI OAuth token endpoint".to_owned()
+            } else {
+                format!("failed to reach OpenAI OAuth token endpoint ({cause})")
+            };
+            return Err(Fault::upstream_transport(msg));
+        }
+    };
 
     if !response.status().is_success() {
         return Err(Fault::upstream(format!(
@@ -784,7 +828,7 @@ pub fn apply_chatgpt_headers(
         .header("originator", ORIGINATOR)
         .header(
             reqwest::header::USER_AGENT,
-            format!("{ORIGINATOR}/{CLIENT_VERSION}"),
+            format!("{ORIGINATOR}/{}", access.client_version),
         )
         .header(
             reqwest::header::ACCEPT,
@@ -970,6 +1014,7 @@ fn fallback_chatgpt_models(base_url: &str) -> Vec<ModelSpec> {
             wire: Wire::Responses,
             auth: ModelAuth::Chatgpt,
             context_tokens: *ctx,
+            context_policy: None,
             efforts: efforts.iter().map(|s| (*s).to_owned()).collect(),
             service_tiers: vec![super::model_config::ServiceTierOption {
                 id: "priority".to_owned(),
@@ -1148,6 +1193,7 @@ fn parse_chatgpt_models_catalog(body: &Value, base_url: &str) -> Vec<ModelSpec> 
             wire: Wire::Responses,
             auth: ModelAuth::Chatgpt,
             context_tokens,
+            context_policy: Some(super::model_config::ContextPolicy::from_catalog(item, context_tokens)),
             efforts,
             service_tiers,
             image_input,
@@ -1443,11 +1489,26 @@ impl Store {
     /// Switches active ChatGPT account to another connected account when the current account
     /// hits HTTP 429 rate-limit / quota exhaustion. Never downgrades a paid account (pro/plus/team/enterprise)
     /// to a `free` account whose Codex model entitlements would reject Pro/Plus models.
+    #[cfg(test)]
     pub async fn try_failover_chatgpt_account(
         &self,
         failed_row_id: &str,
     ) -> Result<Option<ChatgptAccountSummary>> {
-        self.failover_chatgpt_account_inner(failed_row_id, false).await
+        let mut excluded = std::collections::HashSet::new();
+        excluded.insert(failed_row_id.to_owned());
+        self.failover_chatgpt_account_inner(failed_row_id, &excluded, false)
+            .await
+    }
+
+    /// Switches active ChatGPT account to another connected account not yet tried during
+    /// this request (used when multiple accounts are connected and more than one hits HTTP 429).
+    pub async fn try_failover_chatgpt_account_excluding(
+        &self,
+        failed_row_id: &str,
+        excluded_row_ids: &std::collections::HashSet<String>,
+    ) -> Result<Option<ChatgptAccountSummary>> {
+        self.failover_chatgpt_account_inner(failed_row_id, excluded_row_ids, false)
+            .await
     }
 
     /// Switches away from a ChatGPT account (typically `free`) that rejected the requested Codex model
@@ -1456,12 +1517,16 @@ impl Store {
         &self,
         failed_row_id: &str,
     ) -> Result<Option<ChatgptAccountSummary>> {
-        self.failover_chatgpt_account_inner(failed_row_id, true).await
+        let mut excluded = std::collections::HashSet::new();
+        excluded.insert(failed_row_id.to_owned());
+        self.failover_chatgpt_account_inner(failed_row_id, &excluded, true)
+            .await
     }
 
     async fn failover_chatgpt_account_inner(
         &self,
         failed_row_id: &str,
+        excluded_row_ids: &std::collections::HashSet<String>,
         require_paid: bool,
     ) -> Result<Option<ChatgptAccountSummary>> {
         let mut tx = self.write().await?;
@@ -1477,7 +1542,7 @@ impl Store {
             .map(str::trim)
             .is_some_and(|p| !p.is_empty() && !p.eq_ignore_ascii_case("free"));
         let must_be_paid = require_paid || failed_is_paid;
-        let candidate: Option<AccountRow> = sqlx::query_as(
+        let candidates: Vec<AccountRow> = sqlx::query_as(
             "SELECT id,account_id,email,plan_type,user_id,source,tokens,expires_at,quota,quota_updated_at,updated_at,is_active
              FROM chatgpt_accounts
              WHERE id <> ?
@@ -1486,13 +1551,15 @@ impl Store {
                CASE WHEN lower(trim(COALESCE(plan_type, ''))) = 'free' THEN 1 ELSE 0 END ASC,
                COALESCE(json_extract(quota, '$.limit_reached'), 0) ASC,
                updated_at DESC,
-               id DESC
-             LIMIT 1",
+               id DESC",
         )
         .bind(failed_row_id)
         .bind(i64::from(must_be_paid))
-        .fetch_optional(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+        let candidate = candidates
+            .into_iter()
+            .find(|row| !excluded_row_ids.contains(&row.0));
         let Some((
             row_id,
             account_id,
@@ -1581,6 +1648,7 @@ impl Store {
                 "subscription account changed during request",
             ));
         }
+        let client_version = catalog_version::last_good(self).await?;
         let raw = secret::unprotect(&blob)?;
         let stored: StoredTokens = serde_json::from_str(&raw)
             .map_err(|_| Fault::invalid("stored ChatGPT credential is corrupted"))?;
@@ -1592,6 +1660,7 @@ impl Store {
         if !needs_refresh {
             return Ok(ChatgptAccess {
                 row_id,
+                client_version,
                 access_token: stored.access_token,
                 account_id: stored.account_id,
             });
@@ -1603,27 +1672,118 @@ impl Store {
         } else {
             "proactive_expiry"
         };
-        let response = client
-            .post(&token_url)
-            .timeout(Duration::from_secs(30))
-            .json(&json!({
-                "client_id": stored.client_id,
-                "grant_type": "refresh_token",
-                "refresh_token": stored.refresh_token,
-                "refresh_reason": reason,
-            }))
-            .send()
-            .await
-            .map_err(|_| Fault::upstream("failed to reach OpenAI OAuth token refresh endpoint"))?;
+        let payload = json!({
+            "client_id": stored.client_id,
+            "grant_type": "refresh_token",
+            "refresh_token": stored.refresh_token,
+            "refresh_reason": reason,
+        });
+        let parsed_token_url = Url::parse(&token_url).ok();
+        let base_refresh_client = parsed_token_url
+            .as_ref()
+            .and_then(|url| super::effective_client(client, url).ok());
+        let mut refresh_response = None;
+        let mut last_refresh_error: Option<Fault> = None;
+        for refresh_attempt in 1..=3u32 {
+            let fresh_client = if refresh_attempt > 1 {
+                parsed_token_url
+                    .as_ref()
+                    .and_then(|url| super::build_fresh_retry_client(url, refresh_attempt >= 3))
+            } else {
+                None
+            };
+            let active_client = fresh_client
+                .as_ref()
+                .or(base_refresh_client.as_ref())
+                .unwrap_or(client);
+            match active_client
+                .post(&token_url)
+                .timeout(Duration::from_secs(30))
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(resp)
+                    if resp.status().is_server_error()
+                        || resp.status() == reqwest::StatusCode::REQUEST_TIMEOUT
+                        || resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS =>
+                {
+                    let code = resp.status().as_u16();
+                    last_refresh_error = Some(Fault::upstream_transport(format!(
+                        "ChatGPT token refresh temporarily failed (HTTP {code})"
+                    )));
+                    if refresh_attempt < 3 {
+                        let delay_ms = if cfg!(test) {
+                            40 * u64::from(refresh_attempt)
+                        } else {
+                            600 * u64::from(refresh_attempt)
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    refresh_response = Some(resp);
+                    break;
+                }
+                Ok(resp) => {
+                    refresh_response = Some(resp);
+                    break;
+                }
+                Err(err) => {
+                    let cause = super::describe_transport_cause(&err);
+                    let detail = if cause.is_empty() {
+                        "failed to reach OpenAI OAuth token refresh endpoint".to_owned()
+                    } else {
+                        format!("failed to reach OpenAI OAuth token refresh endpoint ({cause})")
+                    };
+                    last_refresh_error = Some(Fault::upstream_transport(detail));
+                    if refresh_attempt < 3 {
+                        let delay_ms = if cfg!(test) {
+                            40 * u64::from(refresh_attempt)
+                        } else {
+                            600 * u64::from(refresh_attempt)
+                        };
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        let response = match refresh_response {
+            Some(resp) => resp,
+            None => {
+                if rejected.is_none() && stored.expires_at > now_secs {
+                    return Ok(ChatgptAccess {
+                        row_id,
+                        client_version,
+                        access_token: stored.access_token,
+                        account_id: stored.account_id,
+                    });
+                }
+                return Err(last_refresh_error.unwrap_or_else(|| {
+                    Fault::upstream_transport("failed to reach OpenAI OAuth token refresh endpoint")
+                }));
+            }
+        };
 
         if !response.status().is_success() {
             if rejected.is_none() && stored.expires_at > now_secs {
                 // Proactive refresh temporarily failed while existing access token is still valid.
                 return Ok(ChatgptAccess {
                     row_id,
+                    client_version,
                     access_token: stored.access_token,
                     account_id: stored.account_id,
                 });
+            }
+            if response.status().is_server_error()
+                || response.status() == reqwest::StatusCode::REQUEST_TIMEOUT
+                || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+            {
+                return Err(Fault::upstream_transport(format!(
+                    "ChatGPT token refresh temporarily failed (HTTP {})",
+                    response.status().as_u16()
+                )));
             }
             return Err(Fault::upstream(format!(
                 "ChatGPT token refresh failed (HTTP {}); please sign in again or re-import from Codex",
@@ -1674,6 +1834,7 @@ impl Store {
         self.commit(tx).await?;
         Ok(ChatgptAccess {
             row_id,
+            client_version,
             access_token: updated.access_token,
             account_id: updated.account_id,
         })
@@ -1725,6 +1886,7 @@ impl Store {
                     self.upsert_chatgpt_model_specs(
                         &account.id,
                         fallback_chatgpt_models(&codex_responses_base()),
+                        None,
                     )
                     .await
                     .map(|m| m.len() as u64)
@@ -1876,32 +2038,68 @@ impl Store {
         }
     }
 
-    pub async fn sync_chatgpt_models(&self, client: &Client) -> Result<Value> {
-        let base_url = codex_responses_base();
-        let models_url = format!("{base_url}/models?client_version={CLIENT_VERSION}");
+    pub(crate) async fn has_chatgpt_account(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chatgpt_accounts WHERE is_active=1)")
+            .fetch_one(&self.pool)
+            .await?)
+    }
 
+    pub async fn sync_chatgpt_models(&self, client: &Client) -> Result<Value> {
+        let lock = self.operation_lock("chatgpt-model-sync").await;
+        let _sync = lock.lock().await;
         let mut access = self.chatgpt_access_token(client, None).await?;
-        let mut response = apply_chatgpt_headers(
-            client.get(&models_url).timeout(Duration::from_secs(20)),
-            &access,
-            false,
+        let previous = access.client_version.clone();
+        let latest = catalog_version::latest(client, &previous).await;
+        let mut specs = self.fetch_chatgpt_catalog(client, &mut access, &latest).await?;
+        if specs.is_empty() && latest != previous {
+            specs = self.fetch_chatgpt_catalog(client, &mut access, &previous).await?;
+        }
+        if specs.is_empty() {
+            return Err(Fault::upstream("ChatGPT returned no usable models for this client version"));
+        }
+        let synced = self
+            .upsert_chatgpt_model_specs(&access.row_id, specs, Some(&access.client_version))
+            .await?;
+        Ok(json!({
+            "models": synced,
+            "synced_count": synced.len(),
+            "client_version": access.client_version,
+        }))
+    }
+
+    async fn fetch_chatgpt_catalog(
+        &self,
+        client: &Client,
+        access: &mut ChatgptAccess,
+        version: &str,
+    ) -> Result<Vec<ModelSpec>> {
+        let base_url = codex_responses_base();
+        let models_url = format!("{base_url}/models?client_version={version}");
+        access.client_version = version.to_owned();
+        let mut response = send_chatgpt_get_with_proxy_retry(
+            client,
+            &models_url,
+            access,
+            "ChatGPT model catalog is unreachable",
         )
-        .send()
-        .await
-        .map_err(|_| Fault::upstream("ChatGPT model catalog is unreachable"))?;
+        .await?;
 
         if response.status().as_u16() == 401 {
-            access = self.chatgpt_access_token(client, Some(&access)).await?;
-            response = apply_chatgpt_headers(
-                client.get(&models_url).timeout(Duration::from_secs(20)),
-                &access,
-                false,
+            *access = self.chatgpt_access_token(client, Some(access)).await?;
+            access.client_version = version.to_owned();
+            response = send_chatgpt_get_with_proxy_retry(
+                client,
+                &models_url,
+                access,
+                "ChatGPT model catalog is unreachable",
             )
-            .send()
-            .await
-            .map_err(|_| Fault::upstream("ChatGPT model catalog is unreachable"))?;
+            .await?;
         }
 
+        // A newly published CLI can briefly precede support in the model catalog.
+        if matches!(response.status().as_u16(), 400 | 422) {
+            return Ok(Vec::new());
+        }
         if !response.status().is_success() {
             return Err(Fault::upstream(format!(
                 "ChatGPT model catalog returned HTTP {}",
@@ -1910,27 +2108,18 @@ impl Store {
         }
 
         let body = stream::json_response(response).await?;
-        let mut specs = parse_chatgpt_models_catalog(&body, &base_url);
-        if specs.is_empty() {
-            specs = fallback_chatgpt_models(&base_url);
-        }
-        let synced = self
-            .upsert_chatgpt_model_specs(&access.row_id, specs)
-            .await?;
-        Ok(json!({
-            "models": synced,
-            "synced_count": synced.len(),
-        }))
+        Ok(parse_chatgpt_models_catalog(&body, &base_url))
     }
 
     async fn upsert_chatgpt_model_specs(
         &self,
         account: &str,
         specs: Vec<ModelSpec>,
+        version: Option<&str>,
     ) -> Result<Vec<Model>> {
         let mut tx = self.write().await?;
         let current: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chatgpt_accounts WHERE id=?)")
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM chatgpt_accounts WHERE id=? AND is_active=1)")
                 .bind(account)
                 .fetch_one(&mut *tx)
                 .await?;
@@ -1945,10 +2134,36 @@ impl Store {
         .fetch_all(&mut *tx)
         .await?;
 
+        if let Some(version) = version {
+            sqlx::query("INSERT INTO preferences(key,value) VALUES(?,?)
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                .bind(catalog_version::KEY)
+                .bind(version)
+                .execute(&mut *tx)
+                .await?;
+        } else if !existing.is_empty() {
+            // Offline import presets are for an empty profile only.
+            return Ok(select_models(&mut tx).await?.into_iter()
+                .filter(|m| m.spec.auth == ModelAuth::Chatgpt).collect());
+        }
+
         let mut kept_ids = BTreeSet::new();
         let ts = now();
         for mut spec in specs {
             if let Some((existing_id, _)) = existing.iter().find(|(_, slug)| slug == &spec.model) {
+                // Resolve the saved mode against the new catalog, never trust stale maxima.
+                let saved: Option<String> = sqlx::query_scalar(
+                    "SELECT json_extract(spec,'$.context_policy.selection') FROM models WHERE id=?",
+                )
+                .bind(existing_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                if let Some(choice) = saved.and_then(|raw| serde_json::from_str(&raw).ok()) {
+                    // A reduced upstream limit invalidates out-of-range custom choices.
+                    if spec.select_context(choice).is_err() {
+                        tracing::warn!(model = %spec.model, "Using new default context window");
+                    }
+                }
                 if let Some(alias) =
                     sqlx::query_scalar::<_, String>("SELECT value FROM preferences WHERE key=?")
                         .bind(format!("subscription_model_name:{existing_id}"))
@@ -2027,27 +2242,25 @@ impl Store {
         let mut access = self
             .chatgpt_access_token_for(client, target_row_id, None)
             .await?;
-        let mut response = apply_chatgpt_headers(
-            client.get(&usage_url).timeout(Duration::from_secs(20)),
+        let mut response = send_chatgpt_get_with_proxy_retry(
+            client,
+            &usage_url,
             &access,
-            false,
+            "ChatGPT usage endpoint is unreachable",
         )
-        .send()
-        .await
-        .map_err(|_| Fault::upstream("ChatGPT usage endpoint is unreachable"))?;
+        .await?;
 
         if response.status().as_u16() == 401 {
             access = self
                 .chatgpt_access_token_for(client, target_row_id, Some(&access))
                 .await?;
-            response = apply_chatgpt_headers(
-                client.get(&usage_url).timeout(Duration::from_secs(20)),
+            response = send_chatgpt_get_with_proxy_retry(
+                client,
+                &usage_url,
                 &access,
-                false,
+                "ChatGPT usage endpoint is unreachable",
             )
-            .send()
-            .await
-            .map_err(|_| Fault::upstream("ChatGPT usage endpoint is unreachable"))?;
+            .await?;
         }
 
         if !response.status().is_success() {
@@ -2155,6 +2368,53 @@ impl Store {
         self.commit(tx).await?;
         Ok(json!({"ok":true}))
     }
+}
+
+async fn send_chatgpt_get_with_proxy_retry(
+    client: &Client,
+    url: &str,
+    access: &ChatgptAccess,
+    unreachable_label: &str,
+) -> Result<reqwest::Response> {
+    let parsed_url = Url::parse(url).ok();
+    let base_client = parsed_url
+        .as_ref()
+        .and_then(|u| super::effective_client(client, u).ok());
+    let mut last_err = None;
+    for attempt in 1..=2u32 {
+        let retry_client = if attempt > 1 {
+            parsed_url
+                .as_ref()
+                .and_then(|u| super::build_fresh_retry_client(u, false))
+        } else {
+            None
+        };
+        let active_client = retry_client
+            .as_ref()
+            .or(base_client.as_ref())
+            .unwrap_or(client);
+        match apply_chatgpt_headers(
+            active_client.get(url).timeout(Duration::from_secs(20)),
+            access,
+            false,
+        )
+        .send()
+        .await
+        {
+            Ok(resp) => return Ok(resp),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let cause = last_err
+        .as_ref()
+        .map(super::describe_transport_cause)
+        .unwrap_or_default();
+    let msg = if cause.is_empty() {
+        unreachable_label.to_owned()
+    } else {
+        format!("{unreachable_label} ({cause})")
+    };
+    Err(Fault::upstream_transport(msg))
 }
 
 #[cfg(all(test, windows))]

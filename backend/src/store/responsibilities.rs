@@ -16,6 +16,7 @@ mod webhook_receipt;
 const MINUTE: i64 = 60_000;
 const DAY: i64 = 24 * 60 * MINUTE;
 pub const MAX_WAKEUP_HOPS: i64 = 8;
+pub(crate) const FOLLOWUP_NOTICE_PREFIX: &str = "[预约复查提醒 / Scheduled Follow-up]";
 const MAX_COALESCED_EVENTS: usize = 20;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1364,6 +1365,16 @@ impl Store {
     /// Agent tool `schedule_followup` (`later`): books a one-shot future re-check and exits cleanly.
     /// Enforces Hop TTL (`MAX_WAKEUP_HOPS`) with circuit-breaker notice on overflow.
     pub async fn schedule_followup(&self, run: &Run, args: Value) -> Result<Value> {
+        self.schedule_recheck(run, args, None).await
+    }
+
+    pub(crate) async fn schedule_project_followup(
+        &self, run: &Run, call_id: &str, args: Value,
+    ) -> Result<Value> {
+        self.schedule_recheck(run, args, Some(call_id)).await
+    }
+
+    async fn schedule_recheck(&self, run: &Run, args: Value, project_call: Option<&str>) -> Result<Value> {
         let reason = args
             .get("reason")
             .and_then(Value::as_str)
@@ -1372,6 +1383,21 @@ impl Store {
             .ok_or_else(|| Fault::invalid("schedule_followup requires a non-empty reason"))?;
         nonempty(reason, 2000, "followup reason")?;
 
+        let mut tx = self.write().await?;
+        let fid = project_call.map(str::to_owned).unwrap_or_else(id);
+        let receipt = |row: &ResponsibilityFollowup| json!({
+            "ok":true, "followup_id":row.id, "due_at":row.due_at,
+            "hop_count":row.hop_count, "max_hops":MAX_WAKEUP_HOPS
+        });
+        if project_call.is_some() {
+            super::effects::assert_active(&mut tx, run).await?;
+            super::projects::managed_chat(&mut tx, &run.chat_id, &run.chat_id).await?;
+            if let Some(row) = sqlx::query_as::<_, ResponsibilityFollowup>(
+                "SELECT * FROM responsibility_followups WHERE id=? AND created_run_id=?",
+            ).bind(&fid).bind(&run.id).fetch_optional(&mut *tx).await? {
+                return Ok(receipt(&row));
+            }
+        }
         let ts = now();
         let due_at = if let Some(at) = args.get("run_at_ms").and_then(Value::as_i64) {
             if at <= ts || at > ts + 30 * DAY {
@@ -1410,6 +1436,7 @@ impl Store {
 
         let next_hop = run.hop_count + 1;
         if next_hop > MAX_WAKEUP_HOPS {
+            tx.rollback().await?;
             let _ = self
                 .upsert_notice(NewNotice {
                     dedupe_key: Some(format!("hop-breaker:{}", responsibility_id.as_deref().unwrap_or(&run.chat_id))),
@@ -1430,7 +1457,6 @@ impl Store {
             )));
         }
 
-        let mut tx = self.write().await?;
         let pending_count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM responsibility_followups WHERE status='pending'",
         )
@@ -1454,7 +1480,6 @@ impl Store {
         } else {
             None
         };
-        let fid = id();
         let row: ResponsibilityFollowup = sqlx::query_as(
             "INSERT INTO responsibility_followups
              (id, responsibility_id, chat_id, due_at, reason, hop_count, created_run_id, status, created_at, updated_at)
@@ -1478,13 +1503,7 @@ impl Store {
         )
         .await?;
         self.commit(tx).await?;
-        Ok(json!({
-            "ok": true,
-            "followup_id": row.id,
-            "due_at": row.due_at,
-            "hop_count": row.hop_count,
-            "max_hops": MAX_WAKEUP_HOPS
-        }))
+        Ok(receipt(&row))
     }
 
     pub async fn due_followups(&self, ts: i64) -> Result<Vec<ResponsibilityFollowup>> {
@@ -1559,7 +1578,7 @@ impl Store {
             return self.commit(tx).await;
         }
         let prompt = format!(
-            "[预约复查提醒 / Scheduled Follow-up] (ID: {}, 第 {}/{} 跳)\n\
+            "{FOLLOWUP_NOTICE_PREFIX} (ID: {}, 第 {}/{} 跳)\n\
              复查事项：{}\n\n\
              [静默免打扰规则]\n\
              这是之前预约的一次性后台复查唤醒。若复查结果仍无需要打扰用户的实质变化，请仅回复 `[SILENT]`（可附简短内部备注）或再次调用 `schedule_followup` 延期复查；仅当有重要进展、异常或需要用户拍板时才直接向用户汇报。",

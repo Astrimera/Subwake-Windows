@@ -55,8 +55,74 @@ const MAX_ZOOM_FACTOR = 4.0;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
 const MAX_NETWORK_ENTRIES = 120;
 const MAX_CONSOLE_ENTRIES = 120;
+const MAX_DOWNLOAD_ENTRIES = 50;
 const MAX_BATCH_ACTIONS = 30;
 const RUNTIME_FILENAME = "browser-runtime.json";
+const WINDOWS_RESERVED_BASENAMES = new Set([
+  "CON", "PRN", "AUX", "NUL",
+  "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+  "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+]);
+
+function sanitizeDownloadFilename(rawFilename) {
+  const leaf = path.basename(String(rawFilename || "").replace(/\\/g, "/")).trim();
+  let cleaned = leaf
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, "_")
+    .replace(/\s+/g, " ")
+    .replace(/[. ]+$/g, "")
+    .trim();
+  if (!cleaned || cleaned === "." || cleaned === "..") {
+    cleaned = "download.bin";
+  }
+  let ext = path.extname(cleaned);
+  let stem = ext ? cleaned.slice(0, -ext.length) : cleaned;
+  if (!stem) {
+    stem = "download";
+  }
+  if (ext.length > 24) {
+    ext = ext.slice(0, 24);
+  }
+  if (stem.length > 140) {
+    stem = stem.slice(0, 140).replace(/[. ]+$/g, "") || "download";
+  }
+  if (WINDOWS_RESERVED_BASENAMES.has(stem.toUpperCase())) {
+    stem = `_${stem}`;
+  }
+  return `${stem}${ext}`;
+}
+
+function resolveSafeDownloadPath(downloadDir, rawFilename, reservedPaths = null, fsModule = fs) {
+  const targetDir = path.resolve(String(downloadDir || "."));
+  fsModule.mkdirSync(targetDir, { recursive: true });
+  const safeName = sanitizeDownloadFilename(rawFilename);
+  const ext = path.extname(safeName);
+  const stem = ext ? safeName.slice(0, -ext.length) : safeName;
+  const isTaken = (candidate) => {
+    const key = candidate.toLowerCase();
+    if (reservedPaths && reservedPaths.has(key)) return true;
+    try {
+      return fsModule.existsSync(candidate);
+    } catch {
+      return false;
+    }
+  };
+  let candidate = path.join(targetDir, safeName);
+  if (isTaken(candidate)) {
+    let found = null;
+    for (let i = 1; i <= 999; i += 1) {
+      const next = path.join(targetDir, `${stem} (${i})${ext}`);
+      if (!isTaken(next)) {
+        found = next;
+        break;
+      }
+    }
+    candidate = found || path.join(targetDir, `${stem}-${Date.now()}${ext}`);
+  }
+  if (reservedPaths) {
+    reservedPaths.add(candidate.toLowerCase());
+  }
+  return candidate;
+}
 
 function gcdInt(a, b) {
   let x = Math.abs(Math.round(a)) || 1;
@@ -213,9 +279,204 @@ function buildCleanUserAgent(rawUa) {
   if (!base) return "";
   return base
     .replace(/\s*Electron\/[^\s]+/gi, "")
-    .replace(/\s*subwake-desktop\/[^\s]+/gi, "")
+    .replace(/\s*subwake(?:-desktop|app)?\/[^\s]+/gi, "")
     .replace(/\s{2,}/g, " ")
     .trim();
+}
+
+function normalizeLanguageTag(rawTag) {
+  const cleaned = String(rawTag || "")
+    .trim()
+    .replace(/_/g, "-");
+  if (!cleaned) return "";
+  const parts = cleaned.split("-").filter(Boolean);
+  if (parts.length === 0) return "";
+  const lang = parts[0].toLowerCase();
+  if (!/^[a-z]{2,3}$/.test(lang)) return "";
+  if (parts.length === 1) return lang;
+  // Normalize BCP-47 script-bearing tags such as zh-Hans-CN -> zh-CN, zh-Hant-TW -> zh-TW
+  const last = parts[parts.length - 1];
+  if (/^[a-z]{2}$/i.test(last)) {
+    return `${lang}-${last.toUpperCase()}`;
+  }
+  if (parts.length >= 2 && /^hans$/i.test(parts[1])) return `${lang}-CN`;
+  if (parts.length >= 2 && /^hant$/i.test(parts[1])) return `${lang}-TW`;
+  return lang;
+}
+
+function buildAcceptLanguageHeader(preferredLanguages) {
+  const rawList = Array.isArray(preferredLanguages)
+    ? preferredLanguages
+    : typeof preferredLanguages === "string"
+      ? preferredLanguages.split(",")
+      : [];
+  const ordered = [];
+  const seen = new Set();
+  const pushTag = (tag) => {
+    const norm = normalizeLanguageTag(tag.split(";")[0]);
+    if (!norm) return;
+    const key = norm.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      ordered.push(norm);
+    }
+    const base = norm.includes("-") ? norm.split("-")[0] : "";
+    if (base && !seen.has(base)) {
+      seen.add(base);
+      ordered.push(base);
+    }
+  };
+  for (const item of rawList) {
+    pushTag(item);
+    if (ordered.length >= 6) break;
+  }
+  if (ordered.length === 0) {
+    pushTag("en-US");
+  }
+  if (!seen.has("en") && ordered.length < 6) {
+    pushTag("en-US");
+  }
+  const capped = ordered.slice(0, 6);
+  return capped
+    .map((tag, idx) => {
+      if (idx === 0) return tag;
+      const q = Math.max(0.1, Number((1 - idx * 0.1).toFixed(1)));
+      return `${tag};q=${q}`;
+    })
+    .join(",");
+}
+
+function extractChromeVersion(rawUa, explicitVersion) {
+  const fromExplicit = String(explicitVersion || "").trim();
+  if (/^\d+(?:\.\d+){0,3}$/.test(fromExplicit)) return fromExplicit;
+  const uaMatch = String(rawUa || "").match(/Chrome\/(\d+(?:\.\d+){0,3})/i);
+  if (uaMatch) return uaMatch[1];
+  const procChrome = typeof process !== "undefined" && process.versions ? String(process.versions.chrome || "").trim() : "";
+  if (/^\d+(?:\.\d+){0,3}$/.test(procChrome)) return procChrome;
+  return "";
+}
+
+/**
+ * Strip any Electron/Subwake brand entries from `Sec-CH-UA` / `Sec-CH-UA-Full-Version-List`
+ * while keeping the real embedded Chromium version aligned with `User-Agent`.
+ */
+function buildCleanSecChUa(rawHeader, { fullVersion = false, chromeVersion = "" } = {}) {
+  const raw = String(rawHeader || "").trim();
+  const resolvedVersion = extractChromeVersion("", chromeVersion);
+  const major = resolvedVersion ? resolvedVersion.split(".")[0] : "";
+  const full = resolvedVersion || (major ? `${major}.0.0.0` : "");
+  const targetVer = fullVersion ? full : major;
+
+  const entries = [];
+  const itemRe = /"([^"]+)"\s*;\s*v="([^"]*)"/g;
+  let m;
+  while ((m = itemRe.exec(raw)) !== null) {
+    const brand = m[1];
+    const ver = m[2];
+    if (/electron|subwake/i.test(brand)) continue;
+    if (brand === "Chromium" && targetVer) {
+      entries.push(`"Chromium";v="${targetVer}"`);
+    } else {
+      entries.push(`"${brand}";v="${ver}"`);
+    }
+  }
+  const hasChromium = entries.some((e) => e.startsWith('"Chromium";'));
+  if (!hasChromium && targetVer) {
+    entries.push(`"Chromium";v="${targetVer}"`);
+  }
+  if (entries.length === 0) {
+    if (!targetVer) return raw;
+    return fullVersion
+      ? `"Not:A-Brand";v="8.0.0.0", "Chromium";v="${full}"`
+      : `"Not:A-Brand";v="8", "Chromium";v="${major}"`;
+  }
+  return entries.join(", ");
+}
+
+function detectHumanVerificationChallenge({ url = "", title = "", text = "", signals = null } = {}) {
+  const safeUrl = String(url || "");
+  const safeTitle = String(title || "");
+  const safeText = String(text || "");
+  const lowUrl = safeUrl.toLowerCase();
+  const lowTitle = safeTitle.toLowerCase();
+  const lowText = safeText.toLowerCase();
+  const sig = signals && typeof signals === "object" ? signals : {};
+  const iframeSrcs = Array.isArray(sig.iframe_srcs)
+    ? sig.iframe_srcs.map((s) => String(s || "").toLowerCase())
+    : [];
+
+  let provider = null;
+  if (
+    sig.has_turnstile ||
+    sig.has_cf_challenge ||
+    iframeSrcs.some((s) => s.includes("challenges.cloudflare.com")) ||
+    lowUrl.includes("/cdn-cgi/challenge-platform") ||
+    ((lowTitle.includes("just a moment") ||
+      lowTitle.includes("attention required") ||
+      lowTitle.includes("请稍候")) &&
+      (lowText.includes("cloudflare") ||
+        lowText.includes("verify you are human") ||
+        lowText.includes("checking your browser") ||
+        lowText.includes("验证您是真人") ||
+        lowText.includes("ray id")))
+  ) {
+    provider = "cloudflare_turnstile";
+  } else if (
+    sig.has_recaptcha ||
+    iframeSrcs.some((s) => s.includes("google.com/recaptcha") || s.includes("recaptcha.net/recaptcha"))
+  ) {
+    provider = "recaptcha";
+  } else if (sig.has_hcaptcha || iframeSrcs.some((s) => s.includes("hcaptcha.com"))) {
+    provider = "hcaptcha";
+  } else if (
+    sig.has_arkose ||
+    iframeSrcs.some((s) => s.includes("arkoselabs.com") || s.includes("funcaptcha.com"))
+  ) {
+    provider = "arkose";
+  } else if (
+    sig.has_aws_waf ||
+    iframeSrcs.some((s) => s.includes("captcha.awswaf.com") || s.includes("token.awswaf.com"))
+  ) {
+    provider = "aws_waf";
+  } else if (
+    safeText.length > 0 &&
+    safeText.length < 1800 &&
+    (lowText.includes("verify you are human") ||
+      lowText.includes("please verify you are a human") ||
+      lowText.includes("complete the security check") ||
+      lowText.includes("human verification") ||
+      lowText.includes("请完成人机验证") ||
+      lowText.includes("请完成安全验证") ||
+      lowText.includes("验证您是真人"))
+  ) {
+    provider = "challenge";
+  }
+
+  if (!provider) return null;
+  return {
+    required: true,
+    kind: "human_verification",
+    provider,
+    message:
+      "This page presents a human verification challenge. The built-in browser has been brought to the foreground for the user to complete it manually. Do not attempt to click, solve, or bypass the challenge.",
+  };
+}
+
+function resolvePermissionOrigin(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== "string") return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === "https:") return parsed.origin;
+    if (
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]")
+    ) {
+      return parsed.origin;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function normalizeModifiers(mods) {
@@ -279,6 +540,41 @@ const KEY_DEFINITIONS = {
   f12: { key: "F12", code: "F12", keyCode: 123, electronKey: "F12" },
 };
 
+const PUNCTUATION_KEY_DEFS = {
+  ";": { code: "Semicolon", keyCode: 186 },
+  ":": { code: "Semicolon", keyCode: 186 },
+  "=": { code: "Equal", keyCode: 187 },
+  "+": { code: "Equal", keyCode: 187 },
+  ",": { code: "Comma", keyCode: 188 },
+  "<": { code: "Comma", keyCode: 188 },
+  "-": { code: "Minus", keyCode: 189 },
+  _: { code: "Minus", keyCode: 189 },
+  ".": { code: "Period", keyCode: 190 },
+  ">": { code: "Period", keyCode: 190 },
+  "/": { code: "Slash", keyCode: 191 },
+  "?": { code: "Slash", keyCode: 191 },
+  "`": { code: "Backquote", keyCode: 192 },
+  "~": { code: "Backquote", keyCode: 192 },
+  "[": { code: "BracketLeft", keyCode: 219 },
+  "{": { code: "BracketLeft", keyCode: 219 },
+  "\\": { code: "Backslash", keyCode: 220 },
+  "|": { code: "Backslash", keyCode: 220 },
+  "]": { code: "BracketRight", keyCode: 221 },
+  "}": { code: "BracketRight", keyCode: 221 },
+  "'": { code: "Quote", keyCode: 222 },
+  '"': { code: "Quote", keyCode: 222 },
+  "!": { code: "Digit1", keyCode: 49 },
+  "@": { code: "Digit2", keyCode: 50 },
+  "#": { code: "Digit3", keyCode: 51 },
+  "$": { code: "Digit4", keyCode: 52 },
+  "%": { code: "Digit5", keyCode: 53 },
+  "^": { code: "Digit6", keyCode: 54 },
+  "&": { code: "Digit7", keyCode: 55 },
+  "*": { code: "Digit8", keyCode: 56 },
+  "(": { code: "Digit9", keyCode: 57 },
+  ")": { code: "Digit0", keyCode: 48 },
+};
+
 function resolveKeySpec(rawKey) {
   const s = String(rawKey || "");
   if (!s) throw new Error("key is required");
@@ -288,10 +584,20 @@ function resolveKeySpec(rawKey) {
     const upper = s.toUpperCase();
     const isLetter = /^[A-Z]$/.test(upper);
     const isDigit = /^[0-9]$/.test(s);
+    if (isLetter || isDigit) {
+      return {
+        key: s,
+        code: isLetter ? `Key${upper}` : `Digit${s}`,
+        keyCode: upper.charCodeAt(0),
+        electronKey: s,
+        text: s,
+      };
+    }
+    const punct = PUNCTUATION_KEY_DEFS[s];
     return {
       key: s,
-      code: isLetter ? `Key${upper}` : isDigit ? `Digit${s}` : "",
-      keyCode: upper.charCodeAt(0),
+      code: punct ? punct.code : "",
+      keyCode: punct ? punct.keyCode : 0,
       electronKey: s,
       text: s,
     };
@@ -338,12 +644,30 @@ function buildSnapshotScript(options) {
       return t.length > limit ? t.slice(0, limit - 1) + "…" : t;
     }
 
-    function isVisible(el, rect) {
+    function getStyle(el) {
+      const view = (el && el.ownerDocument && el.ownerDocument.defaultView) || window;
+      try { return view.getComputedStyle(el); } catch { return null; }
+    }
+
+    function isVisible(el, rect, frameOffsetX = 0, frameOffsetY = 0) {
       if (includeHidden) return true;
       if (!rect || (rect.width < 2 && rect.height < 2)) return false;
-      const style = window.getComputedStyle(el);
+      const absL = rect.left + frameOffsetX;
+      const absT = rect.top + frameOffsetY;
+      // Filter classic offscreen screen-reader-only traps (e.g. left: -9999px)
+      if (absL + rect.width < -500 || absT + rect.height < -500) return false;
+      const style = getStyle(el);
       if (!style) return false;
       if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) {
+        return false;
+      }
+      // Filter clipped 1x1/2x2 sr-only accessibility shims
+      if (
+        style.clip === "rect(0px, 0px, 0px, 0px)" ||
+        style.clip === "rect(1px, 1px, 1px, 1px)" ||
+        (style.clipPath && style.clipPath.includes("inset(50%")) ||
+        (style.overflow === "hidden" && (rect.width <= 2 || rect.height <= 2))
+      ) {
         return false;
       }
       return true;
@@ -365,7 +689,8 @@ function buildSnapshotScript(options) {
       if (tabIdx !== null && tabIdx !== "-1") return true;
       if (typeof el.onclick === "function" || el.hasAttribute("onclick")) return true;
       try {
-        const cursor = window.getComputedStyle(el).cursor;
+        const st = getStyle(el);
+        const cursor = st ? st.cursor : "";
         if (cursor === "pointer" && el.children.length <= 4 && cleanText(el.innerText, 80).length > 0) {
           return true;
         }
@@ -422,15 +747,24 @@ function buildSnapshotScript(options) {
         if (tag === "IFRAME") {
           try {
             const fRect = el.getBoundingClientRect();
-            if (el.contentDocument && el.contentDocument.body && isVisible(el, fRect)) {
-              walkRoot(el.contentDocument.body, frameOffsetX + fRect.left, frameOffsetY + fRect.top);
+            if (el.contentDocument && el.contentDocument.body && isVisible(el, fRect, frameOffsetX, frameOffsetY)) {
+              const fStyle = getStyle(el);
+              const bl = fStyle ? parseFloat(fStyle.borderLeftWidth) || 0 : 0;
+              const bt = fStyle ? parseFloat(fStyle.borderTopWidth) || 0 : 0;
+              const pl = fStyle ? parseFloat(fStyle.paddingLeft) || 0 : 0;
+              const pt = fStyle ? parseFloat(fStyle.paddingTop) || 0 : 0;
+              walkRoot(
+                el.contentDocument.body,
+                frameOffsetX + fRect.left + bl + pl,
+                frameOffsetY + fRect.top + bt + pt
+              );
             }
           } catch {}
         }
 
         if (mode !== "text" && isInteractive(el)) {
           const rect = el.getBoundingClientRect();
-          if (isVisible(el, rect)) {
+          if (isVisible(el, rect, frameOffsetX, frameOffsetY)) {
             counter += 1;
             const ref = "@e" + counter;
             refMap.set(ref, { el, frameOffsetX, frameOffsetY });
@@ -469,7 +803,8 @@ function buildSnapshotScript(options) {
             if (el.disabled || el.getAttribute("aria-disabled") === "true") entry.disabled = true;
             const expanded = el.getAttribute("aria-expanded");
             if (expanded === "true" || expanded === "false") entry.expanded = expanded === "true";
-            if (el === document.activeElement) entry.focused = true;
+            const ownerDoc = el.ownerDocument || document;
+            if (el === ownerDoc.activeElement) entry.focused = true;
             elements.push(entry);
           }
         }
@@ -523,6 +858,28 @@ function buildSnapshotScript(options) {
       text = joined.length > maxChars ? joined.slice(0, maxChars) + "\\n…[truncated]" : joined;
     }
 
+    const verificationSignals = (() => {
+      try {
+        const iframeSrcs = [];
+        const frames = document.querySelectorAll("iframe[src]");
+        for (let i = 0; i < frames.length && iframeSrcs.length < 24; i += 1) {
+          const src = String(frames[i].getAttribute("src") || "").trim();
+          if (src) iframeSrcs.push(src.slice(0, 260));
+        }
+        return {
+          iframe_srcs: iframeSrcs,
+          has_turnstile: Boolean(document.querySelector(".cf-turnstile, [data-sitekey][class*='turnstile'], #turnstile-wrapper")),
+          has_cf_challenge: Boolean(document.querySelector("#challenge-running, #challenge-stage, #cf-challenge-running, form#challenge-form")),
+          has_recaptcha: Boolean(document.querySelector(".g-recaptcha, #recaptcha, [data-sitekey][class*='recaptcha']")),
+          has_hcaptcha: Boolean(document.querySelector(".h-captcha, [data-hcaptcha-widget-id]")),
+          has_arkose: Boolean(document.querySelector("#arkose, #FunCaptcha, [id*='arkose-']")),
+          has_aws_waf: Boolean(document.querySelector("#captcha-container awswaf-captcha, script[src*='awswaf.com']")),
+        };
+      } catch {
+        return null;
+      }
+    })();
+
     return {
       url: location.href,
       title: document.title,
@@ -538,6 +895,7 @@ function buildSnapshotScript(options) {
       element_count: elements.length,
       elements: mode === "text" ? undefined : elements,
       text,
+      _verification_signals: verificationSignals,
     };
   })()`;
 }
@@ -554,36 +912,113 @@ function buildResolveTargetScript({ ref, selector, offsetX, offsetY, scrollMode 
     const offsetX = ${typeof offsetX === "number" ? offsetX : "null"};
     const offsetY = ${typeof offsetY === "number" ? offsetY : "null"};
     const scrollMode = ${JSON.stringify(scrollMode)};
+
+    function getStyle(node) {
+      const view = (node && node.ownerDocument && node.ownerDocument.defaultView) || window;
+      try { return view.getComputedStyle(node); } catch { return null; }
+    }
+
+    function isElementVisibleQuick(node) {
+      if (!node || !node.isConnected) return false;
+      const r = node.getBoundingClientRect();
+      if (r.width <= 0 && r.height <= 0) return false;
+      const st = getStyle(node);
+      if (!st) return true;
+      if (st.display === "none" || st.visibility === "hidden" || parseFloat(st.opacity || "1") === 0) return false;
+      return true;
+    }
+
+    function getLiveFrameMetrics(node) {
+      let fx = 0, fy = 0;
+      let clipL = -Infinity, clipT = -Infinity, clipR = Infinity, clipB = Infinity;
+      let win = node && node.ownerDocument && node.ownerDocument.defaultView;
+      let guard = 0;
+      while (win && win !== window && guard++ < 8) {
+        let frameEl = null;
+        try { frameEl = win.frameElement; } catch { break; }
+        if (!frameEl) break;
+        const fr = frameEl.getBoundingClientRect();
+        const fWin = frameEl.ownerDocument && frameEl.ownerDocument.defaultView;
+        const fStyle = fWin ? fWin.getComputedStyle(frameEl) : null;
+        const bl = fStyle ? parseFloat(fStyle.borderLeftWidth) || 0 : 0;
+        const bt = fStyle ? parseFloat(fStyle.borderTopWidth) || 0 : 0;
+        const pl = fStyle ? parseFloat(fStyle.paddingLeft) || 0 : 0;
+        const pt = fStyle ? parseFloat(fStyle.paddingTop) || 0 : 0;
+        const br = fStyle ? parseFloat(fStyle.borderRightWidth) || 0 : 0;
+        const bb = fStyle ? parseFloat(fStyle.borderBottomWidth) || 0 : 0;
+        const pr = fStyle ? parseFloat(fStyle.paddingRight) || 0 : 0;
+        const pb = fStyle ? parseFloat(fStyle.paddingBottom) || 0 : 0;
+        const contentL = fr.left + bl + pl;
+        const contentT = fr.top + bt + pt;
+        const contentR = fr.right - br - pr;
+        const contentB = fr.bottom - bb - pb;
+        fx += contentL;
+        fy += contentT;
+        clipL = Math.max(contentL, clipL + contentL);
+        clipT = Math.max(contentT, clipT + contentT);
+        clipR = Math.min(contentR, clipR + contentL);
+        clipB = Math.min(contentB, clipB + contentT);
+        win = fWin;
+      }
+      return {
+        fx,
+        fy,
+        clipL: Math.max(0, clipL),
+        clipT: Math.max(0, clipT),
+        clipR: Math.min(window.innerWidth, clipR),
+        clipB: Math.min(window.innerHeight, clipB),
+      };
+    }
+
     let el = null;
-    let fx = 0, fy = 0;
     if (ref) {
       const rec = window.__subwakeRefs && window.__subwakeRefs.get(ref);
       if (!rec || !rec.el || !rec.el.isConnected) {
         return { ok: false, error: "Element ref " + ref + " is stale or no longer in DOM; take a fresh snapshot." };
       }
       el = rec.el;
-      fx = rec.frameOffsetX || 0;
-      fy = rec.frameOffsetY || 0;
     } else if (sel) {
-      el = document.querySelector(sel);
-      if (!el) {
+      const matches = Array.from(document.querySelectorAll(sel));
+      if (matches.length === 0) {
         return { ok: false, error: "No element matched selector: " + sel };
       }
+      el = matches.find(isElementVisibleQuick) || matches[0];
     } else {
       return { ok: false, error: "No ref or selector provided" };
     }
-    const readInView = (r) => {
-      const l = r.left + fx;
-      const t = r.top + fy;
-      const b = r.bottom + fy;
-      const rt = r.right + fx;
-      const padY = Math.min(24, window.innerHeight * 0.05);
-      const padX = Math.min(16, window.innerWidth * 0.04);
-      return t >= padY && l >= padX && b <= window.innerHeight - padY && rt <= window.innerWidth - padX;
+
+    const computeVisibility = () => {
+      const fm = getLiveFrameMetrics(el);
+      const r = el.getBoundingClientRect();
+      const left = r.left + fm.fx;
+      const top = r.top + fm.fy;
+      const right = r.right + fm.fx;
+      const bottom = r.bottom + fm.fy;
+      const visL = Math.max(left, fm.clipL);
+      const visT = Math.max(top, fm.clipT);
+      const visR = Math.min(right, fm.clipR);
+      const visB = Math.min(bottom, fm.clipB);
+      const visW = Math.max(0, visR - visL);
+      const visH = Math.max(0, visB - visT);
+      const padY = Math.min(24, Math.max(4, (fm.clipB - fm.clipT) * 0.05));
+      const padX = Math.min(16, Math.max(4, (fm.clipR - fm.clipL) * 0.04));
+      const fullyPadded =
+        top >= fm.clipT + padY &&
+        left >= fm.clipL + padX &&
+        bottom <= fm.clipB - padY &&
+        right <= fm.clipR - padX;
+      const elemArea = Math.max(1, r.width * r.height);
+      const visFrac = (visW * visH) / elemArea;
+      const inView =
+        visW >= Math.min(r.width, 8) &&
+        visH >= Math.min(r.height, 8) &&
+        (fullyPadded || visFrac >= 0.78);
+      return { fm, r, left, top, right, bottom, visL, visT, visW, visH, inView };
     };
+
     try {
-      const r0 = el.getBoundingClientRect();
-      if (!readInView(r0) && scrollMode !== "none") {
+      const v0 = computeVisibility();
+      if (!v0.inView && scrollMode !== "none") {
         el.scrollIntoView({
           behavior: scrollMode === "smooth" ? "smooth" : "instant",
           block: "center",
@@ -591,23 +1026,111 @@ function buildResolveTargetScript({ ref, selector, offsetX, offsetY, scrollMode 
         });
       }
     } catch {}
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 && rect.height <= 0) {
+
+    const v = computeVisibility();
+    if (v.r.width <= 0 && v.r.height <= 0) {
       return { ok: false, error: "Target element has zero size / is hidden" };
     }
-    const left = rect.left + fx;
-    const top = rect.top + fy;
-    const x = offsetX !== null ? left + offsetX : left + rect.width / 2;
-    const y = offsetY !== null ? top + offsetY : top + rect.height / 2;
+    const visibleRect =
+      v.visW >= 1 && v.visH >= 1
+        ? [Math.round(v.visL), Math.round(v.visT), Math.round(v.visW), Math.round(v.visH)]
+        : null;
+
+    // Detect nearest scrollable ancestor so wheel scrolling aims inside the right pane.
+    let scrollContainerRect = null;
+    try {
+      let cur = el.parentElement;
+      const docEl = el.ownerDocument ? el.ownerDocument.documentElement : document.documentElement;
+      const bodyEl = el.ownerDocument ? el.ownerDocument.body : document.body;
+      while (cur && cur !== docEl && cur !== bodyEl) {
+        const st = getStyle(cur);
+        if (st) {
+          const oy = st.overflowY;
+          const ox = st.overflowX;
+          const canScrollY = (oy === "auto" || oy === "scroll" || oy === "overlay") && cur.scrollHeight > cur.clientHeight + 4;
+          const canScrollX = (ox === "auto" || ox === "scroll" || ox === "overlay") && cur.scrollWidth > cur.clientWidth + 4;
+          if (canScrollY || canScrollX) {
+            const cr = cur.getBoundingClientRect();
+            const cl = Math.max(cr.left + v.fm.fx, v.fm.clipL);
+            const ct = Math.max(cr.top + v.fm.fy, v.fm.clipT);
+            const cRight = Math.min(cr.right + v.fm.fx, v.fm.clipR);
+            const cBot = Math.min(cr.bottom + v.fm.fy, v.fm.clipB);
+            if (cRight - cl >= 24 && cBot - ct >= 24) {
+              scrollContainerRect = [
+                Math.round(cl),
+                Math.round(ct),
+                Math.round(cRight - cl),
+                Math.round(cBot - ct),
+              ];
+              break;
+            }
+          }
+        }
+        cur = cur.parentElement;
+      }
+    } catch {}
+
+    const scrollAim = scrollContainerRect
+      ? [
+          Math.round(scrollContainerRect[0] + scrollContainerRect[2] * 0.5),
+          Math.round(scrollContainerRect[1] + scrollContainerRect[3] * 0.5),
+        ]
+      : [
+          Math.round((v.fm.clipL + v.fm.clipR) * 0.5),
+          Math.round((v.fm.clipT + v.fm.clipB) * 0.5),
+        ];
+
+    // Check if a fixed/sticky header or footer occludes the visible center of the target.
+    let occludedStickyDeltaY = 0;
+    if (visibleRect) {
+      try {
+        const ownerDoc = el.ownerDocument || document;
+        const cxDoc = (visibleRect[0] + visibleRect[2] * 0.5) - v.fm.fx;
+        const cyDoc = (visibleRect[1] + visibleRect[3] * 0.5) - v.fm.fy;
+        const hit = ownerDoc.elementFromPoint(cxDoc, cyDoc);
+        const isLabelForEl =
+          hit &&
+          hit.tagName === "LABEL" &&
+          ((el.id && hit.getAttribute("for") === el.id) || hit.contains(el));
+        if (hit && hit !== el && !el.contains(hit) && !hit.contains(el) && !isLabelForEl) {
+          let anc = hit;
+          let depth = 0;
+          while (anc && anc.nodeType === 1 && depth++ < 8) {
+            const st = getStyle(anc);
+            if (st && (st.position === "fixed" || st.position === "sticky")) {
+              const hr = anc.getBoundingClientRect();
+              if (hr.height > 0 && hr.height < window.innerHeight * 0.45) {
+                if (hr.top <= 40 && hr.bottom > cyDoc) {
+                  occludedStickyDeltaY = -Math.round(Math.min(260, hr.bottom - (v.r.top) + 24));
+                } else if (hr.bottom >= window.innerHeight - 40 && hr.top < cyDoc) {
+                  occludedStickyDeltaY = Math.round(Math.min(260, (v.r.bottom) - hr.top + 24));
+                }
+              }
+              break;
+            }
+            anc = anc.parentElement;
+          }
+        }
+      } catch {}
+    }
+
+    const rawX = offsetX !== null ? v.left + offsetX : (visibleRect ? visibleRect[0] + visibleRect[2] / 2 : v.left + v.r.width / 2);
+    const rawY = offsetY !== null ? v.top + offsetY : (visibleRect ? visibleRect[1] + visibleRect[3] / 2 : v.top + v.r.height / 2);
+    const inputType = el.tagName === "INPUT" ? (el.getAttribute("type") || "text").toLowerCase() : undefined;
     return {
       ok: true,
-      in_view: readInView(rect),
-      x: Math.max(1, Math.min(window.innerWidth - 1, Math.round(x))),
-      y: Math.max(1, Math.min(window.innerHeight - 1, Math.round(y))),
-      raw_x: Math.round(x),
-      raw_y: Math.round(y),
-      rect: [Math.round(left), Math.round(top), Math.round(rect.width), Math.round(rect.height)],
+      in_view: v.inView,
+      x: Math.max(1, Math.min(window.innerWidth - 1, Math.round(rawX))),
+      y: Math.max(1, Math.min(window.innerHeight - 1, Math.round(rawY))),
+      raw_x: Math.round(rawX),
+      raw_y: Math.round(rawY),
+      rect: [Math.round(v.left), Math.round(v.top), Math.round(v.r.width), Math.round(v.r.height)],
+      visible_rect: visibleRect,
+      scroll_container_rect: scrollContainerRect,
+      scroll_aim: scrollAim,
+      occluded_sticky_delta_y: occludedStickyDeltaY,
       tag: el.tagName.toLowerCase(),
+      input_type: inputType,
       viewport: { width: window.innerWidth, height: window.innerHeight },
       scroll: {
         x: Math.round(window.scrollX),
@@ -721,13 +1244,31 @@ const SOM_SHOW_SCRIPT = `(() => {
     const layer = document.createElement("div");
     layer.id = "__subwake_som_layer";
     layer.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:2147483646;";
+    const getLiveOffset = (node) => {
+      let fx = 0, fy = 0;
+      let win = node && node.ownerDocument && node.ownerDocument.defaultView;
+      let guard = 0;
+      while (win && win !== window && guard++ < 8) {
+        let frameEl = null;
+        try { frameEl = win.frameElement; } catch { break; }
+        if (!frameEl) break;
+        const fr = frameEl.getBoundingClientRect();
+        const fWin = frameEl.ownerDocument && frameEl.ownerDocument.defaultView;
+        const fSt = fWin ? fWin.getComputedStyle(frameEl) : null;
+        fx += fr.left + (fSt ? (parseFloat(fSt.borderLeftWidth) || 0) + (parseFloat(fSt.paddingLeft) || 0) : 0);
+        fy += fr.top + (fSt ? (parseFloat(fSt.borderTopWidth) || 0) + (parseFloat(fSt.paddingTop) || 0) : 0);
+        win = fWin;
+      }
+      return { fx, fy };
+    };
     let count = 0;
     for (const [ref, rec] of refs.entries()) {
       if (!rec.el || !rec.el.isConnected) continue;
       const r = rec.el.getBoundingClientRect();
       if (r.width < 2 || r.height < 2) continue;
-      const left = r.left + (rec.frameOffsetX || 0);
-      const top = r.top + (rec.frameOffsetY || 0);
+      const off = getLiveOffset(rec.el);
+      const left = r.left + off.fx;
+      const top = r.top + off.fy;
       if (top + r.height < 0 || top > window.innerHeight || left + r.width < 0 || left > window.innerWidth) continue;
       const box = document.createElement("div");
       box.style.cssText = "position:fixed;left:" + Math.round(left) + "px;top:" + Math.round(top) + "px;width:" + Math.round(r.width) + "px;height:" + Math.round(r.height) + "px;border:1.5px solid #ef4444;border-radius:3px;box-sizing:border-box;";
@@ -749,10 +1290,12 @@ function createBuiltinBrowserManager({
   electron,
   getDataDir,
   getHostWindow,
+  getChatProject,
   onStatusChanged,
   onRevealRequested,
+  cdpIdleDetachMs = 1500,
 }) {
-  const { BrowserWindow, WebContentsView, session, Menu, clipboard, screen, nativeImage } = electron;
+  const { app, BrowserWindow, WebContentsView, session, Menu, clipboard, screen, nativeImage, dialog } = electron;
 
   /** @type {import("electron").BrowserWindow | null} */
   let attachedHostWin = null;
@@ -760,11 +1303,161 @@ function createBuiltinBrowserManager({
   let parkingWin = null;
   /** @type {Map<string, { id: string; view: any; cursor: { x: number; y: number; lastAngle: number | null; lastMoveAt: number; buttons: number; pressedButton: string | null; pageSynced: boolean }; cursorPaintSeq: number; userZoomFactor: number; attachedToHost: boolean; parkedInHidden: boolean; network: Array<any>; console: Array<any>; cdpAttached: boolean; loading: boolean; favicon: string }>} */
   const tabs = new Map();
+  /** Per-chat active tab ownership (`chatId -> tabId`) so concurrent chats never hijack each other's tabs. */
+  const chatTabBindings = new Map();
+  const chatProjects = new Map();
+  const selectedTabByProject = new Map();
+  /** Per-origin camera/microphone decisions (`origin -> boolean`) scoped to this session. */
+  const mediaOriginDecisions = new Map();
+  /** In-flight media prompt callbacks deduplicated by origin. */
+  const pendingMediaPrompts = new Map();
   let activeTabId = null;
+  let layoutDeferred = false;
   let tabSeq = 0;
   let aiBusyCount = 0;
   let aiCurrentAction = "";
   let sessionConfigured = false;
+  let downloadSeq = 0;
+  const recentDownloads = [];
+  const reservedDownloadPaths = new Set();
+  const downloadWaiters = new Set();
+
+  function resolveDownloadDir() {
+    try {
+      const sysDownloads = app && typeof app.getPath === "function" ? app.getPath("downloads") : "";
+      if (sysDownloads && typeof sysDownloads === "string" && sysDownloads.trim()) {
+        fs.mkdirSync(sysDownloads, { recursive: true });
+        return sysDownloads;
+      }
+    } catch {
+      // fallback to Subwake data dir when system downloads path is unavailable
+    }
+    const fallback = path.join(getDataDir(), "browser-downloads");
+    try {
+      fs.mkdirSync(fallback, { recursive: true });
+    } catch {
+      // ignore
+    }
+    return fallback;
+  }
+
+  function serializeDownload(entry) {
+    return {
+      id: entry.id,
+      filename: entry.filename,
+      save_path: entry.save_path,
+      url: entry.url,
+      mime_type: entry.mime_type,
+      total_bytes: entry.total_bytes,
+      received_bytes: entry.received_bytes,
+      state: entry.state,
+      tab_id: entry.tab_id,
+      started_at: entry.started_at,
+      updated_at: entry.updated_at,
+      completed_at: entry.completed_at,
+    };
+  }
+
+  function notifyDownloadWaiters() {
+    for (const wake of Array.from(downloadWaiters)) {
+      try {
+        wake();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function findTabIdByWebContents(wc) {
+    if (!wc) return null;
+    for (const [id, tab] of tabs.entries()) {
+      if (tab.view?.webContents === wc) return id;
+    }
+    return null;
+  }
+
+  function findTabByWebContentsId(wcId) {
+    if (typeof wcId !== "number") return null;
+    for (const tab of tabs.values()) {
+      const wc = tab.view?.webContents;
+      if (wc && !wc.isDestroyed() && wc.id === wcId) return tab;
+    }
+    return null;
+  }
+
+  function handleWillDownload(_event, item, webContents) {
+    if (!item || typeof item.setSavePath !== "function") return;
+    const downloadDir = resolveDownloadDir();
+    const rawName = typeof item.getFilename === "function" ? item.getFilename() : "";
+    let savePath;
+    try {
+      savePath = resolveSafeDownloadPath(downloadDir, rawName, reservedDownloadPaths, fs);
+    } catch {
+      const fallbackDir = path.join(getDataDir(), "browser-downloads");
+      savePath = resolveSafeDownloadPath(fallbackDir, rawName, reservedDownloadPaths, fs);
+    }
+    // Setting savePath synchronously suppresses Chromium/Electron's native Explorer Save As dialog.
+    item.setSavePath(savePath);
+    const seq = ++downloadSeq;
+    const nowMs = Date.now();
+    const entry = {
+      _seq: seq,
+      id: `dl_${seq}`,
+      filename: path.basename(savePath),
+      save_path: savePath,
+      url: typeof item.getURL === "function" ? String(item.getURL() || "") : "",
+      mime_type: typeof item.getMimeType === "function" ? String(item.getMimeType() || "") : "",
+      total_bytes: typeof item.getTotalBytes === "function" ? Number(item.getTotalBytes()) || 0 : 0,
+      received_bytes:
+        typeof item.getReceivedBytes === "function" ? Number(item.getReceivedBytes()) || 0 : 0,
+      state: "progressing",
+      tab_id: findTabIdByWebContents(webContents),
+      started_at: nowMs,
+      updated_at: nowMs,
+      completed_at: null,
+    };
+    recentDownloads.push(entry);
+    if (recentDownloads.length > MAX_DOWNLOAD_ENTRIES) {
+      recentDownloads.splice(0, recentDownloads.length - MAX_DOWNLOAD_ENTRIES);
+    }
+    if (typeof item.on === "function") {
+      item.on("updated", (_ev, state) => {
+        entry.received_bytes =
+          typeof item.getReceivedBytes === "function"
+            ? Number(item.getReceivedBytes()) || entry.received_bytes
+            : entry.received_bytes;
+        entry.total_bytes =
+          typeof item.getTotalBytes === "function"
+            ? Number(item.getTotalBytes()) || entry.total_bytes
+            : entry.total_bytes;
+        entry.state = state === "interrupted" ? "interrupted" : "progressing";
+        entry.updated_at = Date.now();
+      });
+    }
+    const onDone = (_ev, state) => {
+      entry.received_bytes =
+        typeof item.getReceivedBytes === "function"
+          ? Number(item.getReceivedBytes()) || entry.received_bytes
+          : entry.received_bytes;
+      entry.total_bytes =
+        typeof item.getTotalBytes === "function"
+          ? Number(item.getTotalBytes()) || entry.total_bytes
+          : entry.total_bytes;
+      entry.state = String(state || "completed");
+      entry.updated_at = Date.now();
+      entry.completed_at = entry.updated_at;
+      reservedDownloadPaths.delete(savePath.toLowerCase());
+      notifyDownloadWaiters();
+      broadcastChromeState();
+    };
+    if (typeof item.once === "function") {
+      item.once("done", onDone);
+    } else if (typeof item.on === "function") {
+      item.on("done", onDone);
+    }
+    notifyDownloadWaiters();
+    broadcastChromeState();
+  }
   // Canonical logical CSS viewport shared identically across standalone page, sidebar dock,
   // and off-tree/background execution so switching views never reflows pages or breaks AI steps.
   let logicalViewport = {
@@ -774,6 +1467,7 @@ function createBuiltinBrowserManager({
   let viewport = {
     visible: false,
     owner: null,
+    projectId: undefined,
     x: 0,
     y: 0,
     width: DEFAULT_WIDTH,
@@ -818,6 +1512,11 @@ function createBuiltinBrowserManager({
     if (!screen || typeof screen.getCursorScreenPoint !== "function") return;
     const host = attachedHostWin && !attachedHostWin.isDestroyed() ? attachedHostWin : null;
     if (!host || typeof host.getContentBounds !== "function") return;
+    // Only adopt the real OS cursor when Subwake itself is visible, unminimized, and focused
+    // so moving the mouse in another window sitting above Subwake never hijacks the AI cursor.
+    if (typeof host.isMinimized === "function" && host.isMinimized()) return;
+    if (typeof host.isVisible === "function" && !host.isVisible()) return;
+    if (typeof host.isFocused === "function" && !host.isFocused()) return;
     try {
       const osPt = screen.getCursorScreenPoint();
       if (!osPt || typeof osPt.x !== "number" || typeof osPt.y !== "number") return;
@@ -855,11 +1554,36 @@ function createBuiltinBrowserManager({
   // Serialize mutating actions so concurrent tool calls don't tangle cursor/input events
   let actionTail = Promise.resolve();
 
+  function resolveAcceptLanguage() {
+    try {
+      if (app && typeof app.getPreferredSystemLanguages === "function") {
+        const langs = app.getPreferredSystemLanguages();
+        if (Array.isArray(langs) && langs.length > 0) {
+          return buildAcceptLanguageHeader(langs);
+        }
+      }
+      if (app && typeof app.getLocale === "function") {
+        const locale = app.getLocale();
+        if (locale) return buildAcceptLanguageHeader([locale]);
+      }
+    } catch {
+      // fallback to Intl below
+    }
+    try {
+      const intlLocale = Intl.DateTimeFormat().resolvedOptions().locale;
+      if (intlLocale) return buildAcceptLanguageHeader([intlLocale]);
+    } catch {
+      // ignore
+    }
+    return buildAcceptLanguageHeader(["en-US"]);
+  }
+
   function getBrowserSession() {
     const sess = session.fromPartition(PARTITION_NAME);
     const cleanUa = buildCleanUserAgent(sess.getUserAgent());
-    if (cleanUa && cleanUa !== sess.getUserAgent()) {
-      sess.setUserAgent(cleanUa);
+    const acceptLanguage = resolveAcceptLanguage();
+    if (cleanUa) {
+      sess.setUserAgent(cleanUa, acceptLanguage);
     }
     if (!sessionConfigured) {
       sessionConfigured = true;
@@ -869,18 +1593,215 @@ function createBuiltinBrowserManager({
         "fullscreen",
         "pointerLock",
         "keyboardLock",
+        "mediaKeySystem",
         "notifications",
+        "persistent-storage",
         "storage-access",
         "top-level-storage-access",
         "window-management",
       ]);
       if (typeof sess.setPermissionRequestHandler === "function") {
-        sess.setPermissionRequestHandler((_wc, permission, callback) => {
-          callback(autoAllowed.has(permission));
+        sess.setPermissionRequestHandler((wc, permission, callback, details) => {
+          if (autoAllowed.has(permission)) {
+            callback(true);
+            return;
+          }
+          if (permission === "media") {
+            const origin = resolvePermissionOrigin(
+              details?.requestingUrl || details?.securityOrigin || (wc && !wc.isDestroyed?.() ? wc.getURL?.() : "")
+            );
+            if (!origin) {
+              callback(false);
+              return;
+            }
+            if (mediaOriginDecisions.has(origin)) {
+              callback(mediaOriginDecisions.get(origin));
+              return;
+            }
+            if (!dialog || typeof dialog.showMessageBox !== "function") {
+              callback(false);
+              return;
+            }
+            if (pendingMediaPrompts.has(origin)) {
+              pendingMediaPrompts.get(origin).push(callback);
+              return;
+            }
+            const waiters = [callback];
+            pendingMediaPrompts.set(origin, waiters);
+            const mediaTypes = Array.isArray(details?.mediaTypes) ? details.mediaTypes : [];
+            const deviceDesc =
+              mediaTypes.includes("video") && mediaTypes.includes("audio")
+                ? "摄像头和麦克风"
+                : mediaTypes.includes("video")
+                  ? "摄像头"
+                  : mediaTypes.includes("audio")
+                    ? "麦克风"
+                    : "摄像头/麦克风";
+            const host = resolveHostWindow();
+            const promptOpts = {
+              type: "question",
+              buttons: ["允许", "拒绝"],
+              defaultId: 0,
+              cancelId: 1,
+              noLink: true,
+              title: "设备权限请求",
+              message: `${origin} 请求使用${deviceDesc}`,
+              detail: "允许后仅在当前 Subwake 会话内对该站点生效。",
+            };
+            const promptPromise = host
+              ? dialog.showMessageBox(host, promptOpts)
+              : dialog.showMessageBox(promptOpts);
+            void Promise.resolve(promptPromise)
+              .then((res) => {
+                const granted = Boolean(res && res.response === 0);
+                mediaOriginDecisions.set(origin, granted);
+                const queued = pendingMediaPrompts.get(origin) || [];
+                pendingMediaPrompts.delete(origin);
+                for (const cb of queued) {
+                  try {
+                    cb(granted);
+                  } catch {
+                    // ignore
+                  }
+                }
+              })
+              .catch(() => {
+                const queued = pendingMediaPrompts.get(origin) || [];
+                pendingMediaPrompts.delete(origin);
+                for (const cb of queued) {
+                  try {
+                    cb(false);
+                  } catch {
+                    // ignore
+                  }
+                }
+              });
+            return;
+          }
+          callback(false);
         });
       }
       if (typeof sess.setPermissionCheckHandler === "function") {
-        sess.setPermissionCheckHandler((_wc, permission) => autoAllowed.has(permission));
+        sess.setPermissionCheckHandler((wc, permission, requestingOrigin, details) => {
+          if (autoAllowed.has(permission)) return true;
+          if (permission === "media") {
+            const origin = resolvePermissionOrigin(
+              requestingOrigin ||
+                details?.securityOrigin ||
+                details?.requestingUrl ||
+                (wc && !wc.isDestroyed?.() ? wc.getURL?.() : "")
+            );
+            return Boolean(origin && mediaOriginDecisions.get(origin) === true);
+          }
+          return false;
+        });
+      }
+      if (sess.webRequest && typeof sess.webRequest.onBeforeSendHeaders === "function") {
+        sess.webRequest.onBeforeSendHeaders((details, callback) => {
+          const headers = details.requestHeaders || {};
+          const findKey = (target) => Object.keys(headers).find((k) => k.toLowerCase() === target);
+          const uaKey = findKey("user-agent");
+          let effectiveUa = "";
+          if (uaKey && typeof headers[uaKey] === "string") {
+            const cleaned = buildCleanUserAgent(headers[uaKey]);
+            effectiveUa = cleaned || headers[uaKey];
+            if (cleaned && cleaned !== headers[uaKey]) {
+              headers[uaKey] = cleaned;
+            }
+          }
+          const chromeVer = extractChromeVersion(effectiveUa);
+          const chUaKey = findKey("sec-ch-ua");
+          if (chUaKey && typeof headers[chUaKey] === "string") {
+            const cleanedCh = buildCleanSecChUa(headers[chUaKey], {
+              fullVersion: false,
+              chromeVersion: chromeVer,
+            });
+            if (cleanedCh && cleanedCh !== headers[chUaKey]) {
+              headers[chUaKey] = cleanedCh;
+            }
+          }
+          const chFullKey = findKey("sec-ch-ua-full-version-list");
+          if (chFullKey && typeof headers[chFullKey] === "string") {
+            const cleanedFull = buildCleanSecChUa(headers[chFullKey], {
+              fullVersion: true,
+              chromeVersion: chromeVer,
+            });
+            if (cleanedFull && cleanedFull !== headers[chFullKey]) {
+              headers[chFullKey] = cleanedFull;
+            }
+          }
+          const alKey = findKey("accept-language");
+          const currentAl = alKey && typeof headers[alKey] === "string" ? headers[alKey].trim() : "";
+          if (!currentAl || (!currentAl.includes(",") && !currentAl.includes(";"))) {
+            const normalizedAl = resolveAcceptLanguage();
+            if (normalizedAl) {
+              headers[alKey || "Accept-Language"] = normalizedAl;
+            }
+          }
+          callback({ requestHeaders: headers });
+        });
+      }
+      // Capture per-tab network telemetry natively via Electron webRequest so manual logins
+      // NEVER require attaching CDP debugger (`Network.enable` / `Runtime.enable`).
+      if (sess.webRequest && typeof sess.webRequest.onBeforeRequest === "function") {
+        sess.webRequest.onBeforeRequest((details, callback) => {
+          const tab = findTabByWebContentsId(details.webContentsId);
+          if (tab) {
+            const reqId = `wr-${details.id}`;
+            tab.network.push({
+              request_id: reqId,
+              method: details.method || "GET",
+              url: details.url || "",
+              resource_type: details.resourceType || "",
+              status: null,
+              mime_type: null,
+              error: null,
+              started_at: Date.now(),
+              duration_ms: null,
+            });
+            if (tab.network.length > MAX_NETWORK_ENTRIES) {
+              tab.network.splice(0, tab.network.length - MAX_NETWORK_ENTRIES);
+            }
+          }
+          callback({});
+        });
+      }
+      if (sess.webRequest && typeof sess.webRequest.onCompleted === "function") {
+        sess.webRequest.onCompleted((details) => {
+          const tab = findTabByWebContentsId(details.webContentsId);
+          if (!tab) return;
+          const entry = tab.network.find((e) => e.request_id === `wr-${details.id}`);
+          if (entry) {
+            entry.status = typeof details.statusCode === "number" ? details.statusCode : entry.status;
+            const ctHeaders = details.responseHeaders || {};
+            const ctKey = Object.keys(ctHeaders).find((k) => k.toLowerCase() === "content-type");
+            if (ctKey && Array.isArray(ctHeaders[ctKey]) && ctHeaders[ctKey][0]) {
+              entry.mime_type = String(ctHeaders[ctKey][0]).split(";")[0].trim();
+            }
+            entry.duration_ms = Date.now() - entry.started_at;
+          }
+        });
+      }
+      if (sess.webRequest && typeof sess.webRequest.onErrorOccurred === "function") {
+        sess.webRequest.onErrorOccurred((details) => {
+          const tab = findTabByWebContentsId(details.webContentsId);
+          if (!tab) return;
+          const entry = tab.network.find((e) => e.request_id === `wr-${details.id}`);
+          if (entry) {
+            entry.error = details.error || "failed";
+            entry.duration_ms = Date.now() - entry.started_at;
+          }
+        });
+      }
+      if (typeof sess.setDownloadPath === "function") {
+        try {
+          sess.setDownloadPath(resolveDownloadDir());
+        } catch {
+          // ignore if session rejects download path override
+        }
+      }
+      if (typeof sess.on === "function") {
+        sess.on("will-download", handleWillDownload);
       }
     }
     return sess;
@@ -899,10 +1820,19 @@ function createBuiltinBrowserManager({
     return host;
   }
 
+  function presentedTabId() {
+    return viewport.projectId === undefined ? activeTabId : selectedTabByProject.get(viewport.projectId) ?? null;
+  }
+
+  function selectTab(tab) {
+    activeTabId = tab.id;
+    selectedTabByProject.set(tab.projectId, tab.id);
+  }
+
   function getEffectiveZoomFactor(tab) {
     const userZoom = clamp(Number(tab?.userZoomFactor) || 1, 0.5, 2.5);
     const isVisibleActive = Boolean(
-      tab && tab.id === activeTabId && tab.attachedToHost && viewport.visible
+      tab && tab.id === presentedTabId() && tab.attachedToHost && viewport.visible
     );
     const baseScale = isVisibleActive ? fittedDisplay.scale : 1;
     return clamp(baseScale * userZoom, MIN_ZOOM_FACTOR, MAX_ZOOM_FACTOR);
@@ -934,25 +1864,28 @@ function createBuiltinBrowserManager({
         url,
         favicon: tab.favicon || "",
         is_secure: /^https:\/\//i.test(url),
-        active: tab.id === activeTabId,
+        project_id: tab.projectId,
+        selected_in_project: selectedTabByProject.get(tab.projectId) === tab.id,
+        active: tab.id === presentedTabId(),
         loading: destroyed ? false : tab.loading || wc.isLoading(),
         can_go_back: destroyed ? false : wc.navigationHistory?.canGoBack?.() ?? wc.canGoBack(),
         can_go_forward: destroyed ? false : wc.navigationHistory?.canGoForward?.() ?? wc.canGoForward(),
         zoom_factor: destroyed ? 1 : Number(tab.userZoomFactor || 1),
+        verification_required: destroyed ? null : tab.verificationRequired || null,
       });
     }
     return list;
   }
 
   function getStatus() {
-    const active = activeTabId ? tabs.get(activeTabId) : null;
+    const active = tabs.get(presentedTabId());
     const scale = viewport.visible ? fittedDisplay.scale : 1;
     return {
       ok: true,
       embedded: true,
       window_open: viewport.visible,
       window_visible: viewport.visible,
-      active_tab_id: activeTabId,
+      active_tab_id: active?.id ?? null,
       tab_count: tabs.size,
       tabs: getTabsSummary(),
       cursor: active ? { x: active.cursor.x, y: active.cursor.y } : { x: 640, y: 400 },
@@ -966,6 +1899,9 @@ function createBuiltinBrowserManager({
       ai_busy: aiBusyCount > 0,
       ai_action: aiCurrentAction,
       rpc_port: rpcPort,
+      download_dir: resolveDownloadDir(),
+      active_downloads: recentDownloads.filter((d) => d.state === "progressing").length,
+      recent_downloads: recentDownloads.slice(-8).map(serializeDownload),
     };
   }
 
@@ -985,6 +1921,7 @@ function createBuiltinBrowserManager({
     if (parkingWin && !parkingWin.isDestroyed()) return parkingWin;
     try {
       parkingWin = new BrowserWindow({
+        title: "",
         width: logicalViewport.width,
         height: logicalViewport.height,
         show: false,
@@ -997,6 +1934,11 @@ function createBuiltinBrowserManager({
       });
       if (typeof parkingWin.setIgnoreMouseEvents === "function") {
         parkingWin.setIgnoreMouseEvents(true);
+      }
+      // Map the 0%-opacity click-through parking host without stealing focus so Chromium's
+      // Aura WindowTreeHost keeps every parked tab natively in `visibilityState === "visible"`.
+      if (typeof parkingWin.showInactive === "function") {
+        parkingWin.showInactive();
       }
       parkingWin.on("closed", () => {
         parkingWin = null;
@@ -1011,7 +1953,47 @@ function createBuiltinBrowserManager({
     }
   }
 
+  function hasActivePointerHold() {
+    for (const tab of tabs.values()) {
+      if (tab.cursor && tab.cursor.buttons !== 0) return true;
+    }
+    return false;
+  }
+
+  function flushDeferredLayout() {
+    if (layoutDeferred && !hasActivePointerHold()) {
+      layoutActiveView();
+    }
+  }
+
+  function bindChatToTab(chatId, tabId) {
+    if (chatId && tabId && tabs.has(tabId)) {
+      chatTabBindings.set(chatId, tabId);
+    }
+  }
+
+  function isTabOwnedByOtherChat(tabId, chatId) {
+    if (!chatId || !tabId) return false;
+    for (const [ownerChat, boundTabId] of chatTabBindings.entries()) {
+      if (ownerChat !== chatId && boundTabId === tabId && tabs.has(boundTabId)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function layoutActiveView() {
+    if (hasActivePointerHold()) {
+      // Reparent after pointer release, but never leave a different project's page on screen.
+      if (viewport.projectId !== undefined) {
+        for (const tab of tabs.values()) {
+          if (tab.attachedToHost && tab.projectId !== viewport.projectId) tab.view.setVisible(false);
+        }
+      }
+      layoutDeferred = true;
+      return;
+    }
+    layoutDeferred = false;
     const host = resolveHostWindow();
     const canShow = Boolean(host && viewport.visible && viewport.width >= 80 && viewport.height >= 80);
     if (canShow) {
@@ -1056,7 +2038,7 @@ function createBuiltinBrowserManager({
       }
     }
     for (const tab of tabs.values()) {
-      const isAct = tab.id === activeTabId;
+      const isAct = tab.id === presentedTabId();
       try {
         if (isAct && canShow) {
           if (tab.parkedInHidden && park && !park.isDestroyed()) {
@@ -1110,10 +2092,10 @@ function createBuiltinBrowserManager({
   // Sample only the current tab of this isolated browser. Never reveal or navigate it to build a wall preview.
   async function captureTabPreview(id, expectedUrl) {
     const wc = tabs.get(id)?.view.webContents;
-    if (id !== activeTabId || !wc || wc.isDestroyed() || wc.getURL() !== expectedUrl) return null;
+    if (id !== presentedTabId() || !wc || wc.isDestroyed() || wc.getURL() !== expectedUrl) return null;
     try {
       const image = await withTimeout(wc.capturePage(undefined, { stayHidden: true }), 1800);
-      if (id !== activeTabId || wc.isDestroyed() || wc.getURL() !== expectedUrl || image.isEmpty()) return null;
+      if (id !== presentedTabId() || wc.isDestroyed() || wc.getURL() !== expectedUrl || image.isEmpty()) return null;
       const { width, height } = image.getSize();
       const ratio = Math.min(1, 960 / width, 640 / height);
       const thumb = ratio < 1 ? image.resize({ width: Math.max(1, Math.round(width * ratio)) }) : image;
@@ -1144,22 +2126,26 @@ function createBuiltinBrowserManager({
     if (!rect || typeof rect !== "object") {
       viewport.visible = false;
       viewport.owner = null;
+      viewport.projectId = undefined;
       layoutActiveView();
       broadcastChromeState();
       return getStatus();
     }
     const reqOwner = rect.owner === "page" || rect.owner === "dock" ? rect.owner : null;
+    const scoped = reqOwner && (typeof rect.project_id === "string" || rect.project_id === null);
     const nextVisible = Boolean(rect.visible);
     // Guard against stale cleanup `{ visible: false, owner: "page" }` overriding a newly
     // mounted `{ visible: true, owner: "dock" }` during seamless page <-> dock handoff.
-    if (!nextVisible && reqOwner && viewport.visible && viewport.owner && viewport.owner !== reqOwner) {
+    if (!nextVisible && !scoped && reqOwner && viewport.owner && viewport.owner !== reqOwner) {
       return getStatus();
     }
     viewport.visible = nextVisible;
-    if (nextVisible) {
+    if (nextVisible || scoped) {
       viewport.owner = reqOwner;
+      viewport.projectId = scoped ? rect.project_id : undefined;
     } else if (!reqOwner || viewport.owner === reqOwner) {
       viewport.owner = null;
+      viewport.projectId = undefined;
     }
     if (
       typeof rect.width === "number" &&
@@ -1169,10 +2155,21 @@ function createBuiltinBrowserManager({
       Number.isFinite(rect.height) &&
       rect.height >= 80
     ) {
-      viewport.x = typeof rect.x === "number" && Number.isFinite(rect.x) ? Math.max(0, Math.round(rect.x)) : 0;
-      viewport.y = typeof rect.y === "number" && Number.isFinite(rect.y) ? Math.max(0, Math.round(rect.y)) : 0;
-      viewport.width = Math.round(rect.width);
-      viewport.height = Math.round(rect.height);
+      const host = resolveHostWindow();
+      const hostZoom =
+        host && host.webContents && typeof host.webContents.getZoomFactor === "function"
+          ? clamp(Number(host.webContents.getZoomFactor()) || 1, 0.25, 4)
+          : 1;
+      viewport.x =
+        typeof rect.x === "number" && Number.isFinite(rect.x)
+          ? Math.max(0, Math.round(rect.x * hostZoom))
+          : 0;
+      viewport.y =
+        typeof rect.y === "number" && Number.isFinite(rect.y)
+          ? Math.max(0, Math.round(rect.y * hostZoom))
+          : 0;
+      viewport.width = Math.round(rect.width * hostZoom);
+      viewport.height = Math.round(rect.height * hostZoom);
     }
     // Cursor coordinates stay strictly in canonical logicalViewport space, so resizing
     // the dock or switching page <-> dock NEVER clamps or teleports the AI pointer.
@@ -1191,7 +2188,7 @@ function createBuiltinBrowserManager({
         items.push(
           {
             label: "在新标签页打开链接",
-            click: () => void createTab(params.linkURL, true, { background: false }),
+            click: () => void createTab(params.linkURL, true, { projectId: tab.projectId }),
           },
           {
             label: "复制链接地址",
@@ -1247,6 +2244,7 @@ function createBuiltinBrowserManager({
     wc.debugger.on("detach", () => {
       tab.cdpAttached = false;
       tab.cdpDomEnabled = false;
+      tab.cdpNetworkEnabled = false;
     });
     wc.debugger.on("message", (_event, method, params) => {
       if (method === "Network.requestWillBeSent") {
@@ -1308,29 +2306,49 @@ function createBuiltinBrowserManager({
     });
   }
 
-  function attachCdpNonBlocking(tab) {
-    const wc = tab.view.webContents;
-    if (!wc || wc.isDestroyed()) return;
-    if (tab.cdpAttached && wc.debugger.isAttached()) return;
-    try {
-      if (!wc.debugger.isAttached()) {
-        wc.debugger.attach("1.3");
-      }
-      tab.cdpAttached = true;
-      bindCdpListeners(tab);
-      // Enable Network/Runtime fire-and-forget with short timeouts so unloaded
-      // WebContentsView instances never deadlock tab creation or navigation.
-      void cdpCommand(wc.debugger, "Network.enable", {}, 2000).catch(() => {});
-      void cdpCommand(wc.debugger, "Runtime.enable", {}, 2000).catch(() => {});
-    } catch {
-      if (wc.debugger.isAttached()) {
-        tab.cdpAttached = true;
-        bindCdpListeners(tab);
-      }
+  function cancelCdpIdleDetach(tab) {
+    if (tab && tab.cdpIdleTimer) {
+      clearTimeout(tab.cdpIdleTimer);
+      tab.cdpIdleTimer = null;
     }
   }
 
-  async function ensureCdp(tab, { enableDom = false } = {}) {
+  function detachCdp(tab, { force = false } = {}) {
+    if (!tab) return false;
+    cancelCdpIdleDetach(tab);
+    if (!force && (aiBusyCount > 0 || (tab.cursor && tab.cursor.buttons !== 0))) {
+      return false;
+    }
+    const wc = tab.view?.webContents;
+    try {
+      if (wc && !wc.isDestroyed() && wc.debugger && wc.debugger.isAttached()) {
+        wc.debugger.detach();
+      }
+    } catch {
+      // ignore if already detached or destroyed
+    }
+    tab.cdpAttached = false;
+    tab.cdpDomEnabled = false;
+    tab.cdpNetworkEnabled = false;
+    return true;
+  }
+
+  function scheduleCdpIdleDetach(tab, delayMs = cdpIdleDetachMs) {
+    if (!tab) return;
+    cancelCdpIdleDetach(tab);
+    if (!tab.cdpAttached || (tab.cursor && tab.cursor.buttons !== 0)) return;
+    if (!(typeof delayMs === "number" && Number.isFinite(delayMs) && delayMs >= 0)) return;
+    tab.cdpIdleTimer = setTimeout(() => {
+      tab.cdpIdleTimer = null;
+      detachCdp(tab);
+    }, delayMs);
+    if (typeof tab.cdpIdleTimer.unref === "function") {
+      tab.cdpIdleTimer.unref();
+    }
+  }
+
+  async function ensureCdp(tab, { enableDom = false, enableNetwork = false } = {}) {
+    cancelCdpIdleDetach(tab);
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) throw new Error("Tab webContents was destroyed");
     if (!tab.cdpAttached || !wc.debugger.isAttached()) {
@@ -1340,8 +2358,6 @@ function createBuiltinBrowserManager({
         }
         tab.cdpAttached = true;
         bindCdpListeners(tab);
-        await cdpCommand(wc.debugger, "Network.enable", {}, 2000).catch(() => {});
-        await cdpCommand(wc.debugger, "Runtime.enable", {}, 2000).catch(() => {});
       } catch (err) {
         if (!wc.debugger.isAttached()) {
           throw new Error(`Failed to attach Chromium debugger: ${err instanceof Error ? err.message : String(err)}`);
@@ -1349,6 +2365,15 @@ function createBuiltinBrowserManager({
         tab.cdpAttached = true;
         bindCdpListeners(tab);
       }
+    }
+    // Never send `Runtime.enable`: console logs are captured natively via `wc.on("console-message")`
+    // without exposing the #1 CDP automation fingerprint checked by login/anti-bot pages.
+    if (enableNetwork && !tab.cdpNetworkEnabled) {
+      await cdpCommand(wc.debugger, "Network.enable", {}, 2000)
+        .then(() => {
+          tab.cdpNetworkEnabled = true;
+        })
+        .catch(() => {});
     }
     if (enableDom && !tab.cdpDomEnabled) {
       await cdpCommand(wc.debugger, "DOM.enable", {}, 3000)
@@ -1360,21 +2385,20 @@ function createBuiltinBrowserManager({
     return wc.debugger;
   }
 
-  async function createTab(initialUrl = "about:blank", activate = true, { background = false } = {}) {
-    const hostWin = resolveHostWindow();
-    if (!hostWin) {
-      throw new Error("Subwake main window is not ready to host the embedded browser");
-    }
-    const sess = getBrowserSession();
-    const view = new WebContentsView({
-      webPreferences: {
-        session: sess,
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-        backgroundThrottling: false,
-      },
-    });
+  function browserWebPreferences() {
+    return {
+      session: getBrowserSession(),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      zoomMode: "isolated",
+    };
+  }
+
+  // Registration must be synchronous: Electron's createWindow callback must return
+  // the original guest WebContents, without loading its URL a second time.
+  function registerTab(view, activate = true, { deferLayout = false, returnTabId = null, projectId = null } = {}) {
     const id = `tab-${++tabSeq}`;
     const initW = logicalViewport.width;
     const initH = logicalViewport.height;
@@ -1386,6 +2410,7 @@ function createBuiltinBrowserManager({
       : Math.round(initH * (0.3 + Math.random() * 0.3));
     const tab = {
       id,
+      projectId,
       view,
       cursor: {
         x: startCursorX,
@@ -1403,24 +2428,97 @@ function createBuiltinBrowserManager({
       cdpAttached: false,
       cdpListenersBound: false,
       cdpDomEnabled: false,
+      cdpNetworkEnabled: false,
+      cdpIdleTimer: null,
+      verificationRequired: null,
+      lastVerificationRevealKey: "",
       attachedToHost: false,
       parkedInHidden: false,
       loading: false,
       favicon: "",
+      returnTabId,
     };
     const wc = view.webContents;
     const cleanUa = buildCleanUserAgent(wc.getUserAgent());
-    if (cleanUa) wc.setUserAgent(cleanUa);
+    if (cleanUa) wc.setUserAgent(cleanUa, resolveAcceptLanguage());
+    // Isolate zoom per WebContents so docked/parked tabs sharing the same origin NEVER
+    // overwrite each other's zoomFactor through Chromium's shared HostZoomMap!
+    if (typeof wc.setZoomMode === "function") {
+      try {
+        wc.setZoomMode("isolated");
+      } catch {
+        // ignore if unsupported in mock or older runtime
+      }
+    }
     if (typeof wc.setVisualZoomLevelLimits === "function") {
       void Promise.resolve(wc.setVisualZoomLevelLimits(1, 1)).catch(() => {});
     }
-
-    // Open target="_blank" / window.open links cleanly as new tabs inside the embedded browser
-    wc.setWindowOpenHandler(({ url }) => {
-      if (url && /^https?:/i.test(url)) {
-        void createTab(url, true, { background: false });
+    wc.on("zoom-changed", (_ev, zoomDirection) => {
+      if (zoomDirection === "in" || zoomDirection === "out") {
+        const factor = zoomDirection === "in" ? 1.1 : 1 / 1.1;
+        tab.userZoomFactor = clamp(Number((tab.userZoomFactor * factor).toFixed(3)), 0.5, 2.5);
+        applyTabZoom(tab);
+        broadcastChromeState();
       }
-      return { action: "deny" };
+    });
+
+    // Capture console output natively without attaching CDP or sending Runtime.enable.
+    // Single-argument listener uses Electron 45's non-deprecated Event<WebContentsConsoleMessageEventParams>.
+    wc.on("console-message", (details) => {
+      if (!details || typeof details.message !== "string") return;
+      const rawLevel = details.level;
+      const levelMap = { 0: "debug", 1: "log", 2: "warning", 3: "error" };
+      const level =
+        typeof rawLevel === "string"
+          ? (rawLevel === "info" ? "log" : rawLevel)
+          : levelMap[rawLevel] || "log";
+      tab.console.push({
+        level,
+        text: details.message.slice(0, 1000),
+        ts: Date.now(),
+      });
+      if (tab.console.length > MAX_CONSOLE_ENTRIES) {
+        tab.console.splice(0, tab.console.length - MAX_CONSOLE_ENTRIES);
+      }
+    });
+
+    // Keep Chromium's native browsing-context relationship (opener, postMessage,
+    // named windows, noopener and POST bodies). Deny-and-loadURL loses all of it.
+    wc.setWindowOpenHandler(({ url }) => {
+      const normalized = String(url || "").trim();
+      if (normalized && normalized !== "about:blank" && !/^https?:/i.test(normalized)) {
+        return { action: "deny" };
+      }
+      return {
+        action: "allow",
+        // Tabs have an independent lifetime, as they did before native popups.
+        outlivesOpener: true,
+        overrideBrowserWindowOptions: { webPreferences: browserWebPreferences() },
+        createWindow: (options) => {
+          const wasActive = presentedTabId() === id;
+          const childView = new WebContentsView({ webContents: options.webContents });
+          const newTab = registerTab(childView, false, { deferLayout: true, returnTabId: id, projectId });
+          for (const [ownerChat, boundId] of chatTabBindings.entries()) {
+            if (boundId === id) {
+              chatTabBindings.set(ownerChat, newTab.id);
+            }
+          }
+          // Defer only presentation, never native creation, until Aura capture is released.
+          void (async () => {
+            const waitUntil = Date.now() + 450;
+            while (hasActivePointerHold() && Date.now() < waitUntil) await sleep(15);
+            if (!tabs.has(newTab.id) || newTab.view.webContents.isDestroyed()) return;
+            if (wasActive && presentedTabId() === id) selectTab(newTab);
+            layoutActiveView();
+            broadcastChromeState();
+          })().catch(() => {});
+          return childView.webContents;
+        },
+      };
+    });
+    // window.close() destroys native OAuth guests without going through close_tab.
+    wc.once("destroyed", () => {
+      if (tabs.has(id)) closeTab(id);
     });
 
     // Re-enforce canonical viewport zoom across cross-origin navigations because Chromium's
@@ -1451,11 +2549,22 @@ function createBuiltinBrowserManager({
       }
     });
     wc.on("page-title-updated", () => broadcastChromeState());
+    wc.on("did-start-navigation", (_ev, _url, isInPlace, isMainFrame) => {
+      if (isMainFrame !== false && !isInPlace && aiBusyCount === 0 && tab.cursor.buttons === 0 && tab.cdpAttached) {
+        detachCdp(tab, { force: true });
+      }
+    });
     wc.on("did-navigate", () => {
       tab.favicon = "";
       tab.cursor.pageSynced = false;
       tab.cursor.buttons = 0;
       tab.cursor.pressedButton = null;
+      tab.verificationRequired = null;
+      tab.lastVerificationRevealKey = "";
+      if (aiBusyCount === 0 && tab.cdpAttached) {
+        detachCdp(tab, { force: true });
+      }
+      flushDeferredLayout();
       applyTabZoom(tab);
       broadcastChromeState();
     });
@@ -1473,16 +2582,26 @@ function createBuiltinBrowserManager({
     });
     view.setVisible(false);
     tabs.set(id, tab);
+    if (!selectedTabByProject.has(projectId)) selectedTabByProject.set(projectId, id);
     if (activate || !activeTabId) {
-      activeTabId = id;
+      selectTab(tab);
     }
-    layoutActiveView();
-    attachCdpNonBlocking(tab);
+    if (!deferLayout) layoutActiveView();
+    return tab;
+  }
+
+  async function createTab(initialUrl = "about:blank", activate = true, { background = false, projectId = null } = {}) {
+    if (!resolveHostWindow()) {
+      throw new Error("Subwake main window is not ready to host the embedded browser");
+    }
+    const view = new WebContentsView({ webPreferences: browserWebPreferences() });
+    const tab = registerTab(view, activate, { projectId });
+    const wc = view.webContents;
 
     const targetUrl = normalizeUrl(initialUrl);
     if (targetUrl !== "about:blank") {
       if (!background && typeof onRevealRequested === "function") {
-        onRevealRequested({ focus: false, mode: "auto" });
+        onRevealRequested({ focus: false, mode: "auto", project_id: tab.projectId });
       }
       await loadTabUrl(tab, targetUrl, "domcontentloaded", 25000);
     } else {
@@ -1496,10 +2615,10 @@ function createBuiltinBrowserManager({
     if (!tabs.has(tabId)) {
       throw new Error(`Tab not found: ${tabId}`);
     }
-    const prevTab = activeTabId ? tabs.get(activeTabId) : null;
+    const prevTab = tabs.get(presentedTabId());
     if (prevTab) syncSharedCursorFromTab(prevTab);
-    activeTabId = tabId;
     const nextTab = tabs.get(tabId);
+    selectTab(nextTab);
     if (nextTab && sharedCursor.initialized) {
       const vp = getViewportSize(nextTab);
       nextTab.cursor.x = clamp(sharedCursor.x, 1, vp.width - 1);
@@ -1516,6 +2635,8 @@ function createBuiltinBrowserManager({
   function closeTab(tabId) {
     const tab = tabs.get(tabId);
     if (!tab) throw new Error(`Tab not found: ${tabId}`);
+    // Remove first: closing a live guest also synchronously emits destroyed.
+    tabs.delete(tabId);
     const host = resolveHostWindow();
     if (host && !host.isDestroyed() && tab.attachedToHost) {
       try {
@@ -1534,6 +2655,7 @@ function createBuiltinBrowserManager({
       tab.parkedInHidden = false;
     }
     try {
+      cancelCdpIdleDetach(tab);
       if (!tab.view.webContents.isDestroyed()) {
         if (tab.cdpAttached) tab.view.webContents.debugger.detach();
         tab.view.webContents.close({ waitForBeforeUnload: false });
@@ -1541,25 +2663,87 @@ function createBuiltinBrowserManager({
     } catch {
       // ignore
     }
-    tabs.delete(tabId);
     if (activeTabId === tabId) {
-      const remaining = [...tabs.keys()];
-      activeTabId = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+      syncSharedCursorFromTab(tab);
+    }
+    for (const [ownerChat, boundId] of chatTabBindings.entries()) {
+      if (boundId === tabId) {
+        if (tabs.has(tab.returnTabId)) chatTabBindings.set(ownerChat, tab.returnTabId);
+        else chatTabBindings.delete(ownerChat);
+      }
+    }
+    if (selectedTabByProject.get(tab.projectId) === tabId) {
+      const sibling = tabs.get(tab.returnTabId) ?? [...tabs.values()].reverse().find(t => t.projectId === tab.projectId);
+      if (sibling) selectedTabByProject.set(tab.projectId, sibling.id);
+      else selectedTabByProject.delete(tab.projectId);
+    }
+    if (activeTabId === tabId) {
+      const lastTab = [...tabs.values()].at(-1);
+      activeTabId = selectedTabByProject.get(tab.projectId) ?? selectedTabByProject.get(lastTab?.projectId) ?? null;
+      const nextTab = activeTabId ? tabs.get(activeTabId) : null;
+      if (nextTab) {
+        if (sharedCursor.initialized) {
+          const vp = getViewportSize(nextTab);
+          nextTab.cursor.x = clamp(sharedCursor.x, 1, vp.width - 1);
+          nextTab.cursor.y = clamp(sharedCursor.y, 1, vp.height - 1);
+          nextTab.cursor.lastAngle = sharedCursor.lastAngle;
+          nextTab.cursor.lastMoveAt = sharedCursor.lastMoveAt;
+        }
+        nextTab.cursor.pageSynced = false;
+      }
     }
     layoutActiveView();
     broadcastChromeState();
   }
 
-  async function resolveActiveTab(tabId, { background = false } = {}) {
+  async function resolveActiveTab(
+    tabId,
+    {
+      background = false,
+      chatId = null,
+      projectId,
+      allowCreateOnConflict = false,
+      allowReadShared = false,
+    } = {}
+  ) {
     if (tabId) {
       const target = tabs.get(tabId);
       if (!target) throw new Error(`Tab not found: ${tabId}`);
+      bindChatToTab(chatId, target.id);
       return target;
     }
-    if (activeTabId && tabs.has(activeTabId)) {
-      return tabs.get(activeTabId);
+    if (chatId) {
+      const boundId = chatTabBindings.get(chatId);
+      const bound = tabs.get(boundId);
+      if (bound && (projectId === undefined || bound.projectId === projectId)) {
+        return bound;
+      }
+      if (boundId) {
+        chatTabBindings.delete(chatId);
+      }
     }
-    return createTab("about:blank", true, { background });
+    const candidateId = projectId === undefined ? presentedTabId() : selectedTabByProject.get(projectId);
+    if (candidateId && tabs.has(candidateId)) {
+      if (chatId && isTabOwnedByOtherChat(candidateId, chatId)) {
+        if (allowCreateOnConflict) {
+          const fresh = await createTab("about:blank", !background, { background, projectId });
+          bindChatToTab(chatId, fresh.id);
+          return fresh;
+        }
+        if (allowReadShared) {
+          return tabs.get(candidateId);
+        }
+        throw new Error(
+          `Active tab ${candidateId} belongs to another chat session; call navigate or open_tab to create your own tab, or pass tab_id explicitly.`
+        );
+      }
+      const active = tabs.get(candidateId);
+      bindChatToTab(chatId, active.id);
+      return active;
+    }
+    const created = await createTab("about:blank", !background, { background, projectId });
+    bindChatToTab(chatId, created.id);
+    return created;
   }
 
   async function loadTabUrl(tab, url, waitUntil = "domcontentloaded", timeoutMs = 25000) {
@@ -1639,10 +2823,15 @@ function createBuiltinBrowserManager({
   }
 
   function getViewportSize(tab) {
-    const userZoom = clamp(Number(tab?.userZoomFactor) || 1, 0.5, 2.5);
+    const effZoom = getEffectiveZoomFactor(tab);
+    const isVisibleActive = Boolean(
+      tab && tab.id === presentedTabId() && tab.attachedToHost && viewport.visible
+    );
+    const dipW = isVisibleActive ? fittedDisplay.width : logicalViewport.width;
+    const dipH = isVisibleActive ? fittedDisplay.height : logicalViewport.height;
     return {
-      width: Math.max(320, Math.round(logicalViewport.width / userZoom)),
-      height: Math.max(240, Math.round(logicalViewport.height / userZoom)),
+      width: Math.max(320, Math.round(dipW / effZoom)),
+      height: Math.max(240, Math.round(dipH / effZoom)),
     };
   }
 
@@ -1675,7 +2864,7 @@ function createBuiltinBrowserManager({
       }
 
       // If target lies off-screen in humanized mode, scroll there organically via
-      // momentum wheel flicks instead of teleporting scroll position instantaneously!
+      // momentum wheel flicks aimed inside the actual scroll container (not a stale sidebar).
       if (humanize && res.in_view === false && res.viewport && Array.isArray(res.rect)) {
         const vpH = Math.max(200, res.viewport.height || getViewportSize(tab).height);
         const vpW = Math.max(240, res.viewport.width || getViewportSize(tab).width);
@@ -1692,44 +2881,123 @@ function createBuiltinBrowserManager({
             ? Math.round(elemCenterX - targetBandX)
             : 0;
         if (Math.abs(needDy) >= 16 || Math.abs(needDx) >= 16) {
-          await scrollAt(tab, {
+          const scrollOpts = {
             delta_x: clamp(needDx, -2400, 2400),
             delta_y: clamp(needDy, -3200, 3200),
             smooth: true,
             humanize: true,
-          });
+          };
+          // Aim wheel inside the element's scroll container (or central band) if cursor sits
+          // outside the container or near a sidebar/edge that won't scroll the target pane.
+          const scRect = Array.isArray(res.scroll_container_rect) && res.scroll_container_rect.length === 4
+            ? res.scroll_container_rect
+            : null;
+          const cursorOutsideContainer = scRect
+            ? tab.cursor.x < scRect[0] + 8 ||
+              tab.cursor.x > scRect[0] + scRect[2] - 8 ||
+              tab.cursor.y < scRect[1] + 8 ||
+              tab.cursor.y > scRect[1] + scRect[3] - 8
+            : tab.cursor.x < vpW * 0.14 ||
+              tab.cursor.x > vpW * 0.86 ||
+              tab.cursor.y < vpH * 0.14 ||
+              tab.cursor.y > vpH * 0.86;
+          if (cursorOutsideContainer && Array.isArray(res.scroll_aim) && res.scroll_aim.length === 2) {
+            scrollOpts.x = clamp(Math.round(res.scroll_aim[0] + (Math.random() - 0.5) * 32), 2, vpW - 2);
+            scrollOpts.y = clamp(Math.round(res.scroll_aim[1] + (Math.random() - 0.5) * 24), 2, vpH - 2);
+          }
+          await scrollAt(tab, scrollOpts);
           await sleep(sampleHumanPauseMs("after_scroll"));
           const afterWheel = await inspectTarget("none");
           if (afterWheel && afterWheel.ok) {
             res = afterWheel;
           }
         }
-        // Fallback for elements inside nested scrollable containers that don't respond to main wheel
+        // Fallback for nested scroll containers or long distances where wheel didn't reach target:
+        // trigger smooth scrollIntoView and poll until rect settles (up to 650ms), then instant fallback.
         if (res.in_view === false) {
           const smoothRes = await inspectTarget("smooth");
-          await sleep(240);
-          const settled = await inspectTarget("none");
-          if (settled && settled.ok) res = settled;
-          else if (smoothRes && smoothRes.ok) res = smoothRes;
+          if (smoothRes && smoothRes.ok) res = smoothRes;
+          let prevSig = Array.isArray(res.rect) ? res.rect.join(",") : "";
+          let stableTicks = 0;
+          const settleDeadline = Date.now() + 650;
+          while (Date.now() < settleDeadline && res.in_view === false) {
+            await sleep(75);
+            const polled = await inspectTarget("none");
+            if (!polled || !polled.ok) break;
+            res = polled;
+            const sig = Array.isArray(res.rect) ? res.rect.join(",") : "";
+            if (sig === prevSig) {
+              stableTicks += 1;
+              if (stableTicks >= 2) break;
+            } else {
+              prevSig = sig;
+              stableTicks = 0;
+            }
+          }
+          if (res.in_view === false) {
+            const instRes = await inspectTarget("instant");
+            if (instRes && instRes.ok) res = instRes;
+          }
         }
+      }
+
+      // If a fixed/sticky navbar or bottom bar covers the target's center, nudge scroll clear of it.
+      if (typeof res.occluded_sticky_delta_y === "number" && Math.abs(res.occluded_sticky_delta_y) >= 12) {
+        await scrollAt(tab, {
+          delta_x: 0,
+          delta_y: clamp(res.occluded_sticky_delta_y, -280, 280),
+          smooth: humanize,
+          humanize,
+        });
+        await sleep(humanize ? 90 : 25);
+        const afterNudge = await inspectTarget("none");
+        if (afterNudge && afterNudge.ok) {
+          res = afterNudge;
+        }
+      }
+
+      const vpW = Math.max(1, res.viewport?.width || getViewportSize(tab).width);
+      const vpH = Math.max(1, res.viewport?.height || getViewportSize(tab).height);
+      let visRect = null;
+      if (Array.isArray(res.visible_rect) && res.visible_rect.length === 4) {
+        visRect = res.visible_rect;
+      } else if (res.visible_rect !== null && Array.isArray(res.rect) && res.rect.length === 4) {
+        const vl = Math.max(0, res.rect[0]);
+        const vt = Math.max(0, res.rect[1]);
+        const vr = Math.min(vpW, res.rect[0] + res.rect[2]);
+        const vb = Math.min(vpH, res.rect[1] + res.rect[3]);
+        if (vr - vl >= 1 && vb - vt >= 1) {
+          visRect = [Math.round(vl), Math.round(vt), Math.round(vr - vl), Math.round(vb - vt)];
+        }
+      }
+      if (!visRect || visRect[2] < 1 || visRect[3] < 1) {
+        throw new Error(
+          `Target ${ref || selector} is outside the visible viewport after scrolling (rect=${JSON.stringify(res.rect || null)}, viewport=${vpW}x${vpH}); scroll its container or take a fresh snapshot.`
+        );
       }
 
       const hasExplicitOffset =
         typeof params.offset_x === "number" || typeof params.offset_y === "number";
-      const useNaturalLanding =
-        humanize &&
-        !hasExplicitOffset &&
-        Array.isArray(res.rect) &&
-        res.rect.length === 4;
-      let targetX = res.x;
-      let targetY = res.y;
-      if (useNaturalLanding) {
-        const picked = pickHumanPointInRect(res.rect, {
+      let targetX = Math.round(visRect[0] + visRect[2] * 0.5);
+      let targetY = Math.round(visRect[1] + visRect[3] * 0.5);
+      if (hasExplicitOffset) {
+        const rawX = Number(res.raw_x);
+        const rawY = Number(res.raw_y);
+        if (rawX < 0 || rawX >= vpW || rawY < 0 || rawY >= vpH) {
+          throw new Error(
+            `Requested offset on ${ref || selector} resolves outside the visible viewport (${rawX}, ${rawY} in ${vpW}x${vpH})`
+          );
+        }
+        targetX = clamp(Math.round(rawX), 0, vpW - 1);
+        targetY = clamp(Math.round(rawY), 0, vpH - 1);
+      } else if (humanize) {
+        const picked = pickHumanPointInRect(visRect, {
           fromX: tab.cursor.x,
           fromY: tab.cursor.y,
-          viewportWidth: res.viewport?.width || getViewportSize(tab).width,
-          viewportHeight: res.viewport?.height || getViewportSize(tab).height,
+          viewportWidth: vpW,
+          viewportHeight: vpH,
           tag: res.tag,
+          inputType: res.input_type,
         });
         targetX = picked.x;
         targetY = picked.y;
@@ -1737,9 +3005,10 @@ function createBuiltinBrowserManager({
       return {
         x: targetX,
         y: targetY,
-        rect: res.rect,
+        rect: visRect,
         tag: res.tag,
-        viewport: res.viewport,
+        input_type: res.input_type,
+        viewport: res.viewport || { width: vpW, height: vpH },
       };
     }
     if (typeof params[xKey] === "number" && typeof params[yKey] === "number") {
@@ -2003,7 +3272,9 @@ function createBuiltinBrowserManager({
         };
 
     if (timings.preClickMs > 0) {
-      if (humanize) {
+      // Only add pre-click dwell micro-tremor when bounded inside a known element rect;
+      // explicit (x, y) coordinate clicks stay exact on the requested pixel.
+      if (humanize && targetRect) {
         await playDwellTremor(tab, dbg, timings.preClickMs, {
           rect: targetRect,
           viewport: vp,
@@ -2045,11 +3316,11 @@ function createBuiltinBrowserManager({
           const candX = clamp(clickX + press.slipX, 1, vp.width - 1);
           const candY = clamp(clickY + press.slipY, 1, vp.height - 1);
           const safeInRect =
-            !targetRect ||
-            (candX >= targetRect[0] + 3 &&
-              candX <= targetRect[0] + targetRect[2] - 3 &&
-              candY >= targetRect[1] + 3 &&
-              candY <= targetRect[1] + targetRect[3] - 3);
+            Boolean(targetRect) &&
+            candX >= targetRect[0] + 3 &&
+            candX <= targetRect[0] + targetRect[2] - 3 &&
+            candY >= targetRect[1] + 3 &&
+            candY <= targetRect[1] + targetRect[3] - 3;
           if (safeInRect) {
             await sleep(Math.max(12, Math.round(press.holdMs * 0.55)));
             await cdpCommand(
@@ -2096,6 +3367,7 @@ function createBuiltinBrowserManager({
         ).catch(() => {});
         tab.cursor.buttons = 0;
         tab.cursor.pressedButton = null;
+        flushDeferredLayout();
       }
       clickX = releaseX;
       clickY = releaseY;
@@ -2287,6 +3559,7 @@ function createBuiltinBrowserManager({
       ).catch(() => {});
       tab.cursor.buttons = 0;
       tab.cursor.pressedButton = null;
+      flushDeferredLayout();
     }
     tab.cursor.lastAngle = Math.atan2(tab.cursor.y - from.y, tab.cursor.x - from.x);
     tab.cursor.lastMoveAt = performance.now();
@@ -2354,8 +3627,8 @@ function createBuiltinBrowserManager({
         }
       }
       if (flick.pauseAfterMs > 0) {
-        // Subtle 1-3px unconscious hand micro-drift between wheel flicks
-        if (smooth && (flick.driftX !== 0 || flick.driftY !== 0)) {
+        // Subtle 1-3px unconscious hand micro-drift between wheel flicks (skipped while holding a mouse button)
+        if (smooth && tab.cursor.buttons === 0 && (flick.driftX !== 0 || flick.driftY !== 0)) {
           const nextX = clamp(x + flick.driftX, 2, vp.width - 2);
           const nextY = clamp(y + flick.driftY, 2, vp.height - 2);
           await sleep(Math.round(flick.pauseAfterMs * 0.45));
@@ -2391,11 +3664,19 @@ function createBuiltinBrowserManager({
     const mods = [...normalizeModifiers(extraModifiers)];
     let baseKey = s;
     if (s.includes("+") && s.length > 1) {
-      const parts = s.split("+").filter(Boolean);
-      if (parts.length > 1) {
-        const last = parts.pop();
-        mods.push(...normalizeModifiers(parts));
-        baseKey = last;
+      if (s.endsWith("++")) {
+        const prefix = s.slice(0, -2).split("+").filter(Boolean);
+        if (prefix.length > 0) {
+          mods.push(...normalizeModifiers(prefix));
+          baseKey = "+";
+        }
+      } else {
+        const parts = s.split("+").filter(Boolean);
+        if (parts.length > 1) {
+          const last = parts.pop();
+          mods.push(...normalizeModifiers(parts));
+          baseKey = last;
+        }
       }
     }
     return { spec: resolveKeySpec(baseKey), modifiers: [...new Set(mods)] };
@@ -2482,7 +3763,17 @@ function createBuiltinBrowserManager({
       `(() => {
         const ref = ${JSON.stringify(params.ref || "")};
         const sel = ${JSON.stringify(params.selector || "")};
-        const el = ref ? (window.__subwakeRefs && window.__subwakeRefs.get(ref)?.el) : document.querySelector(sel);
+        let el = null;
+        if (ref) {
+          el = window.__subwakeRefs && window.__subwakeRefs.get(ref)?.el;
+        } else if (sel) {
+          const matches = Array.from(document.querySelectorAll(sel));
+          el = matches.find((n) => {
+            const r = n.getBoundingClientRect();
+            const st = (n.ownerDocument?.defaultView || window).getComputedStyle(n);
+            return (r.width > 0 || r.height > 0) && st.display !== "none" && st.visibility !== "hidden";
+          }) || matches[0];
+        }
         if (el && typeof el.focus === "function") el.focus({ preventScroll: true });
       })()`,
       true,
@@ -2491,12 +3782,30 @@ function createBuiltinBrowserManager({
   }
 
   async function clearActiveEditable(tab) {
-    // Select text strictly inside the tab's focused input/textarea/contentEditable so
-    // host-window shortcuts (like Ctrl+A) can never touch Subwake's main UI.
+    // Select text strictly inside the tab's focused input/textarea/contentEditable (piercing
+    // Shadow DOM and same-origin iframes) so host-window shortcuts never touch Subwake's main UI.
     const hadContent = await execJs(
       tab.view.webContents,
       `(() => {
-        const el = document.activeElement;
+        let doc = document;
+        let el = doc.activeElement;
+        let guard = 0;
+        while (el && guard++ < 12) {
+          if (el.shadowRoot && el.shadowRoot.activeElement) {
+            el = el.shadowRoot.activeElement;
+            continue;
+          }
+          if (el.tagName === "IFRAME") {
+            try {
+              if (el.contentDocument && el.contentDocument.activeElement) {
+                doc = el.contentDocument;
+                el = doc.activeElement;
+                continue;
+              }
+            } catch {}
+          }
+          break;
+        }
         if (!el) return false;
         if (el.tagName === "INPUT" || el.tagName === "TEXTAREA") {
           const len = String(el.value || "").length;
@@ -2505,9 +3814,10 @@ function createBuiltinBrowserManager({
           return len > 0;
         }
         if (el.isContentEditable) {
-          const range = document.createRange();
+          const range = doc.createRange();
           range.selectNodeContents(el);
-          const sel = window.getSelection();
+          const win = doc.defaultView || window;
+          const sel = win.getSelection();
           if (sel) { sel.removeAllRanges(); sel.addRange(range); }
           return String(el.textContent || "").length > 0;
         }
@@ -2523,7 +3833,7 @@ function createBuiltinBrowserManager({
   }
 
   async function typeText(tab, params, { defaultHumanizeTyping = true } = {}) {
-    const text = String(params.text ?? "");
+    const text = String(params.text ?? params.value ?? "");
     const humanizeMouse = params.humanize_mouse !== false && params.humanize !== false;
     if (params.ref || params.selector || (typeof params.x === "number" && typeof params.y === "number")) {
       const pt = await resolvePoint(tab, params);
@@ -2549,7 +3859,14 @@ function createBuiltinBrowserManager({
     if (!humanizeTyping || text.length > 240) {
       await insertTextNative(tab, text);
     } else {
-      const delays = buildHumanTypingDelays(text, { wpm: params.wpm });
+      const delayMs = Number(params.delay_ms);
+      const effectiveWpm =
+        params.wpm !== undefined
+          ? params.wpm
+          : Number.isFinite(delayMs) && delayMs > 0
+            ? clamp(Math.round(60000 / (5 * delayMs)), 35, 300)
+            : undefined;
+      const delays = buildHumanTypingDelays(text, { wpm: effectiveWpm });
       const chars = Array.from(text);
       for (let i = 0; i < chars.length; i += 1) {
         const ch = chars[i];
@@ -2574,9 +3891,53 @@ function createBuiltinBrowserManager({
   }
 
   async function takeSnapshot(tab, params = {}) {
-    const data = await execJs(tab.view.webContents, buildSnapshotScript(params), true, 12000);
+    const raw = await execJs(tab.view.webContents, buildSnapshotScript(params), true, 12000);
+    const data = raw && typeof raw === "object" ? { ...raw } : {};
+    const signals = data._verification_signals || null;
+    delete data._verification_signals;
+    const verification = detectHumanVerificationChallenge({
+      url: data.url || tab.view.webContents.getURL(),
+      title: data.title || tab.view.webContents.getTitle(),
+      text: data.text || "",
+      signals,
+    });
+    if (verification) {
+      const targetUrl = String(data.url || tab.view.webContents.getURL() || "");
+      const revealKey = `${tab.id}:${verification.provider}:${targetUrl}`;
+      const changed =
+        !tab.verificationRequired || tab.verificationRequired.provider !== verification.provider;
+      tab.verificationRequired = {
+        provider: verification.provider,
+        url: targetUrl,
+        detected_at: Date.now(),
+      };
+      if (tab.lastVerificationRevealKey !== revealKey) {
+        tab.lastVerificationRevealKey = revealKey;
+        if (presentedTabId() !== tab.id && tabs.has(tab.id)) {
+          selectTab(tab);
+          layoutActiveView();
+        }
+        if (typeof onRevealRequested === "function") {
+          onRevealRequested({
+            focus: true,
+            mode: "auto",
+            reason: "human_verification",
+            project_id: tab.projectId,
+            provider: verification.provider,
+            tab_id: tab.id,
+            url: targetUrl,
+          });
+        }
+      }
+      if (changed) broadcastChromeState();
+    } else if (tab.verificationRequired) {
+      tab.verificationRequired = null;
+      tab.lastVerificationRevealKey = "";
+      broadcastChromeState();
+    }
     return {
       ...data,
+      ...(verification ? { human_verification: verification } : {}),
       tab_id: tab.id,
       cursor: { x: tab.cursor.x, y: tab.cursor.y },
       tabs: getTabsSummary(),
@@ -2588,68 +3949,147 @@ function createBuiltinBrowserManager({
     const format = params.format === "jpeg" ? "jpeg" : "png";
     const quality = clamp(Number(params.quality) || 82, 20, 100);
     const annotate = Boolean(params.annotate);
+    const fullPage = Boolean(params.full_page);
+    const mime = format === "png" ? "image/png" : "image/jpeg";
+    const vp = getViewportSize(tab);
+
+    // Resolve caller's ref/selector clip BEFORE `annotate` re-scans DOM and updates __subwakeRefs.
+    let clip = undefined;
+    if (params.clip && typeof params.clip === "object") {
+      clip = {
+        x: Math.max(0, Number(params.clip.x) || 0),
+        y: Math.max(0, Number(params.clip.y) || 0),
+        width: Math.max(1, Number(params.clip.width) || 100),
+        height: Math.max(1, Number(params.clip.height) || 100),
+        scale: 1,
+      };
+    } else if (params.ref || params.selector) {
+      const pt = await resolvePoint(tab, params);
+      if (pt.rect) {
+        clip = {
+          x: Math.max(0, pt.rect[0]),
+          y: Math.max(0, pt.rect[1]),
+          width: Math.max(1, pt.rect[2]),
+          height: Math.max(1, pt.rect[3]),
+          scale: 1,
+        };
+      }
+    }
+
     let somCount = 0;
     if (annotate) {
       await execJs(wc, buildSnapshotScript({ mode: "elements", max_elements: 140 }), true, 8000).catch(() => {});
       somCount = await execJs(wc, SOM_SHOW_SCRIPT, true, 4000).catch(() => 0);
       await sleep(40);
     }
+
+    const canTransformBitmap = Boolean(nativeImage && typeof nativeImage.createFromBuffer === "function");
+    const targetW = clip ? Math.max(1, Math.round(clip.width)) : vp.width;
+    const targetH = clip ? Math.max(1, Math.round(clip.height)) : vp.height;
+
+    function normalizeViewportImage(img) {
+      const fullSize = img.getSize();
+      if (!(fullSize.width > 0 && fullSize.height > 0)) return null;
+      let outImg = img;
+      if (clip && typeof outImg.crop === "function") {
+        const sx = fullSize.width / vp.width;
+        const sy = fullSize.height / vp.height;
+        const cropX = clamp(Math.round(clip.x * sx), 0, Math.max(0, fullSize.width - 1));
+        const cropY = clamp(Math.round(clip.y * sy), 0, Math.max(0, fullSize.height - 1));
+        const cropW = clamp(Math.round(clip.width * sx), 1, Math.max(1, fullSize.width - cropX));
+        const cropH = clamp(Math.round(clip.height * sy), 1, Math.max(1, fullSize.height - cropY));
+        outImg = outImg.crop({ x: cropX, y: cropY, width: cropW, height: cropH });
+      }
+      const curSize = outImg.getSize();
+      if (
+        typeof outImg.resize === "function" &&
+        (curSize.width !== targetW || curSize.height !== targetH)
+      ) {
+        outImg = outImg.resize({ width: targetW, height: targetH, quality: "good" });
+      }
+      const finalSize = outImg.getSize();
+      const buf = format === "png" ? outImg.toPNG() : outImg.toJPEG(quality);
+      return {
+        width: finalSize.width || targetW,
+        height: finalSize.height || targetH,
+        base64: buf.toString("base64"),
+      };
+    }
+
     try {
-      let clip = undefined;
-      if (params.clip && typeof params.clip === "object") {
-        clip = {
-          x: Math.max(0, Number(params.clip.x) || 0),
-          y: Math.max(0, Number(params.clip.y) || 0),
-          width: Math.max(1, Number(params.clip.width) || 100),
-          height: Math.max(1, Number(params.clip.height) || 100),
-          scale: 1,
-        };
-      } else if (params.ref || params.selector) {
-        const pt = await resolvePoint(tab, params);
-        if (pt.rect) {
-          clip = {
-            x: Math.max(0, pt.rect[0]),
-            y: Math.max(0, pt.rect[1]),
-            width: Math.max(1, pt.rect[2]),
-            height: Math.max(1, pt.rect[3]),
-            scale: 1,
-          };
+      // Prefer Electron's native `wc.capturePage` for viewport screenshots on BOTH visible
+      // and parked tabs so screenshots never require attaching CDP (`wc.debugger.attach`),
+      // and never stall on hidden/parked tabs waiting for an onscreen compositor frame.
+      if (!fullPage && typeof wc.capturePage === "function") {
+        try {
+          const captureOpts = tab.attachedToHost ? undefined : { stayHidden: true };
+          const img = await withTimeout(
+            captureOpts ? wc.capturePage(undefined, captureOpts) : wc.capturePage(),
+            4000,
+            "capturePage timed out"
+          );
+          if (img && (typeof img.isEmpty !== "function" || !img.isEmpty())) {
+            const norm = normalizeViewportImage(img);
+            if (norm) {
+              return {
+                ok: true,
+                tab_id: tab.id,
+                url: wc.getURL(),
+                title: wc.getTitle(),
+                annotated: annotate,
+                som_count: somCount,
+                viewport: vp,
+                image: {
+                  format,
+                  mime,
+                  width: norm.width,
+                  height: norm.height,
+                  coordinate_space: "css_viewport_pixels",
+                  ...(clip ? { clip: { x: Math.round(clip.x), y: Math.round(clip.y), width: targetW, height: targetH } } : {}),
+                  base64: norm.base64,
+                },
+              };
+            }
+          }
+        } catch {
+          // fall through to CDP captureScreenshot
         }
       }
-      const mime = format === "png" ? "image/png" : "image/jpeg";
-      const vp = getViewportSize(tab);
-      const effZoom = getEffectiveZoomFactor(tab);
-      // When the view is zoom-scaled (e.g. sidebar dock mode), CDP `clip` can mis-crop
-      // relative to the scaled surface; capture the full viewport and crop accurately in
-      // bitmap space when a clip rect was requested.
-      const useBitmapCrop = Boolean(clip && Math.abs(effZoom - 1) > 0.005 && nativeImage && typeof nativeImage.createFromBuffer === "function");
+      // Normalize non-fullPage viewport captures in bitmap space so output pixels ALWAYS match
+      // CSS viewport pixels 1:1 across 100%-200% DPI and 0.25x-1.0x dock scales (and avoid
+      // CDP clip document-vs-viewport scroll offsets!).
+      const normalizeViaBitmap = !fullPage && canTransformBitmap;
+      const wasAttached = Boolean(tab.cdpAttached && wc.debugger && wc.debugger.isAttached());
       try {
         const dbg = await ensureCdp(tab);
         const cdpRes = await cdpCommand(
           dbg,
           "Page.captureScreenshot",
           {
-            format: useBitmapCrop ? "png" : format,
-            quality: !useBitmapCrop && format === "jpeg" ? quality : undefined,
-            captureBeyondViewport: Boolean(params.full_page),
-            clip: useBitmapCrop ? undefined : clip,
+            format: normalizeViaBitmap ? "png" : format,
+            quality: !normalizeViaBitmap && format === "jpeg" ? quality : undefined,
+            captureBeyondViewport: fullPage,
+            clip: normalizeViaBitmap ? undefined : clip,
           },
           10000
         );
         let outBase64 = cdpRes.data;
-        if (useBitmapCrop && clip) {
+        let outWidth = targetW;
+        let outHeight = targetH;
+        if (normalizeViaBitmap && typeof cdpRes.data === "string" && cdpRes.data.length > 0) {
           const fullImg = nativeImage.createFromBuffer(Buffer.from(cdpRes.data, "base64"));
-          const fullSize = fullImg.getSize();
-          if (fullSize.width > 0 && fullSize.height > 0) {
-            const sx = fullSize.width / vp.width;
-            const sy = fullSize.height / vp.height;
-            const cropX = clamp(Math.round(clip.x * sx), 0, Math.max(0, fullSize.width - 1));
-            const cropY = clamp(Math.round(clip.y * sy), 0, Math.max(0, fullSize.height - 1));
-            const cropW = clamp(Math.round(clip.width * sx), 1, Math.max(1, fullSize.width - cropX));
-            const cropH = clamp(Math.round(clip.height * sy), 1, Math.max(1, fullSize.height - cropY));
-            const cropped = fullImg.crop({ x: cropX, y: cropY, width: cropW, height: cropH });
-            const croppedBuf = format === "png" ? cropped.toPNG() : cropped.toJPEG(quality);
-            outBase64 = croppedBuf.toString("base64");
+          const norm = normalizeViewportImage(fullImg);
+          if (norm) {
+            outBase64 = norm.base64;
+            outWidth = norm.width;
+            outHeight = norm.height;
+          }
+        } else if (fullPage && canTransformBitmap && typeof cdpRes.data === "string" && cdpRes.data.length > 0) {
+          const fullImg = nativeImage.createFromBuffer(Buffer.from(cdpRes.data, "base64"));
+          const sz = fullImg.getSize();
+          if (sz.width > 0 && sz.height > 0) {
+            outWidth = sz.width;
+            outHeight = sz.height;
           }
         }
         return {
@@ -2663,13 +4103,36 @@ function createBuiltinBrowserManager({
           image: {
             format,
             mime,
-            width: clip ? Math.round(clip.width) : vp.width,
-            height: clip ? Math.round(clip.height) : vp.height,
+            width: outWidth,
+            height: outHeight,
+            coordinate_space: fullPage ? "document_pixels" : "css_viewport_pixels",
+            ...(clip ? { clip: { x: Math.round(clip.x), y: Math.round(clip.y), width: targetW, height: targetH } } : {}),
             base64: outBase64,
           },
         };
       } catch {
         const img = await wc.capturePage();
+        const norm = !fullPage ? normalizeViewportImage(img) : null;
+        if (norm) {
+          return {
+            ok: true,
+            tab_id: tab.id,
+            url: wc.getURL(),
+            title: wc.getTitle(),
+            annotated: annotate,
+            som_count: somCount,
+            viewport: vp,
+            image: {
+              format,
+              mime,
+              width: norm.width,
+              height: norm.height,
+              coordinate_space: "css_viewport_pixels",
+              ...(clip ? { clip: { x: Math.round(clip.x), y: Math.round(clip.y), width: targetW, height: targetH } } : {}),
+              base64: norm.base64,
+            },
+          };
+        }
         const size = img.getSize();
         const buf = format === "png" ? img.toPNG() : img.toJPEG(quality);
         return {
@@ -2685,9 +4148,14 @@ function createBuiltinBrowserManager({
             mime,
             width: size.width,
             height: size.height,
+            coordinate_space: "capture_pixels",
             base64: buf.toString("base64"),
           },
         };
+      } finally {
+        if (!wasAttached && tab.cursor.buttons === 0) {
+          detachCdp(tab, { force: true });
+        }
       }
     } finally {
       if (annotate) {
@@ -2698,48 +4166,74 @@ function createBuiltinBrowserManager({
 
   async function waitForCondition(tab, params = {}) {
     const timeoutMs = clamp(Number(params.timeout_ms) || 15000, 100, 120000);
-    if (typeof params.ms === "number" && params.ms > 0 && !params.selector && !params.text && !params.text_gone && !params.url_contains && !params.network_idle) {
-      await sleep(clamp(params.ms, 10, 30000));
-      return { satisfied: true, waited_ms: Math.round(params.ms) };
+    const hasUrl = Boolean(params.url_contains);
+    const hasSelector = Boolean(params.selector);
+    const hasText = Boolean(params.text);
+    const hasTextGone = Boolean(params.text_gone);
+    const hasLoad = Boolean(params.load);
+    const hasNetIdle = Boolean(params.network_idle);
+    const hasAnyCondition = hasUrl || hasSelector || hasText || hasTextGone || hasLoad || hasNetIdle;
+
+    if (!hasAnyCondition) {
+      if (typeof params.ms === "number" && params.ms > 0) {
+        await sleep(clamp(params.ms, 10, 30000));
+        return { satisfied: true, waited_ms: Math.round(params.ms) };
+      }
+      return { satisfied: true, waited_ms: 0 };
     }
-    if (params.network_idle) {
+    if (hasNetIdle && !hasUrl && !hasSelector && !hasText && !hasTextGone && !hasLoad) {
       const ok = await waitForNetworkIdle(tab, timeoutMs);
       return { satisfied: ok, condition: "network_idle" };
     }
     const start = Date.now();
     const wc = tab.view.webContents;
     while (Date.now() - start < timeoutMs) {
-      if (params.url_contains) {
-        if ((wc.getURL() || "").includes(String(params.url_contains))) {
-          return { satisfied: true, url: wc.getURL(), waited_ms: Date.now() - start };
-        }
-      } else if (params.selector) {
+      let allMet = true;
+      if (hasUrl && !(wc.getURL() || "").includes(String(params.url_contains))) {
+        allMet = false;
+      }
+      if (allMet && hasLoad && wc.isLoading()) {
+        allMet = false;
+      }
+      if (allMet && hasSelector) {
         const found = await execJs(
           wc,
           `Boolean(document.querySelector(${JSON.stringify(String(params.selector))}))`,
           true,
           4000
         ).catch(() => false);
-        if (found) {
-          return { satisfied: true, selector: params.selector, waited_ms: Date.now() - start };
-        }
-      } else if (params.text || params.text_gone) {
-        const needle = String(params.text || params.text_gone);
-        const present = await execJs(
+        if (!found) allMet = false;
+      }
+      if (allMet && (hasText || hasTextGone)) {
+        const pageText = await execJs(
           wc,
-          `String((document.body && document.body.innerText) || "").includes(${JSON.stringify(needle)})`,
+          `String((document.body && document.body.innerText) || "")`,
           true,
           4000
-        ).catch(() => false);
-        if ((params.text && present) || (params.text_gone && !present)) {
-          return { satisfied: true, waited_ms: Date.now() - start };
+        ).catch(() => null);
+        if (typeof pageText !== "string") {
+          allMet = false;
+        } else {
+          if (hasText && !pageText.includes(String(params.text))) allMet = false;
+          if (hasTextGone && pageText.includes(String(params.text_gone))) allMet = false;
         }
-      } else if (params.load) {
-        if (!wc.isLoading()) {
-          return { satisfied: true, url: wc.getURL(), waited_ms: Date.now() - start };
+      }
+      if (allMet && hasNetIdle) {
+        const recent = tab.network[tab.network.length - 1];
+        const inFlight = tab.network.some(
+          (e) => e.status === null && e.error === null && Date.now() - e.started_at < 15000
+        );
+        if (inFlight || (recent && Date.now() - recent.started_at < 550)) {
+          allMet = false;
         }
-      } else {
-        return { satisfied: true, waited_ms: 0 };
+      }
+      if (allMet) {
+        return {
+          satisfied: true,
+          url: wc.getURL(),
+          ...(hasSelector ? { selector: params.selector } : {}),
+          waited_ms: Date.now() - start,
+        };
       }
       await sleep(150);
     }
@@ -2792,41 +4286,95 @@ function createBuiltinBrowserManager({
   async function setInputFiles(tab, params) {
     const files = Array.isArray(params.files) ? params.files.map(String).filter(Boolean) : [];
     if (files.length === 0) throw new Error("files array is required");
-    const dbg = await ensureCdp(tab, { enableDom: true });
-    const evalRes = await cdpCommand(
-      dbg,
-      "Runtime.evaluate",
-      {
-        expression: `(() => {
+    const wc = tab.view.webContents;
+    const wasAttached = Boolean(tab.cdpAttached && wc.debugger && wc.debugger.isAttached());
+    try {
+      const dbg = await ensureCdp(tab, { enableDom: true });
+      const evalRes = await cdpCommand(
+        dbg,
+        "Runtime.evaluate",
+        {
+          expression: `(() => {
         const ref = ${JSON.stringify(params.ref || "")};
         const sel = ${JSON.stringify(params.selector || "")};
         return ref ? (window.__subwakeRefs && window.__subwakeRefs.get(ref)?.el) : document.querySelector(sel);
       })()`,
-        returnByValue: false,
-      },
-      6000
-    );
-    const objectId = evalRes?.result?.objectId;
-    if (!objectId) throw new Error("File input element not found");
-    const nodeRes = await cdpCommand(dbg, "DOM.requestNode", { objectId }, 6000);
-    await cdpCommand(
-      dbg,
-      "DOM.setFileInputFiles",
-      {
-        nodeId: nodeRes.nodeId,
-        files,
-      },
-      6000
-    );
-    return { ok: true, files_attached: files.length };
+          returnByValue: false,
+        },
+        6000
+      );
+      const objectId = evalRes?.result?.objectId;
+      if (!objectId) throw new Error("File input element not found");
+      const nodeRes = await cdpCommand(dbg, "DOM.requestNode", { objectId }, 6000);
+      await cdpCommand(
+        dbg,
+        "DOM.setFileInputFiles",
+        {
+          nodeId: nodeRes.nodeId,
+          files,
+        },
+        6000
+      );
+      return { ok: true, files_attached: files.length };
+    } finally {
+      if (!wasAttached && tab.cursor.buttons === 0) {
+        detachCdp(tab, { force: true });
+      }
+    }
   }
 
-  async function handleSingleAction(payload) {
+  async function handleSingleAction(payload, projectId) {
     const action = String(payload?.action || "").trim().toLowerCase();
     if (!action) throw new Error("Missing `action` field");
+    const chatId =
+      typeof payload?._chat_id === "string" && payload._chat_id.trim()
+        ? payload._chat_id.trim()
+        : null;
 
     if (action === "status" || action === "tabs") {
       return getStatus();
+    }
+    if (chatId && projectId === undefined) {
+      if (!chatProjects.has(chatId)) {
+        const id = getChatProject ? await getChatProject(chatId) : null;
+        chatProjects.set(chatId, id ?? null);
+      }
+      projectId = chatProjects.get(chatId);
+    }
+
+    if (action === "downloads") {
+      const limit = clamp(Number(payload.limit) || 20, 1, MAX_DOWNLOAD_ENTRIES);
+      const waitComplete = Boolean(payload.wait_for_complete);
+      const timeoutMs = clamp(Number(payload.timeout_ms) || 30000, 200, 60000);
+      if (waitComplete) {
+        const deadline = Date.now() + timeoutMs;
+        while (
+          recentDownloads.some((d) => d.state === "progressing") &&
+          Date.now() < deadline
+        ) {
+          const remaining = Math.max(20, Math.min(500, deadline - Date.now()));
+          await new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              downloadWaiters.delete(wake);
+              resolve();
+            }, remaining);
+            const wake = () => {
+              clearTimeout(timer);
+              downloadWaiters.delete(wake);
+              resolve();
+            };
+            downloadWaiters.add(wake);
+          });
+        }
+      }
+      const items = recentDownloads.slice(-limit).map(serializeDownload);
+      return {
+        ok: true,
+        download_dir: resolveDownloadDir(),
+        active_count: recentDownloads.filter((d) => d.state === "progressing").length,
+        count: items.length,
+        downloads: items,
+      };
     }
 
     if (action === "window") {
@@ -2861,7 +4409,7 @@ function createBuiltinBrowserManager({
         return getStatus();
       }
       if (cmd === "devtools") {
-        const tab = await resolveActiveTab(payload.tab_id);
+        const tab = await resolveActiveTab(payload.tab_id, { chatId, projectId });
         if (tab.view.webContents.isDevToolsOpened()) tab.view.webContents.closeDevTools();
         else tab.view.webContents.openDevTools({ mode: "detach" });
         return getStatus();
@@ -2880,7 +4428,7 @@ function createBuiltinBrowserManager({
     }
 
     if (action === "devtools") {
-      const tab = await resolveActiveTab(payload.tab_id);
+      const tab = await resolveActiveTab(payload.tab_id, { chatId, projectId });
       if (tab.view.webContents.isDevToolsOpened()) tab.view.webContents.closeDevTools();
       else tab.view.webContents.openDevTools({ mode: "detach" });
       return getStatus();
@@ -2894,7 +4442,7 @@ function createBuiltinBrowserManager({
     }
 
     if (action === "set_zoom") {
-      const tab = await resolveActiveTab(payload.tab_id);
+      const tab = await resolveActiveTab(payload.tab_id, { chatId, projectId });
       const z = clamp(Number(payload.zoom_factor) || 1, 0.5, 2.5);
       tab.userZoomFactor = z;
       applyTabZoom(tab);
@@ -2905,7 +4453,9 @@ function createBuiltinBrowserManager({
     if (action === "open_tab") {
       const tab = await createTab(payload.url || "about:blank", payload.activate !== false, {
         background: Boolean(payload.background),
+        projectId,
       });
+      bindChatToTab(chatId, tab.id);
       const result = { ok: true, tab_id: tab.id, url: tab.view.webContents.getURL(), title: tab.view.webContents.getTitle(), tabs: getTabsSummary() };
       if (payload.include_snapshot || payload.return_snapshot) {
         result.snapshot = await takeSnapshot(tab, payload);
@@ -2915,15 +4465,118 @@ function createBuiltinBrowserManager({
 
     if (action === "switch_tab") {
       const tab = switchTab(String(payload.tab_id || ""));
+      bindChatToTab(chatId, tab.id);
       return { ok: true, tab_id: tab.id, url: tab.view.webContents.getURL(), title: tab.view.webContents.getTitle(), tabs: getTabsSummary() };
     }
 
     if (action === "close_tab") {
-      closeTab(String(payload.tab_id || activeTabId || ""));
+      const closeTarget =
+        payload.tab_id || (chatId && chatTabBindings.get(chatId)) ||
+        (projectId === undefined ? presentedTabId() : selectedTabByProject.get(projectId)) || "";
+      closeTab(String(closeTarget));
       return getStatus();
     }
 
-    const tab = await resolveActiveTab(payload.tab_id, { background: Boolean(payload.background) });
+    if (action === "batch") {
+      const list = Array.isArray(payload.actions) ? payload.actions : [];
+      if (list.length === 0) throw new Error("batch requires non-empty `actions` array");
+      if (list.length > MAX_BATCH_ACTIONS) {
+        throw new Error(`batch supports at most ${MAX_BATCH_ACTIONS} actions per call`);
+      }
+      const stopOnError = payload.stop_on_error !== false;
+      const shouldSnapBatch =
+        payload.include_snapshot !== undefined
+          ? Boolean(payload.include_snapshot)
+          : payload.return_snapshot !== false;
+      const batchInteractive = new Set([
+        "click", "double_click", "right_click", "move", "hover",
+        "mouse_down", "mouse_up", "drag", "scroll", "fill", "type",
+        "press_key", "select_option",
+      ]);
+      const batchHumanize = payload.humanize !== false;
+      const results = [];
+      let batchTabId = payload.tab_id || undefined;
+      for (let i = 0; i < list.length; i += 1) {
+        const step = list[i];
+        if (!step || typeof step !== "object" || step.action === "batch") {
+          throw new Error(`Invalid batch step at index ${i}`);
+        }
+        if (
+          i > 0 &&
+          batchHumanize &&
+          step.humanize !== false &&
+          batchInteractive.has(String(step.action || "").toLowerCase()) &&
+          batchInteractive.has(String(list[i - 1]?.action || "").toLowerCase())
+        ) {
+          await sleep(sampleHumanPauseMs("between_batch"));
+        }
+        try {
+          const stepResult = await handleSingleAction({
+            ...(batchTabId ? { tab_id: batchTabId } : {}),
+            ...step,
+            _chat_id: chatId,
+            include_snapshot: false,
+            return_snapshot: false,
+          }, projectId);
+          if (stepResult && typeof stepResult.tab_id === "string" && tabs.has(stepResult.tab_id)) {
+            batchTabId = stepResult.tab_id;
+          }
+          results.push({ index: i, action: step.action, ok: true, result: stepResult });
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          results.push({ index: i, action: step.action, ok: false, error: msg });
+          if (stopOnError) {
+            const snapTab = await resolveActiveTab(batchTabId, {
+              chatId,
+              projectId,
+              allowReadShared: true,
+            }).catch(() => null);
+            const snap =
+              shouldSnapBatch && snapTab
+                ? await takeSnapshot(snapTab, { mode: payload.snapshot_mode || "interactive" }).catch(() => null)
+                : null;
+            return {
+              ok: false,
+              tab_id: snapTab?.id || batchTabId || null,
+              failed_at: i,
+              error: msg,
+              steps: results,
+              snapshot: snap,
+            };
+          }
+        }
+      }
+      const finalTab = await resolveActiveTab(batchTabId, {
+        chatId,
+        projectId,
+        allowReadShared: true,
+      });
+      const snap = shouldSnapBatch
+        ? await takeSnapshot(finalTab, {
+            mode: payload.snapshot_mode || "interactive",
+            max_elements: payload.max_elements,
+            max_text_chars: payload.max_text_chars ?? payload.max_chars,
+          })
+        : undefined;
+      return { ok: true, tab_id: finalTab.id, steps: results, snapshot: snap };
+    }
+
+    const READ_SHARED_ACTIONS = new Set([
+      "snapshot",
+      "screenshot",
+      "wait_for",
+      "eval_js",
+      "network",
+      "console",
+      "cookies",
+    ]);
+    const tab = await resolveActiveTab(payload.tab_id, {
+      background: Boolean(payload.background),
+      chatId,
+      projectId,
+      allowCreateOnConflict: action === "navigate",
+      allowReadShared: READ_SHARED_ACTIONS.has(action),
+    });
     const wc = tab.view.webContents;
     const wantsSnapshot = Boolean(payload.include_snapshot ?? payload.return_snapshot);
 
@@ -2931,7 +4584,7 @@ function createBuiltinBrowserManager({
       case "navigate": {
         const target = normalizeUrl(payload.url);
         if (!payload.background && typeof onRevealRequested === "function") {
-          onRevealRequested({ focus: false, mode: "auto" });
+          onRevealRequested({ focus: false, mode: "auto", project_id: tab.projectId });
         }
         await loadTabUrl(tab, target, payload.wait_until || "domcontentloaded", payload.timeout_ms);
         const out = { ok: true, tab_id: tab.id, url: wc.getURL(), title: wc.getTitle() };
@@ -2952,14 +4605,14 @@ function createBuiltinBrowserManager({
         else if (wc.canGoBack()) wc.goBack();
         await sleep(220);
         broadcastChromeState();
-        return { ok: true, url: wc.getURL(), title: wc.getTitle() };
+        return { ok: true, tab_id: tab.id, url: wc.getURL(), title: wc.getTitle() };
       }
       case "forward": {
         if (wc.navigationHistory?.canGoForward?.()) wc.navigationHistory.goForward();
         else if (wc.canGoForward()) wc.goForward();
         await sleep(220);
         broadcastChromeState();
-        return { ok: true, url: wc.getURL(), title: wc.getTitle() };
+        return { ok: true, tab_id: tab.id, url: wc.getURL(), title: wc.getTitle() };
       }
       case "reload": {
         if (tab.loading && payload.stop_if_loading) {
@@ -2971,7 +4624,7 @@ function createBuiltinBrowserManager({
         }
         await sleep(280);
         broadcastChromeState();
-        return { ok: true, url: wc.getURL(), title: wc.getTitle() };
+        return { ok: true, tab_id: tab.id, url: wc.getURL(), title: wc.getTitle() };
       }
       case "snapshot": {
         return takeSnapshot(tab, payload);
@@ -3007,7 +4660,7 @@ function createBuiltinBrowserManager({
             await sleep(holdMs);
           }
         }
-        const out = { ok: true, ...moved, x: tab.cursor.x, y: tab.cursor.y };
+        const out = { ok: true, tab_id: tab.id, ...moved, x: tab.cursor.x, y: tab.cursor.y };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
@@ -3029,7 +4682,7 @@ function createBuiltinBrowserManager({
           rect: pt.rect,
         });
         await sleep(payload.humanize !== false ? sampleHumanPauseMs("post_click") : 20);
-        const out = { ok: true, ...res, url: wc.getURL() };
+        const out = { ok: true, tab_id: tab.id, ...res, url: wc.getURL() };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
@@ -3113,11 +4766,12 @@ function createBuiltinBrowserManager({
         } else {
           tab.cursor.buttons = 0;
           tab.cursor.pressedButton = null;
+          flushDeferredLayout();
         }
         tab.cursor.pageSynced = true;
         syncSharedCursorFromTab(tab);
         void paintCursor(tab, x, y, true);
-        return { ok: true, x, y, button, humanized: humanize };
+        return { ok: true, tab_id: tab.id, x, y, button, humanized: humanize };
       }
       case "drag": {
         const from = await resolvePoint(tab, payload, "from");
@@ -3127,13 +4781,13 @@ function createBuiltinBrowserManager({
           () => resolvePoint(tab, payload, "to"),
           payload
         );
-        const out = { ok: true, ...res };
+        const out = { ok: true, tab_id: tab.id, ...res };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
       case "scroll": {
         const res = await scrollAt(tab, payload);
-        const out = { ok: true, ...res };
+        const out = { ok: true, tab_id: tab.id, ...res };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
@@ -3143,34 +4797,35 @@ function createBuiltinBrowserManager({
           { clear: true, ...payload },
           { defaultHumanizeTyping: false }
         );
-        const out = { ok: true, ...res };
+        const out = { ok: true, tab_id: tab.id, ...res };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
       case "type": {
         const res = await typeText(tab, payload, { defaultHumanizeTyping: true });
-        const out = { ok: true, ...res };
+        const out = { ok: true, tab_id: tab.id, ...res };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
       case "press_key": {
         const res = await dispatchKey(tab, payload.key, payload);
-        const out = { ok: true, ...res };
+        const out = { ok: true, tab_id: tab.id, ...res };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
       case "select_option": {
         const res = await selectOption(tab, payload);
-        const out = { ok: true, ...res };
+        const out = { ok: true, tab_id: tab.id, ...res };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
       case "set_input_files": {
-        return setInputFiles(tab, payload);
+        const res = await setInputFiles(tab, payload);
+        return { tab_id: tab.id, ...res };
       }
       case "wait_for": {
         const res = await waitForCondition(tab, payload);
-        const out = { ok: true, ...res };
+        const out = { ok: true, tab_id: tab.id, ...res };
         if (wantsSnapshot) out.snapshot = await takeSnapshot(tab, payload);
         return out;
       }
@@ -3186,26 +4841,34 @@ function createBuiltinBrowserManager({
         } catch {
           value = await execJs(wc, `(async () => { ${script} })()`, true, 15000);
         }
-        return { ok: true, result: value === undefined ? null : value };
+        return { ok: true, tab_id: tab.id, result: value === undefined ? null : value };
       }
       case "network": {
         if (payload.request_id) {
-          const dbg = await ensureCdp(tab);
-          const bodyRes = await cdpCommand(
-            dbg,
-            "Network.getResponseBody",
-            {
-              requestId: String(payload.request_id),
-            },
-            6000
-          );
-          const body = String(bodyRes.body || "");
-          return {
-            ok: true,
-            request_id: payload.request_id,
-            base64_encoded: Boolean(bodyRes.base64Encoded),
-            body: body.length > 24000 ? body.slice(0, 24000) + "\n…[truncated]" : body,
-          };
+          const wasAttached = Boolean(tab.cdpAttached && wc.debugger && wc.debugger.isAttached());
+          try {
+            const dbg = await ensureCdp(tab, { enableNetwork: true });
+            const bodyRes = await cdpCommand(
+              dbg,
+              "Network.getResponseBody",
+              {
+                requestId: String(payload.request_id),
+              },
+              6000
+            );
+            const body = String(bodyRes.body || "");
+            return {
+              ok: true,
+              tab_id: tab.id,
+              request_id: payload.request_id,
+              base64_encoded: Boolean(bodyRes.base64Encoded),
+              body: body.length > 24000 ? body.slice(0, 24000) + "\n…[truncated]" : body,
+            };
+          } finally {
+            if (!wasAttached && tab.cursor.buttons === 0) {
+              detachCdp(tab, { force: true });
+            }
+          }
         }
         const limit = clamp(Number(payload.limit) || 40, 1, MAX_NETWORK_ENTRIES);
         const filter = String(payload.url_filter || payload.filter || "").toLowerCase();
@@ -3213,14 +4876,14 @@ function createBuiltinBrowserManager({
         let items = tab.network;
         if (filter) items = items.filter((e) => e.url.toLowerCase().includes(filter));
         if (onlyErrors) items = items.filter((e) => e.error || (typeof e.status === "number" && e.status >= 400));
-        return { ok: true, count: items.length, requests: items.slice(-limit) };
+        return { ok: true, tab_id: tab.id, count: items.length, requests: items.slice(-limit) };
       }
       case "console": {
         const limit = clamp(Number(payload.limit) || 40, 1, MAX_CONSOLE_ENTRIES);
         const level = String(payload.level || "").toLowerCase();
         let items = tab.console;
         if (level) items = items.filter((e) => e.level === level);
-        return { ok: true, count: items.length, messages: items.slice(-limit) };
+        return { ok: true, tab_id: tab.id, count: items.length, messages: items.slice(-limit) };
       }
       case "cookies": {
         const sess = getBrowserSession();
@@ -3256,77 +4919,29 @@ function createBuiltinBrowserManager({
         }
         throw new Error(`Unknown cookies operation: ${op}`);
       }
-      case "batch": {
-        const list = Array.isArray(payload.actions) ? payload.actions : [];
-        if (list.length === 0) throw new Error("batch requires non-empty `actions` array");
-        if (list.length > MAX_BATCH_ACTIONS) {
-          throw new Error(`batch supports at most ${MAX_BATCH_ACTIONS} actions per call`);
-        }
-        const stopOnError = payload.stop_on_error !== false;
-        const shouldSnapBatch = payload.include_snapshot !== undefined
-          ? Boolean(payload.include_snapshot)
-          : payload.return_snapshot !== false;
-        const batchInteractive = new Set([
-          "click", "double_click", "right_click", "move", "hover",
-          "mouse_down", "mouse_up", "drag", "scroll", "fill", "type",
-          "press_key", "select_option",
-        ]);
-        const batchHumanize = payload.humanize !== false;
-        const results = [];
-        for (let i = 0; i < list.length; i += 1) {
-          const step = list[i];
-          if (!step || typeof step !== "object" || step.action === "batch") {
-            throw new Error(`Invalid batch step at index ${i}`);
-          }
-          if (
-            i > 0 &&
-            batchHumanize &&
-            step.humanize !== false &&
-            batchInteractive.has(String(step.action || "").toLowerCase()) &&
-            batchInteractive.has(String(list[i - 1]?.action || "").toLowerCase())
-          ) {
-            await sleep(sampleHumanPauseMs("between_batch"));
-          }
-          try {
-            const stepResult = await handleSingleAction({
-              tab_id: payload.tab_id,
-              ...step,
-              include_snapshot: false,
-              return_snapshot: false,
-            });
-            results.push({ index: i, action: step.action, ok: true, result: stepResult });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            results.push({ index: i, action: step.action, ok: false, error: msg });
-            if (stopOnError) {
-              const snap = shouldSnapBatch
-                ? await takeSnapshot(await resolveActiveTab(payload.tab_id), { mode: payload.snapshot_mode || "interactive" }).catch(() => null)
-                : null;
-              return { ok: false, failed_at: i, error: msg, steps: results, snapshot: snap };
-            }
-          }
-        }
-        const finalTab = await resolveActiveTab(payload.tab_id);
-        const snap = shouldSnapBatch
-          ? await takeSnapshot(finalTab, {
-              mode: payload.snapshot_mode || "interactive",
-              max_elements: payload.max_elements,
-              max_text_chars: payload.max_text_chars ?? payload.max_chars,
-            })
-          : undefined;
-        return { ok: true, steps: results, snapshot: snap };
-      }
       default:
         throw new Error(`Unknown subwake_browser action: ${action}`);
     }
   }
 
-  function runAction(payload) {
+  function runAction(payload, { fromUser = false } = {}) {
     const label = String(payload?.action || "action").trim().toLowerCase() || "action";
     // Read-only status queries bypass the serialized queue so diagnostics and UI polling
     // always return immediately even while a slow navigation or batch is running.
     if (label === "status" || label === "tabs") {
       return Promise.resolve(getStatus());
+    }
+    let projectId;
+    if (fromUser) {
+      projectId = typeof payload?.project_id === "string" || payload?.project_id === null
+        ? payload.project_id : viewport.projectId;
+      // The tab strip must remain usable while another tab waits for a response.
+      if (label === "switch_tab" || label === "open_tab" || label === "close_tab") {
+        return handleSingleAction(payload, projectId);
+      }
+      // Keep queued toolbar commands on the tab the user clicked them in.
+      const target = projectId === undefined ? presentedTabId() : selectedTabByProject.get(projectId);
+      if (target && !payload?.tab_id) payload = { ...payload, tab_id: target };
     }
     const requestedTimeout = Number(payload?.timeout_ms);
     const actionTimeoutMs =
@@ -3336,16 +4951,39 @@ function createBuiltinBrowserManager({
     const task = actionTail.then(async () => {
       aiBusyCount += 1;
       aiCurrentAction = label;
+      const dlWatermark = downloadSeq;
       broadcastChromeState();
       try {
-        return await withTimeout(
-          handleSingleAction(payload),
+        const result = await withTimeout(
+          handleSingleAction(payload, projectId),
           actionTimeoutMs,
           `Built-in browser action '${label}' timed out`
         );
+        if (
+          label !== "downloads" &&
+          downloadSeq > dlWatermark &&
+          result &&
+          typeof result === "object" &&
+          !Array.isArray(result)
+        ) {
+          const triggered = recentDownloads
+            .filter((d) => d._seq > dlWatermark)
+            .map(serializeDownload);
+          if (triggered.length > 0) {
+            result.downloads = triggered;
+          }
+        }
+        return result;
       } finally {
         aiBusyCount = Math.max(0, aiBusyCount - 1);
-        if (aiBusyCount === 0) aiCurrentAction = "";
+        if (aiBusyCount === 0) {
+          aiCurrentAction = "";
+          for (const t of tabs.values()) {
+            if (t.cdpAttached && t.cursor.buttons === 0) {
+              scheduleCdpIdleDetach(t);
+            }
+          }
+        }
         broadcastChromeState();
       }
     });
@@ -3451,10 +5089,8 @@ function createBuiltinBrowserManager({
     if (typeof onRevealRequested === "function") {
       onRevealRequested({ focus: true, mode: "user" });
     }
-    if (tabs.size === 0) {
-      await createTab(url || "about:blank", true, { background: false });
-    } else if (url) {
-      await createTab(url, true, { background: false });
+    if (!presentedTabId() || url) {
+      await createTab(url || "about:blank", true, { projectId: viewport.projectId });
     }
     return getStatus();
   }
@@ -3483,6 +5119,7 @@ function createBuiltinBrowserManager({
     const host = attachedHostWin && !attachedHostWin.isDestroyed() ? attachedHostWin : null;
     for (const tab of tabs.values()) {
       try {
+        cancelCdpIdleDetach(tab);
         if (host && tab.attachedToHost) host.contentView.removeChildView(tab.view);
         if (parkingWin && !parkingWin.isDestroyed() && tab.parkedInHidden) {
           parkingWin.contentView.removeChildView(tab.view);
@@ -3504,6 +5141,12 @@ function createBuiltinBrowserManager({
     }
     parkingWin = null;
     tabs.clear();
+    chatTabBindings.clear();
+    chatProjects.clear();
+    selectedTabByProject.clear();
+    mediaOriginDecisions.clear();
+    pendingMediaPrompts.clear();
+    layoutDeferred = false;
     activeTabId = null;
     attachedHostWin = null;
   }
@@ -3524,8 +5167,14 @@ module.exports = {
   createBuiltinBrowserManager,
   computeFittedViewportBounds,
   normalizeLogicalViewport,
+  sanitizeDownloadFilename,
+  resolveSafeDownloadPath,
   normalizeUrl,
   buildCleanUserAgent,
+  buildAcceptLanguageHeader,
+  buildCleanSecChUa,
+  detectHumanVerificationChallenge,
+  resolvePermissionOrigin,
   resolveKeySpec,
   DEFAULT_WIDTH,
   DEFAULT_HEIGHT,

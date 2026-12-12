@@ -1947,3 +1947,43 @@ it("keeps older distinct messages from the same request searchable", async () =>
   assert.deepEqual(matchingChatBlocks(older,"early"), ["early"]);
   assert.deepEqual(matchingChatBlocks(older,"late"), []);
 });
+
+it("formats live model retry status with attempt/max progress in zh-CN and en-US", () => {
+  const mkT = (dict) => (key, vars = {}) => {
+    const parts = key.split(".");
+    let cur = dict;
+    for (const p of parts) cur = cur?.[p];
+    let str = typeof cur === "string" ? cur : key;
+    for (const [k, v] of Object.entries(vars)) {
+      str = str.replaceAll(`{{${k}}}`, String(v));
+    }
+    return str;
+  };
+  const tZh = mkT(zhMod.zhCN);
+  const tEn = mkT(enMod.enUS);
+  const session = { id: "c1", status: "model", paused: false, error: null };
+  const stateWithMax = {
+    runtime: "running",
+    inbox: [],
+    requests: [],
+    activity: { retrying: true, retries: 2, retry_max_attempts: 7 },
+  };
+  assert.equal(
+    formatMod.computeReplyActivity(stateWithMax, session, Date.now(), tZh),
+    "模型连接中断，正在重试（第 2/7 次）"
+  );
+  assert.equal(
+    formatMod.computeReplyActivity(stateWithMax, session, Date.now(), tEn),
+    "Model connection dropped, retrying (2/7)"
+  );
+  const stateWithoutMax = {
+    runtime: "running",
+    inbox: [],
+    requests: [],
+    activity: { retrying: true, retries: 3 },
+  };
+  assert.equal(
+    formatMod.computeReplyActivity(stateWithoutMax, session, Date.now(), tZh),
+    "模型连接中断，正在重试（第 3 次）"
+  );
+});

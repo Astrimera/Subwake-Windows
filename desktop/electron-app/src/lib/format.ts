@@ -424,6 +424,10 @@ export function computeReplyActivity(
   }
   if (state.activity?.retrying) {
     const count = state.activity.retries || 0;
+    const max = state.activity.retry_max_attempts || 0;
+    if (count > 0 && max > 0) {
+      return t("activity.retryingCountOf", { count, max });
+    }
     return count > 0
       ? t("activity.retryingCount", { count })
       : t("activity.retrying");

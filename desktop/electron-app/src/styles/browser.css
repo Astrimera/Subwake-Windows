@@ -39,6 +39,77 @@
 }
 
 /* ---------------- Tab Strip ---------------- */
+.cy-browser-groups {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.cy-browser-groups button,
+.cy-browser-dock-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+
+.cy-browser-groups button {
+  flex: 0 0 auto;
+  max-width: 230px;
+  min-height: 28px;
+  padding: 3px 9px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.cy-browser-groups button:hover,
+.cy-browser-groups button[aria-pressed="true"] {
+  background: var(--bg-surface-hover);
+  color: var(--fg-primary);
+}
+
+.cy-browser-groups button[aria-pressed="true"] {
+  font-weight: 600;
+  border-color: var(--border-strong);
+}
+
+.cy-browser-groups button:focus-visible {
+  outline: 2px solid var(--brand-mint);
+  outline-offset: -2px;
+}
+
+.cy-browser-group-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-browser-group-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--fg-secondary);
+}
+
+.cy-browser-dock-group {
+  max-width: min(22%, 145px);
+  padding-right: 8px;
+  border-right: 1px solid var(--border-hairline);
+}
+
+.cy-browser-dock-group svg,
+.cy-browser-groups svg {
+  flex-shrink: 0;
+}
+
 .cy-browser-tabstrip {
   display: flex;
   align-items: center;

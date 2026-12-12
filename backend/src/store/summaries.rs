@@ -90,6 +90,38 @@ impl Store {
         )
     }
 
+    /// Rewinds already invalidate all summaries for the chat. Each provider
+    /// binding has a separate cursor so an opaque item never crosses providers.
+    pub(crate) async fn save_codex_window(
+        &self,
+        run: &crate::types::Run,
+        key: &str,
+        through: i64,
+        encoded: &str,
+        data: Value,
+    ) -> Result<()> {
+        let mut tx = self.write().await?;
+        let changed = sqlx::query(
+            "INSERT INTO summaries(chat_id,kind,through_seq,through_offset,attempted_seq,text,model_id,error,updated_at)
+             SELECT ?,?,?,0,?,?,?,NULL,? WHERE EXISTS (
+                 SELECT 1 FROM runs WHERE id=? AND chat_id=? AND model_id=? AND state='running' AND cancel_requested=0
+             )
+             ON CONFLICT(chat_id,kind) DO UPDATE SET
+               through_seq=excluded.through_seq,attempted_seq=excluded.attempted_seq,
+               text=excluded.text,model_id=excluded.model_id,updated_at=excluded.updated_at",
+        )
+        .bind(&run.chat_id).bind(key).bind(through).bind(through).bind(encoded)
+        .bind(&run.model_id).bind(now()).bind(&run.id).bind(&run.chat_id).bind(&run.model_id)
+        .execute(&mut *tx).await?;
+        if changed.rows_affected() != 1 {
+            return Err(crate::error::Fault::conflict(
+                "run changed during compaction",
+            ));
+        }
+        super::events::run_event(&mut tx, run, "context.compacted", data).await?;
+        self.commit(tx).await
+    }
+
     pub async fn prompt_watermark(&self, chat: &str) -> Result<i64> {
         Ok(sqlx::query_scalar("SELECT COALESCE(MAX(i.seq),0) FROM inputs i JOIN runs r ON r.id=i.run_id WHERE r.chat_id=? AND i.user_authored=1")
             .bind(chat).fetch_one(&self.pool).await?)

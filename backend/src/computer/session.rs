@@ -374,23 +374,68 @@ impl ComputerUse {
                 let ok = result["ok"].as_bool().unwrap_or(true);
                 let partial_batch = action == "batch"
                     && result["completed_steps"].as_u64().unwrap_or(0) > 0;
-                // Optional focus-guarded foreground fallback when explicitly opted in by user.
-                // Works even when snapshot_id was supplied because the unified worker shares snapshots.
+                let bg_unavailable = result["background_unavailable"].as_bool().unwrap_or(false);
+                // Optional focus-guarded foreground fallback ONLY when the worker explicitly
+                // reports `background_unavailable: true` (never re-run stale-snapshot, offscreen,
+                // or partially-mutated calls), executing directly on the held worker lock so no
+                // concurrent call can interleave or mutate window state between attempts.
                 if !ok
+                    && bg_unavailable
                     && mode == Mode::Background
                     && allow_fallback
                     && is_mutating_action(&action)
                     && !partial_batch
                 {
-                    drop(slot);
                     let mut fg_args = args;
                     fg_args["session"] = json!("foreground");
                     fg_args["restore_focus"] = json!(true);
-                    if let Ok(mut fg_res) = Box::pin(self.perform_internal(fg_args, false, Some(&revision))).await
-                        && fg_res["ok"].as_bool().unwrap_or(false)
-                    {
-                        fg_res["fallback_used"] = json!(true);
-                        return Ok(fg_res);
+                    let fg_control = self.control.lock().await;
+                    let policy_ok = fg_control.check(&action, &fg_args, false).is_ok()
+                        && revision == fg_control.policy.revision;
+                    if policy_ok {
+                        match slot
+                            .as_ref()
+                            .expect("open computer session")
+                            .call(fg_args, fg_control, false)
+                            .await
+                        {
+                            Ok(mut fg_res) => {
+                                let fg_ok = fg_res["ok"].as_bool().unwrap_or(false);
+                                if !management {
+                                    let check_ctrl = self.control.lock().await;
+                                    if revision != check_ctrl.policy.revision {
+                                        return Err(Fault::conflict(
+                                            "computer control policy changed",
+                                        ));
+                                    }
+                                }
+                                if fg_ok {
+                                    fg_res["fallback_used"] = json!(true);
+                                    fg_res["session"] = json!(Mode::Foreground);
+                                    self.record_action(ActionRecord {
+                                        timestamp: now(),
+                                        session: Mode::Foreground,
+                                        action: action.clone(),
+                                        window_id: target_window_id,
+                                        window_title: fg_res["window_title"]
+                                            .as_str()
+                                            .or_else(|| fg_res["window"]["title"].as_str())
+                                            .map(str::to_owned),
+                                        method: fg_res["method"].as_str().map(str::to_owned),
+                                        ok: true,
+                                        error: None,
+                                    })
+                                    .await;
+                                    return Ok(fg_res);
+                                }
+                            }
+                            Err(_) => {
+                                if let Some(session) = slot.as_mut() {
+                                    let _ = session.stop().await;
+                                }
+                                *slot = None;
+                            }
+                        }
                     }
                 }
                 result["session"] = json!(mode);
@@ -413,13 +458,13 @@ impl ComputerUse {
                 Ok(result)
             }
             Err(fault) => {
-                // Only discard the worker session if the process or heartbeat actually died.
-                if let Some(session) = slot.as_mut()
-                    && !session.ready()
-                {
+                // Always terminate and discard the worker on IPC/timeout fault so a hung or
+                // slow foreground/background input sequence cannot keep injecting input after
+                // the caller's deadline has expired.
+                if let Some(session) = slot.as_mut() {
                     let _ = session.stop().await;
-                    *slot = None;
                 }
+                *slot = None;
                 self.record_action(ActionRecord {
                     timestamp: now(),
                     session: mode,

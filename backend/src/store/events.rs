@@ -198,6 +198,38 @@ impl Store {
         Ok(seq)
     }
 
+    /// Return only counters for the latest window, never cumulative billing
+    /// usage or the private contents of a compaction checkpoint.
+    pub(crate) async fn latest_context_usage(&self, chat: &str) -> Result<Value> {
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT kind,data FROM events WHERE chat_id=?
+             AND kind IN ('model.completed','context.compacted','chat.rewound')
+             AND COALESCE(json_extract(data,'$.silent'),0)=0 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(chat)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((kind, data)) = row else {
+            return Ok(Value::Null);
+        };
+        let data: Value = serde_json::from_str(&data)?;
+        let usage = &data["usage"];
+        let used = data["tokens_after"]
+            .as_u64()
+            .or_else(|| usage["total_tokens"].as_u64())
+            .or_else(|| {
+                Some(
+                    usage["input_tokens"]
+                        .as_u64()?
+                        .saturating_add(usage["output_tokens"].as_u64().unwrap_or_default()),
+                )
+            });
+        let Some(tokens) = used else {
+            return Ok(Value::Null);
+        };
+        Ok(json!({"model_id":data["model_id"],"used":tokens,"estimated":kind=="context.compacted"}))
+    }
+
     pub async fn messages(
         &self,
         chat: &str,

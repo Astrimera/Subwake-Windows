@@ -973,3 +973,107 @@ async fn codex_approval_configuration_cannot_expand_write_permission() -> Result
     assert!(!workspace.join("gated.txt").exists());
     backend.stop().await
 }
+
+#[tokio::test]
+async fn compacted_window_restores_once_and_replays_more_than_a_thousand_messages() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    std::fs::write(
+        home.join("config.toml"),
+        "model_auto_compact_token_limit = 1\n",
+    )?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let server = Server::start(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let mut captured = captured.lock().unwrap();
+            captured.push(body);
+            let first = captured.len() == 1;
+            async move {
+                responses_sse(Answer::Text(if first {
+                    "checkpoint-only-marker"
+                } else {
+                    "done"
+                }))
+            }
+        }),
+    ))
+    .await?;
+    let backend = Backend::start(&data, &home).await?;
+    let spec = |name| {
+        json!({"spec":{"name":name,"model":name,"url":format!("{}/v1",server.url),
+        "wire":"responses", "context_tokens":500000}})
+    };
+    let model = backend.post("/models", spec("one")).await?;
+    let other = backend.post("/models", spec("two")).await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let chat = backend
+        .post(
+            "/chats",
+            json!({"mode":"quick","settings":{"model_id":id(&model),"agent_mode":"codex"}}),
+        )
+        .await?;
+    let path = format!("/chats/{}/runs", id(&chat));
+    let run = backend
+        .post(
+            &path,
+            json!({"request_id":fresh_id(),"input":{"text":"original-goal"}}),
+        )
+        .await?;
+    backend
+        .poll(&format!("/runs/{}", id(&run)), |r| {
+            r["state"] == "succeeded"
+        })
+        .await?;
+    backend.stop().await?;
+    std::fs::write(home.join("config.toml"), "")?;
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")),
+    )
+    .await?;
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1025)
+        INSERT INTO messages(chat_id,run_id,item,created_at)
+        SELECT ?,NULL,json_object('type','user','files',json_array(),'text','post-checkpoint-'||i||'!'),i FROM n")
+        .bind(id(&chat)).execute(&pool).await?;
+    pool.close().await;
+    let backend = Backend::start(&data, &home).await?;
+    let details = backend
+        .get(&format!("/chats/{}?include_context=true", id(&chat)))
+        .await?;
+    assert_eq!(details["context_usage"]["used"], 11);
+    assert_eq!(details["context_usage"]["model_id"], id(&model));
+    for (model, expected) in [(&model, true), (&other, false), (&model, true)] {
+        let run = backend
+            .post(
+                &path,
+                json!({"request_id":fresh_id(),"model_id":id(model),
+            "input":{"text":"continue-after-restore"}}),
+            )
+            .await?;
+        backend
+            .poll(&format!("/runs/{}", id(&run)), |r| {
+                r["state"] == "succeeded"
+            })
+            .await?;
+        let body = requests.lock().unwrap().last().unwrap().clone();
+        assert_eq!(body["model"], model["spec"]["model"]);
+        let items = body["input"].to_string();
+        assert_eq!(
+            items.matches("checkpoint-only-marker").count(),
+            usize::from(expected)
+        );
+        for marker in [
+            "original-goal",
+            "post-checkpoint-1!",
+            "post-checkpoint-1025!",
+        ] {
+            assert_eq!(items.matches(marker).count(), 1);
+        }
+    }
+    backend.stop().await
+}

@@ -81,36 +81,34 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
     let deferred = store.recover_startup(restart_id.as_deref()).await?;
     write_connection(&root, listener.local_addr()?, &token)?;
     let restart_store = store.clone();
+    let sync_client = app.client.clone();
     let sync_store = store.clone();
     let sync_stop = shutdown.clone();
     let stopping = shutdown.clone();
     let scheduler_app = app.clone();
     tokio::spawn(async move {
-        // One-shot background refresh of ChatGPT model catalog when stored models
-        // predate server-delivered `model_messages.instructions_template` metadata.
-        let needs_sync = sync_store
-            .models()
-            .await
-            .ok()
-            .is_some_and(|list| {
-                list.iter().any(|m| {
-                    m.spec.auth == provider::registry::ModelAuth::Chatgpt
-                        && m.spec.base_instructions.is_none()
-                })
-            });
-        if needs_sync {
-            let client = reqwest::Client::new();
+        // The first tick refreshes existing profiles immediately, including catalogs
+        // whose saved models already have complete instruction templates.
+        let mut refresh = tokio::time::interval(std::time::Duration::from_secs(6 * 60 * 60));
+        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
             tokio::select! {
-                _ = sync_stop.cancelled() => {},
-                res = sync_store.sync_chatgpt_models(&client) => {
-                    match res {
-                        Ok(val) => tracing::info!(
-                            synced = val["synced_count"].as_u64().unwrap_or(0),
-                            "Refreshed ChatGPT model catalog with server base_instructions"
-                        ),
-                        Err(err) => tracing::debug!(%err, "Background ChatGPT catalog refresh skipped"),
-                    }
-                }
+                _ = sync_stop.cancelled() => break,
+                _ = refresh.tick() => {}
+            }
+            if !sync_store.has_chatgpt_account().await.unwrap_or(false) {
+                continue;
+            }
+            tokio::select! {
+                _ = sync_stop.cancelled() => break,
+                res = sync_store.sync_chatgpt_models(&sync_client) => match res {
+                    Ok(val) => tracing::info!(
+                        synced = val["synced_count"].as_u64().unwrap_or(0),
+                        client_version = val["client_version"].as_str().unwrap_or_default(),
+                        "Refreshed ChatGPT model catalog"
+                    ),
+                    Err(err) => tracing::debug!(%err, "Background ChatGPT catalog refresh skipped"),
+                },
             }
         }
     });

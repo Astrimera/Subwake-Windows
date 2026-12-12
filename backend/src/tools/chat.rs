@@ -1,18 +1,21 @@
-use super::Tools;
 use crate::error::{Fault, Result};
 use crate::store::{ChatFilter, Store};
-use crate::types::Chat;
+use crate::types::{Chat, Run};
 use serde_json::{Value, json};
 
-impl Tools {
-    pub(super) async fn search(&self, store: &Store, chat: &Chat, args: &Value) -> Result<Value> {
-        let global = chat.kind == "top" || self.full_access;
-        let project = if global {
-            args["project"].as_str()
-        } else {
-            chat.project_id.as_deref()
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ChatAccess {
+    Global,
+    Family,
+    ManagedProject,
+}
+
+impl ChatAccess {
+    pub(crate) async fn search(self, store: &Store, chat: &Chat, args: &Value) -> Result<Value> {
+        let project = match self {
+            Self::Family => chat.project_id.as_deref(),
+            _ => args["project"].as_str(),
         };
-        let scope = (!global).then_some(chat.id.as_str());
         let page = store
             .find_chats(ChatFilter {
                 project,
@@ -20,23 +23,35 @@ impl Tools {
                 archived: args["archived"].as_bool().unwrap_or(false),
                 limit: Some(32),
                 cursor: args["cursor"].as_str(),
-                scope,
+                scope: (self == Self::Family).then_some(&chat.id),
+                managed_by: (self == Self::ManagedProject).then_some(&chat.id),
+                active_only: args["active_only"].as_bool().unwrap_or(false),
                 ..Default::default()
             })
             .await?;
+        if self == Self::ManagedProject {
+            let chats: Vec<_> = page.rows.iter().map(|row| json!({
+                "id":row.chat.id,"title":row.chat.title,"kind":row.chat.kind,"mode":row.chat.mode,
+                "parent_id":row.chat.parent_id,"project_id":row.chat.project_id,"archived":row.chat.archived,
+                "run_state":row.run_state,"updated_at":row.chat.updated_at,"is_self":row.chat.id == chat.id
+            })).collect();
+            return Ok(json!({"ok":true,"chats":chats,"next_cursor":page.next_cursor}));
+        }
         Ok(json!({"ok":true,"chats":page.rows,"next_cursor":page.next_cursor}))
     }
 
-    pub(super) async fn read_chat(
-        &self,
+    pub(crate) async fn read_chat(
+        self,
         store: &Store,
         chat: &Chat,
         args: &Value,
     ) -> Result<Value> {
-        let target = store
-            .chat(args["chat_id"].as_str().unwrap_or(&chat.id))
-            .await?;
-        if !self.full_access && chat.kind != "top"
+        let id = args["chat_id"].as_str().unwrap_or(&chat.id);
+        let target = match self {
+            Self::ManagedProject => store.managed_chat(&chat.id, id).await?,
+            _ => store.chat(id).await?,
+        };
+        if self == Self::Family
             && target.id != chat.id
             && target.parent_id.as_deref() != Some(&chat.id)
         {
@@ -108,6 +123,33 @@ impl Tools {
             "messages": result,
         }))
     }
+}
+
+pub(crate) const MANAGER_HINT: &str = "You are the registered project manager. Use search_chats (active_only=true for ongoing work) and read_chat for the status and history of this project's conversations, including independently created chats. Use follow_up_chat with the exact chat_id to send instructions now or queue a separate next_turn. For conditional monitoring, use schedule_followup with the target chat_id and condition in the reason, then read the chat again on wakeup.";
+
+pub(crate) async fn project_follow_up(
+    store: &Store,
+    run: &Run,
+    call_id: &str,
+    args: Value,
+) -> Result<Value> {
+    let message = serde_json::from_value(args)
+        .map_err(|e| Fault::invalid(format!("invalid project follow-up: {e}")))?;
+    store.message_project_chat(run, call_id, message).await
+}
+
+pub(crate) async fn project_recheck(
+    store: &Store,
+    run: &Run,
+    call_id: &str,
+    args: Value,
+) -> Result<Value> {
+    if args.get("responsibility_id").is_some() {
+        return Err(Fault::invalid(
+            "a project recheck runs in the manager's own chat",
+        ));
+    }
+    store.schedule_project_followup(run, call_id, args).await
 }
 
 fn clip(value: &str, count: usize) -> String {

@@ -9,12 +9,18 @@ use ::windows::Win32::{
         SelectObject,
     },
     Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
-    UI::WindowsAndMessaging::{
-        GetSystemMetrics, GetWindowDisplayAffinity, GetWindowRect, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
-        SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    UI::{
+        HiDpi::{
+            DPI_AWARENESS_CONTEXT, GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext,
+        },
+        WindowsAndMessaging::{
+            GetSystemMetrics, GetWindowDisplayAffinity, GetWindowRect, SM_CXSCREEN,
+            SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        },
     },
 };
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 
@@ -36,6 +42,37 @@ struct Bitmap {
     height: usize,
     left: i32,
     top: i32,
+    /// Bitmap pixels per physical window pixel along X/Y (1.0 for Per-Monitor DPI aware windows;
+    /// e.g. 0.8 for a DPI-unaware window captured in its logical context on a 125% display).
+    src_scale_x: f64,
+    src_scale_y: f64,
+}
+
+fn crop_bounds(bitmap: &Bitmap, region: Region) -> Option<(usize, usize, usize, usize)> {
+    let sx = bitmap.src_scale_x;
+    let sy = bitmap.src_scale_y;
+    if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
+        return None;
+    }
+    let bx = (bitmap.left as f64 + region.x as f64 * sx).round() as i32;
+    let by = (bitmap.top as f64 + region.y as f64 * sy).round() as i32;
+    let bw = (region.width as f64 * sx).round().max(1.0) as usize;
+    let bh = (region.height as f64 * sy).round().max(1.0) as usize;
+    if bx < 0 || by < 0 {
+        return None;
+    }
+    let bx = bx as usize;
+    let by = by as usize;
+    if bx >= bitmap.width || by >= bitmap.height {
+        return None;
+    }
+    // Allow up to 2px rounding slack at the right/bottom edge before rejecting geometry mismatch.
+    if bx + bw > bitmap.width + 2 || by + bh > bitmap.height + 2 {
+        return None;
+    }
+    let bw = bw.min(bitmap.width - bx).max(1);
+    let bh = bh.min(bitmap.height - by).max(1);
+    Some((bx, by, bw, bh))
 }
 
 pub(super) fn screenshot(
@@ -133,32 +170,52 @@ fn screenshot_scaled(
         affinity == 0,
         "this window protects its contents from capture"
     );
-    let (bitmap, method) = match wgc::capture(window) {
-        Ok(bitmap) => (bitmap, "windows_graphics_capture"),
-        Err(_) => (print_window(window)?, "print_window"),
+    let (bitmap, (crop_x, crop_y, crop_w, crop_h), method) = match wgc::capture(window) {
+        Ok(bmp) => {
+            if let Some(crop) = crop_bounds(&bmp, region) {
+                (bmp, crop, "windows_graphics_capture")
+            } else {
+                // WGC texture did not cover `region` (e.g., DPI-virtualized or maximized border
+                // mismatch): fall back to PrintWindow in target DPI context instead of hard-failing.
+                let fallback = print_window(window)?;
+                let Some(crop) = crop_bounds(&fallback, region) else {
+                    bail!("the captured window geometry changed");
+                };
+                (fallback, crop, "print_window")
+            }
+        }
+        Err(_) => {
+            let fallback = print_window(window)?;
+            let Some(crop) = crop_bounds(&fallback, region) else {
+                bail!("the captured window geometry changed");
+            };
+            (fallback, crop, "print_window")
+        }
     };
     let signature = frame_signature(&bitmap);
-    let x = bitmap.left + region.x;
-    let y = bitmap.top + region.y;
-    ensure!(
-        x >= 0
-            && y >= 0
-            && x as usize + region.width as usize <= bitmap.width
-            && y as usize + region.height as usize <= bitmap.height,
-        "the captured window geometry changed"
-    );
     let (native_width, native_height) = (region.width as usize, region.height as usize);
+    let source_scale = bitmap.src_scale_x.min(bitmap.src_scale_y).min(1.0);
     let scale = (max_width / native_width as f64)
         .min(max_height / native_height as f64)
+        .min(source_scale)
         .min(1.0);
-    let width = ((native_width as f64 * scale).round() as usize).max(1);
-    let height = ((native_height as f64 * scale).round() as usize).max(1);
+    let mut width = ((native_width as f64 * scale).round() as usize).max(1);
+    let mut height = ((native_height as f64 * scale).round() as usize).max(1);
+    // Avoid 1px rounding resample when the cropped source bitmap already fits cleanly 1:1.
+    if (width as isize - crop_w as isize).abs() <= 1
+        && (height as isize - crop_h as isize).abs() <= 1
+        && crop_w <= max_width as usize
+        && crop_h <= max_height as usize
+    {
+        width = crop_w;
+        height = crop_h;
+    }
     let mut rgb = downsample_cropped_rgb(
         &bitmap,
-        x as usize,
-        y as usize,
-        native_width,
-        native_height,
+        crop_x,
+        crop_y,
+        crop_w,
+        crop_h,
         width,
         height,
     );
@@ -258,6 +315,8 @@ pub(super) fn desktop_screenshot(primary_only: bool) -> Result<Frame> {
             height: h as usize,
             left: 0,
             top: 0,
+            src_scale_x: 1.0,
+            src_scale_y: 1.0,
         };
         let signature = frame_signature(&raw);
         let max_w = if primary_only { 1600.0 } else { 1920.0 };
@@ -528,12 +587,48 @@ impl Drop for GdiBitmap {
     }
 }
 
+struct ThreadDpiGuard(Option<DPI_AWARENESS_CONTEXT>);
+impl ThreadDpiGuard {
+    unsafe fn enter_window(hwnd: HWND) -> Self {
+        let target_ctx = unsafe { GetWindowDpiAwarenessContext(hwnd) };
+        if target_ctx.0.is_null() {
+            return Self(None);
+        }
+        let prev = unsafe { SetThreadDpiAwarenessContext(target_ctx) };
+        if prev.0.is_null() {
+            Self(None)
+        } else {
+            Self(Some(prev))
+        }
+    }
+}
+impl Drop for ThreadDpiGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0.take() {
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(prev);
+            }
+        }
+    }
+}
+
 fn print_window(window: &Window) -> Result<Bitmap> {
     unsafe {
-        let mut rect = RECT::default();
-        GetWindowRect(window.hwnd, &mut rect)?;
-        let w = rect.right - rect.left;
-        let h = rect.bottom - rect.top;
+        // Query physical GetWindowRect first in our Per-Monitor V2 thread context so we know
+        // the exact ratio between physical coordinates (`window.rect`) and the target window's
+        // native DPI backing surface.
+        let mut phys_rect = RECT::default();
+        GetWindowRect(window.hwnd, &mut phys_rect)?;
+        let phys_w = (phys_rect.right - phys_rect.left).max(1);
+        let phys_h = (phys_rect.bottom - phys_rect.top).max(1);
+
+        // Temporarily switch to the target window's DPI context so PrintWindow renders
+        // DPI-unaware / system-aware windows edge-to-edge without black padding.
+        let _dpi_guard = ThreadDpiGuard::enter_window(window.hwnd);
+        let mut log_rect = RECT::default();
+        GetWindowRect(window.hwnd, &mut log_rect)?;
+        let w = log_rect.right - log_rect.left;
+        let h = log_rect.bottom - log_rect.top;
         ensure!(
             w > 0 && h > 0 && i64::from(w) * i64::from(h) <= 18_000_000,
             "window capture size is unsupported"
@@ -559,19 +654,27 @@ fn print_window(window: &Window) -> Result<Bitmap> {
             !previous.0.is_null(),
             "Windows could not select the capture bitmap"
         );
-        let captured = PrintWindow(window.hwnd, dc.0, PRINT_WINDOW_FLAGS(2));
+        let captured = PrintWindow(window.hwnd, dc.0, PRINT_WINDOW_FLAGS(2)).as_bool()
+            || PrintWindow(window.hwnd, dc.0, PRINT_WINDOW_FLAGS(0)).as_bool();
         let _ = SelectObject(dc.0, previous);
-        ensure!(
-            captured.as_bool(),
-            "Windows could not capture the selected window"
-        );
+        ensure!(captured, "Windows could not capture the selected window");
         let pixels = std::slice::from_raw_parts(data.cast(), w as usize * h as usize * 4).to_vec();
+        let src_scale_x = w as f64 / phys_w as f64;
+        let src_scale_y = h as f64 / phys_h as f64;
+        let left = (((window.rect.left - phys_rect.left) as f64) * src_scale_x)
+            .round()
+            .max(0.0) as i32;
+        let top = (((window.rect.top - phys_rect.top) as f64) * src_scale_y)
+            .round()
+            .max(0.0) as i32;
         Ok(Bitmap {
             pixels,
             width: w as usize,
             height: h as usize,
-            left: window.rect.left - rect.left,
-            top: window.rect.top - rect.top,
+            left,
+            top,
+            src_scale_x,
+            src_scale_y,
         })
     }
 }
@@ -596,6 +699,8 @@ mod tests {
             height: 4,
             left: 0,
             top: 0,
+            src_scale_x: 1.0,
+            src_scale_y: 1.0,
         };
         let rgb = downsample_cropped_rgb(&bmp, 0, 0, 4, 4, 2, 2);
         assert_eq!(rgb.len(), 2 * 2 * 3);
@@ -657,5 +762,52 @@ mod tests {
         }
         let pct = diff_percent(&before, &after);
         assert!(pct > 9.0 && pct < 11.0, "expected ~10%, got {pct}");
+    }
+
+    #[test]
+    fn crop_bounds_maps_dpi_scaled_bitmap_and_rejects_undersized_texture() {
+        // DPI-unaware window on 125% monitor: physical window 1250x1000, logical bitmap 1011x806
+        // with 6px scaled border on the left.
+        let bmp = Bitmap {
+            pixels: Vec::new(),
+            width: 1011,
+            height: 806,
+            left: 6,
+            top: 0,
+            src_scale_x: 0.8,
+            src_scale_y: 0.8,
+        };
+        let crop = crop_bounds(
+            &bmp,
+            Region {
+                x: 0,
+                y: 0,
+                width: 1250,
+                height: 1000,
+            },
+        )
+        .expect("scaled bitmap should cover full physical region");
+        assert_eq!(crop, (6, 0, 1000, 800));
+
+        // Undersized 1:1 WGC texture should return None so screenshot_scaled falls back.
+        let small = Bitmap {
+            pixels: Vec::new(),
+            width: 800,
+            height: 600,
+            left: 0,
+            top: 0,
+            src_scale_x: 1.0,
+            src_scale_y: 1.0,
+        };
+        assert!(crop_bounds(
+            &small,
+            Region {
+                x: 0,
+                y: 0,
+                width: 1250,
+                height: 1000,
+            },
+        )
+        .is_none());
     }
 }

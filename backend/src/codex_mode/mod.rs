@@ -22,6 +22,7 @@ pub mod skills;
 pub mod tools;
 pub mod truncate;
 pub mod turn;
+mod window;
 
 use std::collections::HashMap;
 use std::sync::Arc;

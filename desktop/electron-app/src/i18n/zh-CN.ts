@@ -153,6 +153,7 @@ export const zhCN = {
     checkingDelivery: "正在核对消息送达情况",
     retrying: "模型连接中断，正在重试",
     retryingCount: "模型连接中断，正在重试（第 {{count}} 次）",
+    retryingCountOf: "模型连接中断，正在重试（第 {{count}}/{{max}} 次）",
     stalled: "模型暂未返回新内容，已等待 {{seconds}} 秒",
     waitingReply: "等待回复",
     thinkingReceived: "消息已收到，正在思考",
@@ -1683,6 +1684,8 @@ export const zhCN = {
     resetDefaultsBtn: "恢复推荐默认",
   },
   browser: {
+    projectGroups: "浏览器项目分组",
+    noProject: "无项目",
     newTab: "新标签页",
     closeTab: "关闭标签页",
     back: "后退",

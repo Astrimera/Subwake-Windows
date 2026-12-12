@@ -95,11 +95,14 @@ impl ResponseEvents {
                 }
             }
             Some("error" | "response.failed") => {
-                let detail = value["error"]["message"]
-                    .as_str()
-                    .or_else(|| value["response"]["error"]["message"].as_str())
-                    .unwrap_or("Responses request did not complete");
-                return Err(Fault::upstream(detail));
+                let err_obj = value
+                    .get("error")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| value.pointer("/response/error").filter(|v| !v.is_null()));
+                return Err(classify_stream_error(
+                    err_obj,
+                    "Responses request did not complete",
+                ));
             }
             _ => {}
         }
@@ -133,12 +136,31 @@ impl ResponseEvents {
 }
 
 pub fn json_result(response: &Value, model: &str) -> Result<Reply> {
-    if response.get("error").is_some_and(|error| !error.is_null())
-        || matches!(
-            response["status"].as_str(),
-            Some("failed" | "incomplete" | "cancelled")
-        )
-    {
+    if let Some(err_obj) = response.get("error").filter(|error| !error.is_null()) {
+        return Err(classify_stream_error(
+            Some(err_obj),
+            "Responses request did not complete",
+        ));
+    }
+    if matches!(
+        response["status"].as_str(),
+        Some("failed" | "incomplete" | "cancelled")
+    ) {
+        let reason = response["incomplete_details"]["reason"]
+            .as_str()
+            .unwrap_or_default();
+        if reason.eq_ignore_ascii_case("interrupted") {
+            let mut reply = parse(
+                response,
+                response["output"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]),
+                model,
+            )?;
+            reply.end_turn = Some(false);
+            return Ok(reply);
+        }
         return Err(Fault::upstream("Responses request did not complete"));
     }
     parse(
@@ -149,6 +171,158 @@ pub fn json_result(response: &Value, model: &str) -> Result<Reply> {
             .unwrap_or(&[]),
         model,
     )
+}
+
+/// Classify an upstream in-band JSON error object (from Responses SSE/WS `response.failed` /
+/// `error` or Chat Completions `error`) into terminal (`Fault::upstream`), rate-limited
+/// (`Fault::rate_limited`), or transient retryable (`Fault::upstream_transport`), mirroring
+/// `codex-rs/codex-api/src/sse/responses_error.rs`.
+pub(super) fn classify_stream_error(err_obj: Option<&Value>, fallback_message: &str) -> Fault {
+    let Some(err) = err_obj else {
+        return Fault::upstream_transport(fallback_message);
+    };
+    let message = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| err.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or(fallback_message)
+        .to_owned();
+    let code = err
+        .get("code")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let kind = err
+        .get("type")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase());
+    let msg_lower = message.to_ascii_lowercase();
+
+    // Terminal client / policy / quota / context errors must NOT be blindly retried.
+    let is_terminal_code = matches!(
+        code.as_deref(),
+        Some(
+            "context_length_exceeded"
+                | "insufficient_quota"
+                | "credit_balance_exhausted"
+                | "organization_spend_limit_exceeded"
+                | "project_spend_limit_exceeded"
+                | "usage_not_included"
+                | "usage_limit_reached"
+                | "cyber_policy"
+                | "bio_policy"
+                | "misalignment_policy_violation"
+                | "content_policy_violation"
+                | "invalid_prompt"
+                | "invalid_request_error"
+                | "invalid_value"
+                | "invalid_api_key"
+                | "authentication_error"
+                | "permission_error"
+                | "model_not_found"
+                | "unsupported_country_region_territory"
+                | "account_deactivated"
+                | "billing_hard_limit_reached"
+                | "invalid_image"
+                | "invalid_image_format"
+        )
+    ) || matches!(
+        kind.as_deref(),
+        Some(
+            "invalid_request_error"
+                | "authentication_error"
+                | "permission_error"
+                | "not_found_error"
+                | "insufficient_quota"
+        )
+    );
+    let is_terminal_msg = msg_lower.contains("not supported when using codex with a chatgpt account")
+        || msg_lower.contains("context_length_exceeded")
+        || msg_lower.contains("context window")
+        || msg_lower.contains("maximum context length")
+        || msg_lower.contains("flagged for possible cybersecurity risk")
+        || msg_lower.contains("flagged for possible biological risk")
+        || msg_lower.contains("no tool call found for function call output")
+        || msg_lower.contains("invalid 'input[");
+
+    if is_terminal_code || is_terminal_msg {
+        return Fault::upstream(message);
+    }
+
+    // Rate-limit errors carry optional server retry advice and can trigger ChatGPT failover.
+    if matches!(
+        code.as_deref(),
+        Some("rate_limit_exceeded" | "slow_down" | "too_many_requests")
+    ) || matches!(kind.as_deref(), Some("rate_limit_error" | "tokens"))
+    {
+        let retry_after_ms = parse_inband_retry_after_ms(err, &message);
+        return Fault::rate_limited(message, retry_after_ms);
+    }
+
+    // Explicit transient server / capacity / websocket / previous_response errors, as well as
+    // unclassified `response.failed` errors (matching `codex-rs` default `ApiError::Retryable`).
+    let retry_after_ms = parse_inband_retry_after_ms(err, &message);
+    if let Some(ms) = retry_after_ms {
+        return Fault::upstream_transport_with_retry_after(message, Some(ms));
+    }
+    Fault::upstream_transport(message)
+}
+
+fn parse_inband_retry_after_ms(err: &Value, message: &str) -> Option<i64> {
+    let now_secs = crate::types::now() / 1000;
+    if let Some(ts) = err.get("resets_at").and_then(Value::as_i64)
+        && ts > now_secs
+    {
+        return Some((ts - now_secs).min(86_400) * 1000);
+    }
+    for key in ["retry_after_seconds", "retry_after"] {
+        if let Some(secs) = err.get(key).and_then(Value::as_i64)
+            && secs > 0
+        {
+            return Some(secs.min(86_400) * 1000);
+        }
+    }
+    if let Some(headers) = err.get("headers").and_then(Value::as_object) {
+        for (k, v) in headers {
+            if k.eq_ignore_ascii_case("retry-after")
+                && let Some(raw) = v.as_str().map(str::trim)
+                && let Ok(secs) = raw.parse::<i64>()
+                && secs > 0
+            {
+                return Some(secs.min(86_400) * 1000);
+            }
+        }
+    }
+    parse_try_again_in_message_ms(message)
+}
+
+/// Extract `"try again in 1.5s"` / `"try again in 500ms"` / `"try again in 12 seconds"`
+/// from upstream rate-limit messages (mirrors `codex-rs` `try_parse_retry_delay`).
+fn parse_try_again_in_message_ms(message: &str) -> Option<i64> {
+    let lower = message.to_ascii_lowercase();
+    let idx = lower.find("try again in")?;
+    let rest = lower[idx + "try again in".len()..].trim_start();
+    let num_end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(rest.len());
+    if num_end == 0 {
+        return None;
+    }
+    let val: f64 = rest[..num_end].parse().ok()?;
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let unit = rest[num_end..].trim_start();
+    if unit.starts_with("ms") {
+        Some((val.ceil() as i64).clamp(250, 86_400_000))
+    } else if unit.starts_with("second") || unit.starts_with('s') {
+        Some(((val * 1000.0).ceil() as i64).clamp(250, 86_400_000))
+    } else if unit.starts_with("min") {
+        Some(((val * 60_000.0).ceil() as i64).clamp(250, 86_400_000))
+    } else {
+        None
+    }
 }
 
 fn parse(response: &Value, items: &[Value], binding: &str) -> Result<Reply> {

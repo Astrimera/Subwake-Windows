@@ -49,6 +49,7 @@ EFFICIENCY RULES (CRITICAL): \
 3. Combine multi-step sequences (e.g. fill inputs + click submit + wait_for) into a SINGLE tool call via `action: \"batch\"` with `actions: [...]` and `include_snapshot: true`. \
 4. Use `wait_for` (`selector`, `text`, `text_gone`, `url_contains`, `network_idle`) instead of blind sleeps, and `eval_js` for fast bulk DOM extraction. \
 5. Use `screenshot` (optionally `annotate: true` for Set-of-Marks `@eN` labels) ONLY when visual layout, images, charts, or canvas state actually matters. \
+6. File downloads save automatically to the downloads folder without opening any OS Save As dialog; inspect `downloads` returned on actions or call `action: \"downloads\"` (optionally `wait_for_complete: true`) to get the exact local `save_path`. \
 When a site presents an interactive human-verification challenge, first inspect the visible page and try its normal controls yourself. Use `screenshot` for image or canvas challenges, then inspect the page again to confirm success before continuing. If a personal identity decision, user-held second factor, or an unsupported control is required, bring the browser forward with `window` (`operation: \"focus\"`) and ask the user for that specific step. Do not report the challenge as passed until the page confirms it."
 }
 
@@ -69,7 +70,7 @@ fn tool_parameters_schema() -> Value {
                         "wait_for", "batch", "eval_js", "screenshot",
                         "tabs", "open_tab", "switch_tab", "close_tab",
                         "back", "forward", "reload",
-                        "network", "console", "cookies", "window"
+                        "network", "console", "cookies", "downloads", "window"
                     ],
                     "description": "Browser action to perform."
                 },
@@ -147,7 +148,8 @@ fn tool_parameters_schema() -> Value {
                 "height": { "type": "integer", "description": "Window height for window operation=resize." },
                 "activate": { "type": "boolean", "description": "Whether open_tab activates the new tab (default true)." },
                 "background": { "type": "boolean", "description": "Keep window unfocused when opening/navigating (default true for AI)." },
-                "wait_until": { "type": "string", "enum": ["domcontentloaded", "load", "commit"], "description": "Navigation wait condition (default load)." }
+                "wait_until": { "type": "string", "enum": ["domcontentloaded", "load", "commit"], "description": "Navigation wait condition (default load)." },
+                "wait_for_complete": { "type": "boolean", "description": "For action=downloads, wait until all active downloads finish before returning." }
             }
         }"#,
     )
@@ -315,11 +317,16 @@ pub(crate) async fn execute_with_media(
         .build()
         .map_err(Fault::internal)?;
 
+    let mut rpc_body = args;
+    if let Some(obj) = rpc_body.as_object_mut() {
+        obj.insert("_chat_id".into(), json!(run.chat_id));
+    }
+
     let url = format!("http://127.0.0.1:{}/action", endpoint.port);
     let response = client
         .post(&url)
         .bearer_auth(&endpoint.token)
-        .json(&args)
+        .json(&rpc_body)
         .send()
         .await
         .map_err(|err| {
@@ -494,6 +501,7 @@ mod tests {
                             Json(json!({
                                 "ok": true,
                                 "echo_action": body["action"],
+                                "echo_chat_id": body["_chat_id"],
                                 "humanized": true
                             })),
                         )
@@ -526,12 +534,13 @@ mod tests {
         )
         .unwrap();
 
-        // 3. Regular action succeeds
+        // 3. Regular action succeeds and forwards _chat_id for per-chat tab isolation
         let res = execute(&store, &run, json!({"action": "move", "x": 120, "y": 240}))
             .await
             .unwrap();
         assert_eq!(res["ok"], json!(true));
         assert_eq!(res["echo_action"], json!("move"));
+        assert_eq!(res["echo_chat_id"], json!(chat.id));
 
         // 4. Screenshot action strips raw base64, persists artifact into Store, returns data URL
         let shot = execute_with_media(&store, &run, json!({"action": "screenshot"}))

@@ -167,6 +167,10 @@ export const v1Api = {
       ...(body.settings ? { settings: body.settings } : {}),
       ...(body.mode === "quick" ? { mode: body.mode } : {}),
     }),
+  chatContext: (chatId: string) =>
+    v1Call<{ context_usage?: import("../types/protocol").ContextUsage | null }>(
+      "GET", '/chats/' + enc(chatId) + '?include_context=true'
+    ),
   getChat: (chatId: string) => v1Call<V1Chat>("GET", `/chats/${enc(chatId)}`),
   patchChat: (
     chatId: string,

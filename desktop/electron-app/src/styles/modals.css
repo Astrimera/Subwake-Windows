@@ -1655,3 +1655,6 @@
     flex-wrap: wrap;
   }
 }
+
+.cy-window-settings { display: grid; gap: 7px; min-width: 0; }
+.cy-window-caption { font-size: 12px; line-height: 1.5; color: var(--fg-muted); }

@@ -276,6 +276,10 @@ pub struct CodexContextState {
     pub last_server_total_tokens: Option<usize>,
     /// Length of `items` at the time `last_server_total_tokens` was recorded.
     pub last_server_item_count: usize,
+    /// Schema cost is not in the message stream but is part of the prompt.
+    pub tool_definition_tokens: usize,
+    /// Reply counted by the server, identified by its durable message boundary.
+    pub pending_usage: Option<(i64, Value)>,
     /// Context window generation counter (incremented on compaction).
     pub window_number: u64,
     /// Skills already injected as `<skill>` in the current turn.
@@ -292,6 +296,8 @@ impl CodexContextState {
             synced_through_seq: 0,
             last_server_total_tokens: None,
             last_server_item_count: 0,
+            tool_definition_tokens: 0,
+            pending_usage: None,
             window_number: 0,
             last_injected_user_seq: 0,
         }
@@ -343,7 +349,8 @@ impl CodexContextState {
             };
             last_tokens.saturating_add(unreported)
         } else {
-            base_tokens.saturating_add(estimate_wire_items_tokens(&self.items))
+            base_tokens.saturating_add(self.tool_definition_tokens)
+                .saturating_add(estimate_wire_items_tokens(&self.items))
         }
     }
 
@@ -550,6 +557,7 @@ impl CodexContextState {
                         );
                     } else if text.starts_with("<system_context_update>")
                         || text.starts_with("<turn_aborted>")
+                        || text.starts_with(crate::store::responsibilities::FOLLOWUP_NOTICE_PREFIX)
                     {
                         self.push_item(
                             json!({
@@ -563,6 +571,13 @@ impl CodexContextState {
                 }
             }
             self.synced_through_seq = msg.seq;
+            // Tool results and steers may already be in this same page. They occurred
+            // after the response and must not be absorbed into the usage watermark.
+            if self.pending_usage.as_ref().is_some_and(|(seq, _)| *seq == msg.seq)
+                && let Some((_, usage)) = self.pending_usage.take()
+            {
+                self.record_server_usage(&usage);
+            }
         }
     }
 }
@@ -659,30 +674,77 @@ pub fn normalize_history_for_prompt(
     out
 }
 
-fn sanitize_item_media(item: &Value, supports_images: bool) -> Value {
-    if supports_images {
-        return item.clone();
+fn extract_image_url(part: &Value) -> Option<&str> {
+    if let Some(url) = part["image_url"].as_str() {
+        return Some(url);
     }
+    part["image_url"]["url"].as_str()
+}
+
+pub(crate) fn is_valid_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return true;
+    }
+    let Some((header, payload)) = trimmed.split_once(',') else {
+        return false;
+    };
+    let lower_header = header.to_ascii_lowercase();
+    if !lower_header.starts_with("data:image/") || !lower_header.ends_with(";base64") {
+        return false;
+    }
+    if payload.is_empty() || payload.len() % 4 != 0 {
+        return false;
+    }
+    let bytes = payload.as_bytes();
+    let pad_start = bytes.iter().position(|&b| b == b'=').unwrap_or(bytes.len());
+    let pad_len = bytes.len() - pad_start;
+    if pad_len > 2 {
+        return false;
+    }
+    if !bytes[..pad_start]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return false;
+    }
+    if !bytes[pad_start..].iter().all(|&b| b == b'=') {
+        return false;
+    }
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(&bytes[bytes.len() - 4..])
+        .is_ok()
+}
+
+fn sanitize_media_parts(arr: &mut [Value], supports_images: bool) {
+    for part in arr.iter_mut() {
+        if matches!(part["type"].as_str(), Some("input_image" | "image_url")) {
+            if !supports_images {
+                *part = json!({
+                    "type": "input_text",
+                    "text": "<image content omitted because this model does not support image input>",
+                });
+            } else if !extract_image_url(part).is_some_and(is_valid_image_url) {
+                *part = json!({
+                    "type": "input_text",
+                    "text": "<image content omitted because the stored image_url was invalid or corrupted; call view_image again if needed>",
+                });
+            }
+        }
+    }
+}
+
+fn sanitize_item_media(item: &Value, supports_images: bool) -> Value {
     let mut cloned = item.clone();
     if let Some(arr) = cloned.get_mut("content").and_then(Value::as_array_mut) {
-        for part in arr.iter_mut() {
-            if matches!(part["type"].as_str(), Some("input_image" | "image_url")) {
-                *part = json!({
-                    "type": "input_text",
-                    "text": "<image content omitted because this model does not support image input>",
-                });
-            }
-        }
+        sanitize_media_parts(arr, supports_images);
     }
     if let Some(arr) = cloned.get_mut("output").and_then(Value::as_array_mut) {
-        for part in arr.iter_mut() {
-            if matches!(part["type"].as_str(), Some("input_image" | "image_url")) {
-                *part = json!({
-                    "type": "input_text",
-                    "text": "<image content omitted because this model does not support image input>",
-                });
-            }
-        }
+        sanitize_media_parts(arr, supports_images);
     }
     cloned
 }
@@ -766,6 +828,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn server_usage_stops_at_the_reply_even_when_tools_and_steers_arrive_together() {
+        let mut state = CodexContextState::new("chat".into(), "base".into());
+        state.pending_usage = Some((10, json!({"input_tokens":990,"output_tokens":10})));
+        let message = |seq, item| crate::types::Message {
+            seq,
+            item,
+            chat_id: "chat".into(),
+            run_id: None,
+            created_at: 0,
+        };
+        let page = vec![
+            message(
+                10,
+                Item::Assistant {
+                    text: "response".into(),
+                    calls: vec![],
+                    provider_items: vec![],
+                },
+            ),
+            message(
+                11,
+                Item::Tool {
+                    call_id: "t".into(),
+                    name: "read".into(),
+                    output: json!({"output":"a".repeat(8000)}),
+                },
+            ),
+            message(
+                12,
+                Item::User {
+                    text: "follow up".repeat(50),
+                    files: vec![],
+                },
+            ),
+        ];
+        state.sync_from_store_messages(
+            &page,
+            &HashMap::new(),
+            "binding",
+            TruncationPolicy::default(),
+        );
+        let total = state.estimated_total_tokens();
+        assert_eq!(state.last_server_item_count, 1);
+        assert!(total > 3000);
+        state.sync_from_store_messages(
+            &page,
+            &HashMap::new(),
+            "binding",
+            TruncationPolicy::default(),
+        );
+        assert_eq!(state.estimated_total_tokens(), total);
+    }
+
+    #[test]
     fn normalizes_dangling_calls_and_orphan_outputs_deterministically() {
         let items = vec![
             json!({"type": "function_call_output", "call_id": "orphan_1", "output": "x"}),
@@ -830,5 +946,39 @@ mod tests {
         assert_eq!(diffs.len(), 2); // developer (permissions+collab) + user (environment_context)
         assert_eq!(diffs[0]["role"], "developer");
         assert_eq!(diffs[1]["role"], "user");
+    }
+
+    #[test]
+    fn sanitize_item_media_keeps_valid_images_and_replaces_corrupted_base64_image_urls() {
+        let valid_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let corrupted_url = "data:image/jpeg;base64,/9j/4AAQ/[REDACTED]/niux0Lw=";
+        assert!(is_valid_image_url(valid_url));
+        assert!(!is_valid_image_url(corrupted_url));
+        assert!(!is_valid_image_url("data:application/octet-stream;base64,AAAA"));
+
+        let items = vec![
+            json!({"type": "function_call", "call_id": "call_ok", "name": "view_image", "arguments": "{}"}),
+            json!({
+                "type": "function_call_output",
+                "call_id": "call_ok",
+                "output": [{"type": "input_image", "image_url": valid_url, "detail": "high"}]
+            }),
+            json!({"type": "function_call", "call_id": "call_bad", "name": "view_image", "arguments": "{}"}),
+            json!({
+                "type": "function_call_output",
+                "call_id": "call_bad",
+                "output": [{"type": "input_image", "image_url": corrupted_url, "detail": "high"}]
+            }),
+        ];
+        let normalized = normalize_history_for_prompt(&items, "thread-img", true);
+        assert_eq!(normalized[1]["output"][0]["type"], "input_image");
+        assert_eq!(normalized[1]["output"][0]["image_url"], valid_url);
+        assert_eq!(normalized[3]["output"][0]["type"], "input_text");
+        assert!(
+            normalized[3]["output"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("corrupted")
+        );
     }
 }

@@ -282,6 +282,7 @@ function getBuiltinBrowser() {
       electron: require("electron"),
       getDataDir: getV1DataDir,
       getHostWindow: () => mainWindow,
+      getChatProject: async (id) => (await v1Request("GET", `/chats/${encodeURIComponent(id)}`)).project_id,
       onStatusChanged: (status) => {
         const contents = mainWindow?.webContents;
         if (contents && !contents.isDestroyed()) {
@@ -2706,7 +2707,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle("subwake:browser-action", async (event, payload) => {
     assertTrustedSender(event);
-    return getBuiltinBrowser().runAction(payload);
+    return getBuiltinBrowser().runAction(payload, { fromUser: true });
   });
 
   ipcMain.handle("subwake:browser-set-viewport", async (event, rect) => {
@@ -3207,6 +3208,19 @@ function createMainWindow() {
 
 app.setAppUserModelId(APP_ID);
 app.setName(APP_NAME);
+
+// Keep built-in browser tabs natively visible (`document.visibilityState === "visible"`)
+// even when covered by other windows or parked in the invisible host window.
+{
+  const disabledFeatures = String(app.commandLine.getSwitchValue("disable-features") || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!disabledFeatures.includes("CalculateNativeWinOcclusion")) {
+    disabledFeatures.push("CalculateNativeWinOcclusion");
+    app.commandLine.appendSwitch("disable-features", disabledFeatures.join(","));
+  }
+}
 
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {

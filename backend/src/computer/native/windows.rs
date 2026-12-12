@@ -20,7 +20,7 @@ use ::windows::{
             GetWindowThreadProcessId, HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible,
             PostMessageW, SW_MAXIMIZE, SW_RESTORE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
             SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            SetWindowPos, ShowWindowAsync, WM_CLOSE,
+            SetForegroundWindow, SetWindowPos, ShowWindowAsync, WM_CLOSE,
         },
     },
     core::{BOOL, PWSTR},
@@ -70,6 +70,7 @@ pub(super) struct Window {
 /// Detect modern UI host frameworks (Chromium, Electron, WinUI 3, UWP CoreWindow)
 /// whose input dispatchers check thread `GetKeyState` and silently ignore raw
 /// background `PostMessageW` modifier chords (`Ctrl+F`, `Ctrl+L`, `Alt+Left`, etc.).
+#[allow(dead_code)]
 pub(super) fn is_host_ignoring_bg_chords(window: &Window) -> bool {
     if let Some(cls) = window.class_name.as_deref() {
         let lower = cls.to_ascii_lowercase();
@@ -244,7 +245,7 @@ pub(super) fn manage(
             let prev_fg = GetForegroundWindow();
             let _ = ShowWindowAsync(window.hwnd, SW_MAXIMIZE);
             if !allow_activate && !prev_fg.0.is_null() && prev_fg != window.hwnd {
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(45));
                 let _ = SetWindowPos(
                     window.hwnd,
                     Some(HWND_BOTTOM),
@@ -254,6 +255,9 @@ pub(super) fn manage(
                     0,
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 );
+                if GetForegroundWindow() == window.hwnd && IsWindow(Some(prev_fg)).as_bool() {
+                    let _ = SetForegroundWindow(prev_fg);
+                }
             }
             Ok("window_maximize")
         },
@@ -332,9 +336,12 @@ fn info(hwnd: HWND, fg: HWND) -> Option<Window> {
             return None;
         }
         let mut cloak = 0u32;
-        if DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloak as *mut u32).cast(), 4).is_ok()
-            && cloak != 0
-        {
+        let cloaked =
+            DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloak as *mut u32).cast(), 4).is_ok()
+                && cloak != 0;
+        // DWM_CLOAKED_APP (1) and DWM_CLOAKED_INHERITED (4) indicate suspended UWP/hidden frames.
+        // DWM_CLOAKED_SHELL (2) includes real user windows hosted on other Virtual Desktops.
+        if cloaked && cloak != 2 {
             return None;
         }
         let mut name = [0u16; 512];
@@ -347,9 +354,13 @@ fn info(hwnd: HWND, fg: HWND) -> Option<Window> {
         if thread == 0 || process_id == std::process::id() {
             return None;
         }
+        let (on_current_desktop, desktop_id) = virtual_desktop::window_desktop_info(hwnd);
+        if cloaked && on_current_desktop != Some(false) {
+            // Only keep shell-cloaked windows that genuinely live on another Virtual Desktop.
+            return None;
+        }
         let (executable, app, started, elevated, uipi_blocked) = process(process_id);
         let class_name = window_class_name(hwnd);
-        let (on_current_desktop, desktop_id) = virtual_desktop::window_desktop_info(hwnd);
         let minimized = IsIconic(hwnd).as_bool();
         let rect = bounds(hwnd).ok()?;
         let width = (rect.right - rect.left).max(0);
@@ -404,18 +415,29 @@ fn window_class_name(hwnd: HWND) -> Option<String> {
     (len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
 }
 
+enum TokenIntegrity {
+    Level(u32),
+    AccessDenied,
+    Unknown,
+}
+
 fn self_integrity_level() -> u32 {
     static SELF_IL: OnceLock<u32> = OnceLock::new();
-    *SELF_IL.get_or_init(|| {
-        unsafe {
-            let hproc = windows_sys::Win32::System::Threading::GetCurrentProcess();
-            token_integrity_level(hproc).unwrap_or(SECURITY_MANDATORY_MEDIUM_RID)
+    *SELF_IL.get_or_init(|| unsafe {
+        let hproc = windows_sys::Win32::System::Threading::GetCurrentProcess();
+        match token_integrity_level(hproc) {
+            TokenIntegrity::Level(il) => il,
+            _ => SECURITY_MANDATORY_MEDIUM_RID,
         }
     })
 }
 
-unsafe fn token_integrity_level(hproc: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
-    use windows_sys::Win32::Foundation::CloseHandle as SysCloseHandle;
+unsafe fn token_integrity_level(
+    hproc: windows_sys::Win32::Foundation::HANDLE,
+) -> TokenIntegrity {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle as SysCloseHandle, ERROR_ACCESS_DENIED, GetLastError,
+    };
     use windows_sys::Win32::Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
         TOKEN_QUERY, TokenIntegrityLevel,
@@ -424,15 +446,27 @@ unsafe fn token_integrity_level(hproc: windows_sys::Win32::Foundation::HANDLE) -
 
     let mut token: windows_sys::Win32::Foundation::HANDLE = std::ptr::null_mut();
     if unsafe { OpenProcessToken(hproc, TOKEN_QUERY, &mut token) } == 0 {
-        return None;
+        return if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            TokenIntegrity::AccessDenied
+        } else {
+            TokenIntegrity::Unknown
+        };
     }
     let mut needed = 0u32;
     let _ = unsafe {
-        GetTokenInformation(token, TokenIntegrityLevel, std::ptr::null_mut(), 0, &mut needed)
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        )
     };
     if needed == 0 || needed > 4096 {
-        unsafe { SysCloseHandle(token); }
-        return None;
+        unsafe {
+            SysCloseHandle(token);
+        }
+        return TokenIntegrity::Unknown;
     }
     let mut buf = vec![0u8; needed as usize];
     let ok = unsafe {
@@ -444,27 +478,29 @@ unsafe fn token_integrity_level(hproc: windows_sys::Win32::Foundation::HANDLE) -
             &mut needed,
         )
     };
-    unsafe { SysCloseHandle(token); }
+    unsafe {
+        SysCloseHandle(token);
+    }
     if ok == 0 {
-        return None;
+        return TokenIntegrity::Unknown;
     }
     let label = unsafe { &*(buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()) };
     if label.Label.Sid.is_null() {
-        return None;
+        return TokenIntegrity::Unknown;
     }
     let count_ptr = unsafe { GetSidSubAuthorityCount(label.Label.Sid) };
     if count_ptr.is_null() {
-        return None;
+        return TokenIntegrity::Unknown;
     }
     let count = unsafe { *count_ptr };
     if count == 0 {
-        return None;
+        return TokenIntegrity::Unknown;
     }
     let rid_ptr = unsafe { GetSidSubAuthority(label.Label.Sid, u32::from(count - 1)) };
     if rid_ptr.is_null() {
-        return None;
+        return TokenIntegrity::Unknown;
     }
-    Some(unsafe { *rid_ptr })
+    TokenIntegrity::Level(unsafe { *rid_ptr })
 }
 
 fn process(pid: u32) -> (Option<String>, Option<String>, u64, bool, bool) {
@@ -503,8 +539,9 @@ fn process(pid: u32) -> (Option<String>, Option<String>, u64, bool, bool) {
         let self_il = self_integrity_level();
         let target_il = token_integrity_level(handle.0 as windows_sys::Win32::Foundation::HANDLE);
         let (elevated, uipi_blocked) = match target_il {
-            Some(il) => (il >= SECURITY_MANDATORY_HIGH_RID, il > self_il),
-            None => (false, false),
+            TokenIntegrity::Level(il) => (il >= SECURITY_MANDATORY_HIGH_RID, il > self_il),
+            TokenIntegrity::AccessDenied => (true, self_il < SECURITY_MANDATORY_HIGH_RID),
+            TokenIntegrity::Unknown => (false, false),
         };
         let _ = CloseHandle(handle);
         (

@@ -157,6 +157,7 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
                     wire: crate::provider::registry::Wire::ChatCompletions,
                     auth: crate::provider::registry::ModelAuth::Api,
                     context_tokens: 128_000,
+                    context_policy: None,
                     efforts: vec!["low".into()],
                     service_tiers: vec![],
                     image_input: false,
@@ -177,6 +178,7 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
                 api_key: None,
                 clear_secret: false,
                 rebind_credential: false,
+                context_selection: None,
                 service_id: None,
             },
         )

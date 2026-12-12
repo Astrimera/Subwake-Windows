@@ -78,6 +78,37 @@ pub fn agent_credentials() -> Definition {
     )
 }
 
+pub(crate) fn search_chats() -> Definition {
+    def(
+        "search_chats",
+        "Find accessible Subwake conversations by project, title or message text. Returns chat IDs and run states. Set active_only to find ongoing runs.",
+        json!({"project":{"type":["string","null"]},"search":{"type":"string"},"cursor":{"type":"string"},
+               "archived":{"type":"boolean"},"active_only":{"type":"boolean"}}),
+        &[],
+    )
+}
+
+pub(crate) fn read_chat() -> Definition {
+    def(
+        "read_chat",
+        "Read a conversation's current run_state and recent visible user and assistant messages. Paginate with before_seq. Use message_seq with offset, tail or pattern to drill into one message.",
+        json!({"chat_id":{"type":"string"},"before_seq":{"type":"integer"},
+               "limit":{"type":"integer","minimum":1,"maximum":30},"include_notices":{"type":"boolean"},
+               "message_seq":{"type":"integer"},"offset":{"type":"integer"},"tail":{"type":"boolean"},
+               "pattern":{"type":"string"}}),
+        &[],
+    )
+}
+
+pub(crate) fn project_follow_up() -> Definition {
+    def(
+        "follow_up_chat",
+        "Send a message to another existing chat in your own project. Use the exact ID returned by search_chats. Delivery now steers ongoing work or starts a turn if idle. Use next_turn to queue a separate turn behind current work.",
+        json!({"chat_id":{"type":"string"},"text":{"type":"string"},"delivery":{"type":"string","enum":["now","next_turn"]}}),
+        &["chat_id", "text"],
+    )
+}
+
 pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     let string = json!({"type":"string"});
     let optional_string = json!({"type":["string","null"]});
@@ -142,27 +173,8 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             json!({"query":string}),
             &[],
         ),
-        def(
-            "search_chats",
-            "Find existing Subwake chats by project, title, or message text. Use search_projects for the project directory itself.",
-            json!({"project":optional_string,"search":string,"cursor":string,"archived":{"type":"boolean"}}),
-            &[],
-        ),
-        def(
-            "read_chat",
-            "Read recent human-visible conversation messages (user prompts and non-empty assistant replies only, skipping tool logs) to stay ultra-light on context. Use before_seq to paginate older messages. Only pass message_seq when drilling into one specific message or tool output (with offset, tail=true, or pattern).",
-            json!({
-                "chat_id": string,
-                "before_seq": number,
-                "limit": {"type": "integer", "minimum": 1, "maximum": 30, "description": "Number of human-visible messages to return (default 16)."},
-                "include_notices": {"type": "boolean", "description": "Include system/delegation notices (default false)."},
-                "message_seq": number,
-                "offset": number,
-                "tail": {"type": "boolean"},
-                "pattern": string
-            }),
-            &[],
-        ),
+        search_chats(),
+        read_chat(),
         def(
             "follow_up_chat",
             "PREFERRED for Coordinator project work: route a user request straight to a persistent hands-on project coding conversation (Codex chat). Pass chat_id or project_id (creates one on first use; set new_chat=true when the user asks to open a fresh conversation or start an independent workstream). On a direct user turn, Subwake automatically forwards the user's original message verbatim so nothing is rewritten, filtered, or narrowed; omit `text` when simply routing the user's request, and pass `text` when following up autonomously after a worker report.",
@@ -399,6 +411,15 @@ pub fn schedule_followup() -> Definition {
         }),
         &["reason"],
     )
+}
+
+pub(crate) fn project_recheck() -> Definition {
+    let mut definition = schedule_followup();
+    definition.parameters["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("responsibility_id");
+    definition
 }
 
 pub fn responsibility_proposal() -> Definition {

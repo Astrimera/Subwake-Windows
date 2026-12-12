@@ -717,6 +717,7 @@ const subwakeBridge = Object.freeze({
         ? {
             visible: Boolean(rect.visible),
             owner: rect.owner === "page" || rect.owner === "dock" ? rect.owner : undefined,
+            project_id: typeof rect.project_id === "string" || rect.project_id === null ? rect.project_id : undefined,
             x: typeof rect.x === "number" && Number.isFinite(rect.x) ? rect.x : undefined,
             y: typeof rect.y === "number" && Number.isFinite(rect.y) ? rect.y : undefined,
             width: typeof rect.width === "number" && Number.isFinite(rect.width) ? rect.width : undefined,

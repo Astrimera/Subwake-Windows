@@ -73,6 +73,7 @@ interface ModelDraft extends ModelCredentialDraft {
   rebind_credential: boolean;
   service_id: string;
   context_tokens: string;
+  context_mode?: "default" | "maximum" | "custom";
   input_price: string;
   output_price: string;
   efforts: string[];
@@ -198,6 +199,7 @@ function modelToDraft(model: V1Model): ModelDraft {
     rebind_credential: false,
     service_id: model.service_id || "",
     context_tokens: String(model.spec.context_tokens || 128000),
+    context_mode: model.spec.context_policy?.selection.mode,
     input_price: model.spec.input_price == null ? "" : String(model.spec.input_price),
     output_price: model.spec.output_price == null ? "" : String(model.spec.output_price),
     efforts: Array.isArray(model.spec.efforts) ? [...model.spec.efforts] : [],
@@ -755,6 +757,11 @@ export function ModelsModal({
 
       const parsedCtx = Number(draft.context_tokens);
       const input: V1ModelInput = {
+        ...(editingId && draft.context_mode ? {
+          context_selection: draft.context_mode === "custom"
+            ? { mode: "custom" as const, tokens: parsedCtx }
+            : { mode: draft.context_mode },
+        } : {}),
         spec: {
           name: draft.name.trim() || modelCode,
           model: modelCode,
@@ -1188,7 +1195,11 @@ export function ModelsModal({
   if (!open) return null;
 
   const isEditing = Boolean(editingId);
-  const editingSubscription = models.find((m) => m.id === editingId)?.spec.auth === "chatgpt";
+  const editingSpec = models.find((m) => m.id === editingId)?.spec;
+  const editingSubscription = editingSpec?.auth === "chatgpt";
+  const policy = editingSubscription ? editingSpec?.context_policy : undefined;
+  const selectedWindow = draft.context_mode === "custom" ? Number(draft.context_tokens)
+    : draft.context_mode === "maximum" ? policy?.max_tokens : policy?.default_tokens;
   const linkedService = draft.service_id ? servicesById.get(draft.service_id) : undefined;
   const endpointChangedWithEnv =
     isEditing &&
@@ -1275,7 +1286,7 @@ export function ModelsModal({
       {/* Model ID + Display Name */}
       <div className="cy-models-form-grid">
         <label className="cy-field">
-          <span className="cy-field-label">{t("models.formModelId")}</span>
+          <span className="cy-field-label">{editingSubscription ? bi("模型 ID", "Model ID") : t("models.formModelId")}</span>
           <input
             type="text"
             className="cy-input cy-mono"
@@ -1301,6 +1312,44 @@ export function ModelsModal({
           />
         </label>
       </div>
+
+      {policy && (
+        <div className="cy-window-settings">
+          <div className={cn("cy-models-form-grid", draft.context_mode !== "custom" && "is-single")}>
+            <div className="cy-field">
+              <span className="cy-field-label">{t("models.formContextWindow")}</span>
+              <CustomSelect
+                ariaLabel={t("models.formContextWindow")}
+                disabled={busy}
+                value={draft.context_mode || "default"}
+                options={[
+                  { value: "default", label: bi("默认", "Default") + " · " + policy.default_tokens.toLocaleString() },
+                  { value: "maximum", label: bi("最大", "Maximum") + " · " + policy.max_tokens.toLocaleString() },
+                  { value: "custom", label: bi("自定义", "Custom") },
+                ]}
+                onChange={(v) => updateDraft("context_mode", v as ModelDraft["context_mode"])}
+              />
+            </div>
+            {draft.context_mode === "custom" && (
+              <label className="cy-field">
+                <span className="cy-field-label">{bi("窗口大小", "Window size")}</span>
+                <input type="number" className="cy-input cy-mono" required step={1}
+                  min={Math.min(8192, policy.default_tokens)} max={policy.max_tokens}
+                  value={draft.context_tokens} disabled={busy}
+                  onChange={(e) => updateDraft("context_tokens", e.currentTarget.value)} />
+              </label>
+            )}
+          </div>
+          <div className="cy-window-caption">
+            {bi("目录上限", "Catalog limit")} {policy.max_tokens.toLocaleString()} tokens
+            {Number(selectedWindow) > policy.default_tokens &&
+              bi("。长上下文可能增加耗时和用量。", ". Longer prompts can increase latency and usage.")}
+          </div>
+        </div>
+      )}
+      {editingSubscription && !policy && (
+        <div className="cy-window-caption">{bi("刷新订阅模型后可调整上下文窗口。", "Refresh subscription models to configure the context window.")}</div>
+      )}
 
       {!editingSubscription && <>
       {/* Endpoint URL & Credentials (hidden/inherited when bound to shared service) */}
@@ -1603,12 +1652,14 @@ export function ModelsModal({
   );
 
   const modalTitle = isFocusedEdit
-    ? t("models.editModalTitle")
+    ? editingSubscription ? bi("订阅模型设置", "Subscription model") : t("models.editModalTitle")
     : isFocusedAdd
       ? t("models.addModalTitle")
       : t("models.title");
   const modalSubtitle = isFocusedEdit
-    ? t("models.editModalSubtitle")
+    ? editingSubscription
+      ? bi("修改会应用到使用此模型的所有会话", "The display name and context window apply to all chats using this model.")
+      : t("models.editModalSubtitle")
     : isFocusedAdd
       ? t("models.addModalSubtitle")
       : t("models.subtitle");

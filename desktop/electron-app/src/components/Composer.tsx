@@ -9,6 +9,7 @@ import React, {
   useSyncExternalStore,
 } from "react";
 import { useI18n } from "../i18n";
+import { ContextMeter } from "./ContextMeter";
 import { getComposerDraft } from "../lib/composerDraft";
 import {
   applyDroppedFilesToDraft,
@@ -100,6 +101,7 @@ export interface ComposerProps {
   variant?: "default" | "dot";
   isTopCoordinator?: boolean;
   draftKey: string;
+  contextChatId?: string;
   disabled?: boolean;
   sending?: boolean;
   connections: ModelConnections | null;
@@ -434,6 +436,7 @@ function DraftComposer({
   variant = "default",
   isTopCoordinator = false,
   draftKey,
+  contextChatId,
   disabled = false,
   sending = false,
   connections,
@@ -963,6 +966,11 @@ function DraftComposer({
     return modelOptions[0] || null;
   }, [modelOptions, models, modelReference]);
 
+  const contextModel = models.find((m) => m.id === activeModelOption?.id);
+  const contextMeter = !v1ChatSettings?.acp_worker_id && contextChatId && contextModel?.contextTokens ? (
+    <ContextMeter key={contextChatId} chatId={contextChatId} modelId={contextModel.id}
+      windowTokens={contextModel.contextTokens} />
+  ) : null;
   const activeModelLabel = !modelReference
     ? t("chat.modelDefault")
     : activeModelOption?.label || t("models.unavailableModel", { id: modelReference });
@@ -2158,6 +2166,7 @@ function DraftComposer({
 
         {isDot ? (
           <div className="cy-composer-dot-actions">
+            {contextMeter}
             <button
               type="button"
               className={cn(
@@ -3279,6 +3288,7 @@ function DraftComposer({
         </div>
 
         <div className="cy-composer-tools-right">
+          {!isDot && contextMeter}
           {workspaceLabel && !showNewChatBanner ? (
             <span className="cy-composer-workspace-pill" title={workspaceLabel}>
               <IconFolder size={11} />

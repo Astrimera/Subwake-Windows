@@ -435,6 +435,7 @@ pub(super) fn inspect(window: &Window, text_offset: usize) -> Result<InspectResu
         Ok(InspectResult {
             state: json!({
                 "tree": rows,
+                "bounds_coordinate_space": "window_pixels",
                 "node_count": elements.len(),
                 "skipped_wrappers": skipped_wrappers,
                 "focused_element": focused,
@@ -549,6 +550,7 @@ pub(super) fn find_elements(
         Ok(InspectResult {
             state: json!({
                 "matches": rows,
+                "bounds_coordinate_space": "window_pixels",
                 "count": elements.len(),
                 "total_matched": matched_total,
                 "scanned": total,
@@ -743,16 +745,45 @@ pub(super) fn invoke(element: &IUIAutomationElement) -> Result<bool> {
     Ok(true)
 }
 
-/// Tier-1 universal zero-focus element activation.
-/// Tries direct UIA & LegacyIAccessible patterns without activating the window or moving the mouse.
-/// Returns `Ok(Some(method_name))` if handled silently, or `Ok(None)` to fall through to Tier-2 messages.
-pub(super) fn try_direct_click(element: &IUIAutomationElement) -> Result<Option<&'static str>> {
+pub(super) fn scroll_into_view(element: &IUIAutomationElement) {
     unsafe {
         if let Ok(scroll_item) = element
             .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
         {
             let _ = scroll_item.ScrollIntoView();
         }
+    }
+}
+
+pub(super) fn is_offscreen(element: &IUIAutomationElement) -> bool {
+    unsafe {
+        element
+            .CurrentIsOffscreen()
+            .is_ok_and(|yes| yes.as_bool())
+    }
+}
+
+pub(super) fn clickable_point(element: &IUIAutomationElement) -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    unsafe {
+        if element
+            .GetClickablePoint(&mut point)
+            .ok()
+            .is_some_and(|ok| ok.as_bool())
+            && (point.x != 0 || point.y != 0)
+        {
+            return Some((point.x, point.y));
+        }
+    }
+    None
+}
+
+/// Tier-1 universal zero-focus element activation.
+/// Tries direct UIA & LegacyIAccessible patterns without activating the window or moving the mouse.
+/// Returns `Ok(Some(method_name))` if handled silently, or `Ok(None)` to fall through to Tier-2 messages.
+pub(super) fn try_direct_click(element: &IUIAutomationElement) -> Result<Option<&'static str>> {
+    scroll_into_view(element);
+    unsafe {
         if let Ok(pattern) =
             element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         {
@@ -809,30 +840,6 @@ pub(super) fn bounding_rect(element: &IUIAutomationElement) -> Option<(i32, i32,
     }
 }
 
-pub(super) fn click_point(element: &IUIAutomationElement) -> Result<(i32, i32)> {
-    let mut point = POINT::default();
-    unsafe {
-        if element
-            .GetClickablePoint(&mut point)
-            .ok()
-            .is_some_and(|ok| ok.as_bool())
-            && (point.x != 0 || point.y != 0)
-        {
-            return Ok((point.x, point.y));
-        }
-        let rect = element.CurrentBoundingRectangle()?;
-        ensure!(
-            rect.right > rect.left && rect.bottom > rect.top,
-            "element has no visible bounds"
-        );
-        point = POINT {
-            x: rect.left + (rect.right - rect.left) / 2,
-            y: rect.top + (rect.bottom - rect.top) / 2,
-        };
-    }
-    Ok((point.x, point.y))
-}
-
 pub(super) fn set_value(element: &IUIAutomationElement, value: &str) -> Result<&'static str> {
     ensure!(
         value.len() <= 16 * 1024 && !value.contains('\0'),
@@ -877,15 +884,13 @@ pub(super) fn action(
     unsafe {
         match direction.as_str() {
             "focus" => {
-                if allow_activate {
-                    input::activate(window)?;
-                    element.SetFocus()?;
-                    Ok("foreground_focus")
-                } else {
-                    // Best-effort focus within background control without stealing host foreground
-                    let _ = element.SetFocus();
-                    Ok("uia_focus_background")
-                }
+                ensure!(
+                    allow_activate,
+                    "background mode does not call UIA SetFocus because it steals foreground focus; use session=\"foreground\" if focus activation is required"
+                );
+                input::activate(window)?;
+                element.SetFocus()?;
+                Ok("foreground_focus")
             }
             "raise" => {
                 ensure!(
@@ -951,8 +956,9 @@ pub(super) fn action(
                 Ok("uia_scroll")
             }
             "minimize" | "maximize" | "restore" => {
-                if let Ok(pattern) =
-                    element.GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
+                if allow_activate
+                    && let Ok(pattern) = element
+                        .GetCurrentPatternAs::<IUIAutomationWindowPattern>(UIA_WindowPatternId)
                 {
                     let state = match direction.as_str() {
                         "minimize" => WindowVisualState_Minimized,

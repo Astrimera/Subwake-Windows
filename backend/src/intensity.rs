@@ -728,6 +728,7 @@ mod tests {
                 wire: Wire::ChatCompletions,
                 auth: ModelAuth::Api,
                 context_tokens: 128_000,
+                context_policy: None,
                 efforts: efforts.iter().map(|s| (*s).to_owned()).collect(),
                 service_tiers: vec![],
                 image_input: false,

@@ -70,6 +70,7 @@ pub fn build_codex_wire_tools(
     web_search_enabled_on_chat: bool,
     is_root_thread: bool,
     qq_bridge_enabled: bool,
+    project_chat_tools: &[crate::provider::Definition],
 ) -> Vec<Value> {
     let mut specs = Vec::new();
 
@@ -111,6 +112,9 @@ pub fn build_codex_wire_tools(
     if qq_bridge_enabled {
         specs.push(crate::qq_bridge::codex_wire_spec());
     }
+    specs.extend(project_chat_tools.iter().map(|tool| json!({
+        "type":"function","name":tool.name,"description":tool.description,"parameters":tool.parameters
+    })));
 
     // 4. Multi-agent V1 tools (`multi_agent_v1` namespace sorted alphabetically)
     if is_root_thread {
@@ -186,6 +190,8 @@ pub fn supports_parallel_tool_calls(name: &str, mcp: &CodexMcpManager) -> bool {
         | "list_mcp_resources"
         | "list_mcp_resource_templates"
         | "read_mcp_resource"
+        | "search_chats"
+        | "read_chat"
         | "present_files" => true,
         "apply_patch"
         | "subwake_browser"
@@ -1434,6 +1440,7 @@ mod tests {
             false,
             true,
             false,
+            &[],
         );
         let names: Vec<&str> = tools
             .iter()

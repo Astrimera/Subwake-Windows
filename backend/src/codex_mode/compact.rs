@@ -3,8 +3,8 @@
 //! Mirrors `codex-rs/core/src/compact.rs`, `compact_remote_v2.rs`, and
 //! `compact_remote_history.rs`:
 //! - Thresholds:
-//!   - `usable_context_window = context_window * 95 / 100`
-//!   - `auto_compact_limit = min(config_limit, context_window * 9 / 10)`
+//!   - `usable_context_window = context_window * effective_percent / 100 (95% by default)`
+//!   - `auto_compact_limit = min(config_limit, model_limit, usable_context_window, context_window * 9 / 10)`
 //! - Remote Compaction V2 (OpenAI/ChatGPT Responses endpoints):
 //!   - Trims trailing oversized tool outputs if history exceeds context_window
 //!   - Appends `{"type": "compaction_trigger"}` to the standard `/responses` call
@@ -17,7 +17,7 @@
 //!   - Retains newest real user messages up to `COMPACT_USER_MESSAGE_MAX_TOKENS` (20,000 tokens)
 //!   - Appends `{LOCAL_COMPACT_SUMMARY_PREFIX}\n{summary}` and re-injects fresh initial context.
 
-use super::context::{CodexContextState, WorldStateSnapshot, is_real_user_message};
+use super::context::{WorldStateSnapshot, is_real_user_message};
 use super::prompts::{LOCAL_COMPACT_SUMMARIZATION_PROMPT, LOCAL_COMPACT_SUMMARY_PREFIX};
 use super::truncate::{
     TruncationPolicy, approx_token_count, estimate_wire_item_bytes, truncate_text,
@@ -29,29 +29,25 @@ pub const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
 pub const RETAINED_MESSAGE_TOKEN_BUDGET: usize = 64_000;
 pub const RETAINED_ASSISTANT_MAX_TOKENS: usize = 10_000;
 
-/// Compute Codex auto-compaction threshold `(auto_compact_limit, usable_limit)`.
+/// Keep the compaction trigger within every applicable limit, even for small windows.
 pub fn compaction_limits(
-    model_context_window: usize,
-    config_auto_compact_limit: Option<usize>,
+    model: &crate::provider::registry::ModelSpec,
+    config_limit: Option<usize>,
 ) -> (usize, usize) {
-    let window = model_context_window.max(8_192);
-    let usable = (window.saturating_mul(EFFECTIVE_CONTEXT_WINDOW_PERCENT)) / 100;
-    let ninety_pct = (window.saturating_mul(9)) / 10;
-    let auto_limit = match config_auto_compact_limit {
-        Some(custom) if custom > 0 => custom.min(ninety_pct),
-        _ => ninety_pct,
-    };
-    (auto_limit, usable)
-}
-
-pub fn should_auto_compact(
-    state: &CodexContextState,
-    model_context_window: usize,
-    config_auto_compact_limit: Option<usize>,
-) -> bool {
-    let (auto_limit, usable) = compaction_limits(model_context_window, config_auto_compact_limit);
-    let active = state.estimated_total_tokens();
-    active >= auto_limit || active >= usable
+    let window = model.context_tokens;
+    let percent = model
+        .context_policy
+        .as_ref()
+        .map_or(EFFECTIVE_CONTEXT_WINDOW_PERCENT, |policy| {
+            policy.effective_percent
+        });
+    let usable = window.saturating_mul(percent) / 100;
+    let trigger = [config_limit, model.auto_compact_tokens]
+        .into_iter()
+        .flatten()
+        .filter(|&cap| cap > 0)
+        .fold((window.saturating_mul(9) / 10).min(usable), usize::min);
+    (trigger, usable)
 }
 
 /// Trim trailing tool outputs when estimated history exceeds `context_window`
@@ -270,6 +266,23 @@ mod tests {
     use crate::codex_mode::agents_md::DiscoveredAgentsMd;
     use crate::codex_mode::config::{CodexApprovalPolicy, CodexConfig, CodexSandboxMode};
     use crate::codex_mode::environment::DetectedShell;
+
+    #[test]
+    fn thresholds_follow_the_selected_window_and_honor_lower_limits() {
+        let mut spec: crate::provider::registry::ModelSpec = serde_json::from_value(json!({
+            "name":"test","model":"test","wire":"responses","context_tokens":272000,
+            "context_policy":{"default_tokens":272000,"max_tokens":872000,"effective_percent":95}
+        }))
+        .unwrap();
+        assert_eq!(compaction_limits(&spec, None), (244800, 258400));
+        spec.context_tokens = 872000;
+        assert_eq!(compaction_limits(&spec, None), (784800, 828400));
+        spec.context_policy.as_mut().unwrap().effective_percent = 80;
+        assert_eq!(compaction_limits(&spec, None), (697600, 697600));
+        spec.auto_compact_tokens = Some(480000);
+        assert_eq!(compaction_limits(&spec, Some(580000)).0, 480000);
+        assert_eq!(compaction_limits(&spec, Some(300000)).0, 300000);
+    }
 
     fn sample_world() -> WorldStateSnapshot {
         WorldStateSnapshot::build(

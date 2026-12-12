@@ -452,7 +452,8 @@ impl Service {
         let is_scheduled =
             crate::store::responsibilities::is_scheduled_wakeup_cause(run.wakeup_cause.as_deref());
         let delta_probe = Arc::new(std::sync::Mutex::new((String::new(), false)));
-        let response = match provider::generate_stream(
+        let reset_probe = delta_probe.clone();
+        let response = match provider::generate_stream_with_reset(
             &self.client,
             Some(&self.store),
             &selected,
@@ -515,6 +516,11 @@ impl Service {
                     );
                 }
                 Ok(())
+            },
+            move || {
+                let mut guard = reset_probe.lock().unwrap_or_else(|e| e.into_inner());
+                guard.0.clear();
+                guard.1 = false;
             },
         )
         .await
@@ -589,7 +595,7 @@ impl Service {
         };
         self.store
             .record_reply_with_continuation(run, &item, &calls, response.usage, needs_follow_up)
-            .await
+            .await.map(|_| ())
     }
 
     /// Tool-free (`tools: &[]`) single-shot receipt repair so malformed structured outputs

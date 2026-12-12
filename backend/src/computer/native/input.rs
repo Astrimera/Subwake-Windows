@@ -7,7 +7,14 @@ use ::windows::Win32::{
     Foundation::{HWND, LPARAM, POINT, WPARAM},
     Graphics::Gdi::ScreenToClient,
     System::Threading::{AttachThreadInput, GetCurrentThreadId},
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::{
+            DPI_AWARENESS_CONTEXT, GetWindowDpiAwarenessContext,
+            PhysicalToLogicalPointForPerMonitorDPI, SetThreadDpiAwarenessContext,
+        },
+        Input::KeyboardAndMouse::*,
+        WindowsAndMessaging::*,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
@@ -86,12 +93,66 @@ fn sleep_until_deadline(t0: Instant, scheduled_ms: u64) {
     }
 }
 
+struct ThreadDpiGuard {
+    prev: DPI_AWARENESS_CONTEXT,
+}
+
+impl ThreadDpiGuard {
+    fn for_window(hwnd: HWND) -> Self {
+        if !hwnd.0.is_null() {
+            unsafe {
+                let ctx = GetWindowDpiAwarenessContext(hwnd);
+                if !ctx.0.is_null() {
+                    let prev = SetThreadDpiAwarenessContext(ctx);
+                    return Self { prev };
+                }
+            }
+        }
+        Self {
+            prev: DPI_AWARENESS_CONTEXT(std::ptr::null_mut()),
+        }
+    }
+}
+
+impl Drop for ThreadDpiGuard {
+    fn drop(&mut self) {
+        if !self.prev.0.is_null() {
+            unsafe {
+                let _ = SetThreadDpiAwarenessContext(self.prev);
+            }
+        }
+    }
+}
+
+/// Convert a PMv2 physical screen pixel `(sx, sy)` into the target window's logical screen
+/// coordinates (identity for PMv2 targets; properly unscaled for DPI-unaware / mixed-DPI targets).
+fn physical_to_window_screen(hwnd: HWND, (sx, sy): (i32, i32)) -> POINT {
+    let mut pt = POINT { x: sx, y: sy };
+    if !hwnd.0.is_null() {
+        unsafe {
+            let _ = PhysicalToLogicalPointForPerMonitorDPI(Some(hwnd), &mut pt);
+        }
+    }
+    pt
+}
+
+/// Convert a PMv2 physical screen pixel `(sx, sy)` into client coordinates in `target`'s DPI space.
+fn physical_to_client(target: HWND, (sx, sy): (i32, i32)) -> POINT {
+    let mut pt = physical_to_window_screen(target, (sx, sy));
+    let _dpi = ThreadDpiGuard::for_window(target);
+    let _ = unsafe { ScreenToClient(target, &mut pt) };
+    pt
+}
+
 fn safe_slip_point(
     click_pt: (i32, i32),
     slip: (i32, i32),
     target_rect: Option<(i32, i32, i32, i32)>,
     bounds: Bounds,
 ) -> Option<(i32, i32)> {
+    // Only allow a 1px press micro-slip when we have an explicit verified target bounding rect;
+    // coordinate-only clicks must land cleanly on the exact requested pixel.
+    let (rl, rt, rw, rh) = target_rect?;
     if slip == (0, 0) {
         return None;
     }
@@ -99,16 +160,11 @@ fn safe_slip_point(
         bounds.clamp_i32_x(click_pt.0 + slip.0),
         bounds.clamp_i32_y(click_pt.1 + slip.1),
     );
-    if let Some((rl, rt, rw, rh)) = target_rect {
-        let inside = cand.0 >= rl + 3
-            && cand.0 <= rl + rw - 3
-            && cand.1 >= rt + 3
-            && cand.1 <= rt + rh - 3;
-        if !inside {
-            return None;
-        }
-    }
-    Some(cand)
+    let inside = cand.0 >= rl + 3
+        && cand.0 <= rl + rw - 3
+        && cand.1 >= rt + 3
+        && cand.1 <= rt + rh - 3;
+    inside.then_some(cand)
 }
 
 #[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -194,12 +250,17 @@ impl FocusGuard {
             };
         }
         let prev_fg = unsafe { GetForegroundWindow() };
-        let mut pt = POINT::default();
-        let prev_cursor = unsafe { GetCursorPos(&mut pt).is_ok() }.then_some(pt);
+        let active = !prev_fg.0.is_null() && !owns(target, prev_fg);
+        let prev_cursor = if active {
+            let mut pt = POINT::default();
+            unsafe { GetCursorPos(&mut pt).is_ok() }.then_some(pt)
+        } else {
+            None
+        };
         Self {
             prev_fg,
             prev_cursor,
-            active: !prev_fg.0.is_null() && !owns(target, prev_fg),
+            active,
             settle_ms,
         }
     }
@@ -246,12 +307,27 @@ pub(super) fn chord_has_modifier(chord: &str) -> bool {
     chord.split('+').map(str::trim).any(|part| {
         matches!(
             part.to_ascii_lowercase().as_str(),
-            "ctrl" | "control" | "control_l" | "control_r" | "alt" | "alt_l" | "alt_r" | "win" | "super" | "super_l" | "super_r" | "meta"
+            "ctrl"
+                | "control"
+                | "control_l"
+                | "control_r"
+                | "shift"
+                | "shift_l"
+                | "shift_r"
+                | "alt"
+                | "alt_l"
+                | "alt_r"
+                | "win"
+                | "super"
+                | "super_l"
+                | "super_r"
+                | "meta"
         )
     })
 }
 
-/// Check whether `child_or_owned` belongs to `target` (same HWND, descendant, or owned popup).
+/// Check whether `window` belongs to `target` (same HWND, child descendant, or owned popup
+/// whose `GW_OWNER` chain passes through `target`).
 pub(super) fn owns(target: HWND, window: HWND) -> bool {
     if window.0.is_null() || target.0.is_null() {
         return false;
@@ -260,41 +336,128 @@ pub(super) fn owns(target: HWND, window: HWND) -> bool {
         return true;
     }
     unsafe {
-        GetAncestor(window, GA_ROOTOWNER) == target
-            || GetAncestor(window, GA_ROOT) == target
-            || IsChild(target, window).as_bool()
+        if IsChild(target, window).as_bool() || GetAncestor(window, GA_ROOT) == target {
+            return true;
+        }
+        let mut cur = GetAncestor(window, GA_ROOT);
+        if cur.0.is_null() {
+            cur = window;
+        }
+        for _ in 0..8 {
+            if cur == target {
+                return true;
+            }
+            let Ok(owner) = GetWindow(cur, GW_OWNER) else {
+                break;
+            };
+            if owner.0.is_null() || owner == cur {
+                break;
+            }
+            cur = owner;
+        }
+        false
     }
 }
 
-/// Walk nested child HWNDs at `screen_pt` to find the deepest visible interactive child window
-/// and its client-relative `(cx, cy)` coordinates. Works universally across Win32, UWP CoreWindow,
-/// Chromium/Electron render hosts, Qt panes, and terminals without hardcoding class names.
-pub(super) fn resolve_point_target(root: HWND, (sx, sy): (i32, i32)) -> (HWND, i32, i32) {
-    let mut current = root;
+fn is_transient_popup_class(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..len as usize]);
+    let lower = cls.to_ascii_lowercase();
+    lower == "#32768"
+        || lower == "combolbox"
+        || lower == "tooltips_class32"
+        || lower.contains("popup")
+        || lower.contains("menu")
+        || lower.contains("dropdown")
+}
+
+/// Strict hit-test ownership check for pointer clicks: allows `target`, its child controls,
+/// and transient dropdowns/menus/tooltips owned by `target`, while rejecting clicks blocked
+/// by a separate titled modal dialog covering `target` (so main-window clicks never silently
+/// hit an unrelated covering dialog).
+fn point_hits_target(target: HWND, hit: HWND) -> bool {
+    if hit.0.is_null() || target.0.is_null() {
+        return false;
+    }
+    if hit == target {
+        return true;
+    }
+    unsafe {
+        if IsChild(target, hit).as_bool() || GetAncestor(hit, GA_ROOT) == target {
+            return true;
+        }
+        if !owns(target, hit) {
+            return false;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        let popup_root = if root.0.is_null() { hit } else { root };
+        // Allow transient menus/dropdowns/tooltips or titleless popups owned by target,
+        // but reject separate titled top-level dialogs covering target.
+        if is_transient_popup_class(popup_root) {
+            return true;
+        }
+        GetWindowTextLengthW(popup_root) == 0
+    }
+}
+
+/// Walk nested child HWNDs at physical `screen_pt` (using `RealChildWindowFromPoint` inside the
+/// target window's DPI context so `BS_GROUPBOX` frames and DPI-unaware controls map accurately).
+pub(super) fn resolve_point_target(
+    root: HWND,
+    preferred: Option<HWND>,
+    (sx, sy): (i32, i32),
+) -> (HWND, i32, i32) {
+    let start = preferred
+        .filter(|&h| !h.0.is_null() && unsafe { IsWindow(Some(h)).as_bool() } && owns(root, h))
+        .unwrap_or(root);
+    let log_screen = physical_to_window_screen(start, (sx, sy));
+    let _dpi = ThreadDpiGuard::for_window(start);
+    let mut current = start;
     let flags = CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT;
     for _ in 0..16 {
-        let mut pt = POINT { x: sx, y: sy };
+        let mut pt = log_screen;
         if !unsafe { ScreenToClient(current, &mut pt).as_bool() } {
             break;
         }
-        let child = unsafe { ChildWindowFromPointEx(current, pt, flags) };
+        let real_child = unsafe { RealChildWindowFromPoint(current, pt) };
+        let child = if !real_child.0.is_null()
+            && real_child != current
+            && unsafe { IsWindow(Some(real_child)).as_bool() }
+            && unsafe { IsWindowVisible(real_child).as_bool() }
+        {
+            real_child
+        } else {
+            unsafe { ChildWindowFromPointEx(current, pt, flags) }
+        };
         if child.0.is_null() || child == current || !unsafe { IsWindow(Some(child)).as_bool() } {
             return (current, pt.x, pt.y);
         }
         current = child;
     }
-    let mut pt = POINT { x: sx, y: sy };
+    let mut pt = log_screen;
     let _ = unsafe { ScreenToClient(current, &mut pt) };
     (current, pt.x, pt.y)
 }
 
 /// Resolve the most appropriate keyboard-receiving child HWND inside a background window:
-/// 1) The window's own thread `hwndFocus` (from `GetGUIThreadInfo`), if still a valid child;
-/// 2) The most recently clicked/targeted child HWND inside this window (if still valid);
+/// 1) The most recently clicked/targeted child HWND inside THIS window (if still valid);
+/// 2) The window's own thread `hwndFocus` (from `GetGUIThreadInfo`), ONLY if it belongs to
+///    the exact same top-level root HWND (never hijacking a different dialog on the same thread);
 /// 3) The deepest visible child HWND at the center of the window;
 /// 4) The root window HWND itself.
 pub(super) fn resolve_keyboard_target(window: &Window, preferred: Option<HWND>) -> HWND {
     unsafe {
+        if let Some(child) = preferred
+            && !child.0.is_null()
+            && IsWindow(Some(child)).as_bool()
+            && (child == window.hwnd || GetAncestor(child, GA_ROOT) == window.hwnd)
+        {
+            return child;
+        }
         let thread_id = GetWindowThreadProcessId(window.hwnd, None);
         if thread_id != 0 {
             let mut gui = GUITHREADINFO {
@@ -304,22 +467,16 @@ pub(super) fn resolve_keyboard_target(window: &Window, preferred: Option<HWND>) 
             if GetGUIThreadInfo(thread_id, &mut gui).is_ok()
                 && !gui.hwndFocus.0.is_null()
                 && IsWindow(Some(gui.hwndFocus)).as_bool()
-                && owns(window.hwnd, gui.hwndFocus)
+                && (gui.hwndFocus == window.hwnd
+                    || GetAncestor(gui.hwndFocus, GA_ROOT) == window.hwnd)
             {
                 return gui.hwndFocus;
             }
         }
-        if let Some(child) = preferred
-            && !child.0.is_null()
-            && IsWindow(Some(child)).as_bool()
-            && owns(window.hwnd, child)
-        {
-            return child;
-        }
     }
     let cx = window.rect.left + (window.rect.right - window.rect.left) / 2;
     let cy = window.rect.top + (window.rect.bottom - window.rect.top) / 2;
-    resolve_point_target(window.hwnd, (cx, cy)).0
+    resolve_point_target(window.hwnd, None, (cx, cy)).0
 }
 
 // ============================================================================
@@ -352,8 +509,7 @@ fn bg_move_along_path(
     let mut last_overlay = Instant::now() - Duration::from_millis(50);
     let total = path.len();
     for (i, pt) in path.iter().enumerate() {
-        let mut client_pt = POINT { x: pt.x, y: pt.y };
-        let _ = unsafe { ScreenToClient(target, &mut client_pt) };
+        let client_pt = physical_to_client(target, (pt.x, pt.y));
         unsafe {
             PostMessageW(
                 Some(target),
@@ -379,11 +535,12 @@ fn bg_move_along_path(
 
 pub(super) fn bg_hover(
     window: &Window,
+    preferred: Option<HWND>,
     screen_pt: (i32, i32),
     ctx: &PointerCtx<'_>,
 ) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
-    let (target, _, _) = resolve_point_target(window.hwnd, screen_pt);
+    let (target, _, _) = resolve_point_target(window.hwnd, preferred, screen_pt);
     let from = ctx.from.unwrap_or_else(|| default_bg_start(window, screen_pt));
     let end_pt = bg_move_along_path(window, target, from, screen_pt, false, 0, ctx)?;
     Ok(PointerOutcome {
@@ -395,13 +552,14 @@ pub(super) fn bg_hover(
 
 pub(super) fn bg_click(
     window: &Window,
+    preferred: Option<HWND>,
     screen_pt: (i32, i32),
     button: Button,
     count: u8,
     ctx: &PointerCtx<'_>,
 ) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
-    let (target, _, _) = resolve_point_target(window.hwnd, screen_pt);
+    let (target, _, _) = resolve_point_target(window.hwnd, preferred, screen_pt);
     let from = ctx.from.unwrap_or_else(|| default_bg_start(window, screen_pt));
     let mut cur_pt = bg_move_along_path(window, target, from, screen_pt, false, 0, ctx)?;
 
@@ -410,6 +568,8 @@ pub(super) fn bg_click(
         Button::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, WM_RBUTTONDBLCLK, MK_RBUTTON_U),
         Button::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MBUTTONDBLCLK, MK_MBUTTON_U),
     };
+    let supports_dblclk =
+        unsafe { (GetClassLongPtrW(target, GCL_STYLE) as u32 & CS_DBLCLKS.0) != 0 };
     let bounds = window_bounds(window);
     let timings = if ctx.humanize {
         trajectory::sample_human_click_timings(
@@ -436,12 +596,12 @@ pub(super) fn bg_click(
     }
     unsafe {
         for (i, press) in timings.presses.iter().enumerate() {
-            let mut down_c = POINT {
-                x: cur_pt.0,
-                y: cur_pt.1,
+            let down_c = physical_to_client(target, cur_pt);
+            let msg = if i == 1 && supports_dblclk {
+                dbl_msg
+            } else {
+                down_msg
             };
-            let _ = ScreenToClient(target, &mut down_c);
-            let msg = if i == 1 { dbl_msg } else { down_msg };
             PostMessageW(Some(target), msg, WPARAM(mk_flag), make_lparam(down_c.x, down_c.y))?;
 
             let mut release_pt = cur_pt;
@@ -455,11 +615,7 @@ pub(super) fn bg_click(
             {
                 let first_half = (press.hold_ms * 55 / 100).max(12);
                 std::thread::sleep(Duration::from_millis(first_half));
-                let mut slip_c = POINT {
-                    x: slipped.0,
-                    y: slipped.1,
-                };
-                let _ = ScreenToClient(target, &mut slip_c);
+                let slip_c = physical_to_client(target, slipped);
                 let _ = PostMessageW(
                     Some(target),
                     WM_MOUSEMOVE,
@@ -475,11 +631,7 @@ pub(super) fn bg_click(
                 std::thread::sleep(Duration::from_millis(press.hold_ms));
             }
 
-            let mut up_c = POINT {
-                x: release_pt.0,
-                y: release_pt.1,
-            };
-            let _ = ScreenToClient(target, &mut up_c);
+            let up_c = physical_to_client(target, release_pt);
             PostMessageW(Some(target), up_msg, WPARAM(0), make_lparam(up_c.x, up_c.y))?;
             cur_pt = release_pt;
             if press.after_ms > 0 {
@@ -501,7 +653,7 @@ pub(super) fn bg_drag(
     ctx: &PointerCtx<'_>,
 ) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
-    let (target, _, _) = resolve_point_target(window.hwnd, from_screen);
+    let (target, _, _) = resolve_point_target(window.hwnd, None, from_screen);
     let approach_from = ctx
         .from
         .unwrap_or_else(|| default_bg_start(window, from_screen));
@@ -514,11 +666,7 @@ pub(super) fn bg_drag(
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let mut start_c = POINT {
-        x: from_screen.0,
-        y: from_screen.1,
-    };
-    let _ = unsafe { ScreenToClient(target, &mut start_c) };
+    let start_c = physical_to_client(target, from_screen);
     unsafe {
         PostMessageW(
             Some(target),
@@ -557,11 +705,7 @@ pub(super) fn bg_drag(
     } else {
         std::thread::sleep(Duration::from_millis(12));
     }
-    let mut end_c = POINT {
-        x: end_pt.0,
-        y: end_pt.1,
-    };
-    let _ = unsafe { ScreenToClient(target, &mut end_c) };
+    let end_c = physical_to_client(target, end_pt);
     unsafe {
         PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), make_lparam(end_c.x, end_c.y))?;
     }
@@ -586,11 +730,12 @@ pub(super) fn bg_scroll(
             && (scroll_x != 0 || scroll_y != 0),
         "scroll delta must be within 50 wheel steps"
     );
-    let (target, _, _) = resolve_point_target(window.hwnd, screen_pt);
+    let (target, _, _) = resolve_point_target(window.hwnd, None, screen_pt);
     let from = ctx.from.unwrap_or_else(|| default_bg_start(window, screen_pt));
     let end_pt = bg_move_along_path(window, target, from, screen_pt, false, 0, ctx)?;
-    // Win32 spec: WM_MOUSEWHEEL / WM_MOUSEHWHEEL lParam uses SCREEN coordinates.
-    let lp = make_lparam(end_pt.0, end_pt.1);
+    // Win32 spec: WM_MOUSEWHEEL / WM_MOUSEHWHEEL lParam uses SCREEN coordinates in target's DPI space.
+    let log_pt = physical_to_window_screen(target, end_pt);
+    let lp = make_lparam(log_pt.x, log_pt.y);
     let chunks = trajectory::build_human_scroll_chunks(scroll_x, scroll_y, ctx.humanize, None);
     let t0 = Instant::now();
     let mut scheduled_ms = 0u64;
@@ -636,13 +781,14 @@ pub(super) fn bg_type_text(
     unsafe {
         for unit in normalized.encode_utf16() {
             if unit == b'\n' as u16 {
+                // Send WM_KEYDOWN/WM_KEYUP without a duplicate manual WM_CHAR (TranslateMessage
+                // already synthesizes WM_CHAR from WM_KEYDOWN in Win32/Qt/Chromium message loops).
                 PostMessageW(
                     Some(target),
                     WM_KEYDOWN,
                     WPARAM(VK_RETURN.0 as usize),
                     build_key_lparam(VK_RETURN, false, false),
                 )?;
-                PostMessageW(Some(target), WM_CHAR, WPARAM(b'\r' as usize), LPARAM(1))?;
                 PostMessageW(
                     Some(target),
                     WM_KEYUP,
@@ -656,7 +802,6 @@ pub(super) fn bg_type_text(
                     WPARAM(VK_TAB.0 as usize),
                     build_key_lparam(VK_TAB, false, false),
                 )?;
-                PostMessageW(Some(target), WM_CHAR, WPARAM(b'\t' as usize), LPARAM(1))?;
                 PostMessageW(
                     Some(target),
                     WM_KEYUP,
@@ -699,9 +844,6 @@ pub(super) fn bg_press_key(
     }
     let target = resolve_keyboard_target(window, preferred);
     let has_alt = keys.iter().any(|k| matches!(*k, VK_MENU | VK_RMENU));
-    let has_ctrl_or_win = keys
-        .iter()
-        .any(|k| matches!(*k, VK_CONTROL | VK_RCONTROL | VK_LWIN | VK_RWIN));
     let down_msg = if has_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
     let up_msg = if has_alt { WM_SYSKEYUP } else { WM_KEYUP };
 
@@ -713,13 +855,6 @@ pub(super) fn bg_press_key(
                 WPARAM(key.0 as usize),
                 build_key_lparam(*key, false, has_alt),
             )?;
-        }
-        // Emit WM_CHAR for single non-chorded printable or control character keys
-        // so both terminals and standard editors process Enter/Tab/Backspace/letters cleanly.
-        if !has_alt && !has_ctrl_or_win && names.len() == 1 {
-            if let Some(ch) = single_key_char(names[0]) {
-                PostMessageW(Some(target), WM_CHAR, WPARAM(ch as usize), LPARAM(1))?;
-            }
         }
         std::thread::sleep(Duration::from_millis(12));
         for key in keys.iter().rev() {
@@ -734,33 +869,77 @@ pub(super) fn bg_press_key(
     Ok(target)
 }
 
-fn single_key_char(name: &str) -> Option<u16> {
-    match name.to_ascii_lowercase().as_str() {
-        "enter" | "return" | "kp_enter" => Some(b'\r' as u16),
-        "tab" => Some(b'\t' as u16),
-        "space" => Some(b' ' as u16),
-        "backspace" | "back_space" => Some(0x08),
-        "esc" | "escape" => Some(0x1b),
-        _ => {
-            let mut chars = name.chars();
-            let c = chars.next()?;
-            if chars.next().is_none() && c.is_ascii() && !c.is_ascii_control() {
-                Some(c as u16)
-            } else {
-                None
+// ============================================================================
+// Tier-3 Foreground Input (with FocusGuard option & smooth interpolated drag)
+// ============================================================================
+
+/// RAII safety guard that unconditionally releases a depressed OS mouse button on drop
+/// even if focus changes or an error aborts mid-action (prevents OS-wide stuck drag state).
+struct ButtonReleaseGuard {
+    up_flag: Option<MOUSE_EVENT_FLAGS>,
+}
+
+impl ButtonReleaseGuard {
+    fn arm(up_flag: MOUSE_EVENT_FLAGS) -> Self {
+        Self {
+            up_flag: Some(up_flag),
+        }
+    }
+    fn disarm(&mut self) {
+        self.up_flag = None;
+    }
+}
+
+impl Drop for ButtonReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.up_flag.take() {
+            let ev = [pointer(flag, 0, 0, 0)];
+            unsafe {
+                let _ = SendInput(&ev, std::mem::size_of::<INPUT>() as i32);
             }
         }
     }
 }
 
-// ============================================================================
-// Tier-3 Foreground Input (with FocusGuard option & smooth interpolated drag)
-// ============================================================================
+/// RAII safety guard that unconditionally releases any held keyboard keys (especially
+/// Ctrl/Alt/Shift/Win) if focus switches mid-chord (prevents OS-wide stuck modifiers).
+struct KeyReleaseGuard {
+    held: Vec<VIRTUAL_KEY>,
+}
+
+impl KeyReleaseGuard {
+    fn new() -> Self {
+        Self { held: Vec::new() }
+    }
+    fn push_all(&mut self, keys: &[VIRTUAL_KEY]) {
+        self.held.extend_from_slice(keys);
+    }
+    fn remove_all(&mut self, keys: &[VIRTUAL_KEY]) {
+        self.held.retain(|k| !keys.contains(k));
+    }
+}
+
+impl Drop for KeyReleaseGuard {
+    fn drop(&mut self) {
+        if !self.held.is_empty() {
+            let ups: Vec<_> = self.held.iter().rev().map(|k| key_event(*k, true)).collect();
+            unsafe {
+                let _ = SendInput(&ups, std::mem::size_of::<INPUT>() as i32);
+            }
+        }
+    }
+}
 
 pub(super) fn activate(window: &Window) -> Result<()> {
     unsafe {
-        if window.minimized {
+        if window.minimized || IsIconic(window.hwnd).as_bool() {
             let _ = ShowWindowAsync(window.hwnd, SW_RESTORE);
+            for _ in 0..15 {
+                if !IsIconic(window.hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         if owns(window.hwnd, GetForegroundWindow()) {
             return Ok(());
@@ -791,11 +970,22 @@ fn at(window: &Window, (x, y): (i32, i32)) -> Result<INPUT> {
     let point = POINT { x, y };
     unsafe {
         ensure!(
-            owns(window.hwnd, WindowFromPoint(point)),
+            point_hits_target(window.hwnd, WindowFromPoint(point)),
             "the point is covered by another window; observe the selected window again"
         );
         virtual_desktop_move(x, y)
     }
+}
+
+fn verify_user_did_not_move_cursor(expected: (i32, i32)) -> Result<()> {
+    if let Some((cx, cy)) = current_cursor_pos() {
+        let dist = ((cx - expected.0) as f64).hypot((cy - expected.1) as f64);
+        ensure!(
+            dist <= 36.0,
+            "physical mouse moved by user during foreground action; aborting to avoid clicking the wrong place"
+        );
+    }
+    Ok(())
 }
 
 fn virtual_desktop_move(x: i32, y: i32) -> Result<INPUT> {
@@ -870,7 +1060,26 @@ fn fg_move_along_path(
     drag_mode: bool,
     ctx: &PointerCtx<'_>,
 ) -> Result<(i32, i32)> {
-    let bounds = virtual_screen_bounds();
+    let wb = window_bounds(window);
+    let vs = virtual_screen_bounds();
+    // Clamp trajectory within the target window when starting inside it, and disable
+    // overshoot near window edges so the cursor never swings onto adjacent windows/taskbar.
+    let from_in_win =
+        from.0 >= wb.left && from.0 < wb.right && from.1 >= wb.top && from.1 < wb.bottom;
+    let bounds = if from_in_win {
+        Bounds {
+            left: wb.left.max(vs.left),
+            top: wb.top.max(vs.top),
+            right: wb.right.min(vs.right).max(wb.left.max(vs.left) + 1),
+            bottom: wb.bottom.min(vs.bottom).max(wb.top.max(vs.top) + 1),
+        }
+    } else {
+        vs
+    };
+    let near_edge = to.0 - wb.left < 28
+        || wb.right - to.0 < 28
+        || to.1 - wb.top < 28
+        || wb.bottom - to.1 < 28;
     let path = trajectory::build_human_mouse_path(PathOptions {
         from,
         to,
@@ -879,15 +1088,24 @@ fn fg_move_along_path(
         prev_angle: ctx.prev_angle,
         humanize: ctx.humanize,
         drag_mode,
-        overshoot: if drag_mode { Some(false) } else { None },
+        overshoot: if drag_mode || near_edge {
+            Some(false)
+        } else {
+            None
+        },
         seed: None,
     });
     let t0 = Instant::now();
     let mut scheduled_ms = 0u64;
     let mut last_overlay = Instant::now() - Duration::from_millis(50);
     let total = path.len();
+    let mut last_sent = from;
     for (i, pt) in path.iter().enumerate() {
+        if i > 0 {
+            verify_user_did_not_move_cursor(last_sent)?;
+        }
         send(window, &[virtual_desktop_move(pt.x, pt.y)?])?;
+        last_sent = (pt.x, pt.y);
         if let Some(overlay) = ctx.overlay
             && (i == 0 || i + 3 >= total || last_overlay.elapsed() >= Duration::from_millis(12))
         {
@@ -945,7 +1163,7 @@ pub(super) fn click(
         Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
         Button::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
     };
-    let bounds = virtual_screen_bounds();
+    let bounds = window_bounds(window);
     let timings = if ctx.humanize {
         trajectory::sample_human_click_timings(
             ctx.target_rect.map(|(_, _, w, h)| (w, h)),
@@ -969,7 +1187,12 @@ pub(super) fn click(
         std::thread::sleep(Duration::from_millis(timings.pre_click_ms));
     }
     for press in &timings.presses {
-        send(window, &[pointer(down, 0, 0, 0)])?;
+        // Re-verify target hit-test AND user mouse position immediately before pressing,
+        // and send move + down atomically so the press can never land on another window.
+        verify_user_did_not_move_cursor(cur_pt)?;
+        let move_ev = at(window, cur_pt)?;
+        send(window, &[move_ev, pointer(down, 0, 0, 0)])?;
+        let mut release_guard = ButtonReleaseGuard::arm(up);
         if ctx.humanize
             && let Some(slipped) = safe_slip_point(
                 cur_pt,
@@ -980,16 +1203,28 @@ pub(super) fn click(
         {
             let first_half = (press.hold_ms * 55 / 100).max(12);
             std::thread::sleep(Duration::from_millis(first_half));
-            send(window, &[virtual_desktop_move(slipped.0, slipped.1)?])?;
-            if let Some(overlay) = ctx.overlay {
-                overlay.show_at(slipped.0, slipped.1);
+            if let Ok(slip_ev) = virtual_desktop_move(slipped.0, slipped.1) {
+                let _ = send(window, &[slip_ev]);
+                if let Some(overlay) = ctx.overlay {
+                    overlay.show_at(slipped.0, slipped.1);
+                }
+                cur_pt = slipped;
             }
-            cur_pt = slipped;
             std::thread::sleep(Duration::from_millis(press.hold_ms.saturating_sub(first_half).max(10)));
         } else {
             std::thread::sleep(Duration::from_millis(press.hold_ms));
         }
-        send(window, &[pointer(up, 0, 0, 0)])?;
+        // Always release the button unconditionally (via raw SendInput if focus changed on press).
+        if send(window, &[pointer(up, 0, 0, 0)]).is_ok() {
+            release_guard.disarm();
+        } else {
+            drop(release_guard);
+            // If focus changed on final press, click succeeded; only fail if more presses remain.
+            if press.after_ms > 0 {
+                bail!("the selected window lost focus between multi-clicks; observe it again");
+            }
+            break;
+        }
         if press.after_ms > 0 {
             std::thread::sleep(Duration::from_millis(press.after_ms));
         }
@@ -1022,7 +1257,10 @@ pub(super) fn drag(
             48.0, 22.0, 115.0, None,
         )));
     }
-    send(window, &[pointer(MOUSEEVENTF_LEFTDOWN, 0, 0, 0)])?;
+    verify_user_did_not_move_cursor(from)?;
+    let start_move = at(window, from)?;
+    send(window, &[start_move, pointer(MOUSEEVENTF_LEFTDOWN, 0, 0, 0)])?;
+    let mut release_guard = ButtonReleaseGuard::arm(MOUSEEVENTF_LEFTUP);
     if ctx.humanize {
         std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
             78.0, 40.0, 150.0, None,
@@ -1043,7 +1281,11 @@ pub(super) fn drag(
     } else {
         std::thread::sleep(Duration::from_millis(10));
     }
-    send(window, &[pointer(MOUSEEVENTF_LEFTUP, 0, 0, 0)])?;
+    if send(window, &[pointer(MOUSEEVENTF_LEFTUP, 0, 0, 0)]).is_ok() {
+        release_guard.disarm();
+    } else {
+        drop(release_guard);
+    }
     Ok(PointerOutcome {
         hwnd: window.hwnd,
         end_pt,
@@ -1075,14 +1317,17 @@ pub(super) fn scroll(
     let t0 = Instant::now();
     let mut scheduled_ms = 0u64;
     for chunk in chunks {
-        let mut events = Vec::with_capacity(2);
+        verify_user_did_not_move_cursor(end_pt)?;
+        let move_ev = at(window, end_pt)?;
+        let mut events = Vec::with_capacity(3);
+        events.push(move_ev);
         if chunk.delta_y != 0 {
             events.push(pointer(MOUSEEVENTF_WHEEL, (-chunk.delta_y * 120) as u32, 0, 0));
         }
         if chunk.delta_x != 0 {
             events.push(pointer(MOUSEEVENTF_HWHEEL, (chunk.delta_x * 120) as u32, 0, 0));
         }
-        if !events.is_empty() {
+        if events.len() > 1 {
             send(window, &events)?;
         }
         if chunk.delay_ms > 0 {
@@ -1154,31 +1399,44 @@ pub(super) fn press_key(window: &Window, chord: &str, restore_focus: bool) -> Re
 
     // Phase modifier keys down before main keys so Chromium/Electron/WinUI
     // reliably observe GetKeyState(modifier) < 0 when handling the shortcut.
+    // KeyReleaseGuard guarantees held keys/modifiers are ALWAYS released even if
+    // the shortcut switches focus or closes the window (e.g. Alt+F4, Ctrl+O, Ctrl+W).
     let modifiers: Vec<VIRTUAL_KEY> = keys.iter().copied().filter(|k| is_modifier_vk(*k)).collect();
     let primaries: Vec<VIRTUAL_KEY> = keys
         .iter()
         .copied()
         .filter(|k| !is_modifier_vk(*k))
         .collect();
+    let mut key_guard = KeyReleaseGuard::new();
     if !modifiers.is_empty() && !primaries.is_empty() {
         let mod_down: Vec<_> = modifiers.iter().map(|k| key_event(*k, false)).collect();
         send(window, &mod_down)?;
+        key_guard.push_all(&modifiers);
         std::thread::sleep(Duration::from_millis(12));
         let pri_down: Vec<_> = primaries.iter().map(|k| key_event(*k, false)).collect();
         send(window, &pri_down)?;
+        key_guard.push_all(&primaries);
         std::thread::sleep(Duration::from_millis(16));
         let pri_up: Vec<_> = primaries.iter().rev().map(|k| key_event(*k, true)).collect();
-        send(window, &pri_up)?;
-        std::thread::sleep(Duration::from_millis(12));
-        let mod_up: Vec<_> = modifiers.iter().rev().map(|k| key_event(*k, true)).collect();
-        send(window, &mod_up)?;
+        if send(window, &pri_up).is_ok() {
+            key_guard.remove_all(&primaries);
+            std::thread::sleep(Duration::from_millis(12));
+            let mod_up: Vec<_> = modifiers.iter().rev().map(|k| key_event(*k, true)).collect();
+            if send(window, &mod_up).is_ok() {
+                key_guard.remove_all(&modifiers);
+            }
+        }
     } else {
         let down: Vec<_> = keys.iter().map(|k| key_event(*k, false)).collect();
-        let up: Vec<_> = keys.iter().rev().map(|k| key_event(*k, true)).collect();
         send(window, &down)?;
+        key_guard.push_all(&keys);
         std::thread::sleep(Duration::from_millis(12));
-        send(window, &up)?;
+        let up: Vec<_> = keys.iter().rev().map(|k| key_event(*k, true)).collect();
+        if send(window, &up).is_ok() {
+            key_guard.remove_all(&keys);
+        }
     }
+    drop(key_guard);
     Ok(())
 }
 
@@ -1191,8 +1449,12 @@ fn key_event(key: VIRTUAL_KEY, up: bool) -> INPUT {
     keyboard(key, 0, if up { flags | KEYEVENTF_KEYUP } else { flags })
 }
 
-fn virtual_key(name: &str) -> Option<(VIRTUAL_KEY, bool)> {
-    let name = name.to_ascii_lowercase();
+fn virtual_key(raw_name: &str) -> Option<(VIRTUAL_KEY, bool)> {
+    let trimmed = raw_name.trim();
+    if trimmed == "+" {
+        return Some((VK_OEM_PLUS, true));
+    }
+    let name = trimmed.to_ascii_lowercase();
     let key = match name.as_str() {
         "ctrl" | "control" | "control_l" => VK_CONTROL,
         "control_r" => VK_RCONTROL,
@@ -1223,7 +1485,7 @@ fn virtual_key(name: &str) -> Option<(VIRTUAL_KEY, bool)> {
         "print" | "printscreen" => VK_SNAPSHOT,
         "period" => VK_OEM_PERIOD,
         "comma" => VK_OEM_COMMA,
-        "plus" => return Some((VK_OEM_PLUS, true)),
+        "plus" => VK_OEM_PLUS,
         "greater" => return Some((VK_OEM_PERIOD, true)),
         "minus" => VK_OEM_MINUS,
         other => {
@@ -1241,7 +1503,8 @@ fn virtual_key(name: &str) -> Option<(VIRTUAL_KEY, bool)> {
             {
                 VIRTUAL_KEY(VK_NUMPAD0.0 + n)
             } else {
-                let mut chars = other.chars();
+                // Preserve original case from `trimmed` so "A" preserves shift=true.
+                let mut chars = trimmed.chars();
                 let code = chars.next()?;
                 if !code.is_ascii() || chars.next().is_some() {
                     return None;
@@ -1262,13 +1525,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chord_has_modifier_detects_ctrl_alt_win_chords() {
+    fn chord_has_modifier_detects_ctrl_alt_win_and_shift_chords() {
         assert!(chord_has_modifier("Control+f"));
         assert!(chord_has_modifier("ctrl+shift+i"));
         assert!(chord_has_modifier("Alt+Left"));
         assert!(chord_has_modifier("Win+d"));
+        assert!(chord_has_modifier("Shift+Tab"));
+        assert!(chord_has_modifier("Shift+Enter"));
         assert!(!chord_has_modifier("Enter"));
-        assert!(!chord_has_modifier("Shift+Tab"));
         assert!(!chord_has_modifier("F5"));
     }
 }

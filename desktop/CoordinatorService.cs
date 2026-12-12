@@ -271,6 +271,7 @@ internal static class CoordinatorService
                 start.EnvironmentVariables["HTTP_PROXY"] = proxyUrl;
                 start.EnvironmentVariables["HTTPS_PROXY"] = proxyUrl;
                 start.EnvironmentVariables["NO_PROXY"] = "127.0.0.1,localhost,::1";
+                start.EnvironmentVariables["SUBWAKE_LAUNCHER_SYSTEM_PROXY"] = "1";
             }
         }
         catch

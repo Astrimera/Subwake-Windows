@@ -12,6 +12,7 @@ mod responses_ws;
 pub mod secret;
 pub mod services;
 pub mod stream;
+pub(crate) mod system_proxy;
 #[cfg(test)]
 mod transport_tests;
 
@@ -37,20 +38,39 @@ pub(super) const MODEL_FIRST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(60
 pub(super) const MODEL_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
 #[cfg(not(test))]
 pub(super) const MODEL_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
-const MODEL_MAX_ATTEMPTS: u32 = 5;
+#[cfg(test)]
+pub(super) const MODEL_MAX_ATTEMPTS: u32 = 5;
+#[cfg(not(test))]
+pub(super) const MODEL_MAX_ATTEMPTS: u32 = 8;
 const EMPTY_REPLY_MESSAGE: &str = "model returned no text or tool calls";
-const EMPTY_REPLY_MAX_RETRIES: u32 = 2;
+const EMPTY_REPLY_MAX_RETRIES: u32 = 3;
+const TRANSIENT_403_MAX_RETRIES: u32 = 2;
+const BACKOFF_CAP_MS: u64 = 15_000;
+const MAX_INLINE_RETRY_AFTER_MS: i64 = 45_000;
+const PROD_BACKOFF_BASE_MS: u64 = 750;
+#[cfg(test)]
+const ACTIVE_BACKOFF_BASE_MS: u64 = 40;
+#[cfg(not(test))]
+const ACTIVE_BACKOFF_BASE_MS: u64 = PROD_BACKOFF_BASE_MS;
 
 pub(super) fn is_empty_reply_error(error: &Fault) -> bool {
     error.code == "provider_error" && error.message == EMPTY_REPLY_MESSAGE
 }
 
-fn retry_backoff(attempt: u32, retry_after_ms: Option<i64>) -> Duration {
-    let base_ms: u64 = if let Some(ms) = retry_after_ms.filter(|&m| m > 0) {
-        (ms as u64).min(15_000)
+pub(super) fn retry_backoff_base_ms(
+    attempt: u32,
+    retry_after_ms: Option<i64>,
+    base_step_ms: u64,
+) -> u64 {
+    if let Some(ms) = retry_after_ms.filter(|&m| m > 0) {
+        (ms as u64).min(MAX_INLINE_RETRY_AFTER_MS as u64)
     } else {
-        (450u64.saturating_mul(1u64 << attempt.saturating_sub(1).min(5))).min(15_000)
-    };
+        (base_step_ms.saturating_mul(1u64 << attempt.saturating_sub(1).min(5))).min(BACKOFF_CAP_MS)
+    }
+}
+
+fn retry_backoff(attempt: u32, retry_after_ms: Option<i64>) -> Duration {
+    let base_ms = retry_backoff_base_ms(attempt, retry_after_ms, ACTIVE_BACKOFF_BASE_MS);
     // Deterministic-free ±10% jitter using nanosecond clock entropy to prevent thundering herds.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -149,25 +169,191 @@ fn emit_stream_retry_reset(store: Option<&Store>, prompt: &Prompt<'_>) {
     }
 }
 
+fn emit_stream_retrying(
+    store: Option<&Store>,
+    prompt: &Prompt<'_>,
+    attempt: u32,
+    max_attempts: u32,
+    wait: Duration,
+    reason: &str,
+    transport: &str,
+) {
+    if let Some(store) = store
+        && (prompt.cache_key.is_some() || prompt.turn_id.is_some())
+    {
+        store.emit_ephemeral_ids(
+            prompt.cache_key,
+            prompt.turn_id,
+            "model.retrying",
+            json!({
+                "attempt": attempt,
+                "max_attempts": max_attempts,
+                "wait_ms": wait.as_millis() as u64,
+                "reason": reason,
+                "transport": transport,
+            }),
+        );
+    }
+}
+
+/// Extract a concise, scrubbed transport cause string from a `reqwest::Error`
+/// so logs and error messages identify DNS/TLS/proxy/TCP-reset root causes instead
+/// of swallowing them behind a generic message.
+pub(super) fn describe_transport_cause(error: &reqwest::Error) -> String {
+    use std::error::Error as StdError;
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&(dyn StdError + 'static)> = error.source();
+    while let Some(src) = current {
+        let raw = src.to_string();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|p| p == trimmed) {
+            parts.push(trimmed.to_owned());
+        }
+        if parts.len() >= 3 {
+            break;
+        }
+        current = src.source();
+    }
+    let summary = if let Some(deepest) = parts.last() {
+        deepest.clone()
+    } else if error.is_connect() {
+        "connection error".to_owned()
+    } else if error.is_timeout() {
+        "timed out".to_owned()
+    } else if error.is_body() {
+        "body stream interrupted".to_owned()
+    } else if error.is_request() {
+        "request send error".to_owned()
+    } else {
+        String::new()
+    };
+    let clean = crate::store::secret_history::scrub_inline_secrets(&summary).unwrap_or(summary);
+    clean
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(160)
+        .collect()
+}
+
+fn describe_reqwest_send_error(error: &reqwest::Error) -> Fault {
+    let cause = describe_transport_cause(error);
+    if error.is_timeout() {
+        let msg = if cause.is_empty() {
+            "model request timed out waiting for HTTP response headers".to_owned()
+        } else {
+            format!("model request timed out waiting for HTTP response headers ({cause})")
+        };
+        return Fault::upstream_transport(msg);
+    }
+    let kind = if error.is_connect() {
+        "connect"
+    } else if error.is_request() {
+        "request"
+    } else if error.is_body() {
+        "body"
+    } else {
+        "transport"
+    };
+    let msg = if cause.is_empty() {
+        format!("model request failed before receiving HTTP response headers ({kind} error)")
+    } else {
+        format!("model request failed before receiving HTTP response headers ({kind}: {cause})")
+    };
+    Fault::upstream_transport(msg)
+}
+
+static STARTUP_PROXY_FP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static LIVE_MODEL_CLIENT: std::sync::OnceLock<std::sync::Mutex<Option<(String, reqwest::Client)>>> =
+    std::sync::OnceLock::new();
+
 pub fn client() -> anyhow::Result<reqwest::Client> {
-    Ok(build_model_client(reqwest::Client::builder())?)
+    let fp = system_proxy::current_fingerprint();
+    let _ = STARTUP_PROXY_FP.set(fp);
+    Ok(build_model_client(system_proxy::apply_dynamic_proxy(
+        reqwest::Client::builder(),
+    ))?)
 }
 
 fn build_model_client(builder: reqwest::ClientBuilder) -> reqwest::Result<reqwest::Client> {
-    builder.connect_timeout(Duration::from_secs(12))
+    builder
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(45))
+        .http2_keep_alive_interval(Duration::from_secs(20))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true)
         .redirect(reqwest::redirect::Policy::none())
         .build()
 }
 
-fn model_endpoint_client<'a>(default: &'a reqwest::Client, endpoint: &reqwest::Url) -> Result<&'a reqwest::Client> {
+/// Build a fresh unpooled HTTP client on retry so poisoned HTTP/2 streams, half-closed
+/// proxy sockets, or changed Windows system proxy settings never strand subsequent attempts.
+pub(super) fn build_fresh_retry_client(
+    endpoint: &reqwest::Url,
+    force_http1: bool,
+) -> Option<reqwest::Client> {
     use crate::extensions::http_endpoint;
-    if !http_endpoint::loopback_http(endpoint) {
-        return Ok(default);
+    let mut builder = if http_endpoint::loopback_http(endpoint) {
+        http_endpoint::direct_builder()
+    } else {
+        system_proxy::invalidate_cache();
+        system_proxy::apply_dynamic_proxy(reqwest::Client::builder())
+    };
+    builder = builder
+        .connect_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(20))
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none());
+    if force_http1 {
+        builder = builder.http1_only();
     }
-    static DIRECT: std::sync::OnceLock<reqwest::Result<reqwest::Client>> = std::sync::OnceLock::new();
-    DIRECT.get_or_init(|| build_model_client(http_endpoint::direct_builder()))
-        .as_ref()
-        .map_err(Fault::internal)
+    builder.build().ok()
+}
+
+/// Return a pooled client appropriate for `endpoint`, automatically swapping in a fresh
+/// pooled client (and clearing stale WebSocket pools) whenever the live OS/env proxy
+/// fingerprint changes after startup.
+pub(crate) fn effective_client(
+    default: &reqwest::Client,
+    endpoint: &reqwest::Url,
+) -> Result<reqwest::Client> {
+    use crate::extensions::http_endpoint;
+    if http_endpoint::loopback_http(endpoint) {
+        static DIRECT: std::sync::OnceLock<reqwest::Result<reqwest::Client>> =
+            std::sync::OnceLock::new();
+        return DIRECT
+            .get_or_init(|| build_model_client(http_endpoint::direct_builder()))
+            .as_ref()
+            .cloned()
+            .map_err(Fault::internal);
+    }
+    let live_fp = system_proxy::current_fingerprint();
+    let startup_fp = STARTUP_PROXY_FP.get_or_init(|| live_fp.clone());
+    let slot = LIVE_MODEL_CLIENT.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_fp, cached_client)) = guard.as_ref() {
+        if *cached_fp == live_fp {
+            return Ok(cached_client.clone());
+        }
+    } else if *startup_fp == live_fp {
+        return Ok(default.clone());
+    }
+    // Proxy state changed (e.g. proxy toggled ON/OFF or port switched after launch):
+    // drop stale WS pools/cooldowns and replace the pooled HTTP client cleanly.
+    responses_ws::reset_all_for_proxy_change();
+    tracing::info!(
+        proxy_fingerprint = %live_fp,
+        "Detected live system proxy change; refreshing pooled HTTP/WS clients"
+    );
+    let fresh = build_model_client(system_proxy::apply_dynamic_proxy(
+        reqwest::Client::builder(),
+    ))
+    .map_err(Fault::internal)?;
+    *guard = Some((live_fp, fresh.clone()));
+    Ok(fresh)
 }
 
 pub async fn generate<F, Fut>(
@@ -247,8 +433,8 @@ where
         files: &empty_files,
         tools: &[],
     };
-    let client = model_endpoint_client(client, &selected.model.spec.endpoint()?)?;
-    execute_stream_request(client, store, selected, &prompt, request, text, reasoning).await
+    let client = effective_client(client, &selected.model.spec.endpoint()?)?;
+    execute_stream_request(&client, store, selected, &prompt, request, text, reasoning, || {}).await
 }
 
 pub async fn generate_stream<F, Fut, R, RFut>(
@@ -265,6 +451,26 @@ where
     R: FnMut(String) -> RFut + Send,
     RFut: Future<Output = Result<()>> + Send,
 {
+    generate_stream_with_reset(client, store, selected, prompt, text, reasoning, || {}).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_stream_with_reset<F, Fut, R, RFut, OnReset>(
+    client: &reqwest::Client,
+    store: Option<&Store>,
+    selected: &RegistryReply,
+    prompt: Prompt<'_>,
+    text: F,
+    reasoning: R,
+    on_reset: OnReset,
+) -> Result<Reply>
+where
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+    R: FnMut(String) -> RFut + Send,
+    RFut: Future<Output = Result<()>> + Send,
+    OnReset: FnMut() + Send,
+{
     let binding = model_binding(selected)?;
     let request = requests::request(
         selected,
@@ -277,11 +483,126 @@ where
         prompt.files,
         prompt.tools,
     );
-    let client = model_endpoint_client(client, &selected.model.spec.endpoint()?)?;
-    execute_stream_request(client, store, selected, &prompt, request, text, reasoning).await
+    let client = effective_client(client, &selected.model.spec.endpoint()?)?;
+    execute_stream_request(
+        &client,
+        store,
+        selected,
+        &prompt,
+        request,
+        text,
+        reasoning,
+        on_reset,
+    )
+    .await
 }
 
-async fn execute_stream_request<F, Fut, R, RFut>(
+async fn read_error_body_snippet(response: reqwest::Response) -> Option<String> {
+    let mut stream = response.bytes_stream();
+    let mut buf = Vec::new();
+    const CAP: usize = 8 * 1024;
+    while let Some(Ok(chunk)) = stream.next().await {
+        let take = (CAP.saturating_sub(buf.len())).min(chunk.len());
+        if take > 0 {
+            buf.extend_from_slice(&chunk[..take]);
+        }
+        if buf.len() >= CAP {
+            break;
+        }
+    }
+    if buf.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn extract_error_detail_and_code(body: &str) -> (Option<String>, Option<String>) {
+    if let Ok(v) = serde_json::from_str::<Value>(body) {
+        let msg = v
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .or_else(|| v.get("detail").and_then(Value::as_str))
+            .or_else(|| v.pointer("/detail/message").and_then(Value::as_str))
+            .or_else(|| v.get("message").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let code = v
+            .pointer("/error/code")
+            .and_then(Value::as_str)
+            .or_else(|| v.pointer("/error/type").and_then(Value::as_str))
+            .or_else(|| v.get("code").and_then(Value::as_str))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        return (msg, code);
+    }
+    (None, None)
+}
+
+fn is_transient_403(
+    is_chatgpt: bool,
+    headers: &reqwest::header::HeaderMap,
+    body_text: Option<&str>,
+    parsed_code: Option<&str>,
+) -> bool {
+    if let Some(code) = parsed_code
+        && matches!(
+            code,
+            "account_deactivated"
+                | "unsupported_country_region_territory"
+                | "insufficient_permissions"
+                | "permission_denied"
+                | "permission_error"
+                | "invalid_api_key"
+                | "authentication_error"
+                | "organization_suspended"
+                | "cyber_policy"
+                | "bio_policy"
+                | "billing_hard_limit_reached"
+                | "insufficient_quota"
+        )
+    {
+        return false;
+    }
+    let body_lower = body_text.unwrap_or("").to_ascii_lowercase();
+    if [
+        "account_deactivated",
+        "unsupported_country",
+        "insufficient_permissions",
+        "not supported when using codex",
+        "cybersecurity risk",
+        "biological risk",
+        "invalid_api_key",
+        "organization_suspended",
+    ]
+    .iter()
+    .any(|needle| body_lower.contains(needle))
+    {
+        return false;
+    }
+    if headers.contains_key("cf-mitigated") {
+        return true;
+    }
+    let is_cloudflare = headers
+        .get(reqwest::header::SERVER)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("cloudflare"));
+    let looks_html_or_empty = body_lower.trim().is_empty()
+        || body_lower.contains("<html")
+        || body_lower.contains("<!doctype html")
+        || body_lower.contains("just a moment")
+        || body_lower.contains("attention required")
+        || body_lower.contains("cloudflare");
+    if is_cloudflare && looks_html_or_empty {
+        return true;
+    }
+    // ChatGPT/Codex edge occasionally returns bare 403 with stale __cflb/__oailb cookies or
+    // mid-rotation edge state right after a stream disconnect; allow bounded fresh retry.
+    is_chatgpt && looks_html_or_empty
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_stream_request<F, Fut, R, RFut, OnReset>(
     client: &reqwest::Client,
     store: Option<&Store>,
     selected: &RegistryReply,
@@ -289,12 +610,14 @@ async fn execute_stream_request<F, Fut, R, RFut>(
     request: Value,
     text: F,
     reasoning: R,
+    mut on_reset: OnReset,
 ) -> Result<Reply>
 where
     F: FnMut(String) -> Fut + Send,
     Fut: Future<Output = Result<()>> + Send,
     R: FnMut(String) -> RFut + Send,
     RFut: Future<Output = Result<()>> + Send,
+    OnReset: FnMut() + Send,
 {
     let text_callback = Arc::new(tokio::sync::Mutex::new(text));
     let reasoning_callback = Arc::new(tokio::sync::Mutex::new(reasoning));
@@ -310,9 +633,27 @@ where
     }
     {
         let mut active_chatgpt = selected.chatgpt.clone();
+        let mut tried_chatgpt_accounts: HashSet<String> = HashSet::new();
         let mut need_ui_reset = false;
         let mut upgraded_from_free = false;
         let mut empty_reply_retries: u32 = 0;
+        let mut transient_403_retries: u32 = 0;
+        let mut use_fresh_client = false;
+        let mut pre_header_failures: u32 = 0;
+        let mut retry_num: u32 = 0;
+        let mut max_retries = MODEL_MAX_ATTEMPTS.saturating_sub(1);
+        let clear_affinity = |access: Option<&chatgpt::ChatgptAccess>| {
+            if is_chatgpt
+                && let Some(acc) = access
+            {
+                chatgpt_affinity::clear_turn_affinity(
+                    &endpoint,
+                    acc,
+                    prompt.cache_key,
+                    prompt.turn_id,
+                );
+            }
+        };
         if responses_ws::should_use(selected, &endpoint) {
             let ws_access = if is_chatgpt {
                 active_chatgpt.as_ref()
@@ -365,20 +706,136 @@ where
                     Ok(responses_ws::WsAttempt::Completed(reply)) => {
                         return Ok(reply);
                     }
-                    Ok(responses_ws::WsAttempt::FallbackToHttp(reason)) => {
+                    Ok(responses_ws::WsAttempt::FallbackToHttp {
+                        reason,
+                        transient_failure,
+                    }) => {
                         if reason == EMPTY_REPLY_MESSAGE {
                             empty_reply_retries += 1;
+                            clear_affinity(active_chatgpt.as_ref());
+                            retry_num += 1;
+                            max_retries = MODEL_MAX_ATTEMPTS;
+                            let wait = retry_backoff(1, None);
+                            emit_stream_retrying(
+                                store,
+                                prompt,
+                                retry_num,
+                                max_retries,
+                                wait,
+                                &reason,
+                                "http_sse",
+                            );
                             tracing::warn!(
                                 endpoint = %endpoint,
                                 empty_reply_retries,
+                                wait_ms = wait.as_millis() as u64,
                                 "Responses WebSocket returned empty reply; retrying over HTTP SSE"
                             );
+                            tokio::time::sleep(wait).await;
+                        } else if transient_failure
+                            && !reason.starts_with("WebSocket upgrade rejected")
+                        {
+                            clear_affinity(active_chatgpt.as_ref());
+                            use_fresh_client = true;
+                            retry_num += 1;
+                            max_retries = MODEL_MAX_ATTEMPTS;
+                            let wait = retry_backoff(1, None);
+                            emit_stream_retrying(
+                                store,
+                                prompt,
+                                retry_num,
+                                max_retries,
+                                wait,
+                                &reason,
+                                "http_sse",
+                            );
+                            tracing::warn!(
+                                endpoint = %endpoint,
+                                reason = %reason,
+                                wait_ms = wait.as_millis() as u64,
+                                "Responses WebSocket dropped; retrying over HTTP SSE"
+                            );
+                            tokio::time::sleep(wait).await;
                         } else {
-                            tracing::debug!(endpoint = %endpoint, reason = %reason, "Falling back from Responses WebSocket to HTTP SSE");
+                            tracing::debug!(
+                                endpoint = %endpoint,
+                                reason = %reason,
+                                "Falling back from Responses WebSocket to HTTP SSE"
+                            );
                         }
                     }
                     Err(error) if error.is_transient_transport() => {
-                        tracing::warn!(reason = %error, "Responses WebSocket interrupted; retrying over HTTP SSE");
+                        clear_affinity(active_chatgpt.as_ref());
+                        use_fresh_client = true;
+                        retry_num += 1;
+                        max_retries = MODEL_MAX_ATTEMPTS;
+                        let wait = retry_backoff(1, error.retry_after_ms());
+                        emit_stream_retrying(
+                            store,
+                            prompt,
+                            retry_num,
+                            max_retries,
+                            wait,
+                            &error.message,
+                            "http_sse",
+                        );
+                        tracing::warn!(
+                            reason = %error,
+                            wait_ms = wait.as_millis() as u64,
+                            "Responses WebSocket interrupted; retrying over HTTP SSE"
+                        );
+                        tokio::time::sleep(wait).await;
+                    }
+                    Err(error) if error.is_rate_limited() => {
+                        let mut switched_account = false;
+                        if is_chatgpt
+                            && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
+                        {
+                            tried_chatgpt_accounts.insert(access.row_id.clone());
+                            if let Ok(Some(switched)) = store
+                                .try_failover_chatgpt_account_excluding(
+                                    &access.row_id,
+                                    &tried_chatgpt_accounts,
+                                )
+                                .await
+                                && let Ok(next_access) =
+                                    store.chatgpt_access_token(client, None).await
+                            {
+                                tracing::warn!(
+                                    from = %access.row_id,
+                                    to = %switched.id,
+                                    "ChatGPT account rate-limited over WebSocket; switched to backup account"
+                                );
+                                active_chatgpt = Some(next_access);
+                                switched_account = true;
+                            }
+                        }
+                        if !switched_account {
+                            if error
+                                .retry_after_ms()
+                                .is_some_and(|ms| ms > MAX_INLINE_RETRY_AFTER_MS)
+                            {
+                                return Err(error);
+                            }
+                            retry_num += 1;
+                            max_retries = MODEL_MAX_ATTEMPTS;
+                            let wait = retry_backoff(1, error.retry_after_ms());
+                            emit_stream_retrying(
+                                store,
+                                prompt,
+                                retry_num,
+                                max_retries,
+                                wait,
+                                &error.message,
+                                "http_sse",
+                            );
+                            tracing::warn!(
+                                reason = %error,
+                                wait_ms = wait.as_millis() as u64,
+                                "Responses WebSocket rate-limited; backing off and retrying over HTTP SSE"
+                            );
+                            tokio::time::sleep(wait).await;
+                        }
                     }
                     Err(error)
                         if is_chatgpt
@@ -407,15 +864,22 @@ where
             }
         }
         let mut refreshed_on_401 = false;
-        let mut failed_over_on_429 = false;
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
             if need_ui_reset {
+                on_reset();
                 emit_stream_retry_reset(store, prompt);
                 need_ui_reset = false;
             }
-            let mut call = client.post(endpoint.clone()).json(&request);
+            let force_http1 = pre_header_failures >= 2;
+            let fresh_client = if use_fresh_client || attempt >= 2 {
+                build_fresh_retry_client(&endpoint, force_http1)
+            } else {
+                None
+            };
+            let active_client = fresh_client.as_ref().unwrap_or(client);
+            let mut call = active_client.post(endpoint.clone()).json(&request);
             if is_chatgpt {
                 let access = active_chatgpt.as_ref().ok_or_else(|| {
                     Fault::invalid(
@@ -435,9 +899,14 @@ where
             }
 
             let failure = match tokio::time::timeout(MODEL_FIRST_RESPONSE_TIMEOUT, call.send()).await {
-                Err(_) => Fault::upstream_transport(
-                    "model request timed out waiting for the first response",
-                ),
+                Err(_) => {
+                    use_fresh_client = true;
+                    pre_header_failures += 1;
+                    clear_affinity(active_chatgpt.as_ref());
+                    Fault::upstream_transport(
+                        "model request timed out waiting for the first response",
+                    )
+                }
                 Ok(Ok(response)) if response.status().is_success() => {
                     if is_chatgpt
                         && let Some(access) = active_chatgpt.as_ref()
@@ -506,8 +975,46 @@ where
                         Ok(reply) => {
                             return Ok(reply);
                         }
-                        Err(error) if error.is_transient_transport() => error,
+                        Err(error) if error.is_transient_transport() => {
+                            use_fresh_client = true;
+                            clear_affinity(active_chatgpt.as_ref());
+                            error
+                        }
+                        Err(error) if error.is_rate_limited() => {
+                            if is_chatgpt
+                                && let (Some(store), Some(access)) =
+                                    (store, active_chatgpt.as_ref())
+                            {
+                                tried_chatgpt_accounts.insert(access.row_id.clone());
+                                if let Ok(Some(switched)) = store
+                                    .try_failover_chatgpt_account_excluding(
+                                        &access.row_id,
+                                        &tried_chatgpt_accounts,
+                                    )
+                                    .await
+                                    && let Ok(next_access) =
+                                        store.chatgpt_access_token(active_client, None).await
+                                {
+                                    tracing::warn!(
+                                        from = %access.row_id,
+                                        to = %switched.id,
+                                        "ChatGPT account rate-limited in stream; switched to backup account"
+                                    );
+                                    active_chatgpt = Some(next_access);
+                                    attempt = attempt.saturating_sub(1);
+                                    continue;
+                                }
+                            }
+                            if error
+                                .retry_after_ms()
+                                .is_some_and(|ms| ms > MAX_INLINE_RETRY_AFTER_MS)
+                            {
+                                return Err(error);
+                            }
+                            error
+                        }
                         Err(error) if is_empty_reply_error(&error) => {
+                            clear_affinity(active_chatgpt.as_ref());
                             if empty_reply_retries >= EMPTY_REPLY_MAX_RETRIES {
                                 return Err(error);
                             }
@@ -524,7 +1031,7 @@ where
                                     .try_failover_to_paid_chatgpt_account(&access.row_id)
                                     .await
                                 && let Ok(next_access) =
-                                    store.chatgpt_access_token(client, None).await
+                                    store.chatgpt_access_token(active_client, None).await
                             {
                                 upgraded_from_free = true;
                                 tracing::warn!(
@@ -543,6 +1050,7 @@ where
                 }
                 Ok(Ok(response)) => {
                     let status = response.status();
+                    let headers = response.headers().clone();
                     if is_chatgpt
                         && status == StatusCode::UNAUTHORIZED
                         && !refreshed_on_401
@@ -550,33 +1058,46 @@ where
                         && let Some(store) = store
                     {
                         refreshed_on_401 = true;
-                        active_chatgpt = Some(
-                            store
-                                .chatgpt_access_token(client, active_chatgpt.as_ref())
-                                .await?,
-                        );
-                        continue;
-                    }
-                    if status == StatusCode::TOO_MANY_REQUESTS {
-                        let retry_after_ms = parse_retry_after_ms(response.headers());
+                        clear_affinity(active_chatgpt.as_ref());
+                        match store
+                            .chatgpt_access_token(active_client, active_chatgpt.as_ref())
+                            .await
+                        {
+                            Ok(next) => {
+                                active_chatgpt = Some(next);
+                                attempt = attempt.saturating_sub(1);
+                                continue;
+                            }
+                            Err(err) if err.is_transient_transport() => {
+                                refreshed_on_401 = false;
+                                use_fresh_client = true;
+                                err
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    } else if status == StatusCode::TOO_MANY_REQUESTS {
+                        let retry_after_ms = parse_retry_after_ms(&headers);
                         if is_chatgpt
                             && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
                         {
                             store
-                                .record_chatgpt_header_quota(&access.row_id, response.headers())
+                                .record_chatgpt_header_quota(&access.row_id, &headers)
                                 .await;
-                            if !failed_over_on_429
-                                && let Ok(Some(switched)) =
-                                    store.try_failover_chatgpt_account(&access.row_id).await
+                            tried_chatgpt_accounts.insert(access.row_id.clone());
+                            if let Ok(Some(switched)) = store
+                                .try_failover_chatgpt_account_excluding(
+                                    &access.row_id,
+                                    &tried_chatgpt_accounts,
+                                )
+                                .await
                             {
-                                failed_over_on_429 = true;
                                 tracing::warn!(
                                     from = %access.row_id,
                                     to = %switched.id,
                                     "ChatGPT account hit HTTP 429; automatically switched to backup account"
                                 );
                                 if let Ok(next_access) =
-                                    store.chatgpt_access_token(client, None).await
+                                    store.chatgpt_access_token(active_client, None).await
                                 {
                                     active_chatgpt = Some(next_access);
                                     attempt = attempt.saturating_sub(1);
@@ -584,41 +1105,41 @@ where
                                 }
                             }
                         }
-                        let body_retry = response
-                            .text()
+                        let body_retry = read_error_body_snippet(response)
                             .await
-                            .ok()
                             .and_then(|body| parse_retry_after_from_body(&body));
                         let effective_retry = retry_after_ms.or(body_retry);
                         let error = Fault::rate_limited(
                             "model service returned HTTP 429 (rate limited)",
                             effective_retry,
                         );
-                        // If upstream asked for a long cooldown (> 15s), surface rate limit immediately
+                        // If upstream asked for a long cooldown (> 45s), surface rate limit immediately
                         // so scheduled responsibilities can suspend cleanly until limitedUntil.
-                        if effective_retry.is_some_and(|ms| ms > 15_000) {
+                        if effective_retry.is_some_and(|ms| ms > MAX_INLINE_RETRY_AFTER_MS) {
                             return Err(error);
                         }
                         error
                     } else {
-                        let body_detail = if is_chatgpt && status == StatusCode::BAD_REQUEST {
-                            response.text().await.ok().and_then(|body| {
-                                serde_json::from_str::<Value>(&body)
-                                    .ok()
-                                    .and_then(|v| {
-                                        v["error"]["message"]
-                                            .as_str()
-                                            .or_else(|| v["detail"].as_str())
-                                            .map(str::to_owned)
-                                    })
-                                    .or_else(|| (!body.trim().is_empty()).then_some(body))
-                            })
+                        let body_text = read_error_body_snippet(response).await;
+                        let (parsed_detail, parsed_code) = body_text
+                            .as_deref()
+                            .map(extract_error_detail_and_code)
+                            .unwrap_or((None, None));
+                        let fallback_detail = if is_chatgpt && status == StatusCode::BAD_REQUEST {
+                            body_text
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
                         } else {
                             None
                         };
-                        let error = Fault::upstream(body_detail.unwrap_or_else(|| {
-                            format!("model service returned HTTP {}", status.as_u16())
-                        }));
+                        let error_msg = parsed_detail
+                            .or(fallback_detail)
+                            .unwrap_or_else(|| {
+                                format!("model service returned HTTP {}", status.as_u16())
+                            });
+                        let error = Fault::upstream(error_msg);
                         if is_chatgpt
                             && !upgraded_from_free
                             && is_chatgpt_model_unsupported_error(&error)
@@ -627,7 +1148,7 @@ where
                                 .try_failover_to_paid_chatgpt_account(&access.row_id)
                                 .await
                             && let Ok(next_access) =
-                                store.chatgpt_access_token(client, None).await
+                                store.chatgpt_access_token(active_client, None).await
                         {
                             upgraded_from_free = true;
                             tracing::warn!(
@@ -639,23 +1160,85 @@ where
                             attempt = attempt.saturating_sub(1);
                             continue;
                         }
-                        if !status.is_server_error() {
+                        let retryable_status = status.is_server_error()
+                            || status == StatusCode::REQUEST_TIMEOUT
+                            || status == StatusCode::TOO_EARLY;
+                        if retryable_status {
+                            clear_affinity(active_chatgpt.as_ref());
+                            use_fresh_client = true;
+                            let retry_after_ms = parse_retry_after_ms(&headers);
+                            Fault::upstream_transport_with_retry_after(
+                                error.message,
+                                retry_after_ms,
+                            )
+                        } else if status == StatusCode::FORBIDDEN
+                            && transient_403_retries < TRANSIENT_403_MAX_RETRIES
+                            && is_transient_403(
+                                is_chatgpt,
+                                &headers,
+                                body_text.as_deref(),
+                                parsed_code.as_deref(),
+                            )
+                        {
+                            transient_403_retries += 1;
+                            clear_affinity(active_chatgpt.as_ref());
+                            use_fresh_client = true;
+                            if is_chatgpt && let Some(store) = store {
+                                // First transient 403 picks up any concurrently refreshed token from DB;
+                                // second transient 403 forces a fresh token refresh once if not yet tried.
+                                let rejected = if transient_403_retries >= 2 && !refreshed_on_401 {
+                                    refreshed_on_401 = true;
+                                    active_chatgpt.as_ref()
+                                } else {
+                                    None
+                                };
+                                if let Ok(next) = store.chatgpt_access_token(active_client, rejected).await {
+                                    active_chatgpt = Some(next);
+                                }
+                            }
+                            Fault::upstream_transport(error.message)
+                        } else {
                             return Err(error);
                         }
-                        error
                     }
                 }
-                Ok(Err(error)) => Fault::upstream(if error.is_timeout() {
-                    "model request timed out waiting for HTTP response headers"
-                } else {
-                    "model request failed before receiving HTTP response headers"
-                }),
+                Ok(Err(error)) => {
+                    use_fresh_client = true;
+                    pre_header_failures += 1;
+                    clear_affinity(active_chatgpt.as_ref());
+                    describe_reqwest_send_error(&error)
+                }
             };
-            if attempt == MODEL_MAX_ATTEMPTS {
+            if attempt >= MODEL_MAX_ATTEMPTS {
                 return Err(failure);
             }
+            retry_num += 1;
             let wait = retry_backoff(attempt, failure.retry_after_ms());
-            tracing::warn!(attempt, wait_ms = wait.as_millis() as u64, reason = %failure, "retrying model request");
+            let transport_label = if pre_header_failures >= 2 {
+                "http1_fresh"
+            } else if use_fresh_client || attempt >= 1 {
+                "http_fresh"
+            } else {
+                "http"
+            };
+            emit_stream_retrying(
+                store,
+                prompt,
+                retry_num,
+                max_retries.max(retry_num),
+                wait,
+                &failure.message,
+                transport_label,
+            );
+            tracing::warn!(
+                attempt,
+                retry_num,
+                max_attempts = MODEL_MAX_ATTEMPTS,
+                wait_ms = wait.as_millis() as u64,
+                transport = transport_label,
+                reason = %failure,
+                "retrying model request"
+            );
             tokio::time::sleep(wait).await;
         }
     }

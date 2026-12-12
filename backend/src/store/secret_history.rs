@@ -56,6 +56,70 @@ fn redact_fields(value: &mut Value) -> bool {
     changed
 }
 
+fn base64_data_url_span(rest: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 16 || !bytes[..5].eq_ignore_ascii_case(b"data:") {
+        return None;
+    }
+    let header_limit = bytes.len().min(128);
+    let comma_idx = bytes[5..header_limit].iter().position(|&b| b == b',')? + 5;
+    let header = &rest[5..comma_idx];
+    if header.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'"' | b'\'' | b'<' | b'>')
+    }) {
+        return None;
+    }
+    let lower_header = header.to_ascii_lowercase();
+    if !lower_header.contains('/') || !lower_header.ends_with(";base64") {
+        return None;
+    }
+    let payload_start = comma_idx + 1;
+    let payload_len = bytes[payload_start..]
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+        .count();
+    (payload_len >= 16).then_some(payload_start + payload_len)
+}
+
+fn is_base64_data_url(text: &str) -> bool {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 16 || !bytes[..5].eq_ignore_ascii_case(b"data:") {
+        return false;
+    }
+    let header_limit = bytes.len().min(128);
+    let Some(comma_rel) = bytes[5..header_limit].iter().position(|&b| b == b',') else {
+        return false;
+    };
+    let comma_idx = comma_rel + 5;
+    let header = &trimmed[5..comma_idx];
+    if header.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || b.is_ascii_control()
+            || matches!(b, b'"' | b'\'' | b'<' | b'>')
+    }) {
+        return false;
+    }
+    let lower_header = header.to_ascii_lowercase();
+    if !lower_header.contains('/') || !lower_header.ends_with(";base64") {
+        return false;
+    }
+    let payload = &bytes[comma_idx + 1..];
+    let mut non_ws = 0usize;
+    for &b in payload {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_')) {
+            return false;
+        }
+        non_ws += 1;
+    }
+    non_ws >= 16
+}
+
 /// Scrub common high-entropy inline API tokens / bearer credentials from
 /// arbitrary strings (e.g., shell commands, tool outputs, MCP payloads) so
 /// secrets passed outside `agent_credentials` do not persist in plaintext.
@@ -77,13 +141,27 @@ pub(crate) fn scrub_inline_secrets(text: &str) -> Option<String> {
     if !PREFIXES.iter().any(|p| text.contains(p)) && !text.contains("Bearer ") {
         return None;
     }
+    // Never mutate pure base64 data URLs (e.g., `data:image/jpeg;base64,...`):
+    // high-entropy binary image payloads routinely contain random 4-char sequences
+    // like `AIza` or `AKIA`, and replacing them with `[REDACTED]` corrupts the image.
+    if is_base64_data_url(text) {
+        return None;
+    }
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     let mut changed = false;
     while i < bytes.len() {
         let rest = &text[i..];
-        if let Some(after_bearer) = rest.strip_prefix("Bearer ") {
+        if let Some(span) = base64_data_url_span(rest) {
+            out.push_str(&rest[..span]);
+            i += span;
+            continue;
+        }
+        let left_boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if left_boundary_ok
+            && let Some(after_bearer) = rest.strip_prefix("Bearer ")
+        {
             let tok_len = after_bearer
                 .bytes()
                 .take_while(|b| {
@@ -99,10 +177,12 @@ pub(crate) fn scrub_inline_secrets(text: &str) -> Option<String> {
             }
         }
         let mut matched_prefix = None;
-        for prefix in PREFIXES {
-            if rest.starts_with(prefix) {
-                matched_prefix = Some(*prefix);
-                break;
+        if left_boundary_ok {
+            for prefix in PREFIXES {
+                if rest.starts_with(prefix) {
+                    matched_prefix = Some(*prefix);
+                    break;
+                }
             }
         }
         if let Some(prefix) = matched_prefix {
@@ -124,6 +204,13 @@ pub(crate) fn scrub_inline_secrets(text: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+fn is_media_object(map: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        map.get("type").and_then(Value::as_str),
+        Some("input_image" | "image_url" | "image")
+    )
+}
+
 fn scrub_value_strings(value: &mut Value) -> bool {
     match value {
         Value::String(text) => {
@@ -142,8 +229,12 @@ fn scrub_value_strings(value: &mut Value) -> bool {
             changed
         }
         Value::Object(map) => {
+            let media_obj = is_media_object(map);
             let mut changed = false;
-            for (_, v) in map.iter_mut() {
+            for (k, v) in map.iter_mut() {
+                if media_obj && matches!(k.as_str(), "image_url" | "data") {
+                    continue;
+                }
                 changed |= scrub_value_strings(v);
             }
             changed
@@ -286,5 +377,60 @@ pub(crate) fn redact_item(item: &mut Item) -> bool {
         }
         Item::Tool { name, output, .. } => redact_output(name, output),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn never_corrupts_base64_image_data_urls_containing_random_secret_prefixes() {
+        let data_url = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/mX+pxXQtCJdsj99qjPPoKHtcVjr/AIzaQlxoVrfxxqTaTLuOP4X4/niux0Lw/AKIA1234567890ABCDEFGH==";
+        assert_eq!(scrub_inline_secrets(data_url), None);
+
+        let mut output = json!({
+            "ok": true,
+            "path": "C:\\temp\\photo.png",
+            "__codex_wire_item": {
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": [{
+                    "type": "input_image",
+                    "image_url": data_url,
+                    "detail": "high"
+                }]
+            }
+        });
+        assert!(!redact_output("view_image", &mut output));
+        assert_eq!(
+            output["__codex_wire_item"]["output"][0]["image_url"].as_str(),
+            Some(data_url)
+        );
+    }
+
+    #[test]
+    fn preserves_embedded_base64_data_urls_while_still_scrubbing_real_inline_secrets() {
+        let embedded = "preview=data:image/png;base64,iVBORw0KGgo/AIzaQlxoVrfxxqTaTLuOP4X4/niux0Lw== token=AIzaSyDummyGoogleApiKey123456789012345";
+        let scrubbed = scrub_inline_secrets(embedded).expect("real inline key should be scrubbed");
+        assert!(scrubbed.contains("data:image/png;base64,iVBORw0KGgo/AIzaQlxoVrfxxqTaTLuOP4X4/niux0Lw=="));
+        assert!(scrubbed.ends_with("token=[REDACTED]"));
+        assert!(!scrubbed.contains("DummyGoogleApiKey"));
+    }
+
+    #[test]
+    fn still_redacts_real_inline_secrets_and_hook_data_base64() {
+        let text = "curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc123' https://api.example.com?k=sk-proj-1234567890abcdefghij";
+        let scrubbed = scrub_inline_secrets(text).expect("inline secrets should be scrubbed");
+        assert!(scrubbed.contains("Bearer [REDACTED]"));
+        assert!(scrubbed.contains("?k=[REDACTED]"));
+
+        let mut hook_payload = json!({
+            "data_base64": "YWJjZGVm",
+            "other": "ok"
+        });
+        assert!(redact_hook_payload(&mut hook_payload));
+        assert_eq!(hook_payload["data_base64"], "[REDACTED]");
     }
 }

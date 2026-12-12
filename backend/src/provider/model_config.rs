@@ -43,6 +43,45 @@ pub struct ServiceTierOption {
     pub description: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContextSelection {
+    #[default]
+    Default,
+    Maximum,
+    Custom {
+        tokens: usize,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ContextPolicy {
+    pub default_tokens: usize,
+    pub max_tokens: usize,
+    pub effective_percent: usize,
+    #[serde(default)]
+    pub selection: ContextSelection,
+}
+
+impl ContextPolicy {
+    pub fn from_catalog(item: &serde_json::Value, default_tokens: usize) -> Self {
+        let max_tokens = item["max_context_window"]
+            .as_u64()
+            .filter(|&n| (default_tokens as u64..=10_000_000).contains(&n))
+            .map_or(default_tokens, |n| n as usize);
+        let effective_percent = item["effective_context_window_percent"]
+            .as_u64()
+            .filter(|&n| (1..=100).contains(&n))
+            .unwrap_or(95) as usize;
+        Self {
+            default_tokens,
+            max_tokens,
+            effective_percent,
+            selection: ContextSelection::Default,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
@@ -55,6 +94,8 @@ pub struct ModelSpec {
     pub auth: ModelAuth,
     #[serde(default = "default_context")]
     pub context_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_policy: Option<ContextPolicy>,
     #[serde(default)]
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -141,6 +182,8 @@ fn stream_default() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct ModelInput {
     pub spec: ModelSpec,
+    #[serde(default)]
+    pub context_selection: Option<ContextSelection>,
     pub api_key: Option<String>,
     #[serde(default)]
     pub clear_secret: bool,
@@ -169,6 +212,30 @@ pub struct Model {
 }
 
 impl ModelSpec {
+    /// Only catalog metadata already held by the backend can authorize a larger window.
+    pub(super) fn select_context(&mut self, choice: ContextSelection) -> Result<()> {
+        let policy = self.context_policy.as_mut().ok_or_else(|| {
+            Fault::invalid("refresh subscription models before selecting a window")
+        })?;
+        let tokens = match choice {
+            ContextSelection::Default => policy.default_tokens,
+            ContextSelection::Maximum => policy.max_tokens,
+            ContextSelection::Custom { tokens }
+                if (8_192.min(policy.default_tokens)..=policy.max_tokens).contains(&tokens) =>
+            {
+                tokens
+            }
+            _ => {
+                return Err(Fault::invalid(
+                    "context window outside the model's allowed range",
+                ));
+            }
+        };
+        self.context_tokens = tokens;
+        policy.selection = choice;
+        Ok(())
+    }
+
     pub fn endpoint(&self) -> Result<Url> {
         let mut url = Url::parse(&self.url).map_err(|_| Fault::invalid("invalid model API URL"))?;
         if !matches!(url.scheme(), "https" | "http")

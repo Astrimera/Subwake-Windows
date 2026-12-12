@@ -2,8 +2,9 @@ use super::{NewChat, Store, effects::assert_active, events::event, insert_chat, 
 use crate::agents::DelegationTarget;
 use crate::error::{Fault, Result};
 use crate::files::paths::{absolute_directory, approved_directory};
-use crate::types::{Chat, Project, Run, id, nonempty};
-use serde_json::json;
+use crate::types::{Chat, Input, Project, Run, id, nonempty};
+use serde::Deserialize;
+use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
 pub(super) async fn project_manager(
@@ -63,7 +64,137 @@ async fn registered(db: &mut SqliteConnection) -> Result<Vec<Project>> {
         .await?)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectChatMessage {
+    chat_id: String,
+    text: String,
+    #[serde(default)]
+    delivery: MessageDelivery,
+}
+
+#[derive(Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum MessageDelivery {
+    #[default]
+    Now,
+    NextTurn,
+}
+
+pub(super) async fn managed_chat(
+    db: &mut SqliteConnection,
+    manager: &str,
+    target: &str,
+) -> Result<Chat> {
+    sqlx::query_as(
+        "SELECT c.* FROM chats c JOIN projects p ON p.id=c.project_id
+                    WHERE p.manager_chat_id=? AND c.id=?",
+    )
+    .bind(manager)
+    .bind(target)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| Fault::missing("accessible project chat"))
+}
+
 impl Store {
+    pub(crate) async fn is_project_manager(&self, chat_id: &str) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chats c JOIN projects p ON p.id=c.project_id
+                                             WHERE c.id=? AND p.manager_chat_id=c.id)",
+        )
+        .bind(chat_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub(crate) async fn managed_chat(&self, manager: &str, target: &str) -> Result<Chat> {
+        managed_chat(&mut *self.pool.acquire().await?, manager, target).await
+    }
+
+    pub(crate) async fn message_project_chat(
+        &self,
+        actor: &Run,
+        call_id: &str,
+        message: ProjectChatMessage,
+    ) -> Result<Value> {
+        let mut tx = self.write().await?;
+        assert_active(&mut tx, actor).await?;
+        let target = managed_chat(&mut tx, &actor.chat_id, &message.chat_id).await?;
+        if target.id == actor.chat_id {
+            return Err(Fault::invalid(
+                "choose another conversation in this project",
+            ));
+        }
+        let key = format!("project-message:{call_id}");
+        let input = Input {
+            text: message.text,
+            files: Vec::new(),
+        };
+        input.validate()?;
+        // A retry can arrive after the steered turn has already finished.
+        let prior: Option<(String, bool, String)> = sqlx::query_as(
+            "SELECT r.id, r.request_key<>i.request_key, json_extract(i.item,'$.text')
+             FROM inputs i JOIN runs r ON r.id=i.run_id
+             WHERE r.chat_id=? AND i.request_key=?",
+        )
+        .bind(&target.id)
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (run_id, steered) = if let Some((id, steered, text)) = prior {
+            if text != input.text {
+                return Err(Fault::conflict(
+                    "this dispatch already represents different input",
+                ));
+            }
+            (id, steered)
+        } else {
+            if target.archived {
+                return Err(Fault::conflict("unarchive the chat before sending"));
+            }
+            let active: Option<Run> = if message.delivery == MessageDelivery::Now {
+                sqlx::query_as(
+                    "SELECT * FROM runs WHERE chat_id=? AND cancel_requested=0
+                                AND state NOT IN ('succeeded','failed','cancelled')
+                                ORDER BY awaiting_reports, (started_at IS NULL), seq LIMIT 1",
+                )
+                .bind(&target.id)
+                .fetch_optional(&mut *tx)
+                .await?
+            } else {
+                None
+            };
+            if let Some(run) = active {
+                super::steer(&mut tx, &run, &key, input, false).await?;
+                (run.id, true)
+            } else {
+                let run = super::insert_submission(
+                    &mut tx,
+                    &target,
+                    None,
+                    false,
+                    super::Submission {
+                        request_id: key,
+                        input,
+                        model_id: None,
+                        effort: None,
+                        max_steps: None,
+                        step_budget: None,
+                    },
+                )
+                .await?;
+                (run.id, false)
+            }
+        };
+        let run = super::runs::require_run(&mut tx, &run_id).await?;
+        self.commit(tx).await?;
+        Ok(
+            json!({"ok":true,"chat_id":target.id,"run_id":run.id,"run_state":run.state,
+                  "delivery":if steered { "steered" } else { "queued" }}),
+        )
+    }
+
     pub async fn create_project(&self, title: String, root: String) -> Result<Project> {
         self.save_project(root, Some(&title), None)
             .await

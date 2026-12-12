@@ -177,7 +177,7 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
             |delta| {
                 deltas.push(delta);
                 ready(Ok(()))
-            }, |_| ready(Ok(())),
+            }, |_| ready(Ok(())), || {},
         ),
     )
     .await;
@@ -358,6 +358,394 @@ async fn flushes_small_stream_deltas_on_time_and_before_tool_call_frames() -> an
     assert!(
         total.saturating_sub(third_at) >= Duration::from_millis(120),
         "trailing text should flush before tool-call/completion delay (third_at={third_at:?}, total={total:?})"
+    );
+    Ok(())
+}
+
+#[test]
+fn prod_retry_backoff_schedule_survives_multi_second_outages() {
+    // 7 retries with PROD_BACKOFF_BASE_MS=750ms -> 0.75 + 1.5 + 3 + 6 + 12 + 15 + 15 = 53.25s.
+    let delays: Vec<u64> = (1..=7)
+        .map(|attempt| super::retry_backoff_base_ms(attempt, None, super::PROD_BACKOFF_BASE_MS))
+        .collect();
+    assert_eq!(delays, vec![750, 1500, 3000, 6000, 12000, 15000, 15000]);
+    let total_ms: u64 = delays.iter().sum();
+    assert!(total_ms >= 50_000, "expected >= 50s total resilience window, got {total_ms}ms");
+
+    // Server-provided Retry-After up to 45s is respected verbatim (not clamped down to 15s).
+    assert_eq!(
+        super::retry_backoff_base_ms(1, Some(25_000), super::PROD_BACKOFF_BASE_MS),
+        25_000
+    );
+    assert_eq!(
+        super::retry_backoff_base_ms(1, Some(60_000), super::PROD_BACKOFF_BASE_MS),
+        super::MAX_INLINE_RETRY_AFTER_MS as u64
+    );
+}
+
+#[tokio::test]
+async fn retries_transient_http_408_cloudflare_403_and_rejects_permanent_403() -> anyhow::Result<()> {
+    use axum::http::StatusCode;
+
+    async fn run_case(
+        handler: impl Fn(usize) -> Response + Send + Sync + 'static,
+    ) -> anyhow::Result<(super::Result<Reply>, usize)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&attempts);
+        let handler = Arc::new(handler);
+        let router = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let n = seen.fetch_add(1, Ordering::Relaxed);
+                let handler = Arc::clone(&handler);
+                async move { handler(n) }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let selected = RegistryReply {
+            model: Model {
+                id: "retry-status-test".into(),
+                key_epoch: "retry-status-test".into(),
+                encrypted_key: false,
+                service_id: None,
+                spec: serde_json::from_value(json!({
+                    "name": "Status Test",
+                    "model": "test-model",
+                    "url": format!("http://{addr}/v1"),
+                    "wire": Wire::Responses,
+                    "stream": true,
+                }))?,
+            },
+            secret: None,
+            chatgpt: None,
+        };
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let result = super::execute_stream_request(
+            &client,
+            None,
+            &selected,
+            &Prompt {
+                effort: None,
+                service_tier: None,
+                cache_key: None,
+                turn_id: None,
+                instructions: "",
+                history: &[],
+                files: &HashMap::new(),
+                tools: &[],
+            },
+            json!({"stream": true}),
+            |_| ready(Ok(())),
+            |_| ready(Ok(())),
+            || {},
+        )
+        .await;
+        server.abort();
+        Ok((result, attempts.load(Ordering::Relaxed)))
+    }
+
+    let ok_sse = || {
+        (
+            [(CONTENT_TYPE, "text/event-stream")],
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered\"}]}]}}\n\n",
+        )
+            .into_response()
+    };
+
+    // 1. HTTP 408 Request Timeout recovers on retry.
+    let (res408, n408) = run_case(move |attempt| {
+        if attempt == 0 {
+            (StatusCode::REQUEST_TIMEOUT, "request timeout").into_response()
+        } else {
+            ok_sse()
+        }
+    })
+    .await?;
+    assert_eq!(n408, 2);
+    assert_eq!(res408?.text, "recovered");
+
+    // 2. Transient Cloudflare HTML 403 recovers on retry.
+    let (res_cf403, n_cf403) = run_case(move |attempt| {
+        if attempt == 0 {
+            (
+                StatusCode::FORBIDDEN,
+                [("server", "cloudflare"), ("cf-mitigated", "challenge")],
+                "<html><body>Just a moment...</body></html>",
+            )
+                .into_response()
+        } else {
+            ok_sse()
+        }
+    })
+    .await?;
+    assert_eq!(n_cf403, 2);
+    assert_eq!(res_cf403?.text, "recovered");
+
+    // 3. Permanent permission_denied JSON 403 fails immediately with zero retries.
+    let (res_perm403, n_perm403) = run_case(move |_| {
+        (
+            StatusCode::FORBIDDEN,
+            [(CONTENT_TYPE, "application/json")],
+            "{\"error\":{\"code\":\"permission_denied\",\"message\":\"organization blocked\"}}",
+        )
+            .into_response()
+    })
+    .await?;
+    assert_eq!(n_perm403, 1);
+    let err = res_perm403.err().expect("permanent 403 should fail");
+    assert!(err.message.contains("organization blocked"), "{}", err.message);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn retries_transient_inband_response_failed_and_rejects_terminal_errors() -> anyhow::Result<()> {
+    async fn run_sse_sequence(frames: Vec<&'static str>) -> anyhow::Result<(super::Result<Reply>, usize, usize)> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&attempts);
+        let frames = Arc::new(frames);
+        let router = Router::new().route(
+            "/v1/responses",
+            post(move || {
+                let idx = seen.fetch_add(1, Ordering::Relaxed);
+                let frames = Arc::clone(&frames);
+                async move {
+                    let body = frames.get(idx).copied().unwrap_or_else(|| frames.last().copied().unwrap());
+                    ([(CONTENT_TYPE, "text/event-stream")], body).into_response()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let selected = RegistryReply {
+            model: Model {
+                id: "sse-err-test".into(),
+                key_epoch: "sse-err-test".into(),
+                encrypted_key: false,
+                service_id: None,
+                spec: serde_json::from_value(json!({
+                    "name": "SSE Err Test",
+                    "model": "test-model",
+                    "url": format!("http://{addr}/v1"),
+                    "wire": Wire::Responses,
+                    "stream": true,
+                }))?,
+            },
+            secret: None,
+            chatgpt: None,
+        };
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let resets = Arc::new(AtomicUsize::new(0));
+        let resets_cb = Arc::clone(&resets);
+        let result = super::execute_stream_request(
+            &client,
+            None,
+            &selected,
+            &Prompt {
+                effort: None,
+                service_tier: None,
+                cache_key: None,
+                turn_id: None,
+                instructions: "",
+                history: &[],
+                files: &HashMap::new(),
+                tools: &[],
+            },
+            json!({"stream": true}),
+            |_| ready(Ok(())),
+            |_| ready(Ok(())),
+            move || {
+                resets_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .await;
+        server.abort();
+        Ok((
+            result,
+            attempts.load(Ordering::Relaxed),
+            resets.load(Ordering::Relaxed),
+        ))
+    }
+
+    let ok_frame = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered-sse\"}]}]}}\n\n";
+
+    // 1. In-band `server_error` retries and recovers.
+    let (res, n, _) = run_sse_sequence(vec![
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"upstream overloaded\"}}}\n\n",
+        ok_frame,
+    ])
+    .await?;
+    assert_eq!(n, 2);
+    assert_eq!(res?.text, "recovered-sse");
+
+    // 2. In-band `rate_limit_exceeded` with short retry hint retries and recovers.
+    let (res_rl, n_rl, _) = run_sse_sequence(vec![
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"Please try again in 50ms\"}}}\n\n",
+        ok_frame,
+    ])
+    .await?;
+    assert_eq!(n_rl, 2);
+    assert_eq!(res_rl?.text, "recovered-sse");
+
+    // 3. Mid-event truncated SSE line at EOF retries, invokes on_reset after partial output, and recovers.
+    let (res_trunc, n_trunc, resets_trunc) = run_sse_sequence(vec![
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hel\"}\n\ndata: {\"type\":\"response.output_text.del",
+        ok_frame,
+    ])
+    .await?;
+    assert_eq!(n_trunc, 2);
+    assert_eq!(resets_trunc, 1);
+    assert_eq!(res_trunc?.text, "recovered-sse");
+
+    // 4. Terminal `cyber_policy` fails immediately with zero retries.
+    let (res_cyber, n_cyber, _) = run_sse_sequence(vec![
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"cyber_policy\",\"message\":\"This content was flagged for possible cybersecurity risk.\"}}}\n\n",
+        ok_frame,
+    ])
+    .await?;
+    assert_eq!(n_cyber, 1);
+    assert!(res_cyber.is_err());
+
+    // 5. Terminal `context_length_exceeded` fails immediately with zero retries.
+    let (res_ctx, n_ctx, _) = run_sse_sequence(vec![
+        "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"maximum context length exceeded\"}}}\n\n",
+        ok_frame,
+    ])
+    .await?;
+    assert_eq!(n_ctx, 1);
+    assert!(res_ctx.is_err());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn retries_pre_header_connection_drop_and_preserves_diagnostic_cause() -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&attempts);
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let n = seen.fetch_add(1, Ordering::Relaxed);
+            if n < 2 {
+                // Drop TCP connection immediately before sending HTTP response headers.
+                drop(sock);
+                continue;
+            }
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered-tcp\"}]}]}}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+            break;
+        }
+    });
+
+    let selected = RegistryReply {
+        model: Model {
+            id: "tcp-drop-test".into(),
+            key_epoch: "tcp-drop-test".into(),
+            encrypted_key: false,
+            service_id: None,
+            spec: serde_json::from_value(json!({
+                "name": "TCP Drop Test",
+                "model": "test-model",
+                "url": format!("http://{addr}/v1"),
+                "wire": Wire::Responses,
+                "stream": true,
+            }))?,
+        },
+        secret: None,
+        chatgpt: None,
+    };
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let reply = super::execute_stream_request(
+        &client,
+        None,
+        &selected,
+        &Prompt {
+            effort: None,
+            service_tier: None,
+            cache_key: None,
+            turn_id: None,
+            instructions: "",
+            history: &[],
+            files: &HashMap::new(),
+            tools: &[],
+        },
+        json!({"stream": true}),
+        |_| ready(Ok(())),
+        |_| ready(Ok(())),
+        || {},
+    )
+    .await?;
+    server.abort();
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    assert_eq!(reply.text, "recovered-tcp");
+
+    // Verify exhausted pre-header failure reports a concrete transport cause and is marked transient.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let dead_addr = dead_listener.local_addr()?;
+    let dead_server = tokio::spawn(async move {
+        while let Ok((sock, _)) = dead_listener.accept().await {
+            drop(sock);
+        }
+    });
+    let dead_selected = RegistryReply {
+        model: Model {
+            id: "tcp-dead-test".into(),
+            key_epoch: "tcp-dead-test".into(),
+            encrypted_key: false,
+            service_id: None,
+            spec: serde_json::from_value(json!({
+                "name": "TCP Dead Test",
+                "model": "test-model",
+                "url": format!("http://{dead_addr}/v1"),
+                "wire": Wire::Responses,
+                "stream": true,
+            }))?,
+        },
+        secret: None,
+        chatgpt: None,
+    };
+    let err = super::execute_stream_request(
+        &client,
+        None,
+        &dead_selected,
+        &Prompt {
+            effort: None,
+            service_tier: None,
+            cache_key: None,
+            turn_id: None,
+            instructions: "",
+            history: &[],
+            files: &HashMap::new(),
+            tools: &[],
+        },
+        json!({"stream": true}),
+        |_| ready(Ok(())),
+        |_| ready(Ok(())),
+        || {},
+    )
+    .await
+    .err()
+    .expect("permanently dropping TCP server must error");
+    dead_server.abort();
+    assert!(err.is_transient_transport(), "expected transient transport fault, got {err:?}");
+    assert!(
+        err.message.contains("before receiving HTTP response headers ("),
+        "expected concrete cause suffix in error message, got: {}",
+        err.message
     );
     Ok(())
 }

@@ -11,18 +11,29 @@ use super::{Mode, session::Identity};
 use ::windows::Win32::{
     Foundation::{HWND, RECT},
     System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-    UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
+    UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        SetProcessDpiAwarenessContext,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use windows::Window;
 
 pub(super) use windows::identity;
 
 const MAX_BATCH_STEPS: usize = 16;
+const MAX_SNAPSHOTS: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CoordinateSpace {
+    ImagePixels,
+    WindowPixels,
+}
 
 #[derive(Clone, Copy)]
 struct CursorTrack {
@@ -32,8 +43,8 @@ struct CursorTrack {
 }
 
 pub(super) struct Desktop {
-    snapshot: Option<Snapshot>,
-    last_child: Option<(String, isize)>,
+    snapshots: VecDeque<Snapshot>,
+    last_children: HashMap<String, isize>,
     bg_cursors: HashMap<String, CursorTrack>,
     fg_last_move: Option<(f64, Instant)>,
     overlay: overlay::CursorOverlay,
@@ -56,6 +67,8 @@ struct Snapshot {
     region: Region,
     image_width: i32,
     image_height: i32,
+    default_space: CoordinateSpace,
+    has_screenshot: bool,
     elements: Vec<::windows::Win32::UI::Accessibility::IUIAutomationElement>,
     signature: Option<Vec<u8>>,
 }
@@ -133,6 +146,7 @@ enum Action {
         element_index: Option<usize>,
         x: Option<i32>,
         y: Option<i32>,
+        coordinate_space: Option<CoordinateSpace>,
         #[serde(default = "yes")]
         restore_focus: bool,
         #[serde(default)]
@@ -144,6 +158,7 @@ enum Action {
         element_index: Option<usize>,
         x: Option<i32>,
         y: Option<i32>,
+        coordinate_space: Option<CoordinateSpace>,
         #[serde(default)]
         button: input::Button,
         click_count: Option<u8>,
@@ -159,6 +174,7 @@ enum Action {
         y: i32,
         to_x: i32,
         to_y: i32,
+        coordinate_space: Option<CoordinateSpace>,
         #[serde(default = "yes")]
         restore_focus: bool,
         #[serde(default)]
@@ -185,6 +201,7 @@ enum Action {
         snapshot_id: Option<String>,
         x: i32,
         y: i32,
+        coordinate_space: Option<CoordinateSpace>,
         #[serde(default)]
         scroll_x: i32,
         #[serde(default)]
@@ -237,6 +254,7 @@ fn default_max_results() -> usize {
 
 struct MutationOutcome {
     method: &'static str,
+    window_id: String,
     window_title: String,
     observe_window_id: Option<String>,
     pre_signature: Option<Vec<u8>>,
@@ -244,19 +262,44 @@ struct MutationOutcome {
 
 impl Desktop {
     pub(super) fn open() -> Result<Self> {
+        // Set process DPI awareness BEFORE any user32/desktop calls so all window rects,
+        // UIA bounds, screenshots, and SendInput coordinates share physical pixels.
+        unsafe {
+            if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).is_err() {
+                let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+            }
+        }
         windows::require_interactive()?;
         unsafe {
-            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             RoInitialize(RO_INIT_MULTITHREADED)?;
         }
         Ok(Self {
-            snapshot: None,
-            last_child: None,
+            snapshots: VecDeque::new(),
+            last_children: HashMap::new(),
             bg_cursors: HashMap::new(),
             fg_last_move: None,
             overlay: overlay::CursorOverlay::spawn(),
             _com: Apartment,
         })
+    }
+
+    fn push_snapshot(&mut self, snap: Snapshot) {
+        self.snapshots.push_back(snap);
+        while self.snapshots.len() > MAX_SNAPSHOTS {
+            self.snapshots.pop_front();
+        }
+    }
+
+    fn invalidate_window_snapshots(&mut self, window_id: &str) {
+        self.snapshots.retain(|s| s.window_id != window_id);
+    }
+
+    fn latest_signature(&self, window_id: &str) -> Option<&[u8]> {
+        self.snapshots
+            .iter()
+            .rev()
+            .find(|s| s.window_id == window_id && s.signature.is_some())
+            .and_then(|s| s.signature.as_deref())
     }
 
     fn recent_prev_angle(&self, window_id: &str, is_bg: bool) -> Option<f64> {
@@ -298,15 +341,15 @@ impl Desktop {
     }
 
     fn preferred_child(&self, window_id: &str) -> Option<HWND> {
-        self.last_child
-            .as_ref()
-            .filter(|(id, _)| id == window_id)
-            .map(|(_, raw)| HWND(*raw as *mut _))
+        self.last_children
+            .get(window_id)
+            .map(|raw| HWND(*raw as *mut _))
     }
 
     fn remember_child(&mut self, window_id: &str, child: HWND) {
         if !child.0.is_null() {
-            self.last_child = Some((window_id.to_owned(), child.0 as isize));
+            self.last_children
+                .insert(window_id.to_owned(), child.0 as isize);
         }
     }
 
@@ -314,11 +357,12 @@ impl Desktop {
         if !needed {
             return None;
         }
-        if let Some(snap) = self.snapshot.as_ref()
-            && snap.window_id == window.id
-            && snap.rect == window.rect
-            && snap.time.elapsed() < Duration::from_secs(12)
-            && let Some(sig) = snap.signature.as_ref()
+        if let Some(snap) = self.snapshots.iter().rev().find(|s| {
+            s.window_id == window.id
+                && s.rect == window.rect
+                && s.time.elapsed() < Duration::from_secs(12)
+                && s.signature.is_some()
+        }) && let Some(sig) = snap.signature.as_ref()
         {
             return Some(sig.clone());
         }
@@ -418,43 +462,38 @@ impl Desktop {
                     max_results,
                 )?;
                 let rect = window.rect;
-                let (region, image_width, image_height, signature) = match self.snapshot.as_ref() {
-                    Some(prev) if prev.window_id == window.id && prev.rect == rect => (
-                        prev.region,
-                        prev.image_width,
-                        prev.image_height,
-                        prev.signature.clone(),
-                    ),
-                    _ => (
-                        Region {
-                            x: 0,
-                            y: 0,
-                            width: (rect.right - rect.left).max(1),
-                            height: (rect.bottom - rect.top).max(1),
-                        },
-                        (rect.right - rect.left).max(1),
-                        (rect.bottom - rect.top).max(1),
-                        None,
-                    ),
-                };
+                let win_w = (rect.right - rect.left).max(1);
+                let win_h = (rect.bottom - rect.top).max(1);
                 let id = crate::types::id();
-                self.snapshot = Some(Snapshot {
+                // NEVER inherit a previous screenshot's downscale/crop into a UIA find_elements
+                // snapshot: find_elements reports bounds in native window_pixels, and previous
+                // screenshot snapshots stay intact in `self.snapshots` for explicit snapshot_id
+                // or coordinate_space="image_pixels" lookups.
+                self.push_snapshot(Snapshot {
                     id: id.clone(),
                     window_id: window.id.clone(),
                     time: Instant::now(),
                     rect,
-                    region,
-                    image_width,
-                    image_height,
+                    region: Region {
+                        x: 0,
+                        y: 0,
+                        width: win_w,
+                        height: win_h,
+                    },
+                    image_width: win_w,
+                    image_height: win_h,
+                    default_space: CoordinateSpace::WindowPixels,
+                    has_screenshot: false,
                     elements: found.elements,
-                    signature,
+                    signature: None,
                 });
                 let mut out = json!({
                     "ok": true,
                     "method": "uia_find_elements",
                     "window": window,
                     "window_title": window.title,
-                    "snapshot_id": id
+                    "snapshot_id": id,
+                    "coordinate_space": "window_pixels"
                 });
                 if let Some(obj) = found.state.as_object() {
                     for (k, v) in obj {
@@ -517,7 +556,7 @@ impl Desktop {
                 );
                 input::activate(&window)?;
                 if !inside_batch {
-                    self.snapshot = None;
+                    self.invalidate_window_snapshots(&window_id);
                 }
                 return Ok(json!({
                     "ok": true,
@@ -552,6 +591,7 @@ impl Desktop {
                 )?;
                 MutationOutcome {
                     method: m,
+                    window_id: window_id.clone(),
                     window_title: title,
                     observe_window_id: should_observe.then_some(window_id),
                     pre_signature: pre_sig,
@@ -563,6 +603,7 @@ impl Desktop {
                 element_index,
                 x,
                 y,
+                coordinate_space,
                 restore_focus,
                 observe_after,
             } => {
@@ -572,32 +613,18 @@ impl Desktop {
                 let pre_sig = self.pre_signature_for(&window, should_observe);
                 let from_hint = self.pointer_from(&window_id, is_bg);
                 let prev_angle = self.recent_prev_angle(&window_id, is_bg);
-                let (point, target_rect) = {
-                    let snapshot = self.bound(&window, snapshot_id.as_deref())?;
-                    match (element_index, x, y) {
-                        (Some(index), None, None) => {
-                            let el = snapshot.element(index)?;
-                            let rect_opt = accessibility::bounding_rect(el);
-                            let pt = if humanize && let Some(r) = rect_opt {
-                                trajectory::pick_human_point_in_rect(
-                                    r,
-                                    from_hint,
-                                    trajectory::Bounds {
-                                        left: window.rect.left,
-                                        top: window.rect.top,
-                                        right: window.rect.right.max(window.rect.left + 1),
-                                        bottom: window.rect.bottom.max(window.rect.top + 1),
-                                    },
-                                    None,
-                                )
-                            } else {
-                                accessibility::click_point(el)?
-                            };
-                            (pt, rect_opt)
-                        }
-                        (None, Some(ix), Some(iy)) => (snapshot.position(ix, iy)?, None),
-                        _ => bail!("supply either element_index or x and y"),
+                let (point, target_rect, preferred_hwnd) = match (element_index, x, y) {
+                    (Some(index), None, None) => {
+                        let snapshot = self.bound_elements(&window, snapshot_id.as_deref())?;
+                        let el = snapshot.element(index)?;
+                        resolve_element_target(&window, el, from_hint, humanize)?
                     }
+                    (None, Some(ix), Some(iy)) => (
+                        self.resolve_coords(&window, snapshot_id.as_deref(), coordinate_space, ix, iy)?,
+                        None,
+                        None,
+                    ),
+                    _ => bail!("supply either element_index or x and y"),
                 };
                 let ctx = input::PointerCtx {
                     from: from_hint,
@@ -607,7 +634,7 @@ impl Desktop {
                     overlay: show_cursor.then_some(&self.overlay),
                 };
                 let m = if is_bg {
-                    let outcome = input::bg_hover(&window, point, &ctx)?;
+                    let outcome = input::bg_hover(&window, preferred_hwnd, point, &ctx)?;
                     self.remember_child(&window_id, outcome.hwnd);
                     self.record_pointer(&window_id, true, outcome);
                     "background_message"
@@ -618,6 +645,7 @@ impl Desktop {
                 };
                 MutationOutcome {
                     method: m,
+                    window_id: window_id.clone(),
                     window_title: title,
                     observe_window_id: should_observe.then_some(window_id),
                     pre_signature: pre_sig,
@@ -629,6 +657,7 @@ impl Desktop {
                 element_index,
                 x,
                 y,
+                coordinate_space,
                 button,
                 click_count,
                 restore_focus,
@@ -645,41 +674,29 @@ impl Desktop {
                 let m = match (element_index, x, y) {
                     (Some(index), None, None) => {
                         let (direct_method, child_opt, visual_pt, fallback_pt, rect_opt) = {
-                            let snapshot = self.bound(&window, snapshot_id.as_deref())?;
+                            let snapshot = self.bound_elements(&window, snapshot_id.as_deref())?;
                             let element = snapshot.element(index)?;
                             let child_opt = accessibility::native_hwnd(element);
-                            let rect_opt = accessibility::bounding_rect(element);
-                            let pt_hint = if humanize && let Some(r) = rect_opt {
-                                Some(trajectory::pick_human_point_in_rect(
-                                    r,
-                                    from_hint,
-                                    trajectory::Bounds {
-                                        left: window.rect.left,
-                                        top: window.rect.top,
-                                        right: window.rect.right.max(window.rect.left + 1),
-                                        bottom: window.rect.bottom.max(window.rect.top + 1),
-                                    },
-                                    None,
-                                ))
-                            } else {
-                                accessibility::click_point(element).ok()
-                            };
-                            if count == 1 && button == input::Button::Left {
+                            // Only try UIA direct patterns in background mode: when caller explicitly
+                            // requests session="foreground", deliver real foreground pointer input
+                            // rather than short-circuiting into a potentially no-op UIA DefaultAction.
+                            if is_bg && count == 1 && button == input::Button::Left {
                                 if let Some(method) = accessibility::try_direct_click(element)? {
-                                    (Some(method), child_opt, pt_hint, None, rect_opt)
+                                    let pt_hint =
+                                        resolve_element_target(&window, element, from_hint, humanize)
+                                            .ok()
+                                            .map(|(pt, _, _)| pt);
+                                    (Some(method), child_opt, pt_hint, None, None)
                                 } else {
-                                    let pt = match pt_hint {
-                                        Some(p) => p,
-                                        None => accessibility::click_point(element)?,
-                                    };
-                                    (None, child_opt, Some(pt), Some(pt), rect_opt)
+                                    // Re-read element bounds AFTER try_direct_click's ScrollIntoView().
+                                    let (pt, rect_opt, elem_hwnd) =
+                                        resolve_element_target(&window, element, from_hint, humanize)?;
+                                    (None, elem_hwnd.or(child_opt), Some(pt), Some(pt), rect_opt)
                                 }
                             } else {
-                                let pt = match pt_hint {
-                                    Some(p) => p,
-                                    None => accessibility::click_point(element)?,
-                                };
-                                (None, child_opt, Some(pt), Some(pt), rect_opt)
+                                let (pt, rect_opt, elem_hwnd) =
+                                    resolve_element_target(&window, element, from_hint, humanize)?;
+                                (None, elem_hwnd.or(child_opt), Some(pt), Some(pt), rect_opt)
                             }
                         };
                         if let Some(child) = child_opt {
@@ -700,7 +717,8 @@ impl Desktop {
                                 overlay: show_cursor.then_some(&self.overlay),
                             };
                             if is_bg {
-                                let outcome = input::bg_click(&window, pt, button, count, &ctx)?;
+                                let outcome =
+                                    input::bg_click(&window, child_opt, pt, button, count, &ctx)?;
                                 self.remember_child(&window_id, outcome.hwnd);
                                 self.record_pointer(&window_id, true, outcome);
                                 "background_message"
@@ -713,9 +731,13 @@ impl Desktop {
                         }
                     }
                     (None, Some(ix), Some(iy)) => {
-                        let pt = self
-                            .bound(&window, snapshot_id.as_deref())?
-                            .position(ix, iy)?;
+                        let pt = self.resolve_coords(
+                            &window,
+                            snapshot_id.as_deref(),
+                            coordinate_space,
+                            ix,
+                            iy,
+                        )?;
                         let ctx = input::PointerCtx {
                             from: from_hint,
                             prev_angle,
@@ -724,7 +746,7 @@ impl Desktop {
                             overlay: show_cursor.then_some(&self.overlay),
                         };
                         if is_bg {
-                            let outcome = input::bg_click(&window, pt, button, count, &ctx)?;
+                            let outcome = input::bg_click(&window, None, pt, button, count, &ctx)?;
                             self.remember_child(&window_id, outcome.hwnd);
                             self.record_pointer(&window_id, true, outcome);
                             "background_message"
@@ -739,6 +761,7 @@ impl Desktop {
                 };
                 MutationOutcome {
                     method: m,
+                    window_id: window_id.clone(),
                     window_title: title,
                     observe_window_id: should_observe.then_some(window_id),
                     pre_signature: pre_sig,
@@ -751,6 +774,7 @@ impl Desktop {
                 y,
                 to_x,
                 to_y,
+                coordinate_space,
                 restore_focus,
                 observe_after,
             } => {
@@ -760,10 +784,8 @@ impl Desktop {
                 let pre_sig = self.pre_signature_for(&window, should_observe);
                 let from_hint = self.pointer_from(&window_id, is_bg);
                 let prev_angle = self.recent_prev_angle(&window_id, is_bg);
-                let (from, to) = {
-                    let snapshot = self.bound(&window, snapshot_id.as_deref())?;
-                    (snapshot.position(x, y)?, snapshot.position(to_x, to_y)?)
-                };
+                let from = self.resolve_coords(&window, snapshot_id.as_deref(), coordinate_space, x, y)?;
+                let to = self.resolve_coords(&window, snapshot_id.as_deref(), coordinate_space, to_x, to_y)?;
                 let ctx = input::PointerCtx {
                     from: from_hint,
                     prev_angle,
@@ -783,6 +805,7 @@ impl Desktop {
                 };
                 MutationOutcome {
                     method: m,
+                    window_id: window_id.clone(),
                     window_title: title,
                     observe_window_id: should_observe.then_some(window_id),
                     pre_signature: pre_sig,
@@ -796,12 +819,10 @@ impl Desktop {
             } => {
                 let window = windows::get(&window_id)?;
                 let title = window.title.clone();
-                // Honest Background Action Ladder: Chromium/Electron/WinUI ignore background
-                // PostMessageW modifier chords (Ctrl/Alt/Win). Report cleanly instead of faking ok=true.
-                if is_bg
-                    && input::chord_has_modifier(&key)
-                    && windows::is_host_ignoring_bg_chords(&window)
-                {
+                // Honest Background Action Ladder: Windows PostMessageW never updates thread
+                // GetKeyState(VK_CONTROL/VK_MENU/VK_SHIFT/VK_LWIN), so modifier chords corrupt
+                // input (e.g., typing literal 's' on Ctrl+S or plain Enter on Shift+Enter).
+                if is_bg && input::chord_has_modifier(&key) {
                     return Ok(json!({
                         "ok": false,
                         "background_unavailable": true,
@@ -810,10 +831,10 @@ impl Desktop {
                         "window_title": title,
                         "window_class": window.class_name,
                         "error": format!(
-                            "background PostMessageW cannot deliver modifier chord '{}' to {} ({}); retry with session=\"foreground\" (with restore_focus=true) or use find_elements + UIA element click instead",
+                            "background PostMessageW cannot reliably deliver modifier chord '{}' to {} ({}); retry with session=\"foreground\" (with restore_focus=true) or use find_elements + UIA element click instead",
                             key,
                             window.app.as_deref().unwrap_or("this app"),
-                            window.class_name.as_deref().unwrap_or("modern host")
+                            window.class_name.as_deref().unwrap_or("window")
                         )
                     }));
                 }
@@ -830,6 +851,7 @@ impl Desktop {
                 };
                 MutationOutcome {
                     method: m,
+                    window_id: window_id.clone(),
                     window_title: title,
                     observe_window_id: should_observe.then_some(window_id),
                     pre_signature: pre_sig,
@@ -856,6 +878,7 @@ impl Desktop {
                 };
                 MutationOutcome {
                     method: m,
+                    window_id: window_id.clone(),
                     window_title: title,
                     observe_window_id: should_observe.then_some(window_id),
                     pre_signature: pre_sig,
@@ -866,6 +889,7 @@ impl Desktop {
                 snapshot_id,
                 x,
                 y,
+                coordinate_space,
                 scroll_x,
                 scroll_y,
                 restore_focus,
@@ -877,9 +901,13 @@ impl Desktop {
                 let pre_sig = self.pre_signature_for(&window, should_observe);
                 let from_hint = self.pointer_from(&window_id, is_bg);
                 let prev_angle = self.recent_prev_angle(&window_id, is_bg);
-                let point = self
-                    .bound(&window, snapshot_id.as_deref())?
-                    .position(x, y)?;
+                let point = self.resolve_coords(
+                    &window,
+                    snapshot_id.as_deref(),
+                    coordinate_space,
+                    x,
+                    y,
+                )?;
                 let ctx = input::PointerCtx {
                     from: from_hint,
                     prev_angle,
@@ -900,6 +928,7 @@ impl Desktop {
                 };
                 MutationOutcome {
                     method: m,
+                    window_id: window_id.clone(),
                     window_title: title,
                     observe_window_id: should_observe.then_some(window_id),
                     pre_signature: pre_sig,
@@ -917,12 +946,13 @@ impl Desktop {
                 let should_observe = observe_after && !inside_batch;
                 let pre_sig = self.pre_signature_for(&window, should_observe);
                 let m = accessibility::set_value(
-                    self.bound(&window, snapshot_id.as_deref())?
+                    self.bound_elements(&window, snapshot_id.as_deref())?
                         .element(element_index)?,
                     &value,
                 )?;
                 MutationOutcome {
                     method: m,
+                    window_id: window_id.clone(),
                     window_title: title,
                     observe_window_id: should_observe.then_some(window_id),
                     pre_signature: pre_sig,
@@ -940,11 +970,12 @@ impl Desktop {
                 let should_observe = observe_after && !inside_batch;
                 let pre_sig = self.pre_signature_for(&window, should_observe);
                 let element = self
-                    .bound(&window, snapshot_id.as_deref())?
+                    .bound_elements(&window, snapshot_id.as_deref())?
                     .element(element_index)?;
                 let m = accessibility::action(&window, element, &name, !is_bg)?;
                 MutationOutcome {
                     method: m,
+                    window_id: window_id.clone(),
                     window_title: title,
                     observe_window_id: should_observe.then_some(window_id),
                     pre_signature: pre_sig,
@@ -972,7 +1003,7 @@ impl Desktop {
         };
 
         if !inside_batch {
-            self.snapshot = None;
+            self.invalidate_window_snapshots(&outcome.window_id);
         }
         let mut out = json!({
             "ok": true,
@@ -1116,7 +1147,11 @@ impl Desktop {
 
         // Release FocusGuard (settle + restore user focus) before post-observation capture.
         drop(batch_guard);
-        self.snapshot = None;
+        // Only invalidate snapshots if at least one step executed (preserve snapshots when step 0
+        // returned `background_unavailable: true` without mutating the window).
+        if !step_results.is_empty() || failure.is_none() {
+            self.invalidate_window_snapshots(window_id);
+        }
 
         if let Some((failed_idx, err_obj)) = failure {
             let mut out = json!({
@@ -1179,10 +1214,7 @@ impl Desktop {
                 .unwrap_or(pre_title)
                 .to_owned();
             let title_changed = after_title != pre_title;
-            let after_sig = self
-                .snapshot
-                .as_ref()
-                .and_then(|snap| snap.signature.as_deref());
+            let after_sig = self.latest_signature(wid);
             let changed_pct = match (pre_sig, after_sig) {
                 (Some(before), Some(after)) => Some(capture::diff_percent(before, after)),
                 _ => None,
@@ -1216,25 +1248,87 @@ impl Desktop {
         }
     }
 
-    fn bound(&self, window: &Window, id: Option<&str>) -> Result<&Snapshot> {
-        let snapshot = self
-            .snapshot
-            .as_ref()
-            .filter(|snapshot| {
-                id.is_none_or(|expected| snapshot.id == expected)
-                    && snapshot.window_id == window.id
-                    && snapshot.time.elapsed() < Duration::from_secs(120)
+    fn bound_elements(&self, window: &Window, id: Option<&str>) -> Result<&Snapshot> {
+        let snapshot = if let Some(expected) = id {
+            self.snapshots.iter().rev().find(|s| {
+                s.id == expected
+                    && s.window_id == window.id
+                    && s.time.elapsed() < Duration::from_secs(120)
             })
-            .context(if id.is_some() {
-                "snapshot expired or mismatched; observe window_state again"
-            } else {
-                "no active snapshot for this window; observe window_state or find_elements first"
-            })?;
+        } else {
+            self.snapshots
+                .iter()
+                .rev()
+                .find(|s| {
+                    s.window_id == window.id
+                        && !s.elements.is_empty()
+                        && s.time.elapsed() < Duration::from_secs(120)
+                })
+                .or_else(|| {
+                    self.snapshots.iter().rev().find(|s| {
+                        s.window_id == window.id && s.time.elapsed() < Duration::from_secs(120)
+                    })
+                })
+        }
+        .context(if id.is_some() {
+            "snapshot expired or mismatched; observe window_state or find_elements again"
+        } else {
+            "no active snapshot for this window; observe window_state or find_elements first"
+        })?;
         ensure!(
             snapshot.rect == window.rect,
             "window moved or resized; observe it again"
         );
         Ok(snapshot)
+    }
+
+    fn resolve_coords(
+        &self,
+        window: &Window,
+        id: Option<&str>,
+        space: Option<CoordinateSpace>,
+        x: i32,
+        y: i32,
+    ) -> Result<(i32, i32)> {
+        if space == Some(CoordinateSpace::WindowPixels) && id.is_none() {
+            let w = (window.rect.right - window.rect.left).max(1);
+            let h = (window.rect.bottom - window.rect.top).max(1);
+            ensure!(
+                x >= 0 && y >= 0 && x < w && y < h,
+                "window_pixels coordinates ({x}, {y}) are outside the window ({w}x{h})"
+            );
+            return Ok((window.rect.left + x, window.rect.top + y));
+        }
+        let snapshot = if let Some(expected) = id {
+            self.snapshots.iter().rev().find(|s| {
+                s.id == expected
+                    && s.window_id == window.id
+                    && s.time.elapsed() < Duration::from_secs(120)
+            })
+        } else if space == Some(CoordinateSpace::ImagePixels) {
+            self.snapshots.iter().rev().find(|s| {
+                s.window_id == window.id
+                    && s.has_screenshot
+                    && s.time.elapsed() < Duration::from_secs(120)
+            })
+        } else {
+            self.snapshots.iter().rev().find(|s| {
+                s.window_id == window.id && s.time.elapsed() < Duration::from_secs(120)
+            })
+        }
+        .context(if id.is_some() {
+            "snapshot expired or mismatched; observe window_state again"
+        } else if space == Some(CoordinateSpace::ImagePixels) {
+            "no active screenshot snapshot for this window; observe window_state(include_screenshot=true) first"
+        } else {
+            "no active snapshot for this window; observe window_state or find_elements first"
+        })?;
+        ensure!(
+            snapshot.rect == window.rect,
+            "window moved or resized; observe it again"
+        );
+        let eff_space = space.unwrap_or(snapshot.default_space);
+        snapshot.position_with_space(x, y, eff_space)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1313,7 +1407,8 @@ impl Desktop {
             }
         }
         let id = crate::types::id();
-        self.snapshot = Some(Snapshot {
+        let has_screenshot = result.get("screenshot").is_some();
+        self.push_snapshot(Snapshot {
             id: id.clone(),
             window_id: window.id,
             time: Instant::now(),
@@ -1321,12 +1416,77 @@ impl Desktop {
             region,
             image_width,
             image_height,
+            default_space: if has_screenshot {
+                CoordinateSpace::ImagePixels
+            } else {
+                CoordinateSpace::WindowPixels
+            },
+            has_screenshot,
             elements,
             signature,
         });
         result["snapshot_id"] = json!(id);
         Ok(result)
     }
+}
+
+fn resolve_element_target(
+    window: &Window,
+    element: &::windows::Win32::UI::Accessibility::IUIAutomationElement,
+    from_hint: Option<(i32, i32)>,
+    humanize: bool,
+) -> Result<((i32, i32), Option<(i32, i32, i32, i32)>, Option<HWND>)> {
+    // Scroll into view FIRST so bounding_rect / clickable_point reflect live post-scroll coordinates.
+    accessibility::scroll_into_view(element);
+    let elem_hwnd = accessibility::native_hwnd(element);
+    let win_l = window.rect.left;
+    let win_t = window.rect.top;
+    let win_r = window.rect.right.max(win_l + 1);
+    let win_b = window.rect.bottom.max(win_t + 1);
+    let in_window = |(px, py): (i32, i32)| px >= win_l && px < win_r && py >= win_t && py < win_b;
+
+    if accessibility::is_offscreen(element) {
+        if let Some(cp) = accessibility::clickable_point(element).filter(|&p| in_window(p)) {
+            return Ok((cp, None, elem_hwnd));
+        }
+        bail!("element is offscreen or outside the visible window; scroll it into view first");
+    }
+
+    if let Some((rl, rt, rw, rh)) = accessibility::bounding_rect(element) {
+        let vis_l = rl.max(win_l);
+        let vis_t = rt.max(win_t);
+        let vis_r = (rl + rw).min(win_r);
+        let vis_b = (rt + rh).min(win_b);
+        if vis_r > vis_l && vis_b > vis_t {
+            let vis_rect = (vis_l, vis_t, vis_r - vis_l, vis_b - vis_t);
+            let vis_bounds = trajectory::Bounds {
+                left: vis_l,
+                top: vis_t,
+                right: vis_r,
+                bottom: vis_b,
+            };
+            if let Some(cp) = accessibility::clickable_point(element)
+                && cp.0 >= vis_l
+                && cp.0 < vis_r
+                && cp.1 >= vis_t
+                && cp.1 < vis_b
+                && (!humanize || (vis_rect.2 < 14 && vis_rect.3 < 14))
+            {
+                return Ok((cp, Some(vis_rect), elem_hwnd));
+            }
+            let pt = if humanize {
+                trajectory::pick_human_point_in_rect(vis_rect, from_hint, vis_bounds, None)
+            } else {
+                (vis_l + (vis_r - vis_l) / 2, vis_t + (vis_b - vis_t) / 2)
+            };
+            return Ok((pt, Some(vis_rect), elem_hwnd));
+        }
+    }
+
+    if let Some(cp) = accessibility::clickable_point(element).filter(|&p| in_window(p)) {
+        return Ok((cp, None, elem_hwnd));
+    }
+    bail!("element bounds are outside the visible window; scroll or observe the window again")
 }
 
 impl Snapshot {
@@ -1339,22 +1499,52 @@ impl Snapshot {
             .context("element index is not in this snapshot")
     }
 
-    /// Map image-space `(x, y)` coordinates back to exact native screen physical pixels,
-    /// cleanly handling both HiDPI scaled screenshots (>1600x1200) and cropped regions.
-    fn position(&self, x: i32, y: i32) -> Result<(i32, i32)> {
+    /// Map image-space or native window-space `(x, y)` coordinates back to exact native
+    /// screen physical pixels, cleanly handling HiDPI scaled screenshots and crops.
+    fn position_with_space(&self, x: i32, y: i32, space: CoordinateSpace) -> Result<(i32, i32)> {
+        if space == CoordinateSpace::WindowPixels {
+            let win_w = (self.rect.right - self.rect.left).max(1);
+            let win_h = (self.rect.bottom - self.rect.top).max(1);
+            ensure!(
+                x >= 0 && y >= 0 && x < win_w && y < win_h,
+                "window_pixels coordinates ({x}, {y}) are outside the window ({win_w}x{win_h})"
+            );
+            return Ok((self.rect.left + x, self.rect.top + y));
+        }
+        ensure!(
+            self.has_screenshot,
+            "snapshot does not contain a screenshot; pass coordinate_space=\"window_pixels\" or supply a window_state screenshot snapshot_id"
+        );
         ensure!(
             x >= 0 && y >= 0 && x < self.image_width && y < self.image_height,
             "coordinates ({x}, {y}) are outside the observed image ({}x{})",
             self.image_width,
             self.image_height
         );
-        let native_x = self.region.x
-            + ((i64::from(x) * i64::from(self.region.width)) / i64::from(self.image_width.max(1)))
-                as i32;
-        let native_y = self.region.y
-            + ((i64::from(y) * i64::from(self.region.height))
-                / i64::from(self.image_height.max(1))) as i32;
+        let native_x = if self.region.width == self.image_width {
+            self.region.x + x
+        } else {
+            self.region.x
+                + ((((f64::from(x) + 0.5) * f64::from(self.region.width))
+                    / f64::from(self.image_width.max(1)))
+                .floor()
+                .clamp(0.0, f64::from((self.region.width - 1).max(0))) as i32)
+        };
+        let native_y = if self.region.height == self.image_height {
+            self.region.y + y
+        } else {
+            self.region.y
+                + ((((f64::from(y) + 0.5) * f64::from(self.region.height))
+                    / f64::from(self.image_height.max(1)))
+                .floor()
+                .clamp(0.0, f64::from((self.region.height - 1).max(0))) as i32)
+        };
         Ok((self.rect.left + native_x, self.rect.top + native_y))
+    }
+
+    #[cfg(test)]
+    fn position(&self, x: i32, y: i32) -> Result<(i32, i32)> {
+        self.position_with_space(x, y, self.default_space)
     }
 }
 
@@ -1382,12 +1572,23 @@ mod tests {
             },
             image_width: 1600,
             image_height: 900,
+            default_space: CoordinateSpace::ImagePixels,
+            has_screenshot: true,
             elements: Vec::new(),
             signature: None,
         };
-        // Center of scaled 1600x900 image -> center of 3200x1800 window at (100, 50)
-        assert_eq!(snap.position(800, 450).unwrap(), (1700, 950));
+        // Center of scaled 1600x900 pixel 800 (covers native [1600..1602)) -> (1701, 951)
+        let mapped = snap.position(800, 450).unwrap();
+        assert!((1700..=1701).contains(&mapped.0));
+        assert!((950..=951).contains(&mapped.1));
         assert!(snap.position(1600, 0).is_err());
+
+        // Explicit window_pixels coordinate bypasses screenshot downscale cleanly
+        assert_eq!(
+            snap.position_with_space(2000, 1200, CoordinateSpace::WindowPixels)
+                .unwrap(),
+            (2100, 1250)
+        );
 
         // Cropped region inside window
         let cropped = Snapshot {
@@ -1402,6 +1603,35 @@ mod tests {
             ..snap
         };
         assert_eq!(cropped.position(100, 50).unwrap(), (600, 300));
+
+        // find_elements snapshot uses native window_pixels and rejects accidental image_pixels lookup
+        let uia_only = Snapshot {
+            id: "snap-uia".into(),
+            window_id: "w-1".into(),
+            time: Instant::now(),
+            rect: RECT {
+                left: 100,
+                top: 50,
+                right: 2536,
+                bottom: 1356,
+            },
+            region: Region {
+                x: 0,
+                y: 0,
+                width: 2436,
+                height: 1306,
+            },
+            image_width: 2436,
+            image_height: 1306,
+            default_space: CoordinateSpace::WindowPixels,
+            has_screenshot: false,
+            elements: Vec::new(),
+            signature: None,
+        };
+        assert_eq!(uia_only.position(1200, 600).unwrap(), (1300, 650));
+        assert!(uia_only
+            .position_with_space(800, 400, CoordinateSpace::ImagePixels)
+            .is_err());
     }
 
     #[test]

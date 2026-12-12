@@ -70,6 +70,92 @@ pub(super) async fn claim(store: &Store) -> Result<Run> {
 const ALL_LANES: [RunLane; 3] = [RunLane::Coordinator, RunLane::Manager, RunLane::Execution];
 
 #[tokio::test]
+async fn project_manager_steers_or_queues_an_independent_chat_and_retries_once() -> Result<()> {
+    let (_data, store) = fresh().await?;
+    let workspace = tempfile::tempdir()?;
+    let project = store
+        .create_project("fixture".into(), workspace.path().display().to_string())
+        .await?;
+    let create = |mode: &str| {
+        serde_json::from_value::<NewChat>(
+            json!({"title":"same title","project_id":project.id,"mode":mode}),
+        )
+    };
+    let manager = store.create_chat(create("workspace")?).await?;
+    let peer = store.create_chat(create("quick")?).await?;
+    let idle = store.create_chat(create("quick")?).await?;
+    let outside = store.create_chat(Default::default()).await?;
+    assert!(peer.parent_id.is_none());
+    store
+        .submit(&manager.id, prompt("manager", "manage"))
+        .await?;
+    let actor = claim(&store).await?;
+    store.submit(&peer.id, prompt("active", "work")).await?;
+    let active = claim(&store).await?;
+    let listing = crate::tools::chat::ChatAccess::ManagedProject
+        .search(&store, &manager, &json!({"active_only":true}))
+        .await?;
+    let chats = listing["chats"].as_array().unwrap();
+    assert_eq!(chats.len(), 2);
+    assert!(
+        chats
+            .iter()
+            .any(|c| c["id"] == peer.id && c["run_state"] == "running")
+    );
+    let message = |id: &str, delivery: &str| {
+        serde_json::from_value(
+            json!({"chat_id":id,"text":"fixture instruction","delivery":delivery}),
+        )
+    };
+    for (sender, target) in [
+        (&actor, &outside.id),
+        (&actor, &manager.id),
+        (&active, &idle.id),
+    ] {
+        assert!(
+            store
+                .message_project_chat(sender, "denied", message(target, "now")?)
+                .await
+                .is_err()
+        );
+    }
+    let sent = store
+        .message_project_chat(&actor, "first", message(&peer.id, "now")?)
+        .await?;
+    assert_eq!(sent["run_id"], active.id);
+    assert_eq!(sent["delivery"], "steered");
+    let queued = store
+        .message_project_chat(&actor, "later", message(&peer.id, "next_turn")?)
+        .await?;
+    assert_ne!(queued["run_id"], active.id);
+    assert_eq!(queued["delivery"], "queued");
+    assert!(store.claim(std::iter::empty(), &ALL_LANES).await?.is_none());
+    store.apply_inputs(&active).await?;
+    assistant(&store, &active, None).await?;
+    assert!(store.finish_answer(&active).await?);
+    let next = claim(&store).await?;
+    assert_eq!(next.id, queued["run_id"]);
+    let replay = store
+        .message_project_chat(&actor, "first", message(&peer.id, "now")?)
+        .await?;
+    assert_eq!(replay["run_id"], active.id);
+    let inputs = store.inputs(&peer.id, None, 10).await?;
+    assert_eq!(inputs.len(), 3);
+    assert!(
+        inputs
+            .iter()
+            .filter(|i| i.request_id.starts_with("project-message:"))
+            .all(|i| !i.user_authored)
+    );
+    let started = store
+        .message_project_chat(&actor, "idle", message(&idle.id, "now")?)
+        .await?;
+    assert_eq!(started["delivery"], "queued");
+    assert_eq!(claim(&store).await?.chat_id, idle.id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn revoking_full_access_invalidates_an_advertised_tool_and_pending_settings_edits()
 -> Result<()> {
     let (_temp, store) = fresh().await?;

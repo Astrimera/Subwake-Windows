@@ -794,6 +794,16 @@ export function ChatWorkspace({
         return t("activity.waitingAgents");
       }
       if (activeRun.state === "running") {
+        if (state?.activity?.retrying) {
+          const count = state.activity.retries || 0;
+          const max = state.activity.retry_max_attempts || 0;
+          if (count > 0 && max > 0) {
+            return t("activity.retryingCountOf", { count, max });
+          }
+          return count > 0
+            ? t("activity.retryingCount", { count })
+            : t("activity.retrying");
+        }
         const startedAt = modelStartedAt ?? activeRun.started_at ?? activeRun.created_at;
         if (startedAt) {
           const startedSec = startedAt > 1_000_000_000_000 ? startedAt / 1000 : startedAt;
@@ -2676,6 +2686,7 @@ export function ChatWorkspace({
                 selectedSessionId === "top" ||
                 session?.scope === "global")
             }
+            contextChatId={isDraftingNew ? undefined : session?.id || selectedSessionId || undefined}
             draftKey={draftKey}
             sending={sending}
             connections={connections}

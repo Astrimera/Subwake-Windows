@@ -159,6 +159,7 @@ export const enUS: DeepString<I18nSchema> = {
     checkingDelivery: "Verifying message delivery",
     retrying: "Model connection dropped, retrying",
     retryingCount: "Model connection dropped, retrying (attempt {{count}})",
+    retryingCountOf: "Model connection dropped, retrying ({{count}}/{{max}})",
     stalled: "Waiting for model output ({{seconds}}s elapsed)",
     waitingReply: "Waiting for reply",
     thinkingReceived: "Message received, thinking",
@@ -1689,6 +1690,8 @@ export const enUS: DeepString<I18nSchema> = {
     resetDefaultsBtn: "Reset Recommended Defaults",
   },
   browser: {
+    projectGroups: "Browser project groups",
+    noProject: "No project",
     newTab: "New Tab",
     closeTab: "Close tab",
     back: "Back",

@@ -189,6 +189,8 @@ export interface CoordinatorAgent {
   activity?: string | null;
   retrying?: boolean;
   retries?: number;
+  retry_max_attempts?: number;
+  retry_wait_ms?: number;
   retry_error?: string;
   error?: string | null;
   started_at?: number;
@@ -257,6 +259,7 @@ export interface NativeModelEffort {
 }
 
 export interface NativeModel {
+  contextTokens?: number;
   id: string;
   model?: string;
   displayName?: string;
@@ -277,6 +280,8 @@ export interface LiveThreadActivity {
   activity?: string | null;
   retrying?: boolean;
   retries?: number;
+  retry_max_attempts?: number;
+  retry_wait_ms?: number;
   retry_error?: string;
   started_at?: number;
   updated_at?: number;
@@ -502,6 +507,8 @@ export interface WindowStateInfo {
 
 export interface BuiltinBrowserTabSummary {
   id: string;
+  project_id?: string | null;
+  selected_in_project?: boolean;
   title: string;
   url: string;
   favicon?: string;
@@ -539,6 +546,7 @@ export interface BuiltinBrowserStatus {
 export interface BuiltinBrowserViewportRect {
   visible: boolean;
   owner?: "page" | "dock";
+  project_id?: string | null;
   x?: number;
   y?: number;
   width?: number;
@@ -546,9 +554,14 @@ export interface BuiltinBrowserViewportRect {
 }
 
 export interface BuiltinBrowserRevealPayload {
+  project_id?: string | null;
   focus?: boolean;
   hide?: boolean;
   mode?: "auto" | "page" | "user";
+  reason?: string;
+  provider?: string;
+  tab_id?: string;
+  url?: string;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1896,7 +1909,22 @@ export interface V1ServiceTierOption {
   description?: string | null;
 }
 
+export type ContextSelection = { mode: "default" } | { mode: "maximum" } | { mode: "custom"; tokens: number };
+export interface ContextUsage {
+  model_id: string;
+  used: number;
+  estimated: boolean;
+  trigger?: number;
+  window?: number;
+}
+
 export interface V1ModelSpec {
+  context_policy?: {
+    default_tokens: number;
+    max_tokens: number;
+    effective_percent: number;
+    selection: ContextSelection;
+  };
   name: string;
   model: string;
   url: string;
@@ -1990,6 +2018,7 @@ export interface V1Model {
 }
 
 export interface V1ModelInput {
+  context_selection?: ContextSelection;
   spec: V1ModelSpec;
   api_key?: string | null;
   clear_secret?: boolean;

@@ -1684,13 +1684,18 @@ async fn execute_mcp_tool_call(
                     if supports_images
                         && let Some(data) = block["data"].as_str()
                     {
-                        let url = if data.to_ascii_lowercase().starts_with("data:") {
-                            data.to_owned()
+                        let url = if data.trim_start().to_ascii_lowercase().starts_with("data:") {
+                            data.trim().to_owned()
                         } else {
+                            let clean_b64: String = data
+                                .chars()
+                                .filter(|c| !c.is_ascii_whitespace())
+                                .collect();
                             let mime = block["mimeType"]
                                 .as_str()
-                                .unwrap_or("application/octet-stream");
-                            format!("data:{mime};base64,{data}")
+                                .filter(|m| m.to_ascii_lowercase().starts_with("image/"))
+                                .unwrap_or("image/png");
+                            format!("data:{mime};base64,{clean_b64}")
                         };
                         has_media = true;
                         parts.push(json!({"type": "input_image", "image_url": url}));

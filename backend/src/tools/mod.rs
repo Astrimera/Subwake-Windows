@@ -1,6 +1,6 @@
 mod attachments;
-mod chat;
-mod definitions;
+pub(crate) mod chat;
+pub(crate) mod definitions;
 mod mcp_result;
 pub(crate) mod present_files;
 mod responsibilities;
@@ -24,6 +24,7 @@ pub struct Tools {
     pub instructions: String,
     pub unavailable: Vec<String>,
     pub(crate) full_access: bool,
+    chat_access: chat::ChatAccess,
     skills: Vec<Skill>,
     mcp: McpSet,
     root: Option<PathBuf>,
@@ -119,6 +120,17 @@ impl Tools {
             definitions::enable_workspace_selection(&mut definitions);
         }
         let tier = Tier::of(chat);
+        let chat_access = if store.is_project_manager(&chat.id).await? {
+            instructions.push('\n');
+            instructions.push_str(chat::MANAGER_HINT);
+            definitions.retain(|d| d.name != "follow_up_chat");
+            definitions.push(definitions::project_follow_up());
+            chat::ChatAccess::ManagedProject
+        } else if roles.full_access || chat.kind == "top" {
+            chat::ChatAccess::Global
+        } else {
+            chat::ChatAccess::Family
+        };
         if let Some(launcher) = crate::engine::restart::installed_launcher() {
             definitions.push(definitions::restart_subwake(&launcher));
         }
@@ -126,7 +138,11 @@ impl Tools {
         definitions.push(crate::browser::definition());
         if roles.allows_tier(tier, "long_term_memory") {
             definitions.push(definitions::long_term_memory());
-            definitions.push(definitions::schedule_followup());
+            definitions.push(if chat_access == chat::ChatAccess::ManagedProject {
+                definitions::project_recheck()
+            } else {
+                definitions::schedule_followup()
+            });
         }
         if roles.allows_tier(tier, "subwake_app") {
             definitions.push(crate::http::agent_app::definition());
@@ -161,6 +177,8 @@ impl Tools {
         definitions.append(&mut mcp.definitions);
         definitions.retain(|definition| {
             if !roles.allows_tier(tier, &definition.name)
+                || (definition.name == "follow_up_chat" && tier == Tier::Manager
+                    && chat_access != chat::ChatAccess::ManagedProject && !roles.full_access)
                 || (definition.name == "report_to_parent" && !assigned)
             {
                 return false;
@@ -177,6 +195,7 @@ impl Tools {
         let unavailable = std::mem::take(&mut mcp.unavailable);
         Ok(Self {
             full_access: roles.full_access,
+            chat_access,
             definitions,
             instructions,
             unavailable,
@@ -254,8 +273,8 @@ impl Tools {
                     .await?;
                 Ok(json!({"ok":true,"projects":projects}))
             }
-            "search_chats" => self.search(store, chat, &args).await,
-            "read_chat" => self.read_chat(store, chat, &args).await,
+            "search_chats" => self.chat_access.search(store, chat, &args).await,
+            "read_chat" => self.chat_access.read_chat(store, chat, &args).await,
             "list_tasks" => tasks::list(store, chat, &args).await,
             "task_status" => {
                 let task = tasks::allowed_task(store, chat, required(&args, "task_id")?).await?;
@@ -338,6 +357,12 @@ impl Tools {
         match name {
             "update_plan" => store.execute_update_plan(run, &args).await,
             "long_term_memory" => store.agent_memory(run, args).await,
+            "schedule_followup" if self.chat_access == chat::ChatAccess::ManagedProject => {
+                if let Some(output) = store.prior_dispatch_output(run, call, &args).await? {
+                    return Ok(output);
+                }
+                chat::project_recheck(store, run, &call.id, args).await
+            }
             "schedule_followup" => store.schedule_followup(run, args).await,
             "agent_credentials" => store.agent_credentials(run, &call.id, args).await,
             "list_models" => store.model_choices(&args).await,
@@ -387,8 +412,8 @@ impl Tools {
                     .await?;
                 Ok(json!({"ok":true,"project":project,"created":created}))
             }
-            "search_chats" => self.search(store, chat, &args).await,
-            "read_chat" => self.read_chat(store, chat, &args).await,
+            "search_chats" => self.chat_access.search(store, chat, &args).await,
+            "read_chat" => self.chat_access.read_chat(store, chat, &args).await,
             "propose_responsibility" => responsibilities::propose(store, run, &call.id, args).await,
             "delegate_task" | "spawn_agent" | "start_manager" | "follow_up_task" | "follow_up_chat" => {
                 if let Some(output) = store.prior_dispatch_output(run, call, &args).await? {
@@ -397,7 +422,11 @@ impl Tools {
                 if name == "follow_up_task" {
                     tasks::follow_up(store, run, &call.id, &args).await
                 } else if name == "follow_up_chat" {
-                    tasks::follow_up_chat(store, run, &call.id, args).await
+                    if self.chat_access == chat::ChatAccess::ManagedProject {
+                        chat::project_follow_up(store, run, &call.id, args).await
+                    } else {
+                        tasks::follow_up_chat(store, run, &call.id, args).await
+                    }
                 } else {
                     tasks::delegate(store, run, &call.id, name, args).await
                 }

@@ -24,7 +24,10 @@ pub struct ChatEvents {
 impl ChatEvents {
     pub fn push(&mut self, value: Value) -> Result<StreamEvent> {
         if !value["error"].is_null() {
-            return Err(Fault::upstream("Chat Completions returned an error"));
+            return Err(super::responses::classify_stream_error(
+                Some(&value["error"]),
+                "Chat Completions returned an error",
+            ));
         }
         if !value["usage"].is_null() {
             self.usage = value["usage"].clone();
@@ -104,7 +107,10 @@ impl ChatEvents {
 
 pub fn json_result(response: &Value, model: &str) -> Result<Reply> {
     if !response["error"].is_null() {
-        return Err(Fault::upstream("Chat Completions returned an error"));
+        return Err(super::responses::classify_stream_error(
+            Some(&response["error"]),
+            "Chat Completions returned an error",
+        ));
     }
     let choice = &response["choices"][0];
     finish(choice)?;

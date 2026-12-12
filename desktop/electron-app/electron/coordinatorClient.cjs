@@ -1773,6 +1773,7 @@ async function ensureBackendInternal() {
           spawnEnv.HTTP_PROXY = proxyUrl;
           spawnEnv.HTTPS_PROXY = proxyUrl;
           spawnEnv.NO_PROXY = spawnEnv.NO_PROXY || "127.0.0.1,localhost,::1";
+          spawnEnv.SUBWAKE_LAUNCHER_SYSTEM_PROXY = "1";
         }
       }
     } catch {

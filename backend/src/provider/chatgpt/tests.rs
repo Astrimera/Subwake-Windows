@@ -133,6 +133,26 @@ async fn chatgpt_failover_never_downgrades_paid_to_free_and_upgrades_free_to_pai
         switched.as_ref().map(|a| a.id.as_str()),
         Some(plus_acct.id.as_str())
     );
+
+    // With a third paid account (Team), excluding Pro + Plus advances to Team, then stops cleanly.
+    let team_acct = store
+        .save_chatgpt_tokens(mk_tokens("acct-team", "team"), "oauth")
+        .await?;
+    let mut tried = std::collections::HashSet::new();
+    tried.insert(pro_acct.id.clone());
+    tried.insert(plus_acct.id.clone());
+    let third = store
+        .try_failover_chatgpt_account_excluding(&plus_acct.id, &tried)
+        .await?;
+    assert_eq!(
+        third.as_ref().map(|a| a.id.as_str()),
+        Some(team_acct.id.as_str())
+    );
+    tried.insert(team_acct.id.clone());
+    let exhausted = store
+        .try_failover_chatgpt_account_excluding(&team_acct.id, &tried)
+        .await?;
+    assert!(exhausted.is_none());
     Ok(())
 }
 

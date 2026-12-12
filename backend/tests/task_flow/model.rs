@@ -17,7 +17,7 @@ pub(super) fn answer(body: &Value, manager_chat: &str, worker_model: &str) -> An
         return worker(body);
     }
 
-    assert!(instructions.contains("Expand only when the human explicitly asks"));
+    assert!(available("search_chats") && available("read_chat") && available("follow_up_chat"));
     assert!(!available("write_file") && !available("run_command"));
     assert!(available("spawn_agent") && available("follow_up_task"));
     let (sent, checked, accepted, final_text) = if model == "boss" {

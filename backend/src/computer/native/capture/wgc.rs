@@ -15,6 +15,7 @@ use ::windows::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
             Graphics::Capture::IGraphicsCaptureItemInterop,
         },
+        UI::WindowsAndMessaging::GetWindowRect,
     },
     core::{Interface, factory},
 };
@@ -100,13 +101,14 @@ fn capture_once(window: &Window) -> Result<Bitmap> {
     let session = pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsCursorCaptureEnabled(false);
     let _ = session.SetIsBorderRequired(false);
-    let result = capture_frame(&wgc.device, &wgc.context, &pool, &session);
+    let result = capture_frame(window, &wgc.device, &wgc.context, &pool, &session);
     let _ = session.Close();
     let _ = pool.Close();
     result
 }
 
 fn capture_frame(
+    window: &Window,
     device: &ID3D11Device,
     context: &ID3D11DeviceContext,
     pool: &Direct3D11CaptureFramePool,
@@ -151,12 +153,43 @@ fn capture_frame(
             buffer.extend_from_slice(std::slice::from_raw_parts(start, w * 4));
         }
         context.Unmap(&staging, 0);
+        // Reconcile WGC's ContentSize against DWMWA_EXTENDED_FRAME_BOUNDS (`window.rect`)
+        // vs GetWindowRect (which includes the invisible Win10/11 drop-shadow / maximized border).
+        let ext_w = (window.rect.right - window.rect.left).max(1);
+        let ext_h = (window.rect.bottom - window.rect.top).max(1);
+        let mut win_rect = window.rect;
+        let _ = GetWindowRect(window.hwnd, &mut win_rect);
+        let win_w = (win_rect.right - win_rect.left).max(1);
+        let win_h = (win_rect.bottom - win_rect.top).max(1);
+        let cw = content.Width;
+        let ch = content.Height;
+        let (left, top) = if (cw - ext_w).abs() <= 2 && (ch - ext_h).abs() <= 2 {
+            (0, 0)
+        } else if (win_w != ext_w || win_h != ext_h)
+            && (cw - win_w).abs() <= 4
+            && (ch - win_h).abs() <= 4
+        {
+            (
+                (window.rect.left - win_rect.left).max(0),
+                (window.rect.top - win_rect.top).max(0),
+            )
+        } else {
+            let cand_left = (window.rect.left - win_rect.left).max(0);
+            let cand_top = (window.rect.top - win_rect.top).max(0);
+            if cand_left + ext_w <= cw && cand_top + ext_h <= ch {
+                (cand_left, cand_top)
+            } else {
+                (0, 0)
+            }
+        };
         Ok(Bitmap {
             pixels: buffer,
             width: w,
             height: h,
-            left: 0,
-            top: 0,
+            left,
+            top,
+            src_scale_x: 1.0,
+            src_scale_y: 1.0,
         })
     }
 }

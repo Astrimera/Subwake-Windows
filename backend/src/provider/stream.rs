@@ -19,9 +19,14 @@ pub fn frames(response: reqwest::Response) -> impl Stream<Item = Result<Frame>> 
         while let Some(chunk) = body.next().await {
             let chunk = chunk.map_err(|error| {
                 Fault::upstream_transport(if error.is_timeout() {
-                    "upstream stream timed out"
+                    "upstream stream timed out".to_owned()
                 } else {
-                    "upstream stream disconnected"
+                    let detail = super::describe_transport_cause(&error);
+                    if detail.is_empty() {
+                        "upstream stream disconnected".to_owned()
+                    } else {
+                        format!("upstream stream disconnected ({detail})")
+                    }
                 })
             })?;
             received += chunk.len();
@@ -50,11 +55,25 @@ pub fn frames(response: reqwest::Response) -> impl Stream<Item = Result<Frame>> 
             }
         }
         // Some compatible providers close the stream without a trailing blank line.
+        // If EOF arrives mid-frame and leaves truncated JSON, classify as transient transport disconnect
+        // so the retry loop can recover cleanly (complete malformed events terminated by `\n\n`
+        // still fail immediately in the loop above).
+        let had_unterminated_line = !pending.is_empty();
         if let Some(line) = pending.strip_prefix(b"data:") {
             if !data.is_empty() { data.push(b'\n'); }
             data.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
         }
-        if !data.is_empty() { yield decode(&data)?; }
+        if !data.is_empty() {
+            match decode(&data) {
+                Ok(frame) => yield frame,
+                Err(_) if had_unterminated_line => {
+                    Err(Fault::upstream_transport(
+                        "upstream SSE stream disconnected mid-event",
+                    ))?;
+                }
+                Err(err) => Err(err)?,
+            }
+        }
     }
 }
 
@@ -73,9 +92,14 @@ pub async fn json_response(response: reqwest::Response) -> Result<Value> {
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| {
             Fault::upstream_transport(if error.is_timeout() {
-                "upstream response body timed out"
+                "upstream response body timed out".to_owned()
             } else {
-                "upstream response disconnected"
+                let detail = super::describe_transport_cause(&error);
+                if detail.is_empty() {
+                    "upstream response disconnected".to_owned()
+                } else {
+                    format!("upstream response disconnected ({detail})")
+                }
             })
         })?;
         if data.len() + chunk.len() > LIMIT {

@@ -91,8 +91,22 @@ async fn create_chat(
     Ok(Json(json!(s.store.create_chat(body).await?)))
 }
 
-async fn chat(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    Ok(Json(json!(s.store.chat(&id).await?)))
+#[derive(Deserialize)]
+struct ChatDetail {
+    #[serde(default)]
+    include_context: bool,
+}
+
+async fn chat(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(query): Query<ChatDetail>,
+) -> Result<Json<Value>> {
+    let mut chat = json!(s.store.chat(&id).await?);
+    if query.include_context {
+        chat["context_usage"] = s.store.latest_context_usage(&id).await?;
+    }
+    Ok(Json(chat))
 }
 
 async fn change_chat(

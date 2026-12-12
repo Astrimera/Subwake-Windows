@@ -180,12 +180,15 @@ impl Store {
                 || input.spec.model != previous.spec.model
             {
                 return Err(Fault::invalid(
-                    "only the display name of a subscription model can be edited",
+                    "only the name and context window of a subscription model can be edited",
                 ));
             }
             let display_name = input.spec.name;
             input.spec = previous.spec.clone();
             input.spec.name = display_name;
+            if let Some(choice) = input.context_selection {
+                input.spec.select_context(choice)?;
+            }
             sqlx::query("INSERT OR REPLACE INTO preferences(key,value) VALUES(?,?)")
                 .bind(format!("subscription_model_name:{}", previous.id))
                 .bind(&input.spec.name)
@@ -195,6 +198,11 @@ impl Store {
             return Err(Fault::invalid(
                 "subscription models are created by account sync",
             ));
+        }
+        if input.spec.auth == ModelAuth::Api
+            && (input.context_selection.is_some() || input.spec.context_policy.is_some())
+        {
+            return Err(Fault::invalid("context policies are only for subscription models"));
         }
         let link = input
             .service_id

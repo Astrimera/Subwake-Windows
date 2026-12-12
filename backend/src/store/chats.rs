@@ -44,6 +44,8 @@ pub struct ChatFilter<'a> {
     pub limit: Option<i64>,
     pub cursor: Option<&'a str>,
     pub scope: Option<&'a str>,
+    pub managed_by: Option<&'a str>,
+    pub active_only: bool,
     pub mode: Option<ChatMode>,
 }
 
@@ -212,6 +214,8 @@ impl Store {
             limit,
             cursor,
             scope,
+            managed_by,
+            active_only,
             mode,
         } = filter;
         if search.len() > 512 {
@@ -230,6 +234,8 @@ impl Store {
              ", chat_run_state!(), " AS run_state
              FROM chats c LEFT JOIN projects p ON p.id=c.project_id
              WHERE (? OR c.archived=0) AND (? IS NULL OR c.id=? OR c.parent_id=?)
+             AND (? IS NULL OR p.manager_chat_id=?)
+             AND (NOT ? OR run_state NOT IN ('succeeded','failed','cancelled'))
              AND (? IS NOT NULL OR c.is_responsibility = 0)
              AND (? IS NULL OR c.mode=?)
              AND (? IS NULL OR ? != 'quick' OR ? IS NOT NULL OR c.kind != 'agent')
@@ -244,9 +250,10 @@ impl Store {
              AND (? IS NULL OR (-priority,-c.updated_at,c.id) > (?,?,?))
              ORDER BY priority DESC,c.updated_at DESC,c.id LIMIT ?"))
             .bind(archived).bind(scope).bind(scope).bind(scope)
-            .bind(scope)
+            .bind(managed_by).bind(managed_by).bind(active_only)
+            .bind(scope.or(managed_by))
             .bind(mode).bind(mode)
-            .bind(mode).bind(mode).bind(scope)
+            .bind(mode).bind(mode).bind(scope.or(managed_by))
             .bind(project).bind(project).bind(project).bind(project)
             .bind(search).bind(search).bind(search).bind(search).bind(search).bind(search)
             .bind(cursor).bind(key.as_ref().map(|key|key.0)).bind(key.as_ref().map(|key|key.1))

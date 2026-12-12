@@ -343,7 +343,7 @@ impl Store {
         usage: Value,
     ) -> Result<()> {
         self.record_reply_with_continuation(run, item, calls, usage, false)
-            .await
+            .await.map(|_| ())
     }
 
     pub async fn record_reply_with_continuation(
@@ -353,7 +353,7 @@ impl Store {
         calls: &[Call],
         usage: Value,
         needs_follow_up: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<i64>> {
         let mut tx = self.write().await?;
         let current = require_run(&mut tx, &run.id).await?;
         if current.state != "running" || current.cancel_requested {
@@ -414,7 +414,8 @@ impl Store {
                 "model_id": run.model_id, "effort": run.effort, "usage": stored_usage}),
             )
             .await?;
-            return self.commit(tx).await;
+            self.commit(tx).await?;
+            return Ok(None);
         }
         let seq = append(&mut tx, &run.chat_id, Some(run), item).await?;
         for call in calls {
@@ -451,7 +452,8 @@ impl Store {
         if !calls.is_empty() && current.task_id.is_some() {
             maybe_report_midrun_progress(&mut tx, &current).await?;
         }
-        self.commit(tx).await
+        self.commit(tx).await?;
+        Ok(Some(seq))
     }
 
     pub async fn reopen_answer_for_hook(&self, run: &Run) -> Result<()> {

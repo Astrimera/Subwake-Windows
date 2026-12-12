@@ -218,6 +218,36 @@ pub fn observe_response(
     }
 }
 
+/// Drop cached load-balancer cookies (`__oailb`/`__cflb`) and `x-codex-turn-state`
+/// for this `(session, turn, account, endpoint)` after an upstream failure so retries
+/// are not pinned to an unhealthy backend replica or stale Cloudflare edge cookie.
+pub fn clear_turn_affinity(
+    endpoint: &Url,
+    access: &ChatgptAccess,
+    session_id: Option<&str>,
+    turn_id: Option<&str>,
+) {
+    let scope = endpoint_scope(endpoint);
+    let state = STATE.get_or_init(Default::default);
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(sid) = non_empty(session_id) {
+        let key = AffinityKey {
+            id: sid.to_owned(),
+            account_id: access.account_id.clone(),
+            scope: scope.clone(),
+        };
+        guard.cookies.remove(&key);
+    }
+    if let Some(tid) = non_empty(turn_id) {
+        let key = AffinityKey {
+            id: tid.to_owned(),
+            account_id: access.account_id.clone(),
+            scope,
+        };
+        guard.turn_states.remove(&key);
+    }
+}
+
 fn evict_oldest<K: Clone + Eq + std::hash::Hash, V>(
     map: &mut HashMap<K, V>,
     timestamp: impl Fn(&V) -> Instant,
@@ -294,6 +324,7 @@ mod tests {
             row_id: format!("row-{account}"),
             access_token: "tok".into(),
             account_id: account.into(),
+            client_version: "0.177.3".into(),
         }
     }
 
@@ -376,5 +407,19 @@ mod tests {
         .unwrap();
         assert!(failover.headers().get(X_CODEX_TURN_STATE_HEADER).is_none());
         assert!(failover.headers().get(COOKIE).is_none());
+
+        // Clearing turn affinity drops both LB cookies and turn_state for the failed scope.
+        clear_turn_affinity(&endpoint, &acc_a, Some("chat-aff-1"), Some("run-aff-1"));
+        let retried = apply_headers(
+            client.post(endpoint.clone()),
+            &endpoint,
+            &acc_a,
+            Some("chat-aff-1"),
+            Some("run-aff-1"),
+        )
+        .build()
+        .unwrap();
+        assert!(retried.headers().get(X_CODEX_TURN_STATE_HEADER).is_none());
+        assert!(retried.headers().get(COOKIE).is_none());
     }
 }
