@@ -1,3 +1,4 @@
+import { removeLocalProject } from "./lib/localProjects";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppPageId,
@@ -2085,6 +2086,18 @@ export function App() {
           break;
         }
 
+        case "project.removed": {
+          const id = ev.data?.project_id;
+          setV1Projects((prev) => prev.filter((project) => project.id !== id));
+          setNewTarget((prev) =>
+            prev?.kind === "project" && prev.projectId === id ? { kind: "loose" } : prev
+          );
+          setQuickNewTarget((prev) =>
+            prev?.kind === "project" && prev.projectId === id ? { kind: "loose" } : prev
+          );
+          break;
+        }
+
         case "project.saved": {
           void v1Api
             .listProjects()
@@ -2461,6 +2474,7 @@ export function App() {
     () =>
       allSessions.filter((s) =>
         (s.mode || "workspace") !== "quick" && !s.archived &&
+        (!s.project_id || projectsById.has(s.project_id)) &&
         chatsById.get(s.id)?.kind !== "agent" &&
         !chatsById.get(s.id)?.is_responsibility &&
         !s.is_responsibility &&
@@ -3034,6 +3048,16 @@ export function App() {
   }, [bridgeAvailable, handleStartNewChat, handleStartNewQuickChat, pushToast]);
 
   createProjectRef.current = async () => { await handleCreateProject(); };
+
+  const handleRemoveProject = useCallback(async (project: LocalProject) => {
+    try {
+      await removeLocalProject(project.cwd);
+      await v1Api.removeProject(project.id);
+      setV1Projects((prev) => prev.filter((entry) => entry.id !== project.id));
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : String(error), "error");
+    }
+  }, [pushToast]);
 
   const handleReviewGitChanges = useCallback((prompt: string) => {
     setWorkPanel(null);
@@ -4346,6 +4370,7 @@ export function App() {
                 onSelectSession={handleSelectSession}
                 onStartNewChat={handleStartNewChat}
                 onCreateProject={() => void handleCreateProject()}
+                onRemoveProject={(project) => void handleRemoveProject(project)}
                 onOpenGlobal={handleOpenGlobal}
                 onOpenHistory={() => setHistoryOpen(true)}
                 onOpenModels={() => {
@@ -4864,8 +4889,6 @@ export function App() {
                     onChangeChatDensity={setChatDensity}
                     connections={connections}
                     onConnectionsUpdated={() => void refreshV1Snapshot({ startStream: false })}
-                    projects={projects}
-                    onProjectsUpdated={() => void refreshV1Snapshot({ startStream: false })}
                     backendReady={backendReady}
                     backendError={backendError}
                     onReconnectBackend={() => void refreshV1Snapshot({ startStream: true })}

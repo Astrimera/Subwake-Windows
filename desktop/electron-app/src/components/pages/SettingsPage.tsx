@@ -1,3 +1,4 @@
+import { addLocalProject, removeLocalProject } from "../../lib/localProjects";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AccountsState,
@@ -162,8 +163,6 @@ export interface SettingsPageProps {
   onChangeChatDensity?: (density: ChatDensity) => void;
   connections: ModelConnections | null;
   onConnectionsUpdated: () => void;
-  projects: LocalProject[];
-  onProjectsUpdated: (projects: LocalProject[]) => void;
   backendReady?: boolean;
   backendError?: string;
   onReconnectBackend?: () => void;
@@ -717,8 +716,6 @@ export function SettingsPage({
   onChangeChatDensity,
   connections,
   onConnectionsUpdated,
-  projects,
-  onProjectsUpdated,
   backendReady = true,
   backendError = "",
   onReconnectBackend,
@@ -894,7 +891,20 @@ export function SettingsPage({
 
   // Projects state
   const [nativeProjects, setNativeProjects] = useState<NativeProject[]>([]);
+  const [projects, setProjects] = useState<LocalProject[]>([]);
   const [projectsBusy, setProjectsBusy] = useState(false);
+
+  const loadLocalProjects = useCallback(async () => {
+    try {
+      setProjects(await desktopBridge.listProjects());
+    } catch {
+      // Local projects are unavailable without the desktop bridge.
+    }
+  }, []);
+
+  useEffect(() => {
+    if (section === "projects") void loadLocalProjects();
+  }, [section, loadLocalProjects]);
 
   // Memory, Experimental Features & Diagnostics state
   const [memoryStatus, setMemoryStatus] = useState<NativeMemoryStatus | null>(null);
@@ -1262,6 +1272,9 @@ export function SettingsPage({
             })
             .catch(() => {});
         }
+      } else if (evt.kind === "project.removed") {
+        setV1Projects((prev) => prev.filter((project) => project.id !== evt.data?.project_id));
+        void loadLocalProjects();
       } else if (evt.kind === "project.saved") {
         void loadV1Projects();
       } else if (evt.kind === "legacy.imported") {
@@ -1270,7 +1283,7 @@ export function SettingsPage({
       }
     });
     return () => unsubscribe();
-  }, [hasV1Bridge, v1OpenCapsId, loadV1ModelsSection, loadV1Projects]);
+  }, [hasV1Bridge, v1OpenCapsId, loadV1ModelsSection, loadV1Projects, loadLocalProjects]);
 
   // Load multi-account pool whenever Account section is opened or connections change
   useEffect(() => {
@@ -2504,7 +2517,6 @@ export function SettingsPage({
       if (picked.canceled || !picked.path) return;
       const folderPath = picked.path;
       const label = picked.label || basename(folderPath);
-      const normKey = normalizePath(folderPath);
 
       if (hasV1Bridge) {
         try {
@@ -2514,20 +2526,12 @@ export function SettingsPage({
         }
       }
 
-      const alreadyLocal = projects.some((p) => normalizePath(p.cwd) === normKey);
-      if (!alreadyLocal) {
-        const nextLocal: LocalProject[] = [
-          ...projects,
-          {
-            id: makeRequestId(),
-            cwd: folderPath,
-            label,
-            createdAt: Date.now(),
-          },
-        ];
-        const saved = await desktopBridge.saveProjects(nextLocal);
-        onProjectsUpdated(saved);
-      }
+      setProjects(await addLocalProject({
+        id: makeRequestId(),
+        cwd: folderPath,
+        label,
+        createdAt: Date.now(),
+      }));
 
       await loadV1Projects();
       await onV1RefreshRef.current?.();
@@ -2539,8 +2543,6 @@ export function SettingsPage({
   }, [
     projectsBusy,
     hasV1Bridge,
-    projects,
-    onProjectsUpdated,
     loadV1Projects,
   ]);
 
@@ -2549,12 +2551,10 @@ export function SettingsPage({
       if (projectsBusy) return;
       setProjectsBusy(true);
       try {
-        if (entry.localId || projects.some((p) => normalizePath(p.cwd) === entry.key)) {
-          const filtered = projects.filter(
-            (p) => p.id !== entry.localId && normalizePath(p.cwd) !== entry.key
-          );
-          const saved = await desktopBridge.saveProjects(filtered);
-          onProjectsUpdated(saved);
+        setProjects(await removeLocalProject(entry.path));
+        if (entry.v1Id) {
+          await v1Api.removeProject(entry.v1Id);
+          setV1Projects((prev) => prev.filter((project) => project.id !== entry.v1Id));
         }
       } catch (err) {
         notifyRef.current?.(errorMessage(err), "error");
@@ -2562,7 +2562,7 @@ export function SettingsPage({
         setProjectsBusy(false);
       }
     },
-    [projectsBusy, projects, onProjectsUpdated]
+    [projectsBusy]
   );
 
   const handleOpenFolder = useCallback(async (folderPath: string) => {

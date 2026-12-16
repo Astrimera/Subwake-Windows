@@ -66,6 +66,7 @@ cargo test --locked
 | `POST /admin/shutdown` | 返回 `{ok:true}` 后停止接单 |
 | `POST /admin/quit` | 持久化用户的退出请求并返回 `{ok:true}`。进程退出时取消所有未结束轮次和待审批调用，将待回报写入历史。退出被打断时，下次启动先完成取消，再恢复调度 |
 | `GET /projects` | `{projects}`，项目的 `manager_chat_id` 是固定负责人会话 ID，首次启动前为空 |
+| `DELETE /projects/{id}` | `{ok:true}`，从项目列表移除该项目，保留目录和会话。重新添加同一路径会恢复原项目 |
 | `POST /projects` | `{title,root}`，根目录为已存在、绝对、可解析的项目目录。同一路径更新标题 |
 | `GET /chats` | `{chats,next_cursor}`。可用 `mode=quick` 或 `mode=workspace` 筛选。查询 `project` 接受项目 ID、名称或登记路径，`search` 匹配标题和历史文本。`archived=true` 包含归档。续页使用同样的筛选条件和 `cursor` |
 | `POST /chats` | `{title?,project_id?,settings?,mode?}`，返回 `Chat`。`mode` 接受 `quick` 或 `workspace`，默认 `workspace` |

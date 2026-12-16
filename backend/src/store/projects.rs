@@ -59,7 +59,7 @@ pub(super) async fn project_manager(
 }
 
 async fn registered(db: &mut SqliteConnection) -> Result<Vec<Project>> {
-    Ok(sqlx::query_as("SELECT * FROM projects ORDER BY title,id")
+    Ok(sqlx::query_as("SELECT * FROM projects WHERE removed=0 ORDER BY title,id")
         .fetch_all(db)
         .await?)
 }
@@ -245,7 +245,7 @@ impl Store {
         let mut tx = self.write().await?;
         let existing = if let Some(run) = coordinator {
             assert_active(&mut tx, run).await?;
-            sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE root=?")
+            sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE root=? AND removed=0")
                 .bind(path)
                 .fetch_optional(&mut *tx)
                 .await?
@@ -258,7 +258,8 @@ impl Store {
         let title = existing.as_ref().map_or(title, |project| project.title.as_str());
         let project: Project = sqlx::query_as(
             "INSERT INTO projects(id,title,root) VALUES(?,?,?)
-             ON CONFLICT(root) DO UPDATE SET title=excluded.title,workspace_trusted=1 RETURNING *",
+             ON CONFLICT(root) DO UPDATE SET title=excluded.title,workspace_trusted=1,removed=0
+             RETURNING *",
         )
         .bind(id())
         .bind(title)
@@ -276,6 +277,28 @@ impl Store {
         .await?;
         self.commit(tx).await?;
         Ok((project, existing.is_none()))
+    }
+
+    pub async fn remove_project(&self, project_id: &str) -> Result<()> {
+        let mut tx = self.write().await?;
+        // Keep the project row for chats that reference it and for re-adding this folder.
+        let updated = sqlx::query("UPDATE projects SET removed=1 WHERE id=? AND removed=0")
+            .bind(project_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if updated > 0 {
+            event(
+                &mut tx,
+                "project.removed",
+                None,
+                None,
+                None,
+                json!({"project_id":project_id}),
+            )
+            .await?;
+        }
+        self.commit(tx).await
     }
 
     pub async fn projects(&self) -> Result<Vec<Project>> {

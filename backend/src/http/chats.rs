@@ -7,7 +7,7 @@ use crate::store::{
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub fn routes() -> Router<Arc<Service>> {
     Router::new()
         .route("/projects", get(projects).post(create_project))
+        .route("/projects/{id}", delete(remove_project))
         .route("/chats", get(chats).post(create_chat))
         .route("/chats/{id}", get(chat).patch(change_chat))
         .route("/chats/{id}/messages", get(messages))
@@ -64,6 +65,14 @@ async fn create_project(
     Ok(Json(json!(
         s.store.create_project(body.title, body.root).await?
     )))
+}
+
+async fn remove_project(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    s.store.remove_project(&id).await?;
+    Ok(Json(json!({"ok":true})))
 }
 
 async fn chats(State(s): State<Arc<Service>>, Query(filter): Query<Filter>) -> Result<Json<Value>> {

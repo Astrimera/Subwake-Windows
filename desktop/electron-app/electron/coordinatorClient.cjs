@@ -56,6 +56,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/admin\/shutdown$/, methods: new Set(["POST"]) },
 
   { pattern: /^\/projects$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/projects\/[^/]+$/, methods: new Set(["DELETE"]) },
   { pattern: /^\/projects\/[^/]+\/context$/, methods: new Set(["GET"]) },
 
   { pattern: /^\/chats$/, methods: new Set(["GET", "POST"]) },
