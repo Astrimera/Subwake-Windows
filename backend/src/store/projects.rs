@@ -16,12 +16,8 @@ pub(super) async fn project_manager(
         .project_id
         .clone()
         .ok_or_else(|| Fault::invalid("choose a project"))?;
-    let (existing, title): (Option<String>, String) =
-        sqlx::query_as("SELECT manager_chat_id,title FROM projects WHERE id=?")
-            .bind(&project)
-            .fetch_optional(&mut *db)
-            .await?
-            .ok_or_else(|| Fault::missing("project"))?;
+    let record = require_registered(db, &project).await?;
+    let (existing, title) = (record.manager_chat_id, record.title);
     if let Some(id) = existing {
         let mut chat = require_chat(db, &id).await?;
         if chat.archived {
@@ -56,6 +52,14 @@ pub(super) async fn project_manager(
     )
     .await?;
     Ok(chat)
+}
+
+pub(super) async fn require_registered(db: &mut SqliteConnection, id: &str) -> Result<Project> {
+    sqlx::query_as("SELECT * FROM projects WHERE id=? AND removed=0")
+        .bind(id)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| Fault::missing("project"))
 }
 
 async fn registered(db: &mut SqliteConnection) -> Result<Vec<Project>> {
@@ -95,6 +99,26 @@ pub(super) async fn managed_chat(
     .fetch_optional(db)
     .await?
     .ok_or_else(|| Fault::missing("accessible project chat"))
+}
+
+async fn ensure_idle(db: &mut SqliteConnection, key: &str) -> Result<()> {
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM runs r JOIN chats c ON c.id=r.chat_id
+            WHERE c.project_id=?1 AND r.state NOT IN ('succeeded','failed','cancelled'))
+         OR EXISTS(SELECT 1 FROM responsibility_probe_slots s JOIN responsibilities w ON w.id=s.responsibility_id
+            WHERE w.project_id=?1 AND s.state='running' AND s.checked_at>?2)
+         OR EXISTS(SELECT 1 FROM task_worktrees wt JOIN tasks t ON wt.task_id=t.id
+            JOIN chats c ON c.id=t.target_chat_id WHERE c.project_id=?1
+            AND wt.state='active' AND t.state IN ('open','review'))",
+    )
+    .bind(key)
+    .bind(crate::types::now().saturating_sub(60_000))
+    .fetch_one(db)
+    .await?;
+    if busy {
+        return Err(Fault::conflict("finish active project work before changing its folder"));
+    }
+    Ok(())
 }
 
 impl Store {
@@ -256,6 +280,12 @@ impl Store {
             return Ok((project.clone(), false));
         }
         let title = existing.as_ref().map_or(title, |project| project.title.as_str());
+        let restored: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE root=? AND removed=1)",
+        )
+        .bind(path)
+        .fetch_one(&mut *tx)
+        .await?;
         let project: Project = sqlx::query_as(
             "INSERT INTO projects(id,title,root) VALUES(?,?,?)
              ON CONFLICT(root) DO UPDATE SET title=excluded.title,workspace_trusted=1,removed=0
@@ -272,32 +302,61 @@ impl Store {
             coordinator.map(|run| run.chat_id.as_str()),
             coordinator.map(|run| run.id.as_str()),
             None,
-            json!({"project_id":project.id}),
+            json!({"project_id":project.id,"restored":restored}),
         )
         .await?;
         self.commit(tx).await?;
         Ok((project, existing.is_none()))
     }
 
+    // Older clients remove by ID only. New clients also bind confirmation to
+    // the path shown in the dialog, even if the directory no longer exists.
     pub async fn remove_project(&self, project_id: &str) -> Result<()> {
+        self.remove_project_if_current(project_id, None).await
+    }
+
+    pub(crate) async fn remove_project_if_current(
+        &self,
+        key: &str,
+        previous_root: Option<&str>,
+    ) -> Result<()> {
         let mut tx = self.write().await?;
-        // Keep the project row for chats that reference it and for re-adding this folder.
-        let updated = sqlx::query("UPDATE projects SET removed=1 WHERE id=? AND removed=0")
-            .bind(project_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if updated > 0 {
-            event(
-                &mut tx,
-                "project.removed",
-                None,
-                None,
-                None,
-                json!({"project_id":project_id}),
-            )
-            .await?;
+        let Some(project) = sqlx::query_as::<_, Project>(
+            "SELECT * FROM projects WHERE id=? AND removed=0",
+        )
+        .bind(key)
+        .fetch_optional(&mut *tx)
+        .await?
+        else {
+            // Retrying a completed removal is harmless.
+            return Ok(());
+        };
+        if previous_root.is_some_and(|root| root != project.root) {
+            return Err(Fault::conflict("project folder changed since selection"));
         }
+        ensure_idle(&mut tx, key).await?;
+        let scheduled: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM responsibilities WHERE project_id=? AND paused=0)",
+        )
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if scheduled {
+            return Err(Fault::conflict("pause project responsibilities before removing it"));
+        }
+        sqlx::query("UPDATE projects SET removed=1,workspace_trusted=0 WHERE id=?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM project_mcp_consents WHERE project_id=?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM preferences WHERE key=?")
+            .bind(format!("project_hooks:{key}:{}", project.root))
+            .execute(&mut *tx)
+            .await?;
+        event(&mut tx, "project.removed", None, None, None, json!({"project_id":key})).await?;
         self.commit(tx).await
     }
 

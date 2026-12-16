@@ -153,6 +153,7 @@ describe("v1 route allowlist validation", () => {
       ["POST", "/admin/shutdown"],
       ["GET", "/projects"],
       ["POST", "/projects"],
+      ["DELETE", "/projects/proj_1"],
       ["GET", "/projects/proj_1/context?directory=src"],
       ["GET", "/chats?archived=true&limit=50"],
       ["GET", "/chats?mode=quick&limit=100"],

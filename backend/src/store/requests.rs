@@ -223,6 +223,9 @@ async fn insert_run(
     if chat.archived {
         return Err(Fault::conflict("unarchive the chat before sending"));
     }
+    if let Some(project) = &chat.project_id {
+        super::projects::require_registered(db, project).await?;
+    }
     validate_input(db, &chat.id, &request.input).await?;
     let mut cli_worker_id = chat.settings.acp_worker_id.clone();
     if cli_worker_id.is_none()

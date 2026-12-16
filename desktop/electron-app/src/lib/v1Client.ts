@@ -128,7 +128,8 @@ export const v1Api = {
 
   /* Projects */
   listProjects: () => v1Call<{ projects: V1Project[] }>("GET", "/projects"),
-  removeProject: (id: string) => v1Call<{ ok: boolean }>("DELETE", `/projects/${enc(id)}`),
+  removeProject: (id: string, previous_root: string) =>
+    v1Call<{ ok: boolean }>("DELETE", `/projects/${enc(id)}`, { previous_root }),
   projectHooks: (id: string, signal?: AbortSignal) =>
     v1Call<V1ProjectHooks>("GET", `/projects/${enc(id)}/hooks`, undefined, { signal }),
   approveProjectHooks: (id: string, revision: string) =>

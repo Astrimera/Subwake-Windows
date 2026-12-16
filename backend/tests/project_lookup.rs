@@ -26,11 +26,14 @@ async fn removing_project_persists_and_readding_preserves_history_and_files() ->
         .post("/chats", json!({"project_id":project_id}))
         .await?;
     let project_path = format!("/projects/{project_id}");
-    for _ in 0..2 {
-        let response = backend
-            .client
-            .delete(format!("{}{project_path}", backend.url))
-            .bearer_auth(&backend.token)
+    let remove = || backend.client.delete(format!("{}{project_path}", backend.url))
+        .bearer_auth(&backend.token);
+    let stale = remove().json(&json!({"previous_root":"stale"})).send().await?;
+    assert_eq!(stale.status(), 409);
+    assert_eq!(array(&backend.get("/projects").await?["projects"]).len(), 1);
+    // Keep retries from older clients without a request body working too.
+    for request in [remove().json(&json!({"previous_root":project["root"]})), remove()] {
+        let response = request
             .send()
             .await?;
         assert_eq!(response.error_for_status()?.json::<Value>().await?["ok"], true);

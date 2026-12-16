@@ -70,6 +70,56 @@ pub(super) async fn claim(store: &Store) -> Result<Run> {
 const ALL_LANES: [RunLane; 3] = [RunLane::Coordinator, RunLane::Manager, RunLane::Execution];
 
 #[tokio::test]
+async fn project_removal_persists_without_deleting_files_chats_or_the_manager() -> Result<()> {
+    let (data, store) = fresh().await?;
+    let dir = tempfile::tempdir()?;
+    let sentinel = dir.path().join("keep.txt");
+    std::fs::write(&sentinel, "preserve")?;
+    let root = dir.path().display().to_string();
+    let project = store.create_project("temporary".into(), root.clone()).await?;
+    let create = |mode: &str| serde_json::from_value::<NewChat>(
+        json!({"project_id":project.id,"mode":mode}),
+    );
+    let manager = store.create_chat(create("workspace")?).await?;
+    let quick = store.create_chat(create("quick")?).await?;
+    let visible = || super::ChatFilter { project: Some(project.id.as_str()), ..Default::default() };
+    assert!(store.remove_project_if_current(&project.id, Some("stale")).await.is_err());
+    assert_eq!(store.find_chats(visible()).await?.rows.len(), 2);
+    store.remove_project_if_current(&project.id, Some(&project.root)).await?;
+    assert_eq!(std::fs::read_to_string(&sentinel)?, "preserve");
+    store.pool.close().await;
+    let store = Store::open(dunce::canonicalize(data.path())?).await?;
+    assert!(store.projects().await?.is_empty());
+    assert!(store.search_projects("temporary", None).await?.is_empty());
+    assert!(store.find_chats(visible()).await?.rows.is_empty());
+    assert_eq!(store.chat(&quick.id).await?.project_id.as_ref(), Some(&project.id));
+    assert!(store.workspace(&quick).await.is_err());
+    assert!(store.create_chat(create("workspace")?).await.is_err());
+    assert!(store.create_chat(create("quick")?).await.is_err());
+    assert!(store.submit(&quick.id, prompt("removed", "blocked")).await.is_err());
+    let restored = store.create_project("restored".into(), root).await?;
+    assert_eq!(restored.id, project.id);
+    assert_eq!(restored.manager_chat_id.as_ref(), Some(&manager.id));
+    assert_eq!(store.find_chats(visible()).await?.rows.len(), 2);
+    assert_eq!(store.workspace(&quick).await?, dunce::canonicalize(dir.path())?);
+    store.submit(&quick.id, prompt("busy", "test")).await?;
+    assert!(store.remove_project_if_current(&project.id, Some(&project.root)).await.is_err());
+    assert_eq!(store.projects().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_removal_works_when_the_directory_is_already_missing() -> Result<()> {
+    let (_data, store) = fresh().await?;
+    let dir = tempfile::tempdir()?;
+    let project = store.create_project("old".into(), dir.path().display().to_string()).await?;
+    dir.close()?;
+    store.remove_project_if_current(&project.id, Some(&project.root)).await?;
+    assert!(store.projects().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn project_manager_steers_or_queues_an_independent_chat_and_retries_once() -> Result<()> {
     let (_data, store) = fresh().await?;
     let workspace = tempfile::tempdir()?;

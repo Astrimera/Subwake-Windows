@@ -67,11 +67,24 @@ async fn create_project(
     )))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveProject {
+    previous_root: String,
+}
+
 async fn remove_project(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Value>> {
-    s.store.remove_project(&id).await?;
+    if body.is_empty() {
+        s.store.remove_project(&id).await?;
+    } else {
+        let request: RemoveProject = serde_json::from_slice(&body)
+            .map_err(|_| crate::error::Fault::invalid("expected previous_root"))?;
+        s.store.remove_project_if_current(&id, Some(&request.previous_root)).await?;
+    }
     Ok(Json(json!({"ok":true})))
 }
 

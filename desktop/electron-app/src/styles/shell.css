@@ -2439,6 +2439,37 @@ body.cy-is-resizing .cy-sidebar {
    5. Rename Modal
    ========================================================================== */
 
+.cy-modal.cy-remove-project {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  width: min(460px, calc(100vw - 32px));
+  padding: 0;
+  color: var(--fg-primary);
+  background-color: rgb(from var(--bg-elevated) r g b / 1);
+  overflow-wrap: anywhere;
+}
+
+.cy-remove-project::backdrop {
+  background: rgba(5, 8, 20, 0.4);
+}
+
+.cy-remove-project .cy-modal-body {
+  display: grid;
+  gap: 12px;
+  font-size: 13px;
+  line-height: 1.65;
+}
+
+.cy-remove-project .cy-mono {
+  color: var(--fg-secondary);
+  font-size: 12px;
+}
+
+.cy-remove-project [role="alert"] {
+  color: var(--tone-error);
+}
+
 .cy-rename-modal {
   width: min(460px, 100%);
 }

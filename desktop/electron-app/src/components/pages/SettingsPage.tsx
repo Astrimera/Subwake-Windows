@@ -1,4 +1,5 @@
-import { addLocalProject, removeLocalProject } from "../../lib/localProjects";
+import type { ProjectRemovalTarget } from "../RemoveProjectDialog";
+import { addLocalProject } from "../../lib/localProjects";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AccountsState,
@@ -163,6 +164,10 @@ export interface SettingsPageProps {
   onChangeChatDensity?: (density: ChatDensity) => void;
   connections: ModelConnections | null;
   onConnectionsUpdated: () => void;
+  v1Projects: V1Project[];
+  projects: LocalProject[];
+  onProjectsUpdated: (projects: LocalProject[]) => void;
+  onRemoveProject: (project: ProjectRemovalTarget) => void;
   backendReady?: boolean;
   backendError?: string;
   onReconnectBackend?: () => void;
@@ -716,6 +721,10 @@ export function SettingsPage({
   onChangeChatDensity,
   connections,
   onConnectionsUpdated,
+  v1Projects,
+  projects,
+  onProjectsUpdated,
+  onRemoveProject,
   backendReady = true,
   backendError = "",
   onReconnectBackend,
@@ -891,20 +900,16 @@ export function SettingsPage({
 
   // Projects state
   const [nativeProjects, setNativeProjects] = useState<NativeProject[]>([]);
-  const [projects, setProjects] = useState<LocalProject[]>([]);
   const [projectsBusy, setProjectsBusy] = useState(false);
 
-  const loadLocalProjects = useCallback(async () => {
-    try {
-      setProjects(await desktopBridge.listProjects());
-    } catch {
-      // Local projects are unavailable without the desktop bridge.
-    }
-  }, []);
-
   useEffect(() => {
-    if (section === "projects") void loadLocalProjects();
-  }, [section, loadLocalProjects]);
+    if (section !== "projects") return;
+    let current = true;
+    void desktopBridge.listProjects().then((items) => {
+      if (current) onProjectsUpdated(items);
+    }).catch(() => {});
+    return () => { current = false; };
+  }, [section, onProjectsUpdated]);
 
   // Memory, Experimental Features & Diagnostics state
   const [memoryStatus, setMemoryStatus] = useState<NativeMemoryStatus | null>(null);
@@ -932,7 +937,6 @@ export function SettingsPage({
   const [v1Summary, setV1Summary] = useState<V1SummarySettings>(
     summarySettings || { model_id: null, automatic: true }
   );
-  const [v1Projects, setV1Projects] = useState<V1Project[]>([]);
   const [v1BackendAvailable, setV1BackendAvailable] = useState(Boolean(v1Capabilities || v1Models));
 
   // V1 Shared Model Services UI state
@@ -1215,19 +1219,6 @@ export function SettingsPage({
     }
   }, [hasV1Bridge, effectiveV1Caps]);
 
-  const loadV1Projects = useCallback(async () => {
-    if (!hasV1Bridge) return;
-    try {
-      const res = await v1Api.listProjects();
-      if (Array.isArray(res?.projects)) {
-        setV1Projects(res.projects);
-        setV1BackendAvailable(true);
-      }
-    } catch {
-      // Keep local/native projects functional if v1 projects unavailable
-    }
-  }, [hasV1Bridge]);
-
   // Fetch Rust v1 data lazily on section switch & initial mount
   useEffect(() => {
     if (!hasV1Bridge) return;
@@ -1236,8 +1227,6 @@ export function SettingsPage({
     }
     if (section === "models") {
       void loadV1ModelsSection();
-    } else if (section === "projects") {
-      void loadV1Projects();
     } else if (section === "memory") {
       void loadV1Diagnostics();
     }
@@ -1246,7 +1235,6 @@ export function SettingsPage({
     hasV1Bridge,
     effectiveV1Caps,
     loadV1ModelsSection,
-    loadV1Projects,
     loadV1Diagnostics,
   ]);
 
@@ -1272,18 +1260,12 @@ export function SettingsPage({
             })
             .catch(() => {});
         }
-      } else if (evt.kind === "project.removed") {
-        setV1Projects((prev) => prev.filter((project) => project.id !== evt.data?.project_id));
-        void loadLocalProjects();
-      } else if (evt.kind === "project.saved") {
-        void loadV1Projects();
       } else if (evt.kind === "legacy.imported") {
-        void loadV1Projects();
         void loadV1ModelsSection();
       }
     });
     return () => unsubscribe();
-  }, [hasV1Bridge, v1OpenCapsId, loadV1ModelsSection, loadV1Projects, loadLocalProjects]);
+  }, [hasV1Bridge, v1OpenCapsId, loadV1ModelsSection]);
 
   // Load multi-account pool whenever Account section is opened or connections change
   useEffect(() => {
@@ -2526,14 +2508,13 @@ export function SettingsPage({
         }
       }
 
-      setProjects(await addLocalProject({
+      onProjectsUpdated(await addLocalProject({
         id: makeRequestId(),
         cwd: folderPath,
         label,
         createdAt: Date.now(),
       }));
 
-      await loadV1Projects();
       await onV1RefreshRef.current?.();
     } catch (err) {
       notifyRef.current?.(errorMessage(err), "error");
@@ -2543,27 +2524,8 @@ export function SettingsPage({
   }, [
     projectsBusy,
     hasV1Bridge,
-    loadV1Projects,
+    onProjectsUpdated,
   ]);
-
-  const handleRemoveProject = useCallback(
-    async (entry: MergedProjectEntry) => {
-      if (projectsBusy) return;
-      setProjectsBusy(true);
-      try {
-        setProjects(await removeLocalProject(entry.path));
-        if (entry.v1Id) {
-          await v1Api.removeProject(entry.v1Id);
-          setV1Projects((prev) => prev.filter((project) => project.id !== entry.v1Id));
-        }
-      } catch (err) {
-        notifyRef.current?.(errorMessage(err), "error");
-      } finally {
-        setProjectsBusy(false);
-      }
-    },
-    [projectsBusy]
-  );
 
   const handleOpenFolder = useCallback(async (folderPath: string) => {
     try {
@@ -2634,7 +2596,7 @@ export function SettingsPage({
       setLegacyPreview((prev) =>
         prev ? { ...prev, committed: true, response } : null
       );
-      await Promise.all([loadV1Projects(), loadV1ModelsSection()]);
+      await loadV1ModelsSection();
       await onV1RefreshRef.current?.();
       connectionsUpdatedRef.current();
       notifyRef.current?.(t("v1.legacyStatusImported"), "success");
@@ -2645,7 +2607,7 @@ export function SettingsPage({
     } finally {
       setLegacyBusy(false);
     }
-  }, [legacyPreview, legacyBusy, loadV1Projects, loadV1ModelsSection, t]);
+  }, [legacyPreview, legacyBusy, loadV1ModelsSection, t]);
 
   const legacyStatusMeta = useCallback(
     (status: string): { label: string; tone: "done" | "active" | "warn" | "idle" } => {
@@ -6793,7 +6755,7 @@ export function SettingsPage({
                     type="button"
                     className="cy-btn cy-btn-ghost cy-btn-sm cy-model-del-btn"
                     disabled={projectsBusy}
-                    onClick={() => void handleRemoveProject(item)}
+                    onClick={() => onRemoveProject({ id: item.v1Id, label: item.label, cwd: item.path })}
                   >
                     <IconTrash size={13} />
                     <span>{t("settings.projectsRemove")}</span>

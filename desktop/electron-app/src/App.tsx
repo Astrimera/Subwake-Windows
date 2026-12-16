@@ -1,3 +1,4 @@
+import { RemoveProjectDialog, type ProjectRemovalTarget } from "./components/RemoveProjectDialog";
 import { removeLocalProject } from "./lib/localProjects";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -594,7 +595,28 @@ export function App() {
   const [coordinatorAsideMode, setCoordinatorAsideMode] = useState<AsideMode>("collapsed");
   const [topChatId, setTopChatId] = useState<string>("top");
   const [v1Projects, setV1Projects] = useState<V1Project[]>([]);
-  const [v1Chats, setV1Chats] = useState<V1ChatListRow[]>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [removingProject, setRemovingProject] = useState<ProjectRemovalTarget | null>(null);
+  const projectsById = useMemo(() => new Map(v1Projects.map((p) => [p.id, p])), [v1Projects]);
+  // A response started before a removal must not put the project back.
+  const projectRevision = useRef(0);
+  const reloadProjects = useCallback(async () => {
+    const revision = ++projectRevision.current;
+    const result = await v1Api.listProjects();
+    if (revision !== projectRevision.current) return;
+    setV1Projects(result.projects);
+    setProjectsLoaded(true);
+  }, []);
+  const forgetProject = useCallback((id: string) => {
+    projectRevision.current++;
+    setV1Projects((prev) => prev.filter((project) => project.id !== id));
+  }, []);
+  const [localProjects, setLocalProjects] = useState<LocalProject[]>([]);
+  const [savedChats, setV1Chats] = useState<V1ChatListRow[]>([]);
+  // Cached pages and late chat events can outlive a project registration.
+  const v1Chats = useMemo(() => savedChats.filter((chat) =>
+    !chat.project_id || projectsById.has(chat.project_id)
+  ), [savedChats, projectsById]);
   const [v1Runs, setV1Runs] = useState<V1Run[]>([]);
   const [v1Tasks, setV1Tasks] = useState<V1Task[]>([]);
   const [v1Approvals, setV1Approvals] = useState<V1Approval[]>([]);
@@ -1380,6 +1402,7 @@ export function App() {
     async (options?: { startStream?: boolean }) => {
       if (!bridgeAvailable) return;
       try {
+        const revision = projectRevision.current;
         const [capsRes, snapRes, extRes, rolesRes] = await Promise.allSettled([
           v1Api.capabilities(),
           v1Api.state(),
@@ -1411,15 +1434,10 @@ export function App() {
           const snapCursor = snap.cursor || 0;
           lastSeqRef.current = Math.max(prevSeq, snapCursor);
           setTopChatId(snap.top_chat_id || "top");
-          const nextProjects = snap.projects || [];
-          setV1Projects(nextProjects);
-          setNewTarget((prev) =>
-            prev?.kind === "project" &&
-            prev.projectId &&
-            !nextProjects.some((p) => p.id === prev.projectId)
-              ? { kind: "loose" }
-              : prev
-          );
+          if (revision === projectRevision.current) {
+            setV1Projects(snap.projects || []);
+            setProjectsLoaded(true);
+          }
           mergeV1ChatRows(snap.chats || []);
           setV1Tasks(snap.tasks || []);
           setV1Runs(snap.runs || []);
@@ -1619,14 +1637,39 @@ export function App() {
 
   activeChatIdRef.current = activeChat?.id || null;
 
+  useEffect(() => {
+    if (!projectsLoaded) return;
+    const removed = (target: NewChatTarget | null) =>
+      target?.kind === "project" && target.projectId && !projectsById.has(target.projectId);
+    if (removed(newTarget)) {
+      setNewTarget({ kind: "loose" });
+      setDraftSettings(defaultV1ChatSettings(v1IntensitySettings));
+      setIsNewDraft(false);
+      if (isNewDraft) setSelectedSessionId(topChatId);
+    }
+    if (removed(quickNewTarget)) {
+      setQuickNewTarget({ kind: "loose" });
+      setQuickDraftSettings(defaultV1ChatSettings(v1IntensitySettings));
+    }
+    if (quickProjectFilter && quickProjectFilter !== "__standalone__" && !projectsById.has(quickProjectFilter)) {
+      setQuickProjectFilter("");
+    }
+  }, [projectsLoaded, projectsById, newTarget, quickNewTarget, quickProjectFilter, isNewDraft, topChatId, v1IntensitySettings]);
+
   const restoredSelection = isQuickView
     ? (isNewQuickDraft ? null : selectedQuickChatId)
     : (isNewDraft ? null : selectedSessionId);
   useEffect(() => {
-    if (!backendReady || !v1Capabilities || !restoredSelection || activeChat?.id) return;
+    if (!backendReady || !v1Capabilities || !projectsLoaded || !restoredSelection || activeChat?.id) return;
     let current = true;
     void v1Api.getChat(restoredSelection).then(chat => {
-      if (current) mergeV1ChatRows([{ ...chat, unread: 0, run_state: null }]);
+      if (!current) return;
+      if (chat.project_id && !projectsById.has(chat.project_id)) {
+        if (isQuickView) setSelectedQuickChatId(null);
+        else setSelectedSessionId(topChatId);
+        return;
+      }
+      mergeV1ChatRows([{ ...chat, unread: 0, run_state: null }]);
     }).catch(error => {
       if (!current) return;
       const message = error instanceof Error ? error.message : String(error);
@@ -1642,7 +1685,7 @@ export function App() {
       setPollError(message);
     });
     return () => { current = false; };
-  }, [backendReady, v1Capabilities, restoredSelection, activeChat?.id, isQuickView, topChatId, mergeV1ChatRows]);
+  }, [backendReady, v1Capabilities, projectsLoaded, projectsById, restoredSelection, activeChat?.id, isQuickView, topChatId, mergeV1ChatRows]);
 
   // Load messages/inputs/files whenever selected chat changes
   useEffect(() => {
@@ -2087,22 +2130,17 @@ export function App() {
         }
 
         case "project.removed": {
-          const id = ev.data?.project_id;
-          setV1Projects((prev) => prev.filter((project) => project.id !== id));
-          setNewTarget((prev) =>
-            prev?.kind === "project" && prev.projectId === id ? { kind: "loose" } : prev
-          );
-          setQuickNewTarget((prev) =>
-            prev?.kind === "project" && prev.projectId === id ? { kind: "loose" } : prev
-          );
+          if (typeof ev.data?.project_id === "string") forgetProject(ev.data.project_id);
           break;
         }
 
         case "project.saved": {
-          void v1Api
-            .listProjects()
-            .then((r) => setV1Projects(r.projects || []))
-            .catch(() => {});
+          if (ev.data?.restored) {
+            projectRevision.current++;
+            void refreshV1Snapshot({ startStream: false });
+          } else {
+            void reloadProjects().catch(() => {});
+          }
           break;
         }
 
@@ -2396,10 +2434,7 @@ export function App() {
         case "legacy.imported": {
           const kind = typeof ev.data?.kind === "string" ? ev.data.kind : "";
           if (kind === "projects" || !kind) {
-            void v1Api
-              .listProjects()
-              .then((r) => setV1Projects(r.projects || []))
-              .catch(() => {});
+            void reloadProjects().catch(() => {});
           }
           if (kind === "models" || !kind) {
             void refreshModelCatalog().catch(() => {});
@@ -2417,13 +2452,12 @@ export function App() {
       offStatus();
       offEvent();
     };
-  }, [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, backendReady, loadChatDetails, mergeV1ChatRows, pushToast, recordSettledStreamKey, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId, updateStreamingDeltas]);
+  }, [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, backendReady, forgetProject, reloadProjects, loadChatDetails, mergeV1ChatRows, pushToast, recordSettledStreamKey, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId, updateStreamingDeltas]);
 
   /* ============================================================================
    * Derived View Models (Projects, Sessions, Connections, Active CoordState)
    * ========================================================================== */
 
-  const projectsById = useMemo(() => new Map(v1Projects.map((p) => [p.id, p])), [v1Projects]);
   const chatsById = useMemo(() => new Map(v1Chats.map((c) => [c.id, c])), [v1Chats]);
   // Keep the originating conversation when expanding the dock or visiting another workspace page.
   const browserChatPage = useRef<"subwake" | "quick">("subwake");
@@ -3031,6 +3065,7 @@ export function App() {
       const cwd = picked.path;
       const label = picked.label || basename(cwd);
       const saved = await v1Api.createProject(label, cwd);
+      projectRevision.current++;
       setV1Projects((prev) => {
         const exists = prev.some((p) => p.id === saved.id);
         return exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [...prev, saved];
@@ -3049,15 +3084,19 @@ export function App() {
 
   createProjectRef.current = async () => { await handleCreateProject(); };
 
-  const handleRemoveProject = useCallback(async (project: LocalProject) => {
-    try {
-      await removeLocalProject(project.cwd);
-      await v1Api.removeProject(project.id);
-      setV1Projects((prev) => prev.filter((entry) => entry.id !== project.id));
-    } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+  const handleRemoveProject = async (project: ProjectRemovalTarget) => {
+    if (project.id) {
+      if (!hasV1Feature(v1Capabilities, "project_removal")) {
+        throw new Error(t("sidebar.projectRemoveUnsupported"));
+      }
+      // A rejected removal must leave both the server and local list intact.
+      await v1Api.removeProject(project.id, project.cwd);
+      forgetProject(project.id);
     }
-  }, [pushToast]);
+    setLocalProjects(await removeLocalProject(project.cwd));
+    setRemovingProject(null);
+    pushToast(t("sidebar.projectRemoved", { name: project.label }), "done");
+  };
 
   const handleReviewGitChanges = useCallback((prompt: string) => {
     setWorkPanel(null);
@@ -4370,7 +4409,7 @@ export function App() {
                 onSelectSession={handleSelectSession}
                 onStartNewChat={handleStartNewChat}
                 onCreateProject={() => void handleCreateProject()}
-                onRemoveProject={(project) => void handleRemoveProject(project)}
+                onRemoveProject={setRemovingProject}
                 onOpenGlobal={handleOpenGlobal}
                 onOpenHistory={() => setHistoryOpen(true)}
                 onOpenModels={() => {
@@ -4588,7 +4627,8 @@ export function App() {
                   sessions={quickSearchQuery.trim()
                     ? (quickMatches.key === quickQueryKey
                       ? quickMatches.rows
-                          .filter((row) => row.kind !== "agent" && !row.is_responsibility)
+                          .filter((row) => row.kind !== "agent" && !row.is_responsibility &&
+                            (!row.project_id || projectsById.has(row.project_id)))
                           .map((row) =>
                             mapV1ChatToSessionSummary(chatsById.get(row.id) || row, projectsById, runsByChatId, v1Tasks)
                           )
@@ -4872,6 +4912,10 @@ export function App() {
               <RoomStation page="settings" selected={activePage === "settings"} className="cy-page-stage">
                 <ErrorBoundary label="SettingsPage">
                   <SettingsPage
+                    v1Projects={v1Projects}
+                    projects={localProjects}
+                    onProjectsUpdated={setLocalProjects}
+                    onRemoveProject={setRemovingProject}
                     desktopUpdate={desktopUpdate}
                     themePref={themePref}
                     onChangeTheme={setThemePref}
@@ -4982,6 +5026,14 @@ export function App() {
         onRetry={() => {}}
         onClose={() => setSummarySessionId(null)}
       />
+
+      {removingProject && (
+        <RemoveProjectDialog
+          project={removingProject}
+          onRemove={handleRemoveProject}
+          onCancel={() => setRemovingProject(null)}
+        />
+      )}
 
       <RenameModal
         session={renameSession}

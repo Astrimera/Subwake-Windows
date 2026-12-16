@@ -95,13 +95,7 @@ pub(crate) async fn insert_chat(
         "standalone"
     };
     if let Some(project) = &new.project_id {
-        let exists: i64 = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)")
-            .bind(project)
-            .fetch_one(&mut *db)
-            .await?;
-        if exists == 0 {
-            return Err(Fault::missing("project"));
-        }
+        super::projects::require_registered(db, project).await?;
     }
     let identifier = id();
     sqlx::query(
@@ -233,7 +227,8 @@ impl Store {
                AND COALESCE(json_extract(m.item,'$.text'),'') <> '') AS unread,
              ", chat_run_state!(), " AS run_state
              FROM chats c LEFT JOIN projects p ON p.id=c.project_id
-             WHERE (? OR c.archived=0) AND (? IS NULL OR c.id=? OR c.parent_id=?)
+             WHERE (c.project_id IS NULL OR p.removed=0)
+             AND (? OR c.archived=0) AND (? IS NULL OR c.id=? OR c.parent_id=?)
              AND (? IS NULL OR p.manager_chat_id=?)
              AND (NOT ? OR run_state NOT IN ('succeeded','failed','cancelled'))
              AND (? IS NOT NULL OR c.is_responsibility = 0)

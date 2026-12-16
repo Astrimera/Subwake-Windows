@@ -581,18 +581,11 @@ impl Store {
             .plan
             .validate_with_project(input.project_id.as_deref())?;
         nonempty(&input.request_id, 160, "request_id")?;
-        if let Some(pid) = input.project_id.as_deref() {
-            let exists: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE id=?)")
-                    .bind(pid)
-                    .fetch_one(&self.pool)
-                    .await?;
-            if !exists {
-                return Err(Fault::missing("project"));
-            }
-        }
         let hash = digest(&serde_json::to_vec(&input)?);
         let mut tx = self.write().await?;
+        if let Some(pid) = input.project_id.as_deref() {
+            super::projects::require_registered(&mut tx, pid).await?;
+        }
         if let Some((existing, old_hash)) = sqlx::query_as::<_, (String, String)>(
             "SELECT id,create_hash FROM responsibilities WHERE create_key=?",
         )
@@ -668,6 +661,9 @@ impl Store {
             ));
         }
         let paused = change.paused.unwrap_or(old.paused);
+        if !paused && let Some(pid) = old.project_id.as_deref() {
+            super::projects::require_registered(&mut tx, pid).await?;
+        }
         let provided_plan = change.plan.is_some();
         let mut plan = change.plan.unwrap_or_else(|| old.plan.clone());
         plan.normalize_credential_keys()?;
