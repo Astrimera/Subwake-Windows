@@ -71,6 +71,35 @@ app.whenReady().then(async () => {
   const parent = webContents.getAllWebContents().find((wc) => wc.getURL() === `${a}/`);
   assert.ok(parent);
   const js = (wc, source) => wc.executeJavaScript(source, true);
+  const runOnParent = (action, opts) =>
+    manager.runAction({ action, tab_id: parentId, _chat_id: "oauth-chat", ...opts });
+  await js(parent, "window.operationCount = 0");
+  for (const expression of [
+    "(() => { window.operationCount++; throw new SyntaxError('runtime failure'); })()",
+    "(() => { window.operationCount++; return Promise.reject(new Error('async failure')); })()",
+  ]) {
+    await assert.rejects(runOnParent("eval_js", { expression }), /failure/);
+  }
+  assert.equal(await js(parent, "window.operationCount"), 2);
+  assert.equal((await runOnParent("eval_js", { script: "const n = 8; return n + 4;" })).result, 12);
+  assert.equal((await runOnParent("eval_js", { expression: "Promise.resolve(4)" })).result, 4);
+  check("a throwing expression and a rejected promise never cause double execution");
+
+  await js(parent, `document.body.insertAdjacentHTML('beforeend',
+    '<input type="file" id="upload" multiple><input type="file" id="single">')`);
+  const files = ["file one.txt", "测试.txt"].map(name => path.join(profile, name));
+  files.forEach((file, i) => fs.writeFileSync(file, "sample " + i));
+  const upload = (selector, paths) => runOnParent("set_input_files", { selector, files: paths });
+  assert.equal((await upload("#upload", files)).files_attached, 2);
+  assert.deepEqual(await js(parent, "Array.from(document.querySelector('#upload').files, f => f.name)"),
+    files.map(file => path.basename(file)));
+  assert.equal(await js(parent, "document.querySelector('#upload').files[1].text()"), "sample 1");
+  await assert.rejects(upload("#single", files), /only one/);
+  await assert.rejects(upload("#upload", [path.join(profile, "missing.txt")]), /existing local file/);
+  await assert.rejects(upload("p", files), /file input/);
+  assert.equal(await js(parent, "document.querySelector('#upload').files.length"), 2);
+  await js(parent, "document.querySelectorAll('input[type=file]').forEach(el => el.remove())");
+  check("real Chromium file selection works without a previous document tree request");
   const readyChild = async (url) => until(() => webContents.getAllWebContents()
     .find((wc) => wc !== parent && wc.getURL() === url && !wc.isLoading()), url);
   await js(parent, `window.messages=[]; addEventListener("message",e=>{
@@ -239,6 +268,38 @@ app.whenReady().then(async () => {
     await slowLoad;
   }
   check("tab strip switches, opens and closes during an outstanding navigation; queued controls retain their tab");
+  // A slow destination must not be reported as a successful visit to the
+  // previous page. The retry belongs to exactly one tab and navigation.
+  let attempts = 0;
+  const stalled = await serve((req, res) => {
+    if (req.url === "/target?marker=private" && ++attempts === 1) return;
+    res.end("<title>Recovered</title>");
+  });
+  const heldId = slowTab.tab_id;
+  const stalledTab = () => manager.getStatus().tabs.find(t => t.id === heldId);
+  await assert.rejects(manager.runAction({
+    action: "navigate", tab_id: heldId, url: stalled + "/target?marker=private",
+    timeout_ms: 1000, include_snapshot: false,
+  }), { message: "Navigation timed out" });
+  await until(() => !stalledTab().loading, "stop after navigation timeout");
+  assert.equal(stalledTab().navigation_error, "timeout");
+  assert.equal(stalledTab().retry_host, new URL(stalled).host);
+  assert.equal(stalledTab().can_retry_stopped, true);
+  assert.equal(manager.getStatus().active_tab_id, formParentTabId);
+  const retry = { action: "reload", tab_id: heldId, retry_stopped: true, navigation_id: stalledTab().navigation_id };
+  const repeats = await Promise.all([userAction(retry), userAction(retry)]);
+  assert.equal(repeats.filter(r => r.ok).length, 1);
+  assert.equal(repeats.filter(r => r.cancelled).length, 1);
+  assert.equal(attempts, 2);
+  assert.equal(stalledTab().url, stalled + "/target?marker=private");
+  assert.equal(stalledTab().navigation_error, null);
+  const openTab = await userAction({ action: "open_tab", url: slowSite + "/before-close" });
+  const closingGuest = webContents.getAllWebContents().find(wc => wc.getURL() === slowSite + "/before-close");
+  closingGuest.once("did-finish-load", () => { void userAction({ action: "close_tab", tab_id: openTab.tab_id }); });
+  const interrupted = await userAction({ action: "navigate", tab_id: openTab.tab_id, url: slowSite + "/closing" });
+  assert.equal(interrupted.cancelled, true);
+  assert.equal(interrupted.ok, false);
+  check("navigation failure stays local, retries once, and closing a settling tab cancels its pending result");
   const showGroup = (project_id, owner = "dock") => manager.setViewport({
     visible: true, owner, project_id, x: 10, y: 80, width: 640, height: 400,
   });

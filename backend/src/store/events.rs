@@ -47,8 +47,20 @@ pub(crate) async fn run_event(
     db: &mut SqliteConnection,
     run: &Run,
     kind: &str,
-    data: Value,
+    mut data: Value,
 ) -> Result<i64> {
+    // Persist the route with the transition. A reconnect may replay this
+    // event after the plan has been changed or the binding retired.
+    if matches!(kind, "run.state" | "approval.requested")
+        && (crate::im_channels::local_delivery_in(db, &run.id).await?
+            || (kind == "run.state"
+                && data["state"] == "succeeded"
+                && run.chat_id == "top"
+                && verified_work_card(db, &run.id).await?))
+        && let Some(fields) = data.as_object_mut()
+    {
+        fields.insert("local_delivery".into(), Value::Bool(true));
+    }
     event(
         db,
         kind,
@@ -58,6 +70,24 @@ pub(crate) async fn run_event(
         data,
     )
     .await
+}
+
+// A coordinator may verify evidence directly in a user turn. Suppress only
+// the redundant desktop completion popup for that exact delivery. Asking a
+// question or replying on the originating channel remains ordinary behavior.
+async fn verified_work_card(db: &mut SqliteConnection, run_id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM calls c
+           JOIN commitment_deliveries d ON d.cid=json_extract(c.output,'$.commitment.id')
+            AND d.bound_rev=json_extract(c.output,'$.commitment.rev')
+            AND d.change_seq=json_extract(c.output,'$.commitment.change_seq')
+           WHERE c.run_id=? AND c.state='done' AND json_extract(c.call,'$.name')='manage_commitment'
+             AND json_extract(c.output,'$.ok')=1 AND json_extract(c.output,'$.action')='verify'
+             AND d.kind='work' AND d.superseded_at IS NULL)",
+    )
+    .bind(run_id)
+    .fetch_one(db)
+    .await?)
 }
 
 pub(crate) async fn insert_message(
@@ -120,7 +150,7 @@ impl Store {
 
     pub async fn events(&self, after: i64, limit: i64) -> Result<Vec<Event>> {
         Ok(
-            sqlx::query_as("SELECT * FROM events WHERE seq>? ORDER BY seq LIMIT ?")
+            sqlx::query_as("SELECT * FROM events WHERE seq>? AND kind!='history.omitted' ORDER BY seq LIMIT ?")
                 .bind(after)
                 .bind(limit.clamp(1, 500))
                 .fetch_all(&self.pool)
@@ -203,7 +233,8 @@ impl Store {
     pub(crate) async fn latest_context_usage(&self, chat: &str) -> Result<Value> {
         let row: Option<(String, String)> = sqlx::query_as(
             "SELECT kind,data FROM events WHERE chat_id=?
-             AND kind IN ('model.completed','context.compacted','chat.rewound')
+             AND kind IN ('model.completed','context.compacted','chat.rewound','chat.messages_deleted','chat.messages_restored')
+             AND NOT (kind='chat.rewound' AND COALESCE(json_extract(data,'$.mode'),'')='files')
              AND COALESCE(json_extract(data,'$.silent'),0)=0 ORDER BY seq DESC LIMIT 1",
         )
         .bind(chat)
@@ -220,14 +251,21 @@ impl Store {
             .or_else(|| {
                 Some(
                     usage["input_tokens"]
-                        .as_u64()?
-                        .saturating_add(usage["output_tokens"].as_u64().unwrap_or_default()),
+                        .as_u64()
+                        .or_else(|| usage["prompt_tokens"].as_u64())?
+                        .saturating_add(usage["output_tokens"].as_u64()
+                            .or_else(|| usage["completion_tokens"].as_u64())
+                            .unwrap_or_default()),
                 )
             });
         let Some(tokens) = used else {
             return Ok(Value::Null);
         };
-        Ok(json!({"model_id":data["model_id"],"used":tokens,"estimated":kind=="context.compacted"}))
+        let mut value = json!({"model_id":data["model_id"],"used":tokens,"estimated":kind!="model.completed"});
+        if matches!(kind.as_str(), "chat.messages_deleted" | "chat.messages_restored") {
+            value["history_only"] = json!(true);
+        }
+        Ok(value)
     }
 
     pub async fn messages(
@@ -239,26 +277,6 @@ impl Store {
         self.chat(chat).await?;
         self.message_range(chat, 0, before.unwrap_or(i64::MAX), limit.clamp(1, 1000))
             .await
-    }
-
-    /// Fetch the first user-authored message belonging to `run_id`, used to keep
-    /// the original turn objective visible even if a long active run exceeds the
-    /// 300-row recent window.
-    pub async fn first_run_user_message(
-        &self,
-        chat: &str,
-        run_id: &str,
-    ) -> Result<Option<Message>> {
-        let row: Option<Message> = sqlx::query_as(
-            "SELECT * FROM messages
-             WHERE chat_id=? AND run_id=? AND json_extract(item, '$.type')='user'
-             ORDER BY seq ASC LIMIT 1",
-        )
-        .bind(chat)
-        .bind(run_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row)
     }
 
     /// Fetch human-visible conversation turns (user messages and non-empty assistant replies,

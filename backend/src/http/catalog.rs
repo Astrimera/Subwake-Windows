@@ -58,6 +58,7 @@ pub fn routes() -> Router<Arc<Service>> {
             "/extensions/qq-bridge/bindings/{qq_user}",
             delete(qq_bridge_delete_binding),
         )
+        .route("/extensions/{kind}/{id}/usage", get(extension_usage))
         .route("/extensions/{kind}/{id}", delete(remove_extension))
 }
 
@@ -110,6 +111,7 @@ async fn test_connection(s: &Service, selected: &provider::RegistryReply) -> Res
     let history = [Item::User {
         text: "Reply with OK.".into(),
         files: vec![],
+        injected_prefix: None,
     }];
     provider::generate_with_store(
             &s.client,
@@ -268,8 +270,9 @@ async fn qq_bridge_upsert_binding(
 async fn qq_bridge_delete_binding(
     State(s): State<Arc<Service>>,
     Path(qq_user): Path<String>,
+    Query(query): Query<QqBindingQuery>,
 ) -> Result<Json<Value>> {
-    Ok(Json(s.qq_bridge.remove_binding(s.clone(), &qq_user).await?))
+    Ok(Json(s.qq_bridge.remove_binding(s.clone(), &qq_user, query.chat_id.as_deref()).await?))
 }
 #[derive(serde::Deserialize)]
 struct SkillQuery {
@@ -312,6 +315,12 @@ async fn add_plugin(
     Body(body): Body<PluginInstall>,
 ) -> Result<Json<Value>> {
     Ok(Json(s.store.import_plugin(body).await?))
+}
+async fn extension_usage(
+    State(s): State<Arc<Service>>,
+    Path((kind, id)): Path<(String, String)>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.store.extension_usage(&kind, &id).await?))
 }
 async fn remove_extension(
     State(s): State<Arc<Service>>,

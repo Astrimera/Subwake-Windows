@@ -18,6 +18,10 @@ import type {
   V1File,
   V1FileContentResult,
   V1GlobalPermissions,
+  CommandReviewEvent,
+  HistoryPreview,
+  HistoryRange,
+  HistoryStatus,
   V1Health,
   V1HttpMethod,
   V1Input,
@@ -41,6 +45,9 @@ import type {
   V1GlobalPermissionPatch,
   V1Plugin,
   V1PluginPreviewResponse,
+  V1CodexAgentsMdImport,
+  V1PromptInjectionSettings,
+  V1PromptInjectionView,
   V1Project,
   V1ProjectHooks,
   V1ProjectContext,
@@ -57,6 +64,7 @@ import type {
   V1SvgSaveResponse,
   V1Task,
   V1TaskDetail,
+  V1TaskReport,
   V1TaskSpec,
   V1UncertainCall,
 } from "../types/protocol";
@@ -96,8 +104,38 @@ export async function v1Call<T>(
       requestId,
       timeout: options?.timeout,
     });
+  } catch (error) {
+    if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    // Electron already supplies the backend's message after this IPC prefix.
+    if (error instanceof Error && error.message.startsWith("Error invoking remote method 'subwake:v1-request': ")) {
+      const message = error.message.replace(/^Error invoking remote method 'subwake:v1-request': (?:Error: )?/, "");
+      throw Object.assign(new Error(message, { cause: error }), error, { message });
+    }
+    throw error;
   } finally {
     options?.signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+export interface ExtensionReference {
+  kind: "chat" | "role" | "plugin";
+  id: string;
+  name: string;
+  archived: boolean;
+  project?: string | null;
+}
+
+export type ExtensionKind = "skills" | "mcp_servers" | "plugins" | "roles";
+
+// A stale confirmation can request a new preview, never a second write.
+// Callers leave the review open when the response is still a preview.
+async function submitReviewedConfig<T>(preview: boolean, digest: string | undefined,
+  request: (review: boolean, expected?: string) => Promise<T>): Promise<T> {
+  try {
+    return await request(preview, preview ? undefined : digest);
+  } catch (reason) {
+    if (!preview && digest && String(reason).includes("import source changed")) return request(true);
+    throw reason;
   }
 }
 
@@ -109,6 +147,7 @@ export const v1Api = {
     v1Call<V1Snapshot>("GET", "/state", undefined, { signal, timeout: 15000 }),
   updatePermissions: (patch: V1GlobalPermissionPatch) =>
     v1Call<V1GlobalPermissions>("PATCH", "/permissions", patch),
+  commandReviews: () => v1Call<{ reviews: CommandReviewEvent[] }>("GET", "/permissions/reviews"),
   getCoordinatorProfile: () =>
     v1Call<V1CoordinatorProfile>("GET", "/coordinator-profile"),
   updateCoordinatorProfile: (name: string) =>
@@ -125,9 +164,22 @@ export const v1Api = {
     v1Call<V1AgentArchitectureSettings>("GET", "/agent-architecture", undefined, { signal }),
   setAgentArchitecture: (settings: V1AgentArchitectureSettings) =>
     v1Call<V1AgentArchitectureSettings>("PUT", "/agent-architecture", settings),
+  getPromptInjection: (signal?: AbortSignal) =>
+    v1Call<V1PromptInjectionView>("GET", "/prompt-injection", undefined, { signal }),
+  updatePromptInjection: (settings: V1PromptInjectionSettings) =>
+    v1Call<V1PromptInjectionView>("PUT", "/prompt-injection", settings),
+  setDeveloperMode: (enabled: boolean) =>
+    v1Call<V1PromptInjectionView>("PUT", "/developer-mode", { enabled }),
+  importCodexAgentsMd: () =>
+    v1Call<V1CodexAgentsMdImport>("POST", "/prompt-injection/import-codex-agents"),
 
   /* Projects */
   listProjects: () => v1Call<{ projects: V1Project[] }>("GET", "/projects"),
+  projectFileMatches: (projectId: string, q: string, chatId?: string, signal?: AbortSignal) =>
+    v1Call<{ files: string[]; truncated: boolean }>(
+      "GET", `/projects/${enc(projectId)}/file-matches${qs({ q, chat_id: chatId })}`,
+      undefined, { signal, timeout: 5000 }
+    ),
   removeProject: (id: string, previous_root: string) =>
     v1Call<{ ok: boolean }>("DELETE", `/projects/${enc(id)}`, { previous_root }),
   projectHooks: (id: string, signal?: AbortSignal) =>
@@ -136,8 +188,12 @@ export const v1Api = {
     v1Call<{ ok: boolean }>("PUT", `/projects/${enc(id)}/hooks`, { revision }),
   revokeProjectHooks: (id: string) =>
     v1Call<{ ok: boolean }>("DELETE", `/projects/${enc(id)}/hooks`),
-  createProject: (title: string, root: string) =>
+  relocateProject: (id: string, previous_root: string, root: string) =>
+    v1Call<V1Project>("PUT", `/projects/${enc(id)}/root`, { previous_root, root }),
+  createProject: (title: string | undefined, root: string) =>
     v1Call<V1Project>("POST", "/projects", { title, root }),
+  restoreProject: (restore_id: string, root: string) =>
+    v1Call<V1Project>("POST", "/projects", { restore_id, root }),
   projectContext: (projectId: string, directory?: string) =>
     v1Call<V1ProjectContext>(
       "GET",
@@ -146,9 +202,12 @@ export const v1Api = {
 
   /* Chats, Messages, Inputs & Summaries */
   listChats: (params?: {
+    chat_id?: string;
     mode?: V1ChatMode;
     project?: string;
+    unassigned?: boolean;
     search?: string;
+    include_matches?: boolean;
     archived?: boolean;
     cursor?: string;
     limit?: number;
@@ -158,22 +217,26 @@ export const v1Api = {
       `/chats${qs(params || {})}`
     ),
   createChat: (body: {
+    request_id?: string;
     title?: string;
     project_id?: string | null;
     settings?: V1ChatSettings;
     mode?: V1ChatMode;
   }) =>
-    v1Call<V1Chat>("POST", "/chats", {
+    v1Call<V1Chat>("POST", "/chats" + (body.request_id ? qs({ request_id: body.request_id }) : ""), {
       ...(body.title ? { title: body.title } : {}),
       ...(body.project_id ? { project_id: body.project_id } : {}),
       ...(body.settings ? { settings: body.settings } : {}),
       ...(body.mode === "quick" ? { mode: body.mode } : {}),
     }),
-  chatContext: (chatId: string) =>
+  chatContext: (chatId: string, modelId?: string) =>
     v1Call<{ context_usage?: import("../types/protocol").ContextUsage | null }>(
-      "GET", '/chats/' + enc(chatId) + '?include_context=true'
+      "GET", '/chats/' + enc(chatId) + '?include_context=true' + (modelId ? '&context_model=' + enc(modelId) : '')
     ),
   getChat: (chatId: string) => v1Call<V1Chat>("GET", `/chats/${enc(chatId)}`),
+  branchChat: (id: string, at_message_seq: number, title: string, expected_history_revision: number) =>
+    v1Call<V1Chat>("POST", `/chats/${enc(id)}/fork`,
+      { at_message_seq, title, expected_history_revision, as_quick: true }, { timeout: 90000 }),
   patchChat: (
     chatId: string,
     patch: {
@@ -186,7 +249,7 @@ export const v1Api = {
   ) => v1Call<V1Chat>("PATCH", `/chats/${enc(chatId)}`, patch),
   getChatMessages: (
     chatId: string,
-    params?: { before?: number; limit?: number; include_detail?: boolean },
+    params?: { before?: number; after?: number; limit?: number; include_detail?: boolean },
     signal?: AbortSignal
   ) =>
     v1Call<{ messages: V1Message[]; run_state?: V1ChatListRow["run_state"]; files?: V1File[] }>(
@@ -195,9 +258,20 @@ export const v1Api = {
       undefined,
       { signal }
     ),
+  historyStatus: (chatId: string) =>
+    v1Call<HistoryStatus>("GET", `/chats/${enc(chatId)}/messages/undo`),
+  previewHistoryRange: (chatId: string, range: HistoryRange, history_revision: number) =>
+    v1Call<HistoryPreview>("POST", `/chats/${enc(chatId)}/messages/delete`,
+      { range, history_revision }, { timeout: 30000 }),
+  deleteHistoryRange: (chatId: string, range: HistoryRange, preview: HistoryPreview) =>
+    v1Call<HistoryStatus>("POST", `/chats/${enc(chatId)}/messages/delete`,
+      { range, history_revision: preview.history_revision, confirmation: preview.confirmation }, { timeout: 60000 }),
+  undoHistoryRange: (chatId: string, batch_id: number, history_revision: number) =>
+    v1Call<HistoryStatus>("POST", `/chats/${enc(chatId)}/messages/undo`,
+      { batch_id, history_revision }, { timeout: 60000 }),
   getChatInputs: (
     chatId: string,
-    params?: { before?: number; limit?: number },
+    params?: { before?: number; after?: number; limit?: number },
     signal?: AbortSignal
   ) =>
     v1Call<{ inputs: V1InputReceipt[] }>(
@@ -242,6 +316,10 @@ export const v1Api = {
 
   /* Runs & Recovery */
   getRun: (runId: string) => v1Call<V1Run>("GET", `/runs/${enc(runId)}`),
+  modelRetryTicket: (runId: string, signal?: AbortSignal) =>
+    v1Call<{ failure_seq: number | null }>("GET", `/runs/${enc(runId)}/retry`, undefined, { signal }),
+  retryModelStep: (runId: string, failure_seq: number, model_id: string, effort: string | null) =>
+    v1Call<V1Run>("POST", `/runs/${enc(runId)}/retry`, { failure_seq, model_id, effort }),
   steerRun: (runId: string, request_id: string, input: V1Input) =>
     v1Call<V1Run>("POST", `/runs/${enc(runId)}/steer`, { request_id, input }),
   setRunModel: (runId: string, model_id: string, effort?: string | null) =>
@@ -251,8 +329,8 @@ export const v1Api = {
     }),
   cancelRun: (runId: string) =>
     v1Call<V1Run>("POST", `/runs/${enc(runId)}/cancel`),
-  getRunRecovery: (runId: string) =>
-    v1Call<{ calls: V1UncertainCall[] }>("GET", `/runs/${enc(runId)}/recovery`),
+  getRunRecovery: (runId: string, signal?: AbortSignal) =>
+    v1Call<{ calls: V1UncertainCall[] }>("GET", `/runs/${enc(runId)}/recovery`, undefined, { signal }),
   resolveRunRecovery: (runId: string, call_id: string, action: "skip" | "retry") =>
     v1Call<V1Run>("POST", `/runs/${enc(runId)}/recovery`, { call_id, action }),
 
@@ -262,6 +340,7 @@ export const v1Api = {
     state?: string;
     cursor?: string;
     limit?: number;
+    include_active?: boolean;
   }) =>
     v1Call<{ tasks: V1Task[]; next_cursor: string | null }>(
       "GET",
@@ -271,6 +350,10 @@ export const v1Api = {
     v1Call<V1Task>("POST", `/chats/${enc(chatId)}/tasks`, spec),
   getTaskDetail: (taskId: string, params?: { before?: number; limit?: number }) =>
     v1Call<V1TaskDetail>("GET", `/tasks/${enc(taskId)}${qs(params || {})}`),
+  getTaskReports: (taskId: string, params?: { before?: number; limit?: number }, signal?: AbortSignal) =>
+    v1Call<{ reports: V1TaskReport[]; next_before: number | null }>(
+      "GET", `/tasks/${enc(taskId)}/reports${qs(params || {})}`, undefined, { signal }
+    ),
   continueTask: (
     taskId: string,
     body: {
@@ -281,12 +364,12 @@ export const v1Api = {
       max_steps?: number;
     }
   ) =>
-    v1Call<V1Run>("POST", `/tasks/${enc(taskId)}/continue`, {
+    v1Call<V1Task>("POST", `/tasks/${enc(taskId)}/continue`, {
       request_id: body.request_id,
       input: body.input,
       model_id: body.model_id ?? null,
       effort: body.effort ?? null,
-        max_steps: body.max_steps,
+      max_steps: body.max_steps,
     }),
   followUpTask: (
     taskId: string,
@@ -317,7 +400,7 @@ export const v1Api = {
     ),
   resolveApproval: (
     approvalId: string,
-    body: { decision: "approve" } | { decision: "deny" } | { decision: "answer"; answer: string }
+    body: { decision: "approve"; remember_prefix?: boolean } | { decision: "deny" } | { decision: "answer"; answer: string }
   ) => v1Call<V1Run>("POST", `/approvals/${enc(approvalId)}/resolve`, body),
 
   /* Models, Services, Capabilities & Summary Settings */
@@ -377,11 +460,11 @@ export const v1Api = {
   getExtensions: () => v1Call<V1ExtensionsCatalog>("GET", "/extensions"),
   addSkill: (directory: string) =>
     v1Call<V1Skill>("POST", "/extensions/skills", { directory }),
-  importSkills: (path: string, preview = false) =>
+  importSkills: (path: string, preview = false, expectedIds?: string[]) =>
     v1Call<V1SkillImportResponse>(
       "POST",
       "/extensions/skills/import",
-      { path, preview },
+      { path, preview, ...(expectedIds ? { expected_ids: expectedIds } : {}) },
       { timeout: 60000 }
     ),
   addMcpServer: (name: string, transport: V1McpTransport) =>
@@ -389,15 +472,18 @@ export const v1Api = {
   importMcpServers: (
     file: string,
     preview = false,
-    format?: V1McpImportFormat | "" | null
+    format?: V1McpImportFormat | "" | null,
+    expectedDigest?: string,
   ) =>
-    v1Call<V1McpImportResponse>("POST", "/extensions/mcp_servers/import", {
-      file,
-      preview,
-      ...(format ? { format } : {}),
-    }),
+    submitReviewedConfig(preview, expectedDigest, (review, digest) =>
+      v1Call<V1McpImportResponse>("POST", "/extensions/mcp_servers/import", {
+        file, preview: review,
+        ...(digest ? { expected_digest: digest } : {}),
+        ...(format ? { format } : {}),
+      })),
   importChats: (body: {
     files: string[];
+    expected_digests?: string[];
     format?: V1ChatImportFormat | "" | null;
     project_id?: string | null;
     preview?: boolean;
@@ -407,6 +493,7 @@ export const v1Api = {
       "/imports/chats",
       {
         files: body.files,
+        ...(body.expected_digests ? { expected_digests: body.expected_digests } : {}),
         ...(body.format ? { format: body.format } : {}),
         ...(body.project_id ? { project_id: body.project_id } : {}),
         preview: Boolean(body.preview),
@@ -421,18 +508,30 @@ export const v1Api = {
       preview: false,
       expected_digest: expectedDigest,
     }),
+  extensionUsage: (kind: ExtensionKind, id: string) =>
+    v1Call<{ references: ExtensionReference[] }>("GET", `/extensions/${enc(kind)}/${enc(id)}/usage`),
   removeExtension: (kind: "skills" | "mcp_servers" | "plugins", id: string) =>
     v1Call<{ ok: boolean }>("DELETE", `/extensions/${enc(kind)}/${enc(id)}`),
-  probeMcpServer: (serverId: string) =>
-    v1Call<V1McpProbeResult>(
+  probeMcpServer: async (serverId: string): Promise<V1McpProbeResult> => {
+    type Tool = V1McpProbeResult["tools"][number];
+    const response = await v1Call<Omit<V1McpProbeResult, "tools"> & { tools: (Tool | string)[] }>(
       "POST",
-      `/extensions/mcp_servers/${enc(serverId)}/probe`,
+      `/extensions/mcp_servers/${enc(serverId)}/probe?details=true`,
       undefined,
-      { timeout: 30000 }
-    ),
+      { timeout: 35000 }
+    );
+    // Earlier v1 backends return only names, even with details requested.
+    return {
+      ...response,
+      tools: response.tools.map((tool) => typeof tool === "string" ? { name: tool } : tool),
+    };
+  },
   getMcpOAuthStatus: (serverId: string) =>
     v1Call<V1McpOAuthStatus>("GET", `/extensions/mcp_servers/${enc(serverId)}/oauth`),
   startMcpOAuth: (serverId: string) => desktopBridge.v1StartMcpOAuth(serverId),
+  cancelPendingMcpOAuth: (serverId: string, pendingUntil: number) =>
+    v1Call<V1McpOAuthStatus>("DELETE",
+      `/extensions/mcp_servers/${enc(serverId)}/oauth?pending_until=${pendingUntil}`),
   disconnectMcpOAuth: (serverId: string) =>
     v1Call<V1McpOAuthStatus>(
       "DELETE",
@@ -444,14 +543,21 @@ export const v1Api = {
     format?: "subwake_toml" | "codey_toml" | "claude";
     model_aliases?: Record<string, string>;
     preview?: boolean;
-  }) => v1Call<V1Role>("POST", "/roles/import", body),
+    expected_digest?: string;
+  }) => submitReviewedConfig(!!body.preview, body.expected_digest, (review, digest) =>
+    v1Call<V1Role>("POST", review ? "/roles/import?with_revision=true" : "/roles/import",
+      { ...body, preview: review, expected_digest: digest })),
   deleteRole: (roleId: string) =>
     v1Call<{ ok: boolean }>("DELETE", `/roles/${enc(roleId)}`),
   importLegacy: (body: {
     file: string;
     kind: "projects" | "models";
     preview?: boolean;
-  }) => v1Call<V1LegacyImportResponse>("POST", "/imports/legacy", body),
+    expected_digest?: string;
+  }) => submitReviewedConfig(!!body.preview, body.expected_digest, (review, digest) =>
+    v1Call<V1LegacyImportResponse>("POST", "/imports/legacy", {
+      file: body.file, kind: body.kind, preview: review, ...(digest ? { expected_digest: digest } : {}),
+    })),
 
   /* Native ChatGPT Subscription Auth, Codex Import & Quota */
   getChatgptAuth: () =>
@@ -459,7 +565,7 @@ export const v1Api = {
   startChatgptLogin: () => desktopBridge.v1StartChatgptLogin(),
   cancelChatgptLogin: () =>
     v1Call<{ ok: boolean }>("POST", "/auth/chatgpt/login/cancel", {}),
-  importCodexAuth: (body?: { path?: string; sync_models?: boolean }) =>
+  importCodexAuth: (body?: { path?: string; sync_models?: boolean; keep_active?: boolean }) =>
     v1Call<V1ChatgptImportResponse>(
       "POST",
       "/auth/chatgpt/import-codex",
@@ -527,8 +633,8 @@ export const v1Api = {
   registerWorkspaceFile: (chatId: string, path: string) =>
     v1Call<V1File>("POST", `/chats/${enc(chatId)}/workspace-file`, { path }),
   getFileMeta: (fileId: string) => v1Call<V1File>("GET", `/files/${enc(fileId)}`),
-  readFileContent: (fileId: string): Promise<V1FileContentResult> =>
-    desktopBridge.v1FileContent(fileId),
+  readFileContent: (fileId: string, previewOnly = false): Promise<V1FileContentResult> =>
+    desktopBridge.v1FileContent(fileId, previewOnly),
   openFile: (fileId: string, reveal = false, workspaceRoot?: string | null) =>
     desktopBridge.v1OpenFile({ fileId, reveal, workspaceRoot }),
   readSvg: (fileId: string, revision?: string) =>

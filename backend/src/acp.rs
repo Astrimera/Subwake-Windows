@@ -1,14 +1,18 @@
 //! External CLI / ACP (Agent Client Protocol) multi-agent worker integration.
 //!
-//! Supports both:
+//! Supports:
 //! - Native headless streaming CLI protocols (Claude Code, Codex CLI, Gemini CLI,
 //!   Antigravity CLI, OpenCode, Kilo, Qwen Code, Cline, Copilot, Amp, Auggie, Droid,
 //!   Pi, iFlow, Crush, Aider, Mistral Vibe, Kimi, Goose, Cursor, Kiro, Roo Code, OpenHands)
 //! - Standard ACP JSON-RPC 2.0 stdio workers with crash-safe `session/load` resumption.
+//! - Native desktop harness sessions and explicitly bound MCP Apps channels.
 
 pub mod adapters;
+pub(crate) mod desktop;
+mod installed;
 mod lifecycle;
 mod protocol;
+mod removal;
 pub mod stream_parser;
 
 pub(crate) use lifecycle::CliTurnOptions;
@@ -48,6 +52,21 @@ impl AcpWorker {
     pub fn parsed_args(&self) -> Vec<String> {
         serde_json::from_str(&self.args_json).unwrap_or_default()
     }
+
+    async fn probe(&self) -> CliProbeResult {
+        if adapters::effective_protocol(&self.kind, &self.protocol)
+            == adapters::EffectiveProtocol::Desktop
+        {
+            return desktop::probe_bound(self).await;
+        }
+        adapters::probe_cli_worker(
+            &self.kind,
+            &self.command,
+            &self.protocol,
+            &self.parsed_env(),
+        )
+        .await
+    }
 }
 
 #[derive(Clone, Debug, Serialize, sqlx::FromRow)]
@@ -83,6 +102,7 @@ pub struct AcpWorkerInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcpWorkerUpdate {
+    pub expected_updated_at: Option<i64>,
     pub name: Option<String>,
     pub kind: Option<String>,
     pub command: Option<String>,
@@ -104,6 +124,7 @@ pub struct DetectedCliAgent {
     pub vendor: String,
     pub description: String,
     pub command: String,
+    pub installed: bool,
     pub available: bool,
     pub default_protocol: String,
     pub supports_acp: bool,
@@ -111,6 +132,9 @@ pub struct DetectedCliAgent {
     pub supports_resume: bool,
     pub supports_read_only: bool,
     pub install_hint: String,
+    pub desktop_channels: Vec<desktop::DesktopChannel>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub desktop_config: String,
 }
 
 /// Detects locally installed external coding CLI agents across `F:\ai-clis\bin`,
@@ -128,6 +152,7 @@ pub fn detect_local_cli_agents() -> Vec<DetectedCliAgent> {
                 vendor: entry.vendor.into(),
                 description: entry.description.into(),
                 command: found.unwrap_or_else(|| entry.binaries.first().copied().unwrap_or(entry.kind).into()),
+                installed: available,
                 available,
                 default_protocol: entry.default_protocol.into(),
                 supports_acp: entry.supports_acp,
@@ -135,6 +160,53 @@ pub fn detect_local_cli_agents() -> Vec<DetectedCliAgent> {
                 supports_resume: entry.supports_resume,
                 supports_read_only: entry.supports_read_only,
                 install_hint: entry.install_hint.into(),
+                desktop_channels: Vec::new(),
+                desktop_config: String::new(),
+            }
+        })
+        .chain(detect_desktop_agents())
+        .collect()
+}
+
+/// This path deliberately skips CLI binary discovery, version probes and chat inspection.
+pub(crate) fn detect_desktop_agents() -> Vec<DetectedCliAgent> {
+    desktop_catalog(
+        desktop::online_channels(),
+        &installed::app_kinds(),
+        &installed::running(),
+    )
+}
+
+fn desktop_catalog(
+    mut channels: BTreeMap<String, Vec<desktop::DesktopChannel>>,
+    installed: &std::collections::BTreeSet<&str>,
+    running: &std::collections::BTreeSet<&str>,
+) -> Vec<DetectedCliAgent> {
+    adapters::DESKTOP_APPS
+        .iter()
+        .map(|&(kind, name, vendor)| {
+            // This public list only contains live card handshakes. Native
+            // session titles are requested separately in the session picker.
+            let desktop_channels = channels.remove(kind).unwrap_or_default();
+            let available = running.contains(kind) || !desktop_channels.is_empty();
+            DetectedCliAgent {
+                kind: kind.into(),
+                name: name.into(),
+                vendor: vendor.into(),
+                description: format!("Connect to a local {name} session or an active MCP card."),
+                command: String::new(),
+                installed: available || installed.contains(kind),
+                available,
+                default_protocol: "desktop".into(),
+                supports_acp: false,
+                supports_stream_json: false,
+                supports_resume: false,
+                supports_read_only: false,
+                install_hint: format!(
+                    "Open a local session in {name}, then choose Connect directly in Subwake."
+                ),
+                desktop_channels,
+                desktop_config: desktop::config(kind),
             }
         })
         .collect()
@@ -174,6 +246,7 @@ pub struct CachedCliProbe {
     #[serde(flatten)]
     pub probe: CliProbeResult,
     pub probed_at: i64,
+    pub worker_updated_at: i64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -201,6 +274,7 @@ pub struct CliSessionOverview {
 struct CliRuntimeState {
     active_turns: BTreeMap<String, CliActiveTurn>,
     cached_probes: HashMap<String, CachedCliProbe>,
+    lifetimes: HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>,
 }
 
 #[derive(Default)]
@@ -273,13 +347,14 @@ impl CliRuntimeTracker {
             .unwrap_or(false)
     }
 
-    pub(crate) fn record_probe(&self, worker_id: &str, probe: CliProbeResult) -> CachedCliProbe {
+    fn record_probe(&self, worker: &AcpWorker, probe: CliProbeResult) -> CachedCliProbe {
         let entry = CachedCliProbe {
             probe,
             probed_at: now(),
+            worker_updated_at: worker.updated_at,
         };
         if let Ok(mut guard) = self.state.lock() {
-            guard.cached_probes.insert(worker_id.to_owned(), entry.clone());
+            guard.cached_probes.insert(worker.id.clone(), entry.clone());
         }
         entry
     }
@@ -321,13 +396,101 @@ fn sanitize_env_map(env: &BTreeMap<String, String>) -> Result<BTreeMap<String, S
     Ok(clean)
 }
 
+fn check_worker_protocol(
+    kind: &str,
+    protocol: &str,
+    args: &[String],
+    env: Option<&BTreeMap<String, String>>,
+    model: Option<&str>,
+) -> Result<()> {
+    if desktop::is_kind(kind) != (protocol == "desktop") {
+        return Err(Fault::invalid(
+            "desktop workers require a matching desktop protocol and app",
+        ));
+    }
+    if protocol == "desktop"
+        && (!args.is_empty()
+            || env.is_some_and(|e| !e.is_empty())
+            || model.is_some_and(|m| !m.trim().is_empty()))
+    {
+        return Err(Fault::invalid(
+            "desktop workers do not accept arguments, environment variables or a model override",
+        ));
+    }
+    Ok(())
+}
+
+// For a desktop worker the reserved arguments field contains one server-issued
+// binding. Never persist user-supplied data there or pass it to a process.
+async fn desktop_binding(kind: &str, command: &str) -> Result<String> {
+    let binding = desktop::bind(kind, command).await?;
+    Ok(serde_json::to_string(&[binding])?)
+}
+
+// Called in the same IMMEDIATE transaction as the insert/update.
+async fn ensure_channel_available(
+    db: &mut sqlx::SqliteConnection,
+    command: &str,
+    current: Option<&str>,
+) -> Result<()> {
+    let channels: Vec<String> = sqlx::query_scalar(
+        "SELECT command FROM acp_workers WHERE protocol='desktop' AND id IS NOT ?",
+    )
+    .bind(current)
+    .fetch_all(db)
+    .await?;
+    let key = desktop::native::channel_identity(command);
+    if channels.iter().any(|c| desktop::native::channel_identity(c) == key) {
+        return Err(Fault::conflict("该会话已绑定，请选择另一条会话。"));
+    }
+    Ok(())
+}
+
 impl Store {
+    pub(crate) async fn desktop_channel_lease(
+        &self,
+        command: &str,
+    ) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let key = desktop::native::channel_identity(command);
+        self.operation_lock(&format!("desktop-channel:{key}"))
+            .await
+            .try_lock_owned()
+            .map_err(|_| Fault::conflict("该会话通道正在收发消息或绑定，请稍后重试。"))
+    }
+
+    async fn worker_for_change(
+        &self,
+        worker_id: &str,
+    ) -> Result<(AcpWorker, Option<tokio::sync::OwnedMutexGuard<()>>)> {
+        let worker = self.acp_worker(worker_id).await?;
+        if !desktop::is_kind(&worker.kind) {
+            return Ok((worker, None));
+        }
+        let guard = self
+            .operation_lock(&format!("desktop-worker:{worker_id}"))
+            .await
+            .try_lock_owned()
+            .map_err(|_| Fault::conflict("cannot edit an active desktop worker"))?;
+        // A previous turn or rebind may have finished between the read and lock.
+        Ok((self.acp_worker(worker_id).await?, Some(guard)))
+    }
+
     pub async fn acp_workers(&self) -> Result<Vec<AcpWorker>> {
         Ok(
             sqlx::query_as("SELECT * FROM acp_workers ORDER BY updated_at DESC, id")
                 .fetch_all(&self.pool)
                 .await?,
         )
+    }
+
+    pub(crate) async fn desktop_workers(&self) -> Result<Vec<AcpWorker>> {
+        let mut rows = sqlx::query_as::<_, AcpWorker>(
+            "SELECT * FROM acp_workers WHERE protocol='desktop' ORDER BY updated_at DESC, id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.retain(|w| desktop::is_kind(&w.kind));
+        Ok(rows)
     }
 
     pub async fn acp_worker(&self, id: &str) -> Result<AcpWorker> {
@@ -365,17 +528,32 @@ impl Store {
             return Ok(found.clone());
         }
 
+        // Desktop workers can bind different conversations in the same app.
+        // Ordering by the most recently edited worker is not a routing decision.
+        let ambiguous = || Fault::conflict("匹配到多个会话通道，请指定代理 ID。");
         // 2. Exact case-insensitive name match
         if let Some(found) = workers.iter().find(|w| w.name.eq_ignore_ascii_case(raw)) {
             if !found.enabled {
                 return Err(Fault::missing("enabled ACP worker"));
+            }
+            if workers.iter().any(|w| {
+                w.enabled
+                    && w.id != found.id
+                    && w.name.eq_ignore_ascii_case(raw)
+                    && (desktop::is_kind(&w.kind) || desktop::is_kind(&found.kind))
+            }) {
+                return Err(ambiguous());
             }
             return Ok(found.clone());
         }
 
         // 3. Canonical CLI kind / alias match
         if let Some(kind) = normalize_kind(raw) {
-            if let Some(found) = workers.iter().find(|w| w.kind == kind && w.enabled) {
+            let mut matching = workers.iter().filter(|w| w.kind == kind && w.enabled);
+            if let Some(found) = matching.next() {
+                if desktop::is_kind(kind) && matching.next().is_some() {
+                    return Err(ambiguous());
+                }
                 return Ok(found.clone());
             }
             if workers.iter().any(|w| w.kind == kind && !w.enabled) {
@@ -383,12 +561,17 @@ impl Store {
                     "CLI worker '{kind}' is registered but currently disabled"
                 )));
             }
+            if desktop::is_kind(kind) {
+                return Err(Fault::missing(
+                    "desktop worker (select an online conversation channel in Subwake first)",
+                ));
+            }
             // Auto-register if installed locally on disk (e.g. in F:\ai-clis\bin or PATH)
             if let Some(entry) = adapters::catalog_entry(kind)
                 && let Some(cmd_path) = detect_entry_command(entry)
             {
-                return self
-                    .save_acp_worker(AcpWorkerInput {
+                let (worker, _) = self
+                    .insert_acp_worker(AcpWorkerInput {
                         name: entry.name.into(),
                         kind: entry.kind.into(),
                         command: Some(cmd_path),
@@ -397,8 +580,12 @@ impl Store {
                         model: None,
                         env: BTreeMap::new(),
                         enabled: true,
-                    })
-                    .await;
+                    }, true)
+                    .await?;
+                if !worker.enabled {
+                    return Err(Fault::missing("enabled ACP worker"));
+                }
+                return Ok(worker);
             }
             return Err(Fault::missing(&format!(
                 "CLI '{kind}' is not installed locally or registered as an enabled CLI worker"
@@ -409,15 +596,40 @@ impl Store {
     }
 
     pub async fn save_acp_worker(&self, input: AcpWorkerInput) -> Result<AcpWorker> {
+        self.insert_acp_worker(input, false)
+            .await
+            .map(|(worker, _)| worker)
+    }
+
+    async fn insert_acp_worker(
+        &self,
+        input: AcpWorkerInput,
+        detected: bool,
+    ) -> Result<(AcpWorker, bool)> {
         let kind = normalize_kind(&input.kind).ok_or_else(|| {
             Fault::invalid(
-                "unsupported CLI worker kind; choose a supported CLI (claude, codex, gemini, antigravity, opencode, kilo, qwen, cline, copilot, amp, auggie, droid, pi, iflow, crush, aider, vibe, kimi, goose, cursor, kiro, roocode, openhands) or custom",
+                "unsupported worker kind; choose a supported CLI, desktop app or custom worker",
             )
         })?;
         nonempty(&input.name, 120, "worker name")?;
         let protocol = normalize_protocol(input.protocol.as_deref())?;
-        let command = match input.command.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        check_worker_protocol(
+            kind,
+            protocol,
+            &input.args,
+            Some(&input.env),
+            input.model.as_deref(),
+        )?;
+        let command = match input
+            .command
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(c) => c.to_owned(),
+            None if desktop::is_kind(kind) => {
+                return Err(Fault::invalid("请选择一条在线会话通道。"));
+            }
             None => adapters::catalog_entry(kind)
                 .and_then(detect_entry_command)
                 .or_else(|| {
@@ -428,6 +640,16 @@ impl Store {
                 .ok_or_else(|| Fault::invalid("worker command is required"))?,
         };
         nonempty(&command, 512, "worker command")?;
+        let _channel = if desktop::is_kind(kind) {
+            Some(self.desktop_channel_lease(&command).await?)
+        } else {
+            None
+        };
+        let args_json = if desktop::is_kind(kind) {
+            desktop_binding(kind, &command).await?
+        } else {
+            serde_json::to_string(&input.args)?
+        };
         let model = input
             .model
             .as_deref()
@@ -444,6 +666,16 @@ impl Store {
             .unwrap_or(false);
         let ts = now();
         let mut tx = self.write().await?;
+        // Two windows may finish discovery at the same time. Only automatic
+        // registration is unique by kind. Explicit user profiles may coexist.
+        if detected && let Some(previous) = sqlx::query_as::<_, AcpWorker>(
+            "SELECT * FROM acp_workers WHERE kind=? ORDER BY enabled DESC, updated_at DESC, id LIMIT 1"
+        ).bind(kind).fetch_optional(&mut *tx).await? {
+            return Ok((previous, false));
+        }
+        if desktop::is_kind(kind) {
+            ensure_channel_available(&mut tx, &command, None).await?;
+        }
         let row: AcpWorker = sqlx::query_as(
             "INSERT INTO acp_workers (id, name, kind, command, args_json, enabled, protocol, model, env_json, read_only_supported, updated_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *",
@@ -452,7 +684,7 @@ impl Store {
         .bind(input.name.trim())
         .bind(kind)
         .bind(command.trim())
-        .bind(serde_json::to_string(&input.args)?)
+        .bind(args_json)
         .bind(if input.enabled { 1 } else { 0 })
         .bind(protocol)
         .bind(model)
@@ -463,7 +695,7 @@ impl Store {
         .await?;
         emit(&mut tx, "acp_workers.changed", json!({"id": row.id})).await?;
         self.commit(tx).await?;
-        Ok(row)
+        Ok((row, true))
     }
 
     pub async fn update_acp_worker(
@@ -471,13 +703,26 @@ impl Store {
         worker_id: &str,
         patch: AcpWorkerUpdate,
     ) -> Result<AcpWorker> {
-        let existing = self.acp_worker(worker_id).await?;
+        let (existing, _guard) = self.worker_for_change(worker_id).await?;
+        if patch.expected_updated_at.is_some_and(|stamp| stamp != existing.updated_at) {
+            return Err(Fault::conflict("worker configuration changed; reload before saving"));
+        }
         let kind = match patch.kind.as_deref() {
             Some(k) => normalize_kind(k)
                 .ok_or_else(|| Fault::invalid("unsupported CLI worker kind"))?
                 .to_owned(),
             None => existing.kind.clone(),
         };
+        let is_desktop = desktop::is_kind(&kind);
+        if is_desktop != desktop::is_kind(&existing.kind) {
+            return Err(Fault::invalid(
+                "cannot convert between desktop and CLI workers",
+            ));
+        }
+        let rebind = is_desktop && patch.command.is_some();
+        if is_desktop && kind != existing.kind && !rebind {
+            return Err(Fault::invalid("切换桌面应用时，请重新选择会话通道。"));
+        }
         let name = match patch.name.as_deref() {
             Some(n) => {
                 nonempty(n, 120, "worker name")?;
@@ -492,13 +737,34 @@ impl Store {
             }
             None => existing.command.clone(),
         };
-        let args_json = match patch.args {
-            Some(args) => serde_json::to_string(&args)?,
-            None => existing.args_json.clone(),
-        };
         let protocol = match patch.protocol.as_deref() {
             Some(p) => normalize_protocol(Some(p))?.to_owned(),
             None => existing.protocol.clone(),
+        };
+        check_worker_protocol(
+            &kind,
+            &protocol,
+            patch.args.as_deref().unwrap_or_default(),
+            patch.env.as_ref(),
+            patch.model.as_deref(),
+        )?;
+        let _channel = if rebind {
+            Some(self.desktop_channel_lease(&command).await?)
+        } else {
+            None
+        };
+        let args_json = if rebind {
+            desktop_binding(&kind, &command).await?
+        } else if is_desktop {
+            if patch.enabled == Some(true) {
+                desktop::validate(&kind, &command).await?;
+            }
+            existing.args_json
+        } else {
+            match patch.args {
+                Some(args) => serde_json::to_string(&args)?,
+                None => existing.args_json,
+            }
         };
         let model = match patch.model {
             Some(m) => {
@@ -522,10 +788,18 @@ impl Store {
             .unwrap_or(false);
         let ts = now();
         let mut tx = self.write().await?;
+        if rebind {
+            ensure_channel_available(&mut tx, &command, Some(worker_id)).await?;
+            // An explicit rebind starts a new conversation association.
+            sqlx::query("DELETE FROM acp_sessions WHERE worker_id=?")
+                .bind(worker_id)
+                .execute(&mut *tx)
+                .await?;
+        }
         let row: AcpWorker = sqlx::query_as(
             "UPDATE acp_workers
-             SET name=?, kind=?, command=?, args_json=?, enabled=?, protocol=?, model=?, env_json=?, read_only_supported=?, updated_at=?
-             WHERE id=? RETURNING *",
+             SET name=?, kind=?, command=?, args_json=?, enabled=?, protocol=?, model=?, env_json=?, read_only_supported=?, updated_at=MAX(updated_at+1, ?)
+             WHERE id=? AND updated_at=? RETURNING *",
         )
         .bind(&name)
         .bind(&kind)
@@ -538,29 +812,16 @@ impl Store {
         .bind(if read_only_supported { 1 } else { 0 })
         .bind(ts)
         .bind(worker_id)
+        .bind(existing.updated_at)
         .fetch_optional(&mut *tx)
         .await?
-        .ok_or_else(|| Fault::missing("acp worker"))?;
+        .ok_or_else(|| Fault::conflict("worker configuration changed; reload before saving"))?;
         emit(&mut tx, "acp_workers.changed", json!({"id": row.id})).await?;
+        self.cli_runtime.remove_probe(worker_id);
         self.commit(tx).await?;
         Ok(row)
     }
 
-    pub async fn delete_acp_worker(&self, worker_id: &str) -> Result<()> {
-        let mut tx = self.write().await?;
-        let rows = sqlx::query("DELETE FROM acp_workers WHERE id = ?")
-            .bind(worker_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if rows == 0 {
-            return Err(Fault::missing("acp worker"));
-        }
-        emit(&mut tx, "acp_workers.changed", json!({"id": worker_id})).await?;
-        self.commit(tx).await?;
-        self.cli_runtime.remove_probe(worker_id);
-        Ok(())
-    }
 
     /// One-click register every locally installed coding CLI not yet present in `acp_workers`.
     pub async fn sync_detected_cli_workers(&self) -> Result<Vec<AcpWorker>> {
@@ -570,36 +831,57 @@ impl Store {
             .map_err(Fault::internal)?;
         let mut created = Vec::new();
         for item in detected {
-            if !item.available {
+            if !item.available || desktop::is_kind(&item.kind) {
                 continue;
             }
             if existing.iter().any(|w| w.kind == item.kind) {
                 continue;
             }
-            let row = self
-                .save_acp_worker(AcpWorkerInput {
-                    name: item.name,
-                    kind: item.kind,
-                    command: Some(item.command),
-                    args: Vec::new(),
-                    protocol: Some(item.default_protocol),
-                    model: None,
-                    env: BTreeMap::new(),
-                    enabled: true,
-                })
+            let (row, added) = self
+                .insert_acp_worker(
+                    AcpWorkerInput {
+                        name: item.name,
+                        kind: item.kind,
+                        command: Some(item.command),
+                        args: Vec::new(),
+                        protocol: Some(item.default_protocol),
+                        model: None,
+                        env: BTreeMap::new(),
+                        enabled: true,
+                    },
+                    true,
+                )
                 .await?;
-            created.push(row);
+            if added {
+                created.push(row);
+            }
         }
         Ok(created)
     }
 
-    pub async fn probe_acp_worker(&self, worker_id: &str) -> Result<CliProbeResult> {
+    pub(crate) async fn probe_acp_worker_version(&self, worker_id: &str) -> Result<CachedCliProbe> {
         let worker = self.acp_worker(worker_id).await?;
-        let env = worker.parsed_env();
-        let probe =
-            adapters::probe_cli_worker(&worker.kind, &worker.command, &worker.protocol, &env).await;
-        self.cli_runtime.record_probe(worker_id, probe.clone());
-        Ok(probe)
+        let probe = worker.probe().await;
+        self.publish_probe(&worker, probe).await
+    }
+
+    async fn publish_probe(
+        &self,
+        worker: &AcpWorker,
+        probe: CliProbeResult,
+    ) -> Result<CachedCliProbe> {
+        // A probe may finish after a rebind or edit. Serialize only the short
+        // publication step with changes. Never hold a transaction over I/O.
+        let mut tx = self.write().await?;
+        let stamp: Option<i64> =
+            sqlx::query_scalar("SELECT updated_at FROM acp_workers WHERE id=?")
+                .bind(&worker.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if stamp != Some(worker.updated_at) {
+            return Err(Fault::conflict("worker configuration changed during probe"));
+        }
+        Ok(self.cli_runtime.record_probe(worker, probe))
     }
 
     /// Probe all enabled CLI workers concurrently (bounded to 4 parallel probes) and cache results.
@@ -617,15 +899,14 @@ impl Store {
             let store = self.clone();
             set.spawn(async move {
                 let _permit = permit;
-                let env = w.parsed_env();
-                let res = adapters::probe_cli_worker(&w.kind, &w.command, &w.protocol, &env).await;
-                let cached = store.cli_runtime.record_probe(&w.id, res);
+                let res = w.probe().await;
+                let cached = store.publish_probe(&w, res).await;
                 (w.id, cached)
             });
         }
         let mut out = BTreeMap::new();
         while let Some(joined) = set.join_next().await {
-            if let Ok((wid, cached)) = joined {
+            if let Ok((wid, Ok(cached))) = joined {
                 out.insert(wid, cached);
             }
         }
@@ -737,7 +1018,12 @@ impl Store {
             .rows_affected()
             > 0;
         if deleted {
-            emit(&mut tx, "acp_workers.changed", json!({"reset_task_id": task_id})).await?;
+            emit(
+                &mut tx,
+                "acp_workers.changed",
+                json!({"reset_task_id": task_id}),
+            )
+            .await?;
         }
         self.commit(tx).await?;
         Ok(deleted)
@@ -750,5 +1036,234 @@ impl Store {
                 .fetch_optional(&self.pool)
                 .await?,
         )
+    }
+}
+
+#[cfg(test)]
+mod desktop_worker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn detected_profiles_are_idempotent_and_late_probe_results_are_discarded()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(tmp.path().to_owned()).await?;
+        let worker = || AcpWorkerInput {
+            name: "Detected CLI".into(),
+            kind: "codex".into(),
+            command: Some(tmp.path().join("not-installed").display().to_string()),
+            args: Vec::new(),
+            protocol: Some("cli".into()),
+            model: None,
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        let (first, second) = tokio::join!(
+            store.insert_acp_worker(worker(), true),
+            store.insert_acp_worker(worker(), true),
+        );
+        let (initial, created) = first?;
+        let (duplicate, added) = second?;
+        assert_ne!(created, added);
+        assert_eq!(initial.id, duplicate.id);
+        assert_ne!(store.save_acp_worker(worker()).await?.id, initial.id);
+        let result = store.probe_acp_worker_version(&initial.id).await?.probe;
+        assert!(store.cli_cached_probes().contains_key(&initial.id));
+        let update = || {
+            serde_json::from_value(json!({
+                "name": "Edited CLI", "expected_updated_at":initial.updated_at,
+            }))
+        };
+        let edited = store.update_acp_worker(&initial.id, update()?).await?;
+        assert!(edited.updated_at > initial.updated_at);
+        assert!(
+            store
+                .update_acp_worker(&initial.id, update()?)
+                .await
+                .is_err()
+        );
+        assert!(store.publish_probe(&initial, result).await.is_err());
+        assert!(!store.cli_cached_probes().contains_key(&initial.id));
+        Ok(())
+    }
+
+    #[test]
+    fn desktop_status_separates_installs_running_apps_and_online_channels() {
+        let channels = BTreeMap::from([(
+            "chatgpt-desktop".into(),
+            vec![desktop::DesktopChannel {
+                title: "Test".into(),
+                command: "peer:test".into(),
+            }],
+        )]);
+        let installed = std::collections::BTreeSet::from(["claude-desktop"]);
+        let running = std::collections::BTreeSet::from(["antigravity-desktop"]);
+        let catalog = desktop_catalog(channels, &installed, &running);
+        assert_eq!(catalog.len(), 3);
+        let by_kind = |kind: &str| catalog.iter().find(|app| app.kind == kind).unwrap();
+        let chat = by_kind("chatgpt-desktop");
+        assert!(chat.installed && chat.available);
+        assert_eq!(chat.desktop_channels.len(), 1);
+        let claude = by_kind("claude-desktop");
+        assert!(claude.installed && !claude.available);
+        let gravity = by_kind("antigravity-desktop");
+        assert!(gravity.installed && gravity.available);
+        assert!(gravity.desktop_channels.is_empty());
+        assert!(catalog.iter().all(|app| app.default_protocol == "desktop"));
+        let missing = desktop_catalog(BTreeMap::new(), &Default::default(), &Default::default());
+        assert!(missing.iter().all(|app| !app.installed && !app.available));
+    }
+
+    #[test]
+    fn desktop_protocol_cannot_supply_process_arguments_or_model() {
+        let env = BTreeMap::from([("MODE".to_owned(), "test".to_owned())]);
+        for &(kind, _, _) in adapters::DESKTOP_APPS {
+            assert!(check_worker_protocol(kind, "desktop", &[], None, None).is_ok());
+            for protocol in ["auto", "cli", "acp"] {
+                assert!(check_worker_protocol(kind, protocol, &[], None, None).is_err());
+            }
+            assert!(check_worker_protocol(kind, "desktop", &["x".into()], None, None).is_err());
+            assert!(check_worker_protocol(kind, "desktop", &[], Some(&env), None).is_err());
+            assert!(check_worker_protocol(kind, "desktop", &[], None, Some("x")).is_err());
+        }
+        assert!(check_worker_protocol("claude", "desktop", &[], None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn one_binding_per_channel_and_multiple_channels_per_app() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(tmp.path().to_owned()).await?;
+        let mut tx = store.write().await?;
+        sqlx::query(
+            "INSERT INTO acp_workers (id, name, kind, command, protocol, updated_at)
+             VALUES ('first', 'Desktop', 'claude-desktop', 'peer:first', 'desktop', 1)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        ensure_channel_available(&mut tx, "peer:second", None).await?;
+        let err = ensure_channel_available(&mut tx, "peer:first", None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "conflict");
+        ensure_channel_available(&mut tx, "peer:first", Some("first")).await?;
+        let transcript = uuid::Uuid::new_v4();
+        let a = format!("harness:claude-desktop:{}:{transcript}", uuid::Uuid::new_v4());
+        let b = format!("harness:claude-desktop:{}:{transcript}", uuid::Uuid::new_v4());
+        let c = format!("harness:chatgpt-desktop:{transcript}");
+        let _lease = store.desktop_channel_lease(&a).await?;
+        assert!(store.desktop_channel_lease(&b).await.is_err());
+        let _other = store.desktop_channel_lease(&c).await?;
+        sqlx::query("UPDATE acp_workers SET command=? WHERE id='first'")
+            .bind(&a)
+            .execute(&mut *tx)
+            .await?;
+        assert!(ensure_channel_available(&mut tx, &b, None).await.is_err());
+        ensure_channel_available(&mut tx, &b, Some("first")).await?;
+        ensure_channel_available(&mut tx, &c, None).await?;
+        tx.rollback().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn offline_channel_is_removable_but_never_auto_bound() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(tmp.path().to_owned()).await?;
+        let kind = "chatgpt-desktop";
+        assert!(store.resolve_cli_worker_ref(kind).await.is_err());
+        let no_channel = serde_json::from_value(json!({
+            "kind":kind, "protocol":"desktop", "name":"Desktop"
+        }))?;
+        assert!(store.save_acp_worker(no_channel).await.is_err());
+        assert!(store.acp_workers().await?.is_empty());
+
+        // A persisted binding whose peer is no longer online.
+        sqlx::query(
+            "INSERT INTO acp_workers (id, name, kind, command, args_json, protocol, updated_at)
+             VALUES ('desk', 'Desktop', ?, 'peer:closed', '[\"binding\"]', 'desktop', 1)",
+        )
+        .bind(kind)
+        .execute(&store.pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO acp_workers (id, name, kind, command, protocol, updated_at)
+             VALUES ('second', 'Desktop', ?, 'peer:other', 'desktop', 2)",
+        )
+        .bind(kind)
+        .execute(&store.pool)
+        .await?;
+        for ambiguous in ["Desktop", kind] {
+            let err = store.resolve_cli_worker_ref(ambiguous).await.unwrap_err();
+            assert_eq!(err.code, "conflict");
+        }
+        assert_eq!(
+            store.resolve_cli_worker_ref("desk").await?.command,
+            "peer:closed"
+        );
+        store.delete_acp_worker("second").await?;
+        assert_eq!(store.resolve_cli_worker_ref(kind).await?.id, "desk");
+        let probe = store.probe_acp_worker_version("desk").await?.probe;
+        assert_eq!(probe.effective_protocol, "desktop");
+        assert!(!probe.ok && probe.resolved_command.is_none());
+        let batch = store.probe_all_acp_workers().await?;
+        assert_eq!(batch["desk"].probe.effective_protocol, "desktop");
+        assert!(!batch["desk"].probe.ok);
+        sqlx::query(
+            "INSERT INTO acp_sessions(task_id, worker_id, external_session_id, updated_at)
+             VALUES ('chat:fixture', 'desk', 'session', 1)",
+        )
+        .execute(&store.pool)
+        .await?;
+        let patch = |body| serde_json::from_value::<AcpWorkerUpdate>(body).unwrap();
+        let channel = store.desktop_channel_lease("peer:closed").await?;
+        let create = serde_json::from_value(json!({
+            "kind":kind, "protocol":"desktop", "name":"New", "command":"peer:closed"
+        }))?;
+        assert_eq!(
+            store.save_acp_worker(create).await.unwrap_err().code,
+            "conflict"
+        );
+        let rebind = patch(json!({"command":"peer:closed"}));
+        let err = store.update_acp_worker("desk", rebind).await.unwrap_err();
+        assert_eq!(err.code, "conflict");
+        drop(channel);
+        let lock = store
+            .operation_lock("desktop-worker:desk")
+            .await
+            .lock_owned()
+            .await;
+        assert!(store.delete_acp_worker("desk").await.is_err());
+        let rebind = patch(json!({"command":"peer:closed"}));
+        let err = store.update_acp_worker("desk", rebind).await.unwrap_err();
+        assert_eq!(err.code, "conflict");
+        drop(lock);
+
+        for invalid in [
+            json!({"kind":"custom","protocol":"cli","command":"example"}),
+            json!({"protocol":"cli"}),
+            json!({"kind":"claude-desktop"}),
+            json!({"args":["new-binding"]}),
+        ] {
+            assert!(
+                store
+                    .update_acp_worker("desk", patch(invalid))
+                    .await
+                    .is_err()
+            );
+        }
+        let disable = patch(json!({"enabled":false, "args":[]}));
+        let worker = store.update_acp_worker("desk", disable).await?;
+        assert!(!worker.enabled);
+        assert_eq!(worker.parsed_args(), vec!["binding"]);
+        let cli = serde_json::from_value(json!({
+            "name":"CLI", "kind":"claude", "protocol":"cli", "command":"test"
+        }))?;
+        store.save_acp_worker(cli).await?;
+        let items = store.desktop_workers().await?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "desk");
+        assert!(store.acp_session("chat:fixture").await?.is_some());
+        store.delete_acp_worker("desk").await?;
+        assert!(store.acp_session("chat:fixture").await?.is_none());
+        Ok(())
     }
 }

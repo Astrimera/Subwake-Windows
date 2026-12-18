@@ -51,10 +51,18 @@ async fn update(
     Ok(Json(s.store.update_credential(&id, input).await?))
 }
 
+#[derive(Deserialize)]
+struct DeleteQuery {
+    expected_updated_at: Option<i64>,
+}
+
 async fn remove(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
+    Query(query): Query<DeleteQuery>,
 ) -> Result<Json<Value>> {
-    s.store.delete_credential(&id).await?;
+    s.store
+        .delete_credential(&id, query.expected_updated_at)
+        .await?;
     Ok(Json(json!({"ok": true})))
 }

@@ -59,6 +59,43 @@ function normalizePathKey(p: string): string {
   return p.trim().replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
 }
 
+// Keep the spelling of the actual file for the backend. Both the project
+// boundary and the live path are independently checked there on every save.
+export function workspaceRelativeFile(root: string | undefined, target: string): string | null {
+  if (!root || !/^[a-z]:[\\/]/i.test(root)) return null;
+  const prefix = normalizePathKey(root) + "\\";
+  const file = target.replace(/\//g, "\\");
+  if (!file.toLowerCase().startsWith(prefix)) return null;
+  const relative = file.slice(prefix.length);
+  if (relative.split("\\").some(part => !part || part === "." || part === ".." ||
+    /[. ]$|[\x00-\x1f:*?"<>|]/.test(part))) return null;
+  return relative.replace(/\\/g, "/");
+}
+
+// File cards and inline Markdown links must resolve the same target. Only
+// explicit local drives or files inside the message's own project qualify.
+export function markdownFilePath(target: string, root?: string): string | null {
+  let value = target.trim();
+  if (!value || value.startsWith("#") || value.length > 2048) return null;
+  if (/^file:/i.test(value)) {
+    if (!/^file:\/\/\/?[a-z]:[\\/]/i.test(value)) return null;
+    value = value.replace(/^file:\/\/\/?/i, "");
+  }
+  try {
+    value = decodeURIComponent(value).replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)$/, "");
+  } catch {
+    return null;
+  }
+  if (/[\x00-\x1f<>"|?*]/.test(value)) return null;
+  if (/^[a-z]:[\\/]/i.test(value)) {
+    if (value.slice(2).includes(":")) return null;
+    return cleanCandidatePath(value);
+  }
+  if (!root || /^[\\/]/.test(value) || value.includes(":") || !/\.[a-z0-9]{1,14}$/i.test(value)) return null;
+  const full = root.replace(/[\\/]+$/, "") + "\\" + value.replace(/^\.[\\/]/, "");
+  return workspaceRelativeFile(root, full) ? cleanCandidatePath(full) : null;
+}
+
 /**
  * Parses structured `present_files` tool output. Returns null if the value
  * is not a valid `chat_files` payload with at least one item.
@@ -125,7 +162,7 @@ export function readPresentedChatFiles(output: unknown): PresentedChatFilesPaylo
  * assistant message (fenced path blocks, inline code, and prose) so Electron
  * can verify which ones actually exist on disk and render interactive file/folder cards.
  */
-export function extractMentionedLocalPaths(markdownText: string): string[] {
+export function extractMentionedLocalPaths(markdownText: string, workspacePath?: string): string[] {
   if (!markdownText || markdownText.length < 4) return [];
   const results: string[] = [];
   const seen = new Set<string>();
@@ -141,22 +178,23 @@ export function extractMentionedLocalPaths(markdownText: string): string[] {
   };
 
   // 0. Explicit [[subwake-file:...]] / [[qq-file:...]] directives and markdown local links
+  const pushWorkspaceFile = (target: string) => {
+    if (results.length >= MAX_AUTO_PATHS) return;
+    const path = markdownFilePath(target, workspacePath);
+    if (path) push(path);
+  };
   DIRECTIVE_PATH_RE.lastIndex = 0;
   let dm: RegExpExecArray | null;
   while ((dm = DIRECTIVE_PATH_RE.exec(markdownText)) !== null) {
     if (dm[1]) push(dm[1]);
   }
-  LOCAL_MD_LINK_RE.lastIndex = 0;
-  let lm: RegExpExecArray | null;
-  while ((lm = LOCAL_MD_LINK_RE.exec(markdownText)) !== null) {
-    const rawTarget = (lm[1] || "").trim().replace(/^<|>$/g, "");
-    if (/^(?:[A-Za-z]:[\\/]|file:\/\/)/i.test(rawTarget)) {
-      push(rawTarget);
-    }
-  }
+  const withoutLinks = markdownText.replace(LOCAL_MD_LINK_RE, (_, target: string) => {
+    pushWorkspaceFile(target.trim().replace(/^<|>$/g, ""));
+    return " ";
+  });
 
   // 1. Plain/text fenced code blocks containing 1..6 path lines (e.g. ```text\nF:\...\n```)
-  const withoutCodeBlocks = markdownText.replace(FENCED_BLOCK_RE, (_full, lang: string, body: string) => {
+  const withoutCodeBlocks = withoutLinks.replace(FENCED_BLOCK_RE, (_full, lang: string, body: string) => {
     const lowerLang = (lang || "").trim().toLowerCase();
     if (!lowerLang || lowerLang === "text" || lowerLang === "txt" || lowerLang === "plaintext" || lowerLang === "path") {
       const lines = body
@@ -179,6 +217,8 @@ export function extractMentionedLocalPaths(markdownText: string): string[] {
     const trimmed = inner.trim();
     if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
       push(trimmed);
+    } else if (/[\\/]/.test(trimmed)) {
+      pushWorkspaceFile(trimmed);
     }
     return " ";
   });

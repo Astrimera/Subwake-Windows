@@ -8,6 +8,7 @@ import type {
   V1Model,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
+import { modelLabel } from "../../lib/modelSelection";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
 import {
   DEFAULT_MODEL_INTENSITY,
@@ -19,6 +20,7 @@ import {
   getTaskPrecisionMeta,
 } from "../../lib/intensity";
 import { cn } from "../../lib/format";
+import { isSettingsConflict, ruleBytes, ruleLimit, useSectionDraft, type DraftListener } from "./settingsDraft";
 import { IntensitySliders } from "../IntensitySliders";
 import {
   IconCheck,
@@ -28,6 +30,7 @@ import {
 } from "../Icons";
 
 export interface IntensitySettingsSectionProps {
+  onDraft?: DraftListener;
   v1Capabilities?: V1Capabilities | null;
   v1Models?: V1Model[];
   intensitySettings?: V1GlobalIntensitySettings | null;
@@ -55,6 +58,7 @@ function combinedModelPrice(model: V1Model): number | null {
 }
 
 export function IntensitySettingsSection({
+  onDraft,
   v1Capabilities,
   v1Models = [],
   intensitySettings,
@@ -87,7 +91,8 @@ export function IntensitySettingsSection({
   const [selectedPrecisionTier, setSelectedPrecisionTier] = useState<TaskPrecision>(
     intensitySettings?.default_task_precision ?? DEFAULT_TASK_PRECISION
   );
-  const [promptDraft, setPromptDraft] = useState<string>("");
+  const [promptDrafts, setPromptDrafts] = useState<Record<string, string>>({});
+  const [conflict, setConflict] = useState(false);
   const [savingPrompt, setSavingPrompt] = useState<boolean>(false);
   const [promptNotice, setPromptNotice] = useState<string>("");
 
@@ -97,17 +102,30 @@ export function IntensitySettingsSection({
     setDraftPrecision(next.default_task_precision);
   }, []);
 
+  const defaultsChanged =
+    draftModel !== settings.default_model_intensity ||
+    draftPrecision !== settings.default_task_precision;
+  const dirty = defaultsChanged || Object.keys(promptDrafts).length > 0;
+  useSectionDraft("intensity", dirty, onDraft);
+  const stale = conflict || (intensitySettings?.revision ?? 0) > settings.revision;
+  const expectedRevision = hasV1Feature(v1Capabilities, "settings_revision_guard")
+    ? settings.revision : undefined;
+  const busy = loading || savingDefaults || savingPrompt;
+
   useEffect(() => {
-    if (intensitySettings && intensitySettings.revision > settings.revision) {
+    if (!dirty && !busy && intensitySettings && intensitySettings.revision > settings.revision) {
       syncFromSettings(intensitySettings);
     }
-  }, [intensitySettings, settings.revision, syncFromSettings]);
+  }, [busy, dirty, intensitySettings, settings.revision, syncFromSettings]);
 
   const loadSettings = useCallback(async () => {
     if (!supported) return;
     setLoading(true);
     try {
       const res = await v1Api.getIntensitySettings();
+      setConflict(false);
+      setDefaultsSaved(false);
+      setPromptDrafts({});
       syncFromSettings(res.settings);
       setCatalog(res.catalog);
     } catch (error) {
@@ -149,21 +167,30 @@ export function IntensitySettingsSection({
     return map[activeTierId] || "";
   }, [activeTierId, settings, studioTab]);
 
-  useEffect(() => {
-    setPromptDraft(activeOverridePrompt || activeBuiltinPrompt);
+  const draftKey = studioTab + "/" + activeTierId;
+  const basePrompt = activeOverridePrompt || activeBuiltinPrompt;
+  const promptDraft = promptDrafts[draftKey] ?? basePrompt;
+  const promptDirty = promptDraft.trim() !== basePrompt.trim();
+  const byteCount = ruleBytes(promptDraft);
+  const tooLarge = byteCount > ruleLimit;
+  const updatePrompt = (text?: string) => {
+    setPromptDrafts((prev) => {
+      const next = { ...prev };
+      if (text == null || text === basePrompt) delete next[draftKey];
+      else next[draftKey] = text;
+      return next;
+    });
     setPromptNotice("");
-  }, [activeBuiltinPrompt, activeOverridePrompt]);
-
-  const defaultsChanged =
-    draftModel !== settings.default_model_intensity ||
-    draftPrecision !== settings.default_task_precision;
+  };
+  useEffect(() => setPromptNotice(""), [draftKey]);
 
   const handleSaveDefaults = async () => {
-    if (!supported) return;
+    if (!supported || stale || busy) return;
     setSavingDefaults(true);
     setDefaultsSaved(false);
     try {
       const res = await v1Api.updateIntensitySettings({
+        expected_revision: expectedRevision,
         default_model_intensity: draftModel,
         default_task_precision: draftPrecision,
       });
@@ -173,87 +200,40 @@ export function IntensitySettingsSection({
       setDefaultsSaved(true);
       onNotify?.(t("intensity.studio.defaultsSaved"), "success");
     } catch (error) {
-      onNotify?.(error instanceof Error ? error.message : String(error), "error");
+      if (isSettingsConflict(error)) setConflict(true);
+      else onNotify?.(error instanceof Error ? error.message : String(error), "error");
     } finally {
       setSavingDefaults(false);
     }
   };
 
-  const handleSavePrompt = async () => {
-    if (!supported) return;
+  const handleSavePrompt = async (reset = false) => {
+    if (!supported || stale || busy || (!reset && tooLarge)) return;
     setSavingPrompt(true);
     setPromptNotice("");
     try {
       const trimmed = promptDraft.trim();
-      const isBuiltin = !trimmed || trimmed === activeBuiltinPrompt.trim();
-      if (studioTab === "model") {
-        const nextMap = { ...(settings.model_prompt_overrides || {}) };
-        if (isBuiltin) {
-          delete nextMap[activeTierId];
-        } else {
-          nextMap[activeTierId] = trimmed;
-        }
-        const res = await v1Api.updateIntensitySettings({
-          model_prompt_overrides: nextMap,
-        });
-        syncFromSettings(res.settings);
-        setCatalog(res.catalog);
-        onIntensitySettingsSaved?.(res.settings);
-      } else {
-        const nextMap = { ...(settings.precision_prompt_overrides || {}) };
-        if (isBuiltin) {
-          delete nextMap[activeTierId];
-        } else {
-          nextMap[activeTierId] = trimmed;
-        }
-        const res = await v1Api.updateIntensitySettings({
-          precision_prompt_overrides: nextMap,
-        });
-        syncFromSettings(res.settings);
-        setCatalog(res.catalog);
-        onIntensitySettingsSaved?.(res.settings);
-      }
-      const msg = isBuiltin
-        ? t("intensity.studio.promptReset")
-        : t("intensity.studio.promptSaved");
+      const isBuiltin = reset || !trimmed || trimmed === activeBuiltinPrompt.trim();
+      const key = studioTab === "model" ? "model_prompt_overrides" : "precision_prompt_overrides";
+      const nextMap = { ...settings[key] };
+      if (isBuiltin) delete nextMap[activeTierId];
+      else nextMap[activeTierId] = trimmed;
+      const res = await v1Api.updateIntensitySettings({
+        expected_revision: expectedRevision,
+        [key]: nextMap,
+      });
+      // Saving a single directive must not reset unsaved slider choices.
+      setSettings(res.settings);
+      setCatalog(res.catalog);
+      setConflict(false);
+      updatePrompt();
+      onIntensitySettingsSaved?.(res.settings);
+      const msg = t(isBuiltin ? "intensity.studio.promptReset" : "intensity.studio.promptSaved");
       setPromptNotice(msg);
       onNotify?.(msg, "success");
     } catch (error) {
-      onNotify?.(error instanceof Error ? error.message : String(error), "error");
-    } finally {
-      setSavingPrompt(false);
-    }
-  };
-
-  const handleResetPrompt = async () => {
-    if (!supported) return;
-    setSavingPrompt(true);
-    setPromptNotice("");
-    try {
-      if (studioTab === "model") {
-        const nextMap = { ...(settings.model_prompt_overrides || {}) };
-        delete nextMap[activeTierId];
-        const res = await v1Api.updateIntensitySettings({
-          model_prompt_overrides: nextMap,
-        });
-        syncFromSettings(res.settings);
-        setCatalog(res.catalog);
-        onIntensitySettingsSaved?.(res.settings);
-      } else {
-        const nextMap = { ...(settings.precision_prompt_overrides || {}) };
-        delete nextMap[activeTierId];
-        const res = await v1Api.updateIntensitySettings({
-          precision_prompt_overrides: nextMap,
-        });
-        syncFromSettings(res.settings);
-        setCatalog(res.catalog);
-        onIntensitySettingsSaved?.(res.settings);
-      }
-      setPromptDraft(activeBuiltinPrompt);
-      setPromptNotice(t("intensity.studio.promptReset"));
-      onNotify?.(t("intensity.studio.promptReset"), "success");
-    } catch (error) {
-      onNotify?.(error instanceof Error ? error.message : String(error), "error");
+      if (isSettingsConflict(error)) setConflict(true);
+      else onNotify?.(error instanceof Error ? error.message : String(error), "error");
     } finally {
       setSavingPrompt(false);
     }
@@ -299,8 +279,6 @@ export function IntensitySettingsSection({
     });
   }, [v1Models]);
 
-  const promptDirty = promptDraft.trim() !== (activeOverridePrompt || activeBuiltinPrompt).trim();
-
   return (
     <>
       <div className="cy-settings-section-head">
@@ -312,15 +290,18 @@ export function IntensitySettingsSection({
           <button
             type="button"
             className="cy-btn cy-btn-ghost cy-btn-sm"
-            disabled={loading}
+            disabled={busy}
             onClick={() => void loadSettings()}
           >
             <IconRefresh size={13} className={cn(loading && "cy-spin")} />
-            <span>{t("common.refresh")}</span>
+            <span>{t(dirty ? "settings.reloadDraft" : "common.refresh")}</span>
           </button>
         )}
       </div>
 
+      {stale && dirty && (
+        <div className="cy-settings-offline-banner" role="alert">{t("settings.conflictHint")}</div>
+      )}
       {!supported && (
         <div className="cy-settings-offline-banner" role="status">
           <span>{t("intensity.studio.upgradeBackend")}</span>
@@ -344,6 +325,7 @@ export function IntensitySettingsSection({
             return (
               <button
                 key={preset.id}
+                disabled={busy || !supported}
                 type="button"
                 className={cn("cy-intensity-preset-card", isActive && "is-active")}
                 onClick={() => {
@@ -361,6 +343,7 @@ export function IntensitySettingsSection({
 
         {/* Two clean 7-step sliders */}
         <IntensitySliders
+          disabled={busy || !supported}
           modelIntensity={draftModel}
           taskPrecision={draftPrecision}
           onChangeModelIntensity={(next) => {
@@ -383,7 +366,7 @@ export function IntensitySettingsSection({
           <button
             type="button"
             className="cy-btn cy-btn-primary cy-btn-sm"
-            disabled={!supported || savingDefaults || !defaultsChanged}
+            disabled={!supported || stale || busy || !defaultsChanged}
             onClick={() => void handleSaveDefaults()}
           >
             <IconSave size={13} />
@@ -424,6 +407,7 @@ export function IntensitySettingsSection({
         <div className="cy-intensity-tier-chips">
           {(studioTab === "model" ? MODEL_INTENSITY_LEVELS : TASK_PRECISION_LEVELS).map((lvl) => {
             const isSelected = activeTierId === lvl.value;
+            const pending = promptDrafts[studioTab + "/" + lvl.value] != null;
             const overrides =
               studioTab === "model"
                 ? settings.model_prompt_overrides
@@ -432,6 +416,8 @@ export function IntensitySettingsSection({
             return (
               <button
                 key={lvl.value}
+                aria-pressed={isSelected}
+                disabled={savingPrompt}
                 type="button"
                 className={cn("cy-intensity-tier-chip", isSelected && "is-selected")}
                 onClick={() => {
@@ -444,7 +430,9 @@ export function IntensitySettingsSection({
               >
                 <span className="cy-tabular">{lvl.level}/7</span>
                 <span>{t(lvl.labelKey)}</span>
-                {isCustomized && (
+                {pending ? (
+                  <span className="cy-settings-draft-dot" role="img" aria-label={t("settings.unsavedDraft")} />
+                ) : isCustomized && (
                   <span className="cy-intensity-custom-dot" title={t("intensity.studio.customizedBadge")} />
                 )}
               </button>
@@ -465,7 +453,7 @@ export function IntensitySettingsSection({
                   : t("intensity.studio.builtinBadge")}
               </span>
               <span className="cy-intensity-char-count cy-tabular">
-                {t("intensity.studio.promptCharCount", { count: promptDraft.length })}
+                {t("intensity.studio.promptCharCount", { count: byteCount })}
               </span>
             </div>
           </div>
@@ -473,16 +461,25 @@ export function IntensitySettingsSection({
           <textarea
             className="cy-intensity-prompt-textarea cy-mono"
             rows={5}
-            maxLength={4000}
-            disabled={!supported || savingPrompt}
+            aria-label={t("intensity.studio.promptEditorLabel")}
+            aria-invalid={tooLarge}
+            disabled={!supported || busy || !catalog}
             value={promptDraft}
-            onChange={(e) => {
-              setPromptDraft(e.target.value);
-              setPromptNotice("");
-            }}
+            onChange={(e) => updatePrompt(e.target.value)}
           />
+          {tooLarge && (
+            <div className="cy-settings-validation" role="alert">
+              {t("settings.invalidRule", { label: t("intensity.studio.promptEditorLabel"), count: byteCount, limit: ruleLimit })}
+            </div>
+          )}
 
           <div className="cy-models-card-footer">
+            {promptDrafts[draftKey] != null && (
+              <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm" disabled={busy}
+                onClick={() => updatePrompt()}>
+                {t("settings.resetEdits")}
+              </button>
+            )}
             {promptNotice && (
               <span className="cy-pill" data-tone="done" role="status">
                 <IconCheck size={11} />
@@ -493,8 +490,8 @@ export function IntensitySettingsSection({
               <button
                 type="button"
                 className="cy-btn cy-btn-ghost cy-btn-sm"
-                disabled={!supported || savingPrompt}
-                onClick={() => void handleResetPrompt()}
+                disabled={!supported || stale || busy}
+                onClick={() => void handleSavePrompt(true)}
               >
                 {t("intensity.studio.resetPrompt")}
               </button>
@@ -502,7 +499,7 @@ export function IntensitySettingsSection({
             <button
               type="button"
               className="cy-btn cy-btn-primary cy-btn-sm"
-              disabled={!supported || savingPrompt || !promptDirty}
+              disabled={!supported || stale || busy || !promptDirty || tooLarge}
               onClick={() => void handleSavePrompt()}
             >
               <IconSave size={13} />
@@ -565,7 +562,7 @@ export function IntensitySettingsSection({
                 <div key={model.id} className="cy-intensity-catalog-row">
                   <span className="cy-intensity-catalog-rank cy-tabular">#{idx + 1}</span>
                   <div className="cy-intensity-catalog-main">
-                    <span className="cy-intensity-catalog-name">{model.spec.name}</span>
+                    <span className="cy-intensity-catalog-name">{modelLabel(model)}</span>
                     <span className="cy-intensity-catalog-slug cy-mono">{model.spec.model}</span>
                   </div>
                   <div className="cy-intensity-catalog-meta">

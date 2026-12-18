@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from "react";
+import { createEffectClock, observeMotion, type MotionState } from "../lib/windowMotion";
 import {
   hexToRgb01,
   hexToRgb255,
@@ -453,22 +454,26 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
   config,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const cursorRef = useRef<HTMLDivElement | null>(null);
   const toneRef = useRef<PrismTone>(tone);
   const effectStyleRef = useRef<PrismEffectStyle>(effectStyle);
   const configRef = useRef<PrismToneConfig>(config);
+  const colorsRef = useRef<[number, number, number][] | null>(null);
   const renderStaticRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     toneRef.current = tone;
     effectStyleRef.current = effectStyle;
     configRef.current = config;
+    colorsRef.current = config.colors.map(hexToRgb01);
     applyPrismCssPalette(document.documentElement, config, effectStyle);
     renderStaticRef.current?.();
   }, [tone, effectStyle, config]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
+    const cursor = cursorRef.current;
+    if (!canvas || !cursor) return;
 
     const rootEl = document.documentElement;
     let width = Math.max(1, window.innerWidth || canvas.clientWidth || 1280);
@@ -609,6 +614,14 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
     let lastVarY = -1;
     let lastVarAlpha = -1;
     let lastVarTilt = -999;
+    let title: HTMLElement | null = null;
+    let tiltTarget: HTMLElement | null = null;
+    const setTiltTarget = (target: HTMLElement | null) => {
+      if (target === tiltTarget) return;
+      tiltTarget?.style.removeProperty("--prism-tilt-angle");
+      tiltTarget = target;
+      lastVarTilt = -999;
+    };
 
     let litSurface: HTMLElement | null = null;
     let litSurfaceRect: DOMRect | null = null;
@@ -616,10 +629,8 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
     let lastLitX = Number.NaN;
     let lastLitY = Number.NaN;
 
-    let rafId = 0;
-    let lastTs = performance.now();
     let flowTime = 0;
-    let running = false;
+    let motion: MotionState = "background";
 
     const reducedMotionMql =
       typeof window.matchMedia === "function"
@@ -644,9 +655,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
         canvas.height = Math.round(height * dpr);
         ctx2d.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
-      if (reducedMotion) {
-        drawFrame(0);
-      }
+      if (motion !== "hidden") drawFrame(0);
     };
 
     const clearLitSurface = () => {
@@ -693,10 +702,11 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       litSurface.style.setProperty("--prism-ly", `${ly.toFixed(2)}px`);
     };
 
-    const syncRootCssVars = () => {
+    // Keep changing values off the document root. In a long conversation
+    // inheriting pointer coordinates invalidates thousands of descendants.
+    const syncCursorStyles = () => {
       const effectiveAlpha = cursorAlpha * currentMouseStrength;
       const nx = Math.max(0, Math.min(1, cursorX / Math.max(1, width)));
-      const ny = Math.max(0, Math.min(1, cursorY / Math.max(1, height)));
       const tilt = 126 + (nx - 0.5) * 42 * currentMouseStrength;
 
       const dx = Math.abs(cursorX - lastVarX);
@@ -710,12 +720,12 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       lastVarAlpha = effectiveAlpha;
       lastVarTilt = tilt;
 
-      rootEl.style.setProperty("--prism-mx", `${cursorX.toFixed(2)}px`);
-      rootEl.style.setProperty("--prism-my", `${cursorY.toFixed(2)}px`);
-      rootEl.style.setProperty("--prism-mx-pct", `${(nx * 100).toFixed(2)}%`);
-      rootEl.style.setProperty("--prism-my-pct", `${(ny * 100).toFixed(2)}%`);
-      rootEl.style.setProperty("--prism-cursor-alpha", effectiveAlpha.toFixed(4));
-      rootEl.style.setProperty("--prism-tilt-angle", `${tilt.toFixed(2)}deg`);
+      cursor.style.transform = `translate3d(${(cursorX - 150).toFixed(2)}px, ${(cursorY - 150).toFixed(2)}px, 0)`;
+      cursor.style.opacity = effectiveAlpha.toFixed(4);
+      if (!title?.isConnected) title = document.querySelector<HTMLElement>(".cy-titlebar");
+      title?.style.setProperty("--prism-mx", `${Math.round(cursorX)}px`);
+      title?.style.setProperty("--prism-cursor-alpha", effectiveAlpha.toFixed(3));
+      tiltTarget?.style.setProperty("--prism-tilt-angle", `${tilt.toFixed(2)}deg`);
     };
 
     const drawCanvas2DFallback = (t: number) => {
@@ -804,7 +814,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       // 20% of original max mouse interaction strength
       const targetMouseStrength =
         Math.max(0, Math.min(1, cfg.mouseStrength / 100)) * MAX_MOUSE_STRENGTH_SCALE;
-      const targetColors = cfg.colors.map(hexToRgb01);
+      const targetColors = colorsRef.current ?? initialColors;
 
       if (dt === 0) {
         lightBlend = targetLight;
@@ -932,40 +942,33 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
         drawCanvas2DFallback(flowTime);
       }
 
-      syncRootCssVars();
+      syncCursorStyles();
       syncSurfaceHighlight(nowMs);
     };
 
-    renderStaticRef.current = () => {
-      if (reducedMotion || !running) {
-        drawFrame(0);
+    const setRate = createEffectClock(drawFrame);
+    const syncMotion = (next: MotionState) => {
+      motion = next;
+      const visible = motion !== "hidden";
+      const foreground = visible && motion !== "background";
+      const cfg = configRef.current;
+      const interactive = motion === "interactive" && cfg.mouseStrength > 0;
+      const rate = !foreground || reducedMotion ? 0 : interactive ? 60 : cfg.flowSpeed > 0 ? 24 : 0;
+      setRate(rate);
+      if (!rate) {
+        pointerInside = false;
+        ripples.length = 0;
+        cursorAlpha = smoothVx = smoothVy = 0;
+        for (const impulse of trail) impulse.energy = 0;
+        setTiltTarget(null);
+        clearLitSurface();
+        if (visible) drawFrame(0);
       }
     };
-
-    const tick = (now: number) => {
-      if (!running) return;
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
-      lastTs = now;
-      drawFrame(dt, now);
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    const startLoop = () => {
-      if (running || reducedMotion || document.hidden) return;
-      running = true;
-      lastTs = performance.now();
-      rafId = window.requestAnimationFrame(tick);
-    };
-
-    const stopLoop = () => {
-      running = false;
-      if (rafId) {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-    };
+    renderStaticRef.current = () => syncMotion(motion);
 
     const onPointerMove = (e: PointerEvent) => {
+      if (motion === "hidden" || motion === "background") return;
       targetX = e.clientX;
       targetY = e.clientY;
       if (!pointerInside) {
@@ -983,12 +986,16 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
         lastEmitY = cursorY;
       }
 
-      if (configRef.current.mouseStrength <= 0) {
+      if (configRef.current.mouseStrength <= 0 || reducedMotion) {
+        setTiltTarget(null);
         clearLitSurface();
         return;
       }
 
       const targetEl = e.target as HTMLElement | null;
+      setTiltTarget(targetEl?.closest?.<HTMLElement>(
+        ".cy-msg-user-bubble, .cy-btn-primary, .cy-btn-mint, .cy-composer-send"
+      ) ?? null);
       const nextSurface = targetEl?.closest?.(PRISM_SURFACE_SELECTOR) as HTMLElement | null;
       if (nextSurface !== litSurface) {
         clearLitSurface();
@@ -999,17 +1006,10 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
           litRectUpdatedAt = performance.now();
         }
       }
-      if (reducedMotion) {
-        smoothMidX = targetX;
-        smoothMidY = targetY;
-        cursorX = targetX;
-        cursorY = targetY;
-        syncSurfaceHighlight(performance.now());
-      }
     };
 
     const onPointerDown = (e: PointerEvent) => {
-      if (reducedMotion) return;
+      if (reducedMotion || motion !== "interactive") return;
       if (configRef.current.mouseStrength <= 0) return;
       if (e.button !== 0 && e.pointerType === "mouse") return;
       targetX = e.clientX;
@@ -1042,6 +1042,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
 
     const onPointerLeave = () => {
       pointerInside = false;
+      setTiltTarget(null);
       clearLitSurface();
     };
 
@@ -1049,47 +1050,26 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       litSurfaceRect = null;
     };
 
-    const onVisibilityChange = () => {
-      if (document.hidden) {
-        stopLoop();
-      } else if (!reducedMotion) {
-        startLoop();
-      }
-    };
-
     const onReducedMotionChange = (e: MediaQueryListEvent) => {
       reducedMotion = e.matches;
-      if (reducedMotion) {
-        stopLoop();
-        ripples.length = 0;
-        cursorAlpha = 0;
-        drawFrame(0);
-      } else {
-        startLoop();
-      }
+      syncMotion(motion);
     };
 
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      setRate(0);
     };
 
     const onContextRestored = () => {
       if (initWebGL()) {
         resize();
-        drawFrame(0);
+        syncMotion(motion);
       }
     };
 
     applyPrismCssPalette(rootEl, configRef.current, effectStyleRef.current);
-    rootEl.style.setProperty("--prism-mx", `${(width * 0.5).toFixed(1)}px`);
-    rootEl.style.setProperty("--prism-my", `${(height * 0.45).toFixed(1)}px`);
-    rootEl.style.setProperty("--prism-mx-pct", "50%");
-    rootEl.style.setProperty("--prism-my-pct", "45%");
-    rootEl.style.setProperty("--prism-cursor-alpha", "0");
-    rootEl.style.setProperty("--prism-tilt-angle", "126deg");
 
     resize();
-    drawFrame(0);
 
     window.addEventListener("resize", resize, { passive: true });
     window.addEventListener("scroll", onScrollInvalidate, { passive: true, capture: true });
@@ -1097,17 +1077,14 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
     window.addEventListener("pointerdown", onPointerDown, { passive: true });
     document.addEventListener("pointerleave", onPointerLeave, { passive: true });
     window.addEventListener("blur", onPointerLeave, { passive: true });
-    document.addEventListener("visibilitychange", onVisibilityChange);
+    const stopObserving = observeMotion(syncMotion);
     reducedMotionMql?.addEventListener?.("change", onReducedMotionChange);
     canvas.addEventListener("webglcontextlost", onContextLost);
     canvas.addEventListener("webglcontextrestored", onContextRestored);
 
-    if (!reducedMotion && !document.hidden) {
-      startLoop();
-    }
-
     return () => {
-      stopLoop();
+      stopObserving();
+      setRate(0);
       renderStaticRef.current = null;
       clearLitSurface();
       window.removeEventListener("resize", resize);
@@ -1116,7 +1093,6 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       window.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("pointerleave", onPointerLeave);
       window.removeEventListener("blur", onPointerLeave);
-      document.removeEventListener("visibilitychange", onVisibilityChange);
       reducedMotionMql?.removeEventListener?.("change", onReducedMotionChange);
       canvas.removeEventListener("webglcontextlost", onContextLost);
       canvas.removeEventListener("webglcontextrestored", onContextRestored);
@@ -1127,12 +1103,9 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       }
 
       delete rootEl.dataset.prismEffect;
-      rootEl.style.removeProperty("--prism-mx");
-      rootEl.style.removeProperty("--prism-my");
-      rootEl.style.removeProperty("--prism-mx-pct");
-      rootEl.style.removeProperty("--prism-my-pct");
-      rootEl.style.removeProperty("--prism-cursor-alpha");
-      rootEl.style.removeProperty("--prism-tilt-angle");
+      title?.style.removeProperty("--prism-mx");
+      title?.style.removeProperty("--prism-cursor-alpha");
+      setTiltTarget(null);
       rootEl.style.removeProperty("--prism-card-lit-opacity");
       rootEl.style.removeProperty("--prism-flow-play");
       rootEl.style.removeProperty("--prism-flow-dur");
@@ -1152,7 +1125,7 @@ export const PrismAtmosphere: React.FC<PrismAtmosphereProps> = ({
       aria-hidden="true"
     >
       <canvas ref={canvasRef} className="cy-prism-atmosphere-canvas" />
-      <div className="cy-prism-atmosphere-cursor" />
+      <div ref={cursorRef} className="cy-prism-atmosphere-cursor" />
     </div>
   );
 };

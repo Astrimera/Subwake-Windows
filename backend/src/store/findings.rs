@@ -146,11 +146,17 @@ fn disposition(note: &str) -> Option<&'static str> {
     }
 }
 
-/// Reads current Git HEAD SHA inside `workspace` if it is a Git repository.
-/// Uses a fast pure-Rust `.git/HEAD` lookup first (works even without `git` on `PATH`)
-/// and falls back to `git rev-parse HEAD` for packed refs / worktrees / parent repos.
-pub fn workspace_git_head(workspace: &Path) -> Option<String> {
-    if let Some(sha) = read_git_head_fast(workspace) {
+/// For an isolated worker, inspect its exact branch in the registered
+/// repository. A different checkout's HEAD is never review evidence.
+pub fn workspace_git_head(workspace: &Path, branch: Option<&str>) -> Option<String> {
+    let reference = match branch {
+        Some(name) if name.starts_with("subwake/task-")
+            && name["subwake/task-".len()..].bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') =>
+                format!("refs/heads/{name}"),
+        Some(_) => return None,
+        None => "HEAD".into(),
+    };
+    if let Some(sha) = read_git_head_fast(workspace, &reference) {
         return Some(sha);
     }
     let git = trusted_git()?;
@@ -170,7 +176,7 @@ pub fn workspace_git_head(workspace: &Path) -> Option<String> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .arg("-C")
         .arg(workspace)
-        .args(["rev-parse", "--verify", "HEAD"])
+        .args(["rev-parse", "--verify", &reference])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     #[cfg(windows)]
@@ -211,19 +217,24 @@ fn trusted_git() -> Option<std::path::PathBuf> {
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
-fn read_git_head_fast(workspace: &Path) -> Option<String> {
+fn read_git_head_fast(workspace: &Path, reference: &str) -> Option<String> {
     let git_dir = workspace.join(".git");
     let read = |name: &str, max| -> Option<String> {
         let bytes =
             crate::files::workspace::read_scoped(workspace, &git_dir.join(name), max).ok()?;
         String::from_utf8(bytes).ok()
     };
-    let head_raw = read("HEAD", 4096)?;
-    let trimmed = head_raw.trim();
-    if let Some(sha) = normalize_git_sha(trimmed) {
-        return Some(sha);
-    }
-    let rel_ref = trimmed.strip_prefix("ref:")?.trim();
+    let head;
+    let rel_ref = if reference == "HEAD" {
+        head = read("HEAD", 4096)?;
+        let trimmed = head.trim();
+        if let Some(sha) = normalize_git_sha(trimmed) {
+            return Some(sha);
+        }
+        trimmed.strip_prefix("ref:")?.trim()
+    } else {
+        reference
+    };
     if !rel_ref.starts_with("refs/")
         || rel_ref.contains([':', '\\'])
         || rel_ref
@@ -256,7 +267,7 @@ fn read_git_head_fast(workspace: &Path) -> Option<String> {
 
 fn normalize_git_sha(raw: &str) -> Option<String> {
     let sha = raw.trim();
-    if sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(sha.to_ascii_lowercase())
     } else {
         None

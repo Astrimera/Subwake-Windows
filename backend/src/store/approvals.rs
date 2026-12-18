@@ -1,6 +1,6 @@
 use super::{
     Store,
-    effects::{PendingCall, assert_active, record_output},
+    effects::{PendingCall, assert_active, record_output, skip_superseded},
     events::run_event,
     runs::{change_state, require_run},
     supervision::{Report, ReportKind, report},
@@ -11,12 +11,28 @@ use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
 
 impl Store {
+    #[cfg(test)]
     pub async fn ask(&self, run: &Run, call: &PendingCall, detail: Value) -> Result<String> {
+        self.ask_if_current(run, call, detail)
+            .await?
+            .ok_or_else(|| Fault::conflict("question superseded by user input"))
+    }
+
+    pub(crate) async fn ask_if_current(
+        &self,
+        run: &Run,
+        call: &PendingCall,
+        detail: Value,
+    ) -> Result<Option<String>> {
         let mut tx = self.write().await?;
         assert_active(&mut tx, run).await?;
+        if skip_superseded(&mut tx, run, call, &detail).await? {
+            self.commit(tx).await?;
+            return Ok(None);
+        }
         let approval_id = record_request(&mut tx, run, call, detail).await?;
         self.commit(tx).await?;
-        Ok(approval_id)
+        Ok(Some(approval_id))
     }
 
     pub async fn approvals(&self, pending_only: bool) -> Result<Vec<Value>> {
@@ -50,13 +66,23 @@ impl Store {
             None
         };
         let run = Self::decide_in(&mut tx, approval, allow).await?;
-        if let Some(raw) = requested {
+        if let Some(raw) = requested
+            && sqlx::query_scalar::<_, bool>("SELECT state='approved' FROM approvals WHERE id=?")
+                .bind(approval).fetch_one(&mut *tx).await?
+        {
             let card: Value = serde_json::from_str(&raw)?;
             if matches!(card["tool"].as_str(), Some("run_command" | "exec_command"))
                 && let Some(field @ ("cmd" | "command")) = card["shell_argument"].as_str()
                 && let Some(command) = card["arguments"][field].as_str()
             {
-                // Derive what may be remembered from the command the user reviewed.
+                // Recheck the exact preview after acquiring the write lock. A rule
+                // can change while the user is reading an approval in another window.
+                if let Some(expected) = card.get("remember_prefix") {
+                    let current = super::execpolicy::read_in(&mut tx).await?;
+                    if json!(current.approval_suggestion(command)) != *expected {
+                        return Err(Fault::conflict("approval prefix changed; review rules or approve once"));
+                    }
+                }
                 super::execpolicy::remember_prefix_in(&mut tx, command).await?;
             }
         }
@@ -129,40 +155,24 @@ impl Store {
         if state != "pending" || run.state != "waiting_approval" || run.cancel_requested {
             return Err(Fault::conflict("question has already been resolved"));
         }
+        if obsolete_approval(db, &run, approval, &call_id, &serde_json::from_str(&call_json)?).await? {
+            return require_run(db, &run_id).await;
+        }
+        let recorded = if let Some(qids) = detail_json["codex_question_ids"].as_array()
+            && !qids.is_empty()
+        {
+            let answers = codex_answers(qids, answer)?;
+            let codex_text = json!({"answers": answers}).to_string();
+            json!({"ok":true,"answer":answer,"__codex_text":codex_text})
+        } else {
+            json!({"ok":true,"answer":answer})
+        };
         sqlx::query("UPDATE approvals SET state='approved',answer=?,resolved_at=? WHERE id=?")
             .bind(answer)
             .bind(now())
             .bind(approval)
             .execute(&mut *db)
             .await?;
-        let recorded = if let Some(qids) = detail_json["codex_question_ids"].as_array()
-            && !qids.is_empty()
-        {
-            let mut answers_map = serde_json::Map::new();
-            let parsed_answer = serde_json::from_str::<Value>(answer).ok();
-            for qid in qids.iter().filter_map(Value::as_str) {
-                let vals = parsed_answer
-                    .as_ref()
-                    .and_then(|v| v.as_object())
-                    .and_then(|obj| obj.get(qid))
-                    .and_then(|v| {
-                        v.as_str().map(|s| vec![s.to_owned()]).or_else(|| {
-                            v.as_array().map(|a| {
-                                a.iter()
-                                    .filter_map(Value::as_str)
-                                    .map(str::to_owned)
-                                    .collect()
-                            })
-                        })
-                    })
-                    .unwrap_or_else(|| vec![answer.to_owned()]);
-                answers_map.insert(qid.to_owned(), json!({"answers": vals}));
-            }
-            let codex_text = json!({"answers": answers_map}).to_string();
-            json!({"ok":true,"answer":answer,"__codex_text":codex_text})
-        } else {
-            json!({"ok":true,"answer":answer})
-        };
         record_output(
             db,
             &run,
@@ -181,6 +191,44 @@ impl Store {
         change_state(db, &run, "queued", None).await?;
         require_run(db, &run_id).await
     }
+}
+
+/// A free-form answer is unambiguous only for a single question.
+fn codex_answers(qids: &[Value], answer: &str) -> Result<Value> {
+    let invalid = || Fault::invalid("answer each question separately using its question id");
+    let parsed = serde_json::from_str::<Value>(answer).ok();
+    let fields = parsed.as_ref().and_then(Value::as_object);
+    if qids.len() > 1 && fields.is_none_or(|obj| obj.len() != qids.len()) {
+        return Err(invalid());
+    }
+    let mut answers = serde_json::Map::new();
+    for qid in qids {
+        let id = qid.as_str().ok_or_else(invalid)?;
+        let values = match fields.and_then(|obj| obj.get(id)) {
+            Some(Value::String(text)) => vec![text.as_str()],
+            Some(Value::Array(array)) => array.iter().map(Value::as_str)
+                .collect::<Option<Vec<_>>>().ok_or_else(invalid)?,
+            None if qids.len() == 1 => vec![answer],
+            _ => return Err(invalid()),
+        };
+        if answers.contains_key(id) || values.is_empty() || values.iter().any(|v| v.trim().is_empty()) {
+            return Err(invalid());
+        }
+        answers.insert(id.to_owned(), json!({"answers":values}));
+    }
+    Ok(Value::Object(answers))
+}
+
+#[test]
+fn separate_codex_questions_require_separate_answers() {
+    let ids = [json!("style"), json!("language")];
+    for invalid in ["short", r#"{"style":"short"}"#, r#"{"style":"short","language":" "}"#] {
+        assert!(codex_answers(&ids, invalid).is_err());
+    }
+    let result = codex_answers(&ids, r#"{"style":"short","language":["Chinese"]}"#).unwrap();
+    assert_eq!(result["style"]["answers"], json!(["short"]));
+    assert_eq!(result["language"]["answers"], json!(["Chinese"]));
+    assert_eq!(codex_answers(&ids[..1], "short").unwrap()["style"]["answers"], json!(["short"]));
 }
 
 /// A manual grant belongs to one project, workspace and effective policy.
@@ -342,6 +390,25 @@ pub(super) async fn resolve_for_policy(
     resolve_permission(db, run, approval, call_id, call, allow, false).await
 }
 
+/// A pending decision is not a transferable grant. Resolve obsolete requests
+/// in this transaction rather than rolling back an unrelated policy edit.
+async fn obsolete_approval(
+    db: &mut SqliteConnection, run: &Run, approval: &str, call_id: &str, call: &Call,
+) -> Result<bool> {
+    let args = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+    let Some(reason) = super::commitments::guard::block_reason(db, run, &call.name, &args).await? else {
+        return Ok(false);
+    };
+    sqlx::query("UPDATE approvals SET state='cancelled',resolved_at=? WHERE id=? AND state='pending'")
+        .bind(now()).bind(approval).execute(&mut *db).await?;
+    record_output(db, run, call_id, call, &super::commitments::guard::skipped(reason)).await?;
+    run_event(db, run, "approval.resolved", json!({
+        "approval_id":approval,"decision":"cancelled","reason":reason
+    })).await?;
+    change_state(db, run, "queued", None).await?;
+    Ok(true)
+}
+
 async fn resolve_permission(
     db: &mut SqliteConnection,
     run: &Run,
@@ -351,6 +418,9 @@ async fn resolve_permission(
     allow: bool,
     manual: bool,
 ) -> Result<()> {
+    if obsolete_approval(db, run, approval, call_id, call).await? {
+        return Ok(());
+    }
     let decision = if allow { "approved" } else { "denied" };
     let source = if manual { "user" } else { "global_permissions" };
     sqlx::query("UPDATE approvals SET state=?,resolved_at=?,detail=json_set(detail,'$.source',?) WHERE id=?")

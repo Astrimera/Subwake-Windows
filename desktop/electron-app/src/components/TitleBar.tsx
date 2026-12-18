@@ -45,8 +45,10 @@ import {
   IconWinRestore,
   IconX,
 } from "./Icons";
+import { SnowControls, type SnowControlProps } from "./SnowControls";
+import "../styles/christmas-controls.css";
 
-export interface TitleBarProps {
+export interface TitleBarProps extends SnowControlProps {
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   onOpenCommandPalette: () => void;
@@ -63,6 +65,8 @@ export interface TitleBarProps {
   onChangeAccentColor?: (hex: string) => void;
   ui3dMode?: boolean;
   onToggleUi3dMode?: (next?: boolean) => void;
+  christmasMode: boolean;
+  onToggleChristmasMode: (enabled: boolean) => void;
   prismSettings?: PrismSettings;
   onUpdatePrismSettings?: (patch: {
     tone?: PrismTone;
@@ -74,9 +78,22 @@ export interface TitleBarProps {
   windowState: WindowStateInfo;
   onWindowAction: (action: "minimize" | "maximize" | "close") => void;
   backendStatus: string;
+  syncRetry?: { retry: () => Promise<void>; retrying: boolean };
 }
 
 type PopoverKind = "lang" | "theme" | null;
+
+function SnowflakeIcon() {
+  return (
+    <svg aria-hidden="true" width="17" height="17" viewBox="0 0 24 24" fill="none"
+      stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+      {[0, 60, 120].map((angle) => (
+        <path key={angle} transform={`rotate(${angle} 12 12)`}
+          d="M12 1.5v21M9 4l3 2.5L15 4M9 20l3-2.5 3 2.5" />
+      ))}
+    </svg>
+  );
+}
 
 function resolveBackendDot(
   status: string,
@@ -93,7 +110,7 @@ function resolveBackendDot(
     return { tone: "active", label: t("app.backendStarting") };
   }
   if (normalized === "recovering") {
-    return { tone: "warn", label: t("status.recovering") };
+    return { tone: "warn", label: t("app.syncUnavailable") };
   }
   if (normalized === "recovery_failed") {
     return { tone: "error", label: t("status.recovery_failed") };
@@ -126,6 +143,13 @@ export function TitleBar({
   onChangeAccentColor,
   ui3dMode = false,
   onToggleUi3dMode,
+  christmasMode,
+  onToggleChristmasMode,
+  snowPlayEnabled,
+  onToggleSnowPlay,
+  snowDensity,
+  onChangeSnowDensity,
+  onClearSnow,
   prismSettings,
   onUpdatePrismSettings,
   onResetPrismSettings,
@@ -133,11 +157,14 @@ export function TitleBar({
   windowState,
   onWindowAction,
   backendStatus,
+  syncRetry,
 }: TitleBarProps) {
   const { preference: localePref, setPreference: setLocalePref, t } = useI18n();
   const [openPopover, setOpenPopover] = useState<PopoverKind>(null);
   const { shown: paintedPopover, closingProps } = useRoomDisclosure(openPopover);
   const popoverHostRef = useRef<HTMLDivElement>(null);
+  const languageButtonRef = useRef<HTMLButtonElement>(null);
+  const themeButtonRef = useRef<HTMLButtonElement>(null);
   const colorInputActivatedAtRef = useRef<number>(0);
 
   useEffect(() => {
@@ -146,6 +173,10 @@ export function TitleBar({
 
   useEffect(() => {
     if (!openPopover) return;
+    const opener = openPopover === "lang" ? languageButtonRef : themeButtonRef;
+    const choices = () => Array.from(
+      opener.current?.parentElement?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:enabled') ?? []
+    );
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (popoverHostRef.current?.contains(target)) {
@@ -159,9 +190,22 @@ export function TitleBar({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
       if (e.key === "Escape") {
+        e.preventDefault();
         setOpenPopover(null);
+        opener.current?.focus({ preventScroll: true });
+        return;
       }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+      const buttons = choices();
+      const position = buttons.findIndex(item => item === e.target);
+      if (!buttons.length || (position < 0 && e.target !== opener.current)) return;
+      e.preventDefault();
+      const count = buttons.length;
+      const next = e.key === "Home" ? 0 : e.key === "End" ? count - 1
+        : e.key === "ArrowUp" ? (position <= 0 ? count - 1 : position - 1) : (position + 1) % count;
+      buttons[next].focus();
     };
     const onBlur = () => {
       const active = document.activeElement;
@@ -265,7 +309,22 @@ export function TitleBar({
 
         <div className="cy-tb-brand">
           <SubwakeMarkSmall size={17} className="cy-tb-brand-mark" />
-          <span className="cy-tb-wordmark">{t("app.name")}</span>
+          {christmasMode && (
+            <svg aria-hidden="true" className="cy-tb-winter-hat" viewBox="0 0 25 17">
+              <path fill="#d63649" d="M1 12C3 3 12 0 17 2q4 1 5 7l-6-3 1 7Z" />
+              <path fill="#ff6470" d="M3 10Q7 1 15 3Q9 4 7 11Z" />
+              <g fill="#f3fbff" stroke="#90b5d6" strokeWidth=".55">
+                <rect x=".5" y="10.5" width="18" height="5" rx="2.5" />
+                <circle cx="21" cy="9" r="3" />
+              </g>
+            </svg>
+          )}
+          {syncRetry ? (
+            <button type="button" className="cy-tb-sync-retry" disabled={syncRetry.retrying}
+              title={t("app.syncRetryHint")} onClick={() => void syncRetry.retry()}>
+              {syncRetry.retrying ? t("app.syncRetrying") : t("app.syncRetry")}
+            </button>
+          ) : <span className="cy-tb-wordmark">{t("app.name")}</span>}
           <span
             className="cy-tb-backend-dot"
             data-tone={backendDot.tone}
@@ -353,11 +412,25 @@ export function TitleBar({
           </button>
         ) : null}
 
+        {christmasMode && (
+          <button
+            type="button"
+            className="cy-tb-icon-btn cy-tb-snow-play"
+            onClick={onToggleSnowPlay}
+            title={snowPlayEnabled ? t("snowPlay.hint") + " " + t("snowPlay.playOff") : t("snowPlay.playOn")}
+            aria-label={t("snowPlay.playLabel")}
+            aria-pressed={snowPlayEnabled}
+          >
+            <SnowflakeIcon />
+          </button>
+        )}
+
         <div className="cy-tb-popover-host" ref={popoverHostRef}>
           <div className="cy-tb-popover-wrap">
             <button
               type="button"
               className={cn("cy-tb-icon-btn", openPopover === "lang" && "is-active")}
+              ref={languageButtonRef}
               onClick={() => setOpenPopover((prev) => (prev === "lang" ? null : "lang"))}
               title={t("titlebar.switchLanguage")}
               aria-label={t("titlebar.switchLanguage")}
@@ -386,6 +459,7 @@ export function TitleBar({
                       onClick={() => {
                         setLocalePref(opt.value);
                         setOpenPopover(null);
+                        languageButtonRef.current?.focus({ preventScroll: true });
                       }}
                     >
                       <span className="cy-tb-popover-label">{opt.label}</span>
@@ -401,6 +475,7 @@ export function TitleBar({
             <button
               type="button"
               className={cn("cy-tb-icon-btn", openPopover === "theme" && "is-active")}
+              ref={themeButtonRef}
               onClick={() => setOpenPopover((prev) => (prev === "theme" ? null : "theme"))}
               title={t("titlebar.switchTheme")}
               aria-label={t("titlebar.switchTheme")}
@@ -427,6 +502,27 @@ export function TitleBar({
                 role="menu"
                 aria-label={t("titlebar.switchTheme")}
               >
+                <label className="cy-tb-christmas-toggle" title={t("settings.christmasModeDesc")}>
+                  <SnowflakeIcon />
+                  <span>{t("settings.christmasModeLabel")}</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-label={t("settings.christmasModeLabel")}
+                    aria-checked={christmasMode}
+                    className="cy-switch cy-switch-sm"
+                    onClick={() => onToggleChristmasMode(!christmasMode)}
+                  >
+                    <span className="cy-switch-thumb" />
+                  </button>
+                </label>
+                {christmasMode && (
+                  <SnowControls
+                    snowDensity={snowDensity} onChangeSnowDensity={onChangeSnowDensity}
+                    snowPlayEnabled={snowPlayEnabled} onToggleSnowPlay={onToggleSnowPlay}
+                    onClearSnow={onClearSnow}
+                  />
+                )}
                 <div className="cy-tb-popover-heading">{t("titlebar.switchTheme")}</div>
                 {themeOptions.map((opt) => {
                   const selected = themePref === opt.value;

@@ -94,6 +94,7 @@ export interface AttachmentMeta {
   name: string;
   kind: "svg" | "image" | "file";
   file_id?: string;
+  pending_upload?: boolean;
   media_type?: string;
   bytes?: number;
   workspace_path?: string | null;
@@ -116,12 +117,19 @@ export interface CoordinatorMessage {
   run_id?: string | null;
   request_id?: string | null;
   input_state?: "pending" | "applied" | "closed";
+  input_seq?: number;
+  accepted_after?: number;
   tool_name?: string;
   tool_call_id?: string;
   tool_output?: unknown;
   streaming?: boolean;
+  /** Optional prompt prefix injected onto this user turn when sent to the model. */
+  injected_prefix?: string | null;
+  commitment_ref?: V1CommitmentRef | null;
   /** Stable visual React key across live streaming -> persisted message promotion. */
   stable_key?: string;
+  /** A stored user message or assistant answer that does not start a tool exchange. */
+  branchable?: boolean;
 }
 
 export interface TaskOutputArtifact {
@@ -133,6 +141,7 @@ export interface TaskOutputArtifact {
 }
 
 export interface AgentTask {
+  lightweight?: boolean;
   id: string;
   request_id: string;
   title: string;
@@ -246,6 +255,7 @@ export interface PendingInboxItem {
 
 export interface SessionEvent {
   seq: number;
+  hidden_by_history?: boolean;
   session_id: string;
   kind: string;
   text: string;
@@ -259,7 +269,9 @@ export interface NativeModelEffort {
 }
 
 export interface NativeModel {
+  providerName?: string;
   contextTokens?: number;
+  imageInput?: boolean;
   id: string;
   model?: string;
   displayName?: string;
@@ -274,6 +286,7 @@ export interface NativeModel {
 }
 
 export interface LiveThreadActivity {
+  context_stage?: "restoring" | "compacting";
   id?: string;
   status?: string;
   tool?: string;
@@ -327,6 +340,7 @@ export interface CustomModelDetails extends CustomModelPublic {
 
 export interface PreferenceModel {
   id: string;
+  providerName?: string;
   name: string;
   model: string;
   source: "api" | "openai";
@@ -350,8 +364,20 @@ export interface ModelConnections {
   looseWorkspace: string;
 }
 
-export interface MediaPreview {
+export type SaveAttachmentResult = { path?: string; canceled?: boolean; error?: "exists" | "space" | "denied" };
+
+export interface LightboxImage {
+  src: string;
   name: string;
+  path?: string;
+  fileId?: string;
+}
+
+export interface MediaPreview {
+  // Captured at preview time. A different chat can be active behind History.
+  workspaceRoot?: string;
+  name: string;
+  file_id?: string;
   path?: string;
   mime?: string;
   size?: number;
@@ -472,6 +498,14 @@ export interface SupervisorState {
   agents: DiskAgentSnapshot[];
 }
 
+export type WorkspaceAction = "explorer" | "terminal" | "vscode" | "copy";
+export type OpenWorkspace = (cwd: string, action: WorkspaceAction) => void;
+export type WorkspaceLaunchResult = {
+  ok: boolean;
+  error?: string;
+  reason?: "missing" | "denied" | "not_installed";
+};
+
 export interface LocalProject {
   id: string;
   cwd: string;
@@ -502,7 +536,16 @@ export interface PermissionSelection {
 
 export interface WindowStateInfo {
   maximized: boolean;
+  hidden?: boolean;
   platform: string;
+}
+
+export interface TrayStatusInfo {
+  running?: number;
+  unread?: number;
+  approvals?: number;
+  scheduled?: number;
+  locale?: "zh-CN" | "en-US";
 }
 
 export interface BuiltinBrowserTabSummary {
@@ -515,6 +558,10 @@ export interface BuiltinBrowserTabSummary {
   is_secure?: boolean;
   active: boolean;
   loading: boolean;
+  navigation_id?: number;
+  can_retry_stopped?: boolean;
+  retry_host?: string | null;
+  navigation_error?: "timeout" | "failed" | null;
   can_go_back: boolean;
   can_go_forward: boolean;
   zoom_factor?: number;
@@ -620,6 +667,8 @@ export interface GitBranchInfo {
 
 export interface GitActionResult {
   ok: boolean;
+  stagedTree?: string;
+  outside?: string[];
   output?: string;
   error?: string;
 }
@@ -722,6 +771,7 @@ export interface AutomationItem {
 export interface DesktopPreferences {
   closeToTray: boolean;
   notificationsEnabled: boolean;
+  notificationPreviews: boolean;
 }
 
 export interface DesktopUpdatePreferences {
@@ -731,6 +781,8 @@ export interface DesktopUpdatePreferences {
 
 export interface DesktopUpdateStatus extends DesktopUpdatePreferences {
   phase: "unavailable" | "off" | "idle" | "checking" | "downloading" | "ready" | "installing" | "error";
+  unavailableReason?: "portable" | "feed" | "publisher" | null;
+  checkedAt?: number | null;
   currentVersion: string | null;
   version: string | null;
   progress: number;
@@ -740,6 +792,7 @@ export interface DesktopUpdateStatus extends DesktopUpdatePreferences {
 export interface DesktopNotificationPayload {
   title: string;
   body: string;
+  deliverySeq?: number;
   tag?: string;
   sessionId?: string;
   threadId?: string;
@@ -748,6 +801,7 @@ export interface DesktopNotificationPayload {
 }
 
 export interface DesktopNotificationClickPayload {
+  deliverySeq?: number;
   sessionId?: string;
   threadId?: string;
   page?: AppPageId;
@@ -1207,6 +1261,7 @@ export interface NativeFuzzyFileMatch {
 
 export interface SubwakeAgentRoleEntry {
   id: string;
+  revision: string;
   name: string;
   description: string;
   scope: "builtin" | "user" | "project";
@@ -1343,10 +1398,27 @@ export interface V1Permissions {
 export interface V1GlobalPermissions {
   permissions: V1Permissions;
   full_access?: boolean;
+  supervisor_model_id?: string | null;
   revision: number;
 }
 
-export type V1GlobalPermissionPatch = Partial<V1Permissions> & { full_access?: boolean };
+export type V1GlobalPermissionPatch = Partial<V1Permissions> & { full_access?: boolean; supervisor_model_id?: string };
+
+export interface CommandReview {
+  tool: string;
+  call_id: string;
+  model_id: string;
+  model_name: string;
+  decision: V1Decision;
+  reason: string;
+  code?: string | null;
+}
+
+export interface CommandReviewEvent {
+  seq: number;
+  data: CommandReview;
+  created_at: number;
+}
 
 export interface V1GlobalIntensitySettings {
   default_model_intensity: ModelIntensity;
@@ -1357,6 +1429,7 @@ export interface V1GlobalIntensitySettings {
 }
 
 export interface V1IntensitySettingsUpdate {
+  expected_revision?: number;
   default_model_intensity?: ModelIntensity;
   default_task_precision?: TaskPrecision;
   model_prompt_overrides?: Record<string, string>;
@@ -1379,6 +1452,53 @@ export interface V1IntensitySettingsResponse {
   catalog: V1IntensityCatalog;
 }
 
+export type V1PromptInjectionLayer = "developer" | "agents_md" | "user_prefix";
+
+export interface V1PromptInjectionPreset {
+  id: string;
+  name: string;
+  description: string;
+  layer: V1PromptInjectionLayer;
+  content: string;
+  enabled_globally: boolean;
+  updated_at: number;
+}
+
+export interface V1PromptInjectionSettings {
+  developer_mode: boolean;
+  enabled: boolean;
+  layer: V1PromptInjectionLayer;
+  content: string;
+  presets: V1PromptInjectionPreset[];
+  revision: number;
+}
+
+export interface V1CodexAgentsMdStatus {
+  available: boolean;
+  path?: string;
+  bytes: number;
+}
+
+export interface V1PromptInjectionView {
+  settings: V1PromptInjectionSettings;
+  codex_agents_md: V1CodexAgentsMdStatus;
+}
+
+export interface V1CodexAgentsMdImport {
+  path: string;
+  content: string;
+  truncated: boolean;
+}
+
+export interface V1ChatPromptInjection {
+  inherit_global: boolean;
+  enabled: boolean;
+  layer: V1PromptInjectionLayer;
+  content: string;
+  active_preset_ids: string[];
+  disabled_global_preset_ids: string[];
+}
+
 export interface V1ChatSettings {
   role_id?: string | null;
   model_id: string | null;
@@ -1392,10 +1512,13 @@ export interface V1ChatSettings {
   sandbox_mode?: string | null;
   collaboration_mode?: "default" | "plan" | null;
   web_search_enabled?: boolean;
+  prompt_injection?: V1ChatPromptInjection | null;
   permissions: V1Permissions;
   permission_ceiling?: V1Permissions;
   skills: string[];
   mcp_servers: string[];
+  manual_skills?: boolean;
+  manual_mcp_servers?: boolean;
   plugins: string[];
 }
 
@@ -1429,6 +1552,7 @@ export interface V1Chat {
   archived: boolean;
   pinned: boolean;
   is_responsibility?: boolean;
+  history_revision?: number;
   read_seq: number;
   created_at: number;
   updated_at: number;
@@ -1437,11 +1561,44 @@ export interface V1Chat {
 export interface V1ChatListRow extends V1Chat {
   unread: number;
   run_state: V1RunState | null;
+  search_match?: { seq: number; before: string; matched: string; after: string };
+}
+
+export type HistoryPoint = { message: number } | { input: { seq: number; after: number } };
+export type HistoryRange = "all" | { between: { start: HistoryPoint; end: HistoryPoint } };
+
+export interface HistoryCounts {
+  message_count: number;
+  tool_count: number;
+}
+
+export interface HistoryPreview extends HistoryCounts {
+  preview: true;
+  chat_id: string;
+  history_revision: number;
+  confirmation: string;
+  paired: number;
+}
+
+export interface HistoryStatus {
+  chat_id: string;
+  activity?: { hidden: boolean; seqs: number[] };
+  history_revision: number;
+  undo: (HistoryCounts & { id: number; created_at: number }) | null;
+}
+
+/** Identifies the version of a local reminder the user actually replied to. */
+export interface V1CommitmentRef {
+  cid: string;
+  change_seq: number;
+  bound_rev: number;
 }
 
 export interface V1Input {
   text: string;
   files: string[];
+  injected_prefix?: string | null;
+  commitment_ref?: V1CommitmentRef | null;
 }
 
 export interface V1Call {
@@ -1451,7 +1608,7 @@ export interface V1Call {
 }
 
 export type V1MessageItem =
-  | { type: "user"; text: string; files: string[] }
+  | ({ type: "user" } & V1Input)
   | { type: "assistant"; text: string; calls: V1Call[]; provider_items?: unknown[] }
   | { type: "tool"; call_id: string; name: string; output: unknown }
   | { type: "notice"; text: string };
@@ -1472,6 +1629,7 @@ export interface V1InputReceipt {
   user_authored: boolean;
   state: "pending" | "applied" | "closed";
   message_seq: number | null;
+  accepted_after?: number;
   created_at: number;
 }
 
@@ -1572,6 +1730,7 @@ export interface V1OrchestrationSettings {
 }
 
 export interface V1OrchestrationSettingsUpdate {
+  expected_revision?: number;
   enabled?: boolean;
   roles?: V1RoleModelBindings;
   review_gate?: V1ReviewGateConfig;
@@ -1581,6 +1740,7 @@ export interface V1OrchestrationSettingsUpdate {
 }
 
 export interface V1TaskSpec {
+  lightweight?: boolean;
   request_id: string;
   title: string;
   brief: string;
@@ -1685,6 +1845,13 @@ export interface V1TaskEvidence {
   verified_commit?: string | null;
 }
 
+export interface V1TaskReport {
+  seq: number;
+  detail: string;
+  created_at: number;
+  pending: boolean;
+}
+
 export interface V1TaskDetail {
   task: V1Task;
   runs: V1Run[];
@@ -1692,7 +1859,12 @@ export interface V1TaskDetail {
 }
 
 export interface V1ApprovalDetail {
+  shell_argument?: "cmd" | "command";
+  remember_prefix?: string[];
+  supervision?: CommandReview;
   review_override?: { task_id?: string; round: number };
+  codex_questions?: RequestQuestion[];
+  codex_question_ids?: string[];
   kind: "permission" | "question" | string;
   mode?: "ask" | "notice" | "fyi" | string;
   title?: string;
@@ -1747,7 +1919,8 @@ export interface V1ImChannelUpsert {
   kind: string;
   name: string;
   enabled?: boolean;
-  endpoint_url: string;
+  endpoint_url?: string;
+  expected_updated_at?: number;
   secret?: string | null;
   clear_secret?: boolean;
   notify_kinds?: string[];
@@ -1793,11 +1966,22 @@ export interface V1AcpWorker {
   command: string;
   args_json: string;
   enabled: boolean;
-  protocol: "auto" | "cli" | "acp" | string;
+  protocol: "auto" | "cli" | "acp" | "desktop" | string;
   model?: string | null;
   env_json?: string;
   read_only_supported?: boolean;
   updated_at: number;
+}
+
+/** A user-visible thread from a specific desktop engine. */
+export interface DesktopHarnessSession {
+  command: string;
+  title: string;
+  updated?: string | number | null;
+  model?: string | null;
+  busy?: boolean;
+  missing_transcript?: boolean;
+  ambiguous_transcript?: boolean;
 }
 
 export interface V1DetectedCliAgent {
@@ -1808,6 +1992,9 @@ export interface V1DetectedCliAgent {
   command: string;
   available: boolean;
   default_protocol?: string;
+  desktop_channels?: Array<{ command: string; title: string }>;
+  desktop_config?: string;
+  installed?: boolean;
   supports_acp?: boolean;
   supports_stream_json?: boolean;
   supports_resume?: boolean;
@@ -1825,6 +2012,7 @@ export interface V1CliProbeResult {
 
 export interface V1CachedCliProbe extends V1CliProbeResult {
   probed_at: number;
+  worker_updated_at?: number;
 }
 
 export interface V1CliActiveTurn {
@@ -1911,7 +2099,10 @@ export interface V1ServiceTierOption {
 
 export type ContextSelection = { mode: "default" } | { mode: "maximum" } | { mode: "custom"; tokens: number };
 export interface ContextUsage {
+  history_only?: boolean;
   model_id: string;
+  window_model_id?: string;
+  trigger_ceiling?: number;
   used: number;
   estimated: boolean;
   trigger?: number;
@@ -2011,6 +2202,8 @@ export interface V1ChatgptSyncModelsResponse {
 
 export interface V1Model {
   id: string;
+  /** Resolved by the desktop UI, never written into the model configuration. */
+  providerName?: string;
   spec: V1ModelSpec;
   encrypted_key: boolean;
   service_id?: string | null;
@@ -2092,6 +2285,8 @@ export interface V1Summary {
 export interface V1PromptSummaryView {
   summary: V1Summary | null;
   target_seq: number;
+  total_prompts?: number;
+  covered_prompts?: number;
   partial: boolean;
 }
 
@@ -2148,6 +2343,7 @@ export interface V1McpProbeResult {
 }
 
 export interface V1McpOAuthStatus {
+  pending_until?: number | null;
   status: "disconnected" | "connected" | "expired" | "unavailable" | "not_applicable" | string;
   expires_at?: number | null;
   scope?: string | null;
@@ -2200,6 +2396,7 @@ export type V1McpImportFormat =
 
 export interface V1McpImportResponse {
   preview: boolean;
+  preview_digest?: string;
   format?: V1McpImportFormat | string;
   mcp_servers: V1McpEntry[];
   report: Array<{ kind?: string; name?: string; status?: string; detail?: string } | string>;
@@ -2216,11 +2413,13 @@ export interface V1SkillImportEntry {
 
 export interface V1SkillImportResponse {
   preview: boolean;
+  checks_ids?: boolean;
   entries: V1SkillImportEntry[];
 }
 
 export interface V1ChatImportEntry {
   file: string;
+  source_digest?: string | null;
   title: string | null;
   format: V1ChatImportFormat | string | null;
   status: "ready" | "imported" | "already_imported" | "requires_configuration" | string;
@@ -2236,6 +2435,7 @@ export interface V1ChatImportResponse {
 }
 
 export interface V1ExtensionsCatalog {
+  manual_selection?: boolean;
   skills: V1Skill[];
   mcp_servers: V1McpEntry[];
   plugins: V1Plugin[];
@@ -2249,6 +2449,8 @@ export interface V1ProjectContext {
 
 export interface V1Role {
   id: string;
+  preview_digest?: string;
+  replaces_existing?: boolean;
   name: string;
   description: string;
   instructions: string;
@@ -2273,6 +2475,7 @@ export interface V1LegacyImportEntry {
 
 export interface V1LegacyImportResponse {
   preview: boolean;
+  preview_digest?: string;
   entries: V1LegacyImportEntry[];
 }
 
@@ -2290,7 +2493,7 @@ export interface V1File {
 
 export interface V1FileContentResult {
   file: V1File;
-  base64: string;
+  base64?: string;
   dataUrl?: string;
   text?: string;
   truncated?: boolean;
@@ -2325,7 +2528,6 @@ export interface ChatMessageJump {
   chatId: string;
   seq: number;
   nonce: number;
-  message?: V1Message;
 }
 
 export interface V1StreamStatusPayload {
@@ -2357,6 +2559,7 @@ export interface V1Snapshot {
   global_permissions?: V1GlobalPermissions;
   intensity_settings?: V1GlobalIntensitySettings;
   orchestration_settings?: V1OrchestrationSettings;
+  prompt_injection_settings?: V1PromptInjectionSettings;
   summary_settings: V1SummarySettings;
 }
 
@@ -2401,6 +2604,7 @@ export interface LocalFileInspectResult {
   dirCount?: number | null;
   fileCount?: number | null;
   children?: LocalFileChildInfo[] | null;
+  childrenUnavailable?: boolean;
 }
 
 export interface LocalFilePreviewResult extends MediaPreview {
@@ -2452,6 +2656,7 @@ export interface SubwakeDesktopBridge {
   abort(requestId: string): Promise<void>;
   pickFolder(): Promise<{ canceled: boolean; path?: string; label?: string }>;
   pickFiles(options?: {
+    multiple?: boolean;
     title?: string;
     filters?: Array<{ name: string; extensions: string[] }>;
   }): Promise<{
@@ -2483,15 +2688,17 @@ export interface SubwakeDesktopBridge {
     scope: "user" | "project";
     fileName: string;
     content: string;
+    expectedRevision?: string;
     projectCwd?: string | null;
   }): Promise<SubwakeAgentRoleEntry>;
-  deleteAgentRole(targetPath: string): Promise<{ ok: boolean }>;
+  deleteAgentRole(targetPath: string, expectedRevision: string): Promise<{ ok: boolean }>;
   // Tray / desktop preferences
   setTraySettings?(opts: { closeToTray?: boolean }): Promise<{ ok: boolean; closeToTray: boolean }>;
   getTraySettings?(): Promise<{ closeToTray: boolean }>;
   getDesktopPreferences?(): Promise<DesktopPreferences>;
   setDesktopPreferences?(patch: Partial<DesktopPreferences>): Promise<DesktopPreferences>;
   getUpdateStatus?(): Promise<DesktopUpdateStatus>;
+  checkForUpdate?(): Promise<DesktopUpdateStatus>;
   setUpdatePreferences?(patch: Partial<DesktopUpdatePreferences>): Promise<DesktopUpdateStatus>;
   installUpdate?(): Promise<void>;
   onUpdateStatus?(listener: (status: DesktopUpdateStatus) => void): () => void;
@@ -2506,20 +2713,23 @@ export interface SubwakeDesktopBridge {
   gitDiscard?(cwd: string, filePath: string, untracked?: boolean): Promise<GitActionResult>;
   gitBranches?(cwd: string): Promise<{ branches: GitBranchInfo[] }>;
   gitSwitchBranch?(cwd: string, branch: string, create?: boolean): Promise<GitActionResult>;
-  gitCommit?(cwd: string, message: string): Promise<GitActionResult>;
+  gitCommit?(cwd: string, message: string, expectedStaged: GitFileChange[], confirmedTree?: string): Promise<GitActionResult>;
   openInApp?(
     cwd: string,
     target: "terminal" | "vscode" | "cursor" | "explorer"
-  ): Promise<{ ok: boolean; error?: string }>;
+  ): Promise<WorkspaceLaunchResult>;
   saveMarkdownFile?(defaultName: string, content: string): Promise<{ canceled: boolean; path?: string }>;
+  saveSvgCopy?(name: string, content: string): Promise<{ canceled?: boolean; path?: string; error?: "exists" | "extension" }>;
+  saveFollowupsFile?(defaultName: string, content: string): Promise<{ canceled: boolean; path?: string }>;
   // Scoped $CODEX_HOME/config.toml read/write
   readCodexConfig?(): Promise<CodexRawConfigFile>;
   saveCodexConfig?(content: string, revision: string): Promise<{ ok: boolean; path: string; revision: string }>;
   // Dynamic tray status tooltip
-  setTrayStatus?(info: { running?: number; unread?: number; approvals?: number }): Promise<{ ok: boolean }>;
+  setTrayStatus?(info: TrayStatusInfo): Promise<{ ok: boolean }>;
   // Local scheduled automations
   listAutomations?(): Promise<AutomationItem[]>;
   saveAutomation?(item: Partial<AutomationItem> & { name: string; cwd: string; prompt: string; schedule: AutomationSchedule }): Promise<AutomationItem>;
+  setAutomationEnabled?(id: string, enabled: boolean): Promise<AutomationItem>;
   deleteAutomation?(id: string): Promise<{ ok: boolean }>;
   runAutomationNow?(id: string): Promise<{ ok: boolean; run?: AutomationRunRecord; error?: string }>;
   onAutomationsUpdated?(listener: (items: AutomationItem[]) => void): () => void;
@@ -2543,7 +2753,8 @@ export interface SubwakeDesktopBridge {
     options?: { requestId?: string; timeout?: number }
   ): Promise<T>;
   v1Capabilities?(): Promise<V1Capabilities>;
-  v1FileContent?(fileId: string): Promise<V1FileContentResult>;
+  v1FileContent?(fileId: string, previewOnly?: boolean): Promise<V1FileContentResult>;
+  v1SaveFile?(fileId: string): Promise<SaveAttachmentResult>;
   v1OpenFile?(opts: { fileId: string; reveal?: boolean; workspaceRoot?: string | null }): Promise<{ ok: boolean; revealed?: boolean; opened?: boolean; path?: string }>;
   v1UploadLocalFile?(chatId: string, filePath: string): Promise<V1File>;
   v1StreamStart?(afterSeq?: number): Promise<{ ok: boolean; cursor: number }>;

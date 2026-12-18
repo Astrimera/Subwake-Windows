@@ -35,6 +35,15 @@ mod tests {
             .unwrap()
         };
         let original = key(&chat, "t", "tree1", Decision::Allow);
+        let mut assigned = chat.clone();
+        assigned.settings.role_id = Some("checker".into());
+        assert_ne!(original, key(&assigned, "t", "tree1", Decision::Allow));
+        let mut manual = chat.clone();
+        manual.settings.manual_mcp_servers = true;
+        assert_ne!(original, key(&manual, "t", "tree1", Decision::Allow));
+        manual.settings.manual_mcp_servers = false;
+        manual.settings.manual_skills = true;
+        assert_ne!(original, key(&manual, "t", "tree1", Decision::Allow));
         let mut other = chat.clone();
         other.id = "b".into();
         assert_eq!(original, key(&chat, "t", "tree1", Decision::Allow));
@@ -70,8 +79,11 @@ fn session_configuration(
         task_id,
         &chat.project_id,
         workspace,
+        &chat.settings.role_id,
         &chat.settings.skills,
         &chat.settings.mcp_servers,
+        chat.settings.manual_skills,
+        chat.settings.manual_mcp_servers,
         &chat.settings.plugins,
         mcp_access,
         scopes,

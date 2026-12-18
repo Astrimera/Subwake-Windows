@@ -12,6 +12,12 @@ function readAppFile(relPath) {
 }
 
 describe("Workspace layout & performance regressions", () => {
+  it("keeps the browser dock at the trailing edge even before the next page mounts", () => {
+    const css = readAppFile("src/styles/browser.css");
+    const dock = css.match(/\.cy-browser-root\.is-docked\s*\{([^}]*)\}/)?.[1] ?? "";
+    assert.match(dock, /margin-inline-start:\s*auto\s*;/);
+  });
+
   it("removes duplicate 长期事项 / 长期记忆 / 凭据 from the left Sidebar so they live exclusively in RightInspector", () => {
     const sidebar = readAppFile("src/components/Sidebar.tsx");
     const app = readAppFile("src/App.tsx");
@@ -175,8 +181,10 @@ describe("Workspace layout & performance regressions", () => {
     assert.match(app, /Boolean\(s\.acp_worker_id\)/);
     assert.match(cliPanel, /probeAllAcpWorkers/);
     assert.match(cliPanel, /resetAcpSession/);
-    assert.match(cliPanel, /发起 CLI 对话 \/ 任务/);
-    assert.match(cliPanel, /正在运行的 CLI 任务/);
+    assert.match(cliPanel, /t\("cli\.launch"\)/);
+    assert.match(cliPanel, /t\("cli\.activeTasks"/);
+    assert.match(readAppFile("src/i18n/zh-CN.ts"), /正在运行的 CLI 任务/);
+    assert.match(readAppFile("src/i18n/en-US.ts"), /Running CLI tasks/);
     assert.match(chatWs, /cy-chat-cli-live-bar/);
     assert.match(chatWs, /cy-chat-cli-pill/);
     assert.match(chatWs, /cy-empty-cli-bar/);

@@ -106,11 +106,20 @@ pub struct ChatSettings {
     /// Enable provider-hosted `web_search` tool on Responses API models.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub web_search_enabled: bool,
+    /// Optional per-chat manual prompt injection settings and preset overrides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_injection: Option<crate::store::prompt_injection::ChatPromptInjection>,
     pub permissions: Permissions,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_ceiling: Option<Permissions>,
     pub skills: Vec<String>,
     pub mcp_servers: Vec<String>,
+    /// Old settings used an empty list to inherit installed entries. An
+    /// explicitly empty selection must stay empty, including after reload.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual_skills: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub manual_mcp_servers: bool,
     pub plugins: Vec<String>,
 }
 
@@ -131,8 +140,22 @@ pub struct Chat {
     #[sqlx(default)]
     pub is_responsibility: bool,
     pub read_seq: i64,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub history_revision: i64,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Chat {
+    /// An edit forks the prompt prefix, even when the subsequent text is identical.
+    pub(crate) fn history_cache_key(&self) -> String {
+        if self.history_revision == 0 {
+            self.id.clone()
+        } else {
+            format!("{}:history:{}", self.id, self.history_revision)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, sqlx::FromRow)]
@@ -144,12 +167,15 @@ pub struct Project {
     pub workspace_trusted: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Input {
     pub text: String,
     #[serde(default)]
     pub files: Vec<String>,
+    /// Optional one-shot prompt prefix prepended to this user turn when sent to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injected_prefix: Option<String>,
 }
 
 impl Input {
@@ -159,6 +185,9 @@ impl Input {
         }
         if self.text.len() > 128 * 1024 || self.files.len() > 12 {
             return Err(Fault::invalid("message or attachment count is too large"));
+        }
+        if let Some(prefix) = &self.injected_prefix {
+            crate::store::prompt_injection::validate_prompt_text("input.injected_prefix", prefix)?;
         }
         Ok(())
     }
@@ -177,6 +206,8 @@ pub enum Item {
     User {
         text: String,
         files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        injected_prefix: Option<String>,
     },
     Assistant {
         text: String,
@@ -195,9 +226,14 @@ pub enum Item {
 
 impl From<Input> for Item {
     fn from(input: Input) -> Self {
+        let injected_prefix = input
+            .injected_prefix
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty());
         Self::User {
             text: input.text,
             files: input.files,
+            injected_prefix,
         }
     }
 }

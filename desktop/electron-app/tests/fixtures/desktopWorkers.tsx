@@ -1,0 +1,240 @@
+import React from "react";
+import { createRoot } from "react-dom/client";
+import { CliWorkersPanel } from "../../src/components/pages/CliWorkersPanel";
+import { DesktopConnectionPrompt } from "../../src/components/DesktopConnectionPrompt";
+import { workApi } from "../../src/lib/responsibilities";
+import "../../src/styles/desktop-workers.css";
+import "../../src/styles/tokens.css";
+import "../../src/styles/base.css";
+import "../../src/styles/modals.css";
+import "../../src/styles/pages.css";
+import "../../src/styles/settings.css";
+
+// Only this fixture's fake IPC bridge is present. No Subwake profile or third-party
+// desktop application is involved.
+const apps = ["ChatGPT", "Claude", "Antigravity"].map((name, i) => ({
+  name: name + " Desktop",
+  kind: name.toLowerCase() + "-desktop",
+  default_protocol: "desktop",
+  available: i !== 1,
+  installed: true,
+  desktop_config: i === 0 ? "[mcp_servers.subwake]" : JSON.stringify({ mcpServers: { subwake: { command: name } } }),
+  desktop_channels: i !== 0 ? [] : [1, 2].map(n => ({
+    title: name + " chat " + n, command: "peer:" + i + "-" + n,
+  })),
+}));
+const calls = [];
+const items = [];
+const launches = [];
+const errors = [];
+let copied = "";
+Object.defineProperty(navigator, "clipboard", { value: { writeText: async value => { copied = value; } } });
+let occupied = false;
+let failOnce = true;
+let previews = 0;
+window.subwake = {
+  async v1Request(method, path, body, options) {
+    calls.push({ method, path, body });
+    if (path === "/acp-workers/desktop-sessions/claude-desktop" && method === "GET") return {
+      items: [1, 2].map(n => ({
+        command: "harness:claude-desktop:00000000-0000-4000-abcd-00000000000" + n +
+          ":11111111-0000-4000-abcd-00000000000" + n,
+        title: "Same title",
+      })),
+    };
+    if (path === "/acp-workers/worker/run" && method === "POST") {
+      if (body.prompt !== "test input" || body.timeout_seconds !== 120 || "project_id" in body ||
+          options?.timeout <= 120000 || !options?.timeout) throw Error("Unexpected desktop IPC arguments");
+      return { outcome: { protocol_used: "desktop", output_text: "test output" } };
+    }
+    if (path.endsWith("/desktop-messages")) {
+      return {
+        messages: previews++ ? [] : [
+          { role: "user", text: "Question" },
+          { role: "assistant", text: "**plain text** <img src='nope'>" },
+        ],
+        busy: previews === 1,
+        online: apps[0].desktop_channels.some(p => p.command === "peer:0-2"),
+      };
+    }
+    if (path === "/acp-workers/worker/usage" && method === "GET") return {
+      name: items[0].name, chats: [], sessions: 0, busy: false, confirmation: "preview",
+    };
+    if (method === "GET") return {
+      items: [...items],
+      detected: structuredClone(apps),
+      recent_sessions: occupied ? [{
+        task_id: "chat:example", worker_id: "worker", chat_id: "example",
+        chat_title: "Existing session", worker_name: "ChatGPT Desktop", active: false,
+        run_state: "succeeded", updated_at: Date.now(),
+      }] : [],
+    };
+    if (path === "/acp-workers") {
+      if (failOnce) {
+        failOnce = false;
+        throw Error("The selected conversation is busy");
+      }
+      const worker = { id: "worker", ...body, args_json: '["internal"]' };
+      items.push(worker);
+      return worker;
+    }
+    if (path.endsWith("/probe")) return { probe: { ok: true, effective_protocol: "desktop" } };
+    if (path.endsWith("/probe-all")) return { probes: {} };
+    if (path.endsWith("/worker") && method === "PUT") {
+      items[0] = { ...items[0], ...body };
+      return items[0];
+    }
+    if (path.endsWith("/sessions/chat%3Aexample") && method === "DELETE") {
+      occupied = false;
+      return { ok: true };
+    }
+    if (path.endsWith("/worker?confirmation=preview") && method === "DELETE") {
+      items.pop();
+      return { ok: true };
+    }
+    throw Error("Unexpected route " + path);
+  },
+};
+
+function Fixture() {
+  const [page, setPage] = React.useState("home");
+  const [target, setTarget] = React.useState(null);
+  window.goHome = () => setPage("home");
+  return <>
+    <DesktopConnectionPrompt active={page === "home"} revision={0}
+      onChoose={app => { setTarget(app); setPage("settings"); }} />
+    {page === "settings" && <CliWorkersPanel showSearch
+      desktopTarget={target} onDesktopTargetHandled={() => setTarget(null)}
+      onNotify={(msg, tone) => { if (tone === "error") errors.push(msg); }}
+      onStartCliChat={(opts) => { launches.push(opts); }}
+      projects={[{ id: "project", label: "Existing workspace", cwd: "C:\\workspace" }]}
+    />}
+  </>;
+}
+createRoot(document.getElementById("root")).render(<Fixture />);
+const find = (selector, label) => [...document.querySelectorAll(selector)].find(
+  node => !label || node.textContent.includes(label)
+);
+const wait = async (fn, label) => {
+  for (let tries = 0; tries < 180; tries++) {
+    const value = fn();
+    if (value) return value;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  throw Error("Timed out waiting for " + label + ": " + errors.join(", "));
+};
+const click = async (sel, label) => {
+  const node = await wait(() => {
+    const elem = find(sel, label);
+    return elem && !elem.disabled && elem;
+  }, sel + " " + label);
+  node.click();
+};
+
+window.result = (async () => {
+  const card = name => find(".cy-cli-item-card", name);
+  const prompt = await wait(() => find(".cy-desktop-prompt"), "home prompt");
+  if (!find('.cy-desktop-option[data-state="online"]', "2 个可连接会话")
+    || !find('.cy-desktop-option[data-state="open"]', "已打开")
+    || !find('.cy-desktop-option[data-state="installed"]', "已安装")) throw Error("Status actions missing");
+  for (const button of prompt.querySelectorAll("button")) {
+    const rect = button.getBoundingClientRect();
+    if (!rect.width || rect.left < 0 || rect.right > innerWidth || rect.bottom > innerHeight
+      || !button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))) {
+      throw Error("Home prompt button inaccessible: " + button.innerText);
+    }
+  }
+  if (calls.some(c => c.path !== "/acp-workers/desktop-status")) throw Error("Heavy scan on prompt load");
+  await click(".cy-desktop-option", "Claude");
+  await wait(() => find(".cy-harness-item", "#000002"), "local session picker");
+  if (!find("[role=dialog] button[type=submit]").disabled) throw Error("Direct session auto-selected");
+  await click(".cy-harness-item", "#000002");
+  await wait(() => !find("[role=dialog] button[type=submit]").disabled, "selected");
+  await click(".cy-harness-mode button", "MCP 卡片");
+  await wait(() => find("[role=dialog]", "等待卡片上线"), "setup hint");
+  for (const required of ["JSON", "subwake_connect", "ui/message", "subwake_reply"]) {
+    if (!find("[role=dialog]", required)) throw Error("Missing step " + required);
+  }
+  if (!find("[role=dialog] button[type=submit]").disabled) throw Error("Missing handshake selectable");
+  await click("[role=dialog] button", "复制接入配置");
+  if (copied !== apps[1].desktop_config) throw Error("JSON configuration not copied");
+  await click("[role=dialog] button", "取消");
+  apps[2].desktop_channels.push({ command: "peer:2-1", title: "Antigravity chat 1" });
+  window.goHome();
+  await wait(() => find(".cy-desktop-prompt"), "return to home");
+  if (find(".cy-desktop-option", "Claude")) throw Error("Repeated prompt");
+  await click(".cy-desktop-option", "Antigravity");
+  await wait(() => find("[role=dialog] [role=combobox]", "Antigravity chat 1"), "preselected sole peer");
+  if (items.length) throw Error("Unexpected automatic binding");
+  await click("[role=dialog] button", "取消");
+  await wait(() => card("Claude"), "desktop catalog");
+  if (find("button", "一键接入")) throw Error("Desktop apps included in automatic CLI registration");
+  card("ChatGPT").querySelector(".cy-desktop-config button").click();
+  if (copied !== apps[0].desktop_config) throw Error("TOML configuration not copied");
+  card("ChatGPT").querySelector(".cy-harness-actions > button:not(.cy-harness-connect)").click();
+  await wait(() => find('[role=dialog]'), "bind dialog");
+  if (!find('[role=dialog] button[type=submit]').disabled) throw Error("Implicit peer selection");
+  if (find("#cy-cli-command-input")) throw Error("Unexpected command field");
+  await click("[role=dialog] [role=combobox]");
+  await click("[role=option]", "ChatGPT chat 2");
+  await wait(() => find("[role=dialog] input")?.value === "ChatGPT Desktop · ChatGPT chat 2", "peer in suggested name");
+  await click("[role=dialog] button[type=submit]");
+  await wait(() => find('[role=dialog] [role=alert]', "conversation is busy"), "inline bind error");
+  await click("[role=dialog] button[type=submit]");
+  if (await workApi.sendDesktopMessage("worker", "test input", 120) !== "test output") {
+    throw Error("Direct desktop reply was lost");
+  }
+  await click("button", "查看桌面消息");
+  await wait(() => find("dialog", "等待目标助手回复"), "message status");
+  if (!find("dialog", "连接后经通道收发") || !find("dialog", "**plain text** <img") || find("dialog img")) {
+    throw Error("Preview must render plain text and statuses");
+  }
+  await click("dialog button", "刷新");
+  await wait(() => find("dialog", "暂无收发记录"), "empty preview");
+  await click("dialog button[aria-label=关闭]");
+  await click("button", "添加会话");
+  await wait(() => find("[role=dialog] input")?.value === "ChatGPT Desktop", "distinct binding name");
+  await click("[role=dialog] [role=combobox]");
+  await wait(() => find("[role=option]", "ChatGPT chat 1"), "available channel");
+  if (find("[role=option]", "ChatGPT chat 2")) throw Error("Duplicate binding offered");
+  await click("[role=option]", "ChatGPT chat 1");
+  await wait(() => find("[role=dialog] input")?.value === "ChatGPT Desktop · ChatGPT chat 1", "second unique peer name");
+  await click("[role=dialog] button", "取消");
+  await click("button", "直接对话");
+  await click("button", "发起任务");
+  await wait(() => find("#cy-cli-launch-title"), "desktop launch form");
+  if (find("#cy-cli-launch-project") || find("[role=dialog]", "只读分析")) throw Error("CLI-only controls shown");
+  await click("[role=dialog] button[type=submit]");
+  await click("button", "重新绑定");
+  await wait(() => find("[role=dialog]", "即使选择同一通道"), "rebind warning");
+  if (document.body.innerText.includes("peer:0-")) throw Error("Opaque identifiers leaked into the UI");
+  await click("[role=dialog] button[type=submit]");
+  await wait(() => !find("[role=dialog]"), "rebind");
+  occupied = true;
+  await click("button[aria-label=刷新连接状态]");
+  await wait(() => find(".cy-cli-last-sess-row", "Existing session"), "bound session");
+  if (find("button", "直接对话")) throw Error("A reserved channel can start another chat");
+  await click(".cy-cli-last-sess-row button", "释放占用");
+  await wait(() => find("button", "直接对话"), "releasing channel");
+  await click("button", "停用");
+  await click("button", "启用");
+  apps[0].desktop_channels.pop();
+  await click("button", "刷新会话");
+  await wait(() => find(".cy-cli-cmd-pill", "卡片离线"), "missing peer");
+  if (find("button", "直接对话")) throw Error("An offline session can still start a chat");
+  await click("button", "查看桌面消息");
+  await wait(() => find("dialog", "卡片离线"), "offline preview");
+  await click("dialog button[aria-label=关闭]");
+  await click("button[aria-label=移除会话绑定]");
+  await wait(() => find("dialog.cy-worker-removal .cy-btn-danger"), "review binding");
+  if (!items.length) throw Error("Binding removed without confirmation");
+  await click("dialog.cy-worker-removal .cy-btn-danger");
+  await wait(() => !items.length, "remove binding");
+  window.goHome();
+  await click(".cy-desktop-prompt .cy-btn-icon");
+  await wait(() => !find(".cy-desktop-prompt"), "dismiss");
+  if (sessionStorage.getItem("subwake.desktop-prompt.dismissed").includes("peer:")) {
+    throw Error("Dismissal persisted a peer id");
+  }
+  return { calls, launches, errors };
+})();

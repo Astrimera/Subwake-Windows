@@ -2,21 +2,32 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Web.Script.Serialization;
 
 internal static class AgentRestart
 {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool QueryFullProcessImageName(
+        IntPtr process, uint flags, StringBuilder path, ref int length);
+
     internal static Process OpenExpectedProcess(int pid, string executable)
     {
         Process process = Process.GetProcessById(pid);
         try
         {
-            // Opening the handle pins this process identity through shutdown.
-            if (process.Handle == IntPtr.Zero || process.HasExited ||
-                !String.Equals(process.MainModule.FileName, executable, StringComparison.OrdinalIgnoreCase))
+            // The new desktop's loader may not have populated MainModule yet.
+            // Check the image on the same handle that pins the PID through shutdown.
+            IntPtr handle = process.Handle;
+            var image = new StringBuilder(32768);
+            int length = image.Capacity;
+            if (handle == IntPtr.Zero || process.HasExited ||
+                !QueryFullProcessImageName(handle, 0, image, ref length) ||
+                !String.Equals(image.ToString(), executable, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Unexpected process for the selected installation.");
             return process;
         }
@@ -176,7 +187,26 @@ internal static class AgentRestart
             File.WriteAllText(tmp, new JavaScriptSerializer().Serialize(new {
                 request_id = id, result = result, desktop_ready = ready, forced_backend_exit = forced
             }), new UTF8Encoding(false));
-            if (File.Exists(receipt)) File.Replace(tmp, receipt, null); else File.Move(tmp, receipt);
+            // The restarted backend polls this path while waiting for the final
+            // receipt. A short-lived reader can prevent ReplaceFile on Windows.
+            // Retain the old complete receipt until the atomic swap succeeds.
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    if (File.Exists(receipt)) File.Replace(tmp, receipt, null);
+                    else File.Move(tmp, receipt);
+                    break;
+                }
+                catch (IOException error)
+                {
+                    int code = error.HResult & 0xffff;
+                    const int sharingViolation = 32, lockViolation = 33, unableToRemoveReplaced = 1175;
+                    if ((code != sharingViolation && code != lockViolation && code != unableToRemoveReplaced) ||
+                        attempt >= 8 || !File.Exists(tmp)) throw;
+                    Thread.Sleep(Math.Min(20 << attempt, 250));
+                }
+            }
         }
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }

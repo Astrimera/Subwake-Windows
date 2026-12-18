@@ -83,6 +83,22 @@ async fn mcp_oauth_callback_uses_pkce_resource_binding_and_rotating_refresh() ->
     assert_eq!(b.client.get(callback.clone()).send().await?.status(), 200);
     assert_eq!(b.client.get(callback).send().await?.status(), 400);
     assert_eq!(b.get(&path).await?["status"], "connected");
+    let another = b.post(&format!("{path}/start"), json!({})).await?;
+    let pending = b.get(&path).await?;
+    assert_eq!(pending["pending_until"], another["expires_at"]);
+    assert_eq!(pending["status"], "connected");
+    assert!(b.delete(&format!("{path}?pending_until=1")).await.is_err());
+    let canceled = b.delete(&format!("{path}?pending_until={}", another["expires_at"])).await?;
+    assert_eq!(canceled["status"], "connected");
+    assert!(canceled.get("pending_until").is_none());
+    let another_url = reqwest::Url::parse(another["authorization_url"].as_str().unwrap())?;
+    let params: BTreeMap<_, _> = another_url.query_pairs().into_owned().collect();
+    let mut late = reqwest::Url::parse(&params["redirect_uri"])?;
+    late.query_pairs_mut()
+        .append_pair("state", &params["state"])
+        .append_pair("iss", &server.url)
+        .append_pair("code", "fixture-code");
+    assert_eq!(b.client.get(late).send().await?.status(), 400);
     b.post(
         &format!("/extensions/mcp_servers/{}/probe", id(&entry)),
         json!({}),

@@ -166,6 +166,39 @@ impl Backend {
         }
     }
 
+    /// Replay one already-completed run through the desktop's SSE route.
+    /// The client timeout also bounds a missing completion event.
+    pub async fn replay_successful_run(&self, run_id: &str) -> Result<Vec<Value>> {
+        let mut stream = self
+            .client
+            .get(format!("{}/events?after=0", self.url))
+            .bearer_auth(&self.token)
+            .send()
+            .await?
+            .error_for_status()?;
+        let mut events = Vec::new();
+        let mut pending = Vec::new();
+        while let Some(chunk) = stream.chunk().await? {
+            pending.extend_from_slice(&chunk);
+            while let Some(end) = pending.iter().position(|&b| b == b'\n') {
+                let line = pending.drain(..=end).collect::<Vec<_>>();
+                let Some(data) = line.strip_prefix(b"data:") else {
+                    continue;
+                };
+                let event: Value = serde_json::from_slice(data)?;
+                if event["run_id"] != run_id {
+                    continue;
+                }
+                let done = event["kind"] == "run.state" && event["data"]["state"] == "succeeded";
+                events.push(event);
+                if done {
+                    return Ok(events);
+                }
+            }
+        }
+        bail!("missing successful completion for run {run_id}")
+    }
+
     pub async fn stop(self) -> Result<()> {
         self.post("/admin/shutdown", json!({})).await?;
         self.wait_for_exit().await

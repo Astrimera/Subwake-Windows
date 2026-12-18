@@ -13,6 +13,123 @@ use support::{Answer, Backend, Server, array, chat_sse, id, stream};
 const KEY: &str = "synthetic-service-key";
 
 #[tokio::test]
+async fn rejected_effort_retries_only_the_current_run_on_the_same_model() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (arrived, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let calls = seen.clone();
+    let (ready, gate) = (arrived.clone(), release.clone());
+    let provider = Server::start(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let (ready, gate) = (ready.clone(), gate.clone());
+            let n = {
+                let mut calls = calls.lock().unwrap();
+                calls.push((body["model"].clone(), body["reasoning"]["effort"].clone()));
+                calls.len()
+            };
+            async move {
+                if body["reasoning"]["effort"] != "ultra" {
+                    return support::responses_sse(Answer::Text("ok"));
+                }
+                if n == 6 {
+                    ready.notify_one();
+                    gate.notified().await;
+                }
+                let message =
+                    "Invalid value: 'ultra'. Supported values are: 'low', 'high', and 'max'.";
+                if n == 3 {
+                    return stream(
+                        vec![json!({"type":"response.failed","response":{"error":{
+                            "code":"invalid_enum_value","param":"reasoning.effort","message":message
+                        }}})],
+                        false,
+                    );
+                }
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    Json(json!({"detail":format!(
+                        "[ReasoningEffortParam] [reasoning.effort] [invalid_enum_value] {message}"
+                    )})),
+                )
+                    .into_response()
+            }
+        }),
+    ))
+    .await?;
+    let dir = tempfile::tempdir()?;
+    let b = Backend::start(&dir.path().join("data"), &dir.path().join("home")).await?;
+    b.put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let model = b.post("/models", json!({"spec":{
+        "name":"Effort fixture","model":"fixture","wire":"responses","url":format!("{}/v1",provider.url),
+        "efforts":["high","max","ultra"],"context_tokens":500000
+    }})).await?;
+    for (index, mode) in ["subwake", "codex", "codex", "subwake"].iter().enumerate() {
+        let chat = b
+            .post(
+                "/chats",
+                json!({"mode":"quick","settings":{
+                    "model_id":id(&model),"agent_mode":mode,"effort":"ultra"
+                }}),
+            )
+            .await?;
+        let path = format!("/chats/{}", id(&chat));
+        if index >= 2 {
+            b.put(
+                &format!("/models/{}/capabilities", id(&model)),
+                json!({"overrides":{"effort:max":index == 3}}),
+            )
+            .await?;
+        }
+        let run = b.post(&format!("{path}/runs"),json!({
+            "request_id":format!("reject-{index}"),"input":{"text":"fixture"},"step_budget":1
+        })).await?;
+        let run_path = format!("/runs/{}", id(&run));
+        if index == 3 {
+            tokio::time::timeout(std::time::Duration::from_secs(8), arrived.notified()).await?;
+            b.patch(
+                &format!("{run_path}/model"),
+                json!({"model_id":id(&model),"effort":"high"}),
+            )
+            .await?;
+            release.notify_one();
+        }
+        let result = b
+            .poll(&run_path, |r| {
+                r["state"] == "succeeded" || r["state"] == "failed"
+            })
+            .await?;
+        assert_eq!(result["model_id"], id(&model));
+        assert_eq!(b.get(&path).await?["settings"]["effort"], "ultra");
+        if index == 2 {
+            assert_eq!(result["state"], "failed");
+            assert_eq!(result["effort"], "ultra");
+            assert_eq!(result["steps"], 0);
+            continue;
+        }
+        assert_eq!(result["state"], "succeeded", "{result}");
+        assert_eq!(result["effort"], if index == 3 { "high" } else { "max" });
+        assert_eq!(result["steps"], 1);
+        let events = b.replay_successful_run(id(&run)).await?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["kind"] == "run.model_selected"
+                    && e["data"]["fallback_from"] == "ultra"
+                    && e["data"]["effort"] == "max")
+                .count(),
+            usize::from(index != 3)
+        );
+    }
+    let expected = ["ultra", "max", "ultra", "max", "ultra", "ultra", "high"]
+        .map(|level| (json!("fixture"), json!(level)));
+    assert_eq!(*seen.lock().unwrap(), expected);
+    b.stop().await
+}
+
+#[tokio::test]
 async fn discovers_models_probes_real_wire_capabilities_and_routes_required_tasks() -> Result<()> {
     let provider=Server::start(Router::new()
         .route("/v1/models",get(|headers:HeaderMap|async move {

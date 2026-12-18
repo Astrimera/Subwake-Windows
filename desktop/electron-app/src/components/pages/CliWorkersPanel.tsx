@@ -1,17 +1,26 @@
+import { useI18n, type I18nContextValue } from "../../i18n";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type {
+  DesktopHarnessSession,
   LocalProject,
   V1AcpWorker,
   V1CachedCliProbe,
   V1CliActiveTurn,
-  V1CliProbeResult,
   V1CliSessionOverview,
   V1CliStatusSnapshot,
   V1DetectedCliAgent,
 } from "../../types/protocol";
-import { cn } from "../../lib/format";
-import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
+import { cn, formatCliElapsed } from "../../lib/format";
+import { formatCommandArgs, parseCommandArgs } from "../../lib/commandArgs";
+import { desktopBinding, desktopTextValid, desktopPeers, desktopWorkerName, harnessBinding, isDesktopWorker, isHarnessWorker } from "../../lib/desktopWorkers";
+import type { DesktopPromptTarget } from "../../lib/desktopWorkers";
+import { DesktopMessages } from "../DesktopMessages";
+import { DesktopMode, DesktopSessionPicker, DirectConnectButton } from "../DesktopSessionPicker";
+import { WorkerRemovalDialog } from "../WorkerRemovalDialog";
+import { parseCliEnvironment } from "../../lib/cliEnvironment";
+import { checkSelectedWorkers, currentCliChecks } from "../../lib/cliChecks";
+import { desktopBridge, hasDesktopBridge, makeRequestId } from "../../lib/ipc";
 import { workApi } from "../../lib/responsibilities";
 import { CustomSelect } from "../CustomSelect";
 import {
@@ -25,6 +34,7 @@ import {
   IconExternalLink,
   IconFolder,
   IconFolderOpen,
+  IconMonitor,
   IconPlay,
   IconPlug,
   IconPlus,
@@ -38,6 +48,7 @@ import {
 } from "../Icons";
 
 export interface StartCliChatOptions {
+  requestId?: string;
   workerId: string;
   workerName?: string;
   projectId?: string | null;
@@ -49,6 +60,8 @@ export interface StartCliChatOptions {
 }
 
 export interface CliWorkersPanelProps {
+  desktopTarget?: DesktopPromptTarget;
+  onDesktopTargetHandled?: () => void;
   searchQuery?: string;
   showSearch?: boolean;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
@@ -62,15 +75,19 @@ export interface CliWorkersPanelProps {
 }
 
 interface WorkerFormState {
+  revision?: number;
   id: string | null; // null = create new
   mode: "create" | "edit" | "manual-path";
   name: string;
   kind: string;
   command: string;
-  protocol: "auto" | "cli" | "acp";
+  protocol: "auto" | "cli" | "acp" | "desktop";
   model: string;
   argsText: string;
   envText: string;
+  namedByUser?: boolean;
+  direct?: boolean;
+  harnessSession?: DesktopHarnessSession;
   enabled: boolean;
   installHint?: string;
 }
@@ -126,48 +143,41 @@ const ALL_CLI_KINDS: Array<{ value: string; label: string }> = [
   { value: "custom", label: "Custom CLI / ACP Worker" },
 ];
 
-function parseArgsLine(raw: string): string[] {
-  const trimmed = raw.trim();
-  if (!trimmed) return [];
-  const out: string[] = [];
-  let cur = "";
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < trimmed.length; i += 1) {
-    const ch = trimmed[i];
-    if (quote) {
-      if (ch === quote) {
-        quote = null;
-      } else {
-        cur += ch;
-      }
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-    } else if (/\s/.test(ch)) {
-      if (cur) {
-        out.push(cur);
-        cur = "";
-      }
-    } else {
-      cur += ch;
-    }
-  }
-  if (cur) out.push(cur);
-  return out;
+function DesktopConfig({ app }: { app: V1DetectedCliAgent }) {
+  const { t } = useI18n();
+  const [copy, setCopy] = useState<"ready" | "copied" | "manual">("ready");
+  const config = app.desktop_config;
+  const format = app.kind === "chatgpt-desktop" ? "TOML" : "JSON";
+  useEffect(() => {
+    if (copy !== "copied") return;
+    const timer = window.setTimeout(() => setCopy("ready"), 2400);
+    return () => window.clearTimeout(timer);
+  }, [copy]);
+  if (!config) return <span className="cy-cli-section-meta">{t("cli.configUnavailable")}</span>;
+  return (
+    <div className="cy-desktop-config">
+      <button type="button" className="cy-btn cy-btn-sm" onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(config);
+          setCopy("copied");
+        } catch {
+          setCopy("manual");
+        }
+      }}>
+        {copy === "copied" ? <IconCheck size={12} /> : <IconCopy size={12} />}
+        {t(copy === "copied" ? "cli.copied" : "cli.copyConfig")}
+      </button>
+      <span className="cy-tag cy-mono">{format}</span>
+      {copy === "manual" && (
+        <label className="cy-field">
+          {t("cli.copyError")}
+          <textarea readOnly className="cy-textarea cy-mono" rows={4} value={config} onFocus={e => e.currentTarget.select()} />
+        </label>
+      )}
+    </div>
+  );
 }
 
-function parseEnvLines(raw: string): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eq = trimmed.indexOf("=");
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    const val = trimmed.slice(eq + 1).trim();
-    if (key) env[key] = val;
-  }
-  return env;
-}
 
 function formatEnvLines(envJson?: string): string {
   if (!envJson) return "";
@@ -186,9 +196,7 @@ function formatArgsLine(argsJson?: string): string {
   try {
     const arr = JSON.parse(argsJson) as string[];
     if (!Array.isArray(arr)) return "";
-    return arr
-      .map((a) => (/\s/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a))
-      .join(" ");
+    return formatCommandArgs(arr);
   } catch {
     return "";
   }
@@ -198,39 +206,30 @@ function protocolBadgeLabel(protocol?: string, kind?: string): string {
   const p = (protocol || "auto").toLowerCase();
   if (p === "acp") return "ACP JSON-RPC";
   if (p === "cli") return "CLI Stream";
+  if (p === "desktop") return "Desktop";
   return kind === "custom" ? "Auto (ACP)" : "Auto (CLI)";
 }
 
-function formatElapsed(seconds: number): string {
-  const s = Math.max(0, Math.floor(seconds));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const rem = s % 60;
-  if (m < 60) return `${m}分${rem.toString().padStart(2, "0")}秒`;
-  const h = Math.floor(m / 60);
-  return `${h}小时${m % 60}分`;
-}
-
-function formatTimeAgo(tsMs: number): string {
+function formatTimeAgo(t: I18nContextValue["t"], tsMs: number): string {
   const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
-  if (diffSec < 45) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  return `${Math.floor(diffSec / 86400)} 天前`;
+  if (diffSec < 45) return t("cli.now");
+  if (diffSec < 3600) return t("cli.minutesAgo", { n: Math.floor(diffSec / 60) });
+  if (diffSec < 86400) return t("cli.hoursAgo", { n: Math.floor(diffSec / 3600) });
+  return t("cli.daysAgo", { n: Math.floor(diffSec / 86400) });
 }
 
-function describeSessionState(session: V1CliSessionOverview): {
+function describeSessionState(t: I18nContextValue["t"], session: V1CliSessionOverview): {
   label: string;
   tone: "mint" | "done" | "warn" | "error" | "accent";
 } {
   if (session.active || session.run_state === "running") {
-    return { label: "运行中", tone: "mint" };
+    return { label: t("cli.running"), tone: "mint" };
   }
   if (session.run_state === "queued") {
-    return { label: "排队中", tone: "accent" };
+    return { label: t("cli.queued"), tone: "accent" };
   }
   if (session.run_state === "cancelled") {
-    return { label: "已中止", tone: "warn" };
+    return { label: t("cli.stopped"), tone: "warn" };
   }
   if (session.run_state === "failed" || Boolean(session.run_error)) {
     const isTimeout = Boolean(
@@ -238,18 +237,20 @@ function describeSessionState(session: V1CliSessionOverview): {
         (session.run_error.includes("timed out") ||
           session.run_error.includes("超时"))
     );
-    return { label: isTimeout ? "已超时" : "执行失败", tone: "error" };
+    return { label: isTimeout ? t("cli.timedOut") : t("cli.failed"), tone: "error" };
   }
   if (session.interrupted) {
-    return { label: "上次中断", tone: "warn" };
+    return { label: t("cli.interrupted"), tone: "warn" };
   }
   if (session.run_state === "succeeded") {
-    return { label: "已完成", tone: "done" };
+    return { label: t("cli.completed"), tone: "done" };
   }
-  return { label: session.session_verified ? "已就绪" : "待开始", tone: "accent" };
+  return { label: session.session_verified ? t("cli.ready") : t("cli.pending"), tone: "accent" };
 }
 
 export function CliWorkersPanel({
+  desktopTarget,
+  onDesktopTargetHandled,
   searchQuery = "",
   showSearch = false,
   onNotify,
@@ -261,7 +262,11 @@ export function CliWorkersPanel({
   onOpenChat,
   onCancelRun,
 }: CliWorkersPanelProps) {
+  const { t } = useI18n();
   const [workers, setWorkers] = useState<V1AcpWorker[]>([]);
+  const [previewId, setPreviewId] = useState<string | null>(null);
+  const previewWorker = workers.find(w => w.id === previewId);
+  const closePreview = useCallback(() => setPreviewId(null), []);
   const [detected, setDetected] = useState<V1DetectedCliAgent[]>([]);
   const [serverActiveTurns, setServerActiveTurns] = useState<V1CliActiveTurn[]>([]);
   const [recentSessions, setRecentSessions] = useState<V1CliSessionOverview[]>([]);
@@ -271,32 +276,44 @@ export function CliWorkersPanel({
   const [syncingAll, setSyncingAll] = useState(false);
   const [probingAll, setProbingAll] = useState(false);
   const [connectingKind, setConnectingKind] = useState<string | null>(null);
-  const [probingId, setProbingId] = useState<string | null>(null);
-  const [probeResults, setProbeResults] = useState<Record<string, V1CliProbeResult>>({});
+  const [checking, setChecking] = useState<Set<string>>(new Set());
+  const [cachedChecks, setCachedChecks] = useState<Record<string, V1CachedCliProbe>>({});
+  const probeResults = useMemo(() => currentCliChecks(workers, cachedChecks), [workers, cachedChecks]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [resettingSessionId, setResettingSessionId] = useState<string | null>(null);
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null);
   const [savingForm, setSavingForm] = useState(false);
+  const [bindingError, setBindingError] = useState<string | null>(null);
   const [pickingFile, setPickingFile] = useState(false);
   const [copiedHint, setCopiedHint] = useState(false);
   const [form, setForm] = useState<WorkerFormState | null>(null);
   const [formOpenNonce, setFormOpenNonce] = useState(0);
+  const [showEnvironment, setShowEnvironment] = useState(false);
+  const envField = useRef<HTMLTextAreaElement>(null);
   const [launchForm, setLaunchForm] = useState<LaunchFormState | null>(null);
   const [launching, setLaunching] = useState(false);
+  const pendingLaunch = useRef<{ key: string; id: string } | null>(null);
+  const [launchError, setLaunchError] = useState("");
   const [pickingLaunchDir, setPickingLaunchDir] = useState(false);
   const [showAllSessions, setShowAllSessions] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const commandInputRef = useRef<HTMLInputElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const launchPromptRef = useRef<HTMLTextAreaElement | null>(null);
-  const autoProbedRef = useRef(false);
+  const refreshId = useRef(0);
+  const checkSession = useRef(0);
+  useEffect(() => () => { refreshId.current++; checkSession.current++; }, []);
 
   const applyProbeMap = useCallback((probes?: Record<string, V1CachedCliProbe>) => {
     if (!probes) return;
-    setProbeResults((prev) => {
+    setCachedChecks((prev) => {
       const next = { ...prev };
       for (const [wid, entry] of Object.entries(probes)) {
-        next[wid] = entry;
+        const old = next[wid];
+        if (!old || (entry.worker_updated_at ?? 0) > (old.worker_updated_at ?? 0) ||
+          (entry.worker_updated_at === old.worker_updated_at && !(entry.probed_at < old.probed_at))) {
+          next[wid] = entry;
+        }
       }
       return next;
     });
@@ -307,10 +324,12 @@ export function CliWorkersPanel({
       setLoading(false);
       return;
     }
+    const token = ++refreshId.current;
     setLoading(true);
     setError(null);
     try {
       const res = await workApi.acpWorkers();
+      if (token !== refreshId.current) return;
       const nextWorkers = Array.isArray(res?.items) ? res.items : [];
       const nextDetected = Array.isArray(res?.detected) ? res.detected : [];
       const nextActive = Array.isArray(res?.active_turns) ? res.active_turns : [];
@@ -325,28 +344,10 @@ export function CliWorkersPanel({
         nextDetected.filter((d) => d.available).length
       );
 
-      // Automatically probe enabled workers once if backend doesn't have cached probe status yet
-      if (!autoProbedRef.current) {
-        const cached = res?.probes || {};
-        const missingEnabled = nextWorkers.some((w) => w.enabled && !cached[w.id]);
-        if (missingEnabled) {
-          autoProbedRef.current = true;
-          setProbingAll(true);
-          void workApi
-            .probeAllAcpWorkers()
-            .then((probeRes) => {
-              applyProbeMap(probeRes?.probes);
-            })
-            .catch(() => {})
-            .finally(() => {
-              setProbingAll(false);
-            });
-        }
-      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (token === refreshId.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (token === refreshId.current) setLoading(false);
     }
   }, [applyProbeMap, onCountChange]);
 
@@ -427,7 +428,7 @@ export function CliWorkersPanel({
     );
   }, [workers, q]);
 
-  const filteredDetected = useMemo(() => {
+  const { filteredDetected, desktopApps } = useMemo(() => {
     const list = q
       ? detected.filter((d) =>
           [d.name, d.kind, d.vendor || "", d.description || "", d.command]
@@ -436,43 +437,78 @@ export function CliWorkersPanel({
             .includes(q)
         )
       : detected;
-    return [...list].sort((a, b) => Number(b.available) - Number(a.available) || a.name.localeCompare(b.name));
+    return {
+      desktopApps: list.filter((d) => d.default_protocol === "desktop"),
+      filteredDetected: list.filter((d) => d.default_protocol !== "desktop")
+        .sort((a, b) => Number(b.available) - Number(a.available) || a.name.localeCompare(b.name)),
+    };
   }, [detected, q]);
 
+  const peerLabels = useMemo(() => new Map([
+    ...detected.flatMap((d) => desktopPeers(d).map((w) => [w.command, w.title || d.name] as const)),
+    ...workers.filter(isHarnessWorker).map(w => [w.command, w.name] as const),
+  ]), [detected, workers]);
   const enabledWorkers = useMemo(() => workers.filter((w) => w.enabled), [workers]);
-  const readyCount = useMemo(
-    () => enabledWorkers.filter((w) => probeResults[w.id]?.ok === true).length,
-    [enabledWorkers, probeResults]
-  );
+  const launchWorkers = useMemo(() => enabledWorkers.filter((w) =>
+    !isDesktopWorker(w) || (peerLabels.has(w.command) && !latestSessionByWorker.has(w.id) && !activeTurnsByWorker.has(w.id))
+  ), [enabledWorkers, peerLabels, latestSessionByWorker, activeTurnsByWorker]);
+  const readyIds = useMemo(() => new Set(enabledWorkers.filter((w) =>
+    probeResults[w.id]?.ok === true && (!isDesktopWorker(w) || peerLabels.has(w.command))
+  ).map(w => w.id)), [enabledWorkers, probeResults, peerLabels]);
 
   const connectedKinds = useMemo(() => new Set(workers.map((w) => w.kind)), [workers]);
   const availableNotConnectedCount = useMemo(
-    () => detected.filter((d) => d.available && !connectedKinds.has(d.kind)).length,
+    () => detected.filter((d) => d.default_protocol !== "desktop" && d.available && !connectedKinds.has(d.kind)).length,
     [detected, connectedKinds]
   );
 
-  const handleProbeAll = useCallback(async () => {
-    if (probingAll || enabledWorkers.length === 0) return;
+  const checkWorker = useCallback(async (worker: V1AcpWorker, notify = false) => {
+    const { id, name, updated_at } = worker;
+    setChecking(prev => new Set(prev).add(id));
+    try {
+      const { probe } = await workApi.probeAcpWorker(id);
+      if (probe.worker_updated_at != null && probe.worker_updated_at !== updated_at) return false;
+      applyProbeMap({ [id]: { worker_updated_at: updated_at, ...probe } });
+      if (notify) onNotify?.(probe.ok
+        ? [t("cli.available", { name }), probe.version].filter(Boolean).join(" · ")
+        : t("cli.probeError", { name, reason: probe.error || t("cli.unknown") }), probe.ok ? "success" : "error");
+      return probe.ok;
+    } catch (reason) {
+      if (notify) onNotify?.(reason instanceof Error ? reason.message : String(reason), "error");
+      return false;
+    } finally {
+      setChecking(prev => { const next = new Set(prev); next.delete(id); return next; });
+    }
+  }, [applyProbeMap, onNotify, t]);
+
+  const checkSelection = useCallback(async (items: V1AcpWorker[], all = false) => {
+    const session = checkSession.current;
     setProbingAll(true);
     try {
-      const res = await workApi.probeAllAcpWorkers();
-      const map = res?.probes || {};
-      applyProbeMap(map);
-      const entries = Object.values(map);
-      const okCount = entries.filter((p) => p.ok).length;
-      const failCount = entries.length - okCount;
-      onNotify?.(
-        failCount === 0
-          ? `探测完成：${okCount}/${entries.length} 个 CLI 均可用`
-          : `探测完成：${okCount} 个可用，${failCount} 个异常`,
-        failCount === 0 ? "success" : "error"
-      );
+      let ok = 0, failed = 0;
+      // The server checks four at a time, with a 15s timeout per executable.
+      // Split larger lists so a single long batch cannot time out at the IPC boundary.
+      if (all && items.length <= 8) {
+        const { probes } = await workApi.probeAllAcpWorkers();
+        applyProbeMap(probes);
+        ok = items.filter(w => probes[w.id]?.ok).length;
+        failed = items.length - ok;
+      } else {
+        const result = await checkSelectedWorkers(items, checkWorker, () => checkSession.current !== session);
+        ok = result.passed;
+        failed = result.failed;
+      }
+      if (checkSession.current === session) onNotify?.(failed === 0
+        ? t("cli.probesGood", { ok, all: ok })
+        : t("cli.probesSome", { ok, failed }), failed === 0 ? "success" : "error");
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setProbingAll(false);
     }
-  }, [applyProbeMap, enabledWorkers.length, onNotify, probingAll]);
+  }, [applyProbeMap, checkWorker, onNotify, t]);
+
+  const checkTargets = q ? filteredWorkers.filter(w => w.enabled) : enabledWorkers;
 
   const handleSyncDetected = useCallback(async () => {
     if (syncingAll) return;
@@ -490,22 +526,17 @@ export function CliWorkersPanel({
       );
       onNotify?.(
         res.added_count > 0
-          ? `已自动接入 ${res.added_count} 个本地 CLI 代理`
-          : "所有已检测到的本地 CLI 均已接入",
+          ? t("cli.added", { n: res.added_count })
+          : t("cli.allConnected"),
         "success"
       );
-      if (res.added_count > 0) {
-        void workApi
-          .probeAllAcpWorkers()
-          .then((p) => applyProbeMap(p?.probes))
-          .catch(() => {});
-      }
+      if (res.added?.length) await checkSelection(res.added);
     } catch (err) {
       onNotify?.(err instanceof Error ? err.message : String(err), "error");
     } finally {
       setSyncingAll(false);
     }
-  }, [applyProbeMap, onCountChange, onNotify, syncingAll]);
+  }, [applyProbeMap, checkSelection, onCountChange, onNotify, syncingAll, t]);
 
   const handleConnectDetected = useCallback(
     async (item: V1DetectedCliAgent) => {
@@ -520,78 +551,32 @@ export function CliWorkersPanel({
           protocol: item.default_protocol || "auto",
           enabled: true,
         });
-        onNotify?.(`已接入 ${item.name}，可直接发起 CLI 对话或任务`, "success");
+        onNotify?.(t("cli.addedOne", { name: item.name }), "success");
         await loadAll();
-        if (created?.id) {
-          void workApi
-            .probeAcpWorker(created.id)
-            .then((r) =>
-              setProbeResults((prev) => ({ ...prev, [created.id]: r.probe }))
-            )
-            .catch(() => {});
-        }
+        if (created?.id && created.enabled) void checkWorker(created, true);
       } catch (err) {
         onNotify?.(err instanceof Error ? err.message : String(err), "error");
       } finally {
         setConnectingKind(null);
       }
     },
-    [connectingKind, loadAll, onNotify]
+    [checkWorker, connectingKind, loadAll, onNotify, t]
   );
 
   const handleToggleEnabled = useCallback(
     async (w: V1AcpWorker) => {
       try {
-        const updated = await workApi.updateAcpWorker(w.id, { enabled: !w.enabled });
+        const updated = await workApi.updateAcpWorker(w.id, { enabled: !w.enabled, expected_updated_at: w.updated_at });
         setWorkers((prev) => prev.map((item) => (item.id === w.id ? updated : item)));
-        onNotify?.(`${w.name} 已${updated.enabled ? "启用" : "停用"}`, "info");
+        onNotify?.(t(updated.enabled ? "cli.activated" : "cli.deactivated", { name: w.name }), "info");
       } catch (err) {
         onNotify?.(err instanceof Error ? err.message : String(err), "error");
       }
     },
-    [onNotify]
+    [onNotify, t]
   );
 
-  const handleProbe = useCallback(
-    async (w: V1AcpWorker) => {
-      if (probingId) return;
-      setProbingId(w.id);
-      try {
-        const res = await workApi.probeAcpWorker(w.id);
-        setProbeResults((prev) => ({ ...prev, [w.id]: res.probe }));
-        if (res.probe.ok) {
-          onNotify?.(
-            `${w.name} 可用${res.probe.version ? `：${res.probe.version}` : ""}`,
-            "success"
-          );
-        } else {
-          onNotify?.(`${w.name} 探测失败：${res.probe.error || "未知错误"}`, "error");
-        }
-      } catch (err) {
-        onNotify?.(err instanceof Error ? err.message : String(err), "error");
-      } finally {
-        setProbingId(null);
-      }
-    },
-    [onNotify, probingId]
-  );
 
-  const handleDelete = useCallback(
-    async (w: V1AcpWorker) => {
-      if (deletingId) return;
-      setDeletingId(w.id);
-      try {
-        await workApi.deleteAcpWorker(w.id);
-        setWorkers((prev) => prev.filter((item) => item.id !== w.id));
-        onNotify?.(`已移除 ${w.name}`, "info");
-      } catch (err) {
-        onNotify?.(err instanceof Error ? err.message : String(err), "error");
-      } finally {
-        setDeletingId(null);
-      }
-    },
-    [deletingId, onNotify]
-  );
 
   const handleResetSession = useCallback(
     async (session: V1CliSessionOverview) => {
@@ -600,43 +585,45 @@ export function CliWorkersPanel({
       try {
         await workApi.resetAcpSession(session.task_id);
         setRecentSessions((prev) => prev.filter((s) => s.task_id !== session.task_id));
-        onNotify?.("已重置该 CLI 外部会话绑定，下次对话将重新建立干净会话", "success");
+        const worker = workers.find((w) => w.id === session.worker_id);
+        onNotify?.(t(isDesktopWorker(worker) ? "cli.peerReleased" : "cli.resetDone"), "success");
       } catch (err) {
         onNotify?.(err instanceof Error ? err.message : String(err), "error");
       } finally {
         setResettingSessionId(null);
       }
     },
-    [onNotify, resettingSessionId]
+    [onNotify, resettingSessionId, t, workers]
   );
 
   const handleCancelActiveTurn = useCallback(
-    async (runId: string) => {
+    async (runId: string, protocol: string) => {
       if (!onCancelRun || cancellingRunId) return;
       setCancellingRunId(runId);
       try {
         await onCancelRun(runId);
-        onNotify?.("已发送中止指令，正在清理 CLI 进程", "info");
+        onNotify?.(t(protocol === "desktop" ? "cli.stoppedWaiting" : "cli.stopping"), "info");
       } catch (err) {
         onNotify?.(err instanceof Error ? err.message : String(err), "error");
       } finally {
         setCancellingRunId(null);
       }
     },
-    [cancellingRunId, onCancelRun, onNotify]
+    [cancellingRunId, onCancelRun, onNotify, t]
   );
 
   const handleQuickChat = useCallback(
     async (worker: V1AcpWorker) => {
       if (!onStartCliChat || launching) return;
       setLaunching(true);
+      const project = isDesktopWorker(worker) ? undefined : projects[0];
       try {
         await onStartCliChat({
           workerId: worker.id,
           workerName: worker.name,
-          projectId: projects[0]?.id ?? null,
-          projectRoot: projects[0]?.cwd ?? null,
-          projectLabel: projects[0]?.label ?? null,
+          projectId: project?.id ?? null,
+          projectRoot: project?.cwd ?? null,
+          projectLabel: project?.label ?? null,
         });
       } catch (err) {
         onNotify?.(err instanceof Error ? err.message : String(err), "error");
@@ -644,17 +631,19 @@ export function CliWorkersPanel({
         setLaunching(false);
       }
     },
-    [launching, onNotify, onStartCliChat, projects]
+    [launching, onNotify, onStartCliChat, projects, t]
   );
 
   const openLaunchModal = useCallback(
     (worker?: V1AcpWorker) => {
-      const defaultWorker = worker || enabledWorkers[0];
+      const defaultWorker = worker || launchWorkers[0];
       if (!defaultWorker) {
-        onNotify?.("请先接入并启用至少一个外部 CLI", "error");
+        onNotify?.(t("cli.connectFirst"), "error");
         return;
       }
       const firstProj = projects[0];
+      pendingLaunch.current = null;
+      setLaunchError("");
       setLaunchForm({
         workerId: defaultWorker.id,
         projectMode: firstProj ? "project" : "none",
@@ -669,7 +658,7 @@ export function CliWorkersPanel({
         launchPromptRef.current?.focus({ preventScroll: true });
       }, 20);
     },
-    [enabledWorkers, onNotify, projects]
+    [launchWorkers, onNotify, projects, t]
   );
 
   const closeLaunchModal = useCallback(() => {
@@ -716,47 +705,59 @@ export function CliWorkersPanel({
     } finally {
       setPickingLaunchDir(false);
     }
-  }, [onNotify, pickingLaunchDir, projects]);
+  }, [onNotify, pickingLaunchDir, projects, t]);
+
+  const selectedWorker = launchWorkers.find((w) => w.id === launchForm?.workerId);
+  const desktopLaunch = isDesktopWorker(selectedWorker);
+  const invalidDesktopPrompt = desktopLaunch && !desktopTextValid(launchForm?.prompt || "");
 
   const handleSubmitLaunch = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
-      if (!launchForm || !onStartCliChat || launching) return;
-      const worker = workers.find((w) => w.id === launchForm.workerId);
+      if (!launchForm || !onStartCliChat || launching || invalidDesktopPrompt) return;
+      const worker = selectedWorker;
       if (!worker) {
-        onNotify?.("请选择有效的外部 CLI", "error");
+        onNotify?.(t("cli.chooseValid"), "error");
         return;
       }
+      const key = JSON.stringify(launchForm);
+      if (pendingLaunch.current?.key !== key) pendingLaunch.current = { key, id: makeRequestId() };
+      setLaunchError("");
       setLaunching(true);
       try {
         const chosenProj =
-          launchForm.projectMode === "project"
+          !desktopLaunch && launchForm.projectMode === "project"
             ? projects.find((p) => p.id === launchForm.projectId)
             : null;
+        if (!desktopLaunch && launchForm.projectMode === "project" && !chosenProj) {
+          throw new Error(t("chat.draftProjectMissing"));
+        }
         await onStartCliChat({
+          requestId: pendingLaunch.current.id,
           workerId: worker.id,
           workerName: worker.name,
           projectId: chosenProj?.id ?? null,
           projectRoot:
-            launchForm.projectMode === "custom"
+            !desktopLaunch && launchForm.projectMode === "custom"
               ? launchForm.customRoot.trim() || null
               : chosenProj?.cwd ?? null,
           projectLabel:
-            launchForm.projectMode === "custom"
+            !desktopLaunch && launchForm.projectMode === "custom"
               ? launchForm.customLabel.trim() || null
               : chosenProj?.label ?? null,
           title: launchForm.title.trim() || undefined,
           prompt: launchForm.prompt.trim() || undefined,
-          readOnly: launchForm.readOnly,
+          readOnly: !desktopLaunch && launchForm.readOnly,
         });
+        pendingLaunch.current = null;
         setLaunchForm(null);
       } catch (err) {
-        onNotify?.(err instanceof Error ? err.message : String(err), "error");
+        setLaunchError(err instanceof Error ? err.message : String(err));
       } finally {
         setLaunching(false);
       }
     },
-    [launchForm, launching, onNotify, onStartCliChat, projects, workers]
+    [launchForm, launching, onNotify, onStartCliChat, projects, selectedWorker, desktopLaunch, invalidDesktopPrompt, t]
   );
 
   const openCreateForm = useCallback(() => {
@@ -765,10 +766,55 @@ export function CliWorkersPanel({
     setFormOpenNonce((n) => n + 1);
   }, []);
 
+  const openDesktopForm = useCallback((app: V1DetectedCliAgent | V1AcpWorker, target?: DesktopPromptTarget, direct = false) => {
+    const worker = "id" in app ? app : null;
+    setBindingError(null);
+    const peer = "desktop_channels" in app
+      ? app.desktop_channels?.find((item) => item.command === target?.command) : undefined;
+    const name = worker?.name ?? desktopWorkerName(app.name, peer?.title, workers);
+    setForm({
+      ...EMPTY_FORM,
+      id: worker?.id ?? null,
+      revision: worker?.updated_at,
+      mode: worker ? "edit" : "create",
+      namedByUser: Boolean(worker),
+      direct: worker ? isHarnessWorker(worker) : direct,
+      name,
+      kind: app.kind,
+      command: worker?.command ?? target?.command ?? "",
+      protocol: "desktop",
+      enabled: worker?.enabled ?? true,
+    });
+    setFormOpenNonce((n) => n + 1);
+    if (!target) void loadAll();
+  }, [loadAll, workers]);
+
+  const scannedTarget = useRef(desktopTarget);
+  const handledTarget = useRef<DesktopPromptTarget | null>(null);
+  useEffect(() => {
+    if (!desktopTarget || loading || desktopTarget === handledTarget.current) return;
+    // Settings can remain mounted while the home page discovers newly connected peers.
+    if (scannedTarget.current !== desktopTarget) {
+      scannedTarget.current = desktopTarget;
+      void loadAll();
+      return;
+    }
+    const app = detected.find(d => d.default_protocol === "desktop" && d.kind === desktopTarget.kind);
+    if (!app) return;
+    handledTarget.current = desktopTarget;
+    openDesktopForm(app, desktopTarget, !desktopTarget.command && !desktopPeers(app, workers).length);
+    onDesktopTargetHandled?.();
+  }, [desktopTarget, detected, loading, loadAll, openDesktopForm, onDesktopTargetHandled, workers]);
+
   const openEditForm = useCallback((w: V1AcpWorker) => {
+    if (isDesktopWorker(w)) {
+      openDesktopForm(w);
+      return;
+    }
     setCopiedHint(false);
     setForm({
       id: w.id,
+      revision: w.updated_at,
       mode: "edit",
       name: w.name,
       kind: w.kind,
@@ -783,7 +829,7 @@ export function CliWorkersPanel({
       enabled: w.enabled,
     });
     setFormOpenNonce((n) => n + 1);
-  }, []);
+  }, [openDesktopForm]);
 
   const openManualPathForm = useCallback((item: V1DetectedCliAgent) => {
     setCopiedHint(false);
@@ -806,8 +852,58 @@ export function CliWorkersPanel({
 
   const isFormOpen = form !== null;
   const formMode = form?.mode;
+  const environment = useMemo(() => parseCliEnvironment(form?.envText ?? ""), [form?.envText]);
+  const savedWorker = form?.id ? workers.find(w => w.id === form.id) : undefined;
+  const staleForm = !!form?.id && (!savedWorker || savedWorker.updated_at !== form.revision);
+  const savedEnv = savedWorker?.env_json;
+  const hasSavedEnv = Boolean(form?.id && savedEnv && savedEnv !== "{}");
+  const environmentUnchanged = Boolean(form?.id && form.envText === formatEnvLines(savedEnv));
+  const envError = environment.invalidLine && !environmentUnchanged
+    ? t(environment.reason === "format" ? "cli.envMalformed" :
+        environment.reason === "duplicate" ? "cli.envDuplicate" : "cli.envOverLimit",
+      { line: environment.invalidLine })
+    : "";
+  const desktopForm = form?.protocol === "desktop";
+  const directForm = desktopForm && !!form?.direct;
+  const selectedApp = desktopForm ? detected.find((d) => d.kind === form.kind) : undefined;
+  const peers = desktopPeers(selectedApp, workers, form?.id);
+  const peerSelected = directForm && form ? !!harnessBinding(form, form.harnessSession, workers)
+    : peers.some((peer) => peer.command === form?.command);
+  const [refreshingPeers, setRefreshingPeers] = useState(false);
+  const peerRequest = useRef<AbortController | null>(null);
+  const refreshDesktop = useCallback(async () => {
+    if (peerRequest.current || loading || savingForm) return;
+    const controller = new AbortController();
+    peerRequest.current = controller;
+    setRefreshingPeers(true);
+    try {
+      const status = await workApi.desktopStatus(controller.signal);
+      if (controller.signal.aborted) return;
+      setDetected(prev => [...prev.filter(d => d.default_protocol !== "desktop"), ...status.detected]);
+      setWorkers(prev => [...prev.filter(w => !isDesktopWorker(w)), ...status.items]);
+      setBindingError(null);
+    } catch (err) {
+      if (!controller.signal.aborted) setBindingError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (peerRequest.current === controller) {
+        peerRequest.current = null;
+        setRefreshingPeers(false);
+      }
+    }
+  }, [loading, savingForm]);
+  useEffect(() => {
+    // The target assistant can finish its handshake while the setup dialog is open.
+    const timer = desktopForm && !directForm ? window.setInterval(() => {
+      if (!document.hidden) void refreshDesktop();
+    }, 8000) : undefined;
+    return () => {
+      if (timer !== undefined) window.clearInterval(timer);
+      peerRequest.current?.abort();
+    };
+  }, [desktopForm, directForm, refreshDesktop]);
 
   useEffect(() => {
+    setShowEnvironment(false);
     if (!isFormOpen) return;
     const timer = window.setTimeout(() => {
       if (formMode === "manual-path") {
@@ -825,6 +921,7 @@ export function CliWorkersPanel({
   useEffect(() => {
     if (!isFormOpen && !launchForm) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
         if (launchForm) closeLaunchModal();
@@ -840,16 +937,16 @@ export function CliWorkersPanel({
   const handleBrowseExecutable = useCallback(async () => {
     if (pickingFile) return;
     if (!hasDesktopBridge()) {
-      onNotify?.("当前环境不支持系统文件选择器，请直接粘贴可执行文件路径", "info");
+      onNotify?.(t("cli.noPicker"), "info");
       return;
     }
     setPickingFile(true);
     try {
       const picked = await desktopBridge.pickSingleFile({
-        title: "选择外部 CLI 可执行文件",
+        title: t("cli.chooseExe"),
         filters: [
-          { name: "可执行文件", extensions: ["exe", "cmd", "bat", "ps1", "sh"] },
-          { name: "所有文件", extensions: ["*"] },
+          { name: t("cli.executables"), extensions: ["exe", "cmd", "bat", "ps1", "sh"] },
+          { name: t("cli.allFiles"), extensions: ["*"] },
         ],
       });
       if (!picked.canceled && picked.path) {
@@ -872,13 +969,13 @@ export function CliWorkersPanel({
       }
     } catch (err) {
       onNotify?.(
-        `打开文件选择器失败：${err instanceof Error ? err.message : String(err)}`,
+        t("cli.pickerError", { reason: err instanceof Error ? err.message : String(err) }),
         "error"
       );
     } finally {
       setPickingFile(false);
     }
-  }, [onNotify, pickingFile]);
+  }, [onNotify, pickingFile, t]);
 
   const handleCopyInstallHint = useCallback(
     async (hint: string) => {
@@ -887,65 +984,96 @@ export function CliWorkersPanel({
           await navigator.clipboard.writeText(hint);
           setCopiedHint(true);
           window.setTimeout(() => setCopiedHint(false), 1800);
-          onNotify?.("已复制安装命令", "success");
+          onNotify?.(t("cli.commandCopied"), "success");
         }
       } catch {
-        onNotify?.("复制失败，请手动选中命令复制", "error");
+        onNotify?.(t("cli.copyError"), "error");
       }
     },
-    [onNotify]
+    [onNotify, t]
   );
 
   const handleSaveForm = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
-      if (!form || savingForm) return;
+      if (!form || savingForm || staleForm) return;
+      if (form.protocol === "desktop" && (loading || error || !peerSelected)) return;
       if (!form.name.trim()) {
-        onNotify?.("请填写 CLI 显示名称", "error");
+        onNotify?.(t("cli.nameRequired"), "error");
+        return;
+      }
+      if (form.protocol !== "desktop" && envError) {
+        setShowEnvironment(true);
+        window.requestAnimationFrame(() => envField.current?.focus());
+        return;
+      }
+      const args = parseCommandArgs(form.argsText);
+      if (!args) {
+        onNotify?.(t("v1.mcpUnclosedQuote"), "error");
         return;
       }
       setSavingForm(true);
+      setBindingError(null);
       try {
-        const payload = {
+        const payload = form.protocol === "desktop" ? (form.direct
+          ? harnessBinding(form, form.harnessSession, workers)
+          : desktopBinding(form, detected, workers)) : {
           name: form.name.trim(),
           kind: form.kind,
           command: form.command.trim() || undefined,
           protocol: form.protocol,
           model: form.model.trim(),
-          args: parseArgsLine(form.argsText),
-          env: parseEnvLines(form.envText),
+          args,
+          ...(environmentUnchanged ? {} : { env: environment.env }),
           enabled: form.enabled,
         };
-        let savedId = form.id;
-        if (form.id) {
-          await workApi.updateAcpWorker(form.id, payload);
-          onNotify?.(`已更新 ${payload.name}`, "success");
-        } else {
-          const created = await workApi.createAcpWorker(payload);
-          savedId = created?.id ?? null;
-          onNotify?.(`已新增 ${payload.name}`, "success");
-        }
+        if (!payload) return;
+        const saved = form.id
+          ? await workApi.updateAcpWorker(form.id, { ...payload, expected_updated_at: form.revision })
+          : await workApi.createAcpWorker(payload);
+        onNotify?.(t(form.id ? "cli.updated" : "cli.created", { name: payload.name }), "success");
         setForm(null);
         await loadAll();
-        if (savedId && payload.enabled) {
-          void workApi
-            .probeAcpWorker(savedId)
-            .then((r) => setProbeResults((prev) => ({ ...prev, [savedId!]: r.probe })))
-            .catch(() => {});
-        }
+        if (saved?.id && saved.enabled) void checkWorker(saved, true);
       } catch (err) {
-        onNotify?.(err instanceof Error ? err.message : String(err), "error");
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.includes("worker configuration changed")) await loadAll();
+        else if (form.protocol === "desktop") setBindingError(message);
+        else onNotify?.(message, "error");
       } finally {
         setSavingForm(false);
       }
     },
-    [form, loadAll, onNotify, savingForm]
+    [form, loadAll, checkWorker, onNotify, savingForm, t, detected, workers, peerSelected, loading, error,
+      environment, envError, environmentUnchanged, staleForm]
   );
 
-  const visibleSessions = showAllSessions ? recentSessions : recentSessions.slice(0, 6);
+  const matchingSessions = useMemo(() => {
+    if (!q) return recentSessions;
+    const ids = new Set(filteredWorkers.map(worker => worker.id));
+    return recentSessions.filter(session => ids.has(session.worker_id) ||
+      [session.chat_title, session.project_title, session.worker_name, session.worker_kind]
+        .some(value => value?.toLowerCase().includes(q)));
+  }, [q, filteredWorkers, recentSessions]);
+  const visibleSessions = showAllSessions ? matchingSessions : matchingSessions.slice(0, 6);
 
   return (
     <div className="cy-cli-stack">
+      {deletingId && (
+        <WorkerRemovalDialog id={deletingId} onClose={() => setDeletingId(null)}
+          onOpenChat={onOpenChat}
+          onRemoved={(name) => {
+            setWorkers((prev) => prev.filter((item) => item.id !== deletingId));
+            setRecentSessions((prev) => prev.filter((item) => item.worker_id !== deletingId));
+            setDeletingId(null);
+            onNotify?.(t("cli.removed", { name }), "info");
+            void loadAll();
+          }}
+        />
+      )}
+      {previewWorker && isDesktopWorker(previewWorker) && (
+        <DesktopMessages key={previewWorker.id + previewWorker.command} worker={previewWorker} onClose={closePreview} />
+      )}
       {/* Top Action Banner */}
       <section className="cy-page-card cy-cli-section">
         <div className="cy-cli-hero">
@@ -954,23 +1082,23 @@ export function CliWorkersPanel({
               <span className="cy-cli-hero-icon" aria-hidden="true">
                 <IconTerminal size={15} />
               </span>
-              <h2 className="cy-cli-hero-title">全市场外部编码 CLI 接入中心</h2>
+              <h2 className="cy-cli-hero-title">{t("cli.title")}</h2>
               <span className="cy-tag" data-tone="mint">
-                已接入 {enabledWorkers.length} · 就绪 {readyCount}
+                {t("cli.counts", { connected: enabledWorkers.length, ready: readyIds.size })}
               </span>
               {activeTurns.length > 0 ? (
                 <span className="cy-tag cy-cli-live-pill" data-tone="done">
                   <span className="cy-cli-live-dot" aria-hidden="true" />
-                  <span>运行中 {activeTurns.length}</span>
+                  <span>{t("cli.runningCount", { n: activeTurns.length })}</span>
                 </span>
               ) : null}
             </div>
             <p className="cy-cli-hero-desc">
-              支持原生流式 JSON 与 ACP JSON-RPC 双协议，按实际输出活跃重置空闲超时（默认连续 10 分钟无输出才超时，总耗时上限 60 分钟）。你可以直接从下方卡片发起独立 CLI 对话或任务，也可在聊天输入框随时切换。
+              {t("cli.intro")}
             </p>
           </div>
           <div className="cy-cli-hero-actions">
-            {onStartCliChat && enabledWorkers.length > 0 ? (
+            {onStartCliChat && launchWorkers.length > 0 ? (
               <button
                 type="button"
                 className="cy-btn cy-btn-primary cy-btn-sm"
@@ -978,31 +1106,31 @@ export function CliWorkersPanel({
                 onClick={() => openLaunchModal()}
               >
                 <IconPlay size={12} />
-                <span>发起 CLI 对话 / 任务</span>
+                <span>{t("cli.launch")}</span>
               </button>
             ) : null}
             {enabledWorkers.length > 0 ? (
               <button
                 type="button"
                 className="cy-btn cy-btn-sm"
-                disabled={probingAll || loading}
-                onClick={() => void handleProbeAll()}
+                disabled={probingAll || loading || syncingAll || checking.size > 0 || !checkTargets.length}
+                onClick={() => void checkSelection(checkTargets, !q)}
               >
                 <IconActivity size={13} className={cn(probingAll && "cy-spin")} />
-                <span>{probingAll ? "探测中…" : "探测全部"}</span>
+                <span>{probingAll ? t("cli.checking") : q ? t("cli.checkFiltered", { n: checkTargets.length }) : t("cli.checkAll")}</span>
               </button>
             ) : null}
             <button
               type="button"
               className="cy-btn cy-btn-mint cy-btn-sm"
-              disabled={syncingAll || loading}
+              disabled={syncingAll || loading || probingAll || !!connectingKind}
               onClick={() => void handleSyncDetected()}
             >
               {syncingAll ? <IconRefresh size={13} className="cy-spin" /> : <IconPlug size={13} />}
               <span>
                 {availableNotConnectedCount > 0
-                  ? `一键接入 (${availableNotConnectedCount})`
-                  : "同步本地 CLI"}
+                  ? t("cli.connectAll", { n: availableNotConnectedCount })
+                  : t("cli.sync")}
               </span>
             </button>
             <button
@@ -1011,14 +1139,14 @@ export function CliWorkersPanel({
               onClick={openCreateForm}
             >
               <IconPlus size={13} />
-              <span>新增自定义</span>
+              <span>{t("cli.custom")}</span>
             </button>
             <button
               type="button"
               className="cy-btn cy-btn-icon"
               disabled={loading}
-              title="刷新 CLI 状态"
-              aria-label="刷新 CLI 状态"
+              title={t("cli.refresh")}
+              aria-label={t("cli.refresh")}
               onClick={() => void loadAll()}
             >
               <IconRefresh size={13} className={cn(loading && "cy-spin")} />
@@ -1033,14 +1161,14 @@ export function CliWorkersPanel({
               className="cy-input cy-input-with-icon"
               value={localSearch}
               onChange={(e) => setLocalSearch(e.target.value)}
-              placeholder="搜索已接入或可安装的外部 CLI（如 agy / claude / codex / gemini）"
-              aria-label="搜索外部 CLI"
+              placeholder={t("cli.searchHint")}
+              aria-label={t("cli.search")}
             />
             {localSearch ? (
               <button
                 type="button"
                 className="cy-input-clear-btn"
-                aria-label="清空搜索"
+                aria-label={t("cli.clear")}
                 onClick={() => setLocalSearch("")}
               >
                 <IconX size={13} />
@@ -1063,9 +1191,11 @@ export function CliWorkersPanel({
           <div className="cy-cli-section-head">
             <strong className="cy-cli-section-title cy-cli-live-heading">
               <span className="cy-cli-live-dot" aria-hidden="true" />
-              <span>正在运行的 CLI 任务 ({activeTurns.length})</span>
+              <span>{activeTurns.some((turn) => turn.protocol === "desktop")
+                ? t("cli.externalTasks", { n: activeTurns.length })
+                : t("cli.activeTasks", { n: activeTurns.length })}</span>
             </strong>
-            <span className="cy-cli-section-meta">实时同步输出与工具调用进度</span>
+            <span className="cy-cli-section-meta">{t("cli.live")}</span>
           </div>
           <div className="cy-cli-live-list">
             {activeTurns.map((turn) => {
@@ -1092,7 +1222,7 @@ export function CliWorkersPanel({
                           onClick={() => onOpenChat(turn.chat_id!)}
                         >
                           <IconExternalLink size={11} />
-                          <span>查看对话</span>
+                          <span>{t("cli.view")}</span>
                         </button>
                       ) : null}
                       {turn.run_id && onCancelRun ? (
@@ -1100,10 +1230,10 @@ export function CliWorkersPanel({
                           type="button"
                           className="cy-btn cy-btn-sm cy-btn-danger"
                           disabled={cancellingRunId === turn.run_id}
-                          onClick={() => void handleCancelActiveTurn(turn.run_id!)}
+                          onClick={() => void handleCancelActiveTurn(turn.run_id!, turn.protocol)}
                         >
                           <IconStop size={11} />
-                          <span>{cancellingRunId === turn.run_id ? "中止中…" : "中止"}</span>
+                          <span>{cancellingRunId === turn.run_id ? t("cli.cancelling") : t(turn.protocol === "desktop" ? "cli.stopWaiting" : "cli.cancel")}</span>
                         </button>
                       ) : null}
                     </div>
@@ -1112,24 +1242,24 @@ export function CliWorkersPanel({
                   <div className="cy-cli-live-metrics">
                     <span className="cy-cli-metric">
                       <IconClock size={11} />
-                      <span>已运行 {formatElapsed(elapsedSecs)}</span>
+                      <span>{t("cli.elapsed", { duration: formatCliElapsed(t, elapsedSecs) })}</span>
                     </span>
                     <span className={cn("cy-cli-metric", idleWarn && "is-warn")}>
                       <span>
                         {idleSecs < 5
-                          ? "刚刚收到输出"
-                          : `上次输出 ${formatElapsed(idleSecs)} 前`}
+                          ? t("cli.fresh")
+                          : t("cli.lastOutput", { duration: formatCliElapsed(t, idleSecs) })}
                         {turn.idle_timeout_secs > 0
-                          ? `（空闲上限 ${formatElapsed(turn.idle_timeout_secs)}）`
+                          ? t("cli.idleLimit", { limit: formatCliElapsed(t, turn.idle_timeout_secs) })
                           : ""}
                       </span>
                     </span>
                     <span className="cy-cli-metric">
-                      <span>已推进 {turn.step_count} 步</span>
+                      <span>{t("cli.steps", { n: turn.step_count })}</span>
                     </span>
                     {turn.output_chars > 0 ? (
                       <span className="cy-cli-metric">
-                        <span>已输出 {turn.output_chars} 字符</span>
+                        <span>{t("cli.chars", { n: turn.output_chars })}</span>
                       </span>
                     ) : null}
                   </div>
@@ -1148,6 +1278,59 @@ export function CliWorkersPanel({
           </div>
         </section>
       ) : null}
+
+      {desktopApps.length > 0 && (
+        <section className="cy-page-card cy-cli-section">
+          <div className="cy-cli-section-head">
+            <strong className="cy-cli-section-title">{t("cli.desktopApps")}</strong>
+            <button type="button" className="cy-btn cy-btn-sm" disabled={loading || refreshingPeers} onClick={() => void refreshDesktop()}>
+              <IconRefresh size={12} className={cn(refreshingPeers && "cy-spin")} />
+              <span>{t("cli.refreshPeers")}</span>
+            </button>
+          </div>
+          <p className="cy-cli-item-desc">{t("cli.desktopIntro")}</p>
+          {!desktopForm && bindingError && <p className="cy-alert cy-alert-error">{bindingError}</p>}
+          <div className="cy-cli-grid cy-harness-grid">
+            {desktopApps.map((app) => {
+              const directCount = workers.filter(w => isHarnessWorker(w) && w.kind === app.kind).length;
+              const count = desktopPeers(app).length;
+              const free = desktopPeers(app, workers).length;
+              return (
+                <div key={app.kind} className="cy-cli-item-card">
+                  <div className="cy-cli-item-head">
+                    <div className="cy-cli-item-ident">
+                      <span className="cy-cli-item-icon" aria-hidden="true"><IconMonitor size={14} /></span>
+                      <strong className="cy-cli-item-name" title={app.name}>{app.name}</strong>
+                    </div>
+                  </div>
+                  <div className="cy-cli-tags-row">
+                    <span className="cy-tag" data-tone={count ? "done" : "accent"}>
+                      {count ? t("cli.peerCount", { n: count }) : t(app.available ? "cli.appOpen" : app.installed ? "cli.appInstalled" : "cli.notDetected")}
+                    </span>
+                    {count > 0 && !free && <span className="cy-tag">{t("cli.allBound")}</span>}
+                    {directCount > 0 && <span className="cy-tag" data-tone="mint">
+                      {t("cli.directCount", { count: directCount })}
+                    </span>}
+                  </div>
+                  <div className="cy-cli-item-footer cy-harness-actions">
+                    <DirectConnectButton disabled={loading} onConnect={() => openDesktopForm(app, undefined, true)} />
+                    <button
+                      type="button"
+                      className="cy-btn cy-btn-sm"
+                      disabled={loading}
+                      onClick={() => openDesktopForm(app)}
+                    >
+                      <span>MCP · </span>
+                      <span>{t(!free ? "cli.setupPeer" : connectedKinds.has(app.kind) ? "cli.bindAnother" : "cli.bindPeer")}</span>
+                    </button>
+                    <DesktopConfig app={app} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {/* Launch CLI Chat / Task Modal */}
       {launchForm && typeof document !== "undefined"
@@ -1173,10 +1356,10 @@ export function CliWorkersPanel({
                     </span>
                     <div className="cy-cli-modal-titles">
                       <h3 id="cy-cli-launch-title" className="cy-modal-title">
-                        发起外部 CLI 对话 / 任务
+                        {t("cli.newChat")}
                       </h3>
                       <p className="cy-modal-subtitle">
-                        创建独立的 CLI 对话窗口（不影响总控或项目经理），填写指令即可立即执行并实时追踪进度
+                        {t(isHarnessWorker(selectedWorker) ? "cli.directLaunch" : desktopLaunch ? "cli.desktopLaunch" : "cli.startHelp")}
                       </p>
                     </div>
                   </div>
@@ -1185,7 +1368,7 @@ export function CliWorkersPanel({
                     className="cy-btn cy-btn-icon"
                     disabled={launching || pickingLaunchDir}
                     onClick={closeLaunchModal}
-                    aria-label="关闭"
+                    aria-label={t("cli.close")}
                   >
                     <IconX size={14} />
                   </button>
@@ -1195,14 +1378,14 @@ export function CliWorkersPanel({
                   <div className="cy-modal-body cy-cli-modal-body">
                     <div className="cy-cli-form-grid">
                       <div className="cy-field">
-                        <span className="cy-field-label">选择 CLI 代理</span>
+                        <span className="cy-field-label">{t("cli.choose")}</span>
                         <CustomSelect
-                          ariaLabel="选择 CLI 代理"
+                          ariaLabel={t("cli.choose")}
                           value={launchForm.workerId}
-                          options={enabledWorkers.map((w) => ({
+                          options={launchWorkers.map((w) => ({
                             value: w.id,
                             label: w.name,
-                            description: w.model ? `${w.kind} · ${w.model}` : w.kind,
+                            description: isDesktopWorker(w) ? peerLabels.get(w.command) : w.model ? `${w.kind} · ${w.model}` : w.kind,
                           }))}
                           onChange={(val) =>
                             setLaunchForm((prev) =>
@@ -1212,21 +1395,28 @@ export function CliWorkersPanel({
                         />
                       </div>
 
-                      <div className="cy-field">
-                        <span className="cy-field-label">执行权限模式</span>
+                      {desktopLaunch && selectedWorker ? (
+                        <div className="cy-field">
+                          <span className="cy-field-label">{t("cli.peer")}</span>
+                          <span className="cy-cli-cmd-pill" title={peerLabels.get(selectedWorker.command)}>
+                            {peerLabels.get(selectedWorker.command)}
+                          </span>
+                        </div>
+                      ) : <div className="cy-field">
+                        <span className="cy-field-label">{t("cli.execution")}</span>
                         <CustomSelect
-                          ariaLabel="执行权限模式"
+                          ariaLabel={t("cli.execution")}
                           value={launchForm.readOnly ? "plan" : "default"}
                           options={[
                             {
                               value: "default",
-                              label: "正常执行",
-                              description: "允许读写文件与运行命令",
+                              label: t("cli.normal"),
+                              description: t("cli.normalHelp"),
                             },
                             {
                               value: "plan",
-                              label: "只读分析（Plan 模式）",
-                              description: "只检查与规划，不修改文件",
+                              label: t("cli.plan"),
+                              description: t("cli.planHelp"),
                             },
                           ]}
                           onChange={(val) =>
@@ -1235,15 +1425,15 @@ export function CliWorkersPanel({
                             )
                           }
                         />
-                      </div>
+                      </div>}
                     </div>
 
-                    <div className="cy-field">
-                      <span className="cy-field-label">工作目录 / 项目</span>
+                    {desktopLaunch ? <p className="cy-cli-item-desc">{t("cli.desktopLimits")}</p> : <div className="cy-field">
+                      <span className="cy-field-label">{t("cli.directory")}</span>
                       <div className="cy-cli-cmd-input-row">
                         <CustomSelect
                           id="cy-cli-launch-project"
-                          ariaLabel="工作目录 / 项目"
+                          ariaLabel={t("cli.directory")}
                           value={
                             launchForm.projectMode === "project"
                               ? launchForm.projectId
@@ -1254,7 +1444,7 @@ export function CliWorkersPanel({
                           options={[
                             {
                               value: "__none__",
-                              label: "不绑定项目（使用默认目录）",
+                              label: t("cli.noProject"),
                             },
                             ...projects.map((p) => ({
                               value: p.id,
@@ -1265,7 +1455,7 @@ export function CliWorkersPanel({
                               ? [
                                   {
                                     value: "__custom__",
-                                    label: launchForm.customLabel || "自定义文件夹",
+                                    label: launchForm.customLabel || t("cli.customFolder"),
                                     description: launchForm.customRoot,
                                   },
                                 ]
@@ -1296,17 +1486,17 @@ export function CliWorkersPanel({
                           onClick={() => void handlePickLaunchFolder()}
                         >
                           <IconFolderOpen size={13} />
-                          <span>{pickingLaunchDir ? "打开中…" : "选目录…"}</span>
+                          <span>{pickingLaunchDir ? t("cli.opening") : t("cli.chooseFolder")}</span>
                         </button>
                       </div>
-                    </div>
+                    </div>}
 
                     <label className="cy-field">
-                      <span className="cy-field-label">对话 / 任务标题（可选）</span>
+                      <span className="cy-field-label">{t("cli.taskTitle")}</span>
                       <input
                         className="cy-input"
                         value={launchForm.title}
-                        placeholder="留空将自动按 CLI 与任务内容命名"
+                        placeholder={t("cli.taskTitleHint")}
                         onChange={(e) =>
                           setLaunchForm((prev) =>
                             prev ? { ...prev, title: e.target.value } : prev
@@ -1317,14 +1507,22 @@ export function CliWorkersPanel({
 
                     <label className="cy-field">
                       <span className="cy-field-label">
-                        首条任务指令（留空则直接打开空白 CLI 对话窗口）
+                        {t("cli.firstTask")}
                       </span>
                       <textarea
                         ref={launchPromptRef}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" && (event.ctrlKey || event.metaKey) &&
+                              !event.nativeEvent.isComposing && event.keyCode !== 229 && !launching) {
+                            event.preventDefault();
+                            event.currentTarget.form?.requestSubmit();
+                          }
+                        }}
+                        aria-invalid={invalidDesktopPrompt}
                         className="cy-textarea"
                         rows={4}
                         value={launchForm.prompt}
-                        placeholder="例如：检查当前仓库的测试失败原因并修复，最后运行全部测试验证。"
+                        placeholder={t("cli.taskHint")}
                         onChange={(e) =>
                           setLaunchForm((prev) =>
                             prev ? { ...prev, prompt: e.target.value } : prev
@@ -1334,9 +1532,10 @@ export function CliWorkersPanel({
                     </label>
                   </div>
 
+                  {launchError && <p className="cy-alert cy-alert-error" role="alert">{launchError}</p>}
                   <div className="cy-modal-footer cy-cli-modal-footer">
                     <span className="cy-cli-form-toggle-label">
-                      启动后自动进入对话页并实时展示工具步骤与状态
+                      {t(invalidDesktopPrompt ? "cli.desktopPromptLimit" : desktopLaunch ? "cli.stopHelp" : "cli.liveHelp")}
                     </span>
                     <div className="cy-cli-form-actions">
                       <button
@@ -1345,12 +1544,12 @@ export function CliWorkersPanel({
                         disabled={launching || pickingLaunchDir}
                         onClick={closeLaunchModal}
                       >
-                        取消
+                        {t("cli.dismiss")}
                       </button>
                       <button
                         type="submit"
                         className="cy-btn cy-btn-primary cy-btn-sm"
-                        disabled={launching || pickingLaunchDir}
+                        disabled={launching || pickingLaunchDir || !selectedWorker || invalidDesktopPrompt}
                       >
                         {launching ? (
                           <IconRefresh size={13} className="cy-spin" />
@@ -1361,10 +1560,10 @@ export function CliWorkersPanel({
                         )}
                         <span>
                           {launching
-                            ? "创建中…"
+                            ? t("cli.creating")
                             : launchForm.prompt.trim()
-                              ? "立即启动任务"
-                              : "打开 CLI 对话"}
+                              ? t("cli.start")
+                              : t("cli.openChat")}
                         </span>
                       </button>
                     </div>
@@ -1396,20 +1595,20 @@ export function CliWorkersPanel({
                 <div className="cy-modal-header cy-cli-modal-header">
                   <div className="cy-modal-head-brand">
                     <span className="cy-cli-hero-icon" aria-hidden="true">
-                      <IconTerminal size={15} />
+                      {desktopForm ? <IconMonitor size={15} /> : <IconTerminal size={15} />}
                     </span>
                     <div className="cy-cli-modal-titles">
                       <h3 id="cy-cli-modal-title" className="cy-modal-title">
-                        {form.mode === "edit"
-                          ? `编辑 CLI 代理：${form.name}`
+                        {desktopForm ? t(form.id ? "cli.rebindPeer" : directForm ? "cli.directSessions" : peers.length ? "cli.bindPeer" : "cli.setupPeer") : form.mode === "edit"
+                          ? t("cli.edit", { name: form.name })
                           : form.mode === "manual-path"
-                            ? `手动指定路径：${form.name || form.kind}`
-                            : "新增外部 CLI / ACP 代理"}
+                            ? t("cli.manualPath", { name: form.name || form.kind })
+                            : t("cli.add")}
                       </h3>
                       <p className="cy-modal-subtitle">
-                        {form.mode === "manual-path"
-                          ? "点击「浏览」选择本机可执行文件，或直接粘贴完整路径后保存接入"
-                          : "配置可执行文件路径、协议与环境变量，保存后即可在对话和代理派发中使用"}
+                        {desktopForm ? selectedApp?.name || form.name : form.mode === "manual-path"
+                          ? t("cli.manualHelp")
+                          : t("cli.addHelp")}
                       </p>
                     </div>
                   </div>
@@ -1418,7 +1617,7 @@ export function CliWorkersPanel({
                     className="cy-btn cy-btn-icon"
                     disabled={savingForm || pickingFile}
                     onClick={closeForm}
-                    aria-label="关闭"
+                    aria-label={t("cli.close")}
                   >
                     <IconX size={14} />
                   </button>
@@ -1426,10 +1625,94 @@ export function CliWorkersPanel({
 
                 <form onSubmit={(e) => void handleSaveForm(e)} className="cy-cli-modal-form">
                   <div className="cy-modal-body cy-cli-modal-body">
+                    {staleForm && <div className="cy-alert" role="alert">
+                      <span>{t("cli.workerChanged")}</span>
+                      {savedWorker && <button className="cy-btn cy-btn-sm" type="button" disabled={savingForm || loading}
+                        onClick={() => openEditForm(savedWorker)}>{t("cli.loadLatest")}</button>}
+                    </div>}
+                    {desktopForm ? (
+                      <>
+                        <DesktopMode direct={directForm} locked={savingForm} onSwitch={direct => {
+                          setBindingError(null);
+                          setForm(prev => prev && { ...prev, direct, command: "", harnessSession: undefined,
+                            name: prev.namedByUser ? prev.name : desktopWorkerName(selectedApp?.name || prev.kind, undefined, workers) });
+                          if (!direct) void refreshDesktop();
+                        }} />
+                        {directForm ? (
+                          <DesktopSessionPicker key={formOpenNonce} kind={form.kind} currentId={form.id}
+                            workers={workers} selected={form.harnessSession} locked={savingForm}
+                            onSelect={item => {
+                              setBindingError(null);
+                              setForm(prev => prev && { ...prev, harnessSession: item, command: item?.command || "",
+                                name: prev.namedByUser ? prev.name : desktopWorkerName(item?.title || selectedApp?.name || prev.kind, undefined, workers) });
+                            }} />
+                        ) : <>
+                        {selectedApp && (
+                          <div className="cy-desktop-setup">
+                            <DesktopConfig app={selectedApp} />
+                            <ol>
+                              <li>{t(form.kind === "chatgpt-desktop" ? "cli.setupCodex" : "cli.setupJson")}</li>
+                              <li>{t("cli.setupCard")}</li>
+                              <li>{t("cli.setupReply")}</li>
+                            </ol>
+                          </div>
+                        )}
+                        <div className="cy-field">
+                          <span className="cy-field-label">{t("cli.peer")}</span>
+                          <div className="cy-cli-cmd-input-row">
+                            <CustomSelect
+                              ariaLabel={t("cli.peer")}
+                              value={peerSelected ? form.command : ""}
+                              placeholder={t(peers.length ? "cli.pickPeer" : "cli.noFreePeers")}
+                              disabled={savingForm || loading || !peers.length || Boolean(error)}
+                              options={peers.map((w, index) => ({
+                                value: w.command,
+                                label: `${index + 1} · ${w.title || selectedApp?.name || form.name}`,
+                              }))}
+                              onChange={(command) => {
+                                setBindingError(null);
+                                const peer = peers.find((item) => item.command === command);
+                                setForm((f) => f && {
+                                  ...f, command,
+                                  name: f.namedByUser || !selectedApp ? f.name
+                                    : desktopWorkerName(selectedApp.name, peer?.title, workers),
+                                });
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="cy-btn cy-btn-sm cy-cli-browse-btn"
+                              disabled={loading || savingForm || refreshingPeers}
+                              onClick={() => void refreshDesktop()}
+                            >
+                              <IconRefresh size={13} className={cn(refreshingPeers && "cy-spin")} />
+                              {t("cli.refreshPeers")}
+                            </button>
+                          </div>
+                        </div>
+                        </>}
+                        <label className="cy-field">
+                          <span className="cy-field-label">{t("cli.displayName")}</span>
+                          <input
+                            ref={nameInputRef}
+                            className="cy-input"
+                            value={form.name}
+                            onChange={(e) => setForm((f) => f && { ...f, name: e.target.value, namedByUser: true })}
+                          />
+                        </label>
+                        {!directForm && !loading && !peers.length && (
+                          <p className="cy-alert cy-alert-warn">{t(desktopPeers(selectedApp).length ? "cli.allBoundHelp" : "cli.waitForPeer")}</p>
+                        )}
+                        <p className="cy-cli-item-desc">{t(directForm ? "cli.directConsent" : "cli.desktopConsent")}</p>
+                        <p className="cy-cli-item-desc">{t("cli.desktopLimits")} {t("cli.stopHelp")}</p>
+                        {form.id && <p className="cy-alert cy-alert-warn">{t("cli.rebindHelp")}</p>}
+                        {(error || bindingError) && <p className="cy-alert cy-alert-error" role="alert">{error || bindingError}</p>}
+                      </>
+                    ) : <>
                     {form.installHint ? (
                       <div className="cy-cli-modal-hint">
                         <div className="cy-cli-modal-hint-copy">
-                          <span className="cy-cli-modal-hint-label">尚未安装？参考安装命令</span>
+                          <span className="cy-cli-modal-hint-label">{t("cli.installHelp")}</span>
                           <code className="cy-cli-modal-hint-code cy-mono" title={form.installHint}>
                             {form.installHint}
                           </code>
@@ -1440,14 +1723,14 @@ export function CliWorkersPanel({
                           onClick={() => void handleCopyInstallHint(form.installHint!)}
                         >
                           {copiedHint ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                          <span>{copiedHint ? "已复制" : "复制"}</span>
+                          <span>{copiedHint ? t("cli.copied") : t("cli.copy")}</span>
                         </button>
                       </div>
                     ) : null}
 
                     <div className="cy-field">
                       <label htmlFor="cy-cli-command-input" className="cy-field-label">
-                        可执行文件路径 / 命令（留空自动查找）
+                        {t("cli.path")}
                       </label>
                       <div className="cy-cli-cmd-input-row">
                         <input
@@ -1456,7 +1739,7 @@ export function CliWorkersPanel({
                           autoFocus={form.mode === "manual-path"}
                           className="cy-input cy-mono"
                           value={form.command}
-                          placeholder="例如 agy 或 C:\Users\...\agy.exe / F:\ai-clis\bin\claude.cmd"
+                          placeholder={t("cli.pathHint")}
                           onChange={(e) =>
                             setForm((f) => (f ? { ...f, command: e.target.value } : f))
                           }
@@ -1472,19 +1755,19 @@ export function CliWorkersPanel({
                           ) : (
                             <IconFolderOpen size={13} />
                           )}
-                          <span>{pickingFile ? "打开中..." : "浏览…"}</span>
+                          <span>{pickingFile ? t("cli.browsing") : t("cli.browse")}</span>
                         </button>
                       </div>
                     </div>
 
                     <div className="cy-cli-form-grid">
                       <label className="cy-field">
-                        <span className="cy-field-label">显示名称</span>
+                        <span className="cy-field-label">{t("cli.displayName")}</span>
                         <input
                           ref={nameInputRef}
                           className="cy-input"
                           value={form.name}
-                          placeholder="例如 Antigravity CLI / Claude Code"
+                          placeholder={t("cli.nameHint")}
                           onChange={(e) =>
                             setForm((f) => (f ? { ...f, name: e.target.value } : f))
                           }
@@ -1492,9 +1775,9 @@ export function CliWorkersPanel({
                       </label>
 
                       <div className="cy-field">
-                        <span className="cy-field-label">CLI 类型 (Kind)</span>
+                        <span className="cy-field-label">{t("cli.kind")}</span>
                         <CustomSelect
-                          ariaLabel="CLI 类型"
+                          ariaLabel={t("cli.type")}
                           value={form.kind}
                           options={ALL_CLI_KINDS.map((opt) => ({
                             value: opt.value,
@@ -1517,13 +1800,13 @@ export function CliWorkersPanel({
                       </div>
 
                       <div className="cy-field">
-                        <span className="cy-field-label">通信协议</span>
+                        <span className="cy-field-label">{t("cli.protocol")}</span>
                         <CustomSelect
-                          ariaLabel="通信协议"
+                          ariaLabel={t("cli.protocol")}
                           value={form.protocol}
                           options={[
-                            { value: "auto", label: "Auto（自动匹配流式 / ACP）" },
-                            { value: "cli", label: "CLI 原生流式 JSON / 无头模式" },
+                            { value: "auto", label: t("cli.protocolAuto") },
+                            { value: "cli", label: t("cli.protocolCli") },
                             { value: "acp", label: "ACP JSON-RPC 2.0 Stdio" },
                           ]}
                           onChange={(val) =>
@@ -1535,11 +1818,11 @@ export function CliWorkersPanel({
                       </div>
 
                       <label className="cy-field">
-                        <span className="cy-field-label">默认模型覆盖（可选）</span>
+                        <span className="cy-field-label">{t("cli.defaultModel")}</span>
                         <input
                           className="cy-input cy-mono"
                           value={form.model}
-                          placeholder="留空则使用该 CLI 自身默认模型"
+                          placeholder={t("cli.modelHint")}
                           onChange={(e) =>
                             setForm((f) => (f ? { ...f, model: e.target.value } : f))
                           }
@@ -1548,33 +1831,39 @@ export function CliWorkersPanel({
                     </div>
 
                     <label className="cy-field">
-                      <span className="cy-field-label">附加启动参数（空格分隔，可选）</span>
+                      <span className="cy-field-label">{t("cli.extraArgs")}</span>
                       <input
                         className="cy-input cy-mono"
                         value={form.argsText}
-                        placeholder="例如 --max-turns 20"
+                        placeholder={t("cli.argsHint")}
                         onChange={(e) =>
                           setForm((f) => (f ? { ...f, argsText: e.target.value } : f))
                         }
                       />
                     </label>
 
-                    <label className="cy-field">
-                      <span className="cy-field-label">
-                        自定义环境变量（每行 KEY=VALUE，可选；支持 SUBWAKE_CLI_IDLE_TIMEOUT_SECS / SUBWAKE_CLI_MAX_TIMEOUT_SECS 调整超时秒数）
-                      </span>
-                      <textarea
-                        className="cy-textarea cy-mono"
-                        rows={3}
-                        value={form.envText}
-                        placeholder={
-                          "SUBWAKE_CLI_IDLE_TIMEOUT_SECS=900\nSUBWAKE_CLI_MAX_TIMEOUT_SECS=3600\nHTTP_PROXY=http://127.0.0.1:17809"
-                        }
-                        onChange={(e) =>
-                          setForm((f) => (f ? { ...f, envText: e.target.value } : f))
-                        }
-                      />
-                    </label>
+                    <div className="cy-field">
+                      <div className="cy-cli-env-heading">
+                        <label className="cy-field-label" htmlFor="cy-worker-env">{t("cli.env")}</label>
+                        {hasSavedEnv && (
+                          <button type="button" className="cy-cli-link-btn" aria-expanded={showEnvironment}
+                            onClick={() => setShowEnvironment((open) => !open)}>
+                            {t(showEnvironment ? "cli.hideEnv" : "cli.showEnv")}
+                          </button>
+                        )}
+                      </div>
+                      {!hasSavedEnv || showEnvironment ? (
+                        <textarea
+                          id="cy-worker-env" ref={envField} className="cy-textarea cy-mono" rows={3}
+                          spellCheck={false} autoComplete="off" value={form.envText}
+                          aria-invalid={Boolean(envError)} aria-describedby={envError ? "cy-worker-env-error" : undefined}
+                          placeholder={"SUBWAKE_CLI_IDLE_TIMEOUT_SECS=900\nSUBWAKE_CLI_MAX_TIMEOUT_SECS=3600"}
+                          onChange={(e) => setForm((f) => f && { ...f, envText: e.target.value })}
+                        />
+                      ) : <span className="cy-card-subtitle">{t(environmentUnchanged ? "cli.envHidden" : "cli.envEdited")}</span>}
+                      {envError && <p className="cy-alert cy-alert-error" id="cy-worker-env-error" role="alert">{envError}</p>}
+                    </div>
+                    </>}
                   </div>
 
                   <div className="cy-modal-footer cy-cli-modal-footer">
@@ -1588,7 +1877,7 @@ export function CliWorkersPanel({
                       >
                         <span className="cy-switch-thumb" />
                       </button>
-                      <span className="cy-cli-form-toggle-label">启用该 CLI 代理</span>
+                      <span className="cy-cli-form-toggle-label">{t("cli.enableWorker")}</span>
                     </div>
                     <div className="cy-cli-form-actions">
                       <button
@@ -1597,15 +1886,15 @@ export function CliWorkersPanel({
                         disabled={savingForm || pickingFile}
                         onClick={closeForm}
                       >
-                        取消
+                        {t("cli.dismiss")}
                       </button>
                       <button
                         type="submit"
                         className="cy-btn cy-btn-mint cy-btn-sm"
-                        disabled={savingForm || pickingFile}
+                        disabled={savingForm || pickingFile || staleForm || (desktopForm && (loading || !peerSelected || !!error || !form.name.trim()))}
                       >
                         <IconSave size={13} />
-                        <span>{savingForm ? "保存中..." : "保存配置"}</span>
+                        <span>{savingForm ? t("cli.saving") : desktopForm ? t(form.id ? "cli.rebindPeer" : "cli.bindPeer") : t("cli.save")}</span>
                       </button>
                     </div>
                   </div>
@@ -1620,40 +1909,48 @@ export function CliWorkersPanel({
       <section className="cy-page-card cy-cli-section">
         <div className="cy-cli-section-head">
           <strong className="cy-cli-section-title">
-            已接入的 CLI 代理 ({filteredWorkers.length})
+            {t("cli.connected", { n: filteredWorkers.length })}
           </strong>
           <span className="cy-cli-section-meta">
             {probingAll
-              ? "正在检测本地 CLI 健康状态…"
-              : `已就绪 ${readyCount} / 已启用 ${enabledWorkers.length}`}
+              ? t("cli.checkingLocal")
+              : t("cli.readyEnabled", {
+                  ready: checkTargets.filter(worker => readyIds.has(worker.id)).length,
+                  enabled: checkTargets.length,
+                })}
           </span>
         </div>
         {filteredWorkers.length === 0 ? (
           <div className="cy-page-empty-box cy-cli-empty">
             <p>
-              尚未接入任何外部 CLI。点击上方「一键接入」即可自动扫描并接入本机已安装的编码 CLI。
+              {t(q ? "cli.noMatchingConnections" : "cli.empty")}
             </p>
           </div>
         ) : (
           <div className="cy-cli-grid">
             {filteredWorkers.map((w) => {
-              const probe = probeResults[w.id];
+              const desktop = isDesktopWorker(w);
+              const missingPeer = desktop && !peerLabels.has(w.command);
+              const targetLabel = desktop ? peerLabels.get(w.command) || t("cli.peerMissing") : w.command;
+              const probe = missingPeer ? undefined : probeResults[w.id];
               const workerActiveTurns = activeTurnsByWorker.get(w.id) || [];
               const liveTurn = workerActiveTurns[0] || null;
               const lastSess = latestSessionByWorker.get(w.id);
-              const isProbingThis = probingId === w.id || (probingAll && w.enabled && !probe);
+              const isProbingThis = checking.has(w.id);
 
               const statusBadge = liveTurn
-                ? { label: `运行中 (${workerActiveTurns.length})`, tone: "mint", pulse: true }
+                ? { label: t("cli.activeCount", { n: workerActiveTurns.length }), tone: "mint", pulse: true }
                 : !w.enabled
-                  ? { label: "已停用", tone: "warn", pulse: false }
+                  ? { label: t("cli.disabled"), tone: "warn", pulse: false }
+                  : missingPeer
+                    ? { label: t("cli.offline"), tone: "warn", pulse: false }
                   : isProbingThis
-                    ? { label: "探测中…", tone: "accent", pulse: false }
+                    ? { label: t("cli.checking"), tone: "accent", pulse: false }
                     : probe?.ok === true
-                      ? { label: "已就绪", tone: "done", pulse: false }
+                      ? { label: t("cli.ready"), tone: "done", pulse: false }
                       : probe?.ok === false
-                        ? { label: "异常", tone: "error", pulse: false }
-                        : { label: "已启用", tone: "accent", pulse: false };
+                        ? { label: t("cli.error"), tone: "error", pulse: false }
+                        : { label: t("cli.notChecked"), tone: "accent", pulse: false };
 
               return (
                 <div
@@ -1667,7 +1964,7 @@ export function CliWorkersPanel({
                   <div className="cy-cli-item-head">
                     <div className="cy-cli-item-ident">
                       <span className="cy-cli-item-icon" aria-hidden="true">
-                        <IconTerminal size={13} />
+                        {desktop ? <IconMonitor size={13} /> : <IconTerminal size={13} />}
                       </span>
                       <strong className="cy-cli-item-name" title={w.name}>
                         {w.name}
@@ -1684,8 +1981,9 @@ export function CliWorkersPanel({
                     </span>
                   </div>
 
-                  <div className="cy-cli-cmd-pill cy-mono" title={w.command}>
-                    {w.command}
+                  <div className={cn("cy-cli-cmd-pill", !desktop && "cy-mono")} title={targetLabel}>
+                    {isHarnessWorker(w) ? t("cli.directBound", { id: w.command.split(":")[2].slice(-6) })
+                      : desktop && !missingPeer ? t("cli.peerLabel", { name: targetLabel }) : targetLabel}
                   </div>
 
                   <div className="cy-cli-tags-row">
@@ -1699,15 +1997,15 @@ export function CliWorkersPanel({
                         {probe.version.length > 26 ? `${probe.version.slice(0, 25)}…` : probe.version}
                       </span>
                     ) : null}
-                    {w.read_only_supported ? <span className="cy-tag">支持只读</span> : null}
+                    {w.read_only_supported ? <span className="cy-tag">{t("cli.supportsReadOnly")}</span> : null}
                   </div>
 
                   {liveTurn ? (
                     <div className="cy-cli-probe-banner is-running">
                       <span className="cy-cli-live-dot" aria-hidden="true" />
                       <span className="cy-cli-probe-running-copy">
-                        {liveTurn.activity} · 已运行{" "}
-                        {formatElapsed(Math.floor((nowMs - liveTurn.started_at) / 1000))}
+                        {liveTurn.activity} · {t("cli.runningTime")}{" "}
+                        {formatCliElapsed(t, Math.floor((nowMs - liveTurn.started_at) / 1000))}
                       </span>
                     </div>
                   ) : probe ? (
@@ -1718,16 +2016,16 @@ export function CliWorkersPanel({
                       )}
                     >
                       {probe.ok
-                        ? `✓ ${probe.version || "已就绪"} (${probe.effective_protocol.toUpperCase()})`
-                        : `✕ ${probe.error || "不可用"}`}
+                        ? `✓ ${probe.version || t("cli.ready")} (${probe.effective_protocol.toUpperCase()})`
+                        : `✕ ${probe.error || t("cli.unavailable")}`}
                     </div>
                   ) : null}
 
                   {!liveTurn && lastSess ? (
                     <div className="cy-cli-last-sess-row">
                       <span className="cy-cli-last-sess-label">
-                        最近会话：{lastSess.chat_title || lastSess.task_id.slice(0, 12)} ·{" "}
-                        {describeSessionState(lastSess).label}
+                        {t("cli.lastChat")} · {lastSess.chat_title || lastSess.task_id.slice(0, 12)} ·{" "}
+                        {describeSessionState(t, lastSess).label}
                       </span>
                       {lastSess.chat_id && onOpenChat ? (
                         <button
@@ -1735,23 +2033,45 @@ export function CliWorkersPanel({
                           className="cy-cli-link-btn"
                           onClick={() => onOpenChat(lastSess.chat_id!)}
                         >
-                          打开
+                          {t("cli.open")}
+                        </button>
+                      ) : null}
+                      {desktop && !lastSess.active ? (
+                        <button
+                          type="button"
+                          className="cy-cli-link-btn"
+                          disabled={resettingSessionId === lastSess.task_id}
+                          title={t("cli.releaseHelp")}
+                          onClick={() => void handleResetSession(lastSess)}
+                        >
+                          {t("cli.releasePeer")}
                         </button>
                       ) : null}
                     </div>
                   ) : null}
 
                   <div className="cy-cli-item-footer cy-cli-item-footer-split">
-                    {w.enabled && onStartCliChat ? (
+                    {desktop && (
+                      <button type="button" className="cy-btn cy-btn-sm" disabled={!w.enabled}
+                        title={t("cli.previewHelp")}
+                        onClick={() => setPreviewId(w.id)}>
+                        <IconChat size={12} />
+                        {t("cli.previewMessages")}
+                      </button>
+                    )}
+                    {w.enabled && onStartCliChat && (!desktop || launchWorkers.includes(w)) ? (
                       <div className="cy-cli-footer-group">
                         <button
                           type="button"
                           className="cy-btn cy-btn-mint cy-btn-sm"
                           disabled={launching}
-                          onClick={() => void handleQuickChat(w)}
+                          onClick={() => {
+                            if (!desktop && projects.length > 1) openLaunchModal(w);
+                            else void handleQuickChat(w);
+                          }}
                         >
                           <IconChat size={11} />
-                          <span>直接对话</span>
+                          <span>{t("cli.chat")}</span>
                         </button>
                         <button
                           type="button"
@@ -1760,7 +2080,7 @@ export function CliWorkersPanel({
                           onClick={() => openLaunchModal(w)}
                         >
                           <IconPlay size={11} />
-                          <span>发起任务</span>
+                          <span>{t("cli.newTask")}</span>
                         </button>
                       </div>
                     ) : null}
@@ -1768,38 +2088,39 @@ export function CliWorkersPanel({
                       <button
                         type="button"
                         className="cy-btn cy-btn-sm"
-                        disabled={isProbingThis}
-                        onClick={() => void handleProbe(w)}
+                        disabled={isProbingThis || probingAll}
+                        onClick={() => void checkWorker(w, true)}
                       >
                         {isProbingThis ? (
                           <IconRefresh size={11} className="cy-spin" />
                         ) : (
                           <IconCheck size={11} />
                         )}
-                        <span>探测</span>
+                        <span>{t("cli.check")}</span>
                       </button>
                       <button
                         type="button"
                         className="cy-btn cy-btn-sm"
+                        disabled={desktop && Boolean(liveTurn)}
                         onClick={() => openEditForm(w)}
                       >
                         <IconEdit size={11} />
-                        <span>配置</span>
+                        <span>{t(desktop ? "cli.rebind" : "cli.configure")}</span>
                       </button>
                       <button
                         type="button"
                         className="cy-btn cy-btn-sm"
                         onClick={() => void handleToggleEnabled(w)}
                       >
-                        <span>{w.enabled ? "停用" : "启用"}</span>
+                        <span>{w.enabled ? t("cli.disable") : t("cli.enable")}</span>
                       </button>
                       <button
                         type="button"
                         className="cy-btn cy-btn-icon cy-cli-delete-btn"
-                        disabled={deletingId === w.id}
-                        title="删除"
-                        aria-label="删除"
-                        onClick={() => void handleDelete(w)}
+                        disabled={deletingId === w.id || Boolean(liveTurn)}
+                        title={t(desktop ? "cli.unbind" : "cli.remove")}
+                        aria-label={t(desktop ? "cli.unbind" : "cli.remove")}
+                        onClick={() => setDeletingId(w.id)}
                       >
                         <IconTrash size={12} />
                       </button>
@@ -1813,25 +2134,26 @@ export function CliWorkersPanel({
       </section>
 
       {/* Recent CLI Sessions & Tasks */}
-      {recentSessions.length > 0 ? (
+      {matchingSessions.length > 0 ? (
         <section className="cy-page-card cy-cli-section">
           <div className="cy-cli-section-head">
             <strong className="cy-cli-section-title">
-              最近 CLI 对话与任务 ({recentSessions.length})
+              {t("cli.recent", { n: matchingSessions.length })}
             </strong>
-            {recentSessions.length > 6 ? (
+            {matchingSessions.length > 6 ? (
               <button
                 type="button"
                 className="cy-btn cy-btn-sm"
                 onClick={() => setShowAllSessions((v) => !v)}
               >
-                {showAllSessions ? "收起" : `展开全部 (${recentSessions.length})`}
+                {showAllSessions ? t("cli.collapse") : t("cli.expand", { n: matchingSessions.length })}
               </button>
             ) : null}
           </div>
           <div className="cy-cli-sessions-list">
             {visibleSessions.map((sess) => {
-              const badge = describeSessionState(sess);
+              const badge = describeSessionState(t, sess);
+              const desktop = isDesktopWorker(workers.find((w) => w.id === sess.worker_id));
               return (
                 <div key={sess.task_id} className="cy-cli-session-row">
                   <div className="cy-cli-session-main">
@@ -1852,7 +2174,7 @@ export function CliWorkersPanel({
                         </span>
                       ) : null}
                       <span className="cy-cli-session-time">
-                        {formatTimeAgo(sess.updated_at)}
+                        {formatTimeAgo(t, sess.updated_at)}
                       </span>
                     </div>
                     {sess.run_error ? (
@@ -1872,7 +2194,7 @@ export function CliWorkersPanel({
                         onClick={() => onOpenChat(sess.chat_id!)}
                       >
                         <IconExternalLink size={11} />
-                        <span>打开对话</span>
+                        <span>{t("cli.openConversation")}</span>
                       </button>
                     ) : null}
                     {!sess.active ? (
@@ -1880,14 +2202,14 @@ export function CliWorkersPanel({
                         type="button"
                         className="cy-btn cy-btn-sm"
                         disabled={resettingSessionId === sess.task_id}
-                        title="清除外部 CLI 会话绑定，下次消息将重新开启干净会话"
+                        title={t(desktop ? "cli.releaseHelp" : "cli.resetHint")}
                         onClick={() => void handleResetSession(sess)}
                       >
                         <IconRefresh
                           size={11}
                           className={cn(resettingSessionId === sess.task_id && "cy-spin")}
                         />
-                        <span>重置会话</span>
+                        <span>{t(desktop ? "cli.releasePeer" : "cli.reset")}</span>
                       </button>
                     ) : null}
                   </div>
@@ -1902,10 +2224,10 @@ export function CliWorkersPanel({
       <section className="cy-page-card cy-cli-section">
         <div className="cy-cli-section-head">
           <strong className="cy-cli-section-title">
-            主流编码 CLI 市场目录 ({filteredDetected.length})
+            {t("cli.catalog", { n: filteredDetected.length })}
           </strong>
           <span className="cy-cli-section-meta">
-            本地已安装 {filteredDetected.filter((d) => d.available).length} 款
+            {t("cli.localCount", { n: filteredDetected.filter((d) => d.available).length })}
           </span>
         </div>
         <div className="cy-cli-grid">
@@ -1923,7 +2245,7 @@ export function CliWorkersPanel({
                     ) : null}
                   </div>
                   <span className="cy-tag cy-cli-status-tag" data-tone={item.available ? "done" : "warn"}>
-                    {item.available ? "已安装" : "未安装"}
+                    {item.available ? t("cli.installed") : t("cli.notInstalled")}
                   </span>
                 </div>
 
@@ -1935,8 +2257,8 @@ export function CliWorkersPanel({
                   <span className="cy-tag cy-mono">cli=&quot;{item.kind}&quot;</span>
                   {item.supports_stream_json ? <span className="cy-tag">Stream-JSON</span> : null}
                   {item.supports_acp ? <span className="cy-tag">ACP</span> : null}
-                  {item.supports_resume ? <span className="cy-tag">续传</span> : null}
-                  {item.supports_read_only ? <span className="cy-tag">只读</span> : null}
+                  {item.supports_resume ? <span className="cy-tag">{t("cli.resume")}</span> : null}
+                  {item.supports_read_only ? <span className="cy-tag">{t("cli.readOnly")}</span> : null}
                 </div>
 
                 <div
@@ -1950,7 +2272,7 @@ export function CliWorkersPanel({
                   {isConnected ? (
                     <span className="cy-tag" data-tone="mint">
                       <IconCheck size={10} />
-                      <span>已接入</span>
+                      <span>{t("cli.linked")}</span>
                     </span>
                   ) : item.available ? (
                     <button
@@ -1964,7 +2286,7 @@ export function CliWorkersPanel({
                       ) : (
                         <IconPlug size={11} />
                       )}
-                      <span>立即接入</span>
+                      <span>{t("cli.connect")}</span>
                     </button>
                   ) : (
                     <button
@@ -1973,7 +2295,7 @@ export function CliWorkersPanel({
                       onClick={() => openManualPathForm(item)}
                     >
                       <IconFolderOpen size={11} />
-                      <span>手动指定路径</span>
+                      <span>{t("cli.setPath")}</span>
                     </button>
                   )}
                 </div>

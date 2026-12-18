@@ -15,8 +15,10 @@ import type {
   V1Wire,
 } from "../types/protocol";
 import { ModelCredentialFields } from "./ModelCredentialFields";
-import type { ModelCredentialDraft } from "../lib/modelCredentialDraft";
+import { modelOriginChanged, type ModelCredentialDraft } from "../lib/modelCredentialDraft";
 import { useI18n } from "../i18n";
+import { apiProviderName, modelLabel } from "../lib/modelSelection";
+import { useModelFilter } from "./ModelFilter";
 import { ModelProbeStatus } from "./ModelProbeStatus";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
 import { hasV1Feature, v1Api } from "../lib/v1Client";
@@ -341,6 +343,9 @@ export function ModelsModal({
     [services]
   );
 
+  const modelFilter = useModelFilter(models, servicesById);
+  const serviceNameSize = new TextEncoder().encode(serviceDraft.name.trim()).byteLength;
+
   const linkedCountByService = useMemo(() => {
     const counts = new Map<string, number>();
     for (const m of models) {
@@ -428,6 +433,7 @@ export function ModelsModal({
   useEffect(() => {
     if (!open) {
       loadSeqRef.current += 1;
+      modelFilter.reset();
       setBusy(false);
       return;
     }
@@ -660,7 +666,7 @@ export function ModelsModal({
   }, []);
 
   const handleProbeAllModels = useCallback(async () => {
-    const ids = models.map((m) => m.id);
+    const ids = modelFilter.visible.map((m) => m.id);
     if (ids.length === 0 || batchProbeRunning) return;
 
     batchProbeAbortRef.current?.abort();
@@ -739,7 +745,7 @@ export function ModelsModal({
         void notifyParentRefresh();
       }
     }
-  }, [models, batchProbeRunning, fetchCatalog, notifyParentRefresh, onToast, t]);
+  }, [modelFilter.visible, batchProbeRunning, fetchCatalog, notifyParentRefresh, onToast, t]);
 
   const handleSubmitModelForm = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
@@ -756,6 +762,9 @@ export function ModelsModal({
       };
 
       const parsedCtx = Number(draft.context_tokens);
+      const original = models.find((m) => m.id === editingId)?.spec;
+      const sameModel = original && original.model === modelCode && original.wire === draft.wire &&
+        original.url === effectiveUrl;
       const input: V1ModelInput = {
         ...(editingId && draft.context_mode ? {
           context_selection: draft.context_mode === "custom"
@@ -763,6 +772,8 @@ export function ModelsModal({
             : { mode: draft.context_mode },
         } : {}),
         spec: {
+          // A rename or context edit must keep advanced provider fields not shown in this form.
+          ...(sameModel ? original : {}),
           name: draft.name.trim() || modelCode,
           model: modelCode,
           url: effectiveUrl,
@@ -773,7 +784,7 @@ export function ModelsModal({
           input_price: parsePrice(draft.input_price),
           output_price: parsePrice(draft.output_price),
           api_key_env: linkedSvc ? null : draft.api_key_env.trim() || null,
-          stream: true,
+          stream: sameModel ? original.stream : true,
         },
         api_key: linkedSvc ? null : draft.api_key.trim() || null,
         clear_secret: linkedSvc ? false : draft.clear_secret,
@@ -807,7 +818,7 @@ export function ModelsModal({
         setBusy(false);
       }
     },
-    [draft, editingId, servicesById, fetchCatalog, notifyParentRefresh, onToast, closeForm, t]
+    [draft, editingId, models, servicesById, fetchCatalog, notifyParentRefresh, onToast, closeForm, t]
   );
 
   const handleDeleteModel = useCallback(
@@ -875,7 +886,7 @@ export function ModelsModal({
       event.preventDefault();
       const name = serviceDraft.name.trim();
       const url = serviceDraft.url.trim();
-      if (!name || !url) return;
+      if (!name || !url || new TextEncoder().encode(name).byteLength > 128) return;
 
       const payload: V1ServiceInput = {
         name,
@@ -1175,10 +1186,16 @@ export function ModelsModal({
         file: legacyPreview.file,
         kind: "models",
         preview: false,
+        expected_digest: legacyPreview.response.preview_digest,
       });
       setLegacyPreview((prev) =>
-        prev ? { ...prev, committed: true, response } : null
+        prev ? { ...prev, committed: !response.preview, response } : null
       );
+      if (response.preview) {
+        setError(t("v1.configImportChanged"));
+        onToast(t("v1.configImportChanged"), "info");
+        return;
+      }
       await fetchCatalog();
       await onV1UpdatedRef.current?.();
       await refreshConnectionsRef.current();
@@ -1201,12 +1218,12 @@ export function ModelsModal({
   const selectedWindow = draft.context_mode === "custom" ? Number(draft.context_tokens)
     : draft.context_mode === "maximum" ? policy?.max_tokens : policy?.default_tokens;
   const linkedService = draft.service_id ? servicesById.get(draft.service_id) : undefined;
-  const endpointChangedWithEnv =
-    isEditing &&
-    !linkedService &&
-    Boolean(draft.api_key_env.trim()) &&
-    draft.api_key_env.trim() === editingOriginalEnv &&
-    draft.url.trim() !== editingOriginalUrl;
+  const changedOrigin = isEditing && !editingSubscription && !linkedService &&
+    modelOriginChanged(editingOriginalUrl, draft.url);
+  const endpointChangedWithEnv = changedOrigin && Boolean(draft.api_key_env.trim()) &&
+    draft.api_key_env.trim() === editingOriginalEnv;
+  const storedKeyNeedsUpdate = changedOrigin && editingHasEncryptedKey &&
+    !draft.api_key_env.trim() && !draft.api_key.trim() && !draft.clear_secret;
 
   const modelForm = (
     <form
@@ -1217,6 +1234,17 @@ export function ModelsModal({
         isFocusedMode && "is-focused-form"
       )}
       onSubmit={(event) => void handleSubmitModelForm(event)}
+      onInvalid={(event) => {
+        const field = event.target;
+        if (!(field instanceof HTMLInputElement) || !field.closest(".cy-models-advanced") ||
+            field !== event.currentTarget.querySelector(":invalid")) return;
+        setAdvancedOpen(true);
+        window.requestAnimationFrame(() => {
+          if (!field.isConnected) return;
+          field.focus();
+          field.scrollIntoView({ block: "nearest" });
+        });
+      }}
     >
       {!editingSubscription && <>
       {/* Service link (if shared services exist) OR provider preset */}
@@ -1404,10 +1432,19 @@ export function ModelsModal({
             }))}
           />
 
+          {storedKeyNeedsUpdate && (
+            <div className="cy-alert" role="alert">
+              {bi(
+                "服务地址已更换。请为新地址填写凭据，或勾选清除已保存的 API Key。",
+                "The provider address changed. Enter credentials for the new address or clear the stored key."
+              )}
+            </div>
+          )}
           {endpointChangedWithEnv && (
             <label className="cy-checkbox-row cy-rebind-checkbox">
               <input
                 type="checkbox"
+                required
                 checked={draft.rebind_credential}
                 disabled={busy}
                 onChange={(event) =>
@@ -1550,7 +1587,7 @@ export function ModelsModal({
             ) : (
               <IconZap size={12} />
             )}
-            <span>{t("v1.probeModelBtn")}</span>
+            <span>{bi("测试已保存的配置", "Test saved settings")}</span>
           </button>
         )}
 
@@ -1563,7 +1600,7 @@ export function ModelsModal({
           >
             {t("app.cancel")}
           </button>
-          <button type="submit" className="cy-btn cy-btn-primary" disabled={busy}>
+          <button type="submit" className="cy-btn cy-btn-primary" disabled={busy || storedKeyNeedsUpdate}>
             {busy && <IconRefresh size={13} className="cy-spin" />}
             <span>
               {isEditing
@@ -1592,14 +1629,16 @@ export function ModelsModal({
             type="text"
             className="cy-input"
             required
-            maxLength={120}
+            maxLength={128}
             placeholder="OpenAI / OpenRouter / Local vLLM"
             value={serviceDraft.name}
+            aria-invalid={serviceNameSize > 128}
             disabled={busy}
             onChange={(event) =>
               setServiceDraft((prev) => ({ ...prev, name: event.target.value }))
             }
           />
+          {serviceNameSize > 128 && <small role="alert" className="cy-work-error">{t("v1.servicesNameSize", { n: serviceNameSize })}</small>}
         </label>
 
         <label className="cy-field">
@@ -1611,11 +1650,13 @@ export function ModelsModal({
             maxLength={2048}
             placeholder="https://api.openai.com/v1"
             value={serviceDraft.url}
+            readOnly={Boolean(editingServiceId)}
             disabled={busy}
             onChange={(event) =>
               setServiceDraft((prev) => ({ ...prev, url: event.target.value }))
             }
           />
+          {editingServiceId && <small className="cy-service-help">{t("v1.servicesFixedUrl")}</small>}
         </label>
       </div>
 
@@ -1641,7 +1682,7 @@ export function ModelsModal({
           <button
             type="submit"
             className="cy-btn cy-btn-primary cy-btn-sm"
-            disabled={busy}
+            disabled={busy || serviceNameSize > 128}
           >
             {busy && <IconRefresh size={12} className="cy-spin" />}
             <span>{busy ? t("app.saving") : t("app.save")}</span>
@@ -2022,9 +2063,12 @@ export function ModelsModal({
                                       {svc.api_key_env}
                                     </span>
                                   )}
-                                  <span className="cy-pill cy-tabular">
+                                  {linkedCount ? <button type="button" className="cy-pill cy-tabular cy-linked-models"
+                                    title={t("v1.servicesLinkedView")} onClick={() => modelFilter.showLinked(svc)}>
                                     {t("v1.servicesLinkedModels", { count: linkedCount })}
-                                  </span>
+                                  </button> : <span className="cy-pill cy-tabular">
+                                    {t("v1.servicesLinkedModels", { count: linkedCount })}
+                                  </span>}
                                 </div>
                                 <div className="cy-custom-model-endpoint cy-mono" title={svc.url}>
                                   {svc.url}
@@ -2086,7 +2130,7 @@ export function ModelsModal({
                                       disabled={busy || isSvcEditing}
                                       aria-label={`${t("app.delete")} ${svc.name}`}
                                       title={t("app.delete")}
-                                      onClick={() => setRemovingServiceId(svc.id)}
+                                      onClick={() => linkedCount ? modelFilter.showLinked(svc, undefined, true) : setRemovingServiceId(svc.id)}
                                     >
                                       <IconTrash size={13} />
                                     </button>
@@ -2152,7 +2196,8 @@ export function ModelsModal({
                                     {filteredDiscovered.map((dm) => {
                                       const regKey = `${svc.id}::${dm.id}`;
                                       const isRegistering = registeringUpstreamKey === regKey;
-                                      const isRegistered = dm.registered_model_ids.length > 0;
+                                      const registered = modelFilter.registered(svc.id, dm.id, discoverWire);
+                                      const isRegistered = Boolean(registered);
                                       return (
                                         <div key={dm.id} className="cy-discover-row">
                                           <div className="cy-discover-row-id">
@@ -2174,17 +2219,18 @@ export function ModelsModal({
                                           <button
                                             type="button"
                                             className="cy-btn cy-btn-sm"
-                                            disabled={isRegistering}
+                                            disabled={Boolean(registeringUpstreamKey) || busy}
                                             onClick={() =>
-                                              void handleRegisterDiscoveredModel(svc, dm.id, dm.efforts)
+                                              registered ? modelFilter.showLinked(svc, registered)
+                                                : void handleRegisterDiscoveredModel(svc, dm.id, dm.efforts)
                                             }
                                           >
                                             {isRegistering ? (
                                               <IconRefresh size={11} className="cy-spin" />
-                                            ) : (
+                                            ) : registered ? <IconCheck size={11} /> : (
                                               <IconPlus size={11} />
                                             )}
-                                            <span>{t("v1.servicesRegisterModel")}</span>
+                                            <span>{t(registered ? "v1.servicesShowModel" : "v1.servicesRegisterModel")}</span>
                                           </button>
                                         </div>
                                       );
@@ -2244,7 +2290,7 @@ export function ModelsModal({
                       : []),
                     ...models.map((entry) => ({
                       value: entry.id,
-                      label: `${entry.spec.name} (${entry.spec.model})`,
+                      label: modelLabel(entry, true, servicesById.get(entry.service_id || "")?.name),
                     })),
                   ]}
                   onChange={(val) =>
@@ -2323,11 +2369,11 @@ export function ModelsModal({
                           <button
                             type="button"
                             className="cy-btn cy-btn-sm"
-                            disabled={busy || probingModelIds.size > 0}
+                            disabled={busy || probingModelIds.size > 0 || modelFilter.visible.length === 0}
                             onClick={() => void handleProbeAllModels()}
                           >
                             <IconZap size={12} />
-                            <span>{t("v1.probeAllModelsBtn")}</span>
+                            <span>{modelFilter.filtered ? t("chat.probeMatches", { n: modelFilter.visible.length }) : t("v1.probeAllModelsBtn")}</span>
                           </button>
                         )
                       )}
@@ -2442,7 +2488,8 @@ export function ModelsModal({
                   </div>
                 ) : (
                   <div className="cy-custom-model-list">
-                    {models.map((model) => {
+                    {modelFilter.filter}
+                    {modelFilter.visible.map((model) => {
                       const protocolLabel =
                         model.spec.wire === "chat_completions"
                           ? "Chat Completions"
@@ -2453,6 +2500,8 @@ export function ModelsModal({
                       const linkedSvc = model.service_id
                         ? servicesById.get(model.service_id)
                         : undefined;
+                      const providerName = model.spec.auth !== "chatgpt" &&
+                        apiProviderName(model.spec.url, linkedSvc?.name || model.providerName);
                       const isRemoving = removingId === model.id;
                       const isCardEditing = editingId === model.id;
                       const isProbing = probingModelIds.has(model.id);
@@ -2487,10 +2536,10 @@ export function ModelsModal({
                                     <span>{t("models.sourceChatgpt")}</span>
                                   </span>
                                 )}
-                                {linkedSvc && (
+                                {providerName && (
                                   <span className="cy-pill" data-tone="active">
                                     <IconPlug size={10} />
-                                    <span>{linkedSvc.name}</span>
+                                    <span>{providerName}</span>
                                   </span>
                                 )}
                                 {!linkedSvc && model.encrypted_key && (

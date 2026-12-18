@@ -29,7 +29,16 @@ const enMod = await loadTsModule("src/i18n/en-US.ts");
 const v1Adapters = await loadTsModule("src/lib/v1Adapters.ts");
 const v1Delegation = await loadTsModule("src/lib/v1Delegation.ts");
 const prismSettingsMod = await loadTsModule("src/lib/prismSettings.ts");
-const { editModelCredential } = await loadTsModule("src/lib/modelCredentialDraft.ts");
+const { editModelCredential, modelOriginChanged } = await loadTsModule("src/lib/modelCredentialDraft.ts");
+
+it("asks about credential reuse only when the model endpoint changes origin", () => {
+  const url = "https://provider.example/v1";
+  assert.equal(modelOriginChanged(url, "https://PROVIDER.example:443/other"), false);
+  assert.equal(modelOriginChanged(url, "https://"), false);
+  assert.equal(modelOriginChanged(url, "https://provider.example:444/v1"), true);
+  assert.equal(modelOriginChanged(url, "https://another.example/v1"), true);
+  assert.equal(modelOriginChanged(url, "http://provider.example/v1"), true);
+});
 
 it("replaces a preset credential source with the one entered in a model or service form", () => {
   const preset = { api_key: "", api_key_env: "PROVIDER_KEY", clear_secret: false };
@@ -54,6 +63,32 @@ it("prefers the live chat owner and leaves an awaiting supervisor out of steer r
   assert.equal(v1Adapters.selectV1ChatRun([wakeQueued, queued]), queued);
   assert.equal(v1Adapters.selectV1ChatRun([queued, live, waiting]), live);
   assert.equal(v1Adapters.canSteerV1Run(live), true);
+});
+
+it("shows only one schedule card for retries of the same activated plan", () => {
+  const output = {
+    status: "created", responsibility_id: "work", chat_id: "work-chat",
+    draft: { request_id: "chat-plan-" + "0".repeat(64), plan: { title: "Check fixture" } },
+  };
+  const messages = [1, 2].map(seq => ({
+    seq, created_at: seq,
+    item: { type: "tool", name: "propose_responsibility", call_id: "call-" + seq, output },
+  }));
+  const chat = v1Adapters.buildV1ConversationMessages({
+    chatId: "top", messages, inputs: [], filesById: new Map(), supervisor: true,
+  });
+  assert.equal(chat.length, 1);
+  assert.equal(chat[0].text, "Check fixture");
+});
+
+it("reads paged task reports with stable ids, multiline titles and a verified routing footer", () => {
+  const row = { seq: 72, created_at: 20, pending: true,
+    detail: "下属回报 · 第一行\n第二行 · 需要处理\n请检查\n任务 old · 对话 x · 执行 r0\n任务 t1 · 对话 c · 执行 r · 消息 52 · 待处理审批 a" };
+  assert.deepEqual(v1Delegation.mapTaskReports([row, { ...row, detail: "unrelated" }], "t1"), [{
+    id: "72", taskId: "t1", kind: "blocked", text: "请检查\n任务 old · 对话 x · 执行 r0",
+    approvalId: "a", childChatId: "c", childMessageSeq: 52, pending: true, createdAt: 20,
+  }]);
+  assert.deepEqual(v1Delegation.mapTaskReports([row], "old"), []);
 });
 
 it("groups manager and worker tasks by assignment, retaining independent direct workers", () => {
@@ -320,6 +355,8 @@ function makeSession(overrides = {}) {
     pinned: overrides.pinned ?? 0,
     updated: overrides.updated ?? overrides.created ?? 1000,
     scope: overrides.scope ?? "project",
+    chat_kind: overrides.chat_kind,
+    project_id: overrides.project_id ?? null,
     message_sequence: overrides.message_sequence ?? 0,
     last_read_sequence: overrides.last_read_sequence ?? 0,
     pending_count: overrides.pending_count ?? 0,
@@ -508,6 +545,21 @@ describe("groupSessions", () => {
     assert.equal(groups.loose.length, 0);
     const allProjectIds = groups.projects.flatMap((g) => g.sessions.map((s) => s.id));
     assert.deepEqual(allProjectIds, ["regular-1"]);
+  });
+
+  it("keeps every standalone workspace chat accessible without a synthetic empty project", () => {
+    const sessions = [
+      makeSession({ id: "pin", chat_kind: "standalone", cwd: "", pinned: 1 }),
+      makeSession({ id: "one", chat_kind: "standalone", cwd: "", updated: 500 }),
+      makeSession({ id: "two", chat_kind: "standalone", cwd: "", updated: 400 }),
+      makeSession({ id: "prior", cwd: "", updated: 100 }),
+      makeSession({ id: "legacy", chat_kind: "standalone", cwd: "F:\\subwake", updated: 200 }),
+    ];
+    const groups = groupSessions(sessions, registeredProjects, [], "");
+    assert.deepEqual(groups.pinned.map(({ id }) => id), ["pin"]);
+    assert.deepEqual(groups.loose.map(({ id }) => id), ["one", "two", "legacy", "prior"]);
+    assert.equal(groups.projects.length, registeredProjects.length);
+    assert(groups.projects.every(g => g.registered && g.sessions.length === 0));
   });
 
   it("deduplicates pinned sessions out of projects and loose workspaces", () => {
@@ -1970,11 +2022,11 @@ it("formats live model retry status with attempt/max progress in zh-CN and en-US
   };
   assert.equal(
     formatMod.computeReplyActivity(stateWithMax, session, Date.now(), tZh),
-    "模型连接中断，正在重试（第 2/7 次）"
+    "正在重试模型请求（第 2/7 次）"
   );
   assert.equal(
     formatMod.computeReplyActivity(stateWithMax, session, Date.now(), tEn),
-    "Model connection dropped, retrying (2/7)"
+    "Retrying model request (2/7)"
   );
   const stateWithoutMax = {
     runtime: "running",
@@ -1984,6 +2036,15 @@ it("formats live model retry status with attempt/max progress in zh-CN and en-US
   };
   assert.equal(
     formatMod.computeReplyActivity(stateWithoutMax, session, Date.now(), tZh),
-    "模型连接中断，正在重试（第 3 次）"
+    "正在重试模型请求（第 3 次）"
   );
+  for (const [extra, expected] of [
+    [{ context_stage: "restoring" }, "正在恢复会话上下文"],
+    [{ context_stage: "compacting" }, "正在压缩上下文（第 2 次）"],
+    [{ retry_error: "model request timed out waiting for HTTP response headers" }, "等待模型响应头超时，正在重试（第 2/7 次）"],
+    [{ retry_error: "stream ended before completion" }, "流式响应中断，正在重试（第 2/7 次）"],
+  ]) {
+    const activity = { ...stateWithMax.activity, ...extra };
+    assert.equal(formatMod.computeReplyActivity({ ...stateWithMax, activity }, session, Date.now(), tZh), expected);
+  }
 });

@@ -1,4 +1,5 @@
 /* Sandboxed SVG DOM sanitization, coordinate math, XML mutations, and interactive canvas engine. */
+import type { ChatDelivery } from "../../lib/chatDelivery";
 
 export const SVG_NAMESPACE = "http://www.w3.org/2000/svg";
 const PARSER_ERROR_NAMESPACE = "http://www.mozilla.org/newlayout/xml/parsererror.xml";
@@ -24,6 +25,7 @@ export interface SvgNote {
   viewBox: [number, number, number, number];
   revision: string;
   sent: boolean;
+  delivery?: ChatDelivery;
 }
 
 export interface SvgFieldSpec {

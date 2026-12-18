@@ -95,7 +95,9 @@ impl Store {
     }
 
     pub(crate) async fn project_root(&self, project: &str) -> Result<PathBuf> {
-        let (root, trusted): (String, bool) = sqlx::query_as("SELECT root,workspace_trusted FROM projects WHERE id=? AND removed=0")
+        let (root, trusted): (String, bool) = sqlx::query_as(
+            "SELECT root,workspace_trusted FROM projects p WHERE id=? AND NOT EXISTS
+             (SELECT 1 FROM preferences WHERE key='project_removed:'||p.id)")
             .bind(project)
             .fetch_optional(&self.pool)
             .await?

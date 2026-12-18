@@ -666,21 +666,38 @@ pub(crate) async fn read_in(db: &mut SqliteConnection) -> Result<ExecPolicySetti
     }
 }
 
+impl ExecPolicySettings {
+    // A card is a shortcut to a *global* allow rule. Keep the suggestions much
+    // narrower than the manual editor and never shadow an existing ask/deny.
+    pub(super) fn approval_suggestion(&self, command: &str) -> Option<Vec<String>> {
+        let prefix = derive_remember_prefix(command)?;
+        let common = match prefix.as_slice() {
+            [exe] => matches!(exe.as_str(), "echo" | "pwd" | "get-location"),
+            [exe, sub] => exe == "git" && sub == "status",
+            _ => false,
+        };
+        let tokens = tokenize_command(command)?;
+        if !common
+            || self.rules.len() >= MAX_RULES
+            || self.rules.iter().any(|rule| prefix_matches(rule, &tokens))
+        {
+            return None;
+        }
+        Some(prefix)
+    }
+}
+
 pub(crate) async fn remember_prefix_in(db: &mut SqliteConnection, command: &str) -> Result<bool> {
     let Some(prefix) = derive_remember_prefix(command) else {
         return Ok(false);
     };
     let mut current = read_in(db).await?;
-    let exists = current.rules.iter().any(|rule| {
-        rule.decision == RuleDecision::Allow
-            && rule.prefix.len() == prefix.len()
-            && rule
-                .prefix
-                .iter()
-                .zip(&prefix)
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    });
-    if exists || current.rules.len() >= MAX_RULES {
+    if current.rules.len() >= MAX_RULES
+        || current
+            .rules
+            .iter()
+            .any(|rule| prefix_matches(rule, &prefix))
+    {
         return Ok(false);
     }
     current.rules.push(CommandRule {
@@ -712,10 +729,19 @@ impl Store {
         read_in(&mut conn).await
     }
 
-    pub async fn save_execpolicy(&self, settings: ExecPolicySettings) -> Result<ExecPolicySettings> {
+    pub async fn save_execpolicy(
+        &self,
+        settings: ExecPolicySettings,
+        expected_revision: Option<&str>,
+    ) -> Result<ExecPolicySettings> {
         settings.validate()?;
         let mut tx = self.write().await?;
         let previous = read_in(&mut tx).await?;
+        if let Some(expected) = expected_revision
+            && expected != crate::types::digest(&serde_json::to_vec(&previous)?)
+        {
+            return Err(Fault::conflict("command rules changed, reload before saving"));
+        }
         let changed = previous.auto_allow_readonly != settings.auto_allow_readonly
             || previous.rules.len() != settings.rules.len()
             || previous.rules.iter().zip(&settings.rules).any(|(old, new)| {
@@ -831,6 +857,30 @@ mod tests {
             policy.evaluate("git status", Decision::Deny),
             Decision::Deny
         );
+    }
+
+    #[test]
+    fn limits_card_suggestions_to_simple_commands_without_existing_rules() {
+        let mut settings = ExecPolicySettings::default();
+        assert_eq!(
+            settings.approval_suggestion("git status --short"),
+            Some(vec!["git".to_owned(), "status".to_owned()])
+        );
+        for cmd in [
+            "npm run build",
+            "git add .",
+            "git status && echo ok",
+            "python tools.py",
+            "unknown_tool",
+        ] {
+            assert!(settings.approval_suggestion(cmd).is_none());
+        }
+        settings.rules.push(CommandRule {
+            prefix: vec!["git".into()],
+            decision: RuleDecision::Ask,
+            note: None,
+        });
+        assert!(settings.approval_suggestion("git status --short").is_none());
     }
 
     #[test]

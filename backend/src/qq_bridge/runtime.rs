@@ -84,6 +84,14 @@ struct RuntimeState {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NapcatTarget {
+    qq_account: String,
+    napcat_dir: String,
+    updated_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ControlRequest {
     pub action: String,
     pub password: Option<String>,
@@ -96,6 +104,20 @@ pub struct ControlRequest {
     pub overwrite: bool,
     #[serde(default)]
     pub fresh: bool,
+    expected_napcat_target: Option<NapcatTarget>,
+}
+
+impl ControlRequest {
+    fn check_napcat_target(&self, cfg: &QqBridgeConfig) -> Result<()> {
+        if self.expected_napcat_target.as_ref().is_some_and(|target| {
+            target.qq_account != cfg.qq_account
+                || target.napcat_dir != cfg.napcat_dir
+                || target.updated_at != cfg.updated_at
+        }) {
+            return Err(Fault::conflict("NapCat 配置已更改，请刷新并核对目标后重试"));
+        }
+        Ok(())
+    }
 }
 
 enum IncomingRoute {
@@ -186,7 +208,7 @@ impl QqBridge {
         let cfg = load_config(store).await?;
         let chat_bindings = list_chat_binding_views(store, None).await?;
         let bindable_chats = list_bindable_chats(store).await?;
-        let ready = (!cfg.allowed_users.is_empty() || !chat_bindings.is_empty())
+        let ready = (!cfg.allowed_users.is_empty() || chat_bindings.iter().any(|binding| !binding.archived))
             && !cfg.event_secret.is_empty();
         let incoming = recent_incoming(store, 20).await?;
         let outgoing = recent_outgoing(store, 20).await?;
@@ -217,6 +239,7 @@ impl QqBridge {
         Ok(json!({
             "id": super::ID,
             "transport": if self.inner.client.native.selected() { "native_sdk" } else { "onebot_legacy" },
+            "checks_napcat_target": true,
             "config": cfg.view(),
             "chat_bindings": chat_bindings,
             "bindable_chats": bindable_chats,
@@ -302,9 +325,10 @@ impl QqBridge {
         &self,
         service: Arc<Service>,
         qq_user: &str,
+        expected_chat_id: Option<&str>,
     ) -> Result<Value> {
         let _login_apply = self.inner.login_apply_lock.lock().await;
-        let removed = delete_chat_binding(&service.store, qq_user).await?;
+        let removed = delete_chat_binding(&service.store, qq_user, expected_chat_id).await?;
         self.inner.wake.notify_waiters();
         let mut status = self.status(&service.store).await?;
         if let Some(obj) = status.as_object_mut() {
@@ -547,11 +571,12 @@ impl QqBridge {
             }
             "start_napcat" => {
                 let _login_apply = self.inner.login_apply_lock.lock().await;
+                let cfg = load_config(&service.store).await?;
+                req.check_napcat_target(&cfg)?;
                 if self.wants_native(&service.store).await {
                     self.start_native_login(service.clone(), NativeLogin::Resume).await?;
                     return self.status(&service.store).await;
                 }
-                let cfg = load_config(&service.store).await?;
                 let launch = self.launch_napcat_if_needed(&service.store, &cfg).await?;
                 let mut status = self.status(&service.store).await?;
                 if let Some(obj) = status.as_object_mut() {
@@ -641,7 +666,10 @@ impl QqBridge {
                 Ok(status)
             }
             "generate_napcat_config" => {
-                let cfg = load_config(&service.store).await?;
+                let _login_apply = self.inner.login_apply_lock.lock().await;
+                let mut cfg = load_config(&service.store).await?;
+                req.check_napcat_target(&cfg)?;
+                self.resolve_event_port(&mut cfg).await;
                 let overwrite = req.overwrite;
                 let written = tokio::task::spawn_blocking(move || {
                     write_napcat_onebot_config(&cfg, overwrite)
@@ -778,6 +806,16 @@ impl QqBridge {
         self.shutdown().await;
     }
 
+    // Resolve only in a local copy. The user's stored preference stays automatic.
+    async fn resolve_event_port(&self, cfg: &mut QqBridgeConfig) {
+        if cfg.listen_port == 0 {
+            let state = self.inner.state.lock().await;
+            if state.running && state.server_task.as_ref().is_some_and(|task| !task.is_finished()) {
+                cfg.listen_port = state.bound_port.unwrap_or_default();
+            }
+        }
+    }
+
     pub(crate) async fn start_listener(&self, service: Arc<Service>) -> Result<()> {
         let cfg = load_config(&service.store).await?;
         if !has_any_recipients(&service.store, &cfg).await? {
@@ -792,6 +830,17 @@ impl QqBridge {
         }
 
         ensure_top_watermark(&service.store).await?;
+        if !self.inner.client.native.selected() {
+            // The webhook reads current settings for every event. Editing a
+            // whitelist or binding should not break the existing callback URL.
+            let state = self.inner.state.lock().await;
+            if state.running
+                && state.bound_port.is_some_and(|port| cfg.listen_port == 0 || port == cfg.listen_port)
+                && state.server_task.as_ref().is_some_and(|task| !task.is_finished())
+            {
+                return Ok(());
+            }
+        }
         self.stop_listener(&service.store).await?;
 
         if self.inner.client.native.selected() {
@@ -802,15 +851,33 @@ impl QqBridge {
             return Ok(());
         }
 
-        let listener = TcpListener::bind(("127.0.0.1", cfg.listen_port))
-            .await
-            .map_err(|e| {
-                Fault::conflict(format!(
-                    "无法监听本地事件端口 127.0.0.1:{} ({e})，请检查是否已有其他桥接进程占用该端口",
-                    cfg.listen_port
-                ))
-            })?;
+        // Prefer the previously assigned local port on restart so a generated
+        // OneBot callback keeps working. An occupied port still falls back to 0.
+        let preferred = if cfg.listen_port == 0 {
+            state_get(&service.store, "auto_event_port")
+                .await?
+                .and_then(|value| value.parse::<u16>().ok())
+                .filter(|port| *port >= 1024)
+        } else {
+            None
+        };
+        let bind = match preferred {
+            Some(port) => match TcpListener::bind(("127.0.0.1", port)).await {
+                Ok(listener) => Ok(listener),
+                Err(_) => TcpListener::bind(("127.0.0.1", 0)).await,
+            },
+            None => TcpListener::bind(("127.0.0.1", cfg.listen_port)).await,
+        };
+        let listener = bind.map_err(|e| {
+            Fault::conflict(format!(
+                "无法监听本地事件端口 127.0.0.1:{} ({e})，请检查是否已有其他桥接进程占用该端口",
+                cfg.listen_port
+            ))
+        })?;
         let bound_port = listener.local_addr().map_err(Fault::internal)?.port();
+        if cfg.listen_port == 0 && preferred != Some(bound_port) {
+            state_set(&service.store, "auto_event_port", &bound_port.to_string()).await?;
+        }
         let cancel = CancellationToken::new();
         let server_cancel = cancel.clone();
 
@@ -1152,7 +1219,8 @@ impl QqBridge {
 
         // Pre-write onebot11_<qq>.json non-destructively if bot QQ is already known.
         if !cfg.qq_account.trim().is_empty() {
-            let cfg_clone = cfg.clone();
+            let mut cfg_clone = cfg.clone();
+            self.resolve_event_port(&mut cfg_clone).await;
             let _ =
                 tokio::task::spawn_blocking(move || write_napcat_onebot_config(&cfg_clone, false))
                     .await;
@@ -1297,14 +1365,6 @@ impl QqBridge {
             {
                 cfg = updated;
             }
-            // Write onebot11_<uin>.json AND live-push to running NapCat so OneBot starts immediately!
-            let is_managed = runtime_dir == managed_runtime_dir(store);
-            let cfg_clone = cfg.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                write_napcat_onebot_config(&cfg_clone, is_managed)
-            })
-            .await;
-            let _ = self.inner.webui.push_ob11_config(webui, cred, &cfg).await;
         }
 
         // Update cached online probe immediately.
@@ -1324,6 +1384,18 @@ impl QqBridge {
                 let _ = set_enabled(store, true).await;
             }
             let _ = self.start_listener(service.clone()).await;
+        }
+
+        // Dynamic callbacks cannot be published until the listener has bound.
+        if !uin.is_empty() {
+            self.resolve_event_port(&mut cfg).await;
+            let is_managed = runtime_dir == managed_runtime_dir(store);
+            let cfg_clone = cfg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                write_napcat_onebot_config(&cfg_clone, is_managed)
+            })
+            .await;
+            let _ = self.inner.webui.push_ob11_config(webui, cred, &cfg).await;
         }
 
         {
@@ -1549,6 +1621,11 @@ impl QqBridge {
         user_id: Option<&str>,
         text: &str,
     ) -> Result<Value> {
+        if let Some(id) = run_id
+            && store.local_delivery_only(id).await?
+        {
+            return Err(Fault::conflict("该次跟进仅在本机交付"));
+        }
         let cfg = load_config(store).await?;
         if !cfg.enabled {
             return Err(Fault::conflict("QQ 桥接尚未启用"));
@@ -1600,6 +1677,11 @@ impl QqBridge {
         raw_path: &str,
         caption: Option<&str>,
     ) -> Result<Value> {
+        if let Some(id) = run_id
+            && store.local_delivery_only(id).await?
+        {
+            return Err(Fault::conflict("该次跟进仅在本机交付"));
+        }
         let cfg = load_config(store).await?;
         if !cfg.enabled {
             return Err(Fault::conflict("QQ 桥接尚未启用"));
@@ -1696,7 +1778,7 @@ impl QqBridge {
                         .fetch_optional(&store.pool)
                         .await?;
                 if let Some((state, silent, wakeup_cause)) = run_meta {
-                    if silent != 0 {
+                    if silent != 0 || store.local_delivery_only(rid).await? {
                         last_seq = msg.seq;
                         continue;
                     }
@@ -1770,7 +1852,10 @@ impl QqBridge {
         }
         for binding in bindings {
             let messages: Vec<Message> = sqlx::query_as(
-                "SELECT * FROM messages WHERE chat_id = ? AND seq > ? ORDER BY seq ASC LIMIT 50",
+                "SELECT m.* FROM messages m WHERE m.chat_id = ? AND m.seq > ?
+                   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=m.run_id
+                                   AND r.request_key LIKE 'wechat:%')
+                 ORDER BY m.seq ASC LIMIT 50",
             )
             .bind(&binding.chat_id)
             .bind(binding.watermark_seq)
@@ -1789,7 +1874,7 @@ impl QqBridge {
                     .fetch_optional(&store.pool)
                     .await?;
                     if let Some((state, silent, wakeup_cause)) = run_meta {
-                        if silent != 0 {
+                        if silent != 0 || store.local_delivery_only(rid).await? {
                             last_seq = msg.seq;
                             continue;
                         }
@@ -1926,6 +2011,11 @@ impl QqBridge {
                 continue;
             }
             let run_id = entry.get("run_id").and_then(Value::as_str);
+            if let Some(id) = run_id
+                && store.local_delivery_only(id).await?
+            {
+                continue;
+            }
             let detail = entry.get("detail").unwrap_or(&Value::Null);
             let kind = detail
                 .get("kind")
@@ -2095,6 +2185,11 @@ impl QqBridge {
         let notices = store.notices(true, 20).await?;
         for notice in notices {
             if notice.kind != "notice" {
+                continue;
+            }
+            if let Some(id) = &notice.run_id
+                && store.local_delivery_only(id).await?
+            {
                 continue;
             }
             let state_key = format!("notified_notice:{}:{}", notice.id, notice.updated_at);
@@ -2673,6 +2768,7 @@ async fn process_incoming_message(
     let input = Input {
         text: prompt_text,
         files: attached_file_ids,
+        injected_prefix: None,
     };
     match super::inbox::submit(store, dedup_key, qq_user, target_chat_id, account, input).await {
         // Retain receipts for storage failures. Invalid or unserviceable submissions get a

@@ -16,6 +16,7 @@ import type {
 import { useI18n } from "../../i18n";
 import { apiRequest, desktopBridge, hasDesktopBridge, makeRequestId } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
+import { deliverChatInput, planChatDelivery } from "../../lib/chatDelivery";
 import { cn } from "../../lib/format";
 import {
   IconAlert,
@@ -62,7 +63,7 @@ export interface SvgEditorModalProps {
   document: SvgDocumentRef | null;
   onClose: () => void;
   onToast: (msg: string, tone?: "info" | "done" | "error") => void;
-  onSendAnnotation?: (text: string) => Promise<void>;
+  onAnnotationSent?: (chatId: string) => void;
 }
 
 interface HistoryFrame {
@@ -165,10 +166,17 @@ function loadStoredNotes(storageKey: string): SvgNote[] {
 
 function normalizeHexColor(value: string): string | null {
   const trimmed = value.trim();
-  if (/^#[0-9a-f]{6}$/i.test(trimmed)) return trimmed.toLowerCase();
-  const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])$/i.exec(trimmed);
+  if (/^#[0-9a-f]{6}(?:[0-9a-f]{2})?$/i.test(trimmed)) return trimmed.slice(0, 7).toLowerCase();
+  const short = /^#([0-9a-f])([0-9a-f])([0-9a-f])[0-9a-f]?$/i.exec(trimmed);
   if (short) {
     return `#${short[1]}${short[1]}${short[2]}${short[2]}${short[3]}${short[3]}`.toLowerCase();
+  }
+  // CSSOM serializes the inline style set by the editor as rgb()/rgba(),
+  // even when the user chose a hex color. Native color inputs need #rrggbb.
+  const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*[\d.]+)?\s*\)$/i.exec(trimmed);
+  if (rgb) {
+    const bytes = rgb.slice(1).map(Number);
+    if (bytes.every(v => v <= 255)) return "#" + bytes.map(v => v.toString(16).padStart(2, "0")).join("");
   }
   return null;
 }
@@ -329,6 +337,7 @@ function PropertyField({
             }
           }}
           onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) return;
             if (event.key === "Enter") {
               event.preventDefault();
               event.currentTarget.blur();
@@ -359,7 +368,7 @@ export function SvgEditorModal({
   document,
   onClose,
   onToast,
-  onSendAnnotation,
+  onAnnotationSent,
 }: SvgEditorModalProps) {
   if (!document) return null;
   return (
@@ -368,7 +377,7 @@ export function SvgEditorModal({
       document={document}
       onClose={onClose}
       onToast={onToast}
-      onSendAnnotation={onSendAnnotation}
+      onAnnotationSent={onAnnotationSent}
     />
   );
 }
@@ -377,14 +386,14 @@ interface SvgEditorStudioProps {
   document: SvgDocumentRef;
   onClose: () => void;
   onToast: (msg: string, tone?: "info" | "done" | "error") => void;
-  onSendAnnotation?: (text: string) => Promise<void>;
+  onAnnotationSent?: (chatId: string) => void;
 }
 
 function SvgEditorStudio({
   document: docRef,
   onClose,
   onToast,
-  onSendAnnotation,
+  onAnnotationSent,
 }: SvgEditorStudioProps) {
   const { t } = useI18n();
 
@@ -420,6 +429,7 @@ function SvgEditorStudio({
   const [regionDraft, setRegionDraft] = useState<RegionDraft | null>(null);
   const [noteText, setNoteText] = useState("");
   const [sendingNoteId, setSendingNoteId] = useState<string | null>(null);
+  const sendingRef = useRef(false);
 
   const selected = source.selected;
   const dirty = isSourceDirty(source);
@@ -510,9 +520,11 @@ function SvgEditorStudio({
     [notesStorageKey, t]
   );
 
-  // 800ms live-follow polling against disk (with AbortController cleanup)
+  // Follow live workspace files only. A successful read of a frozen
+  // attachment is final and must not keep polling its blob on disk.
   useEffect(() => {
     let active = true;
+    let frozen = false;
     let timerId: number | undefined;
     let controller: AbortController | null = null;
 
@@ -578,6 +590,7 @@ function SvgEditorStudio({
             text: next.text,
           };
           parseSvgSource(docData.text);
+          frozen = Boolean(next.read_only && "file_id" in docRef && !docRef.workspace_path);
           observedRef.current = docData.revision;
           setSource((previous) => {
             if (previous.disk?.revision === docData.revision) {
@@ -600,7 +613,7 @@ function SvgEditorStudio({
           setFileError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (active) {
+        if (active && !frozen) {
           timerId = window.setTimeout(poll, 800);
         }
       }
@@ -802,8 +815,27 @@ function SvgEditorStudio({
     [readOnly, dirty, docRef, onClose, onToast, source.disk, source.external, source.text, t]
   );
 
+  const saveCopy = async () => {
+    if (!source.disk || !parsed || savingRef.current) return;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      const result = await desktopBridge.saveSvgCopy(source.disk.name, source.text);
+      if (result.error) {
+        onToast(t(result.error === "exists" ? "svg.copyExists" : "svg.copyExtension"), "error");
+      } else if (result.path) {
+        onToast(t("svg.copySaved", { path: result.path }), "done");
+      }
+    } catch (error) {
+      onToast(error instanceof Error ? error.message : String(error), "error");
+    } finally {
+      savingRef.current = false;
+      if (mountedRef.current) setSaving(false);
+    }
+  };
+
   const handleClose = useCallback(() => {
-    if (savingRef.current) return;
+    if (savingRef.current || sendingRef.current) return;
     if (dirty) {
       setRetryClose(true);
     } else {
@@ -863,29 +895,39 @@ function SvgEditorStudio({
         dirty ||
         source.external ||
         fileError ||
-        sendingNoteId !== null ||
+        sendingRef.current ||
         note.sent ||
         !source.disk
       ) {
         return;
       }
+      sendingRef.current = true;
       setSendingNoteId(note.id);
       setNotice("");
       try {
-        const payload = formatAnnotationMessage(
-          source.disk.path,
-          source.disk.name,
-          source.disk.revision,
-          note
-        );
-        if (onSendAnnotation) {
-          await onSendAnnotation(payload.text);
-        } else if (resolvedFileIdRef.current && docRef.session_id) {
-          await v1Api.submitRun(docRef.session_id, {
-            request_id: note.id,
-            input: { text: payload.text, files: [] },
-          });
+        const fileId = resolvedFileIdRef.current;
+        if (fileId) {
+          const file = await v1Api.getFileMeta(fileId);
+          const chatId = file.chat_id;
+          if (!chatId || (docRef.session_id && docRef.session_id !== chatId)) {
+            throw new Error(t("svg.ownerMismatch"));
+          }
+          const requestId = "svg-" + note.id;
+          const delivery = note.delivery ?? await planChatDelivery(chatId, requestId);
+          if (delivery.chatId !== chatId || delivery.requestId !== requestId) {
+            throw new Error(t("svg.ownerMismatch"));
+          }
+          if (!note.delivery) {
+            updateNotes((current) => current.map((entry) => entry.id === note.id ? { ...entry, delivery } : entry));
+          }
+          // A workspace registration can predate an edit. Refer to the live
+          // relative path in that case, and attach immutable snapshots by ID.
+          const workspace = !file.run_id && file.workspace_path;
+          const payload = formatAnnotationMessage(workspace || file.name, file.name, source.disk.revision, note);
+          await deliverChatInput(delivery, { text: payload.text, files: workspace ? [] : [fileId] });
+          onAnnotationSent?.(chatId);
         } else {
+          const payload = formatAnnotationMessage(source.disk.path, source.disk.name, source.disk.revision, note);
           await apiRequest("/api/coordinator/message", {
             session_id: docRef.session_id,
             id: note.id,
@@ -905,6 +947,7 @@ function SvgEditorStudio({
           onToast(msg, "error");
         }
       } finally {
+        sendingRef.current = false;
         if (mountedRef.current) {
           setSendingNoteId(null);
         }
@@ -914,9 +957,8 @@ function SvgEditorStudio({
       dirty,
       docRef.session_id,
       fileError,
-      onSendAnnotation,
+      onAnnotationSent,
       onToast,
-      sendingNoteId,
       source.disk,
       source.external,
       t,
@@ -964,9 +1006,18 @@ function SvgEditorStudio({
     setZoom(null);
   }, []);
 
+  // Text and swatch fields commit on blur. Save the resulting source in the
+  // next render, including when that field is the only unsaved change.
+  const [saveAfterBlur, setSaveAfterBlur] = useState(false);
+  useLayoutEffect(() => {
+    if (!saveAfterBlur) return;
+    setSaveAfterBlur(false);
+    void handleSave();
+  }, [saveAfterBlur, handleSave]);
+
   const handleShortcut = useCallback(
     (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const targetEl = event.target as HTMLElement | null;
       const typing =
         /^(INPUT|TEXTAREA|SELECT)$/.test(targetEl?.tagName || "") ||
@@ -976,7 +1027,13 @@ function SvgEditorStudio({
 
       if (mod && lowerKey === "s") {
         event.preventDefault();
-        void handleSave();
+        if (event.repeat) return;
+        if (targetEl?.closest(".cy-svg-field")) {
+          targetEl.blur();
+          setSaveAfterBlur(true);
+        } else {
+          void handleSave();
+        }
       } else if (!typing && mod && lowerKey === "z") {
         event.preventDefault();
         handleStepHistory(event.shiftKey ? "redo" : "undo");
@@ -1254,6 +1311,12 @@ function SvgEditorStudio({
           </div>
 
           <div className="cy-svg-header-actions">
+            {parsed && hasDesktopBridge() && window.subwake?.saveSvgCopy && (
+              <button type="button" className="cy-btn cy-btn-sm cy-svg-copy" disabled={saving}
+                onClick={() => void saveCopy()}>
+                {t("svg.saveCopy")}
+              </button>
+            )}
             <button
               type="button"
               className="cy-btn cy-btn-primary cy-btn-sm"
@@ -1265,6 +1328,7 @@ function SvgEditorStudio({
             <button
               type="button"
               className="cy-icon-btn cy-svg-close-btn"
+              disabled={sendingNoteId !== null}
               title={t("svg.closeEditor")}
               aria-label={t("svg.closeEditor")}
               onClick={handleClose}
@@ -1291,8 +1355,12 @@ function SvgEditorStudio({
                   onClick={() => {
                     coalesceRef.current = null;
                     setSource((current) =>
-                      current.external ? createInitialSource(current.external) : current
+                      current.external ? {
+                        ...createInitialSource(current.external),
+                        undo: pushHistory(current.undo, snapshotFrame(current)),
+                      } : current
                     );
+                    setNotice(t("svg.diskLoaded"));
                     setRetryClose(false);
                   }}
                 >
@@ -1509,6 +1577,7 @@ function SvgEditorStudio({
                     aria-label={t("svg.inspectorAnnotateTitle")}
                     onChange={(event) => setNoteText(event.target.value)}
                     onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                       if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
                         event.preventDefault();
                         handleSaveNote();

@@ -649,7 +649,7 @@ export function AgentsMonitorModal({
                 : []),
               ...visibleModels.map((item) => {
                 const id = modelIdentifier(item);
-                return { value: id, label: item.displayName || id };
+                return { value: id, label: resolveModelDisplayName(visibleModels, id) };
               }),
             ]}
             onChange={(val) => handleModelChange(agent, val)}

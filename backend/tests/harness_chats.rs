@@ -32,7 +32,7 @@ async fn quick_chat_and_explicit_transcript_import_work_without_a_codex_installa
     assert_eq!(array(&b.get("/chats").await?["chats"]).len(), 1);
     assert!(array(&b.get("/chats?mode=quick").await?["chats"]).is_empty());
     let caps = b.get("/capabilities").await?;
-    assert_eq!(caps["schema_version"], 20);
+    assert_eq!(caps["schema_version"], 25);
     assert!(array(&caps["features"]).contains(&json!("harness_chat_import")));
     let quick = b
         .post("/chats", json!({"mode":"quick","title":"Quick draft"}))
@@ -54,6 +54,13 @@ async fn quick_chat_and_explicit_transcript_import_work_without_a_codex_installa
     assert_eq!(array(&b.get("/chats?mode=quick").await?["chats"]).len(), 1);
 
     request["preview"] = json!(false);
+    request["expected_digests"] = json!([entry["source_digest"]]);
+    let original = std::fs::read_to_string(&source)?;
+    std::fs::write(&source, original.replace("QuickNonce42", "ChangedAfterReview"))?;
+    let stale = b.post("/imports/chats", request.clone()).await?;
+    assert_eq!(stale["entries"][0]["status"], "changed");
+    assert_eq!(array(&b.get("/chats?mode=quick").await?["chats"]).len(), 1);
+    std::fs::write(&source, original)?;
     let applied = b.post("/imports/chats", request.clone()).await?;
     let chat = applied["entries"][0]["chat_id"]
         .as_str()

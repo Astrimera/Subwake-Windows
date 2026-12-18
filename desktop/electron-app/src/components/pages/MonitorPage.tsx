@@ -5,6 +5,7 @@ import type {
   StatusTone,
   V1ChatListRow,
   V1Model,
+  V1ModelCapabilities,
   V1Run,
   V1RunState,
   V1Snapshot,
@@ -14,13 +15,18 @@ import type {
   V1WakeupAudit,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
-import { hasDesktopBridge, makeRequestId } from "../../lib/ipc";
+import { modelLabel } from "../../lib/modelSelection";
+import { hasDesktopBridge } from "../../lib/ipc";
+import { useTaskActions } from "../TaskActions";
+import { TaskWorkspacePanel } from "../TaskWorkspacePanel";
 import { taskKindI18nKey } from "../../lib/orchestration";
 import { workApi } from "../../lib/responsibilities";
 import { v1Api } from "../../lib/v1Client";
-import { countModelProbes } from "../../lib/v1Adapters";
-import { cn } from "../../lib/format";
+import { countModelProbes, filterModelEffortsByCapabilities, isV1RunActive as isActiveRunState } from "../../lib/v1Adapters";
+import { matchesMonitorScope, monitorScopes, type MonitorScope } from "../../lib/monitor";
+import { cn, formatRunError } from "../../lib/format";
 import { CustomSelect } from "../CustomSelect";
+import { TaskReports } from "../TaskReports";
 import {
   IconActivity,
   IconAlert,
@@ -35,8 +41,6 @@ import {
   IconLayers,
   IconRefresh,
   IconSearch,
-  IconSend,
-  IconShield,
   IconStop,
   IconTerminal,
   IconX,
@@ -45,14 +49,19 @@ import "../../styles/inspector.css";
 import "../../styles/settings.css";
 
 export interface MonitorPageProps {
+  visible?: boolean;
   sessions?: SessionSummary[];
   connections?: ModelConnections | null;
   onSelectSession?: (sessionId: string) => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1Runs?: V1Run[];
   v1Tasks?: V1Task[];
+  onLoadMoreTasks?: () => void;
+  loadingMoreTasks?: boolean;
   v1Chats?: V1ChatListRow[];
   v1Models?: V1Model[];
+  capabilitiesByModel?: Record<string, V1ModelCapabilities>;
+  onOpenModels?: () => void;
   onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
   onV1Refresh?: () => Promise<void> | void;
 }
@@ -64,17 +73,10 @@ interface RunModelDraft {
   effort: string;
 }
 
-const ACTIVE_RUN_STATES = new Set<V1RunState>([
-  "queued",
-  "running",
-  "waiting_approval",
-  "waiting_workers",
-  "needs_recovery",
-]);
-
-function isActiveRunState(state: V1RunState | null | undefined): boolean {
-  return Boolean(state && ACTIVE_RUN_STATES.has(state));
-}
+const scopeLabels = {
+  all: "monitor.scopeAll", active: "monitor.scopeActive", attention: "monitor.scopeAttention",
+  failed: "monitor.scopeFailed", done: "monitor.scopeDone", cancelled: "monitor.scopeCancelled",
+} as const;
 
 function runStateTone(state: V1RunState | null | undefined): StatusTone {
   switch (state) {
@@ -130,13 +132,18 @@ function formatError(err: unknown): string {
 }
 
 export function MonitorPage({
+  visible = true,
   sessions,
   onSelectSession,
   onNotify,
   v1Runs,
   v1Tasks,
+  onLoadMoreTasks,
+  loadingMoreTasks,
   v1Chats,
   v1Models,
+  capabilitiesByModel,
+  onOpenModels,
   onOpenChat,
   onV1Refresh,
 }: MonitorPageProps) {
@@ -149,8 +156,16 @@ export function MonitorPage({
 
   const [tab, setTab] = useState<MonitorSectionTab>("agents");
   const [query, setQuery] = useState("");
+  const [scope, setScope] = useState<MonitorScope>("all");
+  const showSummary = (target: MonitorSectionTab, selected: MonitorScope) => {
+    setQuery("");
+    setScope(selected);
+    setTab(target);
+  };
   const [wakeupAudit, setWakeupAudit] = useState<V1WakeupAudit | null>(null);
   const [wakeupLoading, setWakeupLoading] = useState(false);
+  const [wakeupFailed, setWakeupFailed] = useState(false);
+  const wakeupRequest = useRef<AbortController | null>(null);
 
   // Live run model & effort switcher drafts
   const [runDrafts, setRunDrafts] = useState<Record<string, RunModelDraft>>({});
@@ -163,11 +178,8 @@ export function MonitorPage({
   const [taskDetailLoading, setTaskDetailLoading] = useState<Record<string, boolean>>({});
   const [taskDetailError, setTaskDetailError] = useState<Record<string, string>>({});
 
-  const [followUpTextMap, setFollowUpTextMap] = useState<Record<string, string>>({});
-  const [followUpSending, setFollowUpSending] = useState<Record<string, boolean>>({});
-
-  const [reviewNoteMap, setReviewNoteMap] = useState<Record<string, string>>({});
-  const [reviewSending, setReviewSending] = useState<Record<string, boolean>>({});
+  const taskDetailSerial = useRef(new Map<string, number>());
+  const expandedVersions = useRef(new Map<string, string>());
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -177,6 +189,7 @@ export function MonitorPage({
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      wakeupRequest.current?.abort();
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -205,22 +218,31 @@ export function MonitorPage({
 
   const fetchWakeups = useCallback(async () => {
     if (!hasDesktopBridge()) return;
+    wakeupRequest.current?.abort();
+    const request = new AbortController();
+    wakeupRequest.current = request;
     setWakeupLoading(true);
     try {
-      const audit = await workApi.wakeups(120);
+      const audit = await workApi.wakeups(120, request.signal);
+      if (request.signal.aborted) return;
       setWakeupAudit(audit);
+      setWakeupFailed(false);
     } catch {
-      // ignore if backend does not support wakeups yet
+      if (!request.signal.aborted) setWakeupFailed(true);
     } finally {
-      setWakeupLoading(false);
+      if (!request.signal.aborted) {
+        setWakeupLoading(false);
+        wakeupRequest.current = null;
+      }
     }
   }, []);
 
-  // Load snapshot initially so page works both standalone and alongside App SSE props
+  const liveSnapshot = v1Runs !== undefined && v1Tasks !== undefined && v1Chats !== undefined && v1Models !== undefined;
   useEffect(() => {
-    void fetchSnapshot(false);
+    if (!liveSnapshot) void fetchSnapshot(false);
+    else setLastUpdatedMs(Date.now());
     void fetchWakeups();
-  }, [fetchSnapshot, fetchWakeups]);
+  }, [fetchSnapshot, fetchWakeups, liveSnapshot]);
 
   // Prefer live App-provided v1 props when supplied, falling back to self-fetched snapshot
   const runs = useMemo<V1Run[]>(() => {
@@ -272,7 +294,7 @@ export function MonitorPage({
     (modelId: string | null | undefined): string => {
       if (!modelId) return "";
       const found = modelById.get(modelId);
-      return found ? found.spec.name || found.spec.model : modelId;
+      return found ? modelLabel(found) : modelId;
     },
     [modelById]
   );
@@ -306,14 +328,14 @@ export function MonitorPage({
     try {
       await Promise.allSettled([
         onV1Refresh ? Promise.resolve(onV1Refresh()) : Promise.resolve(),
-        fetchSnapshot(false),
+        liveSnapshot ? Promise.resolve() : fetchSnapshot(false),
         fetchWakeups(),
       ]);
       setLastUpdatedMs(Date.now());
     } finally {
       setRefreshing(false);
     }
-  }, [fetchSnapshot, fetchWakeups, onV1Refresh]);
+  }, [fetchSnapshot, fetchWakeups, liveSnapshot, onV1Refresh]);
 
   const runStateLabel = useCallback(
     (state: V1RunState): string => {
@@ -379,8 +401,9 @@ export function MonitorPage({
   const normalizedQuery = query.trim().toLowerCase();
 
   const filteredRuns = useMemo(() => {
-    if (!normalizedQuery) return runs;
     return runs.filter((run) => {
+      if (!matchesMonitorScope(scope, run.state)) return false;
+      if (!normalizedQuery) return true;
       const hay = [
         run.id,
         run.chat_id,
@@ -397,15 +420,20 @@ export function MonitorPage({
         .toLowerCase();
       return hay.includes(normalizedQuery);
     });
-  }, [runs, normalizedQuery, resolveChatTitle, resolveModelLabel, runStateLabel]);
+  }, [runs, scope, normalizedQuery, resolveChatTitle, resolveModelLabel, runStateLabel]);
 
   const filteredTasks = useMemo(() => {
-    if (!normalizedQuery) return tasks;
     return tasks.filter((task) => {
+      if (!matchesMonitorScope(scope, task.state, task.run_state)) return false;
+      if (!normalizedQuery) return true;
       const hay = [
         task.id,
         task.spec.title,
         task.spec.brief,
+        task.source_chat_id,
+        task.target_chat_id,
+        resolveChatTitle(task.source_chat_id),
+        resolveChatTitle(task.target_chat_id),
         task.state,
         taskStateLabel(task.state),
         task.run_state || "",
@@ -420,7 +448,7 @@ export function MonitorPage({
         .toLowerCase();
       return hay.includes(normalizedQuery);
     });
-  }, [tasks, normalizedQuery, taskStateLabel, resolveModelLabel]);
+  }, [tasks, scope, normalizedQuery, taskStateLabel, resolveChatTitle, resolveModelLabel]);
 
   /* ---------------------------------------------------------------------- */
   /* Run Controls: Live Model Switch & Cancel Run                           */
@@ -431,7 +459,7 @@ export function MonitorPage({
       const draft = runDrafts[run.id];
       const selectedModelId = draft ? draft.modelId : run.model_id;
       const modelObj = modelById.get(selectedModelId);
-      const efforts = modelObj?.spec?.efforts || [];
+      const efforts = modelObj ? filterModelEffortsByCapabilities(modelObj, capabilitiesByModel?.[selectedModelId]) : [];
       const serverEffort = run.effort || "";
       const selectedEffort = draft ? draft.effort : serverEffort;
       const isDirty =
@@ -439,13 +467,13 @@ export function MonitorPage({
         (selectedModelId !== run.model_id || selectedEffort !== serverEffort);
       return { selectedModelId, selectedEffort, efforts, isDirty };
     },
-    [runDrafts, modelById]
+    [runDrafts, modelById, capabilitiesByModel]
   );
 
   const handleRunModelChange = useCallback(
     (run: V1Run, nextModelId: string) => {
       const nextModel = modelById.get(nextModelId);
-      const nextEfforts = nextModel?.spec?.efforts || [];
+      const nextEfforts = nextModel ? filterModelEffortsByCapabilities(nextModel, capabilitiesByModel?.[nextModelId]) : [];
       const current = resolveRunDraft(run);
       const nextEffort =
         current.selectedEffort && nextEfforts.includes(current.selectedEffort)
@@ -456,7 +484,7 @@ export function MonitorPage({
         [run.id]: { modelId: nextModelId, effort: nextEffort },
       }));
     },
-    [modelById, resolveRunDraft]
+    [modelById, resolveRunDraft, capabilitiesByModel]
   );
 
   const handleRunEffortChange = useCallback(
@@ -525,6 +553,9 @@ export function MonitorPage({
   /* ---------------------------------------------------------------------- */
 
   const loadTaskDetail = useCallback(async (taskId: string) => {
+    const next = (taskDetailSerial.current.get(taskId) ?? 0) + 1;
+    taskDetailSerial.current.set(taskId, next);
+    const isCurrent = () => taskDetailSerial.current.get(taskId) === next;
     setTaskDetailLoading((prev) => ({ ...prev, [taskId]: true }));
     setTaskDetailError((prev) => {
       const next = { ...prev };
@@ -533,11 +564,11 @@ export function MonitorPage({
     });
     try {
       const detail = await v1Api.getTaskDetail(taskId);
-      setTaskDetails((prev) => ({ ...prev, [taskId]: detail }));
+      if (isCurrent()) setTaskDetails((prev) => ({ ...prev, [taskId]: detail }));
     } catch (err) {
-      setTaskDetailError((prev) => ({ ...prev, [taskId]: formatError(err) }));
+      if (isCurrent()) setTaskDetailError((prev) => ({ ...prev, [taskId]: formatError(err) }));
     } finally {
-      setTaskDetailLoading((prev) => {
+      if (isCurrent()) setTaskDetailLoading((prev) => {
         const next = { ...prev };
         delete next[taskId];
         return next;
@@ -545,67 +576,27 @@ export function MonitorPage({
     }
   }, []);
 
-  const handleToggleTaskExpand = useCallback(
-    (taskId: string) => {
-      setExpandedTasks((prev) => {
-        const nextOpen = !prev[taskId];
-        if (nextOpen) {
-          void loadTaskDetail(taskId);
-        }
-        return { ...prev, [taskId]: nextOpen };
-      });
-    },
-    [loadTaskDetail]
-  );
+  const handleToggleTaskExpand = useCallback((taskId: string) => {
+    setExpandedTasks(prev => ({ ...prev, [taskId]: !prev[taskId] }));
+  }, []);
 
-  const handleFollowUpTask = useCallback(
-    async (task: V1Task) => {
-      const text = (followUpTextMap[task.id] || "").trim();
-      if (!text || followUpSending[task.id]) return;
-      setFollowUpSending((prev) => ({ ...prev, [task.id]: true }));
-      try {
-        await v1Api.followUpTask(task.id, {
-          request_id: makeRequestId(),
-          input: { text, files: [] },
-        });
-        setFollowUpTextMap((prev) => ({ ...prev, [task.id]: "" }));
-        onNotify?.(t("v1.taskFollowUp"), "success");
-        await Promise.allSettled([handleRefreshAll(), loadTaskDetail(task.id)]);
-      } catch (err) {
-        onNotify?.(formatError(err), "error");
-      } finally {
-        setFollowUpSending((prev) => {
-          const next = { ...prev };
-          delete next[task.id];
-          return next;
-        });
-      }
-    },
-    [followUpSending, followUpTextMap, handleRefreshAll, loadTaskDetail, onNotify, t]
-  );
+  useEffect(() => {
+    const versions = new Map<string, string>();
+    for (const task of tasks) {
+      if (!expandedTasks[task.id] || tab !== "tasks") continue;
+      const version = [task.active_run_id, task.state, task.run_state, task.updated_at].join(":");
+      versions.set(task.id, version);
+      if (expandedVersions.current.get(task.id) !== version) void loadTaskDetail(task.id);
+    }
+    expandedVersions.current = versions;
+  }, [tasks, expandedTasks, tab, loadTaskDetail]);
 
-  const handleReviewTaskComplete = useCallback(
-    async (task: V1Task) => {
-      if (!task.active_run_id || reviewSending[task.id]) return;
-      const note = (reviewNoteMap[task.id] || "").trim();
-      setReviewSending((prev) => ({ ...prev, [task.id]: true }));
-      try {
-        await v1Api.reviewTask(task.id, task.active_run_id, note);
-        setReviewNoteMap((prev) => ({ ...prev, [task.id]: "" }));
-        onNotify?.(t("v1.taskReviewComplete"), "success");
-        await Promise.allSettled([handleRefreshAll(), loadTaskDetail(task.id)]);
-      } catch (err) {
-        onNotify?.(formatError(err), "error");
-      } finally {
-        setReviewSending((prev) => {
-          const next = { ...prev };
-          delete next[task.id];
-          return next;
-        });
-      }
+  const renderTaskActions = useTaskActions({
+    onSaved: (id, review) => {
+      onNotify?.(t(review ? "v1.taskReviewComplete" : "v1.taskFollowUpSend"), "success");
+      void Promise.allSettled([handleRefreshAll(), loadTaskDetail(id)]);
     },
-    [handleRefreshAll, loadTaskDetail, onNotify, reviewNoteMap, reviewSending, t]
-  );
+  });
 
   const handleCopyText = useCallback(async (value: string, key: string) => {
     try {
@@ -616,9 +607,9 @@ export function MonitorPage({
         setCopiedKey((curr) => (curr === key ? null : curr));
       }, 1500);
     } catch {
-      // ignore clipboard errors
+      onNotify?.(t("monitor.copyFailed"), "error");
     }
-  }, []);
+  }, [onNotify, t]);
 
   const healthTone: StatusTone = fetchError ? "error" : "done";
   const healthText = fetchError ? t("app.backendOffline") : t("v1.backendReady");
@@ -627,8 +618,9 @@ export function MonitorPage({
 
   const filteredWakeups = useMemo(() => {
     const list = wakeupAudit?.items || [];
-    if (!normalizedQuery) return list;
     return list.filter((w) => {
+      if (!matchesMonitorScope(scope, w.state)) return false;
+      if (!normalizedQuery) return true;
       const hay = [
         w.run_id,
         w.chat_id,
@@ -637,13 +629,19 @@ export function MonitorPage({
         w.cause,
         w.state,
         w.model_id,
+        resolveModelLabel(w.model_id),
+        w.task_id,
         w.error || "",
       ]
         .join(" ")
         .toLowerCase();
       return hay.includes(normalizedQuery);
     });
-  }, [wakeupAudit?.items, normalizedQuery, resolveChatTitle]);
+  }, [wakeupAudit?.items, scope, normalizedQuery, resolveChatTitle, resolveModelLabel]);
+
+  const filterActive = scope !== "all" || Boolean(normalizedQuery);
+  const showing = tab === "agents" ? filteredRuns.length : tab === "tasks" ? filteredTasks.length : filteredWakeups.length;
+  const total = tab === "agents" ? runs.length : tab === "tasks" ? tasks.length : wakeupAudit?.items.length ?? 0;
 
   const renderRunRow = (run: V1Run) => {
     const tone = runStateTone(run.state);
@@ -705,14 +703,14 @@ export function MonitorPage({
                 className="cy-monitor-select cy-monitor-model-select"
                 ariaLabel={t("inspector.modelLabel")}
                 value={selectedModelId}
-                disabled={models.length === 0 && !selectedModelId}
+                disabled={isApplying || isCancelling || models.length === 0}
                 options={[
                   ...(selectedModelId && !hasSelectedInList
                     ? [{ value: selectedModelId, label: selectedModelId }]
                     : []),
                   ...models.map((item) => ({
                     value: item.id,
-                    label: item.spec.name || item.spec.model,
+                    label: modelLabel(item),
                   })),
                 ]}
                 onChange={(val) => handleRunModelChange(run, val)}
@@ -722,6 +720,7 @@ export function MonitorPage({
                 className="cy-monitor-select cy-monitor-effort-select"
                 ariaLabel={t("inspector.effortLabel")}
                 value={selectedEffort}
+                disabled={isApplying || isCancelling || (!efforts.length && !selectedEffort)}
                 options={[
                   { value: "", label: t("monitor.inheritEffort") },
                   ...efforts.map((eff) => ({ value: eff, label: eff })),
@@ -732,7 +731,8 @@ export function MonitorPage({
               <button
                 type="button"
                 className={cn("cy-btn cy-btn-sm", isDirty ? "cy-btn-primary" : "")}
-                disabled={isApplying || !selectedModelId}
+                disabled={!isDirty || isApplying || isCancelling || !hasSelectedInList ||
+                  Boolean(selectedEffort && !efforts.includes(selectedEffort))}
                 onClick={() => void handleApplyRunModel(run)}
               >
                 <IconCheck size={12} />
@@ -772,7 +772,7 @@ export function MonitorPage({
           >
             <span className="cy-agent-error-inner">
               <IconAlert size={13} />
-              <span>{run.error}</span>
+              <span>{formatRunError(t, run.error)}</span>
             </span>
           </div>
         ) : null}
@@ -783,12 +783,12 @@ export function MonitorPage({
   const renderTaskCard = (task: V1Task) => {
     const tone = taskStateTone(task.state);
     const isOpen = Boolean(expandedTasks[task.id]);
-    const detail = taskDetails[task.id];
+    const cached = taskDetails[task.id];
+    const detail = cached?.task.active_run_id === task.active_run_id && cached.task.updated_at >= task.updated_at
+      ? cached : undefined;
     const isLoadingDetail = Boolean(taskDetailLoading[task.id]);
     const detailErr = taskDetailError[task.id];
     const detailId = `cy-mp-v1-task-${task.id.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-    const canReview = task.state === "review" && Boolean(task.active_run_id);
-    const canFollowUp = task.state !== "completed" && task.state !== "cancelled";
 
     return (
       <article
@@ -893,7 +893,7 @@ export function MonitorPage({
           aria-hidden={!isOpen}
         >
           <div className="cy-accordion-inner">
-            <div className="cy-monitor-task-details">
+            {isOpen && <div className="cy-monitor-task-details">
               {/* Task Brief */}
               <div className="cy-task-field">
                 <div className="cy-field-label">{t("inspector.taskInstructions")}</div>
@@ -909,6 +909,12 @@ export function MonitorPage({
                 </div>
               ) : null}
 
+              {task.source_chat_id && (
+                <TaskReports taskId={task.id} sourceChatId={task.source_chat_id}
+                  onOpenChat={canNavigateChat ? openChatTarget : undefined} />
+              )}
+
+              {visible && task.spec?.isolation === "worktree" && <TaskWorkspacePanel key={task.id} task={task} />}
               {/* Task Evidence loaded from GET /tasks/{id} */}
               {isLoadingDetail && !detail ? (
                 <div className="cy-skeleton-stack">
@@ -1143,88 +1149,12 @@ export function MonitorPage({
                 </div>
               ) : null}
 
-              {/* Quick Follow-Up Bar */}
-              {canFollowUp ? (
-                <div className="cy-v1-task-action-box">
-                  <div className="cy-field-label">{t("v1.taskFollowUp")}</div>
-                  <div className="cy-v1-task-action-row">
-                    <input
-                      type="text"
-                      className="cy-input"
-                      value={followUpTextMap[task.id] || ""}
-                      onChange={(e) =>
-                        setFollowUpTextMap((prev) => ({
-                          ...prev,
-                          [task.id]: e.target.value,
-                        }))
-                      }
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          void handleFollowUpTask(task);
-                        }
-                      }}
-                      placeholder={t("v1.taskFollowUpPlaceholder")}
-                      aria-label={t("v1.taskFollowUp")}
-                    />
-                    <button
-                      type="button"
-                      className="cy-btn cy-btn-primary cy-btn-sm"
-                      disabled={
-                        Boolean(followUpSending[task.id]) ||
-                        !(followUpTextMap[task.id] || "").trim()
-                      }
-                      onClick={() => void handleFollowUpTask(task)}
-                    >
-                      {followUpSending[task.id] ? (
-                        <IconRefresh size={12} className="cy-spin" />
-                      ) : (
-                        <IconSend size={12} />
-                      )}
-                      <span>{t("v1.taskFollowUpSend")}</span>
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-
-              {/* Review & Complete Action (state === "review" && active_run_id) */}
-              {canReview ? (
-                <div className="cy-v1-task-action-box is-review">
-                  <div className="cy-field-label">
-                    <IconShield size={12} />
-                    <span>{t("v1.taskReviewTitle")}</span>
-                  </div>
-                  <div className="cy-v1-task-action-row">
-                    <input
-                      type="text"
-                      className="cy-input"
-                      value={reviewNoteMap[task.id] || ""}
-                      onChange={(e) =>
-                        setReviewNoteMap((prev) => ({
-                          ...prev,
-                          [task.id]: e.target.value,
-                        }))
-                      }
-                      placeholder={t("v1.taskReviewNotePlaceholder")}
-                      aria-label={t("v1.taskReviewTitle")}
-                    />
-                    <button
-                      type="button"
-                      className="cy-btn cy-btn-mint cy-btn-sm"
-                      disabled={Boolean(reviewSending[task.id])}
-                      onClick={() => void handleReviewTaskComplete(task)}
-                    >
-                      {reviewSending[task.id] ? (
-                        <IconRefresh size={12} className="cy-spin" />
-                      ) : (
-                        <IconCheck size={12} />
-                      )}
-                      <span>{t("v1.taskReviewComplete")}</span>
-                    </button>
-                  </div>
-                </div>
-              ) : null}
-            </div>
+              {renderTaskActions({
+                id: task.id, state: task.state, runId: task.active_run_id,
+                findings: detail?.evidence?.findings,
+                lightweight: task.spec.lightweight,
+              })}
+            </div>}
           </div>
         </div>
       </article>
@@ -1297,7 +1227,7 @@ export function MonitorPage({
             <button
               type="button"
               className={cn("cy-mp-kpi-card", activeRunsCount > 0 && "is-live")}
-              onClick={() => setTab("agents")}
+              onClick={() => showSummary("agents", "active")}
             >
               <div className="cy-mp-kpi-head">
                 <span>{t("v1.agentsActiveGroup")}</span>
@@ -1311,7 +1241,7 @@ export function MonitorPage({
             <button
               type="button"
               className="cy-mp-kpi-card"
-              onClick={() => setTab("agents")}
+              onClick={() => showSummary("agents", "all")}
             >
               <div className="cy-mp-kpi-head">
                 <span>{t("monitor.tabAgents")}</span>
@@ -1330,7 +1260,7 @@ export function MonitorPage({
             <button
               type="button"
               className="cy-mp-kpi-card"
-              onClick={() => setTab("tasks")}
+              onClick={() => showSummary("tasks", "all")}
             >
               <div className="cy-mp-kpi-head">
                 <span>{t("monitor.tabTasks")}</span>
@@ -1347,7 +1277,9 @@ export function MonitorPage({
             <button
               type="button"
               className="cy-mp-kpi-card"
-              onClick={() => setTab("agents")}
+              onClick={() => onOpenModels?.()}
+              disabled={!onOpenModels}
+              title={t("monitor.openConnections")}
             >
               <div className="cy-mp-kpi-head">
                 <span>{t("inspector.modelLabel")}</span>
@@ -1415,7 +1347,22 @@ export function MonitorPage({
               </button>
             </div>
 
-            <div className="cy-monitor-search">
+            <div className="cy-monitor-filters">
+              {filterActive && (
+                <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm cy-tabular"
+                  aria-label={t("monitor.clearFilters")} title={t("monitor.clearFilters")}
+                  onClick={() => showSummary(tab, "all")}>
+                  {showing} / {total} <IconX size={12} />
+                </button>
+              )}
+              <CustomSelect
+                ariaLabel={t("monitor.scopeLabel")}
+                className="cy-monitor-scope"
+                value={scope}
+                options={monitorScopes.map(value => ({ value, label: t(scopeLabels[value]) }))}
+                onChange={value => setScope(value as MonitorScope)}
+              />
+              <div className="cy-monitor-search">
               <IconSearch size={14} className="cy-monitor-search-icon" />
               <input
                 type="search"
@@ -1435,6 +1382,7 @@ export function MonitorPage({
                   <IconX size={12} />
                 </button>
               ) : null}
+              </div>
             </div>
           </div>
 
@@ -1448,7 +1396,7 @@ export function MonitorPage({
                   <IconBot size={20} />
                 </div>
                 <p className="cy-inspector-empty-text">
-                  {normalizedQuery ? t("monitor.emptySearch") : t("monitor.emptyAgents")}
+                  {filterActive ? t("monitor.emptySearch") : t("monitor.emptyAgents")}
                 </p>
               </div>
             )
@@ -1464,16 +1412,33 @@ export function MonitorPage({
                   <IconLayers size={20} />
                 </div>
                 <p className="cy-inspector-empty-text">
-                  {normalizedQuery ? t("monitor.emptySearch") : t("monitor.emptyTasks")}
+                  {filterActive ? t("monitor.emptySearch") : t("monitor.emptyTasks")}
                 </p>
               </div>
             )
           ) : null}
 
+          {tab === "tasks" && onLoadMoreTasks && (
+            <div className="cy-monitor-task-more">
+              <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm"
+                disabled={loadingMoreTasks} onClick={onLoadMoreTasks}>
+                {t(loadingMoreTasks ? "common.loading" : "monitor.moreTasks")}
+              </button>
+            </div>
+          )}
+
           {/* Active Tab View: Wakeup Attribution & Hop TTL Audit */}
           {tab === "wakeups" ? (
-            <div className="cy-wakeup-audit">
-              {wakeupAudit && wakeupAudit.rollup.length > 0 ? (
+            <div className="cy-wakeup-audit" aria-busy={wakeupLoading}>
+              {wakeupFailed && (
+                <div className="cy-alert" role="alert">
+                  <IconAlert size={14} />
+                  <span>{t(wakeupAudit ? "monitor.staleAudit" : "monitor.auditFailed")}</span>
+                  <button type="button" className="cy-btn cy-btn-sm" disabled={wakeupLoading}
+                    onClick={() => void fetchWakeups()}>{t("common.retry")}</button>
+                </div>
+              )}
+              {!filterActive && wakeupAudit && wakeupAudit.rollup.length > 0 ? (
                 <section className="cy-wakeup-rollup-card">
                   <div className="cy-wakeup-rollup-head">
                     <h3>{isZh ? "唤醒归因汇总（规则 × 原因）" : "Wakeup Attribution Rollup"}</h3>
@@ -1584,19 +1549,15 @@ export function MonitorPage({
                     );
                   })}
                 </div>
-              ) : (
+              ) : wakeupFailed ? null : (
                 <div className="cy-monitor-empty">
                   <div className="cy-inspector-empty-icon">
                     <IconClock size={20} />
                   </div>
                   <p className="cy-inspector-empty-text">
-                    {wakeupLoading
-                      ? isZh
-                        ? "正在加载唤醒审计…"
-                        : "Loading wakeup audit…"
-                      : isZh
-                        ? "暂无唤醒审计记录"
-                        : "No wakeup audit records yet"}
+                    {wakeupLoading ? t("app.loading")
+                      : filterActive ? t("monitor.emptySearch")
+                      : isZh ? "暂无唤醒审计记录" : "No wakeup audit records yet"}
                   </p>
                 </div>
               )}

@@ -246,6 +246,7 @@ pub(super) fn start(
     writable: bool,
     encoded: &str,
     stdin: std::fs::File,
+    rg: Option<&Path>,
 ) -> Result<Child> {
     let raw = unsafe { CreateJobObjectW(null(), null()) };
     if raw.is_null() {
@@ -310,6 +311,9 @@ pub(super) fn start(
         .parent()
         .ok_or_else(|| Fault::invalid("invalid Windows system directory"))?;
     let mut path_parts = crate::store::execpolicy::readonly_search_dirs();
+    if let Some(dir) = rg.and_then(Path::parent) {
+        path_parts.insert(0, dir.to_path_buf());
+    }
     if writable && let Some(host_path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&host_path) {
             let lower = dir.to_string_lossy().to_ascii_lowercase();
@@ -326,12 +330,18 @@ pub(super) fn start(
     }
     let safe_path = std::env::join_paths(&path_parts)
         .unwrap_or_else(|_| system.as_os_str().to_os_string());
+    let comspec = system.join("cmd.exe");
     let mut env = Vec::new();
     for (name, value) in [
         ("APPDATA", scratch.as_os_str()),
+        ("ComSpec", comspec.as_os_str()),
         ("HOME", scratch.as_os_str()),
         ("LOCALAPPDATA", scratch.as_os_str()),
         ("PATH", safe_path.as_os_str()),
+        // Without PATHEXT Windows PowerShell may treat even an absolute
+        // .exe as a document. Keep the executable extensions deterministic.
+        ("PATHEXT", OsStr::new(".EXE;.COM;.BAT;.CMD")),
+        ("SUBWAKE_RG", rg.map(Path::as_os_str).unwrap_or_default()),
         ("SystemDrive", windir.ancestors().last().unwrap_or(windir).as_os_str()),
         ("SystemRoot", windir.as_os_str()),
         ("TEMP", scratch.as_os_str()),

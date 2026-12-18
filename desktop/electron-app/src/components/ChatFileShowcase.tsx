@@ -1,4 +1,7 @@
+import type { LightboxImage } from "../types/protocol";
+import { copyChatText } from "../lib/copyChatText";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useI18n, type I18nContextValue } from "../i18n";
 import { cn, formatBytes } from "../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
 import {
@@ -8,6 +11,7 @@ import {
   fileToneClass,
   inspectResultToPresentedItem,
   normalizePresentedPathKey,
+  workspaceRelativeFile,
 } from "../lib/chatFiles";
 import type {
   ChatFileCategory,
@@ -35,54 +39,38 @@ import {
 } from "./Icons";
 
 export interface ChatFileShowcaseProps {
+  sessionId?: string;
   items: PresentedChatFileItem[];
   title?: string | null;
   compact?: boolean;
   workspacePath?: string;
   onOpenSvg?: (doc: SvgDocumentRef) => void;
-  onOpenImageLightbox: (img: { src: string; name: string; path?: string }) => void;
+  onOpenImageLightbox: (img: LightboxImage) => void;
   onPreviewArtifact?: (preview: MediaPreview) => void;
   onError?: (msg: string) => void;
 }
 
 const MAX_INSPECT_CACHE = 128;
-const inspectCache = new Map<string, LocalFileInspectResult>();
+const inspectCache = new Map<string, { info: LocalFileInspectResult; expires: number }>();
+
+function cachedInspection(key: string) {
+  const entry = inspectCache.get(key);
+  if (!entry || entry.expires <= Date.now()) return undefined;
+  return entry.info;
+}
 
 function cacheInspectResult(pathKey: string, value: LocalFileInspectResult): void {
   if (inspectCache.has(pathKey)) {
     inspectCache.delete(pathKey);
   }
-  inspectCache.set(pathKey, value);
+  const lifetime = value.exists && !value.childrenUnavailable ? 30_000 : 3_000;
+  inspectCache.set(pathKey, { info: value, expires: Date.now() + lifetime });
   if (inspectCache.size > MAX_INSPECT_CACHE) {
     const oldest = inspectCache.keys().next().value;
     if (oldest !== undefined) inspectCache.delete(oldest);
   }
 }
 
-async function copyTextSafe(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fallback below
-  }
-  try {
-    const el = document.createElement("textarea");
-    el.value = text;
-    el.setAttribute("readonly", "true");
-    el.style.position = "fixed";
-    el.style.opacity = "0";
-    document.body.appendChild(el);
-    el.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(el);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 function renderCategoryIcon(category?: ChatFileCategory, size = 15) {
   switch (category) {
@@ -100,20 +88,21 @@ function renderCategoryIcon(category?: ChatFileCategory, size = 15) {
 }
 
 function formatFolderSummary(
+  t: I18nContextValue["t"],
   childCount?: number | null,
   dirCount?: number | null,
   fileCount?: number | null
 ): string {
-  if (typeof childCount !== "number") return "文件夹";
-  if (childCount === 0) return "空文件夹";
-  const parts: string[] = [];
-  if (typeof dirCount === "number" && dirCount > 0) parts.push(`${dirCount} 个文件夹`);
-  if (typeof fileCount === "number" && fileCount > 0) parts.push(`${fileCount} 个文件`);
-  if (parts.length > 0) return `共 ${childCount} 项 · ${parts.join("、")}`;
-  return `共 ${childCount} 项`;
+  if (typeof childCount !== "number") return t("chat.cardFolder");
+  if (childCount === 0) return t("chat.cardEmpty");
+  const parts = [t("chat.cardItems", { count: childCount })];
+  if (dirCount) parts.push(t("chat.cardDirs", { count: dirCount }));
+  if (fileCount) parts.push(t("chat.cardFiles", { count: fileCount }));
+  return parts.join(" · ");
 }
 
-function useCopyBadge() {
+function useCopyBadge(onError?: (message: string) => void) {
+  const { t } = useI18n();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const timerRef = useRef<number | null>(null);
 
@@ -124,8 +113,12 @@ function useCopyBadge() {
   }, []);
 
   const copyPath = useCallback((targetPath: string) => {
-    void copyTextSafe(targetPath).then((ok) => {
-      if (!ok) return;
+    void copyChatText(targetPath).then((ok) => {
+      if (!ok) {
+        setCopiedKey(null);
+        onError?.(t("sidebar.copyPathFailed"));
+        return;
+      }
       if (timerRef.current !== null) window.clearTimeout(timerRef.current);
       setCopiedKey(targetPath);
       timerRef.current = window.setTimeout(() => {
@@ -133,7 +126,7 @@ function useCopyBadge() {
         timerRef.current = null;
       }, 1500);
     });
-  }, []);
+  }, [onError, t]);
 
   return { copiedKey, copyPath };
 }
@@ -170,91 +163,67 @@ function FolderShowcaseCard({
   copiedKey,
   onCopyPath,
 }: FolderCardProps) {
+  const { t } = useI18n();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [stack, setStack] = useState<FolderNode[]>([
     { path: item.path, name: item.label || item.name },
   ]);
-  const [activeDirInfo, setActiveDirInfo] = useState<LocalFileInspectResult | null>(
-    liveInfo ?? null
-  );
+  // The parent already inspects the root in a batch. Only explicit folder
+  // navigation and refresh should issue more requests.
+  const [selection, setSelection] = useState<LocalFileInspectResult | null>(null);
   const [loadingDir, setLoadingDir] = useState(false);
+  const [readFailed, setReadFailed] = useState(false);
+  const requestId = useRef(0);
+  useEffect(() => () => { requestId.current++; }, []);
 
   const currentFolder = stack[stack.length - 1];
   const isAtRoot = stack.length === 1;
+  const activeDirInfo = selection ?? (isAtRoot ? liveInfo : null);
+  const exists = activeDirInfo
+    ? activeDirInfo.exists && activeDirInfo.isDir !== false
+    : !isAtRoot || item.exists;
+  const unreadable = readFailed || Boolean(activeDirInfo?.childrenUnavailable);
 
-  // Sync liveInfo updates when at root
-  useEffect(() => {
-    if (isAtRoot && liveInfo) {
-      setActiveDirInfo(liveInfo);
-    }
-  }, [isAtRoot, liveInfo]);
-
-  const loadDirectory = useCallback(async (dirPath: string, force = false) => {
-    if (!hasDesktopBridge()) return;
+  const loadDirectory = useCallback(async (dirPath: string, refresh = false) => {
     const key = normalizePresentedPathKey(dirPath);
-    if (!force) {
-      const cached = inspectCache.get(key);
-      if (cached && cached.isDir && Array.isArray(cached.children)) {
-        setActiveDirInfo(cached);
-        return;
-      }
-    }
+    const latest = ++requestId.current;
+    setReadFailed(false);
+    if (!refresh) setSelection(cachedInspection(key) ?? null);
+    if (!hasDesktopBridge()) return;
     setLoadingDir(true);
     try {
-      const results = await desktopBridge.inspectLocalPaths([dirPath], {
+      const [info] = await desktopBridge.inspectLocalPaths([dirPath], {
         includeThumbnails: true,
         includeChildren: true,
         maxChildren: 60,
       });
-      const first = results[0];
-      if (first) {
-        cacheInspectResult(key, first);
-        setActiveDirInfo(first);
+      if (latest !== requestId.current) return;
+      if (!info) {
+        setReadFailed(true);
+        return;
       }
+      cacheInspectResult(key, info);
+      setSelection(info);
     } catch {
-      // Fall back to static children if available
+      if (latest === requestId.current) setReadFailed(true);
     } finally {
-      setLoadingDir(false);
+      if (latest === requestId.current) setLoadingDir(false);
     }
   }, []);
 
-  useEffect(() => {
-    if (!expanded) return;
-    const needsLoad =
-      !isAtRoot ||
-      !activeDirInfo ||
-      !Array.isArray(activeDirInfo.children);
-    if (needsLoad) {
-      void loadDirectory(currentFolder.path, false);
-    }
-  }, [activeDirInfo, currentFolder.path, expanded, isAtRoot, loadDirectory]);
+  const handleEnterSubfolder = (path: string, name: string) => {
+    setStack(prev => [...prev, { path, name }]);
+    void loadDirectory(path);
+  };
 
-  const handleEnterSubfolder = useCallback(
-    (childPath: string, childName: string) => {
-      setExpanded(true);
-      setStack((prev) => [...prev, { path: childPath, name: childName }]);
-      setActiveDirInfo(null);
-      void loadDirectory(childPath, false);
-    },
-    [loadDirectory]
-  );
-
-  const handleJumpBreadcrumb = useCallback(
-    (index: number) => {
-      if (index === stack.length - 1) return;
-      const target = stack[index];
-      setStack((prev) => prev.slice(0, index + 1));
-      if (index === 0 && liveInfo) {
-        setActiveDirInfo(liveInfo);
-      } else {
-        setActiveDirInfo(null);
-        void loadDirectory(target.path, false);
-      }
-    },
-    [liveInfo, loadDirectory, stack]
-  );
+  const handleJumpBreadcrumb = (index: number) => {
+    if (index === stack.length - 1) return;
+    setStack(prev => prev.slice(0, index + 1));
+    void loadDirectory(stack[index].path);
+  };
 
   const displayChildren: LocalFileChildInfo[] = useMemo(() => {
+    if (!exists || unreadable) return [];
     if (activeDirInfo && Array.isArray(activeDirInfo.children)) {
       return activeDirInfo.children;
     }
@@ -272,7 +241,7 @@ function FolderShowcaseCard({
       }));
     }
     return [];
-  }, [activeDirInfo, isAtRoot, item.children]);
+  }, [activeDirInfo, exists, isAtRoot, item.children, unreadable]);
 
   const childCount = isAtRoot
     ? activeDirInfo?.childCount ?? item.child_count
@@ -294,7 +263,6 @@ function FolderShowcaseCard({
     return displayChildren.filter((c) => !shownSet.has(normalizePresentedPathKey(c.path)));
   }, [displayChildren, imageChildren]);
 
-  const exists = isAtRoot ? (liveInfo ? liveInfo.exists : item.exists) : activeDirInfo?.exists !== false;
 
   return (
     <div className={cn("cy-cf-folder-card", expanded && "is-expanded", !exists && "is-missing")}>
@@ -303,7 +271,7 @@ function FolderShowcaseCard({
           type="button"
           className="cy-cf-folder-toggle"
           onClick={() => setExpanded((prev) => !prev)}
-          title={expanded ? "收起文件夹内容" : "展开查看文件夹内容"}
+          title={expanded ? t("chat.cardCollapse") : t("chat.cardExpand")}
           aria-expanded={expanded}
         >
           <span className="cy-cf-folder-chevron" aria-hidden="true">
@@ -318,7 +286,7 @@ function FolderShowcaseCard({
                 {item.label || item.name}
               </span>
               <span className="cy-cf-count-pill">
-                {exists ? formatFolderSummary(childCount, dirCount, fileCount) : "文件夹不存在"}
+                {unreadable ? t("chat.cardReadFailed") : exists ? formatFolderSummary(t, childCount, dirCount, fileCount) : t("chat.cardNoFolder")}
               </span>
             </span>
             <span className="cy-cf-path-sub" title={currentFolder.path}>
@@ -334,8 +302,8 @@ function FolderShowcaseCard({
               className="cy-cf-act-btn"
               onClick={() => void loadDirectory(currentFolder.path, true)}
               disabled={loadingDir}
-              title="刷新目录"
-              aria-label="刷新目录"
+              title={t("chat.cardRefreshFolder")}
+              aria-label={t("chat.cardRefreshFolder")}
             >
               <IconRefresh size={13} className={loadingDir ? "cy-spin" : undefined} />
             </button>
@@ -344,8 +312,8 @@ function FolderShowcaseCard({
             type="button"
             className="cy-cf-act-btn"
             onClick={() => onCopyPath(currentFolder.path)}
-            title={copiedKey === currentFolder.path ? "已复制路径" : "复制路径"}
-            aria-label="复制路径"
+            title={copiedKey === currentFolder.path ? t("chat.cardCopied") : t("chat.cardCopyPath")}
+            aria-label={t("chat.cardCopyPath")}
           >
             {copiedKey === currentFolder.path ? (
               <IconCheck size={13} className="cy-cf-copied-icon" />
@@ -358,10 +326,10 @@ function FolderShowcaseCard({
             className="cy-cf-open-pill"
             onClick={() => void onOpenFile(currentFolder.path, false)}
             disabled={!exists}
-            title="在文件资源管理器中打开文件夹"
+            title={t("chat.cardOpenFolder")}
           >
             <IconExternalLink size={12} />
-            <span>打开</span>
+            <span>{t("chat.cardOpen")}</span>
           </button>
         </div>
       </div>
@@ -369,7 +337,7 @@ function FolderShowcaseCard({
       {expanded ? (
         <div className="cy-cf-folder-body">
           {stack.length > 1 ? (
-            <nav className="cy-cf-breadcrumbs" aria-label="文件夹导航">
+            <nav className="cy-cf-breadcrumbs" aria-label={t("chat.cardBrowse")}>
               {stack.map((node, idx) => {
                 const isLast = idx === stack.length - 1;
                 return (
@@ -390,10 +358,10 @@ function FolderShowcaseCard({
           ) : null}
 
           {loadingDir && displayChildren.length === 0 ? (
-            <div className="cy-cf-folder-empty">正在读取目录内容...</div>
+            <div className="cy-cf-folder-empty">{t("chat.cardLoading")}</div>
           ) : displayChildren.length === 0 ? (
             <div className="cy-cf-folder-empty">
-              {exists ? "文件夹为空" : "找不到该文件夹，可能已被移动或删除"}
+              {unreadable ? t("chat.cardReadRetry") : exists ? t("chat.cardEmpty") : t("chat.cardNoFolder")}
             </div>
           ) : (
             <>
@@ -418,7 +386,7 @@ function FolderShowcaseCard({
                             img.thumbnailUrl
                           )
                         }
-                        title={`预览 ${img.name}`}
+                        title={t("chat.attachmentPreview", { name: img.name })}
                       >
                         <img
                           src={img.thumbnailUrl!}
@@ -438,8 +406,8 @@ function FolderShowcaseCard({
                           type="button"
                           className="cy-cf-mini-act"
                           onClick={() => void onOpenFile(img.path, true)}
-                          title="在资源管理器中定位"
-                          aria-label={`定位 ${img.name}`}
+                          title={t("chat.cardShowHere")}
+                          aria-label={t("chat.cardShowNamed", { name: img.name })}
                         >
                           <IconFolderOpen size={11} />
                         </button>
@@ -483,10 +451,10 @@ function FolderShowcaseCard({
                           }}
                           title={
                             child.isDir
-                              ? `展开文件夹 ${child.name}`
+                              ? t("chat.cardOpenNamed", { name: child.name })
                               : previewable
-                                ? `预览 ${child.name}`
-                                : `打开 ${child.name}`
+                                ? t("chat.attachmentPreview", { name: child.name })
+                                : t("chat.cardOpenNamed", { name: child.name })
                           }
                         >
                           <span className={cn("cy-cf-child-badge", tone)}>
@@ -496,8 +464,8 @@ function FolderShowcaseCard({
                           <span className="cy-cf-child-meta cy-tabular">
                             {child.isDir
                               ? typeof child.childCount === "number"
-                                ? `${child.childCount} 项`
-                                : "文件夹"
+                                ? t("chat.cardItems", { count: child.childCount })
+                                : t("chat.cardFolder")
                               : sizeStr}
                           </span>
                           {child.isDir ? (
@@ -518,8 +486,8 @@ function FolderShowcaseCard({
                                   child.thumbnailUrl
                                 )
                               }
-                              title="快速预览"
-                              aria-label={`预览 ${child.name}`}
+                              title={t("chat.cardPreview")}
+                              aria-label={t("chat.attachmentPreview", { name: child.name })}
                             >
                               <IconEye size={12} />
                             </button>
@@ -528,8 +496,8 @@ function FolderShowcaseCard({
                             type="button"
                             className="cy-cf-act-btn"
                             onClick={() => void onOpenFile(child.path, false)}
-                            title={child.isDir ? "打开文件夹" : "用系统程序打开 / 定位"}
-                            aria-label={`打开 ${child.name}`}
+                            title={child.isDir ? t("chat.cardOpenFolder") : t("chat.cardOpenFile")}
+                            aria-label={t("chat.cardOpenNamed", { name: child.name })}
                           >
                             <IconExternalLink size={12} />
                           </button>
@@ -538,8 +506,8 @@ function FolderShowcaseCard({
                               type="button"
                               className="cy-cf-act-btn"
                               onClick={() => void onOpenFile(child.path, true)}
-                              title="在资源管理器中定位"
-                              aria-label={`定位 ${child.name}`}
+                              title={t("chat.cardShowHere")}
+                              aria-label={t("chat.cardShowNamed", { name: child.name })}
                             >
                               <IconFolderOpen size={12} />
                             </button>
@@ -554,14 +522,14 @@ function FolderShowcaseCard({
               {typeof childCount === "number" && childCount > displayChildren.length ? (
                 <div className="cy-cf-folder-more">
                   <span>
-                    已展示前 {displayChildren.length} 项（共 {childCount} 项）
+                    {t("chat.cardShown", { n: displayChildren.length, count: childCount })}
                   </span>
                   <button
                     type="button"
                     className="cy-cf-link-btn"
                     onClick={() => void onOpenFile(currentFolder.path, false)}
                   >
-                    在资源管理器查看全部
+                    {t("chat.cardShowAll")}
                   </button>
                 </div>
               ) : null}
@@ -577,40 +545,42 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
   items,
   title,
   compact = false,
+  sessionId,
+  workspacePath,
   onOpenSvg,
   onOpenImageLightbox,
   onPreviewArtifact,
   onError,
 }: ChatFileShowcaseProps) {
+  const { t } = useI18n();
   const [liveMap, setLiveMap] = useState<Map<string, LocalFileInspectResult>>(() => {
     const map = new Map<string, LocalFileInspectResult>();
     for (const item of items) {
       const key = normalizePresentedPathKey(item.path);
-      const cached = inspectCache.get(key);
+      const cached = cachedInspection(key);
       if (cached) map.set(key, cached);
     }
     return map;
   });
   const [busyPath, setBusyPath] = useState<string | null>(null);
-  const { copiedKey, copyPath } = useCopyBadge();
+  const { copiedKey, copyPath } = useCopyBadge(onError);
 
-  const pathsSig = useMemo(
-    () => items.map((i) => normalizePresentedPathKey(i.path)).join("|"),
-    [items]
-  );
+  // Assistant messages can be recreated on each stream update.
+  const pathsSig = JSON.stringify(items.map(item => item.path));
 
   useEffect(() => {
-    if (!hasDesktopBridge() || items.length === 0) return;
+    if (!hasDesktopBridge()) return;
     const toInspect: string[] = [];
     const nextCached = new Map<string, LocalFileInspectResult>();
-    for (const item of items) {
-      const key = normalizePresentedPathKey(item.path);
-      const cached = inspectCache.get(key);
-      if (cached) {
-        nextCached.set(key, cached);
-      } else {
-        toInspect.push(item.path);
-      }
+    const paths: string[] = JSON.parse(pathsSig);
+    const keys = new Set<string>();
+    for (const path of paths) {
+      const key = normalizePresentedPathKey(path);
+      if (keys.has(key)) continue;
+      keys.add(key);
+      const cached = cachedInspection(key);
+      if (cached) nextCached.set(key, cached);
+      else toInspect.push(path);
     }
     if (nextCached.size > 0) {
       setLiveMap((prev) => {
@@ -650,7 +620,7 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
     return () => {
       cancelled = true;
     };
-  }, [items, pathsSig]);
+  }, [pathsSig]);
 
   const handleOpenFile = useCallback(
     async (targetPath: string, revealOnly: boolean) => {
@@ -676,6 +646,13 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
       fallbackThumb?: string | null
     ) => {
       if (!targetPath) return;
+      if (onOpenSvg && sessionId && /\.svg$/i.test(targetPath)) {
+        const path = workspaceRelativeFile(workspacePath, targetPath);
+        if (path) {
+          onOpenSvg({ session_id: sessionId, path });
+          return;
+        }
+      }
       if (category === "image" && fallbackThumb && !hasDesktopBridge()) {
         onOpenImageLightbox({ src: fallbackThumb, name, path: targetPath });
         return;
@@ -703,6 +680,7 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
               mime: preview.mime,
               size: preview.size,
               text: preview.text,
+              truncated: preview.truncated,
             });
             return;
           }
@@ -723,7 +701,7 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
         setBusyPath(null);
       }
     },
-    [handleOpenFile, onError, onOpenImageLightbox, onOpenSvg, onPreviewArtifact]
+    [handleOpenFile, onError, onOpenImageLightbox, onOpenSvg, onPreviewArtifact, sessionId, workspacePath]
   );
 
   const handleDragFile = useCallback(
@@ -743,7 +721,7 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
 
   for (const item of items) {
     const live = liveMap.get(normalizePresentedPathKey(item.path));
-    const isDir = live ? Boolean(live.isDir) : item.is_dir;
+    const isDir = live?.exists ? Boolean(live.isDir) : item.is_dir;
     const category = live?.category || item.category;
     if (isDir) {
       folders.push({ item, live });
@@ -759,7 +737,7 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
       {title ? (
         <div className="cy-cf-header">
           <span className="cy-cf-header-title">{title}</span>
-          <span className="cy-cf-header-count cy-tabular">{items.length} 项</span>
+          <span className="cy-cf-header-count cy-tabular">{t("chat.cardItems", { count: items.length })}</span>
         </div>
       ) : null}
 
@@ -784,7 +762,7 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
                     onClick={() =>
                       void handlePreviewFile(effectivePath, displayName, "image", item.ext, thumb)
                     }
-                    title={`点击查看大图：${displayName}`}
+                    title={t("chat.attachmentImageZoom", { name: displayName })}
                   >
                     <img
                       src={thumb}
@@ -823,8 +801,8 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
                       type="button"
                       className="cy-cf-act-btn"
                       onClick={() => void handleOpenFile(effectivePath, true)}
-                      title="在资源管理器中定位"
-                      aria-label={`定位 ${displayName}`}
+                      title={t("chat.cardShowHere")}
+                      aria-label={t("chat.cardShowNamed", { name: displayName })}
                     >
                       <IconFolderOpen size={13} />
                     </button>
@@ -832,8 +810,8 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
                       type="button"
                       className="cy-cf-act-btn"
                       onClick={() => copyPath(effectivePath)}
-                      title={copiedKey === effectivePath ? "已复制路径" : "复制路径"}
-                      aria-label="复制路径"
+                      title={copiedKey === effectivePath ? t("chat.cardCopied") : t("chat.cardCopyPath")}
+                      aria-label={t("chat.cardCopyPath")}
                     >
                       {copiedKey === effectivePath ? (
                         <IconCheck size={13} className="cy-cf-copied-icon" />
@@ -863,7 +841,7 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
             const previewable = exists && canInlinePreviewFile(category, ext);
             const subParts: string[] = [];
             if (!exists) {
-              subParts.push("文件不存在");
+              subParts.push(t("chat.cardMissing"));
             } else {
               if (badge) subParts.push(badge);
               if (sizeLabel) subParts.push(sizeLabel);
@@ -910,8 +888,8 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
                       onClick={() =>
                         void handlePreviewFile(effectivePath, displayName, category, ext, null)
                       }
-                      title="快速预览"
-                      aria-label={`预览 ${displayName}`}
+                      title={t("chat.cardPreview")}
+                      aria-label={t("chat.attachmentPreview", { name: displayName })}
                     >
                       <IconEye size={13} />
                     </button>
@@ -921,8 +899,8 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
                     className="cy-cf-act-btn"
                     disabled={!exists}
                     onClick={() => void handleOpenFile(effectivePath, false)}
-                    title="打开文件"
-                    aria-label={`打开 ${displayName}`}
+                    title={t("chat.cardOpenFile")}
+                    aria-label={t("chat.cardOpenNamed", { name: displayName })}
                   >
                     <IconExternalLink size={13} />
                   </button>
@@ -931,8 +909,8 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
                     className="cy-cf-act-btn"
                     disabled={!exists}
                     onClick={() => void handleOpenFile(effectivePath, true)}
-                    title="在资源管理器中定位"
-                    aria-label={`定位 ${displayName}`}
+                    title={t("chat.cardShowHere")}
+                    aria-label={t("chat.cardShowNamed", { name: displayName })}
                   >
                     <IconFolderOpen size={13} />
                   </button>
@@ -940,8 +918,8 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
                     type="button"
                     className="cy-cf-act-btn"
                     onClick={() => copyPath(effectivePath)}
-                    title={copiedKey === effectivePath ? "已复制路径" : "复制路径"}
-                    aria-label="复制路径"
+                    title={copiedKey === effectivePath ? t("chat.cardCopied") : t("chat.cardCopyPath")}
+                    aria-label={t("chat.cardCopyPath")}
                   >
                     {copiedKey === effectivePath ? (
                       <IconCheck size={13} className="cy-cf-copied-icon" />
@@ -978,12 +956,13 @@ export const ChatFileShowcase = React.memo(function ChatFileShowcase({
 });
 
 export interface AutoMentionedFilesStripProps {
+  sessionId?: string;
   markdownText: string;
   isStreaming?: boolean;
   excludePaths?: ReadonlySet<string>;
   workspacePath?: string;
   onOpenSvg?: (doc: SvgDocumentRef) => void;
-  onOpenImageLightbox: (img: { src: string; name: string; path?: string }) => void;
+  onOpenImageLightbox: (img: LightboxImage) => void;
   onPreviewArtifact?: (preview: MediaPreview) => void;
   onError?: (msg: string) => void;
 }
@@ -995,6 +974,7 @@ export interface AutoMentionedFilesStripProps {
  */
 export const AutoMentionedFilesStrip = React.memo(function AutoMentionedFilesStrip({
   markdownText,
+  sessionId,
   isStreaming = false,
   excludePaths,
   workspacePath,
@@ -1005,10 +985,10 @@ export const AutoMentionedFilesStrip = React.memo(function AutoMentionedFilesStr
 }: AutoMentionedFilesStripProps) {
   const candidates = useMemo(() => {
     if (isStreaming || !markdownText) return [];
-    const extracted = extractMentionedLocalPaths(markdownText);
+    const extracted = extractMentionedLocalPaths(markdownText, workspacePath);
     if (!excludePaths || excludePaths.size === 0) return extracted;
     return extracted.filter((p) => !excludePaths.has(normalizePresentedPathKey(p)));
-  }, [excludePaths, isStreaming, markdownText]);
+  }, [excludePaths, isStreaming, markdownText, workspacePath]);
 
   const [verifiedItems, setVerifiedItems] = useState<PresentedChatFileItem[]>([]);
   const candidateSig = useMemo(() => candidates.join("|"), [candidates]);
@@ -1024,7 +1004,7 @@ export const AutoMentionedFilesStrip = React.memo(function AutoMentionedFilesStr
     const cachedResults = new Map<string, LocalFileInspectResult>();
     for (const p of candidates) {
       const key = normalizePresentedPathKey(p);
-      const hit = inspectCache.get(key);
+      const hit = cachedInspection(key);
       if (hit) {
         cachedResults.set(key, hit);
       } else {
@@ -1087,6 +1067,7 @@ export const AutoMentionedFilesStrip = React.memo(function AutoMentionedFilesStr
   return (
     <ChatFileShowcase
       items={verifiedItems}
+      sessionId={sessionId}
       compact
       workspacePath={workspacePath}
       onOpenSvg={onOpenSvg}

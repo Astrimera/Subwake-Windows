@@ -97,6 +97,8 @@ async fn git_output(cwd: &Path, overrides: &[String], args: &[&str]) -> Result<S
         "-c",
         "core.fsmonitor=false",
         "-c",
+        "core.quotePath=false",
+        "-c",
         "submodule.recurse=false",
         "-c",
         "diff.ignoreSubmodules=all",
@@ -133,7 +135,8 @@ async fn git_output(cwd: &Path, overrides: &[String], args: &[&str]) -> Result<S
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    // The leading space in a porcelain status record is the index column.
+    Ok(String::from_utf8_lossy(&output.stdout).trim_end_matches(['\r', '\n']).to_owned())
 }
 
 #[cfg(test)]
@@ -265,6 +268,36 @@ async fn validate_checkout(root: &Path, path: &Path) -> Result<()> {
 }
 
 impl Store {
+    // Resolve the current checkout without provisioning anything from a read.
+    // Only a chat with no worktree record may fall back to the shared project.
+    pub(crate) async fn agent_workspace(&self, chat_id: &str) -> Result<Value> {
+        let row: Option<TaskWorktree> = sqlx::query_as(
+            "SELECT w.* FROM task_worktrees w JOIN tasks t ON t.id=w.task_id
+             WHERE t.target_chat_id=? ORDER BY w.created_at DESC,w.task_id DESC LIMIT 1",
+        )
+        .bind(chat_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else { return Ok(json!({"kind":"shared"})) };
+        let _lock = self
+            .operation_lock(&format!("worktree:{}", row.task_id))
+            .await
+            .lock_owned()
+            .await;
+        let row = self.worktree_record(&row.task_id).await?;
+        let mut result = json!({
+            "kind":"worktree", "task_id":row.task_id, "state":row.state,
+            "branch_name":row.branch_name,
+        });
+        if row.state == "active" {
+            let root = self.worktree_project(&row).await?;
+            let path = validate_path(&self.root, &row)?;
+            validate_checkout(&root, &path).await?;
+            result["path"] = json!(path);
+        }
+        Ok(result)
+    }
+
     pub(crate) async fn locked_chat_worktree(
         &self,
         chat_id: &str,
@@ -371,7 +404,12 @@ impl Store {
         let git = if path.is_dir() {
             validate_checkout(&root, &path).await?;
             let head = run_git(&path, &["rev-parse", "--verify", "HEAD"]).await?;
-            let status = run_git(&path, &["status", "--porcelain"]).await?;
+            let status = run_git(
+                &path,
+                &["status", "--porcelain", "--untracked-files=all", "--ignored=matching"],
+            ).await?;
+            let ignored = status.lines().filter(|line| line.starts_with("!! ")).count();
+            let branch = run_git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
             let diff = run_git(
                 &path,
                 &[
@@ -384,7 +422,9 @@ impl Store {
                 ],
             )
             .await?;
-            json!({"head":head,"base_commit":row.base_commit,"dirty_files":status.lines().count(),"status":status,"diff_stat":diff})
+            json!({"head":head,"base_commit":row.base_commit,"branch":branch,
+                "dirty_files":status.lines().count() - ignored,"ignored_files":ignored,
+                "status":status,"diff_stat":diff})
         } else {
             json!({"missing":true})
         };

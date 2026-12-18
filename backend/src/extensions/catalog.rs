@@ -31,6 +31,7 @@ pub struct McpEntry {
 #[serde(deny_unknown_fields)]
 pub struct McpImport {
     pub file: PathBuf,
+    pub expected_digest: Option<String>,
     #[serde(default)]
     pub preview: bool,
     #[serde(default)]
@@ -63,6 +64,7 @@ pub(super) struct Plugin {
 }
 
 pub struct Catalog {
+    pub role_context: String,
     pub skills: Vec<Skill>,
     pub servers: Vec<McpEntry>,
 }
@@ -77,7 +79,8 @@ impl Store {
     pub async fn codex_context_revision(&self) -> Result<i64> {
         Ok(sqlx::query_scalar("SELECT COALESCE(MAX(seq),0) FROM events WHERE kind IN
             ('extensions.changed','extensions.authenticated','extensions.disconnected',
-             'roles.changed','permissions.changed','execpolicy.changed',
+             'roles.changed','permissions.changed','execpolicy.changed','prompt_injection.changed',
+             'model.preferences_changed','intensity.settings_changed','orchestration.settings_changed',
              'model.created','model.updated','model.saved','model.removed','model.deleted','project.created','project.updated')")
             .fetch_one(&self.pool).await?)
     }
@@ -94,7 +97,7 @@ impl Store {
             builtin_idx += 1;
         }
         list.insert(builtin_idx, crate::qq_bridge::installed());
-        Ok(json!({"skills":skills,"mcp_servers":servers,"plugins":plugins}))
+        Ok(json!({"skills":skills,"mcp_servers":servers,"plugins":plugins,"manual_selection":true}))
     }
 
     pub async fn skill_document(&self, id: String, project: Option<&str>) -> Result<String> {
@@ -147,11 +150,12 @@ impl Store {
 
     pub async fn import_mcp_servers(&self, request: McpImport) -> Result<Value> {
         let preview = request.preview;
-        let (format, parts) = tokio::task::spawn_blocking(move || {
+        let (format, parts, preview_digest) = tokio::task::spawn_blocking(move || {
             import::mcp_config::inspect(&request.file, request.format)
         })
         .await
         .map_err(Fault::internal)??;
+        crate::imports::check_preview(request.expected_digest.as_deref(), &preview_digest)?;
         if !preview && !parts.servers.is_empty() {
             let mut tx = self.write().await?;
             for server in &parts.servers {
@@ -161,7 +165,7 @@ impl Store {
             self.commit(tx).await?;
         }
         Ok(
-            json!({"preview":preview,"format":format,"mcp_servers":parts.servers,"report":parts.report}),
+            json!({"preview":preview,"preview_digest":preview_digest,"format":format,"mcp_servers":parts.servers,"report":parts.report}),
         )
     }
 
@@ -244,10 +248,34 @@ impl Store {
     pub async fn installed_catalog(&self) -> Result<Catalog> {
         let skills: Vec<Skill> = all(self, "skills").await?;
         let servers: Vec<McpEntry> = all(self, "mcp_servers").await?;
-        Ok(Catalog { skills, servers })
+        Ok(Catalog {
+            role_context: String::new(),
+            skills,
+            servers,
+        })
     }
 
-    pub async fn catalog(&self, settings: &ChatSettings) -> Result<Catalog> {
+    /// Resolve explicit choices, role and plugin contributions before applying
+    /// defaults. Execution and inspection must agree, even with no selections.
+    pub(crate) async fn runtime_catalog(&self, chat: &crate::types::Chat) -> Result<Catalog> {
+        let settings = &chat.settings;
+        let mut result = self.catalog(settings).await?;
+        if settings.role_id.is_none() {
+            if !settings.manual_skills && result.skills.is_empty() {
+                result.skills = all(self, "skills").await?;
+            }
+            if !settings.manual_mcp_servers
+                && result.servers.is_empty()
+                && chat.kind != "top"
+                && !chat.is_responsibility
+            {
+                result.servers = all(self, "mcp_servers").await?;
+            }
+        }
+        Ok(result)
+    }
+
+    async fn catalog(&self, settings: &ChatSettings) -> Result<Catalog> {
         let mut skills: BTreeSet<_> = settings.skills.iter().cloned().collect();
         let mut servers: BTreeSet<_> = settings.mcp_servers.iter().cloned().collect();
         let role = super::roles::optional(
@@ -262,7 +290,8 @@ impl Store {
             }
         }
         for selected in &settings.plugins {
-            if (cfg!(windows) && selected == crate::computer::ID) || selected == crate::qq_bridge::ID
+            if (cfg!(windows) && selected == crate::computer::ID)
+                || selected == crate::qq_bridge::ID
             {
                 continue;
             }
@@ -274,6 +303,9 @@ impl Store {
             return Err(Fault::invalid("too many enabled skill or MCP entries"));
         }
         let mut result = Catalog {
+            role_context: role
+                .map(|role| format!("\nSubwake role {}\n{}", role.name, role.instructions))
+                .unwrap_or_default(),
             skills: vec![],
             servers: vec![],
         };

@@ -1,7 +1,10 @@
 pub(crate) mod agent_architecture;
 mod agent_memory;
+mod answered_questions;
 mod approvals;
+mod command_review;
 mod chats;
+pub(crate) mod commitments;
 pub(crate) mod credentials;
 mod database_path;
 mod dispatch_receipts;
@@ -10,14 +13,17 @@ pub(crate) mod episodes;
 mod events;
 pub(crate) mod execpolicy;
 pub(crate) mod findings;
+pub(crate) mod history;
 mod inputs;
 mod migrate;
+pub(crate) mod model_retry;
 #[cfg(windows)]
 pub(crate) mod private_windows;
 pub(crate) mod paging;
 mod permissions;
 mod plans;
 pub(crate) mod probe_approval;
+pub mod prompt_injection;
 mod projects;
 mod recovery;
 mod restart;
@@ -60,7 +66,7 @@ pub(crate) use events::{event, insert_message};
 pub use migrate::VERSION as SCHEMA_VERSION;
 pub use permissions::{GlobalPermissions, PermissionPatch};
 pub use requests::Submission;
-pub(crate) use requests::{insert_submission, steer};
+pub(crate) use requests::{CommitmentRef, insert_submission, steer};
 pub(crate) use runs::RunLane;
 pub use snapshots::{FileEditRecord, ForkRequest, RewindRequest};
 pub use summaries::{Summary, SummarySettings};
@@ -86,6 +92,7 @@ pub struct Store {
     pub(crate) qq_delivery_lock: Arc<Mutex<()>>,
     pub(crate) terminal_grants: Arc<crate::process::terminal_grants::TerminalGrants>,
     pub(crate) cli_runtime: Arc<crate::acp::CliRuntimeTracker>,
+    review_client: Arc<tokio::sync::OnceCell<reqwest::Client>>,
     operation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
 }
 
@@ -126,6 +133,7 @@ impl Store {
             qq_delivery_lock: Arc::new(Mutex::new(())),
             terminal_grants: Arc::default(),
             cli_runtime: Arc::default(),
+            review_client: Arc::default(),
             operation_locks: Arc::new(Mutex::new(HashMap::new())),
         };
         snapshots::repair_legacy_forks(&store).await?;

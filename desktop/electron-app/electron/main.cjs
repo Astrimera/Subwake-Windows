@@ -46,7 +46,7 @@ const {
   stopEventStream,
 } = require("./coordinatorClient.cjs");
 const { DesktopUpdater } = require("./desktopUpdater.cjs");
-const { readInstallation } = require("./updateReleases.cjs");
+const { installationInfo } = require("./updateReleases.cjs");
 const { prepareUpdateInstaller } = require("./updateInstall.cjs");
 const { listenForAgentRestart } = require("./agentRestart.cjs");
 const { parseAgentRoleToml } = require("./nativeAppServerClient.cjs");
@@ -62,6 +62,7 @@ const {
 } = require("./gitWorkspace.cjs");
 const {
   WINDOWS_RESERVED_DEVICE_RE, assertSafeLocalPathString, openLocalPath, openResolvedLocalPath,
+  cacheAttachment, writeNewCopy,
 } = require("./localPathSafety.cjs");
 const {
   inspectLocalPaths,
@@ -177,8 +178,9 @@ const IMAGE_EXTENSIONS = new Set([
   ".bmp",
 ]);
 
-const MAX_AGENT_ROLE_BYTES = 512 * 1024;
+const { MAX_AGENT_ROLE_BYTES, revision: roleRevision, writeRoleFile, removeRoleFile } = require("./agentRoleFiles.cjs");
 const MAX_MARKDOWN_SAVE_BYTES = 32 * 1024 * 1024;
+const MAX_FOLLOWUPS_SAVE_BYTES = 16 * 1024 * 1024;
 const V1_MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const V1_TEXT_PREVIEW_MAX_BYTES = 256 * 1024;
 const V1_TEXT_MEDIA_TYPES = new Set([
@@ -227,6 +229,8 @@ const V1_TEXT_EXTENSIONS = new Set([
   ".ini",
   ".cfg",
   ".conf",
+  ".jsonc", ".kt", ".swift", ".cc", ".rb", ".php", ".bat", ".cmd",
+  ".vue", ".svelte", ".scss", ".less",
   ".env",
   ".lock",
   ".diff",
@@ -235,6 +239,7 @@ const V1_TEXT_EXTENSIONS = new Set([
 const SAFE_AGENT_ROLE_FILENAME_RE = /^[a-zA-Z0-9_-]{1,64}\.toml$/;
 const ALLOWED_NOTIFICATION_PAGES = new Set([
   "subwake",
+  "quick",
   "codex",
   "skills",
   "plugins",
@@ -268,6 +273,7 @@ let backendShutdownInFlight = false;
 let desktopPreferences = {
   closeToTray: true,
   notificationsEnabled: true,
+  notificationPreviews: true,
 };
 /** @type {AutomationsManager | null} */
 let automationsManager = null;
@@ -302,7 +308,7 @@ function getBuiltinBrowser() {
 /** @type {Set<import("electron").Notification>} */
 const activeNotifications = new Set();
 
-let currentTrayTooltip = "Subwake";
+let currentTrayMenuKey = "";
 let uiLogWriteQueue = Promise.resolve();
 
 const chatgptLogin = {
@@ -562,62 +568,61 @@ function getPreferencesFilePath() {
   return path.join(app.getPath("userData"), "preferences.json");
 }
 
-async function readPreferencesObject() {
+async function readPreferencesObject(forWrite = false) {
   try {
     const raw = await fs.promises.readFile(getPreferencesFilePath(), "utf8");
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? parsed
-      : {};
-  } catch {
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    throw new Error("Invalid preferences");
+  } catch (error) {
+    if (forWrite && error.code !== "ENOENT") {
+      throw new Error("Unable to read preferences.json. Your previous settings were left intact.");
+    }
     return {};
   }
 }
 
-async function loadDesktopPreferences() {
-  const prefs = await readPreferencesObject();
-  desktopPreferences = {
-    closeToTray: prefs.closeToTray !== false,
-    notificationsEnabled: prefs.notificationsEnabled !== false,
-  };
-  return { ...desktopPreferences };
+let preferenceQueue = Promise.resolve();
+function withPreferences(action) {
+  const pending = preferenceQueue.then(action);
+  preferenceQueue = pending.catch(() => {});
+  return pending;
 }
 
-async function saveDesktopPreferences(patch) {
-  const existing = await readPreferencesObject();
-  const nextCloseToTray =
-    patch && typeof patch === "object" && patch.closeToTray !== undefined
-      ? Boolean(patch.closeToTray)
-      : desktopPreferences.closeToTray;
-  const nextNotificationsEnabled =
-    patch && typeof patch === "object" && patch.notificationsEnabled !== undefined
-      ? Boolean(patch.notificationsEnabled)
-      : desktopPreferences.notificationsEnabled;
+function loadDesktopPreferences() {
+  return withPreferences(async () => {
+    const prefs = await readPreferencesObject();
+    desktopPreferences = {
+      closeToTray: prefs.closeToTray !== false,
+      notificationsEnabled: prefs.notificationsEnabled !== false,
+      notificationPreviews: prefs.notificationPreviews !== false,
+    };
+    return { ...desktopPreferences };
+  });
+}
 
-  const updated = {
-    ...existing,
-    closeToTray: nextCloseToTray,
-    notificationsEnabled: nextNotificationsEnabled,
-  };
+function saveDesktopPreferences(patch) {
+  return withPreferences(async () => {
+    const existing = await readPreferencesObject(true);
+    const next = {
+      closeToTray: patch?.closeToTray === undefined ? existing.closeToTray !== false : Boolean(patch.closeToTray),
+      notificationsEnabled: patch?.notificationsEnabled === undefined ? existing.notificationsEnabled !== false : Boolean(patch.notificationsEnabled),
+      notificationPreviews: patch?.notificationPreviews === undefined ? existing.notificationPreviews !== false : Boolean(patch.notificationPreviews),
+    };
+    const file = getPreferencesFilePath();
+    const temp = `${file}.${crypto.randomUUID()}.tmp`;
+    const data = JSON.stringify({ ...existing, ...next }, null, 2);
 
-  const filePath = getPreferencesFilePath();
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  const data = JSON.stringify(updated, null, 2);
-
-  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
-  await fs.promises.writeFile(tmpPath, data, "utf8");
-  try {
-    await fs.promises.rename(tmpPath, filePath);
-  } catch {
-    await fs.promises.writeFile(filePath, data, "utf8");
-    await fs.promises.unlink(tmpPath).catch(() => {});
-  }
-
-  desktopPreferences = {
-    closeToTray: nextCloseToTray,
-    notificationsEnabled: nextNotificationsEnabled,
-  };
-  return { ...desktopPreferences };
+    await fs.promises.mkdir(path.dirname(file), { recursive: true });
+    await fs.promises.writeFile(temp, data, { encoding: "utf8", flag: "wx" });
+    try {
+      await fs.promises.rename(temp, file);
+    } finally {
+      await fs.promises.unlink(temp).catch(() => {});
+    }
+    desktopPreferences = next;
+    return { ...next };
+  });
 }
 
 async function loadTraySettings() {
@@ -649,8 +654,11 @@ function showDesktopNotification(payload) {
   const body =
     typeof payload.body === "string" ? payload.body.trim().slice(0, 500) : "";
 
-  /** @type {{ sessionId?: string; threadId?: string; page?: string }} */
+  /** @type {{ sessionId?: string; threadId?: string; page?: string; deliverySeq?: number }} */
   const clickPayload = {};
+  if (payload.page === "automations" && Number.isSafeInteger(payload.deliverySeq) && payload.deliverySeq > 0) {
+    clickPayload.deliverySeq = payload.deliverySeq;
+  }
   if (typeof payload.sessionId === "string" && payload.sessionId.trim().length > 0) {
     clickPayload.sessionId = payload.sessionId.trim().slice(0, 160);
   }
@@ -677,9 +685,13 @@ function showDesktopNotification(payload) {
   }
 
   try {
+    const zh = payload.locale === "zh-CN" || (!payload.locale && app.getLocale().startsWith("zh"));
+    const privateBody = payload.urgent
+      ? (zh ? "有新事项需要处理，点击查看。" : "An item needs your attention. Click to view.")
+      : (zh ? "有新消息，点击查看。" : "New message. Click to view.");
     const notif = new Notification({
-      title,
-      body,
+      title: desktopPreferences.notificationPreviews ? title : "Subwake",
+      body: desktopPreferences.notificationPreviews ? body : privateBody,
       icon: resolveAppIcon(),
       urgency: payload.urgent ? "critical" : "normal",
     });
@@ -799,8 +811,9 @@ async function resolveExistingLocalDir(cwd) {
   let realPath;
   try {
     realPath = await fs.promises.realpath(resolved);
-  } catch {
-    throw new Error("Workspace directory does not exist");
+  } catch (error) {
+    if (error?.code !== "ENOENT" && error?.code !== "ENOTDIR") throw error;
+    throw Object.assign(new Error("Workspace directory does not exist"), { code: error.code });
   }
   assertSafeLocalPathString(realPath);
   if (/[\r\n]/.test(realPath)) {
@@ -808,7 +821,7 @@ async function resolveExistingLocalDir(cwd) {
   }
   const stat = await fs.promises.stat(realPath);
   if (!stat.isDirectory()) {
-    throw new Error("Target path must be a directory");
+    throw Object.assign(new Error("Target path must be a directory"), { code: "ENOTDIR" });
   }
   return realPath;
 }
@@ -881,6 +894,7 @@ async function launchWindowsEditor(target, realPath) {
 
   return {
     ok: false,
+    reason: "not_installed",
     error: isVsCode ? "VS Code not found on this machine" : "Cursor not found on this machine",
   };
 }
@@ -890,7 +904,14 @@ async function openWorkspaceInApp(cwd, target) {
     return { ok: false, error: "Unsupported external application target" };
   }
 
-  const realPath = await resolveExistingLocalDir(cwd);
+  let realPath;
+  try {
+    realPath = await resolveExistingLocalDir(cwd);
+  } catch (error) {
+    const reason = error?.code === "ENOENT" || error?.code === "ENOTDIR" ? "missing"
+      : error?.code === "EACCES" || error?.code === "EPERM" ? "denied" : undefined;
+    return { ok: false, reason, error: error?.message || "Workspace directory unavailable" };
+  }
 
   if (target === "explorer") {
     const openError = await shell.openPath(realPath);
@@ -958,6 +979,7 @@ async function openWorkspaceInApp(cwd, target) {
     }
     return {
       ok: false,
+      reason: "not_installed",
       error: target === "vscode" ? "VS Code not found" : "Cursor not found",
     };
   }
@@ -979,25 +1001,45 @@ function sanitizeSaveFileName(rawName, fallback = "export") {
   return cleaned;
 }
 
-async function saveMarkdownFileDialog(payload) {
+async function saveTextFileDialog(payload, format) {
+  const followups = format === "followups";
   if (!payload || typeof payload !== "object" || typeof payload.content !== "string") {
-    throw new Error("Invalid markdown save payload");
+    throw new Error(followups ? "Invalid follow-up save payload" : "Invalid markdown save payload");
   }
-  if (Buffer.byteLength(payload.content, "utf8") > MAX_MARKDOWN_SAVE_BYTES) {
-    throw new Error("Markdown content exceeds maximum allowed size");
+  if (Buffer.byteLength(payload.content, "utf8") > (followups ? MAX_FOLLOWUPS_SAVE_BYTES : MAX_MARKDOWN_SAVE_BYTES)) {
+    throw new Error(followups ? "Follow-up export exceeds 16 MiB" : "Markdown content exceeds maximum allowed size");
+  }
+  if (followups) {
+    let data;
+    try {
+      data = JSON.parse(payload.content);
+    } catch {
+      throw new Error("Invalid follow-up JSON");
+    }
+    if (data?.format !== "subwake.followups.v1" || !["all", "current"].includes(data.scope) ||
+        typeof data.exported_at !== "string" || !Number.isFinite(Date.parse(data.exported_at)) ||
+        !Array.isArray(data.commitments) || !Array.isArray(data.deliveries)) {
+      throw new Error("Invalid follow-up export");
+    }
   }
 
-  const sanitizedName = sanitizeSaveFileName(payload.defaultName, "export");
-  const defaultPath = sanitizedName.toLowerCase().endsWith(".md")
+  const extension = followups ? "json" : "md";
+  const sanitizedName = sanitizeSaveFileName(payload.defaultName, followups ? "followups" : "export");
+  const defaultPath = sanitizedName.toLowerCase().endsWith(`.${extension}`)
     ? sanitizedName
-    : `${sanitizedName}.md`;
+    : `${sanitizedName}.${extension}`;
 
   const result = await dialog.showSaveDialog(mainWindow, {
     defaultPath,
-    filters: [{ name: "Markdown", extensions: ["md"] }],
+    filters: [{ name: followups ? "JSON" : "Markdown", extensions: [extension] }],
   });
   if (result.canceled || !result.filePath) {
     return { canceled: true };
+  }
+  // The dialog filter is advisory on some platforms. Never write elsewhere
+  // by silently appending an extension after the user chose a destination.
+  if (followups && path.extname(result.filePath).toLowerCase() !== ".json") {
+    throw new Error("Select a .json file for the follow-up export");
   }
 
   await fs.promises.writeFile(result.filePath, payload.content, "utf8");
@@ -1438,7 +1480,7 @@ async function readAgentRolesInDir(dirPath, scope, readOnly) {
     }
     const fullPath = path.join(dirPath, name);
     try {
-      const stat = await fs.promises.stat(fullPath);
+      const stat = await fs.promises.lstat(fullPath);
       if (!stat.isFile() || stat.size > MAX_AGENT_ROLE_BYTES) {
         continue;
       }
@@ -1446,14 +1488,9 @@ async function readAgentRolesInDir(dirPath, scope, readOnly) {
       if (!isPathInsideDir(realFile, realDir)) {
         continue;
       }
-      const content = await fs.promises.readFile(realFile, "utf8");
-      results.push(
-        parseAgentRoleToml(content, {
-          scope,
-          path: fullPath,
-          readOnly,
-        })
-      );
+      const bytes = await fs.promises.readFile(realFile);
+      const entry = parseAgentRoleToml(bytes.toString("utf8"), { scope, path: fullPath, readOnly });
+      results.push({ ...entry, revision: roleRevision(realFile, bytes) });
     } catch {
       // skip unreadable or invalid files
     }
@@ -1551,23 +1588,16 @@ async function saveAgentRole(input) {
     throw new Error("Agent role path escaped target directory");
   }
 
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  await fs.promises.writeFile(tmpPath, content, "utf8");
-  try {
-    await fs.promises.rename(tmpPath, targetPath);
-  } catch {
-    await fs.promises.writeFile(targetPath, content, "utf8");
-    await fs.promises.unlink(tmpPath).catch(() => {});
-  }
-
-  return parseAgentRoleToml(content, {
+  const entry = parseAgentRoleToml(content, {
     scope,
     path: targetPath,
     readOnly: false,
   });
+  const revision = await writeRoleFile(targetPath, content, input.expectedRevision);
+  return { ...entry, revision };
 }
 
-async function deleteAgentRole(targetPath) {
+async function deleteAgentRole(targetPath, expectedRevision) {
   const safeInput = assertSafeLocalPathString(targetPath);
   const resolved = path.resolve(safeInput);
   const baseName = path.basename(resolved);
@@ -1619,7 +1649,7 @@ async function deleteAgentRole(targetPath) {
     );
   }
 
-  await fs.promises.unlink(realFile);
+  await removeRoleFile(realFile, expectedRevision);
   return { ok: true };
 }
 
@@ -1785,10 +1815,11 @@ async function handleChatgptConnection(body, requestId, timeout) {
 }
 
 function getWindowStateInfo() {
+  const live = mainWindow && !mainWindow.isDestroyed();
   return {
-    maximized: Boolean(
-      mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized()
-    ),
+    maximized: Boolean(live && mainWindow.isMaximized()),
+    hidden: !live || mainWindow.isMinimized() ||
+      (!mainWindow.isVisible() && !mainWindow.webContents.isOffscreen()),
     platform: process.platform,
   };
 }
@@ -1815,33 +1846,66 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
-function formatTrayTooltip(info) {
-  if (!info || typeof info !== "object") {
-    return "Subwake";
-  }
-  const clampCount = (v) =>
-    typeof v === "number" && Number.isFinite(v) && v > 0
-      ? Math.min(Math.floor(v), 9999)
-      : 0;
-  const running = clampCount(info.running);
-  const approvals = clampCount(info.approvals);
-  const unread = clampCount(info.unread);
+function trayCount(value) {
+  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, 9999) : 0;
+}
+
+function formatTrayTooltip(info, zh) {
+  const running = trayCount(info?.running);
+  const approvals = trayCount(info?.approvals);
+  const unread = trayCount(info?.unread);
+  const scheduled = trayCount(info?.scheduled);
   const parts = [];
-  if (running > 0) parts.push(`${running} running`);
-  if (approvals > 0) {
-    parts.push(`${approvals} pending approval${approvals === 1 ? "" : "s"}`);
-  }
-  if (unread > 0) parts.push(`${unread} unread`);
-  return parts.length > 0 ? `Subwake · ${parts.join(" · ")}` : "Subwake";
+  if (running) parts.push(zh ? `${running} 项运行中` : `${running} running`);
+  if (approvals) parts.push(zh ? `${approvals} 项待审批` : `${approvals} pending approval${approvals === 1 ? "" : "s"}`);
+  if (unread) parts.push(zh ? `${unread} 条未读` : `${unread} unread`);
+  if (scheduled) parts.push(zh ? `${scheduled} 项已安排` : `${scheduled} scheduled`);
+  return ["Subwake", ...parts].join(" · ");
+}
+
+function updateTrayMenu(zh, scheduled) {
+  const key = `${zh}:${scheduled}`;
+  if (currentTrayMenuKey === key) return;
+  const open = (command) => {
+    showMainWindow();
+    emitMenuCommand(command);
+  };
+  const schedules = zh ? "定时任务" : "Schedules";
+  const menu = Menu.buildFromTemplate([
+    { label: zh ? "显示 Subwake" : "Show Subwake", click: showMainWindow },
+    {
+      label: scheduled ? `${schedules} (${scheduled})` : schedules,
+      click: () => open("open-automations"),
+    },
+    { label: zh ? "监控台" : "Global Agents Monitor", click: () => open("open-monitor") },
+    { label: zh ? "设置" : "Settings", click: () => open("open-settings") },
+    { type: "separator" },
+    {
+      label: zh ? "隐藏窗口，保留后台运行" : "Hide window and keep running",
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+      },
+    },
+    {
+      label: zh ? "退出并停止后台任务" : "Quit and stop background tasks",
+      click: () => {
+        if (agentRestartReserved) return;
+        quitFromTray = true;
+        isQuitting = true;
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+  currentTrayMenuKey = key;
 }
 
 function updateTrayStatus(info) {
-  currentTrayTooltip = formatTrayTooltip(info);
-  if (!tray || tray.isDestroyed()) {
-    return { ok: false };
-  }
+  if (!tray || tray.isDestroyed()) return { ok: false };
   try {
-    tray.setToolTip(currentTrayTooltip);
+    const zh = info?.locale ? info.locale === "zh-CN" : app.getLocale().startsWith("zh");
+    tray.setToolTip(formatTrayTooltip(info, zh));
+    updateTrayMenu(zh, trayCount(info?.scheduled));
     return { ok: true };
   } catch {
     return { ok: false };
@@ -1866,38 +1930,9 @@ function installSystemTray() {
     } else {
       tray = new Tray(iconPath);
     }
-    tray.setToolTip(currentTrayTooltip);
-    const contextMenu = Menu.buildFromTemplate([
-      {
-        label: "Show Subwake",
-        click: () => showMainWindow(),
-      },
-      {
-        label: "Global Agents Monitor",
-        click: () => {
-          showMainWindow();
-          emitMenuCommand("open-monitor");
-        },
-      },
-      {
-        label: "Settings",
-        click: () => {
-          showMainWindow();
-          emitMenuCommand("open-settings");
-        },
-      },
-      { type: "separator" },
-      {
-        label: "Quit",
-        click: () => {
-          if (agentRestartReserved) return;
-          quitFromTray = true;
-          isQuitting = true;
-          app.quit();
-        },
-      },
-    ]);
-    tray.setContextMenu(contextMenu);
+    tray.setToolTip("Subwake");
+    currentTrayMenuKey = "";
+    updateTrayMenu(app.getLocale().startsWith("zh"), 0);
     tray.on("click", () => showMainWindow());
     tray.on("double-click", () => showMainWindow());
     nativeTheme.on("updated", () => {
@@ -2179,7 +2214,7 @@ function registerIpcHandlers() {
     assertTrustedSender(event);
     /** @type {import("electron").OpenDialogOptions} */
     const dialogOptions = {
-      properties: ["openFile", "multiSelections"],
+      properties: options?.multiple === false ? ["openFile"] : ["openFile", "multiSelections"],
     };
     if (options && typeof options === "object") {
       if (typeof options.title === "string" && options.title.trim().length > 0) {
@@ -2322,9 +2357,8 @@ function registerIpcHandlers() {
         }
         return getWindowStateInfo();
       case "close": {
-        const snapshot = getWindowStateInfo();
         mainWindow.close();
-        return snapshot;
+        return getWindowStateInfo();
       }
       case "getState":
         return getWindowStateInfo();
@@ -2348,9 +2382,9 @@ function registerIpcHandlers() {
     return saveAgentRole(input);
   });
 
-  ipcMain.handle("subwake:delete-agent-role", async (event, targetPath) => {
+  ipcMain.handle("subwake:delete-agent-role", async (event, targetPath, expectedRevision) => {
     assertTrustedSender(event);
-    return deleteAgentRole(targetPath);
+    return deleteAgentRole(targetPath, expectedRevision);
   });
 
   ipcMain.handle("subwake:get-tray-settings", async (event) => {
@@ -2381,6 +2415,11 @@ function registerIpcHandlers() {
   ipcMain.handle("subwake:get-update-status", (event) => {
     assertTrustedSender(event);
     return desktopUpdater.status();
+  });
+
+  ipcMain.handle("subwake:check-for-update", (event) => {
+    assertTrustedSender(event);
+    return desktopUpdater.checkNow();
   });
 
   ipcMain.handle("subwake:set-update-preferences", (event, patch) => {
@@ -2483,7 +2522,7 @@ function registerIpcHandlers() {
       payload && typeof payload === "object" && typeof payload.message === "string"
         ? payload.message
         : "";
-    return gitCommit(cwd, message, assertSafeLocalPathString);
+    return gitCommit(cwd, message, assertSafeLocalPathString, { expectedStaged: payload?.expectedStaged, confirmedTree: payload?.confirmedTree });
   });
 
   ipcMain.handle("subwake:read-codex-config", async (event) => {
@@ -2505,7 +2544,36 @@ function registerIpcHandlers() {
 
   ipcMain.handle("subwake:save-markdown", async (event, payload) => {
     assertTrustedSender(event);
-    return saveMarkdownFileDialog(payload);
+    return saveTextFileDialog(payload, "markdown");
+  });
+
+  ipcMain.handle("subwake:save-svg-copy", async (event, payload) => {
+    assertTrustedSender(event);
+    if (typeof payload?.content !== "string" ||
+        Buffer.byteLength(payload.content, "utf8") > 16 * 1024 * 1024) {
+      throw new Error("Invalid SVG or file too large");
+    }
+    const name = sanitizeSaveFileName(payload.name, "drawing").replace(/\.svg$/i, "");
+    const result = await dialog.showSaveDialog(mainWindow, {
+      defaultPath: name + "-copy.svg",
+      filters: [{ name: "SVG", extensions: ["svg"] }],
+    });
+    if (result.canceled || !result.filePath) return { canceled: true };
+    if (path.extname(result.filePath).toLowerCase() !== ".svg") return { error: "extension" };
+    try {
+      // This action must never bypass the editor's revision check by
+      // overwriting the original, even if it is selected in the dialog.
+      await fs.promises.writeFile(result.filePath, payload.content, { encoding: "utf8", flag: "wx" });
+    } catch (error) {
+      if (error?.code === "EEXIST") return { error: "exists" };
+      throw error;
+    }
+    return { canceled: false, path: result.filePath };
+  });
+
+  ipcMain.handle("subwake:save-followups", async (event, payload) => {
+    assertTrustedSender(event);
+    return saveTextFileDialog(payload, "followups");
   });
 
   ipcMain.handle("subwake:automations-list", async (event) => {
@@ -2516,6 +2584,11 @@ function registerIpcHandlers() {
   ipcMain.handle("subwake:automations-save", async (event, item) => {
     assertTrustedSender(event);
     return getAutomationsManager().save(item);
+  });
+
+  ipcMain.handle("subwake:automations-enabled", async (event, id, enabled) => {
+    assertTrustedSender(event);
+    return getAutomationsManager().setEnabled(id, enabled);
   });
 
   ipcMain.handle("subwake:automations-delete", async (event, id) => {
@@ -2633,9 +2706,14 @@ function registerIpcHandlers() {
     return getBackendCapabilities();
   });
 
-  ipcMain.handle("subwake:v1-file-content", async (event, fileId) => {
+  ipcMain.handle("subwake:v1-file-content", async (event, fileId, previewOnly) => {
     assertTrustedSender(event);
-    return handleV1FileContent(fileId);
+    return handleV1FileContent(fileId, previewOnly === true);
+  });
+
+  ipcMain.handle("subwake:v1-save-file", async (event, fileId) => {
+    assertTrustedSender(event);
+    return saveAttachmentAs(fileId);
   });
 
   ipcMain.handle("subwake:v1-open-file", async (event, opts) => {
@@ -2762,35 +2840,67 @@ function sanitizeV1CacheSegment(raw, fallback) {
   return cleaned;
 }
 
-async function handleV1FileContent(fileId) {
+async function handleV1FileContent(fileId, previewOnly = false) {
   const safeId = assertValidV1OpaqueId(fileId, "fileId");
   const encodedId = encodeURIComponent(safeId);
   const file = await v1Request("GET", `/files/${encodedId}`);
   const { buffer, contentType } = await v1RequestBinary(
     `/files/${encodedId}/content`
   );
-  const base64 = buffer.toString("base64");
   const rawMime =
     (file && typeof file.media_type === "string" && file.media_type) ||
     contentType ||
     "application/octet-stream";
   const baseMime = rawMime.split(";")[0].trim().toLowerCase();
 
-  /** @type {{ file: unknown; base64: string; dataUrl?: string; text?: string; truncated?: boolean }} */
-  const result = { file, base64 };
+  // Preview consumers only need the bounded text or image URL. Avoid sending
+  // an extra base64 copy of the entire attachment across IPC for each card.
+  /** @type {{ file: unknown; base64?: string; dataUrl?: string; text?: string; truncated?: boolean }} */
+  const result = { file };
+  if (!previewOnly) result.base64 = buffer.toString("base64");
   if (baseMime.startsWith("image/") && /^[a-z0-9.+_-]+\/[a-z0-9.+_-]+$/i.test(baseMime)) {
-    result.dataUrl = `data:${baseMime};base64,${base64}`;
+    result.dataUrl = `data:${baseMime};base64,${result.base64 ?? buffer.toString("base64")}`;
   }
   if (isV1TextPreviewable(baseMime, file?.name || "")) {
     if (buffer.length <= V1_TEXT_PREVIEW_MAX_BYTES) {
       result.text = buffer.toString("utf8");
       result.truncated = false;
     } else {
-      result.text = buffer.subarray(0, V1_TEXT_PREVIEW_MAX_BYTES).toString("utf8");
+      result.text = new TextDecoder().decode(buffer.subarray(0, V1_TEXT_PREVIEW_MAX_BYTES), { stream: true });
       result.truncated = true;
     }
   }
   return result;
+}
+
+function attachmentFileName(file) {
+  const name = typeof file?.name === "string" ? path.basename(file.name) : "attachment";
+  const { name: stem, ext } = path.parse(name);
+  // Preserve the actual extension even when truncating a long suggested name.
+  return /^[.][a-zA-Z0-9_-]{1,16}$/.test(ext)
+    ? sanitizeSaveFileName(stem, "attachment") + ext
+    : sanitizeSaveFileName(name, "attachment");
+}
+
+async function saveAttachmentAs(fileId) {
+  const encoded = encodeURIComponent(assertValidV1OpaqueId(fileId, "fileId"));
+  const file = await v1Request("GET", `/files/${encoded}`);
+  const chosen = await dialog.showSaveDialog(mainWindow, {
+    defaultPath: attachmentFileName(file),
+    properties: ["showOverwriteConfirmation", "createDirectory"],
+  });
+  if (chosen.canceled || !chosen.filePath) return { canceled: true };
+  const target = assertSafeLocalPathString(chosen.filePath);
+  const { buffer } = await v1RequestBinary(`/files/${encoded}/content`);
+  try {
+    await writeNewCopy(target, buffer);
+  } catch (error) {
+    if (error?.code === "EEXIST") return { error: "exists" };
+    if (error?.code === "ENOSPC") return { error: "space" };
+    if (error?.code === "EPERM" || error?.code === "EACCES") return { error: "denied" };
+    throw error;
+  }
+  return { path: target };
 }
 
 async function handleV1OpenFile(opts) {
@@ -2827,19 +2937,8 @@ async function handleV1OpenFile(opts) {
   }
 
   const { buffer } = await v1RequestBinary(`/files/${encodedId}/content`);
-  const cacheRoot = path.join(os.tmpdir(), "subwake-v1-files");
   const cacheId = sanitizeV1CacheSegment(file?.id || safeId, "file");
-  const cacheName = sanitizeSaveFileName(
-    path.basename(typeof file?.name === "string" ? file.name : "attachment"),
-    "attachment"
-  );
-  const fileDir = path.join(cacheRoot, cacheId);
-  const cachePath = path.join(fileDir, cacheName);
-  if (!isPathInsideDir(cachePath, cacheRoot)) {
-    throw new Error("Cached file path escaped temp directory");
-  }
-  await fs.promises.mkdir(fileDir, { recursive: true });
-  await fs.promises.writeFile(cachePath, buffer);
+  const cachePath = await cacheAttachment(os.tmpdir(), cacheId, attachmentFileName(file), buffer);
   const openRes = await safeOpenLocalPath(cachePath, reveal);
   return { ...openRes, path: cachePath };
 }
@@ -3015,12 +3114,12 @@ function createMainWindow() {
   });
 
   if (process.platform === "win32") {
-    configureInstalledWindow(mainWindow, {
-      shell,
-      appData: app.getPath("appData"),
-      desktop: app.getPath("desktop"),
+    void configureInstalledWindow(mainWindow, {
+      shell, app,
       execPath: process.execPath,
       iconPath,
+    }).catch(() => {
+      appendUiLogLine("[WARN] Windows taskbar identity unavailable");
     });
   }
   trackWindowState(mainWindow, app, initialState);
@@ -3165,6 +3264,9 @@ function createMainWindow() {
 
   mainWindow.on("maximize", broadcastWindowState);
   mainWindow.on("unmaximize", broadcastWindowState);
+  mainWindow.on("hide", broadcastWindowState);
+  mainWindow.on("show", broadcastWindowState);
+  mainWindow.on("minimize", broadcastWindowState);
   mainWindow.on("restore", broadcastWindowState);
   mainWindow.on("enter-full-screen", broadcastWindowState);
   mainWindow.on("leave-full-screen", broadcastWindowState);
@@ -3336,7 +3438,7 @@ if (!gotSingleInstanceLock) {
     await loadDesktopPreferences().catch(() => {});
     desktopUpdater = new DesktopUpdater({
       userData: app.getPath("userData"),
-      installation: readInstallation(process.execPath, app.getAppPath()),
+      ...installationInfo(process.execPath, app.getAppPath()),
       fetch: (url, options) => net.fetch(url, options),
       onChange: (state) => {
         const contents = mainWindow?.webContents;

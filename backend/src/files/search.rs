@@ -213,6 +213,124 @@ pub fn find(
     }))
 }
 
+/// Names only. A path suggestion is not permission to read or upload that file.
+/// Keep just the best few matches and bound work even for very wide directories.
+pub(crate) fn mention_candidates(root: &Path, query: &str) -> Result<Value> {
+    use std::collections::{BTreeSet, VecDeque};
+
+    const LIMIT: usize = 8;
+    const MAX_ENTRIES: usize = 24_000;
+    const MAX_DIRS: usize = 1_000;
+    let query = query.replace('\\', "/").to_lowercase();
+    let mut ranked = BTreeSet::new();
+    let mut pending = VecDeque::from([PathBuf::new()]);
+    let mut remaining = MAX_ENTRIES;
+    let mut directories = 1;
+    let mut truncated = false;
+    'scan: while let Some(relative) = pending.pop_front() {
+        let pinned = match Directory::pin(root, &root.join(&relative), false) {
+            Ok(dir) => dir,
+            Err(error) if relative.as_os_str().is_empty() => return Err(error),
+            Err(_) => continue,
+        };
+        let Ok(entries) = std::fs::read_dir(pinned.path()) else {
+            truncated = true;
+            continue;
+        };
+        let mut children = Vec::new();
+        for entry in entries {
+            if remaining == 0 {
+                truncated = true;
+                break 'scan;
+            }
+            remaining -= 1;
+            let Ok(entry) = entry else { continue };
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if name.starts_with('.') || name.contains('\\') {
+                continue;
+            }
+            let Ok(kind) = entry.file_type() else { continue };
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+                if !entry.metadata().is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0) {
+                    continue;
+                }
+            }
+            let lower = name.to_lowercase();
+            if kind.is_dir() {
+                if IGNORED_DIRS.contains(&lower.as_str()) || matches!(lower.as_str(), "out" | "coverage") {
+                    continue;
+                }
+                if directories < MAX_DIRS {
+                    directories += 1;
+                    children.push(relative.join(name));
+                } else {
+                    truncated = true;
+                }
+                continue;
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let path = relative.join(&name).to_string_lossy().replace('\\', "/");
+            let score = if lower == query {
+                0
+            } else if lower.starts_with(&query) {
+                1
+            } else if lower.contains(&query) {
+                2
+            } else if path.to_lowercase().contains(&query) {
+                3
+            } else {
+                continue;
+            };
+            if paths::relative(&path).is_err() {
+                continue;
+            }
+            ranked.insert((score, path.matches('/').count(), path.chars().count(), path));
+            if ranked.len() > LIMIT {
+                ranked.pop_last();
+                truncated = true;
+            }
+        }
+        children.sort_unstable();
+        pending.extend(children);
+    }
+    let files: Vec<_> = ranked.into_iter().map(|(_, _, _, path)| path).collect();
+    Ok(json!({ "files": files, "truncated": truncated }))
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    #[test]
+    fn suggests_relative_names_only_and_prefers_exact_over_partial() -> anyhow::Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = dunce::canonicalize(project.path())?;
+        for dir in ["文档", "target", ".git", "node_modules"] {
+            std::fs::create_dir(root.join(dir))?;
+            std::fs::write(root.join(dir).join("日报 文件.md"), "private contents")?;
+        }
+        std::fs::write(root.join("旧日报 文件.md"), "")?;
+        std::fs::write(root.join(".env"), "")?;
+        let matches = mention_candidates(&root, "日报 文件.MD")?;
+        assert_eq!(matches["files"], json!(["文档/日报 文件.md", "旧日报 文件.md"]));
+        assert_eq!(matches["truncated"], false);
+        assert_eq!(mention_candidates(&root, "文档\\日")?["files"], json!(["文档/日报 文件.md"]));
+        assert_eq!(mention_candidates(&root, "")?["files"].as_array().unwrap().len(), 2);
+        for i in 0..15 {
+            std::fs::write(root.join(format!("example{i}.txt")), "")?;
+        }
+        let result = mention_candidates(&root, "EXAMPLE")?;
+        assert_eq!(result["files"].as_array().unwrap().len(), 8);
+        assert_eq!(result["truncated"], true);
+        Ok(())
+    }
+}
+
 fn resolve_search_root(root: &Path, subpath: Option<&str>) -> Result<PathBuf> {
     let dir = match subpath.map(str::trim).filter(|s| !s.is_empty()) {
         Some(rel) => paths::existing(root, rel)?,

@@ -1,4 +1,5 @@
 import { useRoomDisclosure } from "../lib/useRoomDisclosure";
+import { useDictation } from "../lib/useDictation";
 import React, {
   useCallback,
   useEffect,
@@ -10,17 +11,18 @@ import React, {
 } from "react";
 import { useI18n } from "../i18n";
 import { ContextMeter } from "./ContextMeter";
+import { DraftAttachments } from "./DraftAttachments";
 import { getComposerDraft } from "../lib/composerDraft";
+import { positionComposerPopup } from "../lib/composerPopup";
 import {
   applyDroppedFilesToDraft,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   isExternalFileDrag,
-  resolveDroppedFiles,
+  attachDroppedFiles,
 } from "../lib/droppedFiles";
 import {
   basename,
   cn,
-  formatBytes,
-  modelEfforts,
   normalizePath,
 } from "../lib/format";
 import { desktopBridge, hasDesktopBridge, makeRequestId } from "../lib/ipc";
@@ -33,12 +35,24 @@ import {
   pairToLegacyIntensity,
 } from "../lib/intensity";
 import { normalizeChatgptServiceTier } from "../lib/v1Adapters";
+import { ModelFilter } from "./ModelFilter";
+import { catalogSearch } from "../lib/catalogSearch";
+import { composerModelCatalog, inheritedModelEffort, type ChatModelDefault, type ComposerModel } from "../lib/modelSelection";
 import { workApi } from "../lib/responsibilities";
+import { v1Api } from "../lib/v1Client";
+import { detectMentionAtCursor, insertFileMention, matchedPathIndices, type MentionTrigger } from "../lib/projectMentions";
+import { desktopPeers, desktopTextValid, isDesktopWorker, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
+import { DesktopHistoryButton } from "./DesktopMessages";
 import { CustomSelect } from "./CustomSelect";
+import { ComposerPromptInjectionPopover } from "./ComposerPromptInjectionPopover";
+import { ChatExtensions } from "./ChatExtensions";
+import { ProjectHookPermission } from "./pages/ProjectHookPermission";
 import { IntensitySliders } from "./IntensitySliders";
 import { PermissionMatrix } from "./PermissionMatrix";
+import { MAX_PROMPT_INJECTION_BYTES, summarizeActivePromptInjection } from "../lib/promptInjection";
 import type {
   ComposerAttachment,
+  MediaPreview,
   LocalProject,
   ModelConnections,
   ModelIntensity,
@@ -49,10 +63,12 @@ import type {
   TaskIntensity,
   TaskPrecision,
   V1AcpWorker,
+  V1ChatPromptInjection,
   V1ChatSettings,
   V1ExtensionsCatalog,
   V1GlobalPermissionPatch,
   V1GlobalPermissions,
+  V1PromptInjectionSettings,
   V1Role,
   V1ServiceTierOption,
 } from "../types/protocol";
@@ -67,9 +83,9 @@ import {
   IconFolder,
   IconFolderPlus,
   IconGauge,
-  IconImage,
   IconMic,
   IconMicOff,
+  IconMonitor,
   IconPaperclip,
   IconPlus,
   IconPuzzle,
@@ -98,15 +114,20 @@ export interface ComposerPrefill {
 
 export interface ComposerProps {
   mode: "coordinator" | "history" | "codex";
+  interactionActive?: boolean;
   variant?: "default" | "dot";
   isTopCoordinator?: boolean;
   draftKey: string;
+  onOpenPreview: (preview: MediaPreview) => void;
   contextChatId?: string;
+  contextProjectId?: string;
+  historyRevision?: number;
   disabled?: boolean;
   sending?: boolean;
   connections: ModelConnections | null;
   models: NativeModel[];
   selectedModel: string;
+  modelDefault?: ChatModelDefault;
   selectedEffort: string;
   taskIntensity: TaskIntensity;
   modelIntensity?: ModelIntensity;
@@ -123,10 +144,11 @@ export interface ComposerProps {
   installedPlugins?: ComposerInstalledPlugin[];
   placeholderOverride?: string;
   isRunning?: boolean;
+  queuedBehindDecision?: boolean;
   prefill?: ComposerPrefill | null;
   onConsumePrefill?: () => void;
   onInterrupt?: () => void;
-  onChangeModel: (model: string) => void;
+  onChangeModel: (model: string, option?: ComposerModel) => void;
   onChangeEffort: (effort: string) => void;
   onChangeServiceTier?: (tier: string | null) => void;
   onChangeIntensity?: (intensity: TaskIntensity) => void;
@@ -134,6 +156,8 @@ export interface ComposerProps {
   onChangeTaskPrecision?: (precision: TaskPrecision) => void;
   onChangeIntensityPair?: (modelIntensity: ModelIntensity, taskPrecision: TaskPrecision) => void;
   onOpenIntensitySettings?: () => void;
+  promptInjectionSettings?: V1PromptInjectionSettings | null;
+  onOpenPromptInjectionSettings?: () => void;
   onChangePermissions?: (perm: PermissionSelection) => void;
   onOpenModels?: () => void;
   onOpenCliWorkers?: () => void;
@@ -142,72 +166,58 @@ export interface ComposerProps {
   onChangeGlobalPermissions?: (patch: V1GlobalPermissionPatch) => void;
   v1Roles?: V1Role[];
   v1Extensions?: V1ExtensionsCatalog | null;
+  supportsProjectHooks?: boolean;
   globalCoordinator?: boolean;
   onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void> | void;
   onSubmit: (payload: {
     text: string;
     attachments: ComposerAttachment[];
     input: Array<Record<string, unknown>>;
+    injectedPrefix?: string;
   }) => Promise<void>;
 }
 
-type PopoverKind = "model" | "effort" | "speed" | "intensity" | "permissions" | "target" | null;
+type PopoverKind =
+  | "model"
+  | "effort"
+  | "speed"
+  | "intensity"
+  | "permissions"
+  | "target"
+  | "promptInjection"
+  | null;
 
-interface MentionTrigger {
-  start: number;
-  end: number;
-  query: string;
+
+// Require an explicit selection when several projects or providers match.
+function pickListOption(
+  event: React.KeyboardEvent<HTMLInputElement>, list: HTMLElement | null,
+  activeId: string | undefined, highlight: (id: string) => void, filtering: boolean,
+): boolean {
+  if (event.nativeEvent.isComposing || event.keyCode === 229 ||
+      !["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return false;
+  event.preventDefault();
+  event.stopPropagation();
+  const options = Array.from(list?.querySelectorAll<HTMLButtonElement>(
+    'button[role="option"]:enabled'
+  ) ?? []);
+  if (!options.length) return false;
+  const active = options.findIndex((option) => option.id === activeId);
+  if (event.key === "Enter") {
+    const option = active >= 0 ? options[active] : filtering && options.length === 1 ? options[0] : null;
+    option?.click();
+    return !!option;
+  }
+  const next = event.key === "ArrowDown" ? (active + 1) % options.length
+    : active <= 0 ? options.length - 1 : active - 1;
+  highlight(options[next].id);
+  options[next].scrollIntoView({ block: "nearest" });
+  return false;
 }
 
-interface SpeechRecognitionAlternativeLike {
-  readonly transcript: string;
-  readonly confidence: number;
-}
 
-interface SpeechRecognitionResultLike {
-  readonly isFinal: boolean;
-  readonly length: number;
-  readonly [index: number]: SpeechRecognitionAlternativeLike;
-}
-
-interface SpeechRecognitionResultListLike {
-  readonly length: number;
-  readonly [index: number]: SpeechRecognitionResultLike;
-}
-
-interface SpeechRecognitionEventLike extends Event {
-  readonly resultIndex: number;
-  readonly results: SpeechRecognitionResultListLike;
-}
-
-interface SpeechRecognitionErrorEventLike extends Event {
-  readonly error: string;
-  readonly message?: string;
-}
-
-interface SpeechRecognitionLike extends EventTarget {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  maxAlternatives: number;
-  onstart: ((this: SpeechRecognitionLike, ev: Event) => void) | null;
-  onend: ((this: SpeechRecognitionLike, ev: Event) => void) | null;
-  onerror: ((this: SpeechRecognitionLike, ev: SpeechRecognitionErrorEventLike) => void) | null;
-  onresult: ((this: SpeechRecognitionLike, ev: SpeechRecognitionEventLike) => void) | null;
-  start(): void;
-  stop(): void;
-  abort(): void;
-}
-
-type SpeechRecognitionConstructor = new () => SpeechRecognitionLike;
-
-const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 const CODE_EXT_RE =
   /\.(tsx?|jsx?|mjs|cjs|rs|py|go|java|kt|c|cc|cpp|h|hpp|cs|rb|php|swift|css|scss|less|html?|vue|svelte|json|toml|ya?ml|sql|sh|ps1|bat|md|mdx)$/i;
-const CJK_RE = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff00-\uffef]/;
 const MENTION_DEBOUNCE_MS = 140;
-const MENTION_LIMIT = 8;
-const MENTION_CANCEL_TOKEN = "composer-mention";
 
 const CANONICAL_EFFORTS = [
   "none",
@@ -256,57 +266,6 @@ const SERVICE_TIERS: Array<{
   { value: "flex", labelKey: "chat.serviceTierFlex" },
 ];
 
-interface UnifiedModelOption {
-  id: string;
-  label: string;
-  sublabel: string;
-  source: "api" | "openai";
-  isChatgpt: boolean;
-  efforts: string[];
-  serviceTiers: V1ServiceTierOption[];
-  defaultEffort?: string | null;
-}
-
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        resolve(reader.result);
-      } else {
-        reject(new Error("Could not read image data"));
-      }
-    };
-    reader.onerror = () => reject(reader.error || new Error("Failed to read file"));
-    reader.readAsDataURL(file);
-  });
-}
-
-function isImageFile(file: File): boolean {
-  return file.type.startsWith("image/") || IMAGE_EXT_RE.test(file.name);
-}
-
-function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | null {
-  if (typeof window === "undefined") return null;
-  const win = window as unknown as {
-    SpeechRecognition?: SpeechRecognitionConstructor;
-    webkitSpeechRecognition?: SpeechRecognitionConstructor;
-  };
-  return win.SpeechRecognition || win.webkitSpeechRecognition || null;
-}
-
-function appendTranscript(base: string, addition: string): string {
-  const clean = addition.trim();
-  if (!clean) return base;
-  if (!base) return clean;
-  if (/[\s\n]$/.test(base)) return `${base}${clean}`;
-  const lastChar = base.charAt(base.length - 1);
-  const firstChar = clean.charAt(0);
-  if (CJK_RE.test(lastChar) && CJK_RE.test(firstChar)) {
-    return `${base}${clean}`;
-  }
-  return `${base} ${clean}`;
-}
 
 function mergePrefillText(current: string, incoming: string): string {
   if (!current.trim()) {
@@ -320,21 +279,6 @@ function mergePrefillText(current: string, incoming: string): string {
   return `${cleanCurrent}\n\n${cleanIncoming}`;
 }
 
-function detectMentionAtCursor(value: string, cursor: number): MentionTrigger | null {
-  if (cursor <= 0 || cursor > value.length) return null;
-  const before = value.slice(0, cursor);
-  const match = /(?:^|\s)@([^\s@]+)$/.exec(before);
-  if (!match) return null;
-  const query = match[1];
-  if (!query) return null;
-  const atIndex = cursor - query.length - 1;
-  if (atIndex < 0 || value.charAt(atIndex) !== "@") return null;
-  return {
-    start: atIndex,
-    end: cursor,
-    query,
-  };
-}
 
 function isAbsoluteFilePath(p: string): boolean {
   return /^(?:[a-zA-Z]:[\\/]|\/|\\\\)/.test(p);
@@ -433,15 +377,20 @@ export function Composer(props: ComposerProps) {
 
 function DraftComposer({
   mode,
+  interactionActive = true,
   variant = "default",
   isTopCoordinator = false,
   draftKey,
+  onOpenPreview,
   contextChatId,
+  contextProjectId,
+  historyRevision,
   disabled = false,
   sending = false,
   connections,
   models,
   selectedModel,
+  modelDefault,
   selectedEffort,
   taskIntensity,
   modelIntensity,
@@ -458,6 +407,7 @@ function DraftComposer({
   installedPlugins,
   placeholderOverride,
   isRunning = false,
+  queuedBehindDecision = false,
   prefill,
   onConsumePrefill,
   onInterrupt,
@@ -469,6 +419,8 @@ function DraftComposer({
   onChangeTaskPrecision,
   onChangeIntensityPair,
   onOpenIntensitySettings,
+  promptInjectionSettings = null,
+  onOpenPromptInjectionSettings,
   onChangePermissions,
   onOpenModels,
   onOpenCliWorkers,
@@ -477,15 +429,16 @@ function DraftComposer({
   onChangeGlobalPermissions,
   v1Roles,
   v1Extensions,
+  supportsProjectHooks,
   globalCoordinator = false,
   onChangeV1Settings,
   onSubmit,
 }: ComposerProps) {
   const { t, locale } = useI18n();
   const store = getComposerDraft(draftKey);
-  const { content, sending: localSending } = useSyncExternalStore(store.subscribe, store.snapshot);
+  const { content, sending: localSending, reading, storageError, oneShotPrefix } = useSyncExternalStore(store.subscribe, store.snapshot);
   const { text, attachments, mentions } = content;
-  const { setText, setAttachments } = store;
+  const { setText, setAttachments, setOneShotPrefix } = store;
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
   const { shown: paintedMenu, closingProps } = useRoomDisclosure(openMenu);
   const isDot = variant === "dot";
@@ -495,6 +448,26 @@ function DraftComposer({
   const [dragging, setDragging] = useState(false);
   const [dropHint, setDropHint] = useState("");
   const [sendLaunching, setSendLaunching] = useState(false);
+  const devModeEnabled = Boolean(promptInjectionSettings?.developer_mode);
+  const prefixTooLarge = useMemo(() => devModeEnabled && oneShotPrefix.length > 0 &&
+    new TextEncoder().encode(oneShotPrefix).length > MAX_PROMPT_INJECTION_BYTES,
+    [devModeEnabled, oneShotPrefix]);
+
+  const injectionSummary = useMemo(
+    () =>
+      summarizeActivePromptInjection(
+        promptInjectionSettings,
+        v1ChatSettings?.prompt_injection,
+        oneShotPrefix
+      ),
+    [oneShotPrefix, promptInjectionSettings, v1ChatSettings?.prompt_injection]
+  );
+
+  useEffect(() => {
+    if (!devModeEnabled && openMenu === "promptInjection") {
+      setOpenMenu(null);
+    }
+  }, [devModeEnabled, openMenu]);
 
   // @file mention autocomplete state
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null);
@@ -502,28 +475,29 @@ function DraftComposer({
   const [mentionMatches, setMentionMatches] = useState<NativeFuzzyFileMatch[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
   const [mentionHasResult, setMentionHasResult] = useState(false);
-  const [mentionOffline, setMentionOffline] = useState(false);
+  const [mentionError, setMentionError] = useState(false);
+  const [mentionTruncated, setMentionTruncated] = useState(false);
+  const mentionListId = React.useId();
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
 
-  // Voice dictation state
-  const voiceSupported = useMemo(() => Boolean(getSpeechRecognitionCtor()), []);
-  const [isListening, setIsListening] = useState(false);
-  const [interimTranscript, setInterimTranscript] = useState("");
-  const [voiceHint, setVoiceHint] = useState("");
+  const {
+    supported: voiceSupported, listening: isListening, hint: voiceHint,
+    status: voiceStatus, toggle: toggleVoice, stop: stopVoice,
+  } = useDictation(store, interactionActive && !disabled && !sending && !localSending);
 
   const shellRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const mentionListRef = useRef<HTMLDivElement | null>(null);
   const targetSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const targetListRef = useRef<HTMLDivElement | null>(null);
+  const targetListId = React.useId();
+  const [highlightedTarget, setHighlightedTarget] = useState<string>();
   const composingRef = useRef(false);
   const dragDepthRef = useRef(0);
   const textRef = useRef<string>(text);
   textRef.current = text;
   const lastPrefillNonceRef = useRef<number | null>(null);
   const prefillRafRef = useRef<number | null>(null);
-  const mentionReqSeqRef = useRef(0);
-  const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
-  const voiceHintTimerRef = useRef<number | null>(null);
   const dropHintTimerRef = useRef<number | null>(null);
   const sendLaunchTimerRef = useRef<number | null>(null);
 
@@ -536,50 +510,22 @@ function DraftComposer({
     return "";
   }, [newChatTarget, workspaceRoot]);
 
+  const mentionProjectId = newChatTarget?.kind === "project" && newChatTarget.projectId
+    ? newChatTarget.projectId
+    : contextProjectId && effectiveWorkspaceRoot ? contextProjectId
+    : projects?.find((p) => effectiveWorkspaceRoot && normalizePath(p.cwd) === normalizePath(effectiveWorkspaceRoot))?.id;
+  const mentionQuery = mentionTrigger?.query ?? "";
   const mentionKey = mentionTrigger ? `${mentionTrigger.start}:${mentionTrigger.query}` : null;
   const mentionActive = Boolean(
-    effectiveWorkspaceRoot &&
+    mentionProjectId &&
       mentionTrigger &&
-      mentionTrigger.query.length >= 1 &&
       mentionKey !== mentionDismissedKey &&
       !disabled
   );
   const showMentionPopover = Boolean(
-    mentionActive && !mentionOffline && (mentionLoading || mentionHasResult)
+    mentionActive && (mentionLoading || mentionHasResult || mentionError)
   );
 
-  const stopVoiceRecognition = useCallback((abort = false) => {
-    const rec = recognitionRef.current;
-    recognitionRef.current = null;
-    if (rec) {
-      rec.onstart = null;
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
-      try {
-        if (abort) {
-          rec.abort();
-        } else {
-          rec.stop();
-        }
-      } catch {
-        // ignore recognition stop errors
-      }
-    }
-    setIsListening(false);
-    setInterimTranscript("");
-  }, []);
-
-  const flashVoiceHint = useCallback((message: string) => {
-    setVoiceHint(message);
-    if (voiceHintTimerRef.current !== null) {
-      window.clearTimeout(voiceHintTimerRef.current);
-    }
-    voiceHintTimerRef.current = window.setTimeout(() => {
-      setVoiceHint("");
-      voiceHintTimerRef.current = null;
-    }, 4200);
-  }, []);
 
   const flashDropHint = useCallback((message: string) => {
     if (!message) return;
@@ -593,13 +539,8 @@ function DraftComposer({
     }, 3200);
   }, []);
 
-  // Cleanup voice recognition & timers on unmount
   useEffect(() => {
     return () => {
-      stopVoiceRecognition(true);
-      if (voiceHintTimerRef.current !== null) {
-        window.clearTimeout(voiceHintTimerRef.current);
-      }
       if (dropHintTimerRef.current !== null) {
         window.clearTimeout(dropHintTimerRef.current);
       }
@@ -610,7 +551,7 @@ function DraftComposer({
         window.cancelAnimationFrame(prefillRafRef.current);
       }
     };
-  }, [stopVoiceRecognition]);
+  }, []);
 
   // Apply explicit prefill payloads (Skill handoff, Quote Message, Review Git Changes)
   useEffect(() => {
@@ -644,18 +585,36 @@ function DraftComposer({
     const el = textareaRef.current;
     if (!el) return;
     const minHeight = isDot ? 34 : 42;
-    const maxHeight = 220;
-    if (!text) {
-      el.style.height = `${minHeight}px`;
+    const workspace = el.closest<HTMLElement>(".cy-chat-workspace");
+    let width = -1;
+    let height = -1;
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      const available = workspace?.clientHeight || window.innerHeight;
+      if (el.offsetWidth === width && available === height) return;
+      width = el.offsetWidth;
+      height = available;
+      const maxHeight = Math.min(220, Math.max(78, Math.floor(available * 0.32)));
       el.style.overflowY = "hidden";
-      return;
-    }
-    el.style.overflowY = "hidden";
-    el.style.height = `${minHeight}px`;
-    const measured = el.scrollHeight;
-    const nextHeight = Math.max(minHeight, Math.min(measured, maxHeight));
-    el.style.height = `${nextHeight}px`;
-    el.style.overflowY = measured > maxHeight ? "auto" : "hidden";
+      el.style.height = `${minHeight}px`;
+      if (!text) return;
+      const measured = el.scrollHeight;
+      el.style.height = `${Math.max(minHeight, Math.min(measured, maxHeight))}px`;
+      el.style.overflowY = measured > maxHeight ? "auto" : "hidden";
+    };
+    measure();
+    // Measure after layout. Resizing the textarea synchronously in its own
+    // observer also invalidates the parent message stream in the same frame.
+    const observer = new ResizeObserver(() => {
+      if (!frame) frame = requestAnimationFrame(measure);
+    });
+    observer.observe(el);
+    if (workspace) observer.observe(workspace);
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
   }, [text, draftKey, isDot]);
 
   useEffect(() => {
@@ -682,32 +641,55 @@ function DraftComposer({
   }, [projects]);
 
   const showTargetSearch = sortedProjects.length > 5;
+  const filteringTarget = showTargetSearch && Boolean(targetSearch.trim());
+  const filterTargets = (query: string) => {
+    setHighlightedTarget(undefined);
+    setTargetSearch(query);
+    if (targetListRef.current) targetListRef.current.scrollTop = 0;
+  };
 
   const filteredProjects = useMemo(() => {
-    const q = targetSearch.trim().toLowerCase();
+    const q = showTargetSearch ? targetSearch.trim().toLowerCase() : "";
     if (!q) return sortedProjects;
     return sortedProjects.filter((p) => {
       const label = (p.label || basename(p.cwd)).toLowerCase();
       return label.includes(q) || p.cwd.toLowerCase().includes(q);
     });
-  }, [sortedProjects, targetSearch]);
+  }, [sortedProjects, targetSearch, showTargetSearch]);
 
   // Reset target search whenever target popover closes, and auto-focus search input when opened
   useEffect(() => {
     if (openMenu !== "target") {
       setTargetSearch("");
+      setHighlightedTarget(undefined);
       return;
     }
-    if (!showTargetSearch) return;
     const frame = window.requestAnimationFrame(() => {
-      targetSearchInputRef.current?.focus();
+      targetSearchInputRef.current?.focus({ preventScroll: true });
+      targetListRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
     });
     return () => window.cancelAnimationFrame(frame);
   }, [openMenu, showTargetSearch]);
 
+  useLayoutEffect(() => {
+    if (!shellRef.current || !paintedMenu) return;
+    return positionComposerPopup(shellRef.current,
+      `[data-cy-popover="${paintedMenu}"] > :is(.cy-target-popover, .cy-popover-menu)`);
+  }, [paintedMenu]);
+  useLayoutEffect(() => {
+    if (!shellRef.current || !showMentionPopover) return;
+    return positionComposerPopup(shellRef.current, ".cy-mention-popover");
+  }, [showMentionPopover]);
+
   // Close popovers, dot tools tray & mention menu on outside click, Escape, or window blur
   useEffect(() => {
     if (!openMenu && !showMentionPopover && !dotToolsOpen) return;
+    if (!interactionActive) {
+      setOpenMenu(null);
+      setDotToolsOpen(false);
+      if (showMentionPopover && mentionKey) setMentionDismissedKey(mentionKey);
+      return;
+    }
     const handlePointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       const el = target instanceof Element ? target : target?.parentElement ?? null;
@@ -730,13 +712,18 @@ function DraftComposer({
     };
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
-        if (composingRef.current || event.isComposing) return;
+        if (composingRef.current || event.isComposing || event.defaultPrevented || event.keyCode === 229) return;
+        event.preventDefault();
         event.stopPropagation();
         if (showMentionPopover && mentionKey) {
           setMentionDismissedKey(mentionKey);
         } else if (openMenu) {
+          shellRef.current?.querySelector<HTMLButtonElement>(
+            `[data-cy-popover="${openMenu}"] > button`
+          )?.focus({ preventScroll: true });
           setOpenMenu(null);
         } else if (dotToolsOpen) {
+          shellRef.current?.querySelector<HTMLButtonElement>(".cy-composer-dot-tune")?.focus({ preventScroll: true });
           setDotToolsOpen(false);
         }
       }
@@ -752,34 +739,43 @@ function DraftComposer({
       document.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("blur", handleWindowBlur);
     };
-  }, [dotToolsOpen, mentionKey, openMenu, showMentionPopover]);
+  }, [dotToolsOpen, interactionActive, mentionKey, openMenu, showMentionPopover]);
 
-  // Debounced fuzzyFileSearch RPC for @file mentions
+  // A stale response must never select a path for a different cursor or workspace.
   useEffect(() => {
-    if (!mentionActive || !mentionTrigger || !effectiveWorkspaceRoot) {
-      setMentionLoading(false);
-      if (!mentionTrigger) {
-        setMentionMatches([]);
-        setMentionHasResult(false);
-        setMentionOffline(false);
-      }
-      return;
-    }
-
-    if (!hasDesktopBridge()) {
-      setMentionLoading(false);
-      setMentionOffline(true);
-      setMentionMatches([]);
-      return;
-    }
-
-    // Legacy Codex app-server fuzzyFileSearch RPC removed in Subwake v0.3.0
     setMentionMatches([]);
     setMentionHasResult(false);
-    setMentionLoading(false);
-    setMentionOffline(true);
-    return undefined;
-  }, [effectiveWorkspaceRoot, mentionActive, mentionTrigger]);
+    setMentionTruncated(false);
+    setMentionError(false);
+    setMentionActiveIndex(0);
+    if (!mentionActive || !mentionProjectId || !hasDesktopBridge()) {
+      setMentionLoading(false);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    setMentionLoading(true);
+    const timer = window.setTimeout(async () => {
+      try {
+        const { files, truncated } = await v1Api.projectFileMatches(mentionProjectId, mentionQuery, contextChatId, signal);
+        if (signal.aborted) return;
+        setMentionMatches(files.map((file) => ({
+          path: file, root: effectiveWorkspaceRoot, match_type: "file",
+          score: 0, file_name: basename(file), indices: matchedPathIndices(file, mentionQuery),
+        })));
+        setMentionTruncated(truncated);
+        setMentionHasResult(true);
+      } catch {
+        if (!signal.aborted) setMentionError(true);
+      } finally {
+        if (!signal.aborted) setMentionLoading(false);
+      }
+    }, MENTION_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [contextChatId, effectiveWorkspaceRoot, mentionActive, mentionProjectId, mentionQuery]);
 
   // Keep active mention item scrolled into view during keyboard navigation
   useEffect(() => {
@@ -812,13 +808,7 @@ function DraftComposer({
         match,
         effectiveWorkspaceRoot
       );
-      const before = text.slice(0, mentionTrigger.start);
-      const after = text.slice(mentionTrigger.end);
-      const needsTrailingSpace = after.length === 0 || !/^\s/.test(after);
-      const inserted = `@${relativePath}${needsTrailingSpace ? " " : ""}`;
-      const nextText = `${before}${inserted}${after}`;
-      const nextCursor =
-        before.length + inserted.length + (!needsTrailingSpace && after.startsWith(" ") ? 1 : 0);
+      const { text: nextText, cursor: nextCursor } = insertFileMention(text, mentionTrigger, relativePath);
 
       store.addMention({
         name: match.file_name || relativePath.split("/").pop() || relativePath,
@@ -844,136 +834,33 @@ function DraftComposer({
     [effectiveWorkspaceRoot, mentionTrigger, text]
   );
 
-  // Build unified model options from connections.preferenceModels + gated native OpenAI models
-  const modelOptions = useMemo<UnifiedModelOption[]>(() => {
-    const list: UnifiedModelOption[] = [];
-    const seenIds = new Set<string>();
-    const seenOpenaiSlugs = new Set<string>();
-    const allowNativeOpenAI = Boolean(connections?.openai || connections?.chatgpt);
-    const customModelById = new Map((connections?.models || []).map((m) => [m.id, m]));
-    const customModelIds = new Set(customModelById.keys());
-
-    const isPlaceholderModel = (id: string | undefined | null, model?: string | null): boolean =>
-      !id || id === "subwake-unconfigured" || model === "subwake-unconfigured";
-
-    const nativeById = new Map<string, NativeModel>();
-    for (const m of models) {
-      if (isPlaceholderModel(m.id, m.model)) continue;
-      nativeById.set(m.id, m);
-      if (m.model) nativeById.set(m.model, m);
-    }
-
-    for (const pref of connections?.preferenceModels || []) {
-      if (isPlaceholderModel(pref.id, pref.model)) continue;
-      if (pref.source === "openai" && !allowNativeOpenAI) continue;
-      if (seenIds.has(pref.id)) continue;
-      const customMatch = customModelById.get(pref.id);
-      const nativeMatch = nativeById.get(pref.id) || nativeById.get(pref.model);
-      const efforts = customMatch
-        ? customMatch.efforts || []
-        : pref.efforts && pref.efforts.length > 0
-          ? pref.efforts
-          : modelEfforts(nativeMatch);
-      list.push({
-        id: pref.id,
-        label: pref.name || pref.model || pref.id,
-        sublabel: pref.model && pref.model !== pref.name ? pref.model : "",
-        source: pref.source,
-        isChatgpt: pref.auth === "chatgpt" || pref.source === "openai",
-        efforts,
-        serviceTiers: pref.serviceTiers || nativeMatch?.serviceTiers || [],
-        defaultEffort: nativeMatch?.defaultReasoningEffort ?? null,
-      });
-      seenIds.add(pref.id);
-      if (pref.source === "openai") {
-        seenOpenaiSlugs.add(pref.id);
-        if (pref.model) seenOpenaiSlugs.add(pref.model);
-      }
-    }
-
-    for (const custom of connections?.models || []) {
-      if (isPlaceholderModel(custom.id, custom.model)) continue;
-      if (seenIds.has(custom.id)) continue;
-      const nativeMatch = nativeById.get(custom.id) || nativeById.get(custom.model);
-      const efforts =
-        custom.efforts && custom.efforts.length > 0
-          ? custom.efforts
-          : modelEfforts(nativeMatch);
-      list.push({
-        id: custom.id,
-        label: custom.name || custom.model || custom.id,
-        sublabel: custom.model && custom.model !== custom.name ? custom.model : "",
-        source: "api",
-        isChatgpt: false,
-        efforts,
-        serviceTiers: [],
-        defaultEffort: nativeMatch?.defaultReasoningEffort ?? null,
-      });
-      seenIds.add(custom.id);
-    }
-
-    if (allowNativeOpenAI) {
-      for (const native of models) {
-        if (
-          native.hidden ||
-          isPlaceholderModel(native.id, native.model) ||
-          native.id.startsWith("subwake-custom-") ||
-          customModelIds.has(native.id)
-        ) {
-          continue;
-        }
-        if (
-          seenIds.has(native.id) ||
-          seenOpenaiSlugs.has(native.id) ||
-          (native.model && seenOpenaiSlugs.has(native.model))
-        ) {
-          continue;
-        }
-        list.push({
-          id: native.id,
-          label: native.displayName || native.model || native.id,
-          sublabel:
-            native.model && native.model !== native.displayName ? native.model : "",
-          source: "openai",
-          isChatgpt: native.auth !== "api",
-          efforts: modelEfforts(native),
-          serviceTiers: native.serviceTiers || [],
-          defaultEffort: native.defaultReasoningEffort ?? null,
-        });
-        seenIds.add(native.id);
-        seenOpenaiSlugs.add(native.id);
-        if (native.model) seenOpenaiSlugs.add(native.model);
-      }
-    }
-
-    return list;
-  }, [connections, models]);
-
+  const catalog = useMemo(() => composerModelCatalog(models, connections), [models, connections]);
+  const modelOptions = catalog.options;
   const modelReference = selectedModel && selectedModel !== "subwake-unconfigured" ? selectedModel : null;
-  const activeModelOption = useMemo(() => {
-    if (modelReference) {
-      const exact = modelOptions.find((model) => model.id === modelReference);
-      if (exact) return exact;
-      const aliases = modelOptions.filter((model) => (model.sublabel || model.label) === modelReference);
-      return aliases.length === 1 ? aliases[0] : null;
-    }
-    const defaultNative = models.find(
-      (m) => m.isDefault && m.id !== "subwake-unconfigured" && m.model !== "subwake-unconfigured"
-    );
-    if (defaultNative) {
-      return modelOptions.find((m) => m.id === defaultNative.id) || null;
-    }
-    return modelOptions[0] || null;
-  }, [modelOptions, models, modelReference]);
+  const defaultModelOption = modelDefault?.unresolved ? undefined
+    : modelDefault?.id ? modelOptions.find((entry) => entry.id === modelDefault.id) : catalog.resolve(null);
+  const defaultSource = modelDefault?.unresolved ? t("chat.roleModelUnmapped")
+    : modelDefault?.source === "role" ? t("chat.modelRoleDefault")
+    : modelDefault?.source === "lead" ? t("chat.modelLeadDefault") : t("chat.modelDefault");
+  const activeModelOption = modelReference ? catalog.resolve(modelReference) : defaultModelOption;
+  const inheritedEffort = inheritedModelEffort(modelDefault, activeModelOption?.id, activeModelOption?.efforts ?? []);
+  const displayedEffort = selectedEffort || inheritedEffort;
+  const sourceLabel = (option: ComposerModel) => option.isChatgpt
+    ? t("models.sourceChatgpt")
+    : [t("models.sourceApi"), option.providerName].filter(Boolean).join(" · ");
+  const modelTitle = (option: ComposerModel) => [
+    option.label, option.model !== option.label && option.model, sourceLabel(option),
+  ].filter(Boolean).join(" · ");
 
   const contextModel = models.find((m) => m.id === activeModelOption?.id);
   const contextMeter = !v1ChatSettings?.acp_worker_id && contextChatId && contextModel?.contextTokens ? (
-    <ContextMeter key={contextChatId} chatId={contextChatId} modelId={contextModel.id}
+    <ContextMeter key={`${contextChatId}:${v1ChatSettings?.agent_mode || ""}:${historyRevision ?? 0}`} chatId={contextChatId} modelId={contextModel.id}
       windowTokens={contextModel.contextTokens} />
   ) : null;
-  const activeModelLabel = !modelReference
-    ? t("chat.modelDefault")
-    : activeModelOption?.label || t("models.unavailableModel", { id: modelReference });
+  const defaultLabel = [defaultSource, defaultModelOption?.label].filter(Boolean).join(" · ");
+  const activeModelLabel = modelReference
+    ? activeModelOption?.label || t("models.unavailableModel", { id: modelReference })
+    : defaultLabel;
 
   // Dynamically compute supported reasoning efforts for current model
   const supportedEfforts = useMemo(() => {
@@ -1114,22 +1001,30 @@ function DraftComposer({
   const isV1PermMode = Boolean(v1ChatSettings && onChangeV1Settings);
   const v1Permissions = globalPermissions?.permissions ?? v1ChatSettings?.permissions;
   const fullAccess = globalPermissions?.full_access;
+  const supervisorId = globalPermissions?.supervisor_model_id;
   const permissionLabel = t(globalPermissions ? "v1.permGlobal" : "chat.permissionsLabel");
 
   const [cliWorkers, setCliWorkers] = useState<V1AcpWorker[]>([]);
+  const [desktopTargets, setDesktopTargets] = useState<Map<string, string>>(new Map());
+  const [peerOwners, setPeerOwners] = useState<Map<string, string>>(new Map());
   const [detectedCliCount, setDetectedCliCount] = useState(0);
+  const historyCli = mode === "history" && Boolean(v1ChatSettings?.acp_worker_id);
   const loadCliWorkers = useCallback(() => {
-    if (!isV1PermMode || !hasDesktopBridge()) return;
+    if ((!isV1PermMode && !historyCli) || !hasDesktopBridge()) return;
     void workApi
       .acpWorkers()
       .then((res) => {
         setCliWorkers((res?.items || []).filter((w) => w.enabled));
+        setDesktopTargets(new Map((res?.detected || []).flatMap((d) =>
+          desktopPeers(d).map((w) => [w.command, w.title || d.name] as const)
+        )));
+        setPeerOwners(new Map((res?.recent_sessions || []).map((s) => [s.worker_id, s.task_id])));
         setDetectedCliCount(
           (res?.detected || []).filter((d) => d.available).length
         );
       })
       .catch(() => {});
-  }, [isV1PermMode]);
+  }, [isV1PermMode, historyCli]);
 
   useEffect(() => {
     loadCliWorkers();
@@ -1146,22 +1041,66 @@ function DraftComposer({
     if (!boundId) return null;
     return cliWorkers.find((w) => w.id === boundId) || null;
   }, [cliWorkers, v1ChatSettings?.acp_worker_id]);
+  const desktopBound = isDesktopWorker(activeCliWorker);
+  const showChatRuntimeControls = !isTopCoordinator && isV1PermMode;
+  const boundCliId = showChatRuntimeControls || historyCli ? v1ChatSettings?.acp_worker_id || null : null;
+  const [modelQuery, setModelQuery] = useState("");
+  const [highlightedModel, setHighlightedModel] = useState<string>();
+  const modelListId = React.useId();
+  const modelListRef = useRef<HTMLDivElement>(null);
+  const modelCount = modelOptions.length + (showChatRuntimeControls ? cliWorkers.length : 0);
+  const showModelFilter = modelCount >= 5 || Boolean(modelQuery);
+  const filteringModels = Boolean(modelQuery.trim());
+  const matchesModel = catalogSearch(modelQuery);
+  const shownModels = filteringModels
+    ? modelOptions.filter((option) => matchesModel(modelTitle(option)))
+    : modelOptions;
+  const shownWorkers = !showChatRuntimeControls ? [] : filteringModels
+    ? cliWorkers.filter((worker) => matchesModel(
+        worker.name, worker.kind, worker.protocol, worker.model,
+        isDesktopWorker(worker) ? "Desktop" : "CLI",
+      ))
+    : cliWorkers;
+
+  const filterModels = (query: string) => {
+    setModelQuery(query);
+    setHighlightedModel(undefined);
+    const menu = modelListRef.current?.parentElement;
+    if (menu) menu.scrollTop = 0;
+  };
+  useLayoutEffect(() => {
+    if (openMenu !== "model") {
+      setModelQuery("");
+      setHighlightedModel(undefined);
+    }
+  }, [openMenu]);
+
+  const onModelKey = (event: React.KeyboardEvent<HTMLInputElement>) => {
+    if (pickListOption(event, modelListRef.current, highlightedModel, setHighlightedModel, filteringModels)) {
+      textareaRef.current?.focus();
+    }
+  };
+
+  const explicitArchBadge = showChatRuntimeControls && !boundCliId
+    ? v1ChatSettings?.agent_mode === "codex" ? "Codex"
+      : v1ChatSettings?.agent_mode === "subwake" ? "Subwake" : null
+    : null;
+  const selectionTitle = boundCliId
+    ? t("cli.bound", { name: activeCliWorker?.name || boundCliId })
+    : [
+        !modelReference && defaultSource,
+        activeModelOption ? modelTitle(activeModelOption) : modelReference && activeModelLabel,
+        explicitArchBadge && `${t("cli.architecture")} · ${explicitArchBadge}`,
+      ].filter(Boolean).join("  /  ");
+  const stopLabel = desktopBound ? t("cli.stopWaiting") : mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn");
 
   const emitV1Settings = useCallback(
     (updater: (current: V1ChatSettings) => V1ChatSettings) => {
       if (!v1ChatSettings || !onChangeV1Settings) return;
       const base: V1ChatSettings = {
-        role_id: v1ChatSettings.role_id ?? null,
-        model_id: v1ChatSettings.model_id ?? null,
-        effort: v1ChatSettings.effort ?? null,
-        service_tier: v1ChatSettings.service_tier ?? null,
-        task_intensity: v1ChatSettings.task_intensity ?? taskIntensity,
-        model_intensity: v1ChatSettings.model_intensity ?? activeModelIntensity,
-        task_precision: v1ChatSettings.task_precision ?? activeTaskPrecision,
-        permission_ceiling: v1ChatSettings.permission_ceiling,
-        agent_mode: v1ChatSettings.agent_mode ?? null,
-        acp_worker_id: v1ChatSettings.acp_worker_id ?? null,
+        ...v1ChatSettings,
         permissions: {
+          ...v1ChatSettings.permissions,
           write: v1ChatSettings.permissions?.write ?? "ask",
           shell: v1ChatSettings.permissions?.shell ?? "ask",
           mcp: v1ChatSettings.permissions?.mcp ?? "ask",
@@ -1172,22 +1111,19 @@ function DraftComposer({
       };
       void onChangeV1Settings(updater(base));
     },
-    [activeModelIntensity, activeTaskPrecision, onChangeV1Settings, taskIntensity, v1ChatSettings]
+    [onChangeV1Settings, v1ChatSettings]
   );
 
-  const handleToggleV1Extension = useCallback(
-    (kind: "skills" | "mcp_servers" | "plugins", id: string) => {
-      emitV1Settings((curr) => {
-        const list = curr[kind];
-        const exists = list.includes(id);
-        return {
-          ...curr,
-          [kind]: exists ? list.filter((item) => item !== id) : [...list, id],
-        };
-      });
+  const handleSaveChatPromptInjection = useCallback(
+    (next: V1ChatPromptInjection) => {
+      emitV1Settings((curr) => ({
+        ...curr,
+        prompt_injection: next,
+      }));
     },
     [emitV1Settings]
   );
+
 
   const activeV1Role = useMemo(() => {
     if (!v1ChatSettings?.role_id || !v1Roles) return null;
@@ -1204,6 +1140,7 @@ function DraftComposer({
   }, [v1ChatSettings]);
 
   const v1PermSummaryLabel = useMemo(() => {
+    if (supervisorId) return t("v1.supervision");
     if (fullAccess) return t("chat.permFullAccess");
     if (!v1Permissions) return "";
     const p = v1Permissions;
@@ -1217,7 +1154,7 @@ function DraftComposer({
       return t("v1.permAsk");
     }
     return permissionLabel;
-  }, [fullAccess, permissionLabel, t, v1Permissions]);
+  }, [fullAccess, permissionLabel, supervisorId, t, v1Permissions]);
 
   const activeSandboxLabel = useMemo(() => {
     if (isV1PermMode) return v1PermSummaryLabel;
@@ -1251,6 +1188,7 @@ function DraftComposer({
 
   const permTriggerTooltip = useMemo(() => {
     if (isV1PermMode && v1Permissions) {
+      if (supervisorId) return [t("v1.supervision"), catalog.resolve(supervisorId)?.label, t("v1.supervisionHint")].filter(Boolean).join(" · ");
       if (fullAccess) return t("v1.fullAccessDescription");
       const p = v1Permissions;
       const parts = [
@@ -1283,6 +1221,8 @@ function DraftComposer({
     activeSandboxLabel,
     activeServiceTier,
     activeV1Role,
+    catalog,
+    supervisorId,
     fullAccess,
     isV1PermMode,
     permissionLabel,
@@ -1291,33 +1231,23 @@ function DraftComposer({
   ]);
 
   const isBusy = sending || localSending;
-  const isUnconfigured = mode === "coordinator" && Boolean(connections &&
+  const isUnconfigured = mode === "coordinator" && !v1ChatSettings?.acp_worker_id && Boolean(connections &&
     (connections.probeCounts ? connections.probeCounts.configured === 0 : !connections.ready));
   const canSend =
-    !disabled &&
+    !disabled && !isListening && !prefixTooLarge &&
     !isBusy &&
     !isUnconfigured &&
+    !reading &&
+    attachments.length <= MAX_ATTACHMENTS_PER_MESSAGE &&
     attachments.every((item) => item.path || item.dataUrl) &&
     (text.trim().length > 0 || attachments.length > 0);
 
-  const appendAttachments = useCallback((incoming: ComposerAttachment[]) => {
-    if (incoming.length === 0) return;
-    setAttachments((prev) => {
-      const existingPaths = new Set(prev.map((item) => item.path).filter(Boolean));
-      const next = [...prev];
-      for (const item of incoming) {
-        if (item.path && existingPaths.has(item.path)) continue;
-        if (item.path) existingPaths.add(item.path);
-        next.push(item);
-      }
-      return next;
-    });
-  }, []);
-
-  const handlePickFiles = useCallback(async () => {
+  const handlePickFiles = useCallback(async (replaceId?: string) => {
     if (disabled || isBusy) return;
     try {
-      const result = await desktopBridge.pickFiles();
+      const result = await desktopBridge.pickFiles(replaceId ? {
+        multiple: false, title: t("chat.attachmentReselect"),
+      } : undefined);
       if (result.canceled || !result.files.length) return;
       const mapped: ComposerAttachment[] = result.files.map((file) => ({
         id: makeRequestId(),
@@ -1326,149 +1256,69 @@ function DraftComposer({
         size: file.size,
         kind: file.isImage ? "image" : "file",
       }));
-      appendAttachments(mapped);
+      const { notice } = applyDroppedFilesToDraft(draftKey, { attachments: mapped }, t, false, replaceId);
+      if (notice) flashDropHint(notice);
       textareaRef.current?.focus();
     } catch {
-      // ignore picker errors
+      flashDropHint(t("chat.attachmentReadError"));
     }
-  }, [appendAttachments, disabled, isBusy]);
+  }, [disabled, draftKey, flashDropHint, isBusy, t]);
 
-  const handleToggleVoice = useCallback(() => {
-    if (disabled || isBusy) return;
-    if (isListening) {
-      stopVoiceRecognition(false);
-      textareaRef.current?.focus();
-      return;
-    }
-
-    const Ctor = getSpeechRecognitionCtor();
-    if (!Ctor) {
-      flashVoiceHint(t("chat.voiceUnsupported"));
-      return;
-    }
-
-    try {
-      const recognition = new Ctor();
-      recognition.lang = locale;
-      recognition.continuous = true;
-      recognition.interimResults = true;
-      recognition.maxAlternatives = 1;
-
-      recognition.onstart = () => {
-        setIsListening(true);
-        setVoiceHint("");
-        setInterimTranscript("");
-      };
-
-      recognition.onresult = (event) => {
-        let finalChunk = "";
-        let interimChunk = "";
-        for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          const result = event.results[i];
-          const piece = result?.[0]?.transcript || "";
-          if (!piece) continue;
-          if (result.isFinal) {
-            finalChunk += piece;
-          } else {
-            interimChunk += piece;
-          }
-        }
-        if (finalChunk.trim()) {
-          setText((prev) => appendTranscript(prev, finalChunk));
-        }
-        setInterimTranscript(interimChunk.trim());
-      };
-
-      recognition.onerror = (event) => {
-        const code = event.error || "";
-        stopVoiceRecognition(true);
-        if (
-          code === "not-allowed" ||
-          code === "service-not-allowed" ||
-          code === "audio-capture" ||
-          code === "language-not-supported"
-        ) {
-          flashVoiceHint(t("chat.voiceUnsupported"));
-        }
-      };
-
-      recognition.onend = () => {
-        if (recognitionRef.current === recognition) {
-          recognitionRef.current = null;
-        }
-        setIsListening(false);
-        setInterimTranscript("");
-      };
-
-      recognitionRef.current = recognition;
-      recognition.start();
-    } catch {
-      stopVoiceRecognition(true);
-      flashVoiceHint(t("chat.voiceUnsupported"));
-    }
-  }, [disabled, flashVoiceHint, isBusy, isListening, locale, stopVoiceRecognition, t]);
+  const handleToggleVoice = () => {
+    toggleVoice();
+    if (isListening) textareaRef.current?.focus();
+  };
 
   const handlePaste = useCallback(
     (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
       const items = event.clipboardData?.items;
       if (!items || items.length === 0) return;
 
-      const imageFiles: File[] = [];
+      const files: File[] = [];
       let hasPlainText = false;
       for (let i = 0; i < items.length; i += 1) {
         const item = items[i];
-        if (item.kind === "file" && item.type.startsWith("image/")) {
+        if (item.kind === "file") {
           const file = item.getAsFile();
-          if (file) imageFiles.push(file);
+          if (file) files.push(file);
         } else if (item.kind === "string" && item.type === "text/plain") {
           hasPlainText = true;
         }
       }
 
-      if (imageFiles.length === 0) return;
+      if (files.length === 0) return;
       if (!hasPlainText) {
         event.preventDefault();
       }
 
-      void Promise.all(
-        imageFiles.map(async (file, idx) => {
-          const dataUrl = await readFileAsDataUrl(file);
-          const ext = (file.type.split("/")[1] || "png").replace(/[^a-z0-9]/gi, "");
-          const att: ComposerAttachment = {
-            id: makeRequestId(),
-            name: file.name || `image-${Date.now()}-${idx + 1}.${ext}`,
-            kind: "image",
-            size: file.size,
-            dataUrl,
-          };
-          return att;
+      void attachDroppedFiles(draftKey, files, t, true)
+        .then(({ notice }) => {
+          if (notice) flashDropHint(notice);
         })
-      )
-        .then((created) => appendAttachments(created))
-        .catch(() => {});
+        .catch(() => flashDropHint(t("chat.attachmentReadError")));
     },
-    [appendAttachments]
+    [draftKey, flashDropHint, t]
   );
 
   const handleDragEnter = useCallback(
     (event: React.DragEvent<HTMLDivElement>) => {
-      if (disabled || isUnconfigured) return;
+      if (disabled) return;
       if (!isExternalFileDrag(event)) return;
       event.preventDefault();
       dragDepthRef.current += 1;
       setDragging(true);
     },
-    [disabled, isUnconfigured]
+    [disabled]
   );
 
   const handleDragOver = useCallback(
     (event: React.DragEvent<HTMLDivElement>) => {
-      if (disabled || isUnconfigured) return;
+      if (disabled) return;
       if (!isExternalFileDrag(event)) return;
       event.preventDefault();
       event.dataTransfer.dropEffect = "copy";
     },
-    [disabled, isUnconfigured]
+    [disabled]
   );
 
   const handleDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
@@ -1487,24 +1337,23 @@ function DraftComposer({
       event.stopPropagation();
       dragDepthRef.current = 0;
       setDragging(false);
-      if (disabled || isUnconfigured) return;
+      if (disabled) return;
 
       const files = Array.from(event.dataTransfer?.files || []);
       if (files.length === 0) return;
 
-      void resolveDroppedFiles(files)
-        .then((outcome) => {
-          const applied = applyDroppedFilesToDraft(draftKey, outcome);
+      void attachDroppedFiles(draftKey, files, t)
+        .then((applied) => {
           if (applied.notice) {
             flashDropHint(applied.notice);
           }
           textareaRef.current?.focus();
         })
         .catch(() => {
-          flashDropHint("读取拖入的文件失败，请重试或点击 + 号选择");
+          flashDropHint(t("chat.attachmentReadError"));
         });
     },
-    [disabled, draftKey, flashDropHint, isUnconfigured]
+    [disabled, draftKey, flashDropHint, t]
   );
 
   const handleRemoveAttachment = useCallback((id: string) => {
@@ -1528,9 +1377,29 @@ function DraftComposer({
   );
 
   const doSubmit = useCallback(async () => {
+    if (stopVoice()) return;
+    if (isUnconfigured && !disabled && !isBusy && (text.trim() || attachments.length)) {
+      onOpenModels?.();
+      return;
+    }
     if (!canSend) return;
-    if (isListening) {
-      stopVoiceRecognition(false);
+    if (desktopBound && (attachments.length || requiresReadOnly(v1ChatSettings))) {
+      flashDropHint(t(attachments.length ? "cli.desktopTextOnly" : "cli.desktopReadOnly"));
+      return;
+    }
+    if (desktopBound && !desktopTextValid(text)) {
+      flashDropHint(t("cli.desktopPromptLimit"));
+      return;
+    }
+    if (attachments.length && v1ChatSettings?.acp_worker_id) {
+      if (!activeCliWorker?.enabled) {
+        flashDropHint(t("chat.cliAttachmentsDisabled"));
+        loadCliWorkers();
+        return;
+      }
+      if (!window.confirm(t("chat.cliFilePrompt"))) return;
+    } else if (contextModel?.imageInput === false && attachments.some((a) => a.kind === "image")) {
+      if (!window.confirm(t("chat.imageAsFilePrompt"))) return;
     }
 
     const trimmed = text.trim();
@@ -1545,7 +1414,7 @@ function DraftComposer({
     if (mentions.size > 0) {
       const seenMentionPaths = new Set<string>();
       for (const [relPath, entry] of mentions) {
-        if (effectiveText.includes(`@${relPath}`) && !seenMentionPaths.has(entry.path)) {
+        if ((effectiveText.includes(`@${relPath}`) || effectiveText.includes(`@"${relPath}"`)) && !seenMentionPaths.has(entry.path)) {
           seenMentionPaths.add(entry.path);
           input.push({
             type: "mention",
@@ -1565,6 +1434,7 @@ function DraftComposer({
     }
 
     const currentAttachments = [...attachments];
+    const activeOneShot = devModeEnabled ? oneShotPrefix.trim() : "";
     setOpenMenu(null);
     setMentionTrigger(null);
     setMentionDismissedKey(null);
@@ -1584,12 +1454,15 @@ function DraftComposer({
         text: effectiveText,
         attachments: currentAttachments,
         input,
+        injectedPrefix: activeOneShot || undefined,
       });
-      store.finishSend(content, true);
+      store.finishSend(content, true, devModeEnabled ? oneShotPrefix : undefined);
     } catch {
       store.finishSend(content, false);
     }
-  }, [attachments, canSend, content, isListening, mentions, onSubmit, stopVoiceRecognition, store, text]);
+  }, [activeCliWorker, attachments, canSend, content, contextModel?.imageInput, devModeEnabled, flashDropHint,
+    desktopBound, disabled, isBusy, isUnconfigured, loadCliWorkers, mentions, onOpenModels,
+    onSubmit, oneShotPrefix, stopVoice, store, t, text, v1ChatSettings]);
 
   const handleKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1599,6 +1472,10 @@ function DraftComposer({
         event.keyCode === 229;
 
       if (showMentionPopover && !isComposing) {
+        if (mentionLoading && (event.key === "Enter" || event.key === "Tab") && !event.shiftKey) {
+          event.preventDefault();
+          return;
+        }
         if (event.key === "ArrowDown" && mentionMatches.length > 0) {
           event.preventDefault();
           setMentionActiveIndex((prev) => (prev + 1) % mentionMatches.length);
@@ -1612,7 +1489,7 @@ function DraftComposer({
           return;
         }
         if (
-          (event.key === "Tab" ||
+          ((event.key === "Tab" && !event.shiftKey) ||
             (event.key === "Enter" &&
               !event.shiftKey &&
               !event.ctrlKey &&
@@ -1648,12 +1525,13 @@ function DraftComposer({
           return;
         }
         event.preventDefault();
-        void doSubmit();
+        if (!event.repeat) void doSubmit();
       }
     },
     [
       doSubmit,
       handleSelectMention,
+      mentionLoading,
       mentionActiveIndex,
       mentionKey,
       mentionMatches,
@@ -1678,29 +1556,6 @@ function DraftComposer({
     return t("chat.composerPlaceholder");
   }, [mode, placeholderOverride, t]);
 
-  if (isUnconfigured) {
-    return (
-      <div className="cy-composer-gate" role="region" aria-label={t("chat.configureModels")}>
-        <div className="cy-composer-gate-copy">
-          <span className="cy-composer-gate-icon" aria-hidden="true">
-            <IconCpu size={18} />
-          </span>
-          <p className="cy-composer-gate-text">{t("chat.unconfiguredHint")}</p>
-        </div>
-        {onOpenModels ? (
-          <button
-            type="button"
-            className="cy-btn cy-btn-primary"
-            onClick={onOpenModels}
-          >
-            <IconSparkles size={14} />
-            <span>{t("chat.configureModels")}</span>
-          </button>
-        ) : null}
-      </div>
-    );
-  }
-
   return (
     <div
       ref={shellRef}
@@ -1724,6 +1579,7 @@ function DraftComposer({
       {showMentionPopover && mentionTrigger ? (
         <div
           className="cy-mention-popover"
+          id={mentionListId}
           role="listbox"
           aria-label={t("chat.mentionTitle")}
         >
@@ -1742,7 +1598,7 @@ function DraftComposer({
                   <span>{t("chat.mentionSearching")}</span>
                 </span>
               ) : (
-                <span className="cy-mention-count cy-tabular">{mentionMatches.length}</span>
+                <span className="cy-mention-count cy-tabular">{mentionMatches.length}{mentionTruncated ? "+" : ""}</span>
               )}
             </div>
           </div>
@@ -1765,6 +1621,7 @@ function DraftComposer({
                     type="button"
                     role="option"
                     aria-selected={isActive}
+                    id={`${mentionListId}-${idx}`}
                     data-mention-index={idx}
                     className={cn("cy-mention-item", isActive && "is-active")}
                     onMouseDown={(event) => event.preventDefault()}
@@ -1798,9 +1655,38 @@ function DraftComposer({
                 );
               })
             ) : !mentionLoading ? (
-              <div className="cy-mention-empty">{t("chat.mentionEmpty")}</div>
+              <div className="cy-mention-empty" role="status">{t(mentionError ? "chat.mentionFailed" : mentionTruncated ? "chat.mentionLimited" : "chat.mentionEmpty")}</div>
             ) : null}
           </div>
+          {mentionMatches.length > 0 && <div className="cy-mention-footer">{t("chat.mentionHint")}</div>}
+        </div>
+      ) : null}
+
+      {devModeEnabled && (prefixTooLarge || oneShotPrefix.trim().length > 0) ? (
+        <div className="cy-composer-pi-armed-bar" role="status">
+          <button
+            type="button"
+            className="cy-composer-pi-armed-main"
+            onClick={() => setOpenMenu("promptInjection")}
+            title={prefixTooLarge ? t("promptInjection.contentTooLarge") : oneShotPrefix.trim()}
+          >
+            <IconSparkles size={12} />
+            <span className="cy-composer-pi-armed-label">
+              {t("promptInjection.armedPrefixLabel")}
+            </span>
+            <span className="cy-composer-pi-armed-snippet" role={prefixTooLarge ? "alert" : undefined}>
+              {prefixTooLarge ? t("promptInjection.contentTooLarge") : oneShotPrefix.trim()}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="cy-composer-pi-armed-clear"
+            onClick={() => setOneShotPrefix("")}
+            aria-label={t("common.clear")}
+            title={t("common.clear")}
+          >
+            <IconX size={12} />
+          </button>
         </div>
       ) : null}
 
@@ -1830,7 +1716,7 @@ function DraftComposer({
                 {newChatTarget.kind === "project" ? (
                   <>
                     <IconFolder size={13} className="cy-composer-banner-icon" />
-                    <span className="cy-composer-banner-label">
+                    <span className="cy-composer-banner-label" title={newChatTarget.label}>
                       {t("chat.newChatProjectBanner", { label: newChatTarget.label })}
                     </span>
                     <span
@@ -1861,8 +1747,6 @@ function DraftComposer({
               <div
                 {...closingProps}
                 className="cy-target-popover"
-                role="listbox"
-                aria-label={t("chat.changeTargetProject")}
               >
                 <div className="cy-target-header">
                   <span className="cy-target-header-title">
@@ -1878,19 +1762,20 @@ function DraftComposer({
                       type="text"
                       className="cy-target-search-input"
                       value={targetSearch}
-                      onChange={(e) => setTargetSearch(e.target.value)}
+                      role="combobox"
+                      aria-expanded="true"
+                      aria-controls={targetListId}
+                      aria-activedescendant={highlightedTarget}
+                      aria-autocomplete="list"
+                      onChange={(e) => filterTargets(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                        if (e.key === "Enter" && filteredProjects.length === 1) {
+                        if (e.key === "Escape" && targetSearch) {
                           e.preventDefault();
-                          const only = filteredProjects[0];
-                          onChangeNewChatTarget({
-                            kind: "project",
-                            projectId: only.id,
-                            cwd: only.cwd,
-                            label: only.label || basename(only.cwd) || only.cwd,
-                          });
-                          setOpenMenu(null);
+                          e.stopPropagation();
+                          filterTargets("");
+                        } else if (pickListOption(e, targetListRef.current, highlightedTarget, setHighlightedTarget, filteringTarget)) {
+                          textareaRef.current?.focus();
                         }
                       }}
                       placeholder={t("chat.targetSearchPlaceholder")}
@@ -1901,11 +1786,11 @@ function DraftComposer({
                         type="button"
                         className="cy-target-search-clear"
                         onClick={() => {
-                          setTargetSearch("");
+                          filterTargets("");
                           targetSearchInputRef.current?.focus();
                         }}
-                        title={t("app.close")}
-                        aria-label={t("app.close")}
+                        title={t("common.clear")}
+                        aria-label={t("common.clear")}
                       >
                         <IconX size={12} />
                       </button>
@@ -1913,46 +1798,51 @@ function DraftComposer({
                   </div>
                 ) : null}
 
-                <div className="cy-target-list">
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={newChatTarget.kind === "loose"}
-                    className={cn(
-                      "cy-target-option",
-                      newChatTarget.kind === "loose" && "is-selected"
-                    )}
-                    onClick={() => {
-                      onChangeNewChatTarget({ kind: "loose" });
-                      setOpenMenu(null);
-                    }}
-                  >
-                    <span className="cy-target-option-icon" aria-hidden="true">
-                      <IconChat size={14} />
-                    </span>
-                    <span className="cy-target-option-main">
-                      <span className="cy-target-option-title">
-                        {t("chat.targetLooseOption")}
+                <div ref={targetListRef} id={targetListId} className="cy-target-list" role="listbox"
+                  aria-label={t("chat.changeTargetProject")}>
+                  {!filteringTarget && <>
+                    <button
+                      type="button"
+                      id={targetListId + "-loose"}
+                      data-highlighted={highlightedTarget === targetListId + "-loose" || undefined}
+                      role="option"
+                      aria-selected={newChatTarget.kind === "loose"}
+                      className={cn(
+                        "cy-target-option",
+                        newChatTarget.kind === "loose" && "is-selected"
+                      )}
+                      onClick={() => {
+                        onChangeNewChatTarget({ kind: "loose" });
+                        setOpenMenu(null);
+                      }}
+                    >
+                      <span className="cy-target-option-icon" aria-hidden="true">
+                        <IconChat size={14} />
                       </span>
-                      <span className="cy-target-option-sub">
-                        {t("chat.targetLooseDesc")}
+                      <span className="cy-target-option-main">
+                        <span className="cy-target-option-title">
+                          {t("chat.targetLooseOption")}
+                        </span>
+                        <span className="cy-target-option-sub">
+                          {t("chat.targetLooseDesc")}
+                        </span>
                       </span>
-                    </span>
-                    {newChatTarget.kind === "loose" ? (
-                      <IconCheck size={14} className="cy-target-option-check" />
-                    ) : null}
-                  </button>
+                      {newChatTarget.kind === "loose" ? (
+                        <IconCheck size={14} className="cy-target-option-check" />
+                      ) : null}
+                    </button>
 
-                  <div className="cy-target-divider" role="separator" />
+                    <div className="cy-target-divider" role="separator" />
 
-                  <div className="cy-target-section">
-                    <span className="cy-target-section-title">
-                      {t("chat.targetProjectsHeader")}
-                    </span>
-                    <span className="cy-target-section-count cy-tabular">
-                      {filteredProjects.length}
-                    </span>
-                  </div>
+                    <div className="cy-target-section">
+                      <span className="cy-target-section-title">
+                        {t("chat.targetProjectsHeader")}
+                      </span>
+                      <span className="cy-target-section-count cy-tabular">
+                        {filteredProjects.length}
+                      </span>
+                    </div>
+                  </>}
 
                   {filteredProjects.length > 0 ? (
                     filteredProjects.map((project) => {
@@ -1967,6 +1857,8 @@ function DraftComposer({
                       return (
                         <button
                           key={project.id}
+                          id={targetListId + "-" + project.id}
+                          data-highlighted={highlightedTarget === targetListId + "-" + project.id || undefined}
                           type="button"
                           role="option"
                           aria-selected={isSelected}
@@ -1992,8 +1884,8 @@ function DraftComposer({
                             <span className="cy-target-option-title">
                               {projectLabel}
                             </span>
-                            <span className="cy-target-option-sub cy-mono">
-                              {project.cwd}
+                            <span className="cy-target-option-sub cy-mono" dir="rtl">
+                              <bdi dir="ltr">{project.cwd}</bdi>
                             </span>
                           </span>
                           {isSelected ? (
@@ -2051,9 +1943,10 @@ function DraftComposer({
 
       {isRunning ? (
         <div className="cy-composer-steer-bar" role="status">
-          <span className="cy-status-dot" data-tone="active" aria-hidden="true" />
+          <span className="cy-status-dot" data-tone={queuedBehindDecision ? "warn" : "active"} aria-hidden="true" />
           <span className="cy-composer-steer-text">
-            {mode === "coordinator" ? t("v1.steerHint") : t("codex.steerHint")}
+            {queuedBehindDecision ? t("v1.steerPending") :
+              mode === "coordinator" ? t("v1.steerHint") : t("codex.steerHint")}
           </span>
         </div>
       ) : null}
@@ -2061,56 +1954,45 @@ function DraftComposer({
       {dragging ? (
         <div className="cy-composer-drop-cue" role="status">
           <IconPaperclip size={13} />
-          <span>松开鼠标即可添加为附件</span>
+          <span>{t("chat.dropFilesHere")}</span>
+        </div>
+      ) : reading > 0 ? (
+        <div className="cy-composer-drop-hint" role="status">
+          <IconRefresh size={12} className="cy-spin" />
+          <span>{t("chat.attachmentReading")}</span>
         </div>
       ) : dropHint ? (
         <div className="cy-composer-drop-hint" role="status">
-          <IconCheck size={12} />
+          <IconPaperclip size={12} />
           <span>{dropHint}</span>
         </div>
       ) : null}
 
       {attachments.length > 0 ? (
-        <div className="cy-composer-chips">
-          {attachments.map((att) => (
-            <div key={att.id} className="cy-composer-chip">
-              {att.kind === "image" && att.dataUrl ? (
-                <img
-                  src={att.dataUrl}
-                  alt={att.name}
-                  className="cy-composer-chip-thumb"
-                />
-              ) : (
-                <span className="cy-composer-chip-icon" aria-hidden="true">
-                  {att.kind === "image" ? <IconImage size={14} /> : <IconFile size={14} />}
-                </span>
-              )}
-              <div className="cy-composer-chip-info">
-                <span className="cy-composer-chip-name" title={att.path || att.name}>
-                  {att.name}
-                </span>
-                {!att.path && !att.dataUrl ? (
-                  <span className="cy-composer-chip-size" role="status">{t("chat.attachmentReselect")}</span>
-                ) : att.size ? (
-                  <span className="cy-composer-chip-size cy-tabular">
-                    {formatBytes(att.size)}
-                  </span>
-                ) : null}
-              </div>
-              <button
-                type="button"
-                className="cy-composer-chip-remove"
-                onClick={() => handleRemoveAttachment(att.id)}
-                aria-label={t("app.delete")}
-                title={t("app.delete")}
-              >
-                <IconX size={12} />
-              </button>
-            </div>
-          ))}
-        </div>
+        <DraftAttachments
+          files={attachments}
+          disabled={!!disabled || !!isBusy}
+          onReplace={handlePickFiles}
+          onRemove={handleRemoveAttachment}
+          onPreview={onOpenPreview}
+          onNotice={flashDropHint}
+        />
       ) : null}
 
+      {storageError && (
+        <div className="cy-composer-setup cy-draft-save-error" role="alert">
+          <span>{t("chat.draftStorageError")}</span>
+          <button type="button" className="cy-btn cy-btn-sm" onClick={store.retrySave}>{t("common.retry")}</button>
+        </div>
+      )}
+      {isUnconfigured && (
+        <div className="cy-composer-setup">
+          <span>{t("chat.unconfiguredHint")}</span>
+          {onOpenModels && <button type="button" className="cy-btn cy-btn-sm cy-btn-primary" onClick={onOpenModels}>
+            <IconCpu size={14} />{t("chat.configureModels")}
+          </button>}
+        </div>
+      )}
       <div className={cn("cy-composer-input-row", isDot && "is-dot-row")}>
         {isDot ? (
           <button
@@ -2127,12 +2009,16 @@ function DraftComposer({
 
         <textarea
           ref={textareaRef}
+          data-draft-key={draftKey}
           className={cn("cy-composer-textarea", isDot && "is-dot-textarea")}
           rows={1}
           value={text}
           disabled={disabled || isBusy}
           placeholder={resolvedPlaceholder}
           aria-label={resolvedPlaceholder}
+          aria-autocomplete={mentionProjectId ? "list" : undefined}
+          aria-controls={showMentionPopover ? mentionListId : undefined}
+          aria-activedescendant={showMentionPopover && mentionMatches.length ? `${mentionListId}-${mentionActiveIndex}` : undefined}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
           onChange={(e) => {
@@ -2167,11 +2053,59 @@ function DraftComposer({
         {isDot ? (
           <div className="cy-composer-dot-actions">
             {contextMeter}
+            {desktopBound && activeCliWorker && (
+              <DesktopHistoryButton compact worker={activeCliWorker}
+                key={activeCliWorker.id + ":" + activeCliWorker.command + ":" + contextChatId} />
+            )}
+            {devModeEnabled ? (
+              <div className="cy-popover-anchor" data-cy-popover="promptInjection">
+                <button
+                  type="button"
+                  className={cn(
+                    "cy-composer-dot-tune cy-composer-dot-pi",
+                    (openMenu === "promptInjection" || injectionSummary.activeCount > 0) &&
+                      "is-active"
+                  )}
+                  disabled={disabled}
+                  aria-haspopup="dialog"
+                  aria-expanded={openMenu === "promptInjection"}
+                  onClick={() => toggleMenu("promptInjection")}
+                  title={
+                    injectionSummary.activeCount > 0
+                      ? `${t("promptInjection.popoverTitle")} (${t("promptInjection.activeCount", {
+                          count: injectionSummary.activeCount,
+                        })})`
+                      : t("promptInjection.popoverTitle")
+                  }
+                  aria-label={t("promptInjection.popoverTitle")}
+                >
+                  <IconSparkles size={15} />
+                  {injectionSummary.activeCount > 0 ? (
+                    <span className="cy-composer-pi-dot-badge cy-tabular">
+                      {injectionSummary.activeCount}
+                    </span>
+                  ) : null}
+                </button>
+                {paintedMenu === "promptInjection" ? (
+                  <ComposerPromptInjectionPopover
+                    globalSettings={promptInjectionSettings}
+                    chatInjection={v1ChatSettings?.prompt_injection}
+                    canEditChatSettings={Boolean(v1ChatSettings && onChangeV1Settings)}
+                    oneShotPrefix={oneShotPrefix}
+                    onChangeOneShotPrefix={setOneShotPrefix}
+                    onSaveChatInjection={handleSaveChatPromptInjection}
+                    onOpenSettings={onOpenPromptInjectionSettings}
+                    onClose={() => setOpenMenu(null)}
+                    closingProps={closingProps}
+                  />
+                ) : null}
+              </div>
+            ) : null}
             <button
               type="button"
               className={cn(
                 "cy-composer-dot-tune",
-                (dotToolsOpen || Boolean(openMenu)) && "is-active"
+                (dotToolsOpen || Boolean(openMenu && openMenu !== "promptInjection")) && "is-active"
               )}
               disabled={disabled}
               aria-expanded={dotToolsOpen}
@@ -2181,8 +2115,8 @@ function DraftComposer({
                   return !prev;
                 });
               }}
-              title={`${activeModelLabel}${selectedEffort ? ` · ${selectedEffort}` : ""} · ${activeSandboxLabel}`}
-              aria-label={`${activeModelLabel} · ${activeSandboxLabel}`}
+              title={`${selectionTitle}${!boundCliId && displayedEffort ? ` · ${displayedEffort}` : ""} · ${activeSandboxLabel}`}
+              aria-label={`${selectionTitle} · ${activeSandboxLabel}`}
             >
               <IconSliders size={15} />
             </button>
@@ -2221,8 +2155,8 @@ function DraftComposer({
                 className="cy-composer-dot-stop"
                 disabled={disabled}
                 onClick={onInterrupt}
-                title={mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}
-                aria-label={mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}
+                title={stopLabel}
+                aria-label={stopLabel}
               >
                 <IconStop size={11} />
               </button>
@@ -2263,7 +2197,7 @@ function DraftComposer({
             <>
               <span className="cy-composer-voice-dot" aria-hidden="true" />
               <span className="cy-composer-voice-text">
-                {interimTranscript || t("chat.voiceStop")}
+                {voiceStatus}
               </span>
             </>
           ) : (
@@ -2322,141 +2256,136 @@ function DraftComposer({
 
           {/* Model selector (includes per-chat Agent Architecture & External CLI for non-top chats) */}
           <div className="cy-popover-anchor" data-cy-popover="model">
-            {(() => {
-              const showChatRuntimeControls =
-                !isTopCoordinator &&
-                isV1PermMode &&
-                Boolean(v1ChatSettings) &&
-                Boolean(onChangeV1Settings);
-              const boundCliId = showChatRuntimeControls
-                ? v1ChatSettings?.acp_worker_id || null
-                : null;
-              const explicitArchBadge =
-                showChatRuntimeControls && !boundCliId
-                  ? v1ChatSettings?.agent_mode === "codex"
-                    ? "Codex"
-                    : v1ChatSettings?.agent_mode === "subwake"
-                      ? "Subwake"
-                      : null
-                  : null;
-              return (
-                <>
-                  <button
-                    type="button"
-                    className={cn(
-                      "cy-composer-trigger",
-                      openMenu === "model" && "is-open",
-                      Boolean(boundCliId) && "is-accent"
-                    )}
-                    disabled={disabled}
-                    aria-haspopup="listbox"
-                    aria-expanded={openMenu === "model"}
-                    onClick={() => toggleMenu("model")}
-                    title={
-                      boundCliId
-                        ? `外部 CLI：${activeCliWorker?.name || boundCliId}`
-                        : explicitArchBadge
-                          ? `${activeModelLabel} · ${explicitArchBadge}`
-                          : activeModelLabel
-                    }
-                  >
-                    {boundCliId ? <IconTerminal size={13} /> : <IconCpu size={13} />}
-                    <span className="cy-composer-trigger-label">
-                      {boundCliId ? activeCliWorker?.name || boundCliId : activeModelLabel}
-                    </span>
-                    {explicitArchBadge ? (
-                      <span className="cy-composer-mode-badge">{explicitArchBadge}</span>
-                    ) : null}
-                    <IconChevronDown size={12} className="cy-composer-trigger-caret" />
-                  </button>
+            <button
+              type="button"
+              className={cn(
+                "cy-composer-trigger",
+                "cy-model-trigger",
+                openMenu === "model" && "is-open",
+                Boolean(boundCliId) && "is-accent"
+              )}
+              disabled={disabled || historyCli}
+              aria-haspopup="listbox"
+              aria-expanded={openMenu === "model"}
+              onClick={() => toggleMenu("model")}
+              title={selectionTitle}
+            >
+              {desktopBound ? <IconMonitor size={13} /> : boundCliId ? <IconTerminal size={13} /> : <IconCpu size={13} />}
+              <span className="cy-composer-trigger-label">
+                {boundCliId ? activeCliWorker?.name || boundCliId : activeModelLabel}
+              </span>
+              {!boundCliId && activeModelOption ? (
+                <span className="cy-model-source">{sourceLabel(activeModelOption)}</span>
+              ) : null}
+              {explicitArchBadge ? (
+                <span className="cy-composer-mode-badge">{explicitArchBadge}</span>
+              ) : null}
+              <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+            </button>
 
-                  {paintedMenu === "model" ? (
-                    <div
-                      {...closingProps}
-                      className="cy-popover-menu cy-popover-models"
-                      role="listbox"
-                      aria-label={t("chat.modelDefault")}
-                    >
-                      {showChatRuntimeControls && v1ChatSettings ? (
-                        <>
-                          <div className="cy-model-arch-box">
-                            <div className="cy-model-arch-head">
-                              <span className="cy-popover-section-label cy-model-arch-label">
-                                代理架构
-                              </span>
-                              <span className="cy-model-arch-hint">
-                                {v1ChatSettings.agent_mode === "codex"
-                                  ? "原生 Codex 运行时"
-                                  : v1ChatSettings.agent_mode === "subwake"
-                                    ? "Subwake 原生运行时"
-                                    : "跟随全局架构设置"}
-                              </span>
-                            </div>
-                            <div className="cy-model-arch-seg" role="group" aria-label="代理架构">
-                              {(
-                                [
-                                  { value: null, label: "自动" },
-                                  { value: "codex" as const, label: "Codex" },
-                                  { value: "subwake" as const, label: "Subwake" },
-                                ] as const
-                              ).map((opt) => {
-                                const currentArch = v1ChatSettings.agent_mode || null;
-                                const active = !boundCliId && currentArch === opt.value;
-                                return (
-                                  <button
-                                    key={opt.value ?? "auto"}
-                                    type="button"
-                                    aria-pressed={active}
-                                    className={cn(
-                                      "cy-model-arch-btn",
-                                      active && "is-active"
-                                    )}
-                                    onClick={() => {
-                                      emitV1Settings((prev) => {
-                                        const next: V1ChatSettings = { ...prev };
-                                        delete next.acp_worker_id;
-                                        if (opt.value) {
-                                          next.agent_mode = opt.value;
-                                        } else {
-                                          delete next.agent_mode;
-                                        }
-                                        return next;
-                                      });
-                                    }}
-                                  >
-                                    {opt.label}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                          <div className="cy-popover-divider" />
-                        </>
-                      ) : null}
+            {paintedMenu === "model" ? (
+              <div
+                {...closingProps}
+                className="cy-popover-menu cy-popover-models"
+              >
+                {showModelFilter && (
+                  <ModelFilter
+                    query={modelQuery}
+                    onQuery={filterModels}
+                    count={shownModels.length + shownWorkers.length}
+                    total={modelCount}
+                    picker={showChatRuntimeControls}
+                    listId={modelListId}
+                    activeId={highlightedModel}
+                    onKeyDown={onModelKey}
+                  />
+                )}
+                {!filteringModels && showChatRuntimeControls && v1ChatSettings ? (
+                  <>
+                    <div className="cy-model-arch-box">
+                      <div className="cy-model-arch-head">
+                        <span className="cy-popover-section-label cy-model-arch-label">
+                          {t("cli.architecture")}
+                        </span>
+                        <span className="cy-model-arch-hint">
+                          {v1ChatSettings.agent_mode === "codex"
+                            ? t("cli.codexRuntime")
+                            : v1ChatSettings.agent_mode === "subwake"
+                              ? t("cli.subwakeRuntime")
+                              : t("cli.followDefault")}
+                        </span>
+                      </div>
+                      <div className="cy-model-arch-seg" role="group" aria-label={t("cli.architecture")}>
+                        {(
+                          [
+                            { value: null, label: t("cli.auto") },
+                            { value: "codex" as const, label: "Codex" },
+                            { value: "subwake" as const, label: "Subwake" },
+                          ] as const
+                        ).map((opt) => {
+                          const currentArch = v1ChatSettings.agent_mode || null;
+                          const active = !boundCliId && currentArch === opt.value;
+                          return (
+                            <button
+                              key={opt.value ?? "auto"}
+                              type="button"
+                              aria-pressed={active}
+                              className={cn(
+                                "cy-model-arch-btn",
+                                active && "is-active"
+                              )}
+                              onClick={() => {
+                                emitV1Settings((prev) => {
+                                  const next: V1ChatSettings = { ...prev };
+                                  delete next.acp_worker_id;
+                                  if (opt.value) {
+                                    next.agent_mode = opt.value;
+                                  } else {
+                                    delete next.agent_mode;
+                                  }
+                                  return next;
+                                });
+                              }}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                    <div className="cy-popover-divider" />
+                  </>
+                ) : null}
 
-                      <div className="cy-popover-section-label">{t("chat.modelDefault")}</div>
+
+                <div ref={modelListRef} id={modelListId} role="listbox" aria-label={t("inspector.modelLabel")}>
+                  {!filteringModels && (
+                    <>
+                      <div className="cy-popover-section-label">{t("inspector.modelLabel")}</div>
                       <button
                         type="button"
                         role="option"
+                        id={modelListId + "-default"}
+                        data-highlighted={highlightedModel === modelListId + "-default" || undefined}
                         aria-selected={!boundCliId && !modelReference}
+                        disabled={!!modelDefault?.unresolved}
+                        title={defaultModelOption ? modelTitle(defaultModelOption) : undefined}
                         className={cn(
                           "cy-popover-item",
                           !boundCliId && !modelReference && "is-selected"
                         )}
                         onClick={() => {
-                          if (boundCliId) {
-                            emitV1Settings((prev) => {
-                              const next: V1ChatSettings = { ...prev };
-                              delete next.acp_worker_id;
-                              return next;
-                            });
-                          }
-                          onChangeModel("");
+                          onChangeModel("", defaultModelOption);
                           setOpenMenu(null);
                         }}
                       >
                         <div className="cy-popover-item-main">
-                          <span className="cy-popover-item-title">{t("chat.modelDefault")}</span>
+                          <span className="cy-popover-item-title">{defaultSource}</span>
+                          {defaultModelOption ? (
+                            <span className="cy-popover-item-desc cy-model-detail">
+                              {defaultModelOption.label} · {sourceLabel(defaultModelOption)}
+                            </span>
+                          ) : null}
                         </div>
                         {!boundCliId && !modelReference ? (
                           <IconCheck size={13} className="cy-popover-check" />
@@ -2472,154 +2401,164 @@ function DraftComposer({
                             : t("chat.noOtherModels")}
                         </div>
                       )}
+                    </>
+                  )}
+                  {shownModels.map((opt) => {
+                    const isSelected = Boolean(
+                      !boundCliId && modelReference && activeModelOption?.id === opt.id
+                    );
+                    return (
+                      <button
+                        key={opt.id}
+                        id={modelListId + "-model-" + opt.id}
+                        data-highlighted={highlightedModel === modelListId + "-model-" + opt.id || undefined}
+                        type="button"
+                        role="option"
+                        title={modelTitle(opt)}
+                        aria-selected={isSelected}
+                        className={cn("cy-popover-item", isSelected && "is-selected")}
+                        onClick={() => {
+                          onChangeModel(opt.id, opt);
+                          setOpenMenu(null);
+                        }}
+                      >
+                        <div className="cy-popover-item-main">
+                          <div className="cy-popover-item-head">
+                            <span className="cy-popover-item-title">{opt.label}</span>
+                            <span
+                              className={cn(
+                                "cy-source-pill",
+                                opt.isChatgpt ? "is-openai" : "is-api"
+                              )}
+                            >
+                              {sourceLabel(opt)}
+                            </span>
+                          </div>
+                          {opt.model && opt.model !== opt.label ? (
+                            <span className="cy-popover-item-desc cy-model-detail cy-mono">{opt.model}</span>
+                          ) : null}
+                        </div>
+                        {isSelected ? (
+                          <IconCheck size={13} className="cy-popover-check" />
+                        ) : null}
+                      </button>
+                    );
+                  })}
 
-                      {modelOptions.map((opt) => {
-                        const isSelected = Boolean(
-                          !boundCliId && modelReference && activeModelOption?.id === opt.id
-                        );
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            role="option"
-                            aria-selected={isSelected}
-                            className={cn("cy-popover-item", isSelected && "is-selected")}
-                            onClick={() => {
-                              if (boundCliId) {
+                  {showChatRuntimeControls && (!filteringModels || shownWorkers.length > 0) ? (
+                    <>
+                      <div className="cy-popover-divider" />
+                      <div className="cy-popover-section-label">
+                        {t("cli.workers", { n: shownWorkers.length })}
+                      </div>
+                      {shownWorkers.length === 0 ? (
+                        <div className="cy-model-cli-empty">
+                          {detectedCliCount > 0
+                            ? t("cli.found", { n: detectedCliCount })
+                            : t("cli.none")}
+                        </div>
+                      ) : (
+                        shownWorkers.map((worker) => {
+                          const isSelected = boundCliId === worker.id;
+                          const desktop = isDesktopWorker(worker);
+                          const direct = isHarnessWorker(worker);
+                          const owner = peerOwners.get(worker.id);
+                          const blocked = !desktop ? "" : requiresReadOnly(v1ChatSettings)
+                            ? t("cli.desktopReadOnly") : !direct && !desktopTargets.has(worker.command)
+                              ? t("cli.peerMissing") : owner && owner !== `chat:${contextChatId}` && !isSelected
+                                ? t("cli.peerInUse") : "";
+                          const protoTag = (worker.protocol || "cli").toUpperCase();
+                          const descParts = [worker.kind, protoTag];
+                          if (worker.model) descParts.push(worker.model);
+                          return (
+                            <button
+                              key={worker.id}
+                              id={modelListId + "-cli-" + worker.id}
+                              data-highlighted={highlightedModel === modelListId + "-cli-" + worker.id || undefined}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              disabled={Boolean(blocked)}
+                              title={desktop ? blocked || t(direct ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
+                              className={cn("cy-popover-item", isSelected && "is-selected")}
+                              onClick={() => {
                                 emitV1Settings((prev) => {
                                   const next: V1ChatSettings = { ...prev };
-                                  delete next.acp_worker_id;
+                                  next.acp_worker_id = worker.id;
+                                  next.agent_mode = "subwake";
                                   return next;
                                 });
-                              }
-                              onChangeModel(opt.id);
-                              setOpenMenu(null);
-                            }}
-                          >
-                            <div className="cy-popover-item-main">
-                              <div className="cy-popover-item-head">
-                                <span className="cy-popover-item-title">{opt.label}</span>
-                                <span
-                                  className={cn(
-                                    "cy-source-pill",
-                                    opt.source === "api" ? "is-api" : "is-openai"
-                                  )}
-                                >
-                                  {opt.isChatgpt
-                                    ? t("models.sourceChatgpt")
-                                    : opt.source === "api"
-                                      ? t("models.sourceApi")
-                                      : t("models.sourceOpenai")}
+                                setOpenMenu(null);
+                              }}
+                            >
+                              <div className="cy-popover-item-main">
+                                <span className="cy-popover-item-title cy-model-cli-title">
+                                  {desktop ? <IconMonitor size={12} /> : <IconTerminal size={12} />}
+                                  <span>{worker.name}</span>
+                                </span>
+                                <span className="cy-popover-item-desc">
+                                  {desktop ? blocked || (direct
+                                    ? t("cli.directBound", { id: worker.command.split(":")[2].slice(-6) })
+                                    : desktopTargets.get(worker.command)) : descParts.join(" · ")}
                                 </span>
                               </div>
-                              {opt.sublabel ? (
-                                <span className="cy-popover-item-desc cy-mono">{opt.sublabel}</span>
+                              {isSelected ? (
+                                <IconCheck size={13} className="cy-popover-check" />
                               ) : null}
-                            </div>
-                            {isSelected ? (
-                              <IconCheck size={13} className="cy-popover-check" />
-                            ) : null}
-                          </button>
-                        );
-                      })}
-
-                      {showChatRuntimeControls ? (
-                        <>
-                          <div className="cy-popover-divider" />
-                          <div className="cy-popover-section-label">
-                            外部 CLI 代理 ({cliWorkers.length})
-                          </div>
-                          {cliWorkers.length === 0 ? (
-                            <div className="cy-model-cli-empty">
-                              {detectedCliCount > 0
-                                ? `检测到 ${detectedCliCount} 个本地 CLI，可在设置中一键接入`
-                                : "暂无已接入 CLI（支持 agy / Claude / Codex / Gemini 等）"}
-                            </div>
-                          ) : (
-                            cliWorkers.map((worker) => {
-                              const isSelected = boundCliId === worker.id;
-                              const protoTag = (worker.protocol || "cli").toUpperCase();
-                              const descParts = [worker.kind, protoTag];
-                              if (worker.model) descParts.push(worker.model);
-                              return (
-                                <button
-                                  key={worker.id}
-                                  type="button"
-                                  role="option"
-                                  aria-selected={isSelected}
-                                  className={cn("cy-popover-item", isSelected && "is-selected")}
-                                  onClick={() => {
-                                    emitV1Settings((prev) => {
-                                      const next: V1ChatSettings = { ...prev };
-                                      next.acp_worker_id = worker.id;
-                                      next.agent_mode = "subwake";
-                                      return next;
-                                    });
-                                    setOpenMenu(null);
-                                  }}
-                                >
-                                  <div className="cy-popover-item-main">
-                                    <span className="cy-popover-item-title cy-model-cli-title">
-                                      <IconTerminal size={12} />
-                                      <span>{worker.name}</span>
-                                    </span>
-                                    <span className="cy-popover-item-desc">
-                                      {descParts.join(" · ")}
-                                    </span>
-                                  </div>
-                                  {isSelected ? (
-                                    <IconCheck size={13} className="cy-popover-check" />
-                                  ) : null}
-                                </button>
-                              );
-                            })
-                          )}
-                        </>
-                      ) : null}
-
-                      {(mode === "coordinator" && onOpenModels) ||
-                      (showChatRuntimeControls && onOpenCliWorkers) ? (
-                        <>
-                          <div className="cy-popover-divider" />
-                          {mode === "coordinator" && onOpenModels ? (
-                            <button
-                              type="button"
-                              className="cy-popover-item cy-popover-footer-action"
-                              onClick={() => {
-                                setOpenMenu(null);
-                                onOpenModels();
-                              }}
-                            >
-                              <IconSparkles size={13} />
-                              <span>{t("chat.configureModels")}</span>
                             </button>
-                          ) : null}
-                          {showChatRuntimeControls && onOpenCliWorkers ? (
-                            <button
-                              type="button"
-                              className="cy-popover-item cy-popover-footer-action"
-                              onClick={() => {
-                                setOpenMenu(null);
-                                onOpenCliWorkers();
-                              }}
-                            >
-                              <IconTerminal size={13} />
-                              <span>
-                                {detectedCliCount > cliWorkers.length
-                                  ? `接入 / 管理外部 CLI（发现 ${detectedCliCount} 个）`
-                                  : "管理外部 CLI 连接…"}
-                              </span>
-                            </button>
-                          ) : null}
-                        </>
-                      ) : null}
-                    </div>
+                          );
+                        })
+                      )}
+                    </>
                   ) : null}
-                </>
-              );
-            })()}
+                </div>
+
+                {(mode === "coordinator" && onOpenModels) ||
+                (showChatRuntimeControls && onOpenCliWorkers) ? (
+                  <>
+                    <div className="cy-popover-divider" />
+                    {mode === "coordinator" && onOpenModels ? (
+                      <button
+                        type="button"
+                        className="cy-popover-item cy-popover-footer-action"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenModels();
+                        }}
+                      >
+                        <IconSparkles size={13} />
+                        <span>{t("chat.configureModels")}</span>
+                      </button>
+                    ) : null}
+                    {showChatRuntimeControls && onOpenCliWorkers ? (
+                      <button
+                        type="button"
+                        className="cy-popover-item cy-popover-footer-action"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenCliWorkers();
+                        }}
+                      >
+                        <IconTerminal size={13} />
+                        <span>
+                          {detectedCliCount > cliWorkers.length
+                            ? t("cli.manageDetected", { n: detectedCliCount })
+                            : t("cli.manage")}
+                        </span>
+                      </button>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+            ) : null}
           </div>
 
+          {desktopBound && activeCliWorker ? (
+            isDot ? <span className="cy-composer-workspace-pill" title={t("cli.desktopLimits")}>
+              <span>{t("cli.desktopSettings")}</span>
+            </span> : <DesktopHistoryButton worker={activeCliWorker}
+              key={activeCliWorker.id + ":" + activeCliWorker.command + ":" + contextChatId} />
+          ) : <>
           {/* Reasoning effort selector */}
           <div className="cy-popover-anchor" data-cy-popover="effort">
             <button
@@ -2633,7 +2572,7 @@ function DraftComposer({
             >
               <IconSparkles size={13} />
               <span className="cy-composer-trigger-label">
-                {selectedEffort || t("chat.effortDefault")}
+                {displayedEffort || t("chat.effortDefault")}
               </span>
               <IconChevronDown size={12} className="cy-composer-trigger-caret" />
             </button>
@@ -2659,8 +2598,8 @@ function DraftComposer({
                   <div className="cy-popover-item-main">
                     <span className="cy-popover-item-title">
                       {t("chat.effortDefault")}
-                      {activeModelOption?.defaultEffort
-                        ? ` · ${activeModelOption.defaultEffort}`
+                      {inheritedEffort || activeModelOption?.defaultEffort
+                        ? ` · ${inheritedEffort || activeModelOption?.defaultEffort}`
                         : ""}
                     </span>
                   </div>
@@ -2834,6 +2773,19 @@ function DraftComposer({
                   </div>
 
                   {/* Quick combination presets */}
+                  {v1ChatSettings && onChangeV1Settings && (
+                    <button
+                      type="button"
+                      className="cy-intensity-pop-settings-btn cy-intensity-inherit"
+                      disabled={disabled || !(v1ChatSettings.model_intensity || v1ChatSettings.task_precision || v1ChatSettings.task_intensity)}
+                      onClick={() => emitV1Settings((prev) => ({
+                        ...prev, task_intensity: null, task_precision: null, model_intensity: null,
+                      }))}
+                    >
+                      {v1ChatSettings.model_intensity || v1ChatSettings.task_precision || v1ChatSettings.task_intensity
+                        ? t("intensity.resetToDefaults") : t("intensity.followDefaults")}
+                    </button>
+                  )}
                   <div
                     className="cy-intensity-pop-presets"
                     role="group"
@@ -2882,7 +2834,7 @@ function DraftComposer({
                   "cy-composer-trigger",
                   openMenu === "permissions" && "is-open",
                   (!isV1PermMode && permissions.sandboxMode === "dangerFullAccess") ||
-                    (isV1PermMode && (fullAccess ||
+                    (isV1PermMode && !supervisorId && (fullAccess ||
                       (v1Permissions?.write === "allow" && v1Permissions?.shell === "allow")))
                     ? "is-warn"
                     : false,
@@ -2908,8 +2860,8 @@ function DraftComposer({
                 {isV1PermMode && v1ExtCount > 0 ? (
                   <span
                     className="cy-perm-mini-badge is-plugins cy-tabular"
-                    title={`${t("v1.chatExtensionsLabel")} (${v1ExtCount})`}
-                    aria-label={`${t("v1.chatExtensionsLabel")} (${v1ExtCount})`}
+                    title={`${t("v1.extPinned")} (${v1ExtCount})`}
+                    aria-label={`${t("v1.extPinned")} (${v1ExtCount})`}
                   >
                     <IconPuzzle size={10} />
                   </span>
@@ -2962,6 +2914,14 @@ function DraftComposer({
                       </div>
                       <PermissionMatrix
                         permissions={v1Permissions}
+                        supervisorModelId={supervisorId}
+                        onSupervisorChange={onChangeGlobalPermissions && ((supervisor_model_id) => onChangeGlobalPermissions({ supervisor_model_id }))}
+                        supervisorOptions={modelOptions.map((option) => ({
+                          value: option.id, label: option.label, description: sourceLabel(option),
+                          disabled: option.id === activeModelOption?.id ||
+                            (!!option.model && option.model.toLowerCase() === activeModelOption?.model?.toLowerCase()),
+                        }))}
+                        inComposer
                         fullAccess={fullAccess}
                         onFullAccessChange={onChangeGlobalPermissions && ((full_access) => onChangeGlobalPermissions({ full_access }))}
                         disabled={disabled}
@@ -2977,7 +2937,11 @@ function DraftComposer({
                         }}
                       />
 
-                      {v1Roles && v1Roles.length > 0 ? (
+                      {mentionProjectId && supportsProjectHooks && !boundCliId && (
+                        <ProjectHookPermission key={mentionProjectId} projectId={mentionProjectId} />
+                      )}
+
+                      {v1Roles && (v1Roles.length > 0 || v1ChatSettings.role_id) ? (
                         <>
                           <div className="cy-popover-divider" />
                           <div className="cy-v1-role-section">
@@ -2995,6 +2959,9 @@ function DraftComposer({
                               value={v1ChatSettings.role_id || ""}
                               options={[
                                 { value: "", label: t("v1.chatRoleNone") },
+                                ...(v1ChatSettings.role_id && !activeV1Role ? [
+                                  { value: v1ChatSettings.role_id, label: t("v1.extMissingRole"), disabled: true },
+                                ] : []),
                                 ...v1Roles.map((role) => ({
                                   value: role.id,
                                   label: role.name,
@@ -3005,6 +2972,10 @@ function DraftComposer({
                                 emitV1Settings((curr) => ({
                                   ...curr,
                                   role_id: nextRoleId,
+                                  ...(v1Extensions?.manual_selection && curr.role_id && {
+                                    manual_skills: curr.manual_skills || !activeV1Role || !!activeV1Role.skills?.length,
+                                    manual_mcp_servers: curr.manual_mcp_servers || !activeV1Role || !!activeV1Role.mcp_servers?.length,
+                                  }),
                                 }));
                               }}
                             />
@@ -3013,86 +2984,18 @@ function DraftComposer({
                       ) : null}
 
                       {v1Extensions &&
-                      (v1Extensions.skills.length > 0 ||
+                      (v1ExtCount > 0 || v1Extensions.skills.length > 0 ||
                         v1Extensions.mcp_servers.length > 0 ||
                         v1Extensions.plugins.length > 0) ? (
                         <>
                           <div className="cy-popover-divider" />
-                          <div className="cy-v1-ext-section">
-                            <div className="cy-popover-section-label">
-                              {t("v1.chatExtensionsLabel")}
-                            </div>
-                            <div className="cy-v1-ext-chips">
-                              {v1Extensions.skills.map((skill) => {
-                                const selected = (v1ChatSettings.skills || []).includes(skill.id);
-                                return (
-                                  <button
-                                    key={`skill:${skill.id}`}
-                                    type="button"
-                                    role="switch"
-                                    aria-checked={selected}
-                                    className={cn("cy-v1-ext-chip", selected && "is-active")}
-                                    title={skill.description || skill.name}
-                                    onClick={() => handleToggleV1Extension("skills", skill.id)}
-                                  >
-                                    <span className="cy-v1-ext-chip-kind">Skill</span>
-                                    <span className="cy-v1-ext-chip-name">{skill.name}</span>
-                                  </button>
-                                );
-                              })}
-                              {v1Extensions.mcp_servers.map((mcp) => {
-                                const selected = (v1ChatSettings.mcp_servers || []).includes(
-                                  mcp.id
-                                );
-                                return (
-                                  <button
-                                    key={`mcp:${mcp.id}`}
-                                    type="button"
-                                    role="switch"
-                                    aria-checked={selected}
-                                    className={cn("cy-v1-ext-chip", selected && "is-active")}
-                                    title={mcp.spec.name}
-                                    onClick={() =>
-                                      handleToggleV1Extension("mcp_servers", mcp.id)
-                                    }
-                                  >
-                                    <span className="cy-v1-ext-chip-kind">MCP</span>
-                                    <span className="cy-v1-ext-chip-name">{mcp.spec.name}</span>
-                                  </button>
-                                );
-                              })}
-                              {v1Extensions.plugins.map((plugin) => {
-                                const automatic = globalCoordinator && plugin.enabled_by_default === "coordinator";
-                                const selected = automatic || (v1ChatSettings.plugins || []).includes(
-                                  plugin.id
-                                );
-                                return (
-                                  <button
-                                    key={`plugin:${plugin.id}`}
-                                    type="button"
-                                    role="switch"
-                                    aria-checked={selected}
-                                    disabled={automatic}
-                                    className={cn(
-                                      "cy-v1-ext-chip",
-                                      selected && "is-active",
-                                      automatic && "is-auto"
-                                    )}
-                                    title={plugin.description || plugin.name}
-                                    onClick={() => handleToggleV1Extension("plugins", plugin.id)}
-                                  >
-                                    <span className="cy-v1-ext-chip-kind">Plugin</span>
-                                    <span className="cy-v1-ext-chip-name">{plugin.name}</span>
-                                    {automatic ? (
-                                      <span className="cy-v1-ext-chip-auto">
-                                        {locale === "zh-CN" ? "默认" : "Auto"}
-                                      </span>
-                                    ) : null}
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
+                          <ChatExtensions
+                            catalog={v1Extensions}
+                            settings={v1ChatSettings}
+                            role={activeV1Role}
+                            coordinator={globalCoordinator}
+                            onChange={emitV1Settings}
+                          />
                         </>
                       ) : null}
                     </div>
@@ -3285,6 +3188,48 @@ function DraftComposer({
               ) : null}
             </div>
           ) : null}
+          {!isDot && devModeEnabled ? (
+            <div className="cy-popover-anchor" data-cy-popover="promptInjection">
+              <button
+                type="button"
+                className={cn(
+                  "cy-composer-trigger",
+                  openMenu === "promptInjection" && "is-open",
+                  injectionSummary.activeCount > 0 && "is-accent"
+                )}
+                disabled={disabled}
+                aria-haspopup="dialog"
+                aria-expanded={openMenu === "promptInjection"}
+                onClick={() => toggleMenu("promptInjection")}
+                title={t("promptInjection.popoverTitle")}
+              >
+                <IconSparkles size={13} />
+                <span className="cy-composer-trigger-label">
+                  {t("promptInjection.triggerLabel")}
+                </span>
+                {injectionSummary.activeCount > 0 ? (
+                  <span className="cy-composer-mode-badge cy-tabular">
+                    {injectionSummary.activeCount}
+                  </span>
+                ) : null}
+                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+              </button>
+              {paintedMenu === "promptInjection" ? (
+                <ComposerPromptInjectionPopover
+                  globalSettings={promptInjectionSettings}
+                  chatInjection={v1ChatSettings?.prompt_injection}
+                  canEditChatSettings={Boolean(v1ChatSettings && onChangeV1Settings)}
+                  oneShotPrefix={oneShotPrefix}
+                  onChangeOneShotPrefix={setOneShotPrefix}
+                  onSaveChatInjection={handleSaveChatPromptInjection}
+                  onOpenSettings={onOpenPromptInjectionSettings}
+                  onClose={() => setOpenMenu(null)}
+                  closingProps={closingProps}
+                />
+              ) : null}
+            </div>
+          ) : null}
+          </>}
         </div>
 
         <div className="cy-composer-tools-right">
@@ -3302,11 +3247,11 @@ function DraftComposer({
               className="cy-composer-interrupt-btn"
               disabled={disabled}
               onClick={onInterrupt}
-              title={mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}
-              aria-label={mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}
+              title={stopLabel}
+              aria-label={stopLabel}
             >
               <IconStop size={12} />
-              <span>{mode === "coordinator" ? t("v1.cancelRun") : t("codex.stopTurn")}</span>
+              <span>{stopLabel}</span>
             </button>
           ) : null}
 

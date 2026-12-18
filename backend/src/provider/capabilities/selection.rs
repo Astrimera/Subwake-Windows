@@ -100,14 +100,17 @@ pub(crate) async fn preferred_task_model(
     required: &[String],
     effort: Option<&str>,
 ) -> Result<Option<String>> {
+    let models = select_models(db).await?;
     for id in ModelPreferences::read(db)
         .await?
         .preferences
         .into_iter()
         .flatten()
     {
-        let model = select_model(db, Some(&id), None).await?;
-        if eligible(db, &model, required, effort).await? {
+        let Some(model) = models.iter().find(|m| m.id == id) else {
+            continue;
+        };
+        if eligible(db, model, required, effort).await? {
             return Ok(Some(id));
         }
     }

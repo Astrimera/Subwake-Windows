@@ -1,6 +1,8 @@
 pub(crate) mod output_logs;
 pub(crate) mod interactive;
 pub(crate) mod terminal_grants;
+#[cfg(windows)]
+pub(crate) mod ripgrep;
 
 use crate::error::{Fault, Result};
 use serde_json::{Value, json};
@@ -46,6 +48,12 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);
         }
+    }
+    #[cfg(windows)]
+    if let Some(tool) = ripgrep::bundled()
+        && let Some(path) = tool.path_with_fallback(std::env::var_os("PATH").as_deref())
+    {
+        command.env("PATH", path);
     }
     #[cfg(unix)]
     command.process_group(0);

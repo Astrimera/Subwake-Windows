@@ -35,8 +35,14 @@ async fn copies_selected_agent_skill_packages_and_keeps_their_resources() -> Res
     assert_eq!(preview["entries"][0]["files"], 2);
     assert!(array(&b.get("/extensions").await?["skills"]).is_empty());
     assert!(!data.join("skills").exists());
+    let reviewed = json!({"path":source, "expected_ids":[preview["entries"][0]["id"]]});
+    std::fs::write(skill.join("references/example.txt"), "Changed resource")?;
+    let changed = b.post("/extensions/skills/import", reviewed.clone()).await?;
+    assert_eq!(changed["entries"][0]["status"], "changed");
+    assert!(!data.join("skills").exists());
+    std::fs::write(skill.join("references/example.txt"), "Imported resource marker")?;
     let imported = b
-        .post("/extensions/skills/import", json!({"path":source}))
+        .post("/extensions/skills/import", reviewed)
         .await?;
     let entry = &imported["entries"][0];
     assert_eq!(entry["status"], "imported");
@@ -108,7 +114,14 @@ async fn translates_mcp_configuration_from_other_harnesses_and_connects_only_on_
     assert_eq!(preview["format"], "opencode_jsonc");
     assert_eq!(array(&preview["mcp_servers"]).len(), 2);
     assert!(array(&b.get("/extensions").await?["mcp_servers"]).is_empty());
-    let installed = b.post(route, json!({"file":opencode})).await?;
+    let confirmed = json!({"file":opencode, "expected_digest":preview["preview_digest"]});
+    let saved = std::fs::read(&opencode)?;
+    std::fs::write(&opencode, r#"{"mcp":{"servers":{}}}"#)?;
+    let stale = b.post(route, confirmed.clone()).await;
+    assert!(stale.unwrap_err().to_string().contains("import source changed"));
+    assert!(array(&b.get("/extensions").await?["mcp_servers"]).is_empty());
+    std::fs::write(&opencode, saved)?;
+    let installed = b.post(route, confirmed).await?;
     let definitions = array(&installed["mcp_servers"]);
     let local = definitions
         .iter()

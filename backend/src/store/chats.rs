@@ -39,6 +39,8 @@ impl ChatMode {
 #[derive(Default)]
 pub struct ChatFilter<'a> {
     pub project: Option<&'a str>,
+    pub unassigned: bool,
+    pub chat_id: Option<&'a str>,
     pub search: &'a str,
     pub archived: bool,
     pub limit: Option<i64>,
@@ -72,8 +74,67 @@ pub struct ChatListRow {
     pub chat: Chat,
     pub unread: i64,
     pub run_state: Option<String>,
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub search_match: Option<ChatSearchMatch>,
     #[serde(skip)]
     priority: i64,
+}
+
+#[derive(Serialize)]
+pub struct ChatSearchMatch {
+    pub seq: i64,
+    pub before: String,
+    pub matched: String,
+    pub after: String,
+}
+
+#[test]
+fn search_excerpt_preserves_unicode_and_hides_credentials_before_cutting() {
+    let text = format!(
+        "{} QA-Ω{} Bearer {} {}",
+        "优".repeat(90),
+        "中",
+        "x".repeat(64),
+        "🔎".repeat(90)
+    );
+    let hit = search_excerpt(12, &text, "qa-Ω中").unwrap();
+    assert_eq!(hit.seq, 12);
+    assert_eq!(hit.matched, "QA-Ω中");
+    assert_eq!(hit.before.chars().count(), 41);
+    assert!(hit.before.starts_with('…') && hit.after.ends_with('…'));
+    assert!(!hit.after.contains("xxxx"));
+    assert!(search_excerpt(12, &text, &"x".repeat(16)).is_none());
+}
+
+fn search_excerpt(seq: i64, text: &str, query: &str) -> Option<ChatSearchMatch> {
+    // Redact the complete value before slicing. A credential could otherwise
+    // straddle the snippet boundary. Mirror SQLite lower()'s ASCII folding.
+    let cleaned = super::secret_history::scrub_inline_secrets(text);
+    let text = cleaned.as_deref().unwrap_or(text);
+    let at = text
+        .to_ascii_lowercase()
+        .find(&query.to_ascii_lowercase())?;
+    let end = at + query.len();
+    let start = text[..at]
+        .char_indices()
+        .rev()
+        .nth(39)
+        .map_or(0, |(i, _)| i);
+    let finish = text[end..]
+        .char_indices()
+        .nth(72)
+        .map_or(text.len(), |(i, _)| end + i);
+    Some(ChatSearchMatch {
+        seq,
+        before: format!("{}{}", if start > 0 { "…" } else { "" }, &text[start..at]),
+        matched: text[at..end].to_owned(),
+        after: format!(
+            "{}{}",
+            &text[end..finish],
+            if finish < text.len() { "…" } else { "" }
+        ),
+    })
 }
 
 pub(crate) async fn insert_chat(
@@ -124,7 +185,43 @@ impl Store {
     }
 
     pub async fn create_chat(&self, new: NewChat) -> Result<Chat> {
+        self.create_chat_once(new, None).await
+    }
+
+    pub(crate) async fn create_chat_once(
+        &self,
+        new: NewChat,
+        request_id: Option<&str>,
+    ) -> Result<Chat> {
+        use crate::types::digest;
+        let receipt = if let Some(key) = request_id {
+            nonempty(key, 160, "request_id")?;
+            let bytes = serde_json::to_vec(&(
+                &new.title, &new.project_id, &new.settings, new.mode.as_str(),
+            ))?;
+            Some((digest(key.as_bytes()), digest(&bytes)))
+        } else {
+            None
+        };
         let mut tx = self.write().await?;
+        if let Some((key, hash)) = &receipt {
+            let existing: Option<(String, String)> = sqlx::query_as(
+                "SELECT request_hash, chat_id FROM chat_creation_receipts WHERE request_key=?",
+            )
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((saved, chat_id)) = existing {
+                if &saved != hash {
+                    return Err(Fault::conflict("request_id already represents a different chat"));
+                }
+                let chat = require_chat(&mut tx, &chat_id).await?;
+                if chat.settings.acp_worker_id != new.settings.acp_worker_id {
+                    return Err(Fault::conflict("the original chat connection has changed"));
+                }
+                return Ok(chat);
+            }
+        }
         super::requests::validate_chat_settings(&mut tx, &new.settings).await?;
         let chat = if new.mode == ChatMode::Workspace
             && new.project_id.is_some()
@@ -135,6 +232,10 @@ impl Store {
         } else {
             insert_chat(&mut tx, new, None).await?
         };
+        if let Some((key, hash)) = receipt {
+            sqlx::query("INSERT INTO chat_creation_receipts(request_key,request_hash,chat_id) VALUES(?,?,?)")
+                .bind(key).bind(hash).bind(&chat.id).execute(&mut *tx).await?;
+        }
         self.commit(tx).await?;
         Ok(chat)
     }
@@ -148,7 +249,7 @@ impl Store {
             chat.title = title;
         }
         if let Some(mut settings) = change.settings {
-            super::requests::validate_chat_settings(&mut tx, &settings).await?;
+            super::requests::validate_settings_for_chat(&mut tx, &settings, chat.kind == "top").await?;
             if (chat.kind == "top" || chat.is_responsibility) && settings.agent_mode.is_some() {
                 // Coordinator and responsibility runners use their own independent Personal Memory /
                 // Dreaming architecture and never use workspace `agent_mode` overrides.
@@ -200,9 +301,45 @@ impl Store {
         .await?)
     }
 
+    // Only the desktop history search opts in. Do not copy message bodies
+    // into the startup snapshot, ordinary listings or model tool results.
+    pub(crate) async fn add_chat_search_matches(
+        &self,
+        rows: &mut [ChatListRow],
+        search: &str,
+    ) -> Result<()> {
+        use futures::TryStreamExt;
+        if rows.is_empty() || search.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<_> = rows.iter().map(|row| row.chat.id.as_str()).collect();
+        let mut matches = sqlx::query_as::<_, (i64, i64, String)>(
+            "SELECT page.key,m.seq,json_extract(m.item,'$.text')
+             FROM json_each(?) page JOIN messages m ON m.seq=(
+               SELECT hit.seq FROM messages hit WHERE hit.chat_id=page.value
+               AND json_valid(hit.item)
+               AND json_extract(hit.item,'$.type') IN ('user','assistant','notice')
+               AND COALESCE(json_extract(hit.item,'$.text'),'') <> ''
+               AND instr(lower(json_extract(hit.item,'$.text')),lower(?))>0
+               ORDER BY hit.seq DESC LIMIT 1
+             )",
+        )
+        .bind(serde_json::to_string(&ids)?)
+        .bind(search)
+        .fetch(&self.pool);
+        while let Some((index, seq, text)) = matches.try_next().await? {
+            if let Some(row) = rows.get_mut(index as usize) {
+                row.search_match = search_excerpt(seq, &text, search);
+            }
+        }
+        Ok(())
+    }
+
     pub async fn find_chats(&self, filter: ChatFilter<'_>) -> Result<Page<ChatListRow>> {
         let ChatFilter {
             project,
+            unassigned,
+            chat_id,
             search,
             archived,
             limit,
@@ -223,25 +360,31 @@ impl Store {
              (SELECT COUNT(*) FROM messages m LEFT JOIN runs r ON r.id=m.run_id
                WHERE m.chat_id=c.id AND m.seq>c.read_seq
                AND COALESCE(r.silent, 0)=0
+               AND json_valid(m.item)
                AND json_extract(m.item,'$.type') IN ('assistant','notice')
                AND COALESCE(json_extract(m.item,'$.text'),'') <> '') AS unread,
              ", chat_run_state!(), " AS run_state
              FROM chats c LEFT JOIN projects p ON p.id=c.project_id
-             WHERE (c.project_id IS NULL OR p.removed=0)
-             AND (? OR c.archived=0) AND (? IS NULL OR c.id=? OR c.parent_id=?)
+             WHERE (? OR c.archived=0) AND (? IS NULL OR c.id=? OR c.parent_id=?)
+             AND NOT EXISTS(SELECT 1 FROM preferences WHERE key='project_removed:'||c.project_id)
              AND (? IS NULL OR p.manager_chat_id=?)
              AND (NOT ? OR run_state NOT IN ('succeeded','failed','cancelled'))
              AND (? IS NOT NULL OR c.is_responsibility = 0)
              AND (? IS NULL OR c.mode=?)
              AND (? IS NULL OR ? != 'quick' OR ? IS NOT NULL OR c.kind != 'agent')
+             AND (? IS NULL OR c.id=?)
+             AND (NOT ? OR c.project_id IS NULL)
              AND (? IS NULL OR c.project_id=? OR p.root=? OR lower(p.title)=lower(?))
              AND (?='' OR instr(lower(c.title),lower(?))>0
                   OR instr(lower(p.title),lower(?))>0 OR instr(lower(p.root),lower(?))>0 OR EXISTS(
                  SELECT 1 FROM messages m WHERE m.chat_id=c.id
+                 AND json_valid(m.item)
                  AND json_extract(m.item,'$.type') IN ('user','assistant','notice')
+                 AND COALESCE(json_extract(m.item,'$.text'),'') <> ''
                  AND instr(lower(json_extract(m.item,'$.text')),lower(?))>0)
                  OR EXISTS(SELECT 1 FROM inputs i JOIN runs r ON i.run_id=r.id
-                 WHERE r.chat_id=c.id AND instr(lower(json_extract(i.item,'$.text')),lower(?))>0))
+                 WHERE r.chat_id=c.id AND i.rewound=0 AND i.message_seq IS NULL
+                 AND instr(lower(json_extract(i.item,'$.text')),lower(?))>0))
              AND (? IS NULL OR (-priority,-c.updated_at,c.id) > (?,?,?))
              ORDER BY priority DESC,c.updated_at DESC,c.id LIMIT ?"))
             .bind(archived).bind(scope).bind(scope).bind(scope)
@@ -249,7 +392,8 @@ impl Store {
             .bind(scope.or(managed_by))
             .bind(mode).bind(mode)
             .bind(mode).bind(mode).bind(scope.or(managed_by))
-            .bind(project).bind(project).bind(project).bind(project)
+            .bind(chat_id).bind(chat_id)
+            .bind(unassigned).bind(project).bind(project).bind(project).bind(project)
             .bind(search).bind(search).bind(search).bind(search).bind(search).bind(search)
             .bind(cursor).bind(key.as_ref().map(|key|key.0)).bind(key.as_ref().map(|key|key.1))
             .bind(key.as_ref().map(|key|key.2.as_str())).bind(limit+1).fetch_all(&self.pool).await?;

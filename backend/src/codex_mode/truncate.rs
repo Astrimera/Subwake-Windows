@@ -146,6 +146,12 @@ pub fn ceil_char_boundary(s: &str, idx: usize) -> usize {
 /// Estimate model-visible byte count of a Responses API JSON item, matching
 /// `codex-rs/core/src/context_manager/history.rs::estimate_response_item_model_visible_bytes`.
 pub fn estimate_wire_item_bytes(item: &Value) -> usize {
+    let replay = item["reasoning_content"].as_str().map_or(0, str::len)
+        + item["_subwake_chat_text"].as_str().map_or(0, str::len);
+    replay + estimate_item_body_bytes(item)
+}
+
+fn estimate_item_body_bytes(item: &Value) -> usize {
     match item["type"].as_str() {
         Some("message") | None if item.get("role").is_some() => {
             if let Some(s) = item["content"].as_str() {

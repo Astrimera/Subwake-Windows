@@ -5,7 +5,9 @@ import type {
   V1OrchestrationRole,
   V1OrchestrationSettings,
 } from "../../types/protocol";
+import { isSettingsConflict, ruleBytes, ruleLimit, useSectionDraft, type DraftListener } from "./settingsDraft";
 import { useI18n } from "../../i18n";
+import { modelLabel } from "../../lib/modelSelection";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
 import {
   DEFAULT_ORCHESTRATION_SETTINGS,
@@ -28,6 +30,7 @@ import {
 } from "../Icons";
 
 export interface OrchestrationSettingsSectionProps {
+  onDraft?: DraftListener;
   v1Capabilities?: V1Capabilities | null;
   v1Models?: V1Model[];
   orchestrationSettings?: V1OrchestrationSettings | null;
@@ -39,6 +42,7 @@ export interface OrchestrationSettingsSectionProps {
 const EFFORT_CHOICES = ["minimal", "low", "medium", "high", "xhigh", "max"];
 
 export function OrchestrationSettingsSection({
+  onDraft,
   v1Capabilities,
   v1Models = [],
   orchestrationSettings,
@@ -68,6 +72,7 @@ export function OrchestrationSettingsSection({
 
   const [loading, setLoading] = useState<boolean>(false);
   const [saving, setSaving] = useState<boolean>(false);
+  const [conflict, setConflict] = useState(false);
   const [savedBadge, setSavedBadge] = useState<boolean>(false);
 
   const syncFromServer = useCallback((nextRaw: V1OrchestrationSettings) => {
@@ -79,17 +84,15 @@ export function OrchestrationSettingsSection({
     setAskFirstText(norm.ask_first_checklist.join("\n"));
   }, []);
 
-  useEffect(() => {
-    if (orchestrationSettings && orchestrationSettings.revision > saved.revision) {
-      syncFromServer(orchestrationSettings);
-    }
-  }, [orchestrationSettings, saved.revision, syncFromServer]);
+
 
   const loadSettings = useCallback(async () => {
     if (!supported) return;
     setLoading(true);
     try {
       const res = await v1Api.getOrchestrationSettings();
+      setConflict(false);
+      setSavedBadge(false);
       syncFromServer(res);
     } catch (error) {
       onNotify?.(error instanceof Error ? error.message : String(error), "error");
@@ -112,7 +115,7 @@ export function OrchestrationSettingsSection({
       { value: "", label: t("orchestration.autoModelOption") },
       ...v1Models.map((m) => ({
         value: m.id,
-        label: m.spec.name,
+        label: modelLabel(m),
         sub: m.spec.model,
       })),
     ];
@@ -163,6 +166,43 @@ export function OrchestrationSettingsSection({
     });
     return JSON.stringify(strip(effectiveDraft)) !== JSON.stringify(strip(saved));
   }, [effectiveDraft, saved]);
+
+  useSectionDraft("orchestration", dirty, onDraft);
+  const stale = conflict || (orchestrationSettings?.revision ?? 0) > saved.revision;
+  const busy = loading || saving;
+  useEffect(() => {
+    if (!dirty && !busy && orchestrationSettings && orchestrationSettings.revision > saved.revision) {
+      syncFromServer(orchestrationSettings);
+    }
+  }, [busy, dirty, orchestrationSettings, saved.revision, syncFromServer]);
+
+  const invalidList = (items: string[]) =>
+    items.length > 24 || items.some((item) => ruleBytes(item) > 200);
+  const invalidPatterns = invalidList(effectiveDraft.review_gate.high_risk_patterns);
+  const invalidBlocking = invalidList(effectiveDraft.review_gate.blocking_categories);
+  const invalidAsk = invalidList(effectiveDraft.ask_first_checklist);
+  const globalBytes = ruleBytes(draft.global_rules || "");
+  const invalidRoles = ORCHESTRATION_ROLES.filter((role) =>
+    ruleBytes(draft.role_rules?.[role.id] || "") > ruleLimit
+  );
+  const invalidEfforts = ORCHESTRATION_ROLES.filter(({ id }) => {
+    const binding = draft.roles[id];
+    return binding?.model_id && binding.effort && !modelsById.get(binding.model_id)?.spec.efforts.includes(binding.effort);
+  });
+  const validation = [
+    ...invalidEfforts.map((role) => t("orchestration.unsupportedEffort", {
+      role: t(role.labelKey), effort: draft.roles[role.id].effort || "",
+    })),
+    invalidPatterns && t("settings.invalidRuleList", { label: t("orchestration.reviewHighRiskPatternsLabel") }),
+    invalidBlocking && t("settings.invalidRuleList", { label: t("orchestration.reviewBlockingLabel") }),
+    invalidAsk && t("settings.invalidRuleList", { label: t("orchestration.askFirstLabel") }),
+    globalBytes > ruleLimit && t("settings.invalidRule", {
+      label: t("orchestration.globalRulesLabel"), count: globalBytes, limit: ruleLimit,
+    }),
+    ...invalidRoles.map((role) => t("settings.invalidRule", {
+      label: t(role.labelKey), count: ruleBytes(draft.role_rules?.[role.id] || ""), limit: ruleLimit,
+    })),
+  ].filter(Boolean);
 
   const previewText = useMemo(
     () => buildOrchestrationPreview(effectiveDraft, v1Models),
@@ -232,11 +272,12 @@ export function OrchestrationSettingsSection({
   };
 
   const handleSave = async () => {
-    if (!supported) return;
+    if (!supported || busy || stale || validation.length) return;
     setSaving(true);
     setSavedBadge(false);
     try {
       const res = await v1Api.updateOrchestrationSettings({
+        expected_revision: hasV1Feature(v1Capabilities, "settings_revision_guard") ? saved.revision : undefined,
         enabled: effectiveDraft.enabled,
         roles: effectiveDraft.roles,
         review_gate: effectiveDraft.review_gate,
@@ -249,7 +290,8 @@ export function OrchestrationSettingsSection({
       setSavedBadge(true);
       onNotify?.(t("orchestration.savedToast"), "success");
     } catch (error) {
-      onNotify?.(error instanceof Error ? error.message : String(error), "error");
+      if (isSettingsConflict(error)) setConflict(true);
+      else onNotify?.(error instanceof Error ? error.message : String(error), "error");
     } finally {
       setSaving(false);
     }
@@ -268,15 +310,18 @@ export function OrchestrationSettingsSection({
           <button
             type="button"
             className="cy-btn cy-btn-ghost cy-btn-sm"
-            disabled={loading}
+            disabled={busy}
             onClick={() => void loadSettings()}
           >
             <IconRefresh size={13} className={cn(loading && "cy-spin")} />
-            <span>{t("common.refresh")}</span>
+            <span>{t(dirty ? "settings.reloadDraft" : "common.refresh")}</span>
           </button>
         )}
       </div>
 
+      {stale && dirty && (
+        <div className="cy-settings-offline-banner" role="alert">{t("settings.conflictHint")}</div>
+      )}
       {!supported && (
         <div className="cy-settings-offline-banner" role="status">
           <span>{t("orchestration.upgradeBackend")}</span>
@@ -311,7 +356,7 @@ export function OrchestrationSettingsSection({
             <input
               type="checkbox"
               checked={draft.enabled}
-              disabled={!supported}
+              disabled={!supported || busy}
               onChange={(e) => {
                 setDraft((prev) => ({ ...prev, enabled: e.target.checked }));
                 setSavedBadge(false);
@@ -351,7 +396,7 @@ export function OrchestrationSettingsSection({
                     <CustomSelect
                       value={binding.model_id || ""}
                       options={modelOptions}
-                      disabled={!supported || !draft.enabled}
+                      disabled={!supported || busy || !draft.enabled}
                       onChange={(val) => handleRoleModelChange(role.id, val)}
                     />
                   </div>
@@ -359,8 +404,12 @@ export function OrchestrationSettingsSection({
                     <span className="cy-field-label">{t("orchestration.roleEffortLabel")}</span>
                     <CustomSelect
                       value={binding.effort || ""}
-                      options={effortOptionsFor(binding.model_id)}
-                      disabled={!supported || !draft.enabled || !hasEfforts}
+                      options={[
+                        ...effortOptionsFor(binding.model_id),
+                        ...(invalidEfforts.includes(role) && binding.effort
+                          ? [{ value: binding.effort, label: binding.effort, disabled: true }] : []),
+                      ]}
+                      disabled={!supported || busy || (!draft.enabled && !invalidEfforts.includes(role)) || (!hasEfforts && !binding.effort)}
                       onChange={(val) => handleRoleEffortChange(role.id, val)}
                     />
                   </div>
@@ -393,7 +442,7 @@ export function OrchestrationSettingsSection({
             <input
               type="checkbox"
               checked={draft.review_gate.enabled}
-              disabled={!supported || !draft.enabled}
+              disabled={!supported || busy || !draft.enabled}
               onChange={(e) => {
                 setDraft((prev) => ({
                   ...prev,
@@ -416,7 +465,7 @@ export function OrchestrationSettingsSection({
             <CustomSelect
               value={String(draft.review_gate.max_rounds)}
               options={maxRoundsOptions}
-              disabled={!supported || !draft.enabled || !draft.review_gate.enabled}
+              disabled={!supported || busy || !draft.enabled || !draft.review_gate.enabled}
               onChange={(val) => {
                 setDraft((prev) => ({
                   ...prev,
@@ -434,7 +483,7 @@ export function OrchestrationSettingsSection({
             <CustomSelect
               value={draft.review_gate.default_effort}
               options={reviewEffortOptions}
-              disabled={!supported || !draft.enabled || !draft.review_gate.enabled}
+              disabled={!supported || busy || !draft.enabled || !draft.review_gate.enabled}
               onChange={(val) => {
                 setDraft((prev) => ({
                   ...prev,
@@ -449,7 +498,7 @@ export function OrchestrationSettingsSection({
             <CustomSelect
               value={draft.review_gate.high_risk_effort}
               options={reviewEffortOptions}
-              disabled={!supported || !draft.enabled || !draft.review_gate.enabled}
+              disabled={!supported || busy || !draft.enabled || !draft.review_gate.enabled}
               onChange={(val) => {
                 setDraft((prev) => ({
                   ...prev,
@@ -467,7 +516,9 @@ export function OrchestrationSettingsSection({
           <textarea
             className="cy-intensity-prompt-textarea cy-mono"
             rows={2}
-            disabled={!supported || !draft.enabled || !draft.review_gate.enabled}
+            disabled={!supported || busy || !draft.enabled || !draft.review_gate.enabled}
+            aria-label={t("orchestration.reviewHighRiskPatternsLabel")}
+            aria-invalid={invalidPatterns}
             value={highRiskText}
             onChange={(e) => {
               setHighRiskText(e.target.value);
@@ -482,7 +533,9 @@ export function OrchestrationSettingsSection({
           <textarea
             className="cy-intensity-prompt-textarea"
             rows={4}
-            disabled={!supported || !draft.enabled || !draft.review_gate.enabled}
+            disabled={!supported || busy || !draft.enabled || !draft.review_gate.enabled}
+            aria-label={t("orchestration.reviewBlockingLabel")}
+            aria-invalid={invalidBlocking}
             value={blockingText}
             onChange={(e) => {
               setBlockingText(e.target.value);
@@ -511,7 +564,9 @@ export function OrchestrationSettingsSection({
           <textarea
             className="cy-intensity-prompt-textarea"
             rows={4}
-            disabled={!supported || !draft.enabled}
+            disabled={!supported || busy || !draft.enabled}
+            aria-label={t("orchestration.askFirstLabel")}
+            aria-invalid={invalidAsk}
             value={askFirstText}
             onChange={(e) => {
               setAskFirstText(e.target.value);
@@ -525,9 +580,10 @@ export function OrchestrationSettingsSection({
           <textarea
             className="cy-intensity-prompt-textarea cy-mono"
             rows={3}
-            maxLength={4000}
-            disabled={!supported || !draft.enabled}
+            disabled={!supported || busy || !draft.enabled}
             placeholder={t("orchestration.globalRulesPlaceholder")}
+            aria-label={t("orchestration.globalRulesLabel")}
+            aria-invalid={globalBytes > ruleLimit}
             value={draft.global_rules || ""}
             onChange={(e) => {
               setDraft((prev) => ({ ...prev, global_rules: e.target.value }));
@@ -547,6 +603,8 @@ export function OrchestrationSettingsSection({
                   key={role.id}
                   type="button"
                   className={cn("cy-intensity-tier-chip", selected && "is-selected")}
+                  aria-pressed={selected}
+                  aria-invalid={invalidRoles.includes(role)}
                   onClick={() => setActiveRuleRole(role.id)}
                 >
                   <span>{t(role.labelKey)}</span>
@@ -558,14 +616,20 @@ export function OrchestrationSettingsSection({
           <textarea
             className="cy-intensity-prompt-textarea cy-mono"
             rows={3}
-            maxLength={4000}
-            disabled={!supported || !draft.enabled}
+            disabled={!supported || busy || !draft.enabled}
             placeholder={t("orchestration.roleRulesPlaceholder")}
+            aria-label={t("orchestration.roleRulesLabel")}
+            aria-invalid={invalidRoles.some((role) => role.id === activeRuleRole)}
             value={activeRoleRuleValue}
             onChange={(e) => handleRoleRuleChange(activeRuleRole, e.target.value)}
           />
         </div>
 
+        {validation.length > 0 && (
+          <div className="cy-settings-validation" role="alert">
+            {validation.map((message, index) => <div key={index}>{message}</div>)}
+          </div>
+        )}
         <div className="cy-models-card-footer">
           {savedBadge && (
             <span className="cy-pill" data-tone="done" role="status">
@@ -576,7 +640,7 @@ export function OrchestrationSettingsSection({
           <button
             type="button"
             className="cy-btn cy-btn-ghost cy-btn-sm"
-            disabled={!supported || saving}
+            disabled={!supported || busy}
             onClick={handleResetDefaults}
           >
             {t("orchestration.resetDefaultsBtn")}
@@ -584,7 +648,7 @@ export function OrchestrationSettingsSection({
           <button
             type="button"
             className="cy-btn cy-btn-primary cy-btn-sm"
-            disabled={!supported || saving || !dirty}
+            disabled={!supported || stale || busy || !dirty || validation.length > 0}
             onClick={() => void handleSave()}
           >
             <IconSave size={13} />

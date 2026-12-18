@@ -4,6 +4,7 @@ import type { MediaPreview } from "../types/protocol";
 import { useI18n } from "../i18n";
 import { desktopBridge } from "../lib/ipc";
 import { v1Api } from "../lib/v1Client";
+import { SaveAttachmentButton } from "./SaveAttachmentButton";
 import { basename, cn, formatBytes, isSvgPath } from "../lib/format";
 import { highlightCode } from "../lib/highlight";
 import {
@@ -22,7 +23,6 @@ import {
 
 export interface ArtifactPreviewModalProps {
   preview: (MediaPreview & { file_id?: string }) | null;
-  workspacePath?: string;
   onClose: () => void;
 }
 
@@ -52,19 +52,20 @@ function inferCodeLanguage(preview: MediaPreview): string {
 
 export function ArtifactPreviewModal({
   preview,
-  workspacePath,
   onClose,
 }: ArtifactPreviewModalProps) {
   const { t } = useI18n();
   const [actionError, setActionError] = useState("");
   const [busyAction, setBusyAction] = useState<"open" | "reveal" | null>(null);
   const [copied, setCopied] = useState(false);
+  const [savedPath, setSavedPath] = useState("");
   const [zoomed, setZoomed] = useState(false);
 
   // Reset transient state when preview changes
   useEffect(() => {
     setActionError("");
     setBusyAction(null);
+    setSavedPath("");
     setCopied(false);
     setZoomed(false);
   }, [preview?.file_id, preview?.path, preview?.name, preview?.image_url]);
@@ -101,7 +102,7 @@ export function ArtifactPreviewModal({
       setActionError("");
       try {
         if (preview.file_id) {
-          await v1Api.openFile(preview.file_id, revealOnly, workspacePath);
+          await v1Api.openFile(preview.file_id, revealOnly, preview.workspaceRoot);
         } else if (preview.path) {
           await desktopBridge.openPathSafe(preview.path, revealOnly);
         }
@@ -111,7 +112,7 @@ export function ArtifactPreviewModal({
         setBusyAction(null);
       }
     },
-    [preview?.file_id, preview?.path, workspacePath, busyAction]
+    [preview?.file_id, preview?.path, preview?.workspaceRoot, busyAction]
   );
 
   const handleCopyText = useCallback(async () => {
@@ -119,11 +120,17 @@ export function ArtifactPreviewModal({
     try {
       await navigator.clipboard.writeText(preview.text);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      setActionError("");
     } catch {
-      // Clipboard write unavailable
+      setActionError(t("chat.attachmentCopyFailed"));
     }
-  }, [preview]);
+  }, [preview, t]);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
   if (!preview) return null;
 
@@ -270,20 +277,26 @@ export function ArtifactPreviewModal({
                 )}
               </div>
             </div>
-          ) : null}
+          ) : <p className="cy-modal-subtitle" role="status">{t("chat.attachmentNoPreview")}</p>}
         </div>
 
         {/* Footer */}
         <footer className="cy-modal-footer cy-artifact-footer">
-          <div className="cy-artifact-footer-meta">
-            {preview.path && (
-              <span className="cy-mono cy-truncate" title={preview.path}>
-                {preview.path}
-              </span>
-            )}
+          <div className="cy-artifact-footer-meta" role="status">
+            {savedPath ? (
+              <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm cy-artifact-saved-path"
+                title={t("artifact.revealInFolder") + " · " + savedPath}
+                onClick={() => void desktopBridge.openPathSafe(savedPath, true).catch(err => setActionError(errorMessage(err)))}>
+                <IconCheck size={14} /><span className="cy-truncate">{savedPath}</span>
+              </button>
+            ) : preview.file_id && !(preview.path && preview.workspaceRoot) ? (
+              <span>{t("chat.attachmentTemp")}</span>
+            ) : preview.path ? <span className="cy-mono cy-truncate" title={preview.path}>{preview.path}</span> : null}
           </div>
 
           <div className="cy-artifact-footer-actions">
+            <SaveAttachmentButton fileId={preview.file_id} name={displayName} variant="preview" disabled={busyAction !== null}
+              onError={setActionError} onSaved={path => { setSavedPath(path); setActionError(""); }} />
             {(preview.file_id || preview.path) && (
               <>
                 <button

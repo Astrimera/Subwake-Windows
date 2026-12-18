@@ -1,11 +1,10 @@
 //! Prefix-preserving runtime world state and doom-loop circuit breaker.
 //!
-//! Keeps top-level provider `instructions` byte-immutable across turns of a
-//! chat epoch so prompt caches stay warm even when work memory, credentials,
-//! `AGENTS.md`, collaboration mode, or active plan change mid-session.
-//! Any runtime change after the frozen baseline is emitted as an append-only
-//! `<system_context_update>` notice at the tail of the chat transcript.
+//! Keep provider instructions stable during tool chains. Routine updates use
+//! append-only notices. Revoked or changed memory is removed at once, and
+//! a new top-level turn can adopt the current baseline.
 
+use crate::store::commitments::focus::Focus;
 use crate::types::digest;
 use std::collections::{HashMap, HashSet};
 use tokio::sync::Mutex;
@@ -13,6 +12,8 @@ use tokio::sync::Mutex;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DynamicSections {
     pub project: String,
+    pub manual_developer: String,
+    pub manual_agents_md: String,
     pub memory: String,
     pub credentials: String,
     pub qq_hint: String,
@@ -27,23 +28,65 @@ struct FrozenChatState {
     loaded_nested_dirs: HashSet<String>,
 }
 
-/// Thread-safe registry of frozen prompt baselines and per-turn recall caches per chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RecallKey {
+    pub run_id: String,
+    pub user_seq: i64,
+    pub query_hash: String,
+    pub report_seq: Option<i64>,
+    pub turn_start_step: i64,
+    pub revision: i64,
+    pub memory_version: String,
+    pub focus: String,
+}
+
+/// One bounded slot per chat, independently invalidated on a task or report change.
 #[derive(Default)]
 pub(crate) struct WorldStateRegistry {
     chats: Mutex<HashMap<String, FrozenChatState>>,
-    turn_recalls: Mutex<HashMap<String, (i64, String)>>,
+    turn_recalls: Mutex<HashMap<String, (RecallKey, String)>>,
+    turn_quotes: Mutex<HashMap<String, (String, i64, Focus)>>,
 }
 
 impl WorldStateRegistry {
+    /// Keep a quote at the same place and version within one tool chain.
+    /// This is reused only after the store has checked that every intervening
+    /// update was a verification or scheduled recheck by the same input.
+    pub(crate) async fn turn_quote(
+        &self,
+        chat_id: &str,
+        run_id: &str,
+        revision: i64,
+        live: Option<Focus>,
+    ) -> Option<Focus> {
+        let mut quotes = self.turn_quotes.lock().await;
+        if let Some(selected) = live.as_ref().filter(|f| f.explicit) {
+            if selected.own_progress
+                && let Some((id, old_revision, old)) = quotes.get(chat_id)
+                && id == run_id
+                && *old_revision == revision
+                && old.seq == selected.seq
+            {
+                return Some(old.clone());
+            }
+            quotes.insert(
+                chat_id.to_owned(),
+                (run_id.to_owned(), revision, selected.clone()),
+            );
+        } else {
+            quotes.remove(chat_id);
+        }
+        live
+    }
+
     /// Resolve the frozen top-level baseline sections for `chat_id` and compute
     /// any changed sections since the last delivered snapshot.
     ///
     /// On the first call for a chat, the current sections become the frozen
     /// baseline (zero deltas emitted, preserving full compatibility with tests
     /// expecting initial project/memory/credentials in `instructions`).
-    /// On subsequent calls, the frozen baseline is ALWAYS returned for
-    /// `instructions` while changed sections are returned as delta fragments to
-    /// append at the tail of the transcript.
+    /// On subsequent calls, refresh withdrawn profile data in place and
+    /// return other changed sections as append-only delta fragments.
     pub(crate) async fn resolve_and_diff(
         &self,
         chat_id: &str,
@@ -51,9 +94,23 @@ impl WorldStateRegistry {
     ) -> (DynamicSections, Vec<(&'static str, String)>) {
         let mut guard = self.chats.lock().await;
         if let Some(state) = guard.get_mut(chat_id) {
+            // Additions can use append-only deltas. A correction, deletion,
+            // revocation or expiry must also remove the old value from the
+            // frozen instructions, including during a multi-step turn.
+            if crate::store::work_memory::memory_profile_invalidated(
+                &state.baseline.memory,
+                &live.memory,
+            ) {
+                state.baseline.memory.clone_from(&live.memory);
+                state
+                    .last_hashes
+                    .insert("work_memory", digest(live.memory.as_bytes()));
+            }
             let mut deltas = Vec::new();
-            let pairs: [(&'static str, &str); 6] = [
+            let pairs: [(&'static str, &str); 8] = [
                 ("project_instructions", &live.project),
+                ("manual_developer_instructions", &live.manual_developer),
+                ("manual_agents_md", &live.manual_agents_md),
                 ("work_memory", &live.memory),
                 ("credentials", &live.credentials),
                 ("qq_hint", &live.qq_hint),
@@ -77,6 +134,11 @@ impl WorldStateRegistry {
         } else {
             let mut last_hashes = HashMap::new();
             last_hashes.insert("project_instructions", digest(live.project.as_bytes()));
+            last_hashes.insert(
+                "manual_developer_instructions",
+                digest(live.manual_developer.as_bytes()),
+            );
+            last_hashes.insert("manual_agents_md", digest(live.manual_agents_md.as_bytes()));
             last_hashes.insert("work_memory", digest(live.memory.as_bytes()));
             last_hashes.insert("credentials", digest(live.credentials.as_bytes()));
             last_hashes.insert("qq_hint", digest(live.qq_hint.as_bytes()));
@@ -120,27 +182,34 @@ impl WorldStateRegistry {
         }
     }
 
-    /// Return the cached Layer 2+3 turn recall block for `(chat_id, latest_user_seq)`
-    /// so multi-step tool loops inside the same user turn stay 100% prompt-cache-stable.
-    pub(crate) async fn cached_turn_recall(&self, chat_id: &str, user_seq: i64) -> Option<String> {
+    pub(crate) async fn cached_turn_recall(
+        &self,
+        chat_id: &str,
+        key: &RecallKey,
+    ) -> Option<String> {
         let guard = self.turn_recalls.lock().await;
         guard
             .get(chat_id)
-            .filter(|(seq, _)| *seq == user_seq)
+            .filter(|(cached, _)| cached == key)
             .map(|(_, text)| text.clone())
     }
 
-    pub(crate) async fn store_turn_recall(&self, chat_id: &str, user_seq: i64, text: String) {
+    pub(crate) async fn store_turn_recall(&self, chat_id: &str, key: RecallKey, text: String) {
         self.turn_recalls
             .lock()
             .await
-            .insert(chat_id.to_owned(), (user_seq, text));
+            .insert(chat_id.to_owned(), (key, text));
     }
 
     /// Clear frozen state for a chat (e.g. after rewind or compaction epoch reset).
     pub(crate) async fn reset_chat(&self, chat_id: &str) {
-        self.chats.lock().await.remove(chat_id);
+        let prefix = format!("{chat_id}:resp:");
+        self.chats
+            .lock()
+            .await
+            .retain(|key, _| key != chat_id && !key.starts_with(&prefix));
         self.turn_recalls.lock().await.remove(chat_id);
+        self.turn_quotes.lock().await.remove(chat_id);
     }
 
     /// Promote `live` into the frozen baseline if any dynamic section drifted from
@@ -148,16 +217,14 @@ impl WorldStateRegistry {
     /// drops prior completed runs' `<reference_context_update>` notices) so new or
     /// deleted preferences/credentials are never lost across turns, while keeping
     /// multi-step turns and unchanged turns 100% prompt-cache frozen.
-    pub(crate) async fn promote_baseline_if_drifted(
-        &self,
-        chat_id: &str,
-        live: &DynamicSections,
-    ) {
+    pub(crate) async fn promote_baseline_if_drifted(&self, chat_id: &str, live: &DynamicSections) {
         let mut guard = self.chats.lock().await;
         let Some(state) = guard.get_mut(chat_id) else {
             return;
         };
         let drifted = state.baseline.project != live.project
+            || state.baseline.manual_developer != live.manual_developer
+            || state.baseline.manual_agents_md != live.manual_agents_md
             || state.baseline.memory != live.memory
             || state.baseline.credentials != live.credentials
             || state.baseline.qq_hint != live.qq_hint
@@ -168,6 +235,13 @@ impl WorldStateRegistry {
             state
                 .last_hashes
                 .insert("project_instructions", digest(live.project.as_bytes()));
+            state.last_hashes.insert(
+                "manual_developer_instructions",
+                digest(live.manual_developer.as_bytes()),
+            );
+            state
+                .last_hashes
+                .insert("manual_agents_md", digest(live.manual_agents_md.as_bytes()));
             state
                 .last_hashes
                 .insert("work_memory", digest(live.memory.as_bytes()));
@@ -200,7 +274,13 @@ pub(crate) fn format_context_delta_notices(deltas: &[(&'static str, String)]) ->
     let mut system_blocks = Vec::new();
     let mut advisory_blocks = Vec::new();
     for (section, body) in deltas {
-        if matches!(*section, "project_instructions" | "collaboration_mode") {
+        if matches!(
+            *section,
+            "project_instructions"
+                | "manual_developer_instructions"
+                | "manual_agents_md"
+                | "collaboration_mode"
+        ) {
             system_blocks.push((*section, body.as_str()));
         } else {
             advisory_blocks.push((*section, body.as_str()));
@@ -326,6 +406,73 @@ impl DoomLoopGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn own_proof_keeps_the_trigger_but_intervening_edits_replace_it() {
+        let registry = WorldStateRegistry::default();
+        let resolve = |seq, own_progress, query: &str| {
+            registry.turn_quote(
+                "top",
+                "run",
+                0,
+                Some(Focus {
+                    seq,
+                    own_progress,
+                    explicit: true,
+                    query: Some(query.into()),
+                    ..Default::default()
+                }),
+            )
+        };
+        assert_eq!(
+            resolve(4, false, "original")
+                .await
+                .unwrap()
+                .query
+                .as_deref(),
+            Some("original")
+        );
+        assert_eq!(
+            resolve(4, true, "own evidence")
+                .await
+                .unwrap()
+                .query
+                .as_deref(),
+            Some("original")
+        );
+        assert_eq!(
+            resolve(4, false, "edited").await.unwrap().query.as_deref(),
+            Some("edited")
+        );
+        assert_eq!(
+            resolve(5, true, "new turn").await.unwrap().query.as_deref(),
+            Some("new turn")
+        );
+        registry.reset_chat("top").await;
+        assert_eq!(
+            resolve(5, true, "rebuilt").await.unwrap().query.as_deref(),
+            Some("rebuilt")
+        );
+    }
+
+    #[tokio::test]
+    async fn withdrawn_profile_entries_do_not_survive_the_frozen_prefix() {
+        let registry = WorldStateRegistry::default();
+        let mut sections=DynamicSections{
+            memory:"<user_profile authority=\"advisory_only\">\n[{\"id\":\"a\",\"revision\":1,\"text\":\"old\"}]\n</user_profile>".into(),
+            ..Default::default()
+        };
+        registry.resolve_and_diff("top", sections.clone()).await;
+        sections.memory = sections
+            .memory
+            .replace("\":1,", "\":2,")
+            .replace("old", "edited");
+        let (edited, _) = registry.resolve_and_diff("top", sections.clone()).await;
+        assert_eq!(edited.memory, sections.memory);
+        sections.memory.clear();
+        let (withdrawn, _) = registry.resolve_and_diff("top", sections).await;
+        assert!(withdrawn.memory.is_empty());
+    }
 
     #[tokio::test]
     async fn world_state_freezes_baseline_and_emits_only_changed_deltas() {

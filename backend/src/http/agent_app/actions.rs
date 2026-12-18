@@ -517,13 +517,13 @@ pub(super) const GROUPS: &[(&str, &str, &[Action])] = &[
                 "responsibility.create",
                 "POST",
                 "responsibilities",
-                "Create a recurring responsibility directly. Body {request_id, project_id?, plan}. (command_probe triggers require scheduled shell approval.)"
+                "Use propose_responsibility in the global conversation to schedule requested work. This generic create action is desktop-only."
             ),
             a!(
                 "responsibility.update",
                 "PUT",
                 "responsibilities/{id}",
-                "Update an existing responsibility. Body {revision, plan?, paused?}."
+                "Pause an existing responsibility with {revision,paused:true}. Plan changes, notification changes and resuming require desktop confirmation."
             ),
             a!(
                 "responsibility.remove",
@@ -589,19 +589,19 @@ pub(super) const GROUPS: &[(&str, &str, &[Action])] = &[
                 "memory.add",
                 "POST",
                 "work-memories",
-                "Create a work memory entry. Body {request_id, memory:{kind, text, source?, key?, scope_chat_id?, scope_project_id?, scope_responsibility_id?}}."
+                "Create a work note. Body {request_id, memory:{kind, text, source, scope_chat_id?, project_id?, responsibility_id?, expires_at?}}. For requested user preferences use manage_preference."
             ),
             a!(
                 "memory.update",
                 "PUT",
                 "work-memories/{id}",
-                "Update an existing work memory entry by id."
+                "Update a work note by id. Supply its current expected_revision with the edited fields. For requested preference changes use manage_preference."
             ),
             a!(
                 "memory.remove",
                 "DELETE",
                 "work-memories/{id}",
-                "Remove the specified work memory from Subwake."
+                "Remove a work note by id. Query {expected_revision}. Use manage_preference to forget a requested preference."
             ),
             a!(
                 "memory.episodes",

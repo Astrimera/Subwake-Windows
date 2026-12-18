@@ -1,3 +1,4 @@
+import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   LocalProject,
@@ -7,6 +8,7 @@ import type {
   V1Skill,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
+import type { ShowReferences } from "../ExtensionUsageDialog";
 import { basename, cn, normalizePath } from "../../lib/format";
 import { desktopBridge } from "../../lib/ipc";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
@@ -37,7 +39,10 @@ export interface SkillsPageProps {
   v1Capabilities?: V1Capabilities | null;
   onUseSkillInSubwake: (skill: V1Skill, project?: V1Project) => void;
   onUseSkillInQuick: (skill: V1Skill, project?: V1Project) => void;
+  importedSkillId?: string | null;
+  onSkillLocated?: () => void;
   onOpenSkillImport?: () => void;
+  onShowReferences?: ShowReferences;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1RefreshNonce?: number;
 }
@@ -123,7 +128,10 @@ export function SkillsPage({
   v1Capabilities,
   onUseSkillInSubwake,
   onUseSkillInQuick,
+  importedSkillId,
+  onSkillLocated,
   onOpenSkillImport,
+  onShowReferences,
   onNotify,
   v1RefreshNonce,
 }: SkillsPageProps) {
@@ -141,7 +149,7 @@ export function SkillsPage({
   const [sourceFilter, setSourceFilter] = useState<SkillSourceFilter>("all");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const { pending: confirmDeleteId, confirm: confirmDelete, clear: clearDelete } = useDeleteConfirmation();
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Project Context state (AGENTS.md / AGENTS.override.md + .agents/skills)
@@ -160,15 +168,6 @@ export function SkillsPage({
 
   const listReqIdRef = useRef(0);
   const contextReqIdRef = useRef(0);
-  const deleteTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (deleteTimerRef.current !== null) {
-        window.clearTimeout(deleteTimerRef.current);
-      }
-    };
-  }, []);
 
   const loadCatalogAndProjects = useCallback(
     async (manual = false) => {
@@ -346,10 +345,24 @@ export function SkillsPage({
     return filteredSkills[0] ?? null;
   }, [filteredSkills, selectedKey]);
 
+  const importedItemRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!importedSkillId || !installedSkills.some((skill) => skill.id === importedSkillId)) return;
+    const targetKey = `installed:${importedSkillId}`;
+    if (selectedKey !== targetKey || query || sourceFilter !== "all") {
+      setQuery("");
+      setSourceFilter("all");
+      setSelectedKey(targetKey);
+      return;
+    }
+    importedItemRef.current?.scrollIntoView({ block: "nearest" });
+    onSkillLocated?.();
+  }, [importedSkillId, installedSkills, selectedKey, query, sourceFilter, onSkillLocated]);
+
   // Reset confirm delete when switching selection
   useEffect(() => {
-    setConfirmDeleteId(null);
-  }, [selectedItem?.key]);
+    clearDelete();
+  }, [selectedItem?.key, clearDelete]);
 
   const selectedSkillId = selectedItem?.skill.id;
   const selectedSkillBody = selectedItem?.skill.body;
@@ -384,6 +397,7 @@ export function SkillsPage({
       const created = await v1Api.addSkill(picked.path.trim());
       await loadCatalogAndProjects(true);
       if (created?.id) {
+        setQuery("");
         setSourceFilter("all");
         setSelectedKey(`installed:${created.id}`);
       }
@@ -398,31 +412,20 @@ export function SkillsPage({
   const handleDeleteSkill = useCallback(
     async (skill: V1Skill) => {
       if (deletingId) return;
-      if (confirmDeleteId !== skill.id) {
-        setConfirmDeleteId(skill.id);
-        if (deleteTimerRef.current !== null) {
-          window.clearTimeout(deleteTimerRef.current);
-        }
-        deleteTimerRef.current = window.setTimeout(() => {
-          setConfirmDeleteId(null);
-          deleteTimerRef.current = null;
-        }, 4000);
-        return;
-      }
 
       setDeletingId(skill.id);
       try {
         await v1Api.removeExtension("skills", skill.id);
-        setConfirmDeleteId(null);
         await loadCatalogAndProjects(true);
         onNotify?.(`${t("app.delete")}: ${skill.name}`, "success");
       } catch (err) {
+        if (await onShowReferences?.("skills", skill.id, skill.name)) return;
         onNotify?.(formatError(err), "error");
       } finally {
         setDeletingId(null);
       }
     },
-    [confirmDeleteId, deletingId, loadCatalogAndProjects, onNotify, t]
+    [deletingId, loadCatalogAndProjects, onNotify, onShowReferences, t]
   );
 
   const handleOpenPath = useCallback(
@@ -710,6 +713,7 @@ export function SkillsPage({
                                 isSelected && "is-selected"
                               )}
                               onClick={() => {
+                                setQuery("");
                                 setSourceFilter("all");
                                 setSelectedKey(itemKey);
                               }}
@@ -783,6 +787,13 @@ export function SkillsPage({
               <div className="cy-skeleton cy-skeleton-row" />
               <div className="cy-skeleton cy-skeleton-row" />
             </div>
+          ) : filteredSkills.length === 0 && (query.trim() || sourceFilter !== "all") ? (
+            <div className="cy-empty-card">
+              <p className="cy-empty-desc">{t("skills.noMatchingSkills")}</p>
+              <button type="button" className="cy-btn cy-btn-sm" onClick={() => { setQuery(""); setSourceFilter("all"); }}>
+                {t("skills.clearSelectionFilters")}
+              </button>
+            </div>
           ) : filteredSkills.length === 0 ? (
             <div className="cy-empty-card">
               <div className="cy-empty-icon">
@@ -814,6 +825,7 @@ export function SkillsPage({
               return (
                 <div
                   key={key}
+                  ref={source === "installed" && skill.id === importedSkillId ? importedItemRef : undefined}
                   role="listitem"
                   tabIndex={0}
                   className={cn("cy-card-item", isSelected && "is-selected")}
@@ -899,7 +911,7 @@ export function SkillsPage({
                         confirmDeleteId === selectedItem.skill.id ? "cy-btn-danger" : ""
                       )}
                       disabled={deletingId === selectedItem.skill.id}
-                      onClick={() => void handleDeleteSkill(selectedItem.skill)}
+                      onClick={e => { if (confirmDelete(e, selectedItem.skill.id)) void handleDeleteSkill(selectedItem.skill); }}
                     >
                       <IconTrash size={13} />
                       <span>

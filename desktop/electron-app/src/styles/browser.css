@@ -13,8 +13,26 @@
   position: relative;
 }
 
+.is-chat-split .cy-keepalive-pane,
+.is-compact-split .cy-keepalive-pane {
+  position: relative;
+}
+.is-chat-split .cy-inspector {
+  max-width: calc(100% - 32px);
+  max-height: calc(100% - 160px);
+}
+.is-compact-split .cy-keepalive-pane > :is(.cy-quick-sb, .cy-sidebar) {
+  position: absolute;
+  inset: 0 auto 0 0;
+  z-index: 31;
+  box-shadow: 8px 0 24px rgba(0, 0, 0, .14);
+}
+
 .cy-browser-root.is-docked {
+  container: browser-dock / inline-size;
   flex: 0 0 auto;
+  /* Keep the native view anchored while the active page is mounting. */
+  margin-inline-start: auto;
   border-left: 1px solid var(--border-subtle);
   background: var(--bg-main);
   position: relative;
@@ -22,6 +40,8 @@
 
 /* Resizable drag handle on left edge of docked split browser */
 .cy-browser-dock-resizer {
+  touch-action: none;
+  user-select: none;
   position: absolute;
   top: 0;
   left: -3px;
@@ -34,8 +54,14 @@
 }
 
 .cy-browser-dock-resizer:hover,
+.cy-browser-dock-resizer:focus-visible,
 .cy-browser-dock-resizer.is-dragging {
   background: var(--brand-mint-border);
+}
+
+.cy-browser-dock-resizer:focus-visible {
+  outline: 2px solid var(--tone-active);
+  outline-offset: -2px;
 }
 
 /* ---------------- Tab Strip ---------------- */
@@ -313,6 +339,21 @@
   flex-shrink: 0;
 }
 
+.cy-browser-failure {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 4px 10px 4px 14px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--fg-primary);
+  font-size: 12px;
+}
+.cy-browser-failure > span { flex: 1; min-width: 0; }
+.cy-browser-failure bdi { color: var(--fg-secondary); margin-inline-start: 6px; overflow-wrap: anywhere; }
+.cy-browser-failure button { flex-shrink: 0; }
+
 .cy-browser-nav-group {
   display: inline-flex;
   align-items: center;
@@ -425,6 +466,16 @@
 .cy-browser-zoom-chip:hover {
   color: var(--fg-primary);
   border-color: var(--border-strong);
+}
+
+@container browser-dock (max-width: 535px) {
+  .cy-browser-toolbar { gap: 4px; padding-inline: 5px; }
+  .cy-browser-nav-group { gap: 0; }
+  .cy-browser-toolbar .cy-browser-icon-btn { width: 26px; }
+  .cy-browser-toolbar .cy-browser-res-btn { padding-inline: 6px; }
+  .cy-browser-res-btn .cy-tabular, .cy-browser-res-btn .cy-browser-res-caret { display: none; }
+  .cy-browser-toolbar .cy-browser-omnibox { min-width: 64px; padding-inline: 7px; gap: 4px; }
+  .cy-browser-toolbar .cy-browser-omnibox-input { width: 0; }
 }
 
 /* Unified Logical Resolution Selector */

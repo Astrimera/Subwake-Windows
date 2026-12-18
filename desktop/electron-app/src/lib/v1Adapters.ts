@@ -7,6 +7,9 @@ import {
   resolveChatIntensityPair,
 } from "./intensity";
 import { readWorkProposal } from "./responsibilities";
+import { resolveModelReference } from "./format";
+import { apiProviderName } from "./modelSelection";
+import type { Commitment } from "./commitments";
 import { readPresentedChatFiles } from "./chatFiles";
 import { isDelegationNotice } from "./v1Delegation";
 import { policyPermissions } from "../../electron/permissions.mjs";
@@ -29,6 +32,7 @@ import type {
   V1ChatgptAuthStatus,
   V1ChatListRow,
   V1ChatSettings,
+  V1CommitmentRef,
   V1Decision,
   V1File,
   V1GlobalIntensitySettings,
@@ -61,6 +65,24 @@ export const V1_TERMINAL_RUN_STATES = new Set<V1RunState>([
 
 export function isV1RunActive(state: string | null | undefined): boolean {
   return Boolean(state && V1_ACTIVE_RUN_STATES.has(state as V1RunState));
+}
+
+/** A mutation response can arrive after newer SSE updates, even after the
+ * run completed. An optimistic terminal event keeps the previous timestamp. */
+export function mergeV1RunUpdates(previous: V1Run[], updates: V1Run[]): V1Run[] {
+  const rows = new Map(previous.map((r) => [r.id, r]));
+  let changed = false;
+  for (const next of updates) {
+    const current = rows.get(next.id);
+    if (current && (
+      current.updated_at > next.updated_at ||
+      current.steps > next.steps ||
+      (V1_TERMINAL_RUN_STATES.has(current.state) && isV1RunActive(next.state))
+    )) continue;
+    rows.set(next.id, next);
+    changed = true;
+  }
+  return changed ? [...rows.values()].sort((a, b) => b.updated_at - a.updated_at) : previous;
 }
 
 export function canSteerV1Run(run: V1Run | null | undefined): run is V1Run {
@@ -219,138 +241,7 @@ export function loadDefaultPolicyPrefs(): DefaultPolicyPrefs | null {
   }
 }
 
-function escapeTomlBasicString(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-}
-
-function parseTomlScalarString(raw: string): string | null {
-  const rhs = raw.trim();
-  if (!rhs) return null;
-  if (rhs.startsWith('"')) {
-    let out = "";
-    for (let i = 1; i < rhs.length; i += 1) {
-      const ch = rhs[i];
-      if (ch === "\\" && i + 1 < rhs.length) {
-        const next = rhs[i + 1];
-        if (next === '"' || next === "\\") {
-          out += next;
-          i += 1;
-          continue;
-        }
-        if (next === "n") {
-          out += "\n";
-          i += 1;
-          continue;
-        }
-        if (next === "t") {
-          out += "\t";
-          i += 1;
-          continue;
-        }
-      }
-      if (ch === '"') {
-        return out;
-      }
-      out += ch;
-    }
-    return out;
-  }
-  if (rhs.startsWith("'")) {
-    const end = rhs.indexOf("'", 1);
-    return end >= 0 ? rhs.slice(1, end) : rhs.slice(1);
-  }
-  const bare = rhs.replace(/\s+#.*$/, "").trim();
-  return bare || null;
-}
-
-export function parseTopLevelTomlStrings(content: string): Record<string, string> {
-  const result: Record<string, string> = {};
-  if (!content) return result;
-  const clean = content.startsWith("\uFEFF") ? content.slice(1) : content;
-  const lines = clean.split(/\r?\n/);
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    if (trimmed.startsWith("[")) break;
-    const match = trimmed.match(/^([A-Za-z0-9_-]+)\s*=\s*(.+)$/);
-    if (!match) continue;
-    const val = parseTomlScalarString(match[2]);
-    if (val !== null) {
-      result[match[1]] = val;
-    }
-  }
-  return result;
-}
-
-export function upsertTopLevelTomlString(
-  content: string,
-  key: string,
-  value: string | null
-): string {
-  const hasBom = content.startsWith("\uFEFF");
-  const body = hasBom ? content.slice(1) : content;
-  const eol = body.includes("\r\n") ? "\r\n" : "\n";
-  const prefix = hasBom ? "\uFEFF" : "";
-
-  if (!body.trim()) {
-    if (!value) return "";
-    return `${prefix}${key} = "${escapeTomlBasicString(value)}"${eol}`;
-  }
-
-  const lines = body.split(/\r?\n/);
-  let firstSectionIdx = lines.length;
-  for (let i = 0; i < lines.length; i += 1) {
-    if (lines[i].trim().startsWith("[")) {
-      firstSectionIdx = i;
-      break;
-    }
-  }
-
-  const escapedKey = key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const keyRe = new RegExp(`^\\s*${escapedKey}\\s*=`);
-
-  const matchedIndices: number[] = [];
-  for (let i = 0; i < firstSectionIdx; i += 1) {
-    if (keyRe.test(lines[i])) {
-      matchedIndices.push(i);
-    }
-  }
-
-  const nextLines = [...lines];
-  if (!value) {
-    for (let i = matchedIndices.length - 1; i >= 0; i -= 1) {
-      nextLines.splice(matchedIndices[i], 1);
-    }
-  } else {
-    const assignment = `${key} = "${escapeTomlBasicString(value)}"`;
-    if (matchedIndices.length > 0) {
-      nextLines[matchedIndices[0]] = assignment;
-      for (let i = matchedIndices.length - 1; i >= 1; i -= 1) {
-        nextLines.splice(matchedIndices[i], 1);
-      }
-    } else {
-      let lastTopContentIdx = -1;
-      for (let i = 0; i < firstSectionIdx; i += 1) {
-        if (nextLines[i].trim() !== "") {
-          lastTopContentIdx = i;
-        }
-      }
-      if (lastTopContentIdx >= 0) {
-        nextLines.splice(lastTopContentIdx + 1, 0, assignment);
-      } else if (firstSectionIdx === 0) {
-        nextLines.splice(0, 0, assignment, "");
-      } else {
-        nextLines.splice(0, 0, assignment);
-      }
-    }
-  }
-
-  while (nextLines.length > 0 && nextLines[nextLines.length - 1] === "") {
-    nextLines.pop();
-  }
-  if (nextLines.length === 0) return "";
-  return `${prefix}${nextLines.join(eol)}${eol}`;
-}
+export { parseTopLevelTomlStrings, upsertTopLevelTomlString } from "./codexSettings";
 
 export function defaultV1ChatSettings(
   globalIntensity?: V1GlobalIntensitySettings | null
@@ -461,12 +352,14 @@ export function mapV1ChatToSessionSummary(
   projectsById: Map<string, V1Project>,
   runsByChatId?: Map<string, V1Run[]>,
   tasks?: V1Task[],
-  globalIntensity?: V1GlobalIntensitySettings | null
+  globalIntensity?: V1GlobalIntensitySettings | null,
+  selection?: { defaultModelId?: string; switchingModel?: boolean }
 ): SessionSummary {
   const project = chat.project_id ? projectsById.get(chat.project_id) : undefined;
   const chatRuns = runsByChatId?.get(chat.id) || [];
   const latestRun = selectV1ChatRun(chatRuns);
-  const activeRun = canSteerV1Run(latestRun) ? latestRun : null;
+  const activeRun = !selection?.switchingModel && canSteerV1Run(latestRun) ? latestRun : null;
+  const followsDefault = !chat.settings?.model_id && activeRun?.model_id === selection?.defaultModelId;
   const effectiveRunState = latestRun?.state || chat.run_state || null;
   const waitingForReports = Boolean(latestRun?.awaiting_reports);
   const running = !waitingForReports && isV1RunActive(effectiveRunState);
@@ -503,7 +396,7 @@ export function mapV1ChatToSessionSummary(
     id: chat.id,
     title: chat.title,
     cwd: project?.root || "",
-    model: activeRun?.model_id || chat.settings?.model_id || null,
+    model: followsDefault ? null : activeRun?.model_id || chat.settings?.model_id || null,
     effort: activeRun ? activeRun.effort : chat.settings?.effort ?? null,
     scope: chat.kind === "top" ? "global" : "project",
     task_intensity: resolvedIntensity,
@@ -544,17 +437,11 @@ export function mapV1ChatToSessionSummary(
   };
 }
 
-// Older selections may contain the provider's model slug. Never guess between
-// two registered providers that offer the same slug.
 export function resolveV1ModelReference(
   models: readonly V1Model[],
   reference: string | null | undefined
 ): V1Model | undefined {
-  if (!reference) return undefined;
-  const byId = models.find((model) => model.id === reference);
-  if (byId) return byId;
-  const bySlug = models.filter((model) => model.spec.model === reference);
-  return bySlug.length === 1 ? bySlug[0] : undefined;
+  return resolveModelReference(models, reference);
 }
 
 export function filterModelEffortsByCapabilities(
@@ -601,6 +488,7 @@ export function mapV1ModelsToConnections(
       name: m.spec.name,
       model: m.spec.model,
       source: m.spec.auth === "chatgpt" ? ("openai" as const) : ("api" as const),
+      providerName: m.providerName,
       auth: m.spec.auth ?? "api",
       efforts: filterModelEffortsByCapabilities(m, capabilitiesByModel?.[m.id]),
       serviceTiers: m.spec.service_tiers || [],
@@ -632,7 +520,10 @@ export function mapV1ModelsToNativeList(
       id: m.id,
       model: m.spec.model,
       displayName: m.spec.name,
+      providerName: m.spec.auth === "chatgpt" ? undefined : m.providerName || apiProviderName(m.spec.url),
       contextTokens: m.spec.context_tokens,
+      imageInput: capabilitiesByModel?.[m.id]?.overrides?.vision ??
+        (m.spec.image_input || capabilitiesByModel?.[m.id]?.checks?.vision?.status === "verified"),
       auth: m.spec.auth ?? "api",
       serviceTiers: m.spec.service_tiers || [],
       supportedReasoningEfforts: efforts.map((e) => ({ reasoningEffort: e })),
@@ -748,8 +639,9 @@ function formatToolOutputBrief(name: string, output: unknown): string {
     }
     if (name === "update_plan") {
       const plan = rec.plan as Record<string, unknown> | undefined;
-      const count = Array.isArray(plan?.items) ? plan.items.length : 0;
-      return `update_plan · ${count} steps`;
+      if (!Array.isArray(plan?.items)) return "update_plan";
+      const count = plan.items.length;
+      return `update_plan · ${count} ${count === 1 ? "step" : "steps"}`;
     }
     if (typeof rec.exit_code === "number") {
       return `${name} (exit ${rec.exit_code})`;
@@ -978,6 +870,8 @@ export interface OptimisticUserMessage {
   request_id: string;
   chat_id: string;
   text: string;
+  injected_prefix?: string | null;
+  commitment_ref?: V1CommitmentRef | null;
   attachments?: AttachmentMeta[];
   created_at: number;
 }
@@ -993,22 +887,10 @@ export function mergeV1MessagesMonotonic(
   if (!existing || existing.length === 0) return incoming;
   if (incoming.length === 0) return existing;
 
-  const incomingMaxSeq = incoming.reduce((max, m) => Math.max(max, m.seq), -Infinity);
-  const existingMaxSeq = existing.reduce((max, m) => Math.max(max, m.seq), -Infinity);
-
-  // Fast path: incoming snapshot is at least as fresh as existing cache
-  if (incomingMaxSeq >= existingMaxSeq) {
-    return incoming;
-  }
-
-  // Incoming response came from an older snapshot than what we already have: preserve newer tail
-  const bySeq = new Map<number, V1Message>();
-  for (const m of incoming) bySeq.set(m.seq, m);
-  for (const m of existing) {
-    if (m.seq > incomingMaxSeq || !bySeq.has(m.seq)) {
-      bySeq.set(m.seq, m);
-    }
-  }
+  // A refresh can be an incremental tail. Keep the earlier pages the user loaded.
+  if (incoming[0].seq > existing[existing.length - 1].seq) return existing.concat(incoming);
+  const bySeq = new Map(existing.map(m => [m.seq, m]));
+  for (const message of incoming) bySeq.set(message.seq, message);
   return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
@@ -1023,7 +905,6 @@ export function mergeV1InputsMonotonic(
   if (!existing || existing.length === 0) return incoming;
   if (incoming.length === 0) return existing;
 
-  const incomingMaxSeq = incoming.reduce((max, i) => Math.max(max, i.seq), -Infinity);
   const existingBySeq = new Map<number, V1InputReceipt>(existing.map((i) => [i.seq, i]));
   const merged = new Map<number, V1InputReceipt>();
 
@@ -1038,7 +919,7 @@ export function mergeV1InputsMonotonic(
   }
 
   for (const prev of existing) {
-    if (prev.seq > incomingMaxSeq && !merged.has(prev.seq)) {
+    if (!merged.has(prev.seq)) {
       merged.set(prev.seq, prev);
     }
   }
@@ -1050,9 +931,33 @@ function isInternalSystemNotice(text: string | null | undefined): boolean {
   const trimmed = (text || "").trimStart();
   return (
     trimmed.startsWith("<system_context_update>") ||
+    trimmed.startsWith("<reference_context_update") ||
     trimmed.startsWith("<codex_compaction_summary>") ||
     trimmed.startsWith("<turn_aborted>")
   );
+}
+
+// Successful edits render as cards. Never elevate lookup results or failed calls.
+export function readCommitmentCard(output: unknown): Commitment | null {
+  const result = output as { ok?: boolean; action?: string; commitment?: Commitment } | null;
+  if (result?.ok !== true) return null;
+  const card = result.commitment;
+  if (card?.kind === "reminder") {
+    if (!["create", "reschedule", "snooze", "stop", "mute", "unmute"].includes(result.action ?? "") ||
+        !["waiting", "posted", "closed"].includes(card.state)) return null;
+  } else if (card?.kind === "work" || card?.kind === "recurring") {
+    if (!["create", "revise", "stop", "stop_execution", "mute", "unmute"].includes(result.action ?? "") ||
+        !["waiting", "active", "needs_user", "done", "closed", "expired", "paused"].includes(card.state)) return null;
+  } else return null;
+  if (
+    typeof card.id !== "string" || !card.id.trim() ||
+    typeof card.title !== "string" || !card.title.trim() ||
+    !Number.isSafeInteger(card.due_at) || !Number.isFinite(new Date(card.due_at).getTime()) ||
+    typeof card.muted !== "boolean" ||
+    !Number.isSafeInteger(card.rev) || card.rev < 1 ||
+    !Number.isSafeInteger(card.change_seq) || card.change_seq < 1
+  ) return null;
+  return card;
 }
 
 /**
@@ -1087,6 +992,7 @@ export function buildV1ConversationMessages(params: {
   const out: CoordinatorMessage[] = [];
   const materializedMessageSeqs = new Set<number>();
   const seenRequestIds = new Set<string>();
+  const seenSchedules = new Set<string>();
 
   const activeDeltaList: StreamingDeltaState[] = [];
   if (Array.isArray(streamingDeltas) && streamingDeltas.length > 0) {
@@ -1172,6 +1078,9 @@ export function buildV1ConversationMessages(params: {
         run_id: msg.run_id,
         request_id: receipt?.request_id ?? null,
         input_state: "applied",
+        branchable: true,
+        injected_prefix: item.injected_prefix ?? null,
+        ...(item.commitment_ref && { commitment_ref: item.commitment_ref }),
         attachments,
       });
     } else if (item.type === "assistant") {
@@ -1199,6 +1108,7 @@ export function buildV1ConversationMessages(params: {
           notification_sequence: msg.seq,
           seq: msg.seq,
           run_id: msg.run_id,
+          branchable: !item.calls?.length,
           ...(stableKey ? { stable_key: stableKey } : {}),
         });
       }
@@ -1221,10 +1131,19 @@ export function buildV1ConversationMessages(params: {
       }
     } else if (item.type === "tool") {
       const proposal = item.name === "propose_responsibility" ? readWorkProposal(item.output) : null;
+      if (proposal?.receipt) {
+        // A retried call has its own tool result but the same persisted plan.
+        if (seenSchedules.has(proposal.receipt.id)) continue;
+        seenSchedules.add(proposal.receipt.id);
+      }
       const presentedFiles =
         item.name === "present_files" ? readPresentedChatFiles(item.output) : null;
-      if (supervisor && !proposal && !presentedFiles) continue;
-      const promoteToAssistant = Boolean(proposal || presentedFiles);
+      const commitment =
+        supervisor && chatId === "top" && item.name === "manage_commitment"
+          ? readCommitmentCard(item.output)
+          : null;
+      const promoteToAssistant = Boolean(proposal || presentedFiles || commitment);
+      if (supervisor && !promoteToAssistant) continue;
       out.push({
         id: `msg:${msg.seq}`,
         session_id: chatId,
@@ -1232,6 +1151,7 @@ export function buildV1ConversationMessages(params: {
         role: promoteToAssistant ? "assistant" : "progress",
         text:
           proposal?.plan.title ||
+          commitment?.title ||
           (presentedFiles
             ? presentedFiles.title ||
               presentedFiles.items.map((f) => f.label || f.name).join(" · ")
@@ -1307,6 +1227,10 @@ export function buildV1ConversationMessages(params: {
       run_id: inp.run_id,
       request_id: inp.request_id,
       input_state: inp.state,
+      input_seq: inp.seq,
+      accepted_after: inp.accepted_after,
+      injected_prefix: inp.item.injected_prefix ?? null,
+      ...(inp.item.commitment_ref && { commitment_ref: inp.item.commitment_ref }),
       attachments,
     });
   }
@@ -1340,15 +1264,20 @@ export function buildV1ConversationMessages(params: {
         notification_sequence: 0,
         request_id: opt.request_id,
         input_state: "pending",
+        injected_prefix: opt.injected_prefix ?? null,
+        ...(opt.commitment_ref && { commitment_ref: opt.commitment_ref }),
         attachments: opt.attachments,
       });
     }
   }
 
-  // Sort persisted messages by seq when both have seq; otherwise order by created timestamp
+  // A cancelled or queued input can sit between two persisted messages.
+  // Match the server's interval order, even after undo or a clock adjustment.
   out.sort((a, b) => {
-    if (typeof a.seq === "number" && typeof b.seq === "number" && a.seq !== b.seq) {
-      return a.seq - b.seq;
+    const x = a.seq ?? a.accepted_after;
+    const y = b.seq ?? b.accepted_after;
+    if (x != null && y != null) {
+      return x - y || (a.seq == null ? a.input_seq || 0 : 0) - (b.seq == null ? b.input_seq || 0 : 0);
     }
     if (a.created !== b.created) return a.created - b.created;
     return (a.seq ?? a.updated_revision) - (b.seq ?? b.updated_revision);
@@ -1475,6 +1404,7 @@ export function mapV1TaskToAgentTask(
     result_excerpt: task.result_excerpt,
     blocked_dependencies: task.blocked_dependencies,
     role_id: task.spec.role_id ?? null,
+    lightweight: task.spec.lightweight,
     task_kind: task.spec.task_kind ?? null,
     read_only: Boolean(task.spec.read_only),
     review_round: task.spec.review_round ?? null,

@@ -34,6 +34,7 @@ pub struct Role {
 pub struct RoleImport {
     pub file: PathBuf,
     pub format: Option<String>,
+    pub expected_digest: Option<String>,
     #[serde(default)]
     pub model_aliases: BTreeMap<String, String>,
     #[serde(default)]
@@ -70,18 +71,29 @@ impl Store {
     }
 
     pub async fn import_role(&self, request: RoleImport) -> Result<Role> {
+        self.import_reviewed_role(request)
+            .await
+            .map(|(role, _, _)| role)
+    }
+
+    pub(crate) async fn import_reviewed_role(
+        &self,
+        request: RoleImport,
+    ) -> Result<(Role, String, bool)> {
         let RoleImport {
             file,
             format,
+            expected_digest,
             model_aliases,
             preview,
         } = request;
         if model_aliases.len() > 64 {
             return Err(Fault::invalid("too many model aliases"));
         }
-        let mut role = tokio::task::spawn_blocking(move || formats::load(&file, format.as_deref()))
-            .await
-            .map_err(Fault::internal)??;
+        let (mut role, source) =
+            tokio::task::spawn_blocking(move || formats::load(&file, format.as_deref()))
+                .await
+                .map_err(Fault::internal)??;
         let mut tx = self.write().await?;
         if let Some(hint) = &role.model_hint {
             let mapped = model_aliases.get(hint).map(String::as_str).unwrap_or(hint);
@@ -100,17 +112,31 @@ impl Store {
             role.mcp_servers =
                 Some(resolve_bindings(&mut tx, "mcp_servers", servers, &mut role.report).await?);
         }
-        if preview {
-            return Ok(role);
-        }
-        let previous: Option<String> = sqlx::query_scalar(
-            "SELECT spec FROM roles WHERE id=? AND EXISTS
-            (SELECT 1 FROM chats WHERE json_extract(settings,'$.role_id')=roles.id)",
+        let previous: Option<(String, bool)> = sqlx::query_as(
+            "SELECT spec, EXISTS(SELECT 1 FROM chats WHERE json_extract(settings,'$.role_id')=roles.id)
+             FROM roles WHERE id=?",
         ).bind(&role.id).fetch_optional(&mut *tx).await?;
-        let terminal_policy_changed = previous.as_deref().is_some_and(|spec| {
+        // Check the source, resolved bindings and existing destination together.
+        // Keep the write and the revision check in the same transaction.
+        let digest = crate::types::digest(&serde_json::to_vec(&(
+            source,
+            &role,
+            previous.as_ref().map(|(spec, _)| spec),
+        ))?);
+        crate::imports::check_preview(expected_digest.as_deref(), &digest)?;
+        let replaces = previous.is_some();
+        if preview {
+            return Ok((role, digest, replaces));
+        }
+        let terminal_policy_changed = previous.as_ref().is_some_and(|(spec, used)| {
+            if !used {
+                return false;
+            }
             serde_json::from_str::<Role>(spec).map_or(true, |old| {
-                old.tools != role.tools || old.disallowed_tools != role.disallowed_tools
-                    || old.permissions.shell != role.permissions.shell || old.permissions.write != role.permissions.write
+                old.tools != role.tools
+                    || old.disallowed_tools != role.disallowed_tools
+                    || old.permissions.shell != role.permissions.shell
+                    || old.permissions.write != role.permissions.write
             })
         });
         sqlx::query("INSERT INTO roles(id,spec) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET spec=excluded.spec")
@@ -120,7 +146,7 @@ impl Store {
         if terminal_policy_changed {
             self.terminal_grants.revoke(None);
         }
-        Ok(role)
+        Ok((role, digest, replaces))
     }
 
     pub async fn remove_role(&self, id: &str) -> Result<Value> {

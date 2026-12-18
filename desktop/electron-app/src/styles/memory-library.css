@@ -1,0 +1,217 @@
+.cy-memory-library {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  container-type: inline-size;
+}
+
+.cy-memory-heading,
+.cy-memory-toolbar,
+.cy-memory-confirm,
+.cy-memory-conflict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cy-memory-heading h2 > span {
+  color: var(--fg-muted);
+  font-size: 13px;
+  margin-inline-start: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cy-memory-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 230px;
+  max-width: 380px;
+  padding-inline: 10px;
+  color: var(--fg-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.cy-memory-search input {
+  min-width: 0;
+  flex: 1;
+  background: transparent;
+  border: 0;
+  outline: 0;
+  font: inherit;
+  color: var(--fg-primary);
+  font-size: 13px;
+  height: 34px;
+}
+
+.cy-memory-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-glow-accent);
+}
+
+.cy-memory-filters {
+  display: flex;
+  padding: 3px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-hover);
+}
+
+.cy-memory-filters button {
+  min-height: 29px;
+  padding-inline: 12px;
+  color: var(--fg-secondary);
+  font: inherit;
+  font-weight: 500;
+  font-size: 13px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.cy-memory-filters button:hover {
+  color: var(--fg-primary);
+}
+
+.cy-memory-filters button[aria-pressed=true] {
+  background: var(--bg-surface);
+  box-shadow: var(--shadow-xs);
+  color: var(--fg-primary);
+  font-weight: 600;
+}
+
+.cy-memory-filters button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.cy-memory-scope {
+  color: var(--fg-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+.cy-memory-library .cy-work-card.is-memory {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto 1fr;
+  align-self: stretch;
+  gap: 7px;
+  padding: 15px;
+}
+
+.cy-memory-library .cy-work-result {
+  color: var(--fg-primary);
+  margin-block: 3px;
+  font-size: 14px;
+}
+
+.cy-memory-library .cy-work-muted {
+  color: var(--fg-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cy-memory-library .cy-work-memory-meta {
+  gap: 2px 12px;
+}
+
+.cy-memory-library .cy-work-memory-meta:empty {
+  display: none;
+}
+
+.cy-memory-library [data-expired=true] .cy-memory-expiry {
+  font-weight: 600;
+  color: color-mix(in srgb, var(--tone-warn) 55%, var(--fg-primary));
+}
+
+.cy-memory-library .cy-work-card .cy-btn {
+  min-height: 30px;
+  font-size: 12.5px;
+}
+
+.cy-memory-library .cy-work-card .cy-work-actions {
+  margin-top: 3px;
+}
+
+.cy-memory-library .cy-work-editor {
+  margin: 0;
+  min-width: 0;
+}
+
+.cy-memory-confirm,
+.cy-memory-conflict {
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.cy-memory-conflict p:first-child {
+  font-weight: 600;
+  color: color-mix(in srgb, var(--tone-warn) 55%, var(--fg-primary));
+  flex-basis: 100%;
+}
+
+.cy-work-memory-sections .cy-dream-idle > span {
+  flex: none;
+}
+
+.cy-episode-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.cy-episode-sources {
+  min-width: 0;
+  font-size: 13px;
+}
+
+.cy-episode-sources > summary {
+  cursor: pointer;
+  color: var(--fg-secondary);
+  padding-block: 4px;
+}
+
+.cy-work-memory-sections .cy-work-card.is-episode {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+
+.cy-work-memory-sections .cy-episode-search {
+  font-size: 13px;
+  color: var(--fg-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.cy-work-panel.is-page .cy-work-memory-sections .cy-work-memory-list {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+}
+
+@container (min-width: 580px) {
+  .cy-memory-library .cy-work-editor {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+
+@container (max-width: 460px) {
+  .cy-memory-search,
+  .cy-memory-filters {
+    max-width: none;
+    flex-basis: 100%;
+  }
+
+  .cy-memory-filters button {
+    flex: 1;
+    padding-inline: 6px;
+  }
+}

@@ -26,6 +26,8 @@ In Subwake, open **Settings → Models & API**. Sign in with your ChatGPT subscr
 
 ## Windows update releases
 
+The Windows x64 installer includes [ripgrep 16.0.0](https://github.com/BurntSushi/ripgrep/releases/tag/16.0.0) under `backend/tools/ripgrep`. The build verifies the pinned archive and executable, and caches the archive under `out/tool-cache`. For an offline build, pass `-RipgrepArchive` with the official `ripgrep-16.0.0-x86_64-pc-windows-msvc.zip`. Subwake adds its fallback only to child processes. Restricted commands receive a read-only copy of the verified executable.
+
 The Windows installer build checks for updates at startup and in the background. Configure automatic downloads and the release channel under **Settings → General → App updates**.
 
 Provision an Ed25519 publisher key on a separate signing machine and keep the private key outside the repository and the GitHub release workflow. Distribute only its public key to the Windows packager.
@@ -51,12 +53,19 @@ Use a tag such as `v0.5.0` for stable releases. For a prerelease, mark it as a p
 
 ## Working in Subwake
 
+[中文桌面使用指南](docs/subwake-workflows.zh-CN.md) · [桌面会话接入](backend/DESKTOP_BRIDGE.md)
+
+Use **Ctrl+K** to find a chat, a scheduled plan or a setting. **Ctrl+Shift+K** lists unsent drafts. In a conversation, **Ctrl+F** searches the transcript and **Ctrl+J** toggles the workspace panel.
+
 - Use **Your Subwake** to register project folders, delegate subtasks to agents, review approvals, and open task outputs.
-- Ask the model in the **Global Hub** to arrange recurring work. Review and confirm the draft in the conversation. Open **Responsibilities** beside the chat to see runs, approvals, and deliveries. Scheduled runs share one project conversation and continue after the desktop exits while the computer is awake.
+- Ask the **Global Hub** to schedule recurring work. Timed plans start automatically and show the next trigger in the conversation. Ask for a preview to keep a draft. Open **Manage schedules** to pause or edit the plan. Each responsibility has its own conversation. Command approvals and credential access still follow their existing policies.
+- To keep schedules running, leave the computer awake and choose **Hide window and keep running** in the system tray. **Quit and stop background tasks** stops the service. When the service restarts, overdue interval checks are combined into a single run. Paused plans stay paused.
 - Use **Work memory** to edit preferences, project decisions, and temporary instructions and link them to source conversations. Save a completed workflow as a Skill for reuse.
 - **Quick Chat** supports standalone and project-linked conversations. Search by title or message text, archive old chats, and export complete conversations.
 - **Model preferences** let you rank up to five models for automatic assignment to subtasks. Subwake checks the task's capability requirements before choosing a model.
-- Run **Automations** on demand or on a schedule while Subwake is running. Open a run to see its status and result.
+- In **Automations**, filter plans by project or status. Pausing a schedule stops future triggers. Open the conversation to stop an active run. Older desktop schedules depend on the desktop app remaining open.
+- Open **Execution & recovery** in the workspace panel to review terminals, plans and tracked file changes. Inspect the affected paths before restoring files. Changes made by shell commands and external applications may be outside the checkpoint.
+- Use **Save as** on an attachment or **Ctrl+S** in its preview to save the complete attachment. Choose a new filename if the destination already exists.
 - **Import from Other Harnesses** previews selected transcripts from Codex, Claude Code, OpenCode, and Gemini CLI. The same dialog imports skill packages and MCP server configurations.
 
 ## Checks for contributors
@@ -70,8 +79,21 @@ cargo test --locked
 Pop-Location
 ```
 
+On Windows, verify the conversation cards and restart handshake with a local build. The bridge check uses a temporary profile and simulated desktop hosts. Use a fresh output folder for the test launcher.
+
+```powershell
+node --test backend/tests/desktop_bridge/card.test.mjs
+Push-Location .\backend
+cargo build --locked --release
+Pop-Location
+python backend/tests/desktop_bridge/run.py --backend backend/target/release/subwake-backend.exe
+$testBuild = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("subwake-launcher-" + [Guid]::NewGuid().ToString("N")))
+& .\desktop\build-launcher.ps1 -OutputRoot $testBuild.FullName
+powershell.exe -NoProfile -File .\installer\tests\restart-handoff.ps1 -LauncherPath (Join-Path $testBuild.FullName "Subwake.exe")
+```
+
 - [Rust backend API, storage, and migrations](backend/HANDOFF.md)
-- [Legacy Subwake runtime notes](SUBWAKE.md)
+- [Coordinator context and recovery](backend/COORDINATOR_CONTEXT.md)
 - [Contributing](docs/contributing.md)
 
 ## Upstream Codex CLI

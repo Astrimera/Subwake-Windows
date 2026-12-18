@@ -820,6 +820,26 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
+        // Changing the proxy fingerprint intentionally clears every pooled WS
+        // connection. Give this test a fresh startup fingerprint and private
+        // connection pools so it cannot close another test's socket mid-turn.
+        const CHILD: &str = "SUBWAKE_TEST_LIVE_PROXY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "provider::system_proxy::tests::effective_client_tracks_live_proxy_enable_and_port_switch";
+            let child = tokio::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .output()
+                .await?;
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && stdout.contains(test),
+                "isolated proxy test did not pass: {stdout}{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return Ok(());
+        }
+
         async fn spawn_mock_proxy(tag: &'static str) -> anyhow::Result<std::net::SocketAddr> {
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;

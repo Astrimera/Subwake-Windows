@@ -62,7 +62,16 @@ impl Group {
 /// tens of kilobytes of base64 for a small number of reasoning tokens).
 pub(crate) fn item_content_bytes(item: &Item) -> usize {
     match item {
-        Item::User { text, files } => text.len() + files.len() * 64 + 32,
+        Item::User {
+            text,
+            files,
+            injected_prefix,
+        } => {
+            text.len()
+                + injected_prefix.as_deref().map_or(0, str::len)
+                + files.len() * 64
+                + 32
+        }
         Item::Assistant { text, calls, .. } => {
             let call_bytes: usize = calls
                 .iter()
@@ -271,6 +280,7 @@ mod tests {
                     Item::User {
                         text: "Resume".into(),
                         files: vec![],
+                        injected_prefix: None,
                     },
                 ),
             ],

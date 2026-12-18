@@ -23,6 +23,7 @@ export function SpatialRoomStage({ enabled, focus, settled, onSettle, onSelect, 
   const { t } = useI18n();
   const lens = useRef<HTMLDivElement>(null);
   const world = useRef<HTMLDivElement>(null);
+  const navToggle = useRef<HTMLButtonElement>(null);
   const [size, setSize] = useState<RoomSize>({ width: 0, height: 0 });
   const [wall, setWall] = useState<RoomWall>("conversation");
   const gesture = useRef<{ id: number; x: number; y: number; moved: boolean } | null>(null);
@@ -44,11 +45,17 @@ export function SpatialRoomStage({ enabled, focus, settled, onSettle, onSelect, 
 
   useEffect(() => {
     if (!enabled || !navOpen) return;
+    document.querySelector<HTMLElement>("[data-room-nav] > .cy-navrail .cy-navrail-btn.is-active")
+      ?.focus({ preventScroll: true });
     const dismiss = (e: PointerEvent) => {
       if (!(e.target instanceof Element) || !e.target.closest(".cy-navrail, .cy-room-nav-toggle")) onToggleNav();
     };
     const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.preventDefault(); onToggleNav(); }
+      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
+        e.preventDefault();
+        onToggleNav();
+        navToggle.current?.focus({ preventScroll: true });
+      }
     };
     document.addEventListener("pointerdown", dismiss, true);
     document.addEventListener("keydown", escape);
@@ -71,7 +78,9 @@ export function SpatialRoomStage({ enabled, focus, settled, onSettle, onSelect, 
   };
   useLayoutEffect(() => {
     if (!focus && returnTarget.current) {
-      if (enabled && document.activeElement === document.body) {
+      // Chromium can leave focus inside the old screen until its inert state
+      // is applied. Restore focus before it falls back to the document body.
+      if (enabled && (document.activeElement === document.body || world.current?.contains(document.activeElement))) {
         world.current?.querySelector<HTMLElement>('[data-room-target="' + returnTarget.current + '"]')?.focus({ preventScroll: true });
       }
       returnTarget.current = null;
@@ -98,9 +107,17 @@ export function SpatialRoomStage({ enabled, focus, settled, onSettle, onSelect, 
         const el = e.target as HTMLElement;
         if (el.closest("input,textarea,select,[contenteditable=true],[role=dialog],[role=menu],[role=listbox]")) return;
         if (navOpen) return;
-        if (e.key === "Escape" && focus &&
-            !document.querySelector('[aria-modal=true],.cy-popover-menu,.cy-select-menu,.cy-ctx-menu,.cy-tb-popover,.cy-target-popover')) {
-          e.preventDefault(); chooseWall(STATIONS[focus].wall); return;
+        if (e.key === "Escape" && focus) {
+          // A picker and its toolbar close in separate steps. Give the open
+          // control priority over moving the camera back to the wall.
+          const overlays = document.querySelectorAll(
+            '[aria-modal=true],.cy-popover-menu,.cy-select-menu,.cy-ctx-menu,.cy-tb-popover,.cy-target-popover,' +
+            '.cy-composer-shell.is-dot-tools-open,.cy-chat-search-bar,[role=menu]'
+          );
+          if (Array.from(overlays).some(item => !item.closest("[inert]") && item.getClientRects().length)) return;
+          e.preventDefault();
+          chooseWall(STATIONS[focus].wall);
+          return;
         }
         if (!focus && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
           e.preventDefault();
@@ -142,7 +159,7 @@ export function SpatialRoomStage({ enabled, focus, settled, onSettle, onSelect, 
         </div>
       </div>
       {enabled && <nav className="cy-room-controls" aria-label={t("settings.roomCameraBar")}>
-        <button type="button" className="cy-room-nav-toggle" aria-label={t("room.navigation")}
+        <button type="button" className="cy-room-nav-toggle" ref={navToggle} aria-label={t("room.navigation")}
           title={t("room.navigation")} aria-expanded={navOpen} onClick={onToggleNav}><IconSidebarLeft size={17} /></button>
         {focus ? <button className="cy-room-back" type="button" onClick={() => chooseWall(STATIONS[focus].wall)}>
           <IconArrowLeft size={16} />{t("room.overview")}

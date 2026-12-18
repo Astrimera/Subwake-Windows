@@ -17,6 +17,7 @@ import type {
   V1CliStatusSnapshot,
 } from "../types/protocol";
 import { useI18n } from "../i18n";
+import { isDesktopWorker, desktopProduct } from "../lib/desktopWorkers";
 import {
   ACTIVE_AGENT_STATUSES,
   cn,
@@ -26,13 +27,14 @@ import {
   statusTone,
   type ProjectGroup,
 } from "../lib/format";
-import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
+import type { OpenWorkspace } from "../types/protocol";
 import {
   IconAlert,
   IconChat,
   IconChevronRight,
   IconCode,
   IconCompose,
+  IconCopy,
   IconCpu,
   IconEdit,
   IconFolder,
@@ -46,6 +48,7 @@ import {
   IconSearch,
   IconSummary,
   IconTerminal,
+  IconMonitor,
   IconTrash,
   IconX,
 } from "./Icons";
@@ -73,9 +76,13 @@ export interface SidebarProps {
   onSelectSession: (id: string) => void;
   onStartNewChat: (target: NewChatTarget) => void;
   onCreateProject: () => void;
+  revealProject?: { id: string };
+  onRelocateProject?: (project: LocalProject) => void;
   onRemoveProject?: (project: LocalProject) => void;
   onOpenGlobal: () => void;
+  onOpenInApp: OpenWorkspace;
   onOpenHistory: () => void;
+  draftButton?: React.ReactNode;
   onOpenModels: () => void;
   onTogglePin: (session: SessionSummary) => void;
   onCancelSessionRun: (session: SessionSummary) => void;
@@ -385,7 +392,10 @@ interface ProjectContextMenuProps {
   alignRight?: boolean;
   onClose: () => void;
   onStartNewChat: (group: ProjectGroup) => void;
-  onOpenInApp: (cwd: string, target: "explorer" | "terminal" | "vscode") => void;
+  onHideProject: (project: LocalProject) => void;
+  hidden: boolean;
+  onOpenInApp: OpenWorkspace;
+  onRelocateProject?: (project: LocalProject) => void;
   onRemoveProject?: (project: LocalProject) => void;
   onTogglePin?: (session: SessionSummary) => void;
   onOpenRename?: (session: SessionSummary) => void;
@@ -404,6 +414,9 @@ function ProjectContextMenu({
   onClose,
   onStartNewChat,
   onOpenInApp,
+  onHideProject,
+  hidden,
+  onRelocateProject,
   onRemoveProject,
   onTogglePin,
   onOpenRename,
@@ -588,8 +601,26 @@ function ProjectContextMenu({
             label: t("sidebar.projectOpenVscode"),
             run: () => onOpenInApp(group.cwd, "vscode"),
           },
+          {
+            id: "copy-path",
+            icon: <IconCopy size={14} />,
+            label: t("chat.cardCopyPath"),
+            run: () => onOpenInApp(group.cwd, "copy"),
+          },
         ]
       : []),
+    ...(project && onRelocateProject ? [{
+      id: "relocate-project",
+      icon: <IconFolderOpen size={14} />,
+      label: t("sidebar.projectRelocate"),
+      run: () => onRelocateProject(project),
+    }] : []),
+    ...(project ? [{
+      id: "hide-project",
+      icon: <IconChevronRight size={14} />,
+      label: hidden ? t("sidebar.projectShow", { name: project.label }) : t("sidebar.projectHide"),
+      run: () => onHideProject(project),
+    }] : []),
     ...(project && onRemoveProject
       ? [
           {
@@ -653,9 +684,13 @@ export function Sidebar({
   onSelectSession,
   onStartNewChat,
   onCreateProject,
+  revealProject,
+  onRelocateProject,
   onRemoveProject,
   onOpenGlobal,
+  onOpenInApp,
   onOpenHistory,
+  draftButton,
   onOpenModels,
   onTogglePin,
   onCancelSessionRun,
@@ -711,6 +746,14 @@ export function Sidebar({
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    if (!revealProject) return;
+    ensureExpanded(`hidden:${revealProject.id}`);
+    ensureExpanded("section:projects");
+    setFilterQuery("");
+    setStatusFilter("all");
+  }, [revealProject, ensureExpanded]);
 
   const toggleListLimit = useCallback((key: string) => {
     setExpandedLists((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -772,10 +815,7 @@ export function Sidebar({
     (group: ProjectGroup): SessionSummary | null => {
       if (group.projectId) {
         const managerId = projectActivityById?.[group.projectId]?.managerSessionId;
-        if (managerId) {
-          const matched = sessionsById.get(managerId);
-          if (matched) return matched;
-        }
+        return managerId ? sessionsById.get(managerId) ?? null : null;
       }
       return group.sessions[0] || null;
     },
@@ -944,13 +984,6 @@ export function Sidebar({
     [openProjectMenuAtPoint]
   );
 
-  const handleOpenProjectInApp = useCallback(
-    (cwd: string, target: "explorer" | "terminal" | "vscode") => {
-      if (!cwd || !hasDesktopBridge()) return;
-      void desktopBridge.openInApp(cwd, target).catch(() => {});
-    },
-    []
-  );
 
   const handleStartNewChatInGroup = useCallback(
     (group: ProjectGroup) => {
@@ -1002,6 +1035,9 @@ export function Sidebar({
     [onSelectSession, onStartNewChat]
   );
 
+  const hiddenProjects = projects.filter((p) => collapsed[`hidden:${p.id}`]);
+  const visibleProjects = isFiltering ? groups.projects
+    : groups.projects.filter((g) => !g.projectId || !collapsed[`hidden:${g.projectId}`]);
   const globalSession = groups.global;
   const globalStatus = globalSession
     ? getSessionStatusDisplay(globalSession)
@@ -1066,9 +1102,15 @@ export function Sidebar({
           <div className="cy-sb-row-main">
             <span className="cy-sb-row-title-line">
               {session.acp_worker_id ? (
-                <span className="cy-sb-cli-tag" title={boundWorker?.name || "外部 CLI"}>
-                  <IconTerminal size={10} />
-                  <span>{boundWorker?.kind || "cli"}</span>
+                <span className={cn("cy-sb-cli-tag", isDesktopWorker(boundWorker) && "is-desktop")}
+                  title={boundWorker?.name || t("cli.external")}>
+                  {boundWorker && isDesktopWorker(boundWorker) ? <>
+                    <IconMonitor size={11} />
+                    <span>{desktopProduct(boundWorker.kind)}</span>
+                  </> : <>
+                    <IconTerminal size={10} />
+                    <span>{boundWorker?.kind || "cli"}</span>
+                  </>}
                 </span>
               ) : null}
               <span className="cy-sb-row-title">{title}</span>
@@ -1136,7 +1178,6 @@ export function Sidebar({
       aria-hidden={!open}
     >
       <div className="cy-sidebar-inner">
-        {/* Top 4-button compact icon toolbar */}
         <div className="cy-sb-actions">
           <button
             type="button"
@@ -1189,6 +1230,7 @@ export function Sidebar({
           >
             <IconHistory size={18} />
           </button>
+          {draftButton}
         </div>
 
         {/* Smooth animated inline filter input & quick status pills */}
@@ -1430,16 +1472,16 @@ export function Sidebar({
                   className={cn("cy-sb-chevron", projectsOpen && "is-open")}
                 />
                 <span className="cy-sb-section-title">{t("sidebar.projects")}</span>
-                {groups.projects.length > 0 && (
+                {visibleProjects.length > 0 && (
                   <span className="cy-sb-section-count cy-tabular">
-                    {groups.projects.length}
+                    {visibleProjects.length}
                   </span>
                 )}
               </button>
 
               <div className="cy-accordion-body" data-open={projectsOpen}>
                 <div className="cy-accordion-inner">
-                  {groups.projects.length === 0 ? (
+                  {visibleProjects.length === 0 && !hiddenProjects.length ? (
                     <button
                       type="button"
                       className="cy-sb-empty-btn"
@@ -1450,7 +1492,7 @@ export function Sidebar({
                     </button>
                   ) : (
                     <div className="cy-sb-projects-list">
-                      {groups.projects.map((group) => {
+                      {visibleProjects.map((group) => {
                         const isDraftingHere = isDraftingProject(group);
                         const isProjectMenuOpen =
                           projectMenuState?.group.id === group.id;
@@ -1778,6 +1820,17 @@ export function Sidebar({
                       })}
                     </div>
                   )}
+                  {!isFiltering && hiddenProjects.length > 0 && (
+                    <details className="cy-sb-hidden-projects">
+                      <summary className="cy-sb-show-more">{t("sidebar.hiddenProjects", { n: hiddenProjects.length })}</summary>
+                      {hiddenProjects.map((p) => (
+                        <button key={p.id} type="button" className="cy-sb-show-more" title={p.cwd}
+                          onClick={() => ensureExpanded(`hidden:${p.id}`)}>
+                          {t("sidebar.projectShow", { name: p.label })}
+                        </button>
+                      ))}
+                    </details>
+                  )}
                 </div>
               </div>
             </section>
@@ -1798,9 +1851,9 @@ export function Sidebar({
                     className={cn("cy-sb-chevron", cliOpen && "is-open")}
                   />
                   <IconTerminal size={11} className="cy-sb-section-icon" />
-                  <span className="cy-sb-section-title">外部 CLI</span>
+                  <span className="cy-sb-section-title">{t("cli.external")}</span>
                   {activeCliCount > 0 ? (
-                    <span className="cy-sb-cli-running-badge" title={`${activeCliCount} 个 CLI 运行中`}>
+                    <span className="cy-sb-cli-running-badge" title={t("cli.activeWorkers", { n: activeCliCount })}>
                       <span className="cy-status-dot is-breathing" data-tone="done" aria-hidden="true" />
                       <span>{activeCliCount}</span>
                     </span>
@@ -1815,8 +1868,8 @@ export function Sidebar({
                     type="button"
                     className="cy-sb-section-add"
                     onClick={onOpenCliWorkers}
-                    title="打开外部 CLI 接入中心 / 发起新 CLI 任务"
-                    aria-label="发起新 CLI 任务"
+                    title={t("cli.openHub")}
+                    aria-label={t("cli.launchTask")}
                   >
                     <IconPlus size={12} />
                   </button>
@@ -1832,7 +1885,7 @@ export function Sidebar({
                         className="cy-sb-project-empty"
                         onClick={onOpenCliWorkers}
                       >
-                        发起外部 CLI 对话 / 任务…
+                        {t("cli.startChat")}
                       </button>
                     ) : (
                       (isFiltering || expandedLists["cli"]
@@ -1980,7 +2033,10 @@ export function Sidebar({
           alignRight={activeProjectMenu.alignRight}
           onClose={() => setProjectMenuState(null)}
           onStartNewChat={handleStartNewChatInGroup}
-          onOpenInApp={handleOpenProjectInApp}
+          onOpenInApp={onOpenInApp}
+          onRelocateProject={onRelocateProject}
+          onHideProject={(project) => toggleCollapsed(`hidden:${project.id}`)}
+          hidden={Boolean(activeProjectMenu.project && collapsed[`hidden:${activeProjectMenu.project.id}`])}
           onRemoveProject={onRemoveProject}
           onTogglePin={onTogglePin}
           onOpenRename={onOpenRename}

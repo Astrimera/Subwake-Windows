@@ -15,7 +15,7 @@ struct Parts {
 #[derive(Default)]
 pub struct ChatEvents {
     text: String,
-    reason: String,
+    reason: Option<String>,
     tools: BTreeMap<u64, Parts>,
     usage: Value,
     finished: bool,
@@ -45,8 +45,9 @@ impl ChatEvents {
             .or(delta["refusal"].as_str())
             .unwrap_or_default();
         self.text.push_str(text);
-        self.reason
-            .push_str(delta["reasoning_content"].as_str().unwrap_or_default());
+        if let Some(fragment) = delta["reasoning_content"].as_str() {
+            self.reason.get_or_insert_with(String::new).push_str(fragment);
+        }
         if let Some(calls) = delta["tool_calls"].as_array() {
             for (index, call) in calls.iter().enumerate() {
                 let slot = self
@@ -95,7 +96,7 @@ impl ChatEvents {
                     arguments: tool.arguments,
                 })
                 .collect(),
-            provider_items: reasoning(&self.reason, model),
+            provider_items: reasoning(self.reason.as_deref(), model),
             usage: self.usage,
             streamed: false,
             response_id: None,
@@ -140,10 +141,7 @@ pub fn json_result(response: &Value, model: &str) -> Result<Reply> {
             .unwrap_or_default()
             .to_owned(),
         calls,
-        provider_items: reasoning(
-            message["reasoning_content"].as_str().unwrap_or_default(),
-            model,
-        ),
+        provider_items: reasoning(message["reasoning_content"].as_str(), model),
         usage: response["usage"].clone(),
         streamed: false,
         response_id: None,
@@ -163,10 +161,37 @@ fn finish(choice: &Value) -> Result<bool> {
     }
 }
 
-fn reasoning(value: &str, binding: &str) -> Vec<Value> {
-    if value.is_empty() {
-        vec![]
-    } else {
-        vec![json!({"wire":"chat_completions","binding":binding,"reasoning_content":value})]
+fn reasoning(value: Option<&str>, binding: &str) -> Vec<Value> {
+    // Preserve an explicitly returned empty string. Never invent one for an
+    // omitted/null field or for history whose provider data was removed.
+    match value {
+        Some(s) => vec![json!({"wire":"chat_completions","binding":binding,"reasoning_content":s})],
+        None => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reasoning_preserves_explicit_strings_in_json_and_streams() -> Result<()> {
+        for (message, expected) in [
+            (json!({}), None),
+            (json!({"reasoning_content":null}), None),
+            (json!({"reasoning_content":""}), Some("")),
+            (json!({"reasoning_content":" 中文\n "}), Some(" 中文\n ")),
+        ] {
+            let body = json!({"choices":[{"message":message,"finish_reason":"stop"}]});
+            let direct = json_result(&body, "fixture")?;
+            let mut events = ChatEvents::default();
+            events.push(json!({"choices":[{"delta":message}]}))?;
+            events.push(json!({"choices":[{"delta":{},"finish_reason":"stop"}]}))?;
+            let streamed = events.result(true, "fixture")?;
+            assert_eq!(streamed.provider_items, direct.provider_items);
+            assert_eq!(super::super::chat_reasoning(&direct.provider_items, "fixture"), expected);
+            assert_eq!(direct.provider_items.len(), usize::from(expected.is_some()));
+        }
+        Ok(())
     }
 }

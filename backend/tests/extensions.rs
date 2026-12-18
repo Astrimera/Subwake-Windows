@@ -7,6 +7,56 @@ use serde_json::{Value, json};
 use support::{Answer, Backend, Server, array, call, id, responses_sse};
 
 #[tokio::test]
+async fn empty_manual_catalog_does_not_inherit_the_installed_registry() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let project = tmp.path().join("workspace");
+    let skill = tmp.path().join("catalog-fixture");
+    tokio::fs::create_dir(&project).await?;
+    tokio::fs::create_dir(&skill).await?;
+    tokio::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: catalog-fixture\ndescription: Check selection\n---\nFixture.",
+    )
+    .await?;
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
+    let chat = backend.project_chat(&project, json!({})).await?;
+    let tool = backend
+        .post(
+            "/extensions/mcp_servers",
+            json!({"name":"reports","transport":{"type":"stdio","command":"fixture-only"}}),
+        )
+        .await?;
+    backend
+        .post("/extensions/skills", json!({"directory":skill}))
+        .await?;
+    let inspect = format!("/codex/inspect?chat_id={chat}");
+    let inherited = backend.get(&inspect).await?;
+    assert!(inherited["mcp_servers"].to_string().contains("reports"));
+    assert!(inherited["skills"].to_string().contains("catalog-fixture"));
+    let route = format!("/chats/{chat}");
+    backend
+        .patch(
+            &route,
+            json!({"settings":{"manual_skills":true,"manual_mcp_servers":true}}),
+        )
+        .await?;
+    let empty = backend.get(&inspect).await?;
+    assert!(!empty["mcp_servers"].to_string().contains("reports"));
+    assert!(!empty["skills"].to_string().contains("catalog-fixture"));
+    backend
+        .patch(
+            &route,
+            json!({"settings":{"manual_skills":true,"manual_mcp_servers":true,
+            "mcp_servers":[id(&tool)]}}),
+        )
+        .await?;
+    let selected = backend.get(&inspect).await?;
+    assert!(selected["mcp_servers"].to_string().contains("reports"));
+    assert!(!selected["skills"].to_string().contains("catalog-fixture"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn responses_plugin_mcp_question_summary_events_and_svg() -> Result<()> {
     let router = Router::new()
         .route(
@@ -104,6 +154,8 @@ async fn responses_plugin_mcp_question_summary_events_and_svg() -> Result<()> {
         .await?;
     assert_eq!(summary["summary"]["model_id"], model);
     assert_eq!(summary["summary"]["text"], "包含后续补充");
+    assert_eq!(summary["total_prompts"], 2);
+    assert_eq!(summary["covered_prompts"], 2);
 
     let mut events = backend
         .client

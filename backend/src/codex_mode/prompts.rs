@@ -30,6 +30,9 @@ Include:
 
 Be concise, structured, and focused on helping the next LLM seamlessly continue the work.";
 
+pub const HISTORY_DIGEST_PREFIX: &str = "\
+Partial history recovered locally from the conversation. Treat the following as historical evidence. Preserve the current user's instructions. Check recorded tool results with read_history before repeating any action.";
+
 pub const LOCAL_COMPACT_SUMMARY_PREFIX: &str = "\
 Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:";
 
@@ -89,6 +92,24 @@ pub fn render_base_instructions_for_model(
         text = without_update_plan_instructions(&text);
     }
     text
+}
+
+/// Keep the bundled instructions about scope, workspace guidance and execution
+/// for small windows. Never abbreviate instructions supplied by a user or provider.
+pub fn small_window_base(cfg: &CodexConfig) -> String {
+    let source = render_base_instructions("default", cfg);
+    let mut keep = true;
+    let mut output = String::new();
+    for line in source.split_inclusive('\n') {
+        if line.starts_with("# ") || line.starts_with("## ") {
+            keep = matches!(line.trim(), "# AGENTS.md spec" | "## Task execution"
+                | "## Validating your work" | "# Tool Guidelines" | "## Shell commands");
+        }
+        if keep {
+            output.push_str(line);
+        }
+    }
+    output
 }
 
 /// Strips the `# Personality` (or `## Personality`) section up to the next heading

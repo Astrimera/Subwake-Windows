@@ -48,6 +48,7 @@ function createDefaultSectionLimits(): Record<GitSectionKey, number> {
 
 export interface GitChangesPanelProps {
   cwd: string;
+  isolated?: boolean;
   status: GitStatusResponse | null;
   loading: boolean;
   onRefresh: () => void;
@@ -235,6 +236,7 @@ function makeDrawerId(rowKey: string): string {
 
 export function GitChangesPanel({
   cwd,
+  isolated = false,
   status,
   loading,
   onRefresh,
@@ -300,6 +302,27 @@ export function GitChangesPanel({
       discardTimerRef.current = null;
     }
   }, []);
+
+  useEffect(() => {
+    if (!confirmDiscardKey) return;
+    const cancelOnEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      clearDiscardConfirm();
+    };
+    const cancelOutside = (event: PointerEvent) => {
+      if (!(event.target instanceof Element && event.target.closest(".cy-git-file-btn.is-confirming"))) {
+        clearDiscardConfirm();
+      }
+    };
+    document.addEventListener("keydown", cancelOnEscape, true);
+    document.addEventListener("pointerdown", cancelOutside, true);
+    return () => {
+      document.removeEventListener("keydown", cancelOnEscape, true);
+      document.removeEventListener("pointerdown", cancelOutside, true);
+    };
+  }, [confirmDiscardKey, clearDiscardConfirm]);
 
   const invalidateDiffs = useCallback((collapseAll = false) => {
     cacheGenRef.current += 1;
@@ -630,16 +653,43 @@ export function GitChangesPanel({
     [handleSwitchBranch, newBranchName]
   );
 
-  // Inline commit handler
+  const stagedCount = status?.isRepo ? status.staged.length : 0;
+  const matchingStaged = sections.find((section) => section.isStaged)?.files.length ?? 0;
+  const hiddenStaged = normalizedFilter ? Math.max(0, stagedCount - matchingStaged) : 0;
+  const filterPending = filterQuery !== deferredFilterQuery;
+  const commitBusy = Boolean(loading || committing || branchSwitching || filterPending || Object.keys(busyKeys).length);
+
+  // The commit IPC always includes the full workspace index. A filtered list
+  // must not make it look like only visible files will be committed.
   const handleCommit = useCallback(async () => {
     const trimmed = commitMessage.trim();
-    if (!trimmed || !repoCwd || !hasDesktopBridge() || committing) return;
+    if (!repoCwd || !hasDesktopBridge() || commitBusy || !stagedCount) return;
+    if (hiddenStaged) {
+      setFilterQuery("");
+      setCollapsedSections((prev) => ({ ...prev, staged: false }));
+      return;
+    }
+    if (!trimmed) return;
     setCommitting(true);
     setActionError(null);
     try {
-      const res = await desktopBridge.gitCommit(repoCwd, trimmed);
+      const selected = status?.staged || [];
+      let res = await desktopBridge.gitCommit(repoCwd, trimmed, selected);
+      if (res.error === "staged_outside_workspace" && res.stagedTree && res.outside?.length) {
+        const list = (files: string[]) => files.map((file) => JSON.stringify(file)).join("\n");
+        if (!window.confirm(t("inspector.gitScopeConfirm", {
+          inside: list(selected.map((item) => item.path)),
+          outside: list(res.outside),
+        }))) return;
+        res = await desktopBridge.gitCommit(repoCwd, trimmed, selected, res.stagedTree);
+      }
       if (!res?.ok) {
-        setActionError(res?.error || t("status.failed"));
+        if (res?.error === "staged_outside_workspace" || res?.error === "staged_list_changed") {
+          setActionError(t(res.error === "staged_outside_workspace" ? "inspector.gitOutside" : "inspector.gitStale"));
+          onRefresh();
+        } else {
+          setActionError(res?.error || t("status.failed"));
+        }
         return;
       }
       setCommitMessage("");
@@ -655,7 +705,10 @@ export function GitChangesPanel({
   }, [
     clearDiscardConfirm,
     commitMessage,
-    committing,
+    commitBusy,
+    hiddenStaged,
+    stagedCount,
+    status?.staged,
     invalidateDiffs,
     onRefresh,
     repoCwd,
@@ -668,7 +721,7 @@ export function GitChangesPanel({
       if (event.nativeEvent.isComposing) return;
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
         event.preventDefault();
-        void handleCommit();
+        if (!event.repeat) void handleCommit();
       }
     },
     [handleCommit]
@@ -786,16 +839,23 @@ export function GitChangesPanel({
     (filePath: string, revealOnly: boolean) => {
       if (!hasDesktopBridge()) return;
       const target = resolveWorkspaceFilePath(repoCwd, filePath);
-      if (!target) return;
-      void desktopBridge.openPathSafe(target, revealOnly).catch(() => {});
+      const report = () => setActionError(t("inspector.gitFileUnavailable", { file: filePath }));
+      if (!target) return report();
+      setActionError(null);
+      void desktopBridge.openPathSafe(target, revealOnly).catch(report);
     },
-    [repoCwd]
+    [repoCwd, t]
   );
 
   const handleCopyDiff = useCallback((rowKey: string, diffText: string) => {
-    if (!diffText || typeof navigator === "undefined" || !navigator.clipboard) {
+    if (!diffText) return;
+    setCopiedRow(null);
+    const report = () => setActionError(t("chat.attachmentCopyFailed"));
+    if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+      report();
       return;
     }
+    setActionError(null);
     void navigator.clipboard
       .writeText(diffText)
       .then(() => {
@@ -805,8 +865,8 @@ export function GitChangesPanel({
           setCopiedRow((prev) => (prev === rowKey ? null : prev));
         }, 1600);
       })
-      .catch(() => {});
-  }, []);
+      .catch(report);
+  }, [t]);
 
   const toggleSection = useCallback((sectionKey: GitSectionKey) => {
     setCollapsedSections((prev) => ({
@@ -816,7 +876,6 @@ export function GitChangesPanel({
   }, []);
 
   const hasChanges = Boolean(status?.isRepo && status.totalCount > 0);
-  const stagedCount = status?.isRepo ? status.staged.length : 0;
   const ahead = status?.ahead ?? 0;
   const behind = status?.behind ?? 0;
   const displayError = actionError || status?.error || null;
@@ -842,13 +901,14 @@ export function GitChangesPanel({
               )}
               aria-haspopup="dialog"
               aria-expanded={branchMenuOpen}
-              aria-label={`${t("inspector.gitSwitchBranch")} · ${status.branch}`}
+              aria-label={isolated ? status.branch : `${t("inspector.gitSwitchBranch")} · ${status.branch}`}
               title={
+                isolated ? (locale === "zh-CN" ? "独立工作区保留任务分支" : "This checkout uses its assigned task branch") :
                 status.upstream
                   ? `${t("inspector.gitSwitchBranch")} · ${status.branch} → ${status.upstream}`
                   : `${t("inspector.gitSwitchBranch")} · ${status.branch}`
               }
-              disabled={branchSwitching || !hasDesktopBridge()}
+              disabled={isolated || branchSwitching || !hasDesktopBridge()}
               onClick={() => void handleToggleBranchMenu()}
             >
               <IconGitBranch size={12} className="cy-git-branch-icon" />
@@ -859,7 +919,7 @@ export function GitChangesPanel({
                   {behind > 0 && <span className="cy-git-behind">↓{behind}</span>}
                 </span>
               )}
-              <IconChevronDown size={11} className="cy-git-branch-chevron" />
+              {!isolated && <IconChevronDown size={11} className="cy-git-branch-chevron" />}
             </button>
           ) : (
             <div className="cy-git-summary-label">
@@ -1080,22 +1140,29 @@ export function GitChangesPanel({
                 onChange={(e) => setCommitMessage(e.target.value)}
                 onKeyDown={handleCommitKeyDown}
               />
+              {hiddenStaged > 0 && (
+                <div className="cy-card-subtitle" role="status">
+                  {t("inspector.gitHiddenStaged", { hidden: hiddenStaged, total: stagedCount })}
+                </div>
+              )}
               <div className="cy-git-commit-footer">
                 <button
                   type="button"
                   className="cy-git-commit-btn"
-                  disabled={committing || !commitMessage.trim() || !hasDesktopBridge()}
+                  disabled={commitBusy || (!hiddenStaged && !commitMessage.trim()) || !hasDesktopBridge()}
                   onClick={() => void handleCommit()}
                 >
                   {committing ? (
                     <IconRefresh size={12} className="cy-spin" />
+                  ) : hiddenStaged ? (
+                    <IconSearch size={12.5} />
                   ) : (
                     <IconCheck size={12.5} />
                   )}
                   <span>
                     {committing
                       ? t("inspector.gitCommitting")
-                      : t("inspector.gitCommitBtn")}
+                      : t(hiddenStaged ? "inspector.gitRevealStaged" : "inspector.gitCommitCount", { n: stagedCount })}
                   </span>
                 </button>
               </div>
@@ -1111,9 +1178,9 @@ export function GitChangesPanel({
           ) : (
             sections.map((section) => {
               const isSectionCollapsed = Boolean(collapsedSections[section.key]);
-              const bulkActionLabel = section.isStaged
-                ? t("inspector.gitUnstageAll")
-                : t("inspector.gitStageAll");
+              const bulkActionLabel = normalizedFilter
+                ? t(section.isStaged ? "inspector.gitUnstageFiltered" : "inspector.gitStageFiltered", { n: section.files.length })
+                : t(section.isStaged ? "inspector.gitUnstageAll" : "inspector.gitStageAll");
               const visibleLimit =
                 sectionLimits[section.key] ?? INITIAL_FILES_PER_SECTION;
               const visibleFiles = isSectionCollapsed
@@ -1154,7 +1221,7 @@ export function GitChangesPanel({
                       <button
                         type="button"
                         className="cy-git-section-action"
-                        disabled={anyBulkBusy}
+                        disabled={anyBulkBusy || filterPending}
                         title={bulkActionLabel}
                         aria-label={bulkActionLabel}
                         onClick={() => handleBulkSectionAction(section)}
@@ -1308,11 +1375,16 @@ export function GitChangesPanel({
                                       }
                                       onClick={(e) => {
                                         e.stopPropagation();
+                                        // A double-click is one gesture, not a second decision.
+                                        if (e.detail > 1) return;
                                         handleDiscardClick(
                                           rowKey,
                                           file.path,
                                           isUntrackedFile
                                         );
+                                      }}
+                                      onKeyDown={(e) => {
+                                        if (e.repeat && (e.key === "Enter" || e.key === " ")) e.preventDefault();
                                       }}
                                     >
                                       <IconUndo size={11.5} />

@@ -78,6 +78,8 @@ impl CredentialRow {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialUpsert {
+    #[serde(default)]
+    pub create_only: bool,
     pub key: String,
     pub label: Option<String>,
     pub kind: Option<String>,
@@ -95,6 +97,7 @@ pub struct CredentialUpsert {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialPatch {
+    pub expected_updated_at: Option<i64>,
     pub key: Option<String>,
     pub label: Option<String>,
     pub kind: Option<String>,
@@ -318,6 +321,11 @@ impl Store {
         .await?;
 
         let record_id = if let Some((existing_id, prev_blob)) = existing {
+            if input.create_only {
+                return Err(Fault::conflict(
+                    "another credential in this scope already uses that key",
+                ));
+            }
             let final_blob = if input.clear_secret {
                 None
             } else {
@@ -325,7 +333,7 @@ impl Store {
             };
             sqlx::query(
                 "UPDATE agent_credentials
-                 SET label=?, kind=?, service_url=?, username=?, secret_blob=?, notes=?, source=?, updated_at=?
+                 SET label=?, kind=?, service_url=?, username=?, secret_blob=?, notes=?, source=?, updated_at=MAX(updated_at+1,?)
                  WHERE id=?",
             )
             .bind(&label)
@@ -393,6 +401,12 @@ impl Store {
             .await?
             .ok_or_else(|| Fault::missing("credential"))?;
 
+        if patch
+            .expected_updated_at
+            .is_some_and(|ts| ts != existing.updated_at)
+        {
+            return Err(Fault::conflict("credential changed, reload before editing"));
+        }
         let cred_key = match patch.key {
             Some(k) => normalize_key(&k)?,
             None => existing.cred_key,
@@ -463,7 +477,7 @@ impl Store {
         sqlx::query(
             "UPDATE agent_credentials
              SET cred_key=?, label=?, kind=?, service_url=?, username=?, secret_blob=?, notes=?,
-                 project_id=?, scope_chat_id=?, updated_at=?
+                 project_id=?, scope_chat_id=?, updated_at=MAX(updated_at+1,?)
              WHERE id=?",
         )
         .bind(&cred_key)
@@ -495,12 +509,23 @@ impl Store {
         Ok(summary)
     }
 
-    pub async fn delete_credential(&self, record_id: &str) -> Result<()> {
+    pub async fn delete_credential(
+        &self,
+        record_id: &str,
+        expected_updated_at: Option<i64>,
+    ) -> Result<()> {
         let mut tx = self.write().await?;
-        sqlx::query("DELETE FROM agent_credentials WHERE id=?")
-            .bind(record_id)
-            .execute(&mut *tx)
-            .await?;
+        let deleted = sqlx::query(
+            "DELETE FROM agent_credentials WHERE id=? AND (? IS NULL OR updated_at=?)",
+        )
+        .bind(record_id)
+        .bind(expected_updated_at)
+        .bind(expected_updated_at)
+        .execute(&mut *tx)
+        .await?;
+        if expected_updated_at.is_some() && deleted.rows_affected() == 0 {
+            return Err(Fault::conflict("credential changed, reload before editing"));
+        }
         emit(&mut tx, "credentials.changed", json!({"id": record_id})).await?;
         self.commit(tx).await
     }
@@ -586,7 +611,7 @@ impl Store {
                     sqlx::query(
                         "UPDATE agent_credentials
                          SET label=?, kind=?, service_url=?, username=?, secret_blob=?, notes=?,
-                             source=?, source_chat_id=?, source_run_id=?, updated_at=?
+                             source=?, source_chat_id=?, source_run_id=?, updated_at=MAX(updated_at+1,?)
                          WHERE id=?",
                     )
                     .bind(&label)

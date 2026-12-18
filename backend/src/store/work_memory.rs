@@ -7,6 +7,17 @@ use serde_json::json;
 use sqlx::SqliteConnection;
 use std::io::{ErrorKind, Write};
 
+mod history;
+mod preferences;
+mod profile;
+#[cfg(test)]
+mod tests;
+pub(super) use preferences::{
+    invalidate_missing_sources, remember_suppression, scoped_agent_source, validate_forget_source,
+    write_dream_preference,
+};
+pub(crate) use profile::memory_profile_invalidated;
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryKind {
@@ -40,6 +51,8 @@ pub struct MemoryDraft {
     pub expires_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -47,6 +60,8 @@ pub struct MemoryDraft {
 pub struct NewMemory {
     pub request_id: String,
     pub memory: MemoryDraft,
+    #[serde(skip)]
+    pub(crate) from_agent: bool,
 }
 
 #[derive(Deserialize)]
@@ -54,16 +69,31 @@ pub struct NewMemory {
 pub struct MemoryEdit {
     draft: MemoryDraft,
     scope_specified: bool,
+    key_specified: bool,
+    expected_revision: Option<i64>,
+    pub(crate) from_agent: bool,
 }
 
 impl TryFrom<serde_json::Value> for MemoryEdit {
     type Error = serde_json::Error;
 
-    fn try_from(value: serde_json::Value) -> std::result::Result<Self, Self::Error> {
+    fn try_from(mut value: serde_json::Value) -> std::result::Result<Self, Self::Error> {
         // Older clients omit this field. Only an explicit null may clear a chat scope.
         let scope_specified = value.get("scope_chat_id").is_some();
+        let key_specified = value.get("agent_key").is_some();
+        let expected_revision = value
+            .as_object_mut()
+            .and_then(|v| v.remove("expected_revision"))
+            .map(serde_json::from_value)
+            .transpose()?;
         let draft = serde_json::from_value(value)?;
-        Ok(Self { draft, scope_specified })
+        Ok(Self {
+            draft,
+            scope_specified,
+            key_specified,
+            expected_revision,
+            from_agent: false,
+        })
     }
 }
 
@@ -90,6 +120,9 @@ pub struct WorkMemory {
     pub updated_at: i64,
     pub scope_chat_id: Option<String>,
     pub agent_key: Option<String>,
+    pub authority: String,
+    pub revision: i64,
+    pub source_message_seq: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +242,11 @@ impl Store {
     }
 
     pub async fn remember(&self, request: NewMemory) -> Result<WorkMemory> {
+        if request.from_agent && matches!(request.memory.kind, MemoryKind::Preference) {
+            return Err(Fault::invalid(
+                "use manage_preference for the user's defaults",
+            ));
+        }
         nonempty(&request.request_id, 160, "request_id")?;
         let hash = digest(&serde_json::to_vec(&request.memory)?);
         let mut tx = self.write().await?;
@@ -232,17 +270,29 @@ impl Store {
 
         let mut draft = request.memory;
         validate(&mut tx, &mut draft).await?;
+        preferences::check_manual_key(&mut tx, &draft, None).await?;
         let memory_id = id();
         let ts = now();
         let record: WorkMemory = sqlx::query_as(
             "INSERT INTO work_memories(id,request_key,create_hash,kind,text,project_id,responsibility_id,
-             source,source_chat_id,source_run_id,expires_at,created_at,updated_at,scope_chat_id)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *"
+             source,source_chat_id,source_run_id,expires_at,created_at,updated_at,scope_chat_id,agent_key,authority)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING *"
         ).bind(&memory_id).bind(request.request_id).bind(hash).bind(draft.kind.name()).bind(&draft.text)
           .bind(draft.project_id).bind(draft.responsibility_id).bind(&draft.source).bind(draft.source_chat_id)
-          .bind(draft.source_run_id).bind(draft.expires_at).bind(ts).bind(ts).bind(draft.scope_chat_id)
+          .bind(draft.source_run_id).bind(draft.expires_at).bind(ts).bind(ts).bind(draft.scope_chat_id).bind(draft.agent_key)
+          .bind(if request.from_agent { "agent" } else { "manual" })
           .fetch_one(&mut *tx).await?;
-        sync_fts_upsert(&mut tx, &record.id, &record.kind, &record.text, &record.source).await?;
+        // A manually created default can supersede an in-flight model reply
+        // even when there was no previous row with that key.
+        remember_suppression(&mut tx, &record).await?;
+        sync_fts_upsert(
+            &mut tx,
+            &record.id,
+            &record.kind,
+            &record.text,
+            &record.source,
+        )
+        .await?;
         emit(&mut tx, "work.memory_changed", json!({"id":memory_id})).await?;
         self.commit(tx).await?;
         Ok(record)
@@ -251,6 +301,7 @@ impl Store {
     pub async fn adjust_responsibility(&self, key: String, note: WorkNote) -> Result<WorkMemory> {
         self.remember(NewMemory {
             request_id: note.request_id,
+            from_agent: false,
             memory: MemoryDraft {
                 kind: MemoryKind::Adjustment,
                 text: note.text,
@@ -261,6 +312,7 @@ impl Store {
                 source_run_id: None,
                 expires_at: note.expires_at,
                 scope_chat_id: None,
+                agent_key: None,
             },
         })
         .await
@@ -268,18 +320,28 @@ impl Store {
 
     pub async fn edit_work_memory(&self, key: &str, edit: MemoryEdit) -> Result<WorkMemory> {
         let mut tx = self.write().await?;
+        let previous = preferences::locked_record(&mut tx, key, edit.expected_revision).await?;
         let mut draft = edit.draft;
+        if edit.from_agent
+            && (previous.kind == "preference" || matches!(draft.kind, MemoryKind::Preference))
+        {
+            return Err(Fault::invalid(
+                "use manage_preference for the user's defaults",
+            ));
+        }
         if !edit.scope_specified {
-            draft.scope_chat_id = sqlx::query_scalar("SELECT scope_chat_id FROM work_memories WHERE id=?")
-                .bind(key)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| Fault::missing("work memory"))?;
+            draft.scope_chat_id = previous.scope_chat_id.clone();
+        }
+        if !edit.key_specified {
+            draft.agent_key = previous.agent_key.clone();
         }
         validate(&mut tx, &mut draft).await?;
+        preferences::check_manual_key(&mut tx, &draft, Some(&previous)).await?;
+        remember_suppression(&mut tx, &previous).await?;
         let record: WorkMemory = sqlx::query_as(
             "UPDATE work_memories SET kind=?,text=?,project_id=?,responsibility_id=?,source=?,
-             source_chat_id=?,source_run_id=?,expires_at=?,scope_chat_id=?,updated_at=? WHERE id=? RETURNING *",
+             source_chat_id=?,source_run_id=?,expires_at=?,scope_chat_id=?,updated_at=?,agent_key=?,
+             authority=?,source_message_seq=NULL,revision=revision+1 WHERE id=? RETURNING *",
         )
         .bind(draft.kind.name())
         .bind(&draft.text)
@@ -291,18 +353,46 @@ impl Store {
         .bind(draft.expires_at)
         .bind(draft.scope_chat_id)
         .bind(now())
+        .bind(draft.agent_key)
+        .bind(if edit.from_agent { "agent" } else { "manual" })
         .bind(key)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| Fault::missing("work memory"))?;
-        sync_fts_upsert(&mut tx, &record.id, &record.kind, &record.text, &record.source).await?;
+        if record.agent_key != previous.agent_key
+            || record.project_id != previous.project_id
+            || record.scope_chat_id != previous.scope_chat_id
+            || record.responsibility_id != previous.responsibility_id
+        {
+            remember_suppression(&mut tx, &record).await?;
+        }
+        sync_fts_upsert(
+            &mut tx,
+            &record.id,
+            &record.kind,
+            &record.text,
+            &record.source,
+        )
+        .await?;
         emit(&mut tx, "work.memory_changed", json!({"id":key})).await?;
         self.commit(tx).await?;
         Ok(record)
     }
 
-    pub async fn forget_work_memory(&self, key: &str) -> Result<()> {
+    pub async fn forget_work_memory(
+        &self,
+        key: &str,
+        expected_revision: Option<i64>,
+        from_agent: bool,
+    ) -> Result<()> {
         let mut tx = self.write().await?;
+        let previous = preferences::locked_record(&mut tx, key, expected_revision).await?;
+        if from_agent && previous.kind == "preference" {
+            return Err(Fault::invalid(
+                "use manage_preference or long_term_memory for a user-requested forget",
+            ));
+        }
+        remember_suppression(&mut tx, &previous).await?;
         sqlx::query("DELETE FROM work_memories WHERE id=?")
             .bind(key)
             .execute(&mut *tx)
@@ -312,11 +402,18 @@ impl Store {
         self.commit(tx).await
     }
 
-    pub async fn active_work_memory(&self, chat: &Chat, run: Option<&crate::types::Run>) -> Result<String> {
+    pub async fn active_work_memory(
+        &self,
+        chat: &Chat,
+        run: Option<&crate::types::Run>,
+    ) -> Result<String> {
         let supervise = crate::agents::Tier::of(chat).supervises();
         let active_resp_id: Option<String> = sqlx::query_scalar(
-            "SELECT responsibility_id FROM responsibility_run_context WHERE run_id=?")
-            .bind(run.map(|r| r.id.as_str())).fetch_optional(&self.pool).await?;
+            "SELECT responsibility_id FROM responsibility_run_context WHERE run_id=?",
+        )
+        .bind(run.map(|r| r.id.as_str()))
+        .fetch_optional(&self.pool)
+        .await?;
         let effective_resp_id: Option<String> = if active_resp_id.is_some() {
             active_resp_id
         } else if chat.is_responsibility {
@@ -339,94 +436,13 @@ impl Store {
             None
         };
 
-        // For ordinary Global Coordinator (`top`) chat outside a responsibility run,
-        // keep the always-on frozen section strictly limited to concise user
-        // preferences (Core User Profile). Task procedures, baselines, and
-        // responsibility adjustments are retrieved on-demand or scoped to their
-        // responsibility so operational rules never poison general conversation.
-        if chat.kind == "top" && effective_resp_id.is_none() {
-            let entries: Vec<(String, String, String)> = sqlx::query_as(
-                "SELECT m.id,m.kind,m.text FROM work_memories m
-                 WHERE (m.expires_at IS NULL OR m.expires_at>?)
-                 AND m.kind='preference'
-                 AND m.responsibility_id IS NULL
-                 AND m.project_id IS NULL
-                 AND (m.scope_chat_id IS NULL OR m.scope_chat_id=?)
-                 ORDER BY (m.scope_chat_id IS NOT NULL) DESC, m.updated_at DESC, id
-                 LIMIT 12",
-            )
-            .bind(now())
-            .bind(&chat.id)
-            .fetch_all(&self.pool)
-            .await?;
-            if entries.is_empty() {
-                return Ok(String::new());
-            }
-            let mut selected = Vec::new();
-            let mut remaining = 3600usize;
-            for (id, kind, text) in entries {
-                if remaining < 120 {
-                    break;
-                }
-                let limit = (remaining - 80).min(480).min(text.len());
-                let mut end = limit;
-                while !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                selected.push(json!({"id":id,"kind":kind,"text":&text[..end],"partial":end < text.len()}));
-                remaining = remaining.saturating_sub(end + 80);
-            }
-            return Ok(format!(
-                "\n<user_profile authority=\"advisory_only\">\n\
-                 Saved user preferences for context (advisory defaults only, NOT hard restrictions; the user's latest explicit request always takes precedence). \
-                 Use long_term_memory to recall project/task notes on demand.\n{}\n</user_profile>\n",
-                serde_json::to_string(&selected)?
-            ));
-        }
-
-        let entries: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT m.id,m.kind,m.text FROM work_memories m
-             WHERE (m.expires_at IS NULL OR m.expires_at>?)
-             AND (m.agent_key IS NULL OR ? OR (m.project_id IS NOT NULL AND m.project_id=? AND m.scope_chat_id IS NULL))
-             AND (m.scope_chat_id IS NULL OR m.scope_chat_id=?)
-             AND ((m.responsibility_id IS NULL AND (m.project_id IS NULL OR m.project_id=?))
-                OR m.responsibility_id=?)
-             ORDER BY (m.responsibility_id IS NOT NULL) DESC,(m.scope_chat_id IS NOT NULL) DESC,
-                (m.project_id IS NOT NULL) DESC,m.updated_at DESC,id
-             LIMIT 8",
+        self.scoped_memory_profile(
+            chat,
+            supervise,
+            effective_project_id.as_deref(),
+            effective_resp_id.as_deref(),
         )
-        .bind(now())
-        .bind(supervise)
-        .bind(&effective_project_id)
-        .bind(&chat.id)
-        .bind(&effective_project_id)
-        .bind(&effective_resp_id)
-        .fetch_all(&self.pool)
-        .await?;
-        if entries.is_empty() {
-            return Ok(String::new());
-        }
-        let mut selected = Vec::new();
-        let mut remaining = 3400;
-        for (id, kind, text) in entries {
-            if remaining < 150 {
-                break;
-            }
-            let limit = (remaining - 120).min(720).min(text.len());
-            let mut end = limit;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            selected
-                .push(json!({"id":id,"kind":kind,"text":&text[..end],"partial":end < text.len()}));
-            remaining -= end + 120;
-        }
-        Ok(format!(
-            "\n<reference_memory authority=\"advisory_only\">\n\
-             Saved memory for this scope as historical reference and default habits only (NOT hard restrictions; the user's latest explicit request always takes precedence). \
-             Use long_term_memory to retrieve relevant older or partial entries if available.\n{}\n</reference_memory>\n",
-            serde_json::to_string(&selected)?
-        ))
+        .await
     }
 
     pub async fn save_responsibility_skill(&self, key: &str, draft: WorkSkill) -> Result<Skill> {

@@ -105,12 +105,33 @@
 }
 
 .cy-inspector[data-mode="expanded"] {
-  width: min(64vw, 820px);
+  width: min(64vw, 820px, calc(100% - 32px));
   height: calc(100% - 68px);
   opacity: 1;
   transform: translateY(0) scale(1);
   visibility: visible;
   pointer-events: auto;
+}
+
+/* Keep transient navigation floating. A normal open detail shares the stage
+   with the chat when there is room, even with a separate browser dock. */
+@container thread-stage (min-width: 800px) {
+  .cy-chat-workspace:has(~ .cy-inspector[data-mode="normal"]:not([data-view="menu"])) {
+    margin-inline-end: calc(clamp(320px, 100cqw - 492px, 388px) + 16px);
+  }
+
+  .cy-inspector[data-mode="normal"]:not([data-view="menu"]) {
+    top: 12px;
+    width: clamp(320px, 100cqw - 492px, 388px);
+    height: calc(100% - 26px);
+    max-height: none;
+  }
+}
+
+@container thread-stage (width < 800px) {
+  .cy-inspector[data-mode="normal"]:not([data-view="menu"]) {
+    max-height: calc(100% - 60px - min(var(--composer-height, 84px), 42%));
+  }
 }
 
 .cy-inspector-inner {
@@ -119,7 +140,8 @@
   width: 100%;
   min-width: 0;
   height: 100%;
-  max-height: inherit;
+  /* The parent already subtracted the header and composer from its height. */
+  max-height: 100%;
 }
 
 .cy-inspector-header {
@@ -172,6 +194,47 @@
 }
 
 /* Workspace Path Row, Quick App Launchers & Git Branch Chip */
+.cy-inspector-checkout, .cy-checkout-card {
+  display: grid;
+  min-width: 0;
+  padding: 12px;
+  font-size: 12px;
+  color: var(--fg-secondary);
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+.cy-inspector-checkout { justify-items: start; }
+.cy-checkout-label { color: var(--accent); font-size: 11px; }
+.cy-checkout-card {
+  margin-block: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  grid-template-columns: minmax(0, 1fr);
+}
+.cy-checkout-heading, .cy-checkout-heading strong {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  justify-content: space-between;
+  color: var(--fg-primary);
+}
+.cy-checkout-card pre {
+  margin: 4px 0;
+  padding: 10px;
+  background: var(--bg-main);
+  border-radius: var(--radius-md);
+  overflow: auto;
+  max-height: 180px;
+  white-space: pre;
+  line-height: 1.65;
+  user-select: text;
+}
+.cy-checkout-card .cy-mono { user-select: text; }
+.cy-checkout-card summary { cursor: pointer; color: var(--fg-primary); }
+.cy-checkout-card .cy-work-actions { flex-wrap: wrap; }
+.cy-checkout-review p { margin: 0 0 8px; }
+
 .cy-inspector-workspace-meta {
   display: flex;
   flex-direction: column;
@@ -198,6 +261,11 @@
 
 /* Directory path pill with RTL tail-visible ellipsis */
 .cy-inspector-path-pill {
+  cursor: pointer;
+  border: none;
+  background: none;
+  text-align: left;
+  border-radius: var(--radius-sm);
   flex: 1;
   display: flex;
   align-items: center;
@@ -476,6 +544,103 @@ button.cy-git-branch-chip:active {
     display: none;
   }
 }
+
+.cy-exec-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.cy-exec-panel [aria-live]:empty { display: none; }
+.cy-exec-panel [role="alert"],
+.cy-exec-removed { color: var(--tone-error); }
+.cy-exec-added { color: var(--tone-done); }
+.cy-exec-panel section {
+  min-width: 0;
+  padding: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+.cy-exec-panel h3 { font-weight: 600; font-size: 13.5px; margin: 0; }
+.cy-exec-panel p { margin: 6px 0 0; font-size: 12px; line-height: 1.55; }
+.cy-exec-line, .cy-exec-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.cy-exec-actions { justify-content: end; }
+.cy-exec-plan, .cy-recovery-files {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.cy-exec-plan li {
+  display: grid;
+  grid-template-columns: 19px minmax(0,1fr);
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 9px;
+  line-height: 1.5;
+}
+.cy-exec-plan li > span {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  border-radius: 50%;
+  background: var(--bg-surface-active);
+  height: 19px;
+}
+.cy-exec-plan [data-state="completed"] { color: var(--fg-muted); }
+.cy-exec-plan [data-state="completed"] > span { color: var(--tone-done); background: var(--tone-done-soft); }
+.cy-exec-plan [data-state="in_progress"] { color: var(--brand-mint); font-weight: 600; }
+.cy-exec-plan [data-state="in_progress"] > span { background: var(--brand-mint-dim); }
+.cy-exec-entry, .cy-recovery-files li {
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid var(--border-hairline);
+}
+.cy-exec-entry code {
+  display: block;
+  max-height: 105px;
+  white-space: pre-wrap;
+  overflow: auto;
+  user-select: text;
+}
+.cy-exec-entry .cy-card-subtitle { margin: 4px 0; font-size: 11.5px; }
+.cy-exec-open {
+  width: 100%;
+  text-align: left;
+  color: var(--fg-secondary);
+  padding: 4px 0;
+  font-size: 12px;
+}
+.cy-exec-open span:first-child::before { content: "▸ "; }
+.cy-exec-open[aria-expanded=true] span:first-child::before { content: "▾ "; }
+.cy-exec-open:hover, .cy-exec-open[aria-expanded=true] { color: var(--brand-mint); }
+.cy-exec-review { margin-top: 10px; height: auto; min-height: 26px; white-space: normal; }
+.cy-exec-diffs details { margin-top: 8px; }
+.cy-exec-diffs summary { font-size: 12px; cursor: pointer; }
+.cy-exec-diffs pre {
+  font-size: 11.5px;
+  line-height: 1.5;
+  max-height: min(300px, 42vh);
+  white-space: pre;
+  overflow: auto;
+  padding: 8px;
+  margin: 6px 0;
+  color: var(--fg-secondary);
+  border-radius: var(--radius-sm);
+  background: var(--bg-main);
+  user-select: text;
+}
+.cy-recovery-review { overflow-wrap: anywhere; }
+.cy-recovery-files li { padding-bottom: 4px; font-size: 13px; }
+.cy-recovery-files .cy-card-subtitle { margin-top: 4px; font-size: 11px; }
 
 .cy-inspector-body {
   flex: 1;
@@ -3248,6 +3413,27 @@ button.cy-git-branch-chip:active {
   color: var(--accent);
 }
 
+.cy-monitor-filters {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  max-width: 100%;
+  flex-wrap: wrap;
+  margin-left: auto;
+}
+
+.cy-monitor-filters .cy-monitor-scope {
+  width: 158px;
+  max-width: 100%;
+}
+
+.cy-monitor-filters .cy-monitor-search {
+  flex: 1 1 180px;
+  min-width: min(164px, 100%);
+  max-width: 270px;
+}
+
 .cy-monitor-search {
   position: relative;
   display: flex;
@@ -3304,9 +3490,15 @@ button.cy-git-branch-chip:active {
   flex-shrink: 0;
 }
 
+.cy-monitor-task-more {
+  display: flex;
+  justify-content: center;
+  padding-block: 14px;
+}
+
 .cy-monitor-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr));
   gap: 12px;
   align-items: start;
 }

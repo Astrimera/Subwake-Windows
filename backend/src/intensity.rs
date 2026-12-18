@@ -231,6 +231,7 @@ pub struct GlobalIntensitySettings {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct IntensitySettingsUpdate {
+    pub expected_revision: Option<i64>,
     pub default_model_intensity: Option<ModelIntensity>,
     pub default_task_precision: Option<TaskPrecision>,
     pub model_prompt_overrides: Option<BTreeMap<String, String>>,
@@ -382,6 +383,9 @@ impl Store {
     ) -> Result<IntensitySettingsResponse> {
         let mut tx = self.write().await?;
         let mut current = read_global(&mut tx).await?;
+        if update.expected_revision.is_some_and(|rev| rev != current.revision) {
+            return Err(Fault::conflict("settings have changed elsewhere"));
+        }
         let before = current.clone();
         if let Some(model) = update.default_model_intensity {
             current.default_model_intensity = model;

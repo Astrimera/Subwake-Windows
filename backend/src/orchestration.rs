@@ -306,6 +306,7 @@ impl Default for OrchestrationSettings {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OrchestrationSettingsUpdate {
+    pub expected_revision: Option<i64>,
     pub enabled: Option<bool>,
     pub roles: Option<RoleModelBindings>,
     pub review_gate: Option<ReviewGateConfig>,
@@ -390,23 +391,25 @@ async fn validate_binding(
     binding.model_id = normalize_opt_str(binding.model_id.take(), 128, label)?;
     binding.effort = normalize_opt_str(binding.effort.take(), 32, &format!("{label}.effort"))?;
     if let Some(model_id) = binding.model_id.as_deref() {
-        let spec_raw: Option<String> =
-            sqlx::query_scalar("SELECT spec FROM model_registry WHERE id=?")
+        let registered: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM model_registry WHERE id=?)")
                 .bind(model_id)
-                .fetch_optional(&mut *db)
+                .fetch_one(&mut *db)
                 .await?;
-        let Some(spec_raw) = spec_raw else {
+        if !registered {
             return Err(Fault::invalid(format!(
                 "model bound to {label} is not registered"
             )));
-        };
+        }
         if let Some(effort) = binding.effort.as_deref() {
-            let spec: crate::provider::registry::ModelSpec = serde_json::from_str(&spec_raw)?;
-            if !spec.efforts.is_empty() && !spec.efforts.iter().any(|e| e == effort) {
-                return Err(Fault::invalid(format!(
-                    "model bound to {label} does not support effort {effort}"
-                )));
-            }
+            crate::provider::capabilities::selection::choose(
+                db,
+                &[],
+                Some(model_id),
+                None,
+                Some(effort),
+            )
+            .await?;
         }
     } else {
         binding.effort = None;
@@ -574,6 +577,9 @@ impl Store {
     ) -> Result<OrchestrationSettings> {
         let mut tx = self.write().await?;
         let mut current = read_global(&mut tx).await?;
+        if update.expected_revision.is_some_and(|rev| rev != current.revision) {
+            return Err(Fault::conflict("settings have changed elsewhere"));
+        }
         let before = current.clone();
         if let Some(enabled) = update.enabled {
             current.enabled = enabled;
@@ -792,6 +798,20 @@ pub(crate) fn format_orchestration_prompt(
         );
     }
 
+    append_user_rules(&mut sections, settings, tier, task_kind);
+
+    format!(
+        "\n<harness_orchestration_policy>\n{}\n</harness_orchestration_policy>",
+        sections.join("\n\n")
+    )
+}
+
+pub(crate) fn append_user_rules(
+    sections: &mut Vec<String>,
+    settings: &OrchestrationSettings,
+    tier: Tier,
+    task_kind: Option<TaskKind>,
+) {
     if let Some(global_rules) = settings.global_rules.as_deref() {
         sections.push(format!("User global orchestration rules:\n{global_rules}"));
     }
@@ -810,11 +830,6 @@ pub(crate) fn format_orchestration_prompt(
             active_role.as_str()
         ));
     }
-
-    format!(
-        "\n<harness_orchestration_policy>\n{}\n</harness_orchestration_policy>",
-        sections.join("\n\n")
-    )
 }
 
 #[cfg(test)]

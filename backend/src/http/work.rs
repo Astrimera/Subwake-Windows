@@ -2,7 +2,7 @@ use super::Body;
 use crate::engine::Service;
 use crate::error::Result;
 use crate::store::{Submission, TaskSpec};
-use crate::types::Input;
+use super::chats::ChatInput;
 use axum::{
     Json, Router,
     extract::{Path, Query, State},
@@ -19,10 +19,12 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/runs/{id}/model", patch(set_model))
         .route("/runs/{id}/cancel", post(cancel))
         .route("/runs/{id}/recovery", get(recovery).post(resolve))
+        .route("/runs/{id}/retry", get(retry_ticket).post(retry_model))
         .route("/runs/{id}/diff", get(run_diff))
         .route("/tasks", get(tasks))
         .route("/chats/{id}/tasks", post(delegate))
         .route("/tasks/{id}", get(task))
+        .route("/tasks/{id}/reports", get(task_reports))
         .route("/tasks/{id}/continue", post(continue_task))
         .route("/tasks/{id}/follow-up", post(follow_up))
         .route("/tasks/{id}/review", post(review))
@@ -38,7 +40,7 @@ pub fn routes() -> Router<Arc<Service>> {
 #[serde(deny_unknown_fields)]
 struct Steer {
     request_id: String,
-    input: Input,
+    input: ChatInput,
     #[serde(default)]
     interrupt: bool,
 }
@@ -63,6 +65,7 @@ struct TaskQuery {
     state: Option<String>,
     cursor: Option<String>,
     limit: Option<i64>,
+    include_active: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -102,7 +105,8 @@ async fn steer(
     Path(id): Path<String>,
     Body(body): Body<Steer>,
 ) -> Result<Json<Value>> {
-    let run = s.store.steer(&id, &body.request_id, body.input).await?;
+    let (input, reference) = body.input.split();
+    let run = s.store.steer_with_reference(&id, &body.request_id, input, reference).await?;
     if body.interrupt {
         s.notify_steer_preempt(&id).await;
     }
@@ -121,6 +125,16 @@ async fn set_model(
 }
 async fn cancel(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
     Ok(Json(json!(s.cancel(&id).await?)))
+}
+async fn retry_ticket(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(json!({"failure_seq":s.store.model_retry_ticket(&id).await?})))
+}
+async fn retry_model(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(body): Body<crate::store::model_retry::ModelRetry>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(s.store.retry_model_step(&id, body).await?)))
 }
 async fn recovery(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
     Ok(Json(json!({"calls":s.store.uncertain_calls(&id).await?})))
@@ -144,15 +158,23 @@ async fn tasks(
     State(s): State<Arc<Service>>,
     Query(query): Query<TaskQuery>,
 ) -> Result<Json<Value>> {
-    let page = s
-        .store
-        .tasks(
-            query.chat_id.as_deref(),
-            query.state.as_deref(),
-            query.cursor.as_deref(),
-            query.limit.unwrap_or(100),
-        )
-        .await?;
+    let limit = query.limit.unwrap_or(100);
+    let page = if query.include_active == Some(true)
+        && query.chat_id.is_none()
+        && query.state.is_none()
+        && query.cursor.is_none()
+    {
+        s.store.monitor_tasks(limit).await?
+    } else {
+        s.store
+            .tasks(
+                query.chat_id.as_deref(),
+                query.state.as_deref(),
+                query.cursor.as_deref(),
+                limit,
+            )
+            .await?
+    };
     Ok(Json(
         json!({"tasks":page.rows,"next_cursor":page.next_cursor}),
     ))
@@ -171,6 +193,17 @@ async fn task(
 ) -> Result<Json<Value>> {
     Ok(Json(json!({"task":s.store.task(&id).await?,
         "runs":s.store.task_runs(&id,query.before,query.limit.unwrap_or(50)).await?,"evidence":s.store.task_evidence(&id).await?})))
+}
+async fn task_reports(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(query): Query<TaskHistory>,
+) -> Result<Json<Value>> {
+    let (reports, next_before) = s
+        .store
+        .task_reports(&id, query.before, query.limit.unwrap_or(50))
+        .await?;
+    Ok(Json(json!({"reports":reports,"next_before":next_before})))
 }
 async fn follow_up(
     State(s): State<Arc<Service>>,

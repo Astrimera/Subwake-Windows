@@ -1,3 +1,5 @@
+mod desktop;
+
 use super::adapters::{
     CliRunParams, EffectiveProtocol, build_cli_command, build_cli_invocation, effective_protocol,
     is_synthetic_session_id, resolve_acp_command_and_args, resolve_cli_timeouts,
@@ -226,15 +228,39 @@ impl Store {
         timeout: Duration,
     ) -> Result<AcpTurnOutcome> {
         nonempty(task_id, 512, "ACP task ID")?;
+        let _lifetime = self.cli_runtime.worker_lifetime(worker_id)?
+            .try_read_owned().map_err(|_| Fault::conflict("worker is being removed"))?;
         let _guard = self
             .operation_lock(&format!("acp:{task_id}"))
             .await
             .try_lock_owned()
             .map_err(|_| Fault::conflict("an external CLI turn for this task is already running"))?;
+        let mut worker = self.enabled_acp_worker(worker_id).await?;
+        let _desktop_lease = if super::desktop::is_kind(&worker.kind) {
+            let guard = self.operation_lock(&format!("desktop-worker:{worker_id}"))
+                .await.try_lock_owned()
+                .map_err(|_| Fault::conflict("该桌面通道正在收发消息，请等待当前轮次结束。"))?;
+            worker = self.enabled_acp_worker(worker_id).await?;
+            Some(guard)
+        } else { None };
         let mut existing = self.acp_session(task_id).await?;
-        let worker = self.enabled_acp_worker(worker_id).await?;
         let prompt_hash = format!("{:x}", Sha256::digest(prompt.as_bytes()));
         let proto = effective_protocol(&worker.kind, &worker.protocol);
+        if proto == EffectiveProtocol::Desktop {
+            if opts.read_only || opts.model_override.is_some() {
+                return Err(Fault::invalid("桌面应用沿用自身的模型与权限，无法强制只读或指定模型。"));
+            }
+            nonempty(prompt, 16 * 1024, "desktop prompt")?;
+            if prompt.contains('\0') {
+                return Err(Fault::invalid("桌面消息不能包含空字符。"));
+            }
+            let taken: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM acp_sessions WHERE worker_id=? AND task_id<>?)")
+                .bind(&worker.id).bind(task_id).fetch_one(&self.pool).await?;
+            if taken {
+                return Err(Fault::conflict("该桌面会话已分配给其他对话或任务。请返回原对话，或在设置中选择“释放占用”后再试。"));
+            }
+        }
 
         if let Some(session) = &existing {
             if task_id.starts_with("chat:") && session.worker_id != worker.id {
@@ -248,6 +274,9 @@ impl Store {
             } else {
                 verify_scope(session, &worker, project_id)?;
                 if let Some(pending) = &session.pending_prompt_hash {
+                    if proto == EffectiveProtocol::Desktop {
+                        return Err(Fault::conflict("上一次桌面消息的发送结果不确定。请检查原会话并重新绑定，未自动重发。"));
+                    }
                     // For strict ACP JSON-RPC sessions, guard against accidental double-replay unless
                     // explicitly resumed. For native CLIs, clear stale interruption flags cleanly on
                     // user/supervisor follow-up so a prior timeout or crash never permanently bricks the chat.
@@ -280,6 +309,19 @@ impl Store {
             resolve_cli_timeouts(&extra_env, default_idle, default_max);
 
         match proto {
+            EffectiveProtocol::Desktop => {
+                let guard = ActiveCliTurnGuard::start(self, run, &worker, "desktop", task_id,
+                    project_id, existing.as_ref().map(|s| s.external_session_id.as_str()), idle_timeout, max_timeout);
+                let attempt = self.desktop_turn(run, &worker, existing.as_ref(), project_id, task_id,
+                    prompt, &prompt_hash, idle_timeout);
+                let result = tokio::time::timeout(max_timeout, attempt).await
+                    .unwrap_or_else(|_| Err(Fault::conflict("等待桌面回复超时。请检查原会话，未自动重发。")));
+                match &result {
+                    Ok(_) => guard.finish(run, "succeeded", None),
+                    Err(e) => guard.finish(run, "failed", Some(&e.message)),
+                }
+                result
+            }
             EffectiveProtocol::Acp => {
                 self.execute_acp_protocol_turn(
                     run,

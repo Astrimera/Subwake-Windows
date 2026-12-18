@@ -373,6 +373,83 @@ describe("electron/nativeAppServerClient.cjs — expanded RPC allowlist & API-on
 });
 
 describe("electron/gitWorkspace.cjs — interactive stage, unstage, discard, branches, switch & commit", () => {
+  it("blocks hidden and stale stage sets without changing partial staging", async (t) => {
+    if (!isGitAvailable()) return t.skip("Git is unavailable");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-git-scope-"));
+    const git = (...args) => execFileSync("git", args, { cwd: tmp, encoding: "utf8", windowsHide: true }).trim();
+    try {
+      git("init", "-q");
+      git("config", "user.name", "Local Test");
+      git("config", "user.email", "test@example.invalid");
+      const sub = path.join(tmp, "nested");
+      fs.mkdirSync(sub);
+      fs.writeFileSync(path.join(tmp, "other"), "outside");
+      fs.writeFileSync(path.join(sub, "a"), "staged");
+      git("add", "other", "nested/a");
+      const { staged } = await getGitStatus(sub);
+      assert.equal(staged.length, 1);
+      const before = git("write-tree");
+      assert.equal((await gitCommit(sub, "blocked", undefined, { expectedStaged: staged })).error, "staged_outside_workspace");
+      assert.equal(git("write-tree"), before);
+      git("rm", "--cached", "other");
+      fs.writeFileSync(path.join(sub, "b"), "second");
+      git("add", "nested/b");
+      assert.equal((await gitCommit(sub, "stale", undefined, { expectedStaged: staged })).error, "staged_list_changed");
+      fs.writeFileSync(path.join(sub, "a"), "unstaged");
+      const res = await gitCommit(sub, "reviewed", undefined, { expectedStaged: (await getGitStatus(sub)).staged });
+      assert.equal(res.ok, true, res.error);
+      assert.equal(git("show", "HEAD:nested/a"), "staged");
+      assert.equal(git("diff", "--name-only"), "nested/a");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("commits only reviewed blobs and leaves sibling staging untouched even on a new branch", async (t) => {
+    if (!isGitAvailable()) return t.skip("Git is unavailable");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-git-subdir-"));
+    const git = (...args) => execFileSync("git", args, { cwd: tmp, encoding: "utf8", windowsHide: true }).trim();
+    try {
+      git("init", "-q");
+      git("config", "user.name", "Local Test");
+      git("config", "user.email", "test@example.invalid");
+      const sub = path.join(tmp, "nested");
+      fs.mkdirSync(sub);
+      const put = (name, value) => fs.writeFileSync(path.join(tmp, name), value);
+      put("other", "outside");
+      put("nested/a", "staged");
+      git("add", "other", "nested/a");
+      const staged = (await getGitStatus(sub)).staged;
+      const preview = await gitCommit(sub, "scope", undefined, { expectedStaged: staged });
+      assert.deepEqual(preview.outside, ["other"]);
+      put("nested/a", "updated");
+      git("add", "nested/a");
+      const stale = await gitCommit(sub, "stale", undefined, { expectedStaged: staged, confirmedTree: preview.stagedTree });
+      assert.equal(stale.error, "staged_list_changed");
+      const commit = async (message) => {
+        const expectedStaged = (await getGitStatus(sub)).staged;
+        const review = await gitCommit(sub, message, undefined, { expectedStaged });
+        assert.deepEqual(review.outside, ["other"]);
+        const result = await gitCommit(sub, message, undefined, { expectedStaged, confirmedTree: review.stagedTree });
+        assert.equal(result.ok, true, result.error);
+        assert.equal(git("diff", "--cached", "--name-only"), "other");
+        assert.equal(git("show", ":other"), "outside");
+      };
+      put("nested/a", "unstaged");
+      await commit("scoped initial");
+      assert.equal(git("show", "HEAD:nested/a"), "updated");
+      assert.equal(git("diff", "--name-only"), "nested/a");
+      git("rm", "--cached", "nested/a");
+      put("nested/b", "new");
+      git("add", "nested/b");
+      await commit("scoped deletion and addition");
+      assert.equal(git("ls-tree", "-r", "--name-only", "HEAD"), "nested/b");
+      assert.equal(fs.readFileSync(path.join(sub, "a"), "utf8"), "unstaged");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("performs full interactive Git workflow in a temporary repository (or mocked fallback)", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-git-interactive-"));
     try {

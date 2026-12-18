@@ -117,6 +117,13 @@
   opacity: 0.85;
 }
 
+.cy-coordinator-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+}
+
 .cy-coordinator-welcome h2 {
   margin: 0;
   max-width: 24ch;
@@ -128,7 +135,7 @@
   color: var(--fg-primary);
 }
 
-.cy-coordinator-welcome > .cy-btn {
+.cy-coordinator-actions > .cy-btn {
   height: 36px;
   padding: 0 16px;
   border-radius: var(--radius-pill);
@@ -146,7 +153,7 @@
     box-shadow var(--dur-fast) var(--ease-smooth);
 }
 
-[data-theme="light"] .cy-coordinator-welcome > .cy-btn {
+[data-theme="light"] .cy-coordinator-actions > .cy-btn {
   border-color: rgba(15, 23, 42, 0.09);
   background: rgba(255, 255, 255, 0.94);
   box-shadow: inset 0 1px 0 #ffffff,
@@ -154,7 +161,7 @@
     0 8px 22px -12px rgba(15, 23, 42, 0.14);
 }
 
-[data-theme="prism"] .cy-coordinator-welcome > .cy-btn {
+[data-theme="prism"] .cy-coordinator-actions > .cy-btn {
   border-color: rgba(196, 181, 253, 0.24);
   background: rgba(28, 21, 58, 0.78);
   backdrop-filter: blur(18px);
@@ -163,7 +170,7 @@
     0 8px 24px -10px rgba(6, 3, 24, 0.62);
 }
 
-[data-theme="prism-light"] .cy-coordinator-welcome > .cy-btn {
+[data-theme="prism-light"] .cy-coordinator-actions > .cy-btn {
   border-color: rgba(124, 58, 237, 0.16);
   background: rgba(255, 255, 255, 0.88);
   backdrop-filter: blur(18px);
@@ -172,11 +179,11 @@
     0 4px 16px -6px rgba(96, 66, 196, 0.16);
 }
 
-.cy-coordinator-welcome > .cy-btn svg {
+.cy-coordinator-actions > .cy-btn svg {
   color: var(--brand-mint);
 }
 
-.cy-coordinator-welcome > .cy-btn:hover {
+.cy-coordinator-actions > .cy-btn:hover {
   transform: translateY(-1px);
   border-color: var(--brand-mint-border);
   background: var(--bg-elevated);
@@ -428,6 +435,12 @@
   padding: 0 0 12px;
 }
 
+.cy-work-card[data-work-id]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  scroll-margin-block: 14px;
+}
+
 .cy-work-card > header {
   display: flex;
   flex-wrap: wrap;
@@ -568,6 +581,21 @@
   background: var(--bg-main);
 }
 
+.cy-chat-work-proposal > :is(.cy-work-delivery, .cy-work-delivery-badge) {
+  margin-bottom: 12px;
+}
+
+.cy-work-delivery > .cy-work-muted {
+  color: var(--fg-secondary);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.cy-work-mini-badge.cy-work-delivery-badge {
+  font-size: 12px;
+  line-height: 1.55;
+}
+
 .cy-work-project-picker {
   display: flex;
   align-items: end;
@@ -598,6 +626,25 @@
 .cy-work-days legend {
   padding: 0 4px;
 }
+
+.cy-work-offset {
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cy-work-offset .cy-work-field { width: 100%; }
+.cy-work-timing {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+}
+.cy-work-day-presets { flex-basis: 100%; }
+.cy-work-day-presets [aria-pressed="true"] { color: var(--accent); background: var(--bg-surface); }
+.cy-work-calendar-preview time { color: var(--fg-primary); font-variant-numeric: tabular-nums; }
 
 .cy-work-days label {
   position: relative;
@@ -1192,6 +1239,8 @@
 
 .cy-work-im-row {
   display: flex;
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
@@ -1201,9 +1250,16 @@
 
 .cy-work-im-form {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(230px, 100%), 1fr));
   gap: 8px;
 }
+
+.cy-work-im-form .is-wide { grid-column: 1 / -1; min-width: 0; }
+.cy-work-im-form input[type="url"]:not(:focus):not(:placeholder-shown) { -webkit-text-security: disc; }
+.cy-work-confirm .cy-work-actions { justify-content: flex-end; }
+.cy-work-confirm .cy-modal-title { overflow-wrap: anywhere; }
+.cy-work-im-row > div { min-width: 0; }
+.cy-work-im-section :is(.cy-work-im-list, .cy-work-im-form) { min-width: 0; }
 
 .cy-work-secret-box {
   margin-top: 8px;
@@ -1220,6 +1276,7 @@
 .cy-work-history-links {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -1243,6 +1300,13 @@
 
 .cy-work-notice {
   border-left: 3px solid var(--accent);
+  overflow-wrap: anywhere;
+}
+.cy-work-groups .cy-work-notice .cy-work-result {
+  display: block;
+  max-height: 15em;
+  overflow: auto;
+  -webkit-line-clamp: unset;
 }
 
 /* Unified full-page mode for the left-nav Scheduled Tasks / Responsibilities view */
@@ -1280,12 +1344,72 @@
   margin-right: 0;
 }
 
+.cy-work-resume-title {
+  max-width: min(45vw, 24ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cy-work-page-tabs [data-draft]::after {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: var(--accent, currentColor);
+}
+
 .cy-work-panel.is-page > .cy-work-inner {
+  container: work-page / inline-size;
   width: 100%;
   max-width: 1120px;
   margin-inline: auto;
   padding: 22px 28px 40px;
 }
+
+@container work-page (min-width: 580px) {
+  .cy-work-editor:is([data-editor="credential"], [data-editor="plan"]),
+  .cy-work-timing:not([data-trigger="manual"]) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+}
+
+@container work-page (min-width: 730px) {
+  .cy-work-editor .cy-work-timing[data-trigger="calendar"] {
+    grid-template-columns: 1.25fr 0.75fr 1fr;
+  }
+  .cy-work-day-presets { flex-basis: auto; margin-right: 8px; }
+  .cy-work-timing .cy-work-days { align-items: center; }
+  .cy-work-editor[data-editor="plan"] .cy-work-cred-picker { min-width: 0; }
+}
+
+.cy-work-filter,
+.cy-work-choices {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cy-work-filter { gap: 8px; }
+.cy-work-filter .cy-memory-search { flex: 1 1 220px; min-width: 0; }
+.cy-work-filter input { min-width: 0; }
+.cy-work-choices button {
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  color: var(--fg-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.cy-work-choices button:hover { color: var(--fg-primary); background: var(--bg-surface-hover); }
+.cy-work-choices button[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+.cy-work-choices [data-filter="waiting"] .cy-tabular { color: var(--tone-warn); }
+.cy-work-choices .cy-tabular { font-size: 11px; }
+.cy-work-group[data-group="waiting"] .cy-work-status { color: var(--tone-warn); }
+.cy-work-group[data-group="active"] .cy-work-status { color: var(--tone-active); }
 
 .cy-work-group-stack {
   display: grid;
@@ -1294,7 +1418,7 @@
 
 .cy-work-group-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr));
   gap: 12px;
   align-items: start;
 }
@@ -1476,7 +1600,7 @@
 @media (prefers-reduced-motion: reduce) {
   .cy-work-panel,
   .cy-work-details > summary::before,
-  .cy-coordinator-welcome > .cy-btn {
+  .cy-coordinator-actions > .cy-btn {
     animation: none;
     transition: none;
   }

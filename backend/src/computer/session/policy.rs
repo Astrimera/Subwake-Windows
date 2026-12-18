@@ -30,10 +30,7 @@ impl SavedPolicy {
         let mut file = tempfile::NamedTempFile::new_in(root).map_err(Fault::internal)?;
         file.write_all(&serde_json::to_vec(self)?)
             .map_err(Fault::internal)?;
-        file.as_file().sync_all().map_err(Fault::internal)?;
-        file.persist(root.join("policy.json"))
-            .map_err(Fault::internal)?;
-        Ok(())
+        crate::files::persist_state(file, &root.join("policy.json")).map_err(Fault::internal)
     }
 }
 

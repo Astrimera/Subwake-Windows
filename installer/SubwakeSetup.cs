@@ -29,6 +29,8 @@ internal sealed class InstallOptions
     public bool LaunchAtStartup;
     public bool LaunchAfterInstall;
     public bool Silent;
+    public string PreviousDataDir;
+    public bool DataExplicit, NameExplicit, LanguageExplicit, StartupExplicit, DesktopExplicit, StartMenuExplicit;
     public string ExternalPayloadPath;
     public string LogFilePath;
     public string PreviewSnapshotDir;
@@ -155,6 +157,121 @@ internal static class SubwakeSetupProgram
         return current;
     }
 
+    private static string RegisteredLocation()
+    {
+        try
+        {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey(UninstallRegKey))
+                return key == null ? null : key.GetValue("InstallLocation") as string;
+        }
+        catch (Exception) { return null; }
+    }
+
+    private static Dictionary<string, object> ReadSmallConfig(string file)
+    {
+        try
+        {
+            var info = new FileInfo(file);
+            if (!info.Exists || info.Length > 1024 * 1024) return null;
+            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(
+                File.ReadAllText(file, Encoding.UTF8));
+        }
+        catch (Exception) { return null; }
+    }
+
+    private static string ConfigValue(Dictionary<string, object> config, string key)
+    {
+        object value;
+        return config != null && config.TryGetValue(key, out value) ? value as string : null;
+    }
+
+    private static long ConfiguredAt(Dictionary<string, object> config)
+    {
+        object raw;
+        long value;
+        return config != null && config.TryGetValue("configured_at", out raw)
+            && long.TryParse(Convert.ToString(raw), out value) ? value : 0;
+    }
+
+    private static string SavedName(Dictionary<string, object> config)
+    {
+        string name, error;
+        return ValidateCoordinatorName(ConfigValue(config, "coordinator_name") ?? ConfigValue(config, "name"),
+            out name, out error) ? name : null;
+    }
+
+    internal static bool SameFolder(string first, string second)
+    {
+        if (string.IsNullOrWhiteSpace(first) || string.IsNullOrWhiteSpace(second)) return false;
+        try
+        {
+            return string.Equals(SubwakeUninstallFiles.Normalize(first), SubwakeUninstallFiles.Normalize(second),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception) { return false; }
+    }
+
+    internal static bool HasDatabase(string folder)
+    {
+        return !string.IsNullOrWhiteSpace(folder) && (File.Exists(Path.Combine(folder, "subwake.sqlite3"))
+            || File.Exists(Path.Combine(folder, "codey.sqlite3")));
+    }
+
+    // Only read metadata. Detection must never create a new database or launch a process.
+    internal static InstallOptions ReadInstallation(string location)
+    {
+        if (string.IsNullOrWhiteSpace(location) || !Path.IsPathRooted(location)) return null;
+        try
+        {
+            string root = SubwakeUninstallFiles.Normalize(location);
+            var config = ReadSmallConfig(Path.Combine(root, "install-config.json"));
+            if (ConfigValue(config, "app") != AppName) return null;
+            string data = ConfigValue(config, "data_dir");
+            if (string.IsNullOrWhiteSpace(data) || !Path.IsPathRooted(data)) return null;
+            data = SubwakeUninstallFiles.Normalize(data);
+            if (SameFolder(data, Path.GetPathRoot(data)) || SameFolder(root, Path.GetPathRoot(root))) return null;
+            var profile = ReadSmallConfig(Path.Combine(data, "coordinator-profile.json"));
+            string name = SavedName(config);
+            if (name == null || ConfiguredAt(profile) >= ConfiguredAt(config))
+                name = SavedName(profile) ?? name;
+            string language;
+            if (!SubwakeI18n.TryNormalizeLanguage(ConfigValue(config, "language"), out language)) language = null;
+            bool startup = false;
+            using (RegistryKey run = Registry.CurrentUser.OpenSubKey(RunRegKey))
+            {
+                string command = run == null ? null : run.GetValue(AppName) as string;
+                startup = !string.IsNullOrWhiteSpace(command);
+            }
+            return new InstallOptions
+            {
+                InstallDir = root,
+                DataDir = data,
+                CoordinatorName = name,
+                Language = language,
+                LaunchAtStartup = startup,
+                CreateDesktopShortcut = File.Exists(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Subwake.lnk")),
+                CreateStartMenuShortcut = File.Exists(Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Subwake", "Subwake.lnk"))
+            };
+        }
+        catch (Exception) { return null; }
+    }
+
+    internal static void ApplyInstallation(InstallOptions options, InstallOptions saved)
+    {
+        options.InstallDir = saved.InstallDir;
+        options.PreviousDataDir = saved.DataDir;
+        if (!options.DataExplicit) options.DataDir = saved.DataDir;
+        if (!options.NameExplicit && !string.IsNullOrWhiteSpace(saved.CoordinatorName))
+            options.CoordinatorName = saved.CoordinatorName;
+        if (!options.LanguageExplicit && !string.IsNullOrWhiteSpace(saved.Language))
+            options.Language = saved.Language;
+        if (!options.StartupExplicit) options.LaunchAtStartup = saved.LaunchAtStartup;
+        if (!options.DesktopExplicit) options.CreateDesktopShortcut = saved.CreateDesktopShortcut;
+        if (!options.StartMenuExplicit) options.CreateStartMenuShortcut = saved.CreateStartMenuShortcut;
+    }
+
     internal static int CountCodePoints(string text)
     {
         if (string.IsNullOrEmpty(text)) return 0;
@@ -221,7 +338,8 @@ internal static class SubwakeSetupProgram
             PreviewSnapshotDir = null
         };
         error = "";
-        if (args == null) return true;
+        bool installExplicit = false;
+        if (args == null) args = new string[0];
 
         // Pre-scan explicit --lang so parse errors also match the requested locale.
         for (int i = 0; i < args.Length; i++)
@@ -282,6 +400,7 @@ internal static class SubwakeSetupProgram
                     error = SubwakeI18n.F("ErrArgInvalidLangFmt", rawLang);
                     return false;
                 }
+                opts.LanguageExplicit = true;
                 opts.Language = normalized;
                 SubwakeI18n.SetLanguage(normalized);
             }
@@ -296,55 +415,67 @@ internal static class SubwakeSetupProgram
                     error = SubwakeI18n.F("ErrArgInvalidLangFmt", rawLang);
                     return false;
                 }
+                opts.LanguageExplicit = true;
                 opts.Language = normalized;
                 SubwakeI18n.SetLanguage(normalized);
             }
             else if (lower == "--no-shortcuts")
             {
+                opts.DesktopExplicit = true;
                 opts.CreateDesktopShortcut = false;
+                opts.StartMenuExplicit = true;
                 opts.CreateStartMenuShortcut = false;
             }
             else if (lower == "--no-desktop-shortcut")
             {
+                opts.DesktopExplicit = true;
                 opts.CreateDesktopShortcut = false;
             }
             else if (lower == "--no-startmenu-shortcut")
             {
+                opts.StartMenuExplicit = true;
                 opts.CreateStartMenuShortcut = false;
             }
             else if (lower == "--no-launch")
             {
                 opts.LaunchAfterInstall = false;
             }
-            else if (lower == "--autostart")
+            else if (lower == "--autostart" || lower == "--no-autostart")
             {
-                opts.LaunchAtStartup = true;
+                opts.StartupExplicit = true;
+                opts.LaunchAtStartup = lower == "--autostart";
             }
             else if (lower == "--coordinator-name" || lower == "--name")
             {
                 if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", "--coordinator-name"); return false; }
+                opts.NameExplicit = true;
                 opts.CoordinatorName = args[++i];
             }
             else if (lower.StartsWith("--coordinator-name="))
             {
+                opts.NameExplicit = true;
                 opts.CoordinatorName = a.Substring("--coordinator-name=".Length);
             }
             else if (lower == "--install-dir" || lower == "--dir")
             {
                 if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", "--install-dir"); return false; }
+                installExplicit = true;
                 opts.InstallDir = args[++i];
             }
             else if (lower.StartsWith("--install-dir="))
             {
+                installExplicit = true;
                 opts.InstallDir = a.Substring("--install-dir=".Length);
             }
             else if (lower == "--data-dir")
             {
                 if (i + 1 >= args.Length) { error = SubwakeI18n.F("ErrArgMissingValFmt", "--data-dir"); return false; }
+                opts.DataExplicit = true;
                 opts.DataDir = args[++i];
             }
             else if (lower.StartsWith("--data-dir="))
             {
+                opts.DataExplicit = true;
                 opts.DataDir = a.Substring("--data-dir=".Length);
             }
             else if (lower == "--payload")
@@ -379,6 +510,14 @@ internal static class SubwakeSetupProgram
                 error = SubwakeI18n.F("ErrArgUnknownFmt", a);
                 return false;
             }
+        }
+        // The signed updater owns its own metadata and rollback path.
+        if (opts.UpdateDesktopPid == 0 && string.IsNullOrEmpty(opts.PreviewSnapshotDir))
+        {
+            InstallOptions saved = installExplicit ? null : ReadInstallation(RegisteredLocation());
+            saved = saved ?? ReadInstallation(opts.InstallDir);
+            if (saved != null) ApplyInstallation(opts, saved);
+            else if (unusedLegacy) opts.PreviousDataDir = DefaultDataDir(out unusedLegacy);
         }
         return true;
     }
@@ -944,7 +1083,7 @@ internal sealed class SetupWizardWindow
         "M457.48 523.56C456.81 522.68 454.79 520.11 453.46 518.3C452.14 516.49 450.84 514.62 449.56 512.69C448.28 510.76 447.02 508.78 445.79 506.73C444.55 504.69 443.34 502.59 442.16 500.43C440.98 498.28 439.82 496.06 438.7 493.8C437.58 491.54 436.49 489.22 435.43 486.85C434.38 484.48 433.36 482.06 432.38 479.6C431.39 477.13 430.45 474.61 429.55 472.05C428.64 469.49 427.78 466.88 426.96 464.23C426.15 461.57 425.37 458.87 424.64 456.13C423.92 453.39 423.24 450.6 422.61 447.78C421.98 444.95 421.4 442.08 420.87 439.17C420.35 436.27 419.87 433.32 419.45 430.33C419.04 427.34 418.67 424.32 418.37 421.26C418.07 418.2 417.83 415.1 417.65 411.96C417.47 408.83 417.35 405.66 417.3 402.45C417.25 399.25 417.26 396.01 417.35 392.74C417.43 389.47 417.58 386.16 417.81 382.83C418.04 379.49 418.34 376.12 418.72 372.73C419.1 369.34 419.55 365.91 420.09 362.46C420.63 359.01 421.25 355.53 421.96 352.02C422.66 348.52 423.45 344.99 424.34 341.44C425.22 337.89 426.19 334.32 427.26 330.73C428.32 327.14 429.48 323.53 430.75 319.91C432.01 316.29 433.36 312.65 434.83 309C436.29 305.36 437.86 301.7 439.54 298.04C441.21 294.38 442.99 290.71 444.89 287.04C446.78 283.38 448.79 279.71 450.91 276.05C453.03 272.4 455.27 268.74 457.63 265.1C459.99 261.47 462.46 257.84 465.06 254.24C467.66 250.64 470.38 247.06 473.22 243.51C476.07 239.97 479.04 236.44 482.13 232.96C485.23 229.49 488.45 226.04 491.8 222.65C495.15 219.26 498.63 215.91 502.23 212.62C505.84 209.34 509.57 206.11 513.43 202.95C517.29 199.79 521.28 196.7 525.39 193.69C529.51 190.68 533.75 187.74 538.11 184.91C542.48 182.07 546.97 179.32 551.58 176.67C556.18 174.03 560.92 171.48 565.76 169.05C570.6 166.63 575.57 164.3 580.64 162.12C585.71 159.93 590.9 157.86 596.18 155.94C601.46 154.02 606.86 152.22 612.34 150.59C617.82 148.95 623.41 147.45 629.07 146.13C634.74 144.8 643.45 143.22 646.32 142.64A29.28 29.28 0 0 0 650.36 85.9C646.95 84.91 636.81 81.75 629.9 79.95C623 78.14 615.99 76.52 608.91 75.09C601.84 73.66 594.67 72.41 587.46 71.37C580.24 70.32 572.95 69.47 565.61 68.82C558.28 68.18 550.88 67.73 543.46 67.49C536.03 67.25 528.55 67.21 521.07 67.38C513.58 67.56 506.05 67.94 498.53 68.54C491 69.13 483.45 69.94 475.92 70.96C468.38 71.99 460.84 73.22 453.32 74.67C445.81 76.12 438.3 77.79 430.83 79.67C423.36 81.55 415.91 83.65 408.52 85.95C401.13 88.26 393.77 90.79 386.48 93.52C379.19 96.25 371.95 99.2 364.79 102.35C357.63 105.5 350.54 108.87 343.54 112.43C336.54 116 329.62 119.77 322.81 123.74C316 127.71 309.27 131.89 302.68 136.25C296.08 140.61 289.58 145.18 283.22 149.92C276.87 154.66 270.62 159.6 264.53 164.71C258.43 169.82 252.46 175.12 246.66 180.58C240.85 186.05 235.18 191.69 229.68 197.49C224.19 203.28 218.84 209.25 213.67 215.36C208.51 221.48 203.51 227.75 198.7 234.16C193.88 240.57 189.24 247.13 184.8 253.81C180.36 260.49 176.11 267.32 172.06 274.25C168.01 281.18 164.15 288.25 160.5 295.41C156.86 302.57 153.41 309.86 150.19 317.22C146.96 324.59 143.95 332.06 141.16 339.6C138.37 347.15 135.79 354.79 133.44 362.49C131.1 370.18 128.97 377.96 127.08 385.78C125.19 393.61 123.53 401.5 122.1 409.42C120.68 417.34 119.48 425.32 118.52 433.31C117.57 441.3 116.85 449.34 116.37 457.37C115.89 465.41 115.64 473.47 115.64 481.52C115.64 489.57 115.88 497.64 116.36 505.68C116.84 513.71 117.56 521.75 118.52 529.75C119.49 537.74 120.69 545.72 122.13 553.65C123.58 561.58 125.26 569.47 127.18 577.3C129.11 585.13 131.27 592.91 133.67 600.61C136.06 608.31 138.7 615.95 141.56 623.49C144.43 631.04 147.53 638.51 150.86 645.87C154.19 653.22 157.75 660.5 161.53 667.64C165.31 674.79 169.33 681.84 173.55 688.74C177.78 695.64 182.23 702.44 186.89 709.07C191.54 715.7 199.05 725.29 201.49 728.53A163.97 163.97 0 1 0 457.48 523.56Z M566.52 500.44C567.19 501.32 569.21 503.89 570.54 505.7C571.86 507.51 573.16 509.38 574.44 511.31C575.72 513.24 576.98 515.22 578.21 517.27C579.45 519.31 580.66 521.41 581.84 523.57C583.02 525.72 584.18 527.94 585.3 530.2C586.42 532.46 587.51 534.78 588.57 537.15C589.62 539.52 590.64 541.94 591.62 544.4C592.61 546.87 593.55 549.39 594.45 551.95C595.36 554.51 596.22 557.12 597.04 559.77C597.85 562.43 598.63 565.13 599.36 567.87C600.08 570.61 600.76 573.4 601.39 576.22C602.02 579.05 602.6 581.92 603.13 584.83C603.65 587.73 604.13 590.68 604.55 593.67C604.96 596.66 605.33 599.68 605.63 602.74C605.93 605.8 606.17 608.9 606.35 612.04C606.53 615.17 606.65 618.34 606.7 621.55C606.75 624.75 606.74 627.99 606.65 631.26C606.57 634.53 606.42 637.84 606.19 641.17C605.96 644.51 605.66 647.88 605.28 651.27C604.9 654.66 604.45 658.09 603.91 661.54C603.37 664.99 602.75 668.47 602.04 671.98C601.34 675.48 600.55 679.01 599.66 682.56C598.78 686.11 597.81 689.68 596.74 693.27C595.68 696.86 594.52 700.47 593.25 704.09C591.99 707.71 590.64 711.35 589.17 715C587.71 718.64 586.14 722.3 584.46 725.96C582.79 729.62 581.01 733.29 579.11 736.96C577.22 740.62 575.21 744.29 573.09 747.95C570.97 751.6 568.73 755.26 566.37 758.9C564.01 762.53 561.54 766.16 558.94 769.76C556.34 773.36 553.62 776.94 550.78 780.49C547.93 784.03 544.96 787.56 541.87 791.04C538.77 794.51 535.55 797.96 532.2 801.35C528.85 804.74 525.37 808.09 521.77 811.38C518.16 814.66 514.43 817.89 510.57 821.05C506.71 824.21 502.72 827.3 498.61 830.31C494.49 833.32 490.25 836.26 485.89 839.09C481.52 841.93 477.03 844.68 472.42 847.33C467.82 849.97 463.08 852.52 458.24 854.95C453.4 857.37 448.43 859.7 443.36 861.88C438.29 864.07 433.1 866.14 427.82 868.06C422.54 869.98 417.14 871.78 411.66 873.41C406.18 875.05 400.59 876.55 394.93 877.87C389.26 879.2 380.55 880.78 377.68 881.36A29.28 29.28 0 0 0 373.64 938.1C377.05 939.09 387.19 942.25 394.1 944.05C401 945.86 408.01 947.48 415.09 948.91C422.16 950.34 429.33 951.59 436.54 952.63C443.76 953.68 451.05 954.53 458.39 955.18C465.72 955.82 473.12 956.27 480.54 956.51C487.97 956.75 495.45 956.79 502.93 956.62C510.42 956.44 517.95 956.06 525.47 955.46C533 954.87 540.55 954.06 548.08 953.04C555.62 952.01 563.16 950.78 570.68 949.33C578.19 947.88 585.7 946.21 593.17 944.33C600.64 942.45 608.09 940.35 615.48 938.05C622.87 935.74 630.23 933.21 637.52 930.48C644.81 927.75 652.05 924.8 659.21 921.65C666.37 918.5 673.46 915.13 680.46 911.57C687.46 908 694.38 904.23 701.19 900.26C708 896.29 714.73 892.11 721.32 887.75C727.92 883.39 734.42 878.82 740.78 874.08C747.13 869.34 753.38 864.4 759.47 859.29C765.57 854.18 771.54 848.88 777.34 843.42C783.15 837.95 788.82 832.31 794.32 826.51C799.81 820.72 805.16 814.75 810.33 808.64C815.49 802.52 820.49 796.25 825.3 789.84C830.12 783.43 834.76 776.87 839.2 770.19C843.64 763.51 847.89 756.68 851.94 749.75C855.99 742.82 859.85 735.75 863.5 728.59C867.14 721.43 870.59 714.14 873.81 706.78C877.04 699.41 880.05 691.94 882.84 684.4C885.63 676.85 888.21 669.21 890.56 661.51C892.9 653.82 895.03 646.04 896.92 638.22C898.81 630.39 900.47 622.5 901.9 614.58C903.32 606.66 904.52 598.68 905.48 590.69C906.43 582.7 907.15 574.66 907.63 566.63C908.11 558.59 908.36 550.53 908.36 542.48C908.36 534.43 908.12 526.36 907.64 518.32C907.16 510.29 906.44 502.25 905.48 494.25C904.51 486.26 903.31 478.28 901.87 470.35C900.42 462.42 898.74 454.53 896.82 446.7C894.89 438.87 892.73 431.09 890.33 423.39C887.94 415.69 885.3 408.05 882.44 400.51C879.57 392.96 876.47 385.49 873.14 378.13C869.81 370.78 866.25 363.5 862.47 356.36C858.69 349.21 854.67 342.16 850.45 335.26C846.22 328.36 841.77 321.56 837.11 314.93C832.46 308.3 824.95 298.71 822.51 295.47A163.97 163.97 0 1 0 566.52 500.44Z";
 
     private readonly InstallOptions _options;
-    private readonly bool _detectedLegacyData;
+    private Button _btnRestoreData;
     private bool _installing;
     private bool _advancedOpen;
     private bool _langMenuOpen;
@@ -1011,13 +1150,6 @@ internal sealed class SetupWizardWindow
         SubwakeI18n.SetLanguage(_options.Language);
         _options.Language = SubwakeI18n.CurrentCode;
 
-        bool legacy;
-        string defaultData = SubwakeSetupProgram.DefaultDataDir(out legacy);
-        _detectedLegacyData = legacy && string.Equals(
-            System.IO.Path.GetFullPath(_options.DataDir),
-            System.IO.Path.GetFullPath(defaultData),
-            StringComparison.OrdinalIgnoreCase);
-
         Window = (Window)XamlReader.Parse(BuildWindowXaml());
         BindControls();
         WireEvents();
@@ -1060,6 +1192,7 @@ internal sealed class SetupWizardWindow
         _lblDataDir = (TextBlock)Window.FindName("LblDataDir");
         _txtDataDir = (TextBlock)Window.FindName("TxtDataDir");
         _btnBrowseData = (Button)Window.FindName("BtnBrowseData");
+        _btnRestoreData = (Button)Window.FindName("BtnRestoreData");
         _badgeLegacyData = (Border)Window.FindName("BadgeLegacyData");
         _txtBadgeLegacyData = (TextBlock)Window.FindName("TxtBadgeLegacyData");
         _chkDesktop = (CheckBox)Window.FindName("ChkDesktop");
@@ -1125,6 +1258,12 @@ internal sealed class SetupWizardWindow
 
         if (_btnBrowseInstall != null) _btnBrowseInstall.Click += delegate { PickInstallDirectory(); };
         if (_btnBrowseData != null) _btnBrowseData.Click += delegate { PickDataDirectory(); };
+        _btnRestoreData.Click += delegate {
+            _options.DataExplicit = false;
+            _options.DataDir = _options.PreviousDataDir;
+            UpdateDataLocation();
+            UpdateValidationState();
+        };
 
         _btnToggleAdvanced.Click += delegate { SetAdvancedOpen(!_advancedOpen); };
         _btnInstall.Click += OnInstallClick;
@@ -1247,6 +1386,7 @@ internal sealed class SetupWizardWindow
     {
         SubwakeI18n.SetLanguage(code);
         _options.Language = SubwakeI18n.CurrentCode;
+        _options.LanguageExplicit = true;
         SetLanguageMenuOpen(false);
         ApplyLocalization();
     }
@@ -1274,6 +1414,7 @@ internal sealed class SetupWizardWindow
         _txtBadgeLegacyData.Text = SubwakeI18n.T("BadgeKeepData");
         _btnBrowseInstall.Content = SubwakeI18n.T("BtnChange");
         _btnBrowseData.Content = SubwakeI18n.T("BtnChange");
+        _btnRestoreData.Content = SubwakeI18n.T("RestoreDataPath");
         _chkDesktop.Content = SubwakeI18n.T("ChkDesktop");
         _chkStartMenu.Content = SubwakeI18n.T("ChkStartMenu");
         _chkStartup.Content = SubwakeI18n.T("ChkStartup");
@@ -1332,9 +1473,7 @@ internal sealed class SetupWizardWindow
         _txtCoordName.Text = _options.CoordinatorName ?? "";
         _txtInstallDir.Text = _options.InstallDir;
         _txtInstallDir.ToolTip = _options.InstallDir;
-        _txtDataDir.Text = _options.DataDir;
-        _txtDataDir.ToolTip = _options.DataDir;
-        _badgeLegacyData.Visibility = _detectedLegacyData ? Visibility.Visible : Visibility.Collapsed;
+        UpdateDataLocation();
         _chkDesktop.IsChecked = _options.CreateDesktopShortcut;
         _chkStartMenu.IsChecked = _options.CreateStartMenuShortcut;
         _chkStartup.IsChecked = _options.LaunchAtStartup;
@@ -1355,17 +1494,61 @@ internal sealed class SetupWizardWindow
             dlg.SelectedPath = _options.InstallDir;
             if (dlg.ShowDialog() == WinForms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
             {
-                string picked = dlg.SelectedPath;
-                if (!picked.EndsWith("Subwake", StringComparison.OrdinalIgnoreCase))
-                {
-                    picked = System.IO.Path.Combine(picked, "Subwake");
-                }
-                _options.InstallDir = picked;
-                _txtInstallDir.Text = picked;
-                _txtInstallDir.ToolTip = picked;
-                UpdateValidationState();
+                ApplyPickedInstallation(dlg.SelectedPath);
             }
         }
+    }
+
+    private bool DataLocationChanged()
+    {
+        return !string.IsNullOrWhiteSpace(_options.PreviousDataDir)
+            && !SubwakeSetupProgram.SameFolder(_options.PreviousDataDir, _options.DataDir);
+    }
+
+    private void UpdateDataLocation()
+    {
+        _txtDataDir.Text = _options.DataDir;
+        _txtDataDir.ToolTip = _options.DataDir;
+        _btnRestoreData.ToolTip = _options.PreviousDataDir;
+        _btnRestoreData.Visibility = DataLocationChanged() ? Visibility.Visible : Visibility.Collapsed;
+        _badgeLegacyData.Visibility = SubwakeSetupProgram.HasDatabase(_options.DataDir)
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ApplyPickedInstallation(string picked)
+    {
+        InstallOptions saved = SubwakeSetupProgram.ReadInstallation(picked);
+        if (saved == null && !string.Equals(Path.GetFileName(picked), "Subwake", StringComparison.OrdinalIgnoreCase))
+        {
+            picked = Path.Combine(picked, "Subwake");
+            saved = SubwakeSetupProgram.ReadInstallation(picked);
+        }
+        if (saved != null)
+        {
+            // Respect edits the user already made in this wizard.
+            if (_txtCoordName.Text != _options.CoordinatorName)
+            {
+                _options.NameExplicit = true;
+                _options.CoordinatorName = _txtCoordName.Text;
+            }
+            if (_chkDesktop.IsChecked != _options.CreateDesktopShortcut) _options.DesktopExplicit = true;
+            if (_chkStartMenu.IsChecked != _options.CreateStartMenuShortcut) _options.StartMenuExplicit = true;
+            if (_chkStartup.IsChecked != _options.LaunchAtStartup) _options.StartupExplicit = true;
+            _options.CreateDesktopShortcut = _chkDesktop.IsChecked == true;
+            _options.CreateStartMenuShortcut = _chkStartMenu.IsChecked == true;
+            _options.LaunchAtStartup = _chkStartup.IsChecked == true;
+            SubwakeSetupProgram.ApplyInstallation(_options, saved);
+            SubwakeI18n.SetLanguage(_options.Language);
+            PopulateInitialValues();
+            ApplyLocalization();
+        }
+        else
+        {
+            _options.InstallDir = picked;
+            _txtInstallDir.Text = picked;
+            _txtInstallDir.ToolTip = picked;
+        }
+        UpdateValidationState();
     }
 
     private void PickDataDirectory()
@@ -1377,9 +1560,8 @@ internal sealed class SetupWizardWindow
             if (dlg.ShowDialog() == WinForms.DialogResult.OK && !string.IsNullOrWhiteSpace(dlg.SelectedPath))
             {
                 _options.DataDir = dlg.SelectedPath;
-                _txtDataDir.Text = dlg.SelectedPath;
-                _txtDataDir.ToolTip = dlg.SelectedPath;
-                _badgeLegacyData.Visibility = Visibility.Collapsed;
+                _options.DataExplicit = true;
+                UpdateDataLocation();
                 UpdateValidationState();
             }
         }
@@ -1463,6 +1645,21 @@ internal sealed class SetupWizardWindow
             return;
         }
 
+        bool switched = DataLocationChanged();
+        bool missing = !switched && !string.IsNullOrWhiteSpace(_options.PreviousDataDir)
+            && !SubwakeSetupProgram.HasDatabase(_options.DataDir);
+        if (switched || missing)
+        {
+            string question = switched
+                ? SubwakeI18n.F("ConfirmDataSwitchFmt", _options.PreviousDataDir, _options.DataDir)
+                : SubwakeI18n.F("ConfirmMissingDataFmt", _options.DataDir);
+            if (MessageBox.Show(Window, question, SubwakeI18n.T("WindowTitle"), MessageBoxButton.YesNo,
+                MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
+            {
+                SetAdvancedOpen(true);
+                return;
+            }
+        }
         _options.CoordinatorName = cleaned;
         _options.Language = SubwakeI18n.CurrentCode;
         _options.CreateDesktopShortcut = _chkDesktop.IsChecked == true;
@@ -1938,7 +2135,10 @@ internal sealed class SetupWizardWindow
                     </StackPanel>
                     <TextBlock x:Name=""TxtDataDir"" FontFamily=""Consolas, Microsoft YaHei UI"" FontSize=""11.2"" Foreground=""#334155"" Margin=""0,2,0,0"" TextTrimming=""CharacterEllipsis""/>
                   </StackPanel>
-                  <Button x:Name=""BtnBrowseData"" Grid.Column=""1"" Style=""{StaticResource InlineBtn}"" VerticalAlignment=""Center""/>
+                  <StackPanel Grid.Column=""1"" Orientation=""Horizontal"" VerticalAlignment=""Center"">
+                    <Button x:Name=""BtnRestoreData"" Style=""{StaticResource InlineBtn}"" Margin=""0,0,6,0"" Visibility=""Collapsed""/>
+                    <Button x:Name=""BtnBrowseData"" Style=""{StaticResource InlineBtn}""/>
+                  </StackPanel>
                 </Grid>
 
                 <Border Height=""1"" Background=""#EAEFF5"" Margin=""0,10""/>

@@ -238,7 +238,7 @@ async fn stored_policy_revokes_waiting_terminals_without_a_new_poll() -> anyhow:
     assert!(next.is_cancelled() && !sibling.is_cancelled());
     let mut policy = store.execpolicy().await?;
     policy.auto_allow_readonly = false;
-    store.save_execpolicy(policy).await?;
+    store.save_execpolicy(policy, None).await?;
     assert!(new.is_cancelled() && sibling.is_cancelled());
     Ok(())
 }

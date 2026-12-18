@@ -603,7 +603,25 @@ button:disabled {
 }
 .cy-toast[data-tone="done"] {
   border-color: var(--brand-mint-border);
+  pointer-events: none;
 }
+.cy-toast[data-tone="done"] button {
+  pointer-events: auto;
+}
+
+/* Keep notifications above the message editor, including with a docked browser. */
+.cy-thread-stage .cy-chat-scroll-wrap { anchor-name: --thread-messages; }
+.cy-quick-stage .cy-chat-scroll-wrap { anchor-name: --quick-messages; }
+.cy-toast-stack.in-thread { position-anchor: --thread-messages; }
+.cy-toast-stack.in-quick { position-anchor: --quick-messages; }
+.cy-toast-stack:is(.in-thread, .in-quick) {
+  top: calc(anchor(top, 40px) + 60px);
+  right: calc(anchor(right, 8px) + 12px);
+  bottom: auto;
+  max-width: max(180px, anchor-size(width, 100vw) - 24px);
+}
+.cy-toast-stack:is(.in-thread, .in-quick) .cy-toast { pointer-events: none; }
+.cy-toast-stack:is(.in-thread, .in-quick) button { pointer-events: auto; }
 
 .cy-mono {
   font-family: var(--font-mono);
@@ -749,6 +767,7 @@ button:disabled {
 }
 
 .cy-resize-handle:hover::after,
+.cy-resize-handle:focus-visible::after,
 .cy-resize-handle.is-dragging::after {
   background: var(--brand-mint);
 }

@@ -15,6 +15,8 @@ pub struct GlobalPermissions {
     pub permissions: Permissions,
     #[serde(default)]
     pub full_access: bool,
+    #[serde(default)]
+    pub supervisor_model_id: Option<String>,
     pub revision: i64,
 }
 
@@ -25,6 +27,8 @@ pub struct PermissionPatch {
     pub shell: Option<Decision>,
     pub mcp: Option<Decision>,
     pub full_access: Option<bool>,
+    /// Omit to keep the selection, send "" to disable automatic supervision.
+    pub supervisor_model_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -86,7 +90,8 @@ impl Store {
                 "permission changes now require user approval",
             ));
         }
-        if patch.write.is_none()
+        if patch.supervisor_model_id.is_none()
+            && patch.write.is_none()
             && patch.shell.is_none()
             && patch.mcp.is_none()
             && patch
@@ -96,8 +101,24 @@ impl Store {
             return Ok(current);
         }
         let old_full = current.full_access;
+        let old_reviewer = current.supervisor_model_id.clone();
         let old = current.permissions.clone();
+        if let Some(id) = &patch.supervisor_model_id {
+            if id.is_empty() {
+                current.supervisor_model_id = None;
+            } else {
+                if patch.full_access == Some(true) {
+                    return Err(crate::error::Fault::invalid("choose supervised or full access"));
+                }
+                crate::provider::registry::select_model(&mut tx, Some(id), None).await?;
+                current.supervisor_model_id = Some(id.clone());
+                current.full_access = false;
+            }
+        }
         current.full_access = patch.full_access.unwrap_or(current.full_access);
+        if current.full_access {
+            current.supervisor_model_id = None;
+        }
         current.permissions = Permissions {
             write: patch.write.unwrap_or(current.permissions.write),
             shell: patch.shell.unwrap_or(current.permissions.shell),
@@ -114,10 +135,20 @@ impl Store {
             serde_json::to_value(&current)?,
         )
         .await?;
+        let tighter = |before: Decision, after| before != after && before.restrict(after) == after;
+        if !current.full_access {
+            let before = if old_full { Permissions::FULL } else { old.clone() };
+            super::commitments::guard::tighten(
+                &mut tx,
+                tighter(before.write, current.permissions.write),
+                tighter(before.shell, current.permissions.shell),
+                tighter(before.mcp, current.permissions.mcp),
+            )
+            .await?;
+        }
         reconcile_pending(&mut tx, &patch).await?;
         self.commit(tx).await?;
-        let tighter = |before: Decision, after| before != after && before.restrict(after) == after;
-        if (old_full && !current.full_access) || (!current.full_access
+        if old_reviewer != current.supervisor_model_id || (old_full && !current.full_access) || (!current.full_access
             && (tighter(old.shell, current.permissions.shell) || tighter(old.write, current.permissions.write))) {
             self.terminal_grants.revoke(None);
         }
@@ -136,6 +167,7 @@ pub(super) async fn initialize(db: &mut SqliteConnection) -> Result<()> {
         let initial = GlobalPermissions {
             permissions: top.settings.permissions,
             full_access: false,
+            supervisor_model_id: None,
             revision: 0,
         };
         sqlx::query("INSERT INTO preferences(key,value) VALUES('global_permissions',?)")
@@ -146,7 +178,7 @@ pub(super) async fn initialize(db: &mut SqliteConnection) -> Result<()> {
     Ok(())
 }
 
-async fn read_global(db: &mut SqliteConnection) -> Result<GlobalPermissions> {
+pub(super) async fn read_global(db: &mut SqliteConnection) -> Result<GlobalPermissions> {
     let raw: String =
         sqlx::query_scalar("SELECT value FROM preferences WHERE key='global_permissions'")
             .fetch_one(db)
@@ -158,7 +190,7 @@ pub(crate) async fn full_access(db: &mut SqliteConnection) -> Result<bool> {
     Ok(read_global(db).await?.full_access)
 }
 
-async fn scoped_settings(db: &mut SqliteConnection, chat_id: &str, task_id: Option<&str>) -> Result<(Vec<ChatSettings>, bool, bool)> {
+pub(super) async fn scoped_settings(db: &mut SqliteConnection, chat_id: &str, task_id: Option<&str>) -> Result<(Vec<ChatSettings>, bool, bool)> {
     let rows: Vec<(String, bool, bool)> = sqlx::query_as(
         "WITH RECURSIVE sources(id,source_chat_id,parent_task_id,spec) AS (
                 SELECT id,source_chat_id,parent_task_id,spec FROM tasks WHERE id=?

@@ -25,6 +25,30 @@ impl RoleScope {
         self.full_access || tier.allows(tool)
     }
 
+    /// Resolve Codex aliases and the role's tier before either listing or
+    /// authorizing a tool. Delegation has a stricter root-thread requirement.
+    pub(crate) fn codex_role_tool<'a>(
+        &self,
+        chat: &crate::types::Chat,
+        name: &'a str,
+    ) -> Option<&'a str> {
+        use crate::agents::Tier;
+        let tier = Tier::of(chat);
+        let role_tool = match name {
+            "request_user_input" => "ask_user",
+            "wait_agent" => "wait_for_task",
+            "send_input" | "resume_agent" | "close_agent" => "follow_up_task",
+            _ => name,
+        };
+        let allowed = match name {
+            "spawn_agent" | "wait_agent" | "send_input" | "resume_agent" | "close_agent" => {
+                chat.kind == "project" || (tier == Tier::Quick && chat.parent_id.is_none())
+            }
+            _ => self.allows_tier(tier, role_tool),
+        };
+        allowed.then_some(role_tool)
+    }
+
     pub(crate) async fn from_settings(
         db: &mut SqliteConnection,
         settings: &[ChatSettings],
@@ -56,7 +80,7 @@ impl RoleScope {
         if self.read_only && !(self.review_shell && effective_name == "run_command") && !matches!(name,
             "list_models" | "set_model" | "search_projects" | "search_chats" | "read_chat"
             | "read_project_instructions" | "list_files" | "read_file" | "grep_files"
-            | "find_files" | "view_image" | "web_fetch" | "update_plan" | "read_attachment"
+            | "find_files" | "view_image" | "web_fetch" | "update_plan" | "read_attachment" | "read_history"
             | "read_task_artifact" | "read_skill" | "list_tasks" | "task_status"
             | "wait_for_task" | "ask_user" | "report_to_parent" | "delegate_task" | "spawn_agent"
             | "follow_up_task" | "review_task"
@@ -160,6 +184,7 @@ pub(super) fn normalize(values: Vec<String>, deny: bool, report: &mut Vec<String
                 "grep_files",
                 "find_files",
                 "read_attachment",
+                "read_history",
                 "read_skill",
                 "read_project_instructions",
             ],

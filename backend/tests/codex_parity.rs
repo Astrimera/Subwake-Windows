@@ -171,6 +171,8 @@ async fn execpolicy_api_and_remember_prefix_approval_work() -> Result<()> {
         .await?;
 
     let initial = backend.get("/execpolicy").await?;
+    let before = backend.get("/execpolicy?with_revision=true").await?;
+    assert_eq!(before["settings"], initial);
     assert_eq!(initial["auto_allow_readonly"], true);
     assert_eq!(initial["rules"], json!([]));
 
@@ -204,6 +206,7 @@ async fn execpolicy_api_and_remember_prefix_approval_work() -> Result<()> {
     assert_eq!(waiting["state"], "waiting_approval");
 
     let approvals = backend.get("/approvals?pending_only=true").await?;
+    assert_eq!(approvals["approvals"][0]["detail"]["remember_prefix"], json!(["echo"]));
     let approval_id = approvals["approvals"][0]["id"].as_str().unwrap().to_owned();
     backend
         .post(
@@ -225,5 +228,21 @@ async fn execpolicy_api_and_remember_prefix_approval_work() -> Result<()> {
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0]["decision"], "allow");
     assert_eq!(rules[0]["prefix"][0], "echo");
+    let guarded = format!(
+        "/execpolicy?with_revision=true&expected_revision={}",
+        before["revision"].as_str().unwrap()
+    );
+    assert!(backend.put(&guarded, initial.clone()).await.is_err());
+    assert_eq!(backend.get("/execpolicy").await?, updated);
+    let fresh = backend.get("/execpolicy?with_revision=true").await?;
+    let save = format!("/execpolicy?expected_revision={}", fresh["revision"].as_str().unwrap());
+    assert_eq!(backend.put(&save, initial.clone()).await?, initial);
+    let hooks = backend.get("/hooks?with_revision=true").await?;
+    let hook_path = format!("/hooks?with_revision=true&expected_revision={}", hooks["revision"].as_str().unwrap());
+    let new_rules = json!({"rules":[{"event":"Stop","command":"echo demo","enabled":false}]});
+    let saved = backend.put(&hook_path, new_rules).await?;
+    assert_ne!(saved["revision"], hooks["revision"]);
+    assert!(backend.put(&hook_path, hooks["settings"].clone()).await.is_err());
+    assert_eq!(backend.get("/hooks").await?, saved["settings"]);
     backend.stop().await
 }

@@ -34,6 +34,15 @@ impl Service {
     async fn poll_responsibilities(&self) -> Result<()> {
         let ts = now();
 
+        // Expiry is independent of model availability. A missed read never
+        // authorizes an operation beyond its deadline.
+        if let Err(err) = self.store.expire_work(ts).await {
+            tracing::warn!(%err, "could not close overdue commitments");
+        }
+        if let Err(err) = self.store.poll_work_rechecks(ts).await {
+            tracing::warn!(%err, "could not check scheduled work evidence");
+        }
+
         // 1. Drain any lane-coalesced events whose active run has now finished.
         if let Err(err) = self.store.drain_coalesced_responsibilities(ts).await {
             tracing::warn!(%err, "could not drain coalesced responsibility events");

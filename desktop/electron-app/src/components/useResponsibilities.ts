@@ -4,16 +4,21 @@ import { workApi, type Responsibility, type ResponsibilityView } from "../lib/re
 
 export function useResponsibilities(enabled: boolean) {
   const [items, setItems] = useState<ResponsibilityView[]>([]);
+  const [listedAt, setListedAt] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const latest = useRef(0);
 
   const refresh = useCallback(async () => {
     const ticket = ++latest.current;
+    // A request already in flight when the schedule was created can omit it.
+    // Only a successful list started after its receipt can establish removal.
+    const startedAt = Date.now();
     try {
       const { items } = await workApi.list();
       if (ticket === latest.current) {
         setItems(items);
+        setListedAt(startedAt);
         setError("");
       }
     } catch (failure) {
@@ -49,5 +54,5 @@ export function useResponsibilities(enabled: boolean) {
     void refresh();
   }
 
-  return { items, loading, error, refresh, created };
+  return { items, listedAt, loading, error, refresh, created };
 }

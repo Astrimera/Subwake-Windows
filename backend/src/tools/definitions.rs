@@ -40,6 +40,21 @@ pub fn project_registration() -> [Definition; 2] {
     ]
 }
 
+pub fn manage_preference() -> Definition {
+    def(
+        "manage_preference",
+        "Set, correct or forget a durable preference only when requested in the current direct user message. Use the same short stable key to update. For a project-only preference provide project_id. Omit text and expires_at when forgetting. Never memorize one-turn instructions, credentials, permissions or task reports. Confirm only after a successful receipt.",
+        json!({
+            "action":{"enum":["set","forget"]},
+            "key":{"type":"string","description":"Reusable lowercase slug e.g. language or reply-style. Recall with long_term_memory if unsure."},
+            "text":{"type":"string","description":"Concise default preference, required for set."},
+            "project_id":{"type":"string","description":"Optional exact project ID. Omit for a global default."},
+            "expires_at":{"type":"integer","description":"Optional explicit expiry in Unix milliseconds."}
+        }),
+        &["action","key"],
+    )
+}
+
 pub fn long_term_memory() -> Definition {
     def(
         "long_term_memory",
@@ -109,6 +124,15 @@ pub(crate) fn project_follow_up() -> Definition {
     )
 }
 
+pub(crate) fn read_attachment() -> Definition {
+    def(
+        "read_attachment",
+        "Read a UTF-8 attachment by file ID in this chat. Pass next_offset as offset to continue. Binary files return metadata.",
+        json!({"file_id":{"type":"string"},"offset":{"type":"integer"},"max_bytes":{"type":"integer"}}),
+        &["file_id"],
+    )
+}
+
 pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
     let string = json!({"type":"string"});
     let optional_string = json!({"type":["string","null"]});
@@ -132,7 +156,17 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             }
         ]
     });
+    let commitment = json!({
+        "type":"object",
+        "additionalProperties":false,
+        "properties":{
+            "cid":string,"bound_rev":{"type":"integer"},
+            "change_seq":{"type":"integer"},"dispatch_id":string
+        },
+        "required":["cid","bound_rev","change_seq","dispatch_id"]
+    });
     let task = json!({"title":string,"brief":{"type":"string","description":"Concise, plain-language goal for the subagent (typically 1-4 sentences, like a human briefing a capable engineer). Include only essential context or user-stated requirements—avoid walls of negative bans, boilerplate disclaimers, or micromanaging implementation details so the subagent can design and execute freely."},"target_chat_id":optional_string,"project_id":optional_string,
+        "commitment":commitment,
         "model_id":optional_string,"effort":optional_string,"role_id":optional_string,
         "model_intensity":{"type":["string","null"],"enum":["ultra_low","low","value","balanced","strong","flagship","max",null]},
         "task_precision":{"type":["string","null"],"enum":["rapid","quick","standard","thorough","meticulous","proactive","obsessive",null]},
@@ -181,8 +215,9 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             json!({
                 "chat_id": optional_string,
                 "project_id": optional_string,
+                "commitment": commitment,
                 "text": {"type": ["string", "null"], "description": "Optional brief note (1-3 plain sentences). Omit on direct user turns to forward the user's exact request verbatim; required when following up autonomously after a worker report."},
-                "forward_user_message": {"type": "boolean", "description": "Default true: automatically forwards the user's verbatim message from this turn to the project chat (and on new_chat=true uses the verbatim message without coordinator rewrites). Set false only when splitting a multi-project request so this chat receives only `text`."},
+                "forward_user_message": {"type": "boolean", "description": "Omit to forward the latest direct user request once per destination. After a worker report, pass only text with the new follow-up. True explicitly resends the original request, even if already delivered. False sends only text for a targeted part of a multi-project request."},
                 "title": optional_string,
                 "new_chat": {"type": "boolean", "description": "Default false (reuse existing project chat). Set true when the user asks for a fresh conversation or an unrelated parallel workstream—opens a clean chat with zero old-chat carryover."},
                 "model_id": optional_string,
@@ -237,7 +272,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
         def(
             "follow_up_task",
             "Send a concise, natural follow-up to the active run or start another run in the same task and target chat. For code_review tasks capped at max_rounds, request a one-time user approval with allow_extra_review_round=true.",
-            json!({"task_id":string,"text":{"type":"string","description":"Concise, natural follow-up message describing what to adjust or continue—avoid repeating boilerplate rules or micromanaging how to implement it."},"model_id":optional_string,"effort":optional_string,"allow_extra_review_round":{"type":"boolean"}}),
+            json!({"task_id":string,"commitment":commitment,"text":{"type":"string","description":"Concise, natural follow-up message describing what to adjust or continue—avoid repeating boilerplate rules or micromanaging how to implement it."},"model_id":optional_string,"effort":optional_string,"allow_extra_review_round":{"type":"boolean"}}),
             &["task_id", "text"],
         ),
         def(
@@ -267,12 +302,7 @@ pub fn builtins(workspace: bool, skills: bool, mcp: bool) -> Vec<Definition> {
             json!({"task_id":string,"file_id":string,"offset":number,"max_bytes":number}),
             &["task_id", "file_id"],
         ),
-        def(
-            "read_attachment",
-            "Read a text attachment or fetch its metadata by file ID in this chat.",
-            json!({"file_id":string,"offset":number,"max_bytes":number}),
-            &["file_id"],
-        ),
+        read_attachment(),
         def(
             "update_plan",
             "Create or update the structured checklist plan for the current session so the user can track multi-step progress (at most one step in_progress at a time).",
@@ -399,10 +429,44 @@ pub(super) fn enable_workspace_selection(definitions: &mut [Definition]) {
     }
 }
 
+pub fn manage_commitment() -> Definition {
+    def(
+        "manage_commitment",
+        "List/get or manage explicit commitments. Create defaults to a local reminder. Work create/revise needs title, criteria, required (all distinct dispatch IDs). Revise replaces all evidence. For changes use current id, expected_rev and expected_change_seq. Stop ends tracking only. stop_execution also requests cancellation. Mute silences popups.",
+        json!({
+            "action":{"enum":["time","list","get","create","reschedule","snooze","stop","mute","unmute","revise","verify","stop_execution"]},
+            "id":{"type":"string"},
+            "expected_rev":{"type":"integer"},
+            "expected_change_seq":{"type":"integer"},
+            "kind":{"enum":["reminder","work","recurring"],"description":"Recurring is list-only."},
+            "title":{"type":"string"},
+            "part_key":{"type":"integer","minimum":1,"description":"Stable position in one input."},
+            "local_at":{"type":"string","description":"Reminder time, local YYYY-MM-DDTHH:MM or instead delay_minutes or run_at_ms within 30 days."},
+            "delay_minutes":{"type":"integer","minimum":1,"maximum":10080},
+            "run_at_ms":{"type":"integer"},
+            "offset_minutes":{"type":"integer","minimum":-840,"maximum":840},
+            "scope_id":{"type":"string"},
+            "parent_id":{"type":"string","description":"Continue terminal work."},
+            "criteria":{"type":"string"},
+            "criteria_mode":{"enum":["verified","same_version","user_accept"],"description":"same_version compares JSON manifests. user_accept requires desktop acceptance."},
+            "required":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,"description":"Match file names or stems."},
+            "dispatch_id":{"type":"string"},
+            "call_id":{"type":"string","description":"Verify this turn's full read_attachment or read_task_artifact for dispatch_id."},
+            "notify_policy":{"enum":["changes","exceptions","completion","each"]},
+            "valid_until":{"type":"integer","description":"Work deadline, Unix ms."},
+            "q":{"type":"string"},
+            "filter":{"enum":["active","history","all"]},
+            "limit":{"type":"integer","minimum":1,"maximum":100},
+            "offset":{"type":"integer","minimum":0}
+        }),
+        &["action"],
+    )
+}
+
 pub fn schedule_followup() -> Definition {
     def(
         "schedule_followup",
-        "Schedule a one-shot recheck in your own chat (delay_minutes or run_at_ms) with a reason, then end this turn. A delegated recheck continues the same assignment.",
+        "Schedule a one-shot agent recheck in your own chat (delay_minutes or run_at_ms) with a reason, then end this turn. A delegated recheck continues the same assignment. For a simple local reminder use manage_commitment instead when available.",
         json!({
             "delay_minutes":{"type":"integer","minimum":1,"maximum":10080},
             "run_at_ms":{"type":"integer"},
@@ -411,6 +475,26 @@ pub fn schedule_followup() -> Definition {
         }),
         &["reason"],
     )
+}
+
+pub(crate) fn coordinator_recheck() -> Definition {
+    let mut definition = schedule_followup();
+    definition.description.push_str(
+        " For authorized timed work use commitment instead of responsibility_id: one local UTF-8 read before valid_until, no model or retry.",
+    );
+    definition.parameters["properties"]["commitment"] = json!({
+        "type":"object","additionalProperties":false,
+        "properties":{
+            "cid":{"type":"string"},
+            "bound_rev":{"type":"integer","minimum":1},
+            "change_seq":{"type":"integer","minimum":1},
+            "dispatch_id":{"type":"string"},
+            "file_id":{"type":"string","description":"Bound attachment or task file."},
+            "file_name":{"type":"string","description":"Exact task artifact name instead of file_id."}
+        },
+        "required":["cid","bound_rev","change_seq","dispatch_id"]
+    });
+    definition
 }
 
 pub(crate) fn project_recheck() -> Definition {
@@ -425,8 +509,9 @@ pub(crate) fn project_recheck() -> Definition {
 pub fn responsibility_proposal() -> Definition {
     def(
         "propose_responsibility",
-        "Prepare a draft for recurring work the user requested. Scheduled work notifies the Coordinator directly and stays silent when nothing important changed. Bind saved agent_credentials keys in credential_keys (never plaintext secrets).",
+        "Schedule recurring work explicitly requested by the user. Timed triggers in the global conversation activate immediately. Omit offset_minutes for local time. Use draft_only only if the user requests a preview. Manual and webhook plans remain drafts. Use saved agent_credentials keys, never plaintext secrets.",
         json!({
+            "draft_only":{"type":"boolean"},
             "title":{"type":"string"},
             "project":{"type":["string","null"]},
             "objective":{"type":"string"},

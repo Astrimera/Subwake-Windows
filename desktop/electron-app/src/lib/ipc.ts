@@ -10,6 +10,7 @@ import type {
   CodexRawConfigFile,
   SubwakeAgentRoleEntry,
   SubwakeDesktopBridge,
+  TrayStatusInfo,
   DesktopNotificationClickPayload,
   DesktopNotificationPayload,
   DesktopPreferences,
@@ -26,6 +27,8 @@ import type {
   V1FileContentResult,
   V1HttpMethod,
   V1StreamStatusPayload,
+  WorkspaceLaunchResult,
+  SaveAttachmentResult,
 } from "../types/protocol";
 
 function getBridge(): SubwakeDesktopBridge {
@@ -89,6 +92,7 @@ export function decodeBase64Utf8(base64: string): string {
 export const desktopBridge = {
   pickFolder: () => getBridge().pickFolder(),
   pickFiles: (options?: {
+    multiple?: boolean;
     title?: string;
     filters?: Array<{ name: string; extensions: string[] }>;
   }) => getBridge().pickFiles(options),
@@ -137,10 +141,11 @@ export const desktopBridge = {
     scope: "user" | "project";
     fileName: string;
     content: string;
+    expectedRevision?: string;
     projectCwd?: string | null;
   }): Promise<SubwakeAgentRoleEntry> => getBridge().saveAgentRole(input),
-  deleteAgentRole: (targetPath: string): Promise<{ ok: boolean }> =>
-    getBridge().deleteAgentRole(targetPath),
+  deleteAgentRole: (targetPath: string, expectedRevision: string): Promise<{ ok: boolean }> =>
+    getBridge().deleteAgentRole(targetPath, expectedRevision),
   setTraySettings: (opts: { closeToTray?: boolean }) =>
     getBridge().setTraySettings
       ? getBridge().setTraySettings!(opts)
@@ -150,6 +155,7 @@ export const desktopBridge = {
       ? getBridge().getTraySettings!()
       : Promise.resolve({ closeToTray: true }),
   getUpdateStatus: () => getBridge().getUpdateStatus?.() ?? Promise.resolve(null),
+  checkForUpdate: () => getBridge().checkForUpdate?.() ?? Promise.reject(new Error("Update check unavailable")),
   setUpdatePreferences: (patch: Partial<DesktopUpdatePreferences>) =>
     getBridge().setUpdatePreferences?.(patch),
   installUpdate: () => getBridge().installUpdate?.(),
@@ -158,13 +164,14 @@ export const desktopBridge = {
   getDesktopPreferences: (): Promise<DesktopPreferences> =>
     getBridge().getDesktopPreferences
       ? getBridge().getDesktopPreferences!()
-      : Promise.resolve({ closeToTray: true, notificationsEnabled: true }),
+      : Promise.resolve({ closeToTray: true, notificationsEnabled: true, notificationPreviews: true }),
   setDesktopPreferences: (patch: Partial<DesktopPreferences>): Promise<DesktopPreferences> =>
     getBridge().setDesktopPreferences
       ? getBridge().setDesktopPreferences!(patch)
       : Promise.resolve({
           closeToTray: patch.closeToTray !== false,
           notificationsEnabled: patch.notificationsEnabled !== false,
+          notificationPreviews: patch.notificationPreviews !== false,
         }),
   sendNotification: (payload: DesktopNotificationPayload): Promise<{ ok: boolean }> =>
     getBridge().sendNotification
@@ -217,9 +224,9 @@ export const desktopBridge = {
     getBridge().gitSwitchBranch
       ? getBridge().gitSwitchBranch!(cwd, branch, create)
       : Promise.resolve({ ok: false, error: "Unavailable" }),
-  gitCommit: (cwd: string, message: string): Promise<GitActionResult> =>
+  gitCommit: (cwd: string, message: string, expectedStaged: GitStatusResponse["staged"], confirmedTree?: string): Promise<GitActionResult> =>
     getBridge().gitCommit
-      ? getBridge().gitCommit!(cwd, message)
+      ? getBridge().gitCommit!(cwd, message, expectedStaged, confirmedTree)
       : Promise.resolve({ ok: false, error: "Unavailable" }),
   readCodexConfig: (): Promise<CodexRawConfigFile> =>
     getBridge().readCodexConfig
@@ -229,14 +236,14 @@ export const desktopBridge = {
     getBridge().saveCodexConfig
       ? getBridge().saveCodexConfig!(content, revision)
       : Promise.reject(new Error("Config editor unavailable")),
-  setTrayStatus: (info: { running?: number; unread?: number; approvals?: number }): Promise<{ ok: boolean }> =>
+  setTrayStatus: (info: TrayStatusInfo): Promise<{ ok: boolean }> =>
     getBridge().setTrayStatus
       ? getBridge().setTrayStatus!(info)
       : Promise.resolve({ ok: false }),
   openInApp: (
     cwd: string,
     target: "terminal" | "vscode" | "cursor" | "explorer"
-  ): Promise<{ ok: boolean; error?: string }> =>
+  ): Promise<WorkspaceLaunchResult> =>
     getBridge().openInApp
       ? getBridge().openInApp!(cwd, target)
       : Promise.resolve({ ok: false, error: "Unavailable" }),
@@ -247,6 +254,15 @@ export const desktopBridge = {
     getBridge().saveMarkdownFile
       ? getBridge().saveMarkdownFile!(defaultName, content)
       : Promise.resolve({ canceled: true }),
+  saveSvgCopy: (name: string, content: string) => {
+    const save = getBridge().saveSvgCopy;
+    if (!save) return Promise.reject(new Error("Saving an SVG copy is unavailable"));
+    return save(name, content);
+  },
+  saveFollowupsFile: (defaultName: string, content: string): Promise<{ canceled: boolean; path?: string }> =>
+    getBridge().saveFollowupsFile
+      ? getBridge().saveFollowupsFile!(defaultName, content)
+      : Promise.reject(new Error("Follow-up export unavailable")),
   listAutomations: (): Promise<AutomationItem[]> =>
     getBridge().listAutomations ? getBridge().listAutomations!() : Promise.resolve([]),
   saveAutomation: (
@@ -262,6 +278,10 @@ export const desktopBridge = {
     }
     return getBridge().saveAutomation!(item);
   },
+  setAutomationEnabled: (id: string, enabled: boolean): Promise<AutomationItem> =>
+    getBridge().setAutomationEnabled
+      ? getBridge().setAutomationEnabled!(id, enabled)
+      : Promise.reject(new Error("Automations API unavailable")),
   deleteAutomation: (id: string): Promise<{ ok: boolean }> =>
     getBridge().deleteAutomation
       ? getBridge().deleteAutomation!(id)
@@ -352,9 +372,14 @@ export const desktopBridge = {
     getBridge().v1Capabilities
       ? getBridge().v1Capabilities!()
       : Promise.resolve({ api_version: 1, features: [], mcp_versions: [] }),
-  v1FileContent: (fileId: string): Promise<V1FileContentResult> => {
+  v1FileContent: (fileId: string, previewOnly = false): Promise<V1FileContentResult> => {
     const fn = getBridge().v1FileContent;
     if (!fn) return Promise.reject(new Error("Subwake v1 file bridge unavailable"));
+    return fn(fileId, previewOnly);
+  },
+  v1SaveFile: (fileId: string): Promise<SaveAttachmentResult> => {
+    const fn = getBridge().v1SaveFile;
+    if (!fn) return Promise.reject(new Error("Attachment saving unavailable"));
     return fn(fileId);
   },
   v1OpenFile: (opts: {

@@ -412,7 +412,7 @@ async function resolveValidDirectory(cwd, validatePathFn) {
  * @param {string} [stdinText]
  * @returns {Promise<{ stdout: string; stderr: string }>}
  */
-function runGit(args, cwd, execFileFn = execFile, stdinText = undefined) {
+function runGit(args, cwd, execFileFn = execFile, stdinText = undefined, indexFile = undefined) {
   return new Promise((resolve, reject) => {
     const executable = gitExecutable();
     const pathspecStart = args.indexOf("--");
@@ -431,7 +431,7 @@ function runGit(args, cwd, execFileFn = execFile, stdinText = undefined) {
         maxBuffer: GIT_MAX_BUFFER_BYTES,
         windowsHide: true,
         encoding: "utf8",
-        env: gitEnvironment(executable),
+        env: indexFile ? { ...gitEnvironment(executable), GIT_INDEX_FILE: indexFile } : gitEnvironment(executable),
       },
       (error, stdout, stderr) => {
         if (error) {
@@ -1106,6 +1106,44 @@ async function gitSwitchBranch(
   }
 }
 
+// Build an index from HEAD and replace only this worktree subdirectory with
+// its exact *staged* blobs. A path-limited commit directly against the working
+// tree would include unstaged hunks. The real index remains untouched.
+async function commitWorkspaceTree(realDir, execFileFn, message, tree, visible) {
+  const git = (args) => runGit(args, realDir, execFileFn);
+  for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]) {
+    const file = (await git(["rev-parse", "--git-path", name])).stdout.trim();
+    if (fs.existsSync(path.resolve(realDir, file))) return { ok: false, error: "staged_outside_workspace" };
+  }
+  const temp = await fs.promises.mkdtemp(path.join(require("node:os").tmpdir(), "subwake-commit-"));
+  const index = path.join(temp, "index");
+  const stagedGit = (args, stdin) => runGit(args, realDir, execFileFn, stdin, index);
+  const scope = ["diff", "--cached", "--no-renames", "--no-relative", "--raw", "--no-abbrev", "-z", "--"];
+  try {
+    let head;
+    try {
+      head = (await git(["rev-parse", "--quiet", "--verify", "HEAD"])).stdout.trim();
+    } catch (error) {
+      if (error.code !== 1) throw error;
+      // A new repository can have staged files before the first commit.
+      await git(["symbolic-ref", "HEAD"]);
+    }
+    await stagedGit(["read-tree", head || "--empty"]);
+    await stagedGit(["restore", "--staged", "--source=" + tree, "--", "."]);
+    const selected = (await stagedGit(scope)).stdout;
+    const names = (await stagedGit(["diff", "--cached", "--no-renames", "--name-only", "--no-relative", "-z", "--"])).stdout;
+    if (!selected || names !== visible || selected !== (await git([...scope, "."])).stdout ||
+        (await git(["write-tree"])).stdout.trim() !== tree) {
+      return { ok: false, error: "staged_list_changed" };
+    }
+    const { stdout, stderr } = await stagedGit(["commit", "-F", "-"], message + "\n");
+    return { ok: true, output: (stdout || stderr || "").trim() };
+  } finally {
+    for (const file of [index, index + ".lock"]) await fs.promises.unlink(file).catch(() => {});
+    await fs.promises.rmdir(temp).catch(() => {});
+  }
+}
+
 /**
  * Commit staged changes passing the UTF-8 message over stdin (`git commit -F -`).
  *
@@ -1134,6 +1172,37 @@ async function gitCommit(cwd, message, validatePathFn, options = {}) {
   const realDir = await resolveValidDirectory(cwd, validatePathFn);
 
   try {
+    // A bare commit consumes the whole index, including entries outside cwd.
+    // Using "commit -- <paths>" instead would also stage unstaged edits.
+    const diffArgs = ["diff", "--cached", "--no-renames", "--name-only", "--no-relative", "-z", "--"];
+    const [all, visible] = await Promise.all([
+      runGit(diffArgs, realDir, execFileFn),
+      runGit([...diffArgs, "."], realDir, execFileFn),
+    ]);
+    if (Array.isArray(options.expectedStaged)) {
+      const current = await getGitStatus(realDir, undefined, { execFileFn });
+      const entries = (files) => files.map((item) => [item.path, item.originalPath || "", item.status]);
+      if (!current.isRepo || !current.staged.length ||
+          JSON.stringify(entries(current.staged)) !== JSON.stringify(entries(options.expectedStaged))) {
+        return { ok: false, error: "staged_list_changed" };
+      }
+    }
+    if (all.stdout !== visible.stdout || options.confirmedTree) {
+      if (!Array.isArray(options.expectedStaged) || !visible.stdout) {
+        return { ok: false, error: "staged_outside_workspace" };
+      }
+      const tree = (await runGit(["write-tree"], realDir, execFileFn)).stdout.trim();
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(tree)) {
+        return { ok: false, error: "staged_list_changed" };
+      }
+      if (!options.confirmedTree) {
+        const selected = new Set(visible.stdout.split("\0"));
+        const outside = all.stdout.split("\0").filter((file) => file && !selected.has(file));
+        return { ok: false, error: "staged_outside_workspace", stagedTree: tree, outside };
+      }
+      if (options.confirmedTree !== tree) return { ok: false, error: "staged_list_changed" };
+      return await commitWorkspaceTree(realDir, execFileFn, trimmed, tree, visible.stdout);
+    }
     const { stdout, stderr } = await runGit(
       ["commit", "-F", "-"],
       realDir,

@@ -351,7 +351,7 @@ async fn work_continues_in_one_chat_with_scoped_memory_and_durable_triggers() ->
 }
 
 #[tokio::test]
-async fn coordinator_model_proposes_work_and_only_confirmation_creates_it() -> Result<()> {
+async fn coordinator_activates_a_requested_schedule_without_desktop_confirmation() -> Result<()> {
     let provider = Server::start(Router::new().route(
         "/v1/chat/completions",
         post(|Json(body): Json<Value>| async move {
@@ -372,8 +372,10 @@ async fn coordinator_model_proposes_work_and_only_confirmation_creates_it() -> R
                 "global conversation should offer the proposal tool"
             );
             if let Some(("draft-work", output)) = last_chat_tool(&body) {
-                assert_eq!(output["status"], "awaiting_user_confirmation");
-                return chat_sse(Answer::Text("Here is the draft for you to confirm."));
+                assert_eq!(output["status"], "created");
+                assert!(output["next_at"].is_i64());
+                assert!(output["responsibility_id"].is_string());
+                return chat_sse(Answer::Text("Scheduled for weekday mornings."));
             }
             if !history.contains("At 9 in the morning.") {
                 return chat_sse(Answer::Text("What time on weekdays?"));
@@ -448,24 +450,20 @@ async fn coordinator_model_proposes_work_and_only_confirmation_creates_it() -> R
         })
         .expect("the model proposal is persisted in the top conversation");
     assert_eq!(proposal["project_id"], project["id"]);
-    assert_eq!(proposal["local_time"], true);
+    assert_eq!(proposal["local_time"], false);
     assert_eq!(proposal["plan"]["trigger"]["hour"], 9);
-    assert!(array(&backend.get("/responsibilities").await?["items"]).is_empty());
-    assert_eq!(
-        backend.get("/responsibilities/keep-alive").await?["needed"],
-        false
-    );
-
-    let mut confirmed_plan = proposal["plan"].clone();
-    confirmed_plan["trigger"]["offset_minutes"] = json!(480);
-    let confirmation = json!({
-        "request_id":proposal["request_id"],"project_id":project["id"],"plan":confirmed_plan,
-    });
-    let work = backend
-        .post("/responsibilities", confirmation.clone())
-        .await?;
+    let listing = backend.get("/responsibilities").await?;
+    assert_eq!(array(&listing["items"]).len(), 1);
+    let work = &listing["items"][0];
+    assert_eq!(work["paused"], false);
+    assert_eq!(work["local_delivery"], "off");
+    assert_eq!(work["plan"]["trigger"], proposal["plan"]["trigger"]);
+    assert!(work["next_at"].as_i64().unwrap() > work["created_at"].as_i64().unwrap());
     assert_eq!(work["request_id"], proposal["request_id"]);
-    let retry = backend.post("/responsibilities", confirmation).await?;
+    // A retry with the same receipt must not create another background chat.
+    let retry = backend.post("/responsibilities", json!({
+        "request_id":proposal["request_id"],"project_id":project["id"],"plan":proposal["plan"]
+    })).await?;
     assert_eq!(retry["chat_id"], work["chat_id"]);
     assert_eq!(
         backend.get("/responsibilities/keep-alive").await?["needed"],

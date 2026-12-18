@@ -43,6 +43,10 @@ pub fn serve_computer_session(requests: &Path, replies: &Path) -> anyhow::Result
     computer::serve_session(requests, replies)
 }
 
+pub async fn serve_desktop_mcp(kind: &str, root: PathBuf) -> Result<()> {
+    acp::desktop::stdio(kind, root).await
+}
+
 pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
     ensure!(
         config.bind.ip().is_loopback(),
@@ -79,6 +83,7 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
     store.finish_agent_quit().await?;
     let restart_id = std::env::var("SUBWAKE_RESTART_REQUEST_ID").ok();
     let deferred = store.recover_startup(restart_id.as_deref()).await?;
+    acp::desktop::configure(&root, listener.local_addr()?)?;
     write_connection(&root, listener.local_addr()?, &token)?;
     let restart_store = store.clone();
     let sync_client = app.client.clone();
@@ -141,6 +146,7 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
     };
     let quit_result = store.finish_agent_quit().await;
     let _ = std::fs::remove_file(root.join("connection-v1.json"));
+    let _ = std::fs::remove_file(root.join("desktop-mcp-v1.json"));
     drop(lock);
     quit_result?;
     scheduler.context("Subwake scheduler stopped unexpectedly")??;
@@ -157,8 +163,7 @@ fn write_connection(root: &Path, address: SocketAddr, token: &str) -> Result<()>
             "token": token, "pid": std::process::id()
         }),
     )?;
-    file.as_file().sync_all()?;
-    file.persist(root.join("connection-v1.json"))?;
+    files::persist_state(file, &root.join("connection-v1.json"))?;
     Ok(())
 }
 

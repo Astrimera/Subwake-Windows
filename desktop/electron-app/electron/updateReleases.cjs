@@ -50,24 +50,37 @@ function isRepository(value) {
     /^[\w-]+\/[\w.-]+$/.test(value) && !/\/(?:\.|\.\.)$/.test(value);
 }
 
-function readInstallation(execPath, appPath, platform = process.platform, arch = process.arch) {
+function installationInfo(execPath, appPath, platform = process.platform, arch = process.arch) {
+  const unknown = { installation: null, installedVersion: null, unavailableReason: "portable" };
   if (platform !== "win32" || arch !== "x64" || path.basename(execPath).toLowerCase() !== "subwakeapp.exe") {
-    return null;
+    return unknown;
   }
   const installDir = path.dirname(path.dirname(execPath));
+  let currentVersion;
   try {
     const config = JSON.parse(fs.readFileSync(path.join(installDir, "install-config.json"), "utf8"));
-    const currentVersion = parseVersion(config.version);
+    currentVersion = parseVersion(config.version);
     if (config.app !== "Subwake" || !currentVersion || !fs.statSync(path.join(installDir, "Subwake.exe")).isFile()) {
-      return null;
+      return unknown;
     }
+  } catch {
+    return unknown;
+  }
+  const info = { installation: null, installedVersion: currentVersion.name, unavailableReason: "feed" };
+  try {
     const feedPath = path.join(appPath, "update-feed.json");
     const { repository, publicKeyPem } = JSON.parse(fs.readFileSync(feedPath, "utf8"));
-    if (!isRepository(repository)) return null;
-    return { installDir, currentVersion, repository, publicKey: releasePublicKey(publicKeyPem) };
+    if (!isRepository(repository)) return info;
+    info.unavailableReason = "publisher";
+    const installation = { installDir, currentVersion, repository, publicKey: releasePublicKey(publicKeyPem) };
+    return { installation, installedVersion: currentVersion.name, unavailableReason: null };
   } catch {
-    return null;
+    return info;
   }
+}
+
+function readInstallation(...args) {
+  return installationInfo(...args).installation;
 }
 
 function selectUpdate(releases, { currentVersion, repository }, channel) {
@@ -179,4 +192,4 @@ async function downloadInstaller(fetch, update, destination, report, signal) {
   }
 }
 
-module.exports = { readInstallation, isRepository, parseVersion, compareVersions, selectUpdate, findUpdate, verifyInstaller, downloadInstaller, SETUP_NAME, MAX_INSTALLER_BYTES };
+module.exports = { readInstallation, installationInfo, isRepository, parseVersion, compareVersions, selectUpdate, findUpdate, verifyInstaller, downloadInstaller, SETUP_NAME, MAX_INSTALLER_BYTES };

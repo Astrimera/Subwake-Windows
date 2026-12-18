@@ -1,3 +1,6 @@
+import { useDeleteConfirmation } from "./useDeleteConfirmation";
+import { parseMcpMapping, validEnvName } from "../../lib/mcpMapping";
+import { formatCommandArgs, parseCommandArgs } from "../../lib/commandArgs";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   StatusTone,
@@ -10,6 +13,7 @@ import type {
   V1McpTransport,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
+import type { ShowReferences } from "../ExtensionUsageDialog";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
@@ -37,6 +41,7 @@ import {
 import "../../styles/ecosystem.css";
 
 export interface McpPageProps {
+  onShowReferences?: ShowReferences;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1Capabilities?: V1Capabilities | null;
   v1RefreshNonce?: number;
@@ -99,34 +104,6 @@ function formatSchemaJson(schema: unknown): string {
   }
 }
 
-function parseCommandArgs(raw: string): string[] {
-  const trimmed = raw.trim();
-  if (!trimmed) return [];
-  const out: string[] = [];
-  const tokenRe = /"([^"]*)"|'([^']*)'|(\S+)/g;
-  let match: RegExpExecArray | null;
-  while ((match = tokenRe.exec(trimmed)) !== null) {
-    const val = match[1] ?? match[2] ?? match[3] ?? "";
-    if (val) out.push(val);
-  }
-  return out;
-}
-
-function parseKeyValuePairs(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const eqIdx = trimmed.indexOf("=");
-    if (eqIdx <= 0) continue;
-    const key = trimmed.slice(0, eqIdx).trim();
-    const val = trimmed.slice(eqIdx + 1).trim();
-    if (key && val) {
-      out[key] = val;
-    }
-  }
-  return out;
-}
 
 function formatTimestampMs(ts: number | null | undefined, locale: string): string {
   if (!ts || !Number.isFinite(ts)) return "";
@@ -160,7 +137,7 @@ function oauthStatusTone(status: string | undefined): StatusTone {
 
 function transportSummary(transport: V1McpTransport): string {
   if (transport.type === "stdio") {
-    return [transport.command, ...(transport.args || [])].join(" ");
+    return formatCommandArgs([transport.command, ...(transport.args || [])]);
   }
   return transport.url;
 }
@@ -201,7 +178,7 @@ function renderTransportPreview(entry: V1McpEntry): React.ReactNode {
       <div className="cy-v1-mcp-inspect-body">
         <div className="cy-v1-mcp-cmd-box cy-mono">
           <IconTerminal size={12} />
-          <span>{[tr.command, ...(tr.args || [])].join(" ")}</span>
+          <span>{formatCommandArgs([tr.command, ...(tr.args || [])])}</span>
         </div>
         {tr.cwd ? (
           <div className="cy-v1-kv-row">
@@ -251,6 +228,7 @@ function renderTransportPreview(entry: V1McpEntry): React.ReactNode {
 }
 
 export function McpPage({
+  onShowReferences,
   onNotify,
   v1Capabilities,
   v1RefreshNonce,
@@ -293,6 +271,7 @@ export function McpPage({
   );
 
   // Probe results & errors keyed by serverId
+  const [toolFilter, setToolFilter] = useState("");
   const [probeMap, setProbeMap] = useState<Record<string, V1McpProbeResult>>({});
   const [probeErrorMap, setProbeErrorMap] = useState<Record<string, string>>({});
   const [probingMap, setProbingMap] = useState<Record<string, boolean>>({});
@@ -303,18 +282,19 @@ export function McpPage({
   const [oauthBusyId, setOauthBusyId] = useState<string | null>(null);
 
   // 2-step delete confirmation
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const { pending: confirmDeleteId, confirm: confirmDelete, clear: clearDelete } = useDeleteConfirmation();
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const loadSeqRef = useRef(0);
-  const deleteTimerRef = useRef<number | null>(null);
   const copyTimerRef = useRef<number | null>(null);
-  const lastOAuthNonceRef = useRef<number | null>(null);
+  const lastOAuthNonceRef = useRef<number | null>(v1OAuthEvent?.nonce ?? null);
+  const authSeq = useRef(new Map<string, number>());
+  const probeSeq = useRef(new Map<string, number>());
+  const lastAuth = useRef(new Map<string, string>());
 
   useEffect(() => {
     return () => {
-      if (deleteTimerRef.current !== null) window.clearTimeout(deleteTimerRef.current);
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -329,18 +309,45 @@ export function McpPage({
       .catch(() => {});
   }, [v1Capabilities]);
 
+  const invalidateProbe = useCallback((serverId: string) => {
+    probeSeq.current.set(serverId, (probeSeq.current.get(serverId) ?? 0) + 1);
+    setProbingMap(previous => ({ ...previous, [serverId]: false }));
+    setProbeMap(previous => {
+      const next = { ...previous };
+      delete next[serverId];
+      return next;
+    });
+    setProbeErrorMap(previous => {
+      const next = { ...previous };
+      delete next[serverId];
+      return next;
+    });
+  }, []);
+
+  const applyOAuthStatus = useCallback((serverId: string, value: V1McpOAuthStatus) => {
+    const previous = lastAuth.current.get(serverId);
+    lastAuth.current.set(serverId, value.status);
+    if (previous === "connected" && value.status !== previous) invalidateProbe(serverId);
+    setOauthMap(prev => ({ ...prev, [serverId]: value }));
+  }, [invalidateProbe]);
+
   const loadOAuthStatus = useCallback(async (serverId: string) => {
+    const seq = (authSeq.current.get(serverId) ?? 0) + 1;
+    authSeq.current.set(serverId, seq);
     try {
       const status = await v1Api.getMcpOAuthStatus(serverId);
-      setOauthMap((prev) => ({ ...prev, [serverId]: status }));
+      if (authSeq.current.get(serverId) !== seq) return null;
+      applyOAuthStatus(serverId, status);
       return status;
     } catch {
       return null;
     }
-  }, []);
+  }, [applyOAuthStatus]);
 
   const handleProbeServer = useCallback(
     async (serverId: string) => {
+      const seq = (probeSeq.current.get(serverId) ?? 0) + 1;
+      probeSeq.current.set(serverId, seq);
       setProbingMap((prev) => ({ ...prev, [serverId]: true }));
       setProbeErrorMap((prev) => {
         const next = { ...prev };
@@ -349,13 +356,18 @@ export function McpPage({
       });
       try {
         const result = await v1Api.probeMcpServer(serverId);
+        if (probeSeq.current.get(serverId) !== seq) return;
         setProbeMap((prev) => ({ ...prev, [serverId]: result }));
       } catch (err) {
+        if (probeSeq.current.get(serverId) !== seq) return;
         const msg = errorMessage(err);
+        // Keep the previous names searchable so the failed server stays
+        // selected, but never render obsolete results as a successful probe.
         setProbeErrorMap((prev) => ({ ...prev, [serverId]: msg }));
         onNotify?.(msg, "error");
       } finally {
         setProbingMap((prev) => {
+          if (probeSeq.current.get(serverId) !== seq) return prev;
           const next = { ...prev };
           delete next[serverId];
           return next;
@@ -422,21 +434,23 @@ export function McpPage({
     lastOAuthNonceRef.current = v1OAuthEvent.nonce;
 
     const { serverId, status } = v1OAuthEvent;
+    invalidateProbe(serverId);
+    const generation = probeSeq.current.get(serverId);
     void (async () => {
-      if (supportsOAuth) {
-        await loadOAuthStatus(serverId);
-      }
+      if (supportsOAuth) await loadOAuthStatus(serverId);
       const normalized = status.toLowerCase();
-      if (
+      // A parallel catalog refresh can supersede this status read. The SSE
+      // event is authoritative unless a later probe or revocation took over.
+      if (probeSeq.current.get(serverId) === generation && (
         normalized === "authenticated" ||
         normalized === "connected" ||
         normalized === "extensions.authenticated"
-      ) {
+      )) {
         onNotify?.(t("v1.mcpOAuthConnected"), "success");
         await handleProbeServer(serverId);
       }
     })();
-  }, [v1OAuthEvent, supportsOAuth, loadOAuthStatus, handleProbeServer, onNotify, t]);
+  }, [v1OAuthEvent, supportsOAuth, loadOAuthStatus, handleProbeServer, invalidateProbe, onNotify, t]);
 
   const queryLower = searchQuery.trim().toLowerCase();
 
@@ -466,8 +480,8 @@ export function McpPage({
   }, [selectedServer, supportsOAuth, oauthMap, loadOAuthStatus]);
 
   useEffect(() => {
-    setConfirmDeleteId(null);
-  }, [selectedServer?.id]);
+    clearDelete();
+  }, [selectedServer?.id, clearDelete]);
 
   const resetAddForm = useCallback(() => {
     setAddName("");
@@ -483,18 +497,34 @@ export function McpPage({
     setAddOAuthScopes("");
   }, []);
 
+  const mapping = useMemo(() => parseMcpMapping(addTransportType === "stdio" ? addEnvText : addHeadersEnvText,
+    addTransportType), [addEnvText, addHeadersEnvText, addTransportType]);
+  const bearerIssue = addTransportType === "http" && addBearerEnv.trim()
+    ? addEnableOAuth ? t("mcp.authConflict") : validEnvName(addBearerEnv.trim()) ? "" : t("mcp.invalidBearer")
+    : "";
+  const formIssue = mapping.issue ? t(
+    mapping.issue.reason === "limit" ? "mcp.mappingLimit"
+      : mapping.issue.reason === "duplicate" ? "mcp.mappingDuplicate"
+      : mapping.issue.reason === "reserved" ? "mcp.mappingReserved" : "mcp.mappingInvalid",
+    { line: mapping.issue.line, limit: addTransportType === "stdio" ? 32 : 16 }
+  ) : bearerIssue;
+
   const handleAddServerSubmit = useCallback(
     async (e: React.FormEvent) => {
       e.preventDefault();
       const name = addName.trim();
-      if (!name || addingServer) return;
+      if (!name || addingServer || mapping.issue || formIssue) return;
 
       let transport: V1McpTransport;
       if (addTransportType === "stdio") {
         const command = addCommand.trim();
         if (!command) return;
         const args = parseCommandArgs(addArgs);
-        const env = parseKeyValuePairs(addEnvText);
+        if (!args) {
+          onNotify?.(t("v1.mcpUnclosedQuote"), "error");
+          return;
+        }
+        const env = mapping.values;
         const cwd = addCwd.trim();
         transport = {
           type: "stdio",
@@ -507,7 +537,7 @@ export function McpPage({
         const url = addUrl.trim();
         if (!url) return;
         const bearer_env = addBearerEnv.trim();
-        const headers_env = parseKeyValuePairs(addHeadersEnvText);
+        const headers_env = mapping.values;
         const scopes = addOAuthScopes
           .split(/[,\s]+/)
           .map((s) => s.trim())
@@ -536,6 +566,7 @@ export function McpPage({
         setAddFormOpen(false);
         await loadServers(true);
         if (created?.id) {
+          setSearchQuery("");
           setSelectedId(created.id);
         }
         onNotify?.(`${t("v1.extAddMcp")}: ${name}`, "success");
@@ -551,8 +582,8 @@ export function McpPage({
       addCommand,
       addCwd,
       addEnableOAuth,
-      addEnvText,
-      addHeadersEnvText,
+      mapping,
+      formIssue,
       addName,
       addOAuthClientId,
       addOAuthScopes,
@@ -616,17 +647,24 @@ export function McpPage({
   );
 
   const handleConfirmMcpJsonImport = useCallback(async () => {
-    if (!pendingImport || committingImport) return;
+    if (!pendingImport || committingImport || importingPreview) return;
     setCommittingImport(true);
     try {
       const res = await v1Api.importMcpServers(
         pendingImport.file,
         false,
-        pendingImport.format || undefined
+        pendingImport.format || undefined,
+        pendingImport.data.preview_digest,
       );
+      if (res.preview) {
+        setPendingImport({ ...pendingImport, data: res });
+        onNotify?.(t("v1.configImportChanged"), "info");
+        return;
+      }
       setPendingImport(null);
       await loadServers(true);
       if (res?.mcp_servers?.[0]?.id) {
+        setSearchQuery("");
         setSelectedId(res.mcp_servers[0].id);
       }
       onNotify?.(
@@ -638,7 +676,7 @@ export function McpPage({
     } finally {
       setCommittingImport(false);
     }
-  }, [committingImport, loadServers, onNotify, pendingImport, t]);
+  }, [committingImport, importingPreview, loadServers, onNotify, pendingImport, t]);
 
   const handleStartOAuth = useCallback(
     async (serverId: string) => {
@@ -658,55 +696,45 @@ export function McpPage({
   );
 
   const handleDisconnectOAuth = useCallback(
-    async (serverId: string) => {
+    async (serverId: string, pendingUntil?: number) => {
       if (oauthBusyId) return;
       setOauthBusyId(serverId);
       try {
-        const nextStatus = await v1Api.disconnectMcpOAuth(serverId);
-        setOauthMap((prev) => ({ ...prev, [serverId]: nextStatus }));
-        onNotify?.(t("v1.mcpOAuthDisconnected"), "info");
+        const nextStatus = pendingUntil
+          ? await v1Api.cancelPendingMcpOAuth(serverId, pendingUntil)
+          : await v1Api.disconnectMcpOAuth(serverId);
+        authSeq.current.set(serverId, (authSeq.current.get(serverId) ?? 0) + 1);
+        if (!pendingUntil) invalidateProbe(serverId);
+        applyOAuthStatus(serverId, nextStatus);
+        onNotify?.(t(pendingUntil ? "v1.mcpOAuthCanceled" : "v1.mcpOAuthDisconnected"), "info");
       } catch (err) {
+        void loadOAuthStatus(serverId);
         onNotify?.(errorMessage(err), "error");
       } finally {
         setOauthBusyId(null);
       }
     },
-    [oauthBusyId, onNotify, t]
+    [applyOAuthStatus, invalidateProbe, loadOAuthStatus, oauthBusyId, onNotify, t]
   );
 
   const handleDeleteServer = useCallback(
     async (entry: V1McpEntry) => {
       if (deletingId) return;
-      if (confirmDeleteId !== entry.id) {
-        setConfirmDeleteId(entry.id);
-        if (deleteTimerRef.current !== null) {
-          window.clearTimeout(deleteTimerRef.current);
-        }
-        deleteTimerRef.current = window.setTimeout(() => {
-          setConfirmDeleteId(null);
-          deleteTimerRef.current = null;
-        }, 4000);
-        return;
-      }
 
       setDeletingId(entry.id);
       try {
         await v1Api.removeExtension("mcp_servers", entry.id);
-        setConfirmDeleteId(null);
-        setProbeMap((prev) => {
-          const next = { ...prev };
-          delete next[entry.id];
-          return next;
-        });
+        invalidateProbe(entry.id);
         await loadServers(true);
         onNotify?.(`${t("app.delete")}: ${entry.spec.name}`, "success");
       } catch (err) {
+        if (await onShowReferences?.("mcp_servers", entry.id, entry.spec.name)) return;
         onNotify?.(errorMessage(err), "error");
       } finally {
         setDeletingId(null);
       }
     },
-    [confirmDeleteId, deletingId, loadServers, onNotify, t]
+    [deletingId, invalidateProbe, loadServers, onNotify, onShowReferences, t]
   );
 
   const handleCopyText = useCallback(
@@ -743,10 +771,33 @@ export function McpPage({
     [t]
   );
 
-  const selectedProbe = selectedServer ? probeMap[selectedServer.id] : undefined;
+  const selectedProbe = selectedServer && !probeErrorMap[selectedServer.id]
+    ? probeMap[selectedServer.id] : undefined;
+  useEffect(() => setToolFilter(""), [selectedServer?.id, selectedProbe]);
+  const toolQuery = toolFilter.trim().toLowerCase();
+  const shownTools = (selectedProbe?.tools || []).filter((tool) =>
+    !toolQuery || [tool.name, tool.description].join(" ").toLowerCase().includes(toolQuery)
+  );
+  const toolCountLabel = (count: number) => count === 1 ? t("mcp.oneTool") : t("mcp.toolsCount", { count });
   const selectedProbeError = selectedServer ? probeErrorMap[selectedServer.id] : undefined;
   const selectedProbing = selectedServer ? Boolean(probingMap[selectedServer.id]) : false;
   const selectedOAuth = selectedServer ? oauthMap[selectedServer.id] : undefined;
+  const pendingUntil = selectedOAuth?.pending_until;
+  const selectedServerId = selectedServer?.id;
+  useEffect(() => {
+    if (!selectedServerId || !pendingUntil) return;
+    // Login failures and abandoned browser tabs do not emit a success event.
+    let active = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const check = async () => {
+      const next = await loadOAuthStatus(selectedServerId);
+      if (active && Date.now() < pendingUntil && (!next || next.pending_until)) {
+        timer = setTimeout(check, Math.min(3500, pendingUntil - Date.now() + 50));
+      }
+    };
+    timer = setTimeout(check, Math.min(2500, Math.max(0, pendingUntil - Date.now() + 50)));
+    return () => { active = false; clearTimeout(timer); };
+  }, [selectedServerId, pendingUntil, loadOAuthStatus]);
 
   return (
     <div className="cy-eco-page">
@@ -955,6 +1006,8 @@ export function McpPage({
                       className="cy-input cy-mono cy-v1-textarea"
                       rows={2}
                       value={addEnvText}
+                      aria-invalid={Boolean(mapping.issue)}
+                      aria-describedby={mapping.issue ? "cy-mcp-mapping-issue" : undefined}
                       onChange={(e) => setAddEnvText(e.target.value)}
                       placeholder={"GITHUB_TOKEN=GITHUB_TOKEN\nAPI_KEY=MY_BACKEND_KEY"}
                     />
@@ -985,6 +1038,8 @@ export function McpPage({
                       type="text"
                       className="cy-input cy-mono"
                       value={addBearerEnv}
+                      aria-invalid={Boolean(bearerIssue)}
+                      aria-describedby={bearerIssue ? "cy-mcp-mapping-issue" : undefined}
                       onChange={(e) => setAddBearerEnv(e.target.value)}
                       placeholder="MCP_BEARER_TOKEN"
                     />
@@ -998,6 +1053,8 @@ export function McpPage({
                       className="cy-input cy-mono cy-v1-textarea"
                       rows={2}
                       value={addHeadersEnvText}
+                      aria-invalid={Boolean(mapping.issue)}
+                      aria-describedby={mapping.issue ? "cy-mcp-mapping-issue" : undefined}
                       onChange={(e) => setAddHeadersEnvText(e.target.value)}
                       placeholder="X-Api-Key=SERVICE_API_KEY"
                     />
@@ -1047,6 +1104,9 @@ export function McpPage({
               )}
             </div>
 
+            {formIssue && (
+              <div id="cy-mcp-mapping-issue" className="cy-alert cy-alert-error" role="alert">{formIssue}</div>
+            )}
             <div className="cy-v1-form-footer">
               <button
                 type="button"
@@ -1059,7 +1119,7 @@ export function McpPage({
                 type="submit"
                 className="cy-btn cy-btn-mint cy-btn-sm"
                 disabled={
-                  addingServer ||
+                  addingServer || !!formIssue ||
                   !addName.trim() ||
                   (addTransportType === "stdio" ? !addCommand.trim() : !addUrl.trim())
                 }
@@ -1121,7 +1181,7 @@ export function McpPage({
                 <button
                   type="button"
                   className="cy-btn cy-btn-sm"
-                  disabled={committingImport}
+                  disabled={committingImport || importingPreview}
                   onClick={() => setPendingImport(null)}
                 >
                   {t("v1.extPreviewCancel")}
@@ -1129,7 +1189,7 @@ export function McpPage({
                 <button
                   type="button"
                   className="cy-btn cy-btn-mint cy-btn-sm"
-                  disabled={committingImport || pendingImport.data.mcp_servers.length === 0}
+                  disabled={committingImport || importingPreview || pendingImport.data.mcp_servers.length === 0}
                   onClick={() => void handleConfirmMcpJsonImport()}
                 >
                   {committingImport ? (
@@ -1257,13 +1317,18 @@ export function McpPage({
               <div className="cy-eco-empty-icon">
                 <IconPlug size={22} />
               </div>
-              <p className="cy-eco-empty-text">{t("mcp.noServers")}</p>
+              <p className="cy-eco-empty-text">{t(servers.length ? "mcp.noMatches" : "mcp.noServers")}</p>
+              {servers.length > 0 && (
+                <button type="button" className="cy-btn cy-btn-sm" onClick={() => setSearchQuery("")}>
+                  {t("common.clear")}
+                </button>
+              )}
             </div>
           ) : (
             filteredServers.map((entry) => {
               const isSelected = selectedServer?.id === entry.id;
               const tr = entry.spec.transport;
-              const probe = probeMap[entry.id];
+              const probe = probeErrorMap[entry.id] ? undefined : probeMap[entry.id];
               const oauth = oauthMap[entry.id];
               const summary = transportSummary(tr);
 
@@ -1309,7 +1374,7 @@ export function McpPage({
                     {probe ? (
                       <span className="cy-eco-chip cy-eco-chip-mint">
                         <IconWrench size={10} />
-                        {t("mcp.toolsCount", { count: probe.tools.length })}
+                        {toolCountLabel(probe.tools.length)}
                       </span>
                     ) : null}
                     {probe?.connection?.version ? (
@@ -1393,7 +1458,7 @@ export function McpPage({
                         confirmDeleteId === selectedServer.id ? "cy-btn-danger" : ""
                       )}
                       disabled={deletingId === selectedServer.id}
-                      onClick={() => void handleDeleteServer(selectedServer)}
+                      onClick={e => { if (confirmDelete(e, selectedServer.id)) void handleDeleteServer(selectedServer); }}
                     >
                       <IconTrash size={13} />
                       <span>
@@ -1438,7 +1503,7 @@ export function McpPage({
                             className="cy-status-dot"
                             data-tone={oauthStatusTone(selectedOAuth?.status)}
                           />
-                          <span>{oauthStatusLabel(selectedOAuth?.status)}</span>
+                          <span>{pendingUntil ? t("v1.mcpOAuthPending") : oauthStatusLabel(selectedOAuth?.status)}</span>
                         </span>
                       </div>
 
@@ -1447,7 +1512,7 @@ export function McpPage({
                           type="button"
                           className="cy-btn cy-btn-primary cy-btn-sm"
                           disabled={
-                            oauthBusyId === selectedServer.id ||
+                            Boolean(oauthBusyId) || Boolean(pendingUntil) ||
                             selectedOAuth?.status === "unavailable"
                           }
                           onClick={() => void handleStartOAuth(selectedServer.id)}
@@ -1465,7 +1530,12 @@ export function McpPage({
                           </span>
                         </button>
 
-                        {selectedOAuth?.status === "connected" ||
+                        {pendingUntil ? (
+                          <button type="button" className="cy-btn cy-btn-sm" disabled={Boolean(oauthBusyId)}
+                            onClick={() => void handleDisconnectOAuth(selectedServer.id, pendingUntil)}>
+                            {t("v1.mcpOAuthCancel")}
+                          </button>
+                        ) : selectedOAuth?.status === "connected" ||
                         selectedOAuth?.status === "expired" ? (
                           <button
                             type="button"
@@ -1523,7 +1593,7 @@ export function McpPage({
                         <h3 className="cy-card-section-label">
                           <IconWrench size={14} />
                           <span>
-                            {t("mcp.toolsCount", { count: selectedProbe.tools.length })}
+                            {toolCountLabel(selectedProbe.tools.length)}
                           </span>
                         </h3>
                         <span className="cy-tag cy-mono" data-tone="mint">
@@ -1543,10 +1613,21 @@ export function McpPage({
                       <p className="cy-card-subtitle">{t("mcp.noTools")}</p>
                     ) : (
                       <div className="cy-v1-probe-tools">
-                        {selectedProbe.tools.map((tool) => {
+                        {selectedProbe.tools.length >= 5 && (
+                          <input
+                            type="search"
+                            className="cy-input"
+                            aria-label={t("mcp.findTool")}
+                            placeholder={t("mcp.findTool")}
+                            value={toolFilter}
+                            onChange={(e) => setToolFilter(e.target.value)}
+                          />
+                        )}
+                        {!shownTools.length && <p className="cy-card-subtitle" role="status">{t("mcp.noMatchingTools")}</p>}
+                        {shownTools.map((tool) => {
                           const toolKey = `${selectedServer.id}::${tool.name}`;
                           const isOpen = Boolean(expandedTools[toolKey]);
-                          const schemaText = formatSchemaJson(tool.inputSchema);
+                          const schemaText = isOpen && tool.inputSchema != null ? formatSchemaJson(tool.inputSchema) : "";
                           const isCopied = copiedKey === toolKey;
 
                           return (
@@ -1590,32 +1671,36 @@ export function McpPage({
                                 data-open={isOpen ? "true" : "false"}
                               >
                                 <div className="cy-accordion-inner">
-                                  <div className="cy-v1-probe-schema-wrap">
-                                    <div className="cy-v1-probe-schema-bar">
-                                      <span>{t("mcp.schemaLabel")}</span>
-                                      <button
-                                        type="button"
-                                        className="cy-btn cy-btn-sm cy-btn-ghost"
-                                        onClick={() =>
-                                          void handleCopyText(toolKey, schemaText)
-                                        }
-                                      >
-                                        {isCopied ? (
-                                          <IconCheck size={12} />
-                                        ) : (
-                                          <IconCopy size={12} />
-                                        )}
-                                        <span>
-                                          {isCopied
-                                            ? t("app.copied")
-                                            : t("mcp.copySchema")}
-                                        </span>
-                                      </button>
+                                  {isOpen && (schemaText ? (
+                                    <div className="cy-v1-probe-schema-wrap">
+                                      <div className="cy-v1-probe-schema-bar">
+                                        <span>{t("mcp.schemaLabel")}</span>
+                                        <button
+                                          type="button"
+                                          className="cy-btn cy-btn-sm cy-btn-ghost"
+                                          onClick={() =>
+                                            void handleCopyText(toolKey, schemaText)
+                                          }
+                                        >
+                                          {isCopied ? (
+                                            <IconCheck size={12} />
+                                          ) : (
+                                            <IconCopy size={12} />
+                                          )}
+                                          <span>
+                                            {isCopied
+                                              ? t("app.copied")
+                                              : t("mcp.copySchema")}
+                                          </span>
+                                        </button>
+                                      </div>
+                                      <pre className="cy-v1-schema-pre cy-mono">
+                                        {renderHighlightedJson(schemaText)}
+                                      </pre>
                                     </div>
-                                    <pre className="cy-v1-schema-pre cy-mono">
-                                      {renderHighlightedJson(schemaText)}
-                                    </pre>
-                                  </div>
+                                  ) : (
+                                    <p className="cy-card-subtitle">{t("mcp.schemaUnavailable")}</p>
+                                  ))}
                                 </div>
                               </div>
                             </div>

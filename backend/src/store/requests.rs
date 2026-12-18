@@ -7,11 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::SqliteConnection;
 
+mod commitment_ref;
+pub(crate) use commitment_ref::{CommitmentRef, validate_commitment_reply};
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Submission {
+pub struct Submission<T = Input> {
     pub request_id: String,
-    pub input: Input,
+    pub input: T,
     pub model_id: Option<String>,
     pub effort: Option<String>,
     pub max_steps: Option<i64>,
@@ -24,6 +27,25 @@ pub struct Submission {
 pub(crate) async fn validate_chat_settings(
     db: &mut SqliteConnection,
     settings: &ChatSettings,
+) -> Result<()> {
+    validate_settings_for_chat(db, settings, false).await
+}
+
+async fn lead_binding(
+    db: &mut SqliteConnection,
+    top: bool,
+) -> Result<Option<crate::orchestration::RoleModelBinding>> {
+    if !top {
+        return Ok(None);
+    }
+    let settings = crate::orchestration::read_global(db).await?;
+    Ok(settings.enabled.then_some(settings.roles.lead))
+}
+
+pub(super) async fn validate_settings_for_chat(
+    db: &mut SqliteConnection,
+    settings: &ChatSettings,
+    top: bool,
 ) -> Result<()> {
     let role = crate::extensions::roles::optional(db, settings.role_id.as_deref()).await?;
     if let Some(tier) = settings.service_tier.as_deref() {
@@ -80,11 +102,16 @@ pub(crate) async fn validate_chat_settings(
             }
         }
     }
+    if let Some(prompt_injection) = settings.prompt_injection.as_ref() {
+        super::prompt_injection::validate_chat_prompt_injection(prompt_injection)?;
+    }
     if settings.model_id.is_some() || settings.effort.is_some() {
+        let lead = lead_binding(db, top).await?;
         let base_model = settings
             .model_id
             .as_deref()
-            .or(role.as_ref().and_then(|role| role.model_id.as_deref()));
+            .or(role.as_ref().and_then(|role| role.model_id.as_deref()))
+            .or(lead.as_ref().and_then(|lead| lead.model_id.as_deref()));
         selection::choose(db, &[], base_model, None, settings.effort.as_deref()).await?;
     }
     for (query, selected) in [
@@ -108,7 +135,8 @@ pub(crate) async fn validate_chat_settings(
         }
         for id in selected {
             if query.contains("FROM plugins")
-                && ((cfg!(windows) && id == crate::computer::ID) || id == crate::qq_bridge::ID)
+                && ((cfg!(windows) && id == crate::computer::ID)
+                    || id == crate::qq_bridge::ID)
             {
                 continue;
             }
@@ -149,7 +177,7 @@ pub(crate) async fn insert_submission(
     user_authored: bool,
     request: Submission,
 ) -> Result<Run> {
-    insert_run(db, chat, task_id, user_authored, false, request).await
+    insert_run(db, chat, task_id, user_authored, false, request, None).await
 }
 
 pub(super) async fn insert_report_submission(
@@ -158,7 +186,7 @@ pub(super) async fn insert_report_submission(
     task_id: Option<&str>,
     request: Submission,
 ) -> Result<Run> {
-    insert_run(db, chat, task_id, false, true, request).await
+    insert_run(db, chat, task_id, false, true, request, None).await
 }
 
 pub(super) async fn choose_run_model(
@@ -169,12 +197,7 @@ pub(super) async fn choose_run_model(
     effort: Option<&str>,
 ) -> Result<(Model, Option<String>)> {
     let role = crate::extensions::roles::optional(db, chat.settings.role_id.as_deref()).await?;
-    let lead = if chat.kind == "top" {
-        let settings = crate::orchestration::read_global(db).await?;
-        settings.enabled.then_some(settings.roles.lead)
-    } else {
-        None
-    };
+    let lead = lead_binding(db, chat.kind == "top").await?;
     let role_model = role.as_ref().and_then(|r| r.model_id.as_deref());
     let lead_model = lead.as_ref().and_then(|r| r.model_id.as_deref());
     let preferred = chat.settings.model_id.as_deref().or(role_model).or(lead_model);
@@ -182,17 +205,41 @@ pub(super) async fn choose_run_model(
     if selected.is_none() && role.as_ref().is_some_and(|r| r.model_hint.is_some()) {
         return Err(Fault::invalid("map this role's model hint or select a Subwake model explicitly"));
     }
-    // A reasoning level is meaningful only for the model that supplied its default.
-    let default_effort = if selected == preferred {
-        chat.settings.effort.as_deref()
-            .or_else(|| role.as_ref().filter(|_| role_model.is_none() || role_model == selected).and_then(|r| r.effort.as_deref()))
-            .or_else(|| lead.as_ref().filter(|_| lead_model == selected).and_then(|r| r.effort.as_deref()))
+    // The desktop resolves the catalog default to a concrete ID before
+    // sending. That must not discard an effort-only chat or role preference.
+    let same_choice = preferred.is_none() || selected == preferred;
+    let explicit = effort.or_else(|| {
+        same_choice
+            .then_some(chat.settings.effort.as_deref())
+            .flatten()
+    });
+    let role_effort = role.as_ref().and_then(|r| r.effort.as_deref());
+    let bound_effort = if same_choice {
+        role_effort
+            .filter(|_| role_model.is_some() && role_model == selected)
+            .or_else(|| {
+                lead.as_ref()
+                    .filter(|_| lead_model == selected)
+                    .and_then(|r| r.effort.as_deref())
+            })
     } else {
         None
     };
-    let effort = effort.or(default_effort);
+    let mut effort = explicit.or(bound_effort);
     let required = selection::task_requirements(db, task_id).await?;
     let model = selection::choose(db, &required, model_id, preferred, effort).await?;
+    // A portable role can be used with several providers. Apply its hint
+    // only where supported, falling back to the model's own default.
+    if explicit.is_none()
+        && role_model.is_none()
+        && let Some(hint) = role_effort
+        && model.spec.efforts.iter().any(|level| level == hint)
+        && crate::provider::capabilities::read(db, &model)
+            .await?
+            .permits_effort(hint)
+    {
+        effort = Some(hint);
+    }
     Ok((model, effort.map(str::to_owned)))
 }
 
@@ -203,9 +250,14 @@ async fn insert_run(
     user_authored: bool,
     report: bool,
     request: Submission,
+    reference: Option<&CommitmentRef>,
 ) -> Result<Run> {
     nonempty(&request.request_id, 160, "request_id")?;
-    let hash = digest(&serde_json::to_vec(&(task_id, &request))?);
+    // Keep old request hashes byte-identical for clients without a card.
+    let hash = match reference {
+        Some(card) => digest(&serde_json::to_vec(&(task_id, &request, card))?),
+        None => digest(&serde_json::to_vec(&(task_id, &request))?),
+    };
     let cached: Option<(String, String)> =
         sqlx::query_as("SELECT id,request_hash FROM runs WHERE chat_id=? AND request_key=?")
             .bind(&chat.id)
@@ -287,6 +339,22 @@ async fn insert_run(
         Item::Notice {
             text: request.input.text,
         }
+    } else if user_authored {
+        let global = super::prompt_injection::read_settings(&mut *db).await?;
+        let effective_prefix = if global.developer_mode {
+            let resolved = global.resolve_for_chat(chat.settings.prompt_injection.as_ref());
+            super::prompt_injection::combine_prefixes(
+                &resolved.user_prefix,
+                request.input.injected_prefix.as_deref(),
+            )
+        } else {
+            None
+        };
+        Item::User {
+            text: request.input.text,
+            files: request.input.files,
+            injected_prefix: effective_prefix,
+        }
     } else {
         Item::from(request.input)
     };
@@ -298,6 +366,9 @@ async fn insert_run(
         user_authored,
     )
     .await?;
+    if let Some(card) = reference {
+        card.bind(db, &run, &request.request_id).await?;
+    }
     super::events::run_event(
         db,
         &run,
@@ -310,19 +381,89 @@ async fn insert_run(
 
 impl Store {
     pub async fn submit(&self, chat_id: &str, request: Submission) -> Result<Run> {
+        self.submit_with_reference(chat_id, request, None).await
+    }
+
+    pub(crate) async fn submit_with_reference(
+        &self, chat_id: &str, request: Submission, reference: Option<CommitmentRef>,
+    ) -> Result<Run> {
         let mut tx = self.write().await?;
         let chat = require_chat(&mut tx, chat_id).await?;
-        let run = insert_submission(&mut tx, &chat, None, true, request).await?;
+        let run = insert_run(&mut tx, &chat, None, true, false, request, reference.as_ref()).await?;
         self.commit(tx).await?;
         Ok(run)
     }
 
     pub async fn steer(&self, run_id: &str, request_id: &str, input: Input) -> Result<Run> {
+        self.steer_with_reference(run_id, request_id, input, None).await
+    }
+
+    pub(crate) async fn steer_with_reference(
+        &self, run_id: &str, request_id: &str, input: Input, reference: Option<CommitmentRef>,
+    ) -> Result<Run> {
         let mut tx = self.write().await?;
         let run = super::runs::require_run(&mut tx, run_id).await?;
-        steer(&mut tx, &run, request_id, input, true).await?;
+        steer_inner(&mut tx, &run, request_id, input, true, reference.as_ref()).await?;
         self.commit(tx).await?;
         self.run(run_id).await
+    }
+
+    /// Retry this run once at a level explicitly accepted by the same endpoint.
+    /// Leave chat defaults, capability overrides and explicit task requirements intact.
+    pub(crate) async fn retry_rejected_effort(
+        &self,
+        run: &Run,
+        attempted: &Model,
+        error: &Fault,
+    ) -> Result<bool> {
+        let Some((from, to)) = error.effort_fallback else {
+            return Ok(false);
+        };
+        let level = run
+            .effort
+            .as_deref()
+            .or(attempted.spec.default_reasoning_level.as_deref());
+        if attempted.id != run.model_id
+            || attempted.spec.wire != crate::provider::registry::Wire::Responses
+            || level != Some(from)
+            || !attempted.spec.efforts.iter().any(|e| e == to)
+        {
+            return Ok(false);
+        }
+
+        let mut tx = self.write().await?;
+        let current = super::runs::require_run(&mut tx, &run.id).await?;
+        if current.cancel_requested
+            || current.state != "running"
+            || current.model_id != run.model_id
+            || current.effort != run.effort
+            || current.steps != run.steps
+        {
+            // The outer turn loop will observe a concurrent stop or model switch.
+            return Ok(true);
+        }
+        let requirements = selection::task_requirements(&mut tx, run.task_id.as_deref()).await?;
+        if requirements.iter().any(|r| r.starts_with("effort:")) {
+            return Ok(false);
+        }
+        let model =
+            match selection::choose(&mut tx, &requirements, Some(&run.model_id), None, Some(to))
+                .await
+            {
+                Ok(model) => model,
+                Err(err) if matches!(err.code, "invalid_request" | "conflict") => return Ok(false),
+                Err(err) => return Err(err),
+            };
+        if model.key_epoch != attempted.key_epoch
+            || model.spec.wire != attempted.spec.wire
+            || model.spec.model != attempted.spec.model
+            || model.spec.url != attempted.spec.url
+        {
+            return Ok(false);
+        }
+        record_model_selection(&mut tx, run, &run.model_id, Some(to), Some(from)).await?;
+        self.commit(tx).await?;
+        Ok(true)
     }
 
     pub async fn set_model(
@@ -346,16 +487,48 @@ pub(crate) async fn steer(
     input: Input,
     user_authored: bool,
 ) -> Result<()> {
+    steer_inner(db, run, request_id, input, user_authored, None).await
+}
+
+async fn steer_inner(
+    db: &mut SqliteConnection,
+    run: &Run,
+    request_id: &str,
+    input: Input,
+    user_authored: bool,
+    reference: Option<&CommitmentRef>,
+) -> Result<()> {
     nonempty(request_id, 160, "request_id")?;
-    let text = serde_json::to_string(&Item::from(input.clone()))?;
-    let existing: Option<String> =
-        sqlx::query_scalar("SELECT item FROM inputs WHERE run_id=? AND request_key=?")
+    let item = if user_authored {
+        let chat = require_chat(&mut *db, &run.chat_id).await?;
+        let global = super::prompt_injection::read_settings(&mut *db).await?;
+        let effective_prefix = if global.developer_mode {
+            let resolved = global.resolve_for_chat(chat.settings.prompt_injection.as_ref());
+            super::prompt_injection::combine_prefixes(
+                &resolved.user_prefix,
+                input.injected_prefix.as_deref(),
+            )
+        } else {
+            None
+        };
+        Item::User {
+            text: input.text.clone(),
+            files: input.files.clone(),
+            injected_prefix: effective_prefix,
+        }
+    } else {
+        Item::from(input.clone())
+    };
+    let text = serde_json::to_string(&item)?;
+    let existing: Option<(String, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT item,deleted_item_hash,commitment_ref FROM inputs WHERE run_id=? AND request_key=?")
             .bind(&run.id)
             .bind(request_id)
             .fetch_optional(&mut *db)
             .await?;
-    if let Some(existing) = existing {
-        if text != existing {
+    if let Some((existing, deleted, previous_ref)) = existing {
+        if previous_ref != reference.map(serde_json::to_string).transpose()?
+            || deleted.as_deref().map_or(text != existing, |hash| digest(text.as_bytes()) != hash) {
             return Err(Fault::conflict(
                 "request_id already represents different input",
             ));
@@ -367,6 +540,9 @@ pub(crate) async fn steer(
     }
     validate_input(db, &run.chat_id, &input).await?;
     enqueue(db, run, request_id, &text, user_authored).await?;
+    if let Some(card) = reference {
+        card.bind(db, run, request_id).await?;
+    }
     if run.state == "waiting_workers" {
         super::effects::release_wait(db, run).await?;
     }
@@ -385,6 +561,16 @@ pub(super) async fn set_model(
     }
     let requirements = selection::task_requirements(db, run.task_id.as_deref()).await?;
     selection::choose(db, &requirements, Some(model_id), None, effort).await?;
+    record_model_selection(db, run, model_id, effort, None).await
+}
+
+async fn record_model_selection(
+    db: &mut SqliteConnection,
+    run: &Run,
+    model_id: &str,
+    effort: Option<&str>,
+    fallback_from: Option<&str>,
+) -> Result<()> {
     sqlx::query("UPDATE runs SET model_id=?,effort=?,updated_at=? WHERE id=?")
         .bind(model_id)
         .bind(effort)
@@ -392,12 +578,10 @@ pub(super) async fn set_model(
         .bind(&run.id)
         .execute(&mut *db)
         .await?;
-    super::events::run_event(
-        db,
-        run,
-        "run.model_selected",
-        json!({"model_id":model_id,"effort":effort}),
-    )
-    .await?;
+    let mut data = json!({"model_id":model_id,"effort":effort});
+    if let Some(from) = fallback_from {
+        data["fallback_from"] = json!(from);
+    }
+    super::events::run_event(db, run, "run.model_selected", data).await?;
     Ok(())
 }

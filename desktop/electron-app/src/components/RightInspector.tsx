@@ -2,6 +2,7 @@ import React, {
   startTransition,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -10,6 +11,7 @@ import type {
   CoordinatorState,
   GitStatusResponse,
   ModelConnections,
+  OpenWorkspace,
   SessionSummary,
   SvgDocumentRef,
 } from "../types/protocol";
@@ -42,6 +44,7 @@ import { GitChangesPanel } from "./GitChangesPanel";
 import { EventTimeline } from "./EventTimeline";
 import { SummaryModal } from "./SummaryModal";
 import "../styles/inspector.css";
+import { ExecutionPanel } from "./ExecutionPanel";
 
 export type InspectorMode = "collapsed" | "normal" | "expanded";
 export type InspectorWorkTab = "work" | "memory" | "credentials";
@@ -49,6 +52,7 @@ type InspectorSection =
   | "tasks"
   | "agents"
   | "changes"
+  | "execution"
   | "events"
   | "summary"
   | InspectorWorkTab;
@@ -66,8 +70,10 @@ export interface InspectorWorkDrawer {
 }
 
 export interface RightInspectorProps {
+  workerWorkspace?: ReturnType<typeof import("./useAgentWorkspace").useAgentWorkspace>;
   mode: InspectorMode;
   onChangeMode: (mode: InspectorMode) => void;
+  onDetailVisible?: (visible: boolean) => void;
   state: CoordinatorState | null;
   session: SessionSummary | null;
   workspacePath: string;
@@ -79,10 +85,11 @@ export interface RightInspectorProps {
   onInterruptAgent: (threadId: string, turnId: string) => Promise<void>;
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onOpenArtifact: (sessionId: string, path: string) => Promise<void>;
+  onOpenInApp: OpenWorkspace;
   onReviewGitChanges?: (prompt: string) => void;
   onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
   onOpenV1File?: (fileId: string, name?: string) => void;
-  onFollowUpTask?: (taskId: string, text: string) => Promise<void>;
+  onFollowUpTask?: (taskId: string, text: string, requestId: string) => Promise<void>;
   onReviewTask?: (taskId: string, expectedRunId: string, note: string) => Promise<void>;
 }
 
@@ -106,29 +113,7 @@ const RUNNING_TASK_STATES = new Set([
 const DONE_TASK_STATES = new Set(["done", "completed", "passed", "succeeded"]);
 
 function gitStatusFingerprint(res: GitStatusResponse | null): string {
-  if (!res) return "null";
-  const staged = res.staged ?? [];
-  const unstaged = res.unstaged ?? [];
-  const untracked = res.untracked ?? [];
-  return [
-    res.isRepo ? "1" : "0",
-    res.cwd || "",
-    res.branch || "",
-    res.upstream || "",
-    res.ahead ?? 0,
-    res.behind ?? 0,
-    res.totalCount ?? 0,
-    staged.length,
-    unstaged.length,
-    untracked.length,
-    staged[0]?.path ?? "",
-    staged[staged.length - 1]?.path ?? "",
-    unstaged[0]?.path ?? "",
-    unstaged[unstaged.length - 1]?.path ?? "",
-    untracked[0]?.path ?? "",
-    untracked[untracked.length - 1]?.path ?? "",
-    res.error || "",
-  ].join("|");
+  return JSON.stringify(res);
 }
 
 function isEditableElement(target: EventTarget | null): boolean {
@@ -139,8 +124,10 @@ function isEditableElement(target: EventTarget | null): boolean {
 }
 
 export function RightInspector({
+  workerWorkspace,
   mode,
   onChangeMode,
+  onDetailVisible,
   state,
   session,
   workspacePath,
@@ -151,16 +138,22 @@ export function RightInspector({
   onInterruptAgent,
   onOpenSvg,
   onOpenArtifact,
+  onOpenInApp,
   onReviewGitChanges,
   onOpenChat,
   onOpenV1File,
   onFollowUpTask,
   onReviewTask,
 }: RightInspectorProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [activeSection, setActiveSection] = useState<InspectorSection | null>(
     () => workDrawer?.activeTab ?? null
   );
+  const detailVisible = mode !== "collapsed" && activeSection !== null;
+  useLayoutEffect(() => {
+    onDetailVisible?.(detailVisible);
+    return () => onDetailVisible?.(false);
+  }, [detailVisible, onDetailVisible]);
   const [menuEntering, setMenuEntering] = useState<boolean>(false);
   const prevModeRef = useRef<InspectorMode>(mode);
   const prevSectionRef = useRef<InspectorSection | null>(workDrawer?.activeTab ?? null);
@@ -307,7 +300,9 @@ export function RightInspector({
     return { total: tasks.length, running, done };
   }, [tasks]);
 
-  const displayPath = session?.cwd || workspacePath || "";
+  const displayPath = workerWorkspace?.path ?? (session?.cwd || workspacePath || "");
+  const isolated = workerWorkspace?.workspace?.kind === "worktree";
+  const unavailable = workerWorkspace && !workerWorkspace.path;
   const isCollapsed = mode === "collapsed";
   const isExpanded = mode === "expanded";
 
@@ -578,27 +573,48 @@ export function RightInspector({
     void fetchGitStatus(displayPath, true);
   }, [displayPath, fetchGitStatus]);
 
-  const handleOpenInApp = useCallback(
-    (target: "explorer" | "terminal" | "vscode") => {
-      if (!displayPath || !hasDesktopBridge()) return;
-      void desktopBridge.openInApp(displayPath, target).catch(() => {});
-    },
-    [displayPath]
-  );
+  const handleOpenInApp = (action: Parameters<OpenWorkspace>[1]) => {
+    if (displayPath) onOpenInApp(displayPath, action);
+  };
 
-  // Dismiss floating menu popover on outside pointerdown (keep detail views open so user never loses work)
+  // In a narrow stage the detail panel floats above the composer. Track the
+  // actual dock so a multiline draft or attachments can grow without hiding Send.
+  useEffect(() => {
+    if (mode !== "normal" || activeSection === null) return;
+    const panel = asideRef.current;
+    const dock = panel?.parentElement?.querySelector<HTMLElement>(".cy-chat-workspace .cy-composer-dock");
+    if (!panel || !dock) return;
+    const measure = () => panel.style.setProperty("--composer-height", `${dock.offsetHeight}px`);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(dock);
+    return () => {
+      observer.disconnect();
+      panel.style.removeProperty("--composer-height");
+    };
+  }, [mode, activeSection]);
+
+  // Keep detail views open while working. Dismiss the floating menu for both
+  // pointer users and people who return directly to typing from the keyboard.
   useEffect(() => {
     if (isCollapsed || activeSection !== null) return;
     const handlePointerDown = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (!target) return;
+      const target = event.target;
+      if (!(target instanceof Element)) return;
       if (asideRef.current?.contains(target)) return;
       if (target.closest('[data-inspector-toggle="true"]')) return;
       onChangeMode("collapsed");
     };
+    const handleComposerInput = (event: Event) => {
+      if (event.target instanceof Element && event.target.matches(".cy-composer-textarea")) {
+        onChangeMode("collapsed");
+      }
+    };
     window.addEventListener("pointerdown", handlePointerDown, true);
+    window.addEventListener("beforeinput", handleComposerInput, true);
     return () => {
       window.removeEventListener("pointerdown", handlePointerDown, true);
+      window.removeEventListener("beforeinput", handleComposerInput, true);
     };
   }, [isCollapsed, activeSection, onChangeMode]);
 
@@ -705,6 +721,14 @@ export function RightInspector({
     ];
 
     if (sessionId) {
+      items.push({
+        id: "execution",
+        title: t("inspector.tabExecution"),
+        statusText: "",
+        statusTone: "none",
+        icon: <IconTerminal size={13.5} />,
+        iconAccent: "purple",
+      });
       items.push({
         id: "summary",
         title: t("sidebar.summaryTitle"),
@@ -853,6 +877,19 @@ export function RightInspector({
       onKeyDown={handleAsideKeyDown}
     >
       <div className="cy-inspector-inner">
+        {unavailable && !isCollapsed && (
+          <div className="cy-inspector-checkout" role="status">
+            <span title={workerWorkspace.error}>
+              {workerWorkspace.error
+                ? (locale === "zh-CN" ? "无法验证任务目录，已暂停文件操作。" : "Could not verify the task workspace. File actions are unavailable.")
+                : workerWorkspace.workspace?.kind === "worktree" && workerWorkspace.workspace.state === "cleaned"
+                  ? (locale === "zh-CN" ? "独立工作区已清理。" : "The task checkout was removed.")
+                  : (locale === "zh-CN" ? "正在确认任务目录…" : "Checking the task workspace…")}
+            </span>
+            {(workerWorkspace.error || workerWorkspace.workspace) &&
+              <button type="button" className="cy-btn cy-btn-sm" onClick={workerWorkspace.refresh}>{t("app.retry")}</button>}
+          </div>
+        )}
         {(showMenuHeader || activeSection !== null) && (
           <header
             className={cn(
@@ -862,13 +899,16 @@ export function RightInspector({
           >
             {activeSection === null ? (
               <div className="cy-inspector-workspace-meta">
+                {isolated && <span className="cy-checkout-label">{locale === "zh-CN" ? "独立工作区" : "Isolated checkout"}</span>}
                 <div className="cy-inspector-path-row">
-                  <div className="cy-inspector-path-pill" title={displayPath}>
+                  <button type="button" className="cy-inspector-path-pill" tabIndex={isCollapsed ? -1 : 0}
+                    title={t("chat.cardCopyPath") + " · " + displayPath} aria-label={t("chat.cardCopyPath")}
+                    onClick={() => handleOpenInApp("copy")}>
                     <IconFolder size={12} className="cy-inspector-path-icon" />
                     <span className="cy-inspector-path-text cy-mono">
                       {"\u200E" + displayPath}
                     </span>
-                  </div>
+                  </button>
 
                   <div className="cy-inspector-quick-apps">
                     <button
@@ -904,7 +944,7 @@ export function RightInspector({
                   </div>
                 </div>
 
-                {gitStatus?.isRepo && gitStatus.branch && (
+                {gitStatusCwdRef.current === displayPath && gitStatus?.isRepo && gitStatus.branch && (
                   <div className="cy-inspector-git-row">
                     <button
                       type="button"
@@ -1164,10 +1204,12 @@ export function RightInspector({
                 />
               )}
 
-              {activeSection === "changes" && (
+              {activeSection === "changes" && !unavailable && (
                 <GitChangesPanel
+                  key={displayPath}
                   cwd={displayPath}
-                  status={gitStatus}
+                  isolated={isolated}
+                  status={gitStatusCwdRef.current === displayPath ? gitStatus : null}
                   loading={gitLoading}
                   onRefresh={handleManualGitRefresh}
                   onReviewChanges={onReviewGitChanges}
@@ -1176,8 +1218,14 @@ export function RightInspector({
 
               {activeSection === "events" && <EventTimeline events={events} />}
 
+              {activeSection === "execution" && sessionId && !isCollapsed && (
+                <ExecutionPanel key={sessionId} chatId={sessionId} running={Boolean(session?.running)}
+                  onRestored={handleManualGitRefresh} />
+              )}
+
               {activeSection === "summary" && sessionId && (
                 <SummaryModal
+                  models={state?.models}
                   variant="embedded"
                   session={session}
                   chatId={sessionId}

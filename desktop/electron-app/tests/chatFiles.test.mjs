@@ -17,6 +17,44 @@ const {
 } = require(path.join(appRoot, "electron", "chatFileInspector.cjs"));
 
 describe("electron/chatFileInspector.cjs", () => {
+  it("counts a directory without looking up metadata for every undisplayed file", async (t) => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "subwake-directory-"));
+    const canonical = await fs.promises.realpath(root);
+    t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
+    await fs.promises.mkdir(path.join(root, "z-folder"));
+    for (let i = 0; i < 80; i++) {
+      await fs.promises.writeFile(path.join(root, "item-" + String(i).padStart(2, "0")), "test");
+    }
+    const original = fs.promises.stat;
+    const inspected = [];
+    t.mock.method(fs.promises, "stat", (p, ...args) => {
+      if (path.dirname(p) === canonical) inspected.push(path.basename(p));
+      return original.call(fs.promises, p, ...args);
+    });
+    const [folder] = await inspectLocalPaths([root], { maxChildren: 3 });
+    assert.equal(folder.childCount, 81);
+    assert.equal(folder.dirCount, 1);
+    assert.equal(folder.fileCount, 80);
+    assert.deepEqual(folder.children.map(item => item.name), ["z-folder", "item-00", "item-01"]);
+    assert.deepEqual(inspected.sort(), ["item-00", "item-01", "z-folder"]);
+  });
+
+  it("distinguishes an inaccessible folder from an empty one and supports retry", async (t) => {
+    const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), "subwake-directory-"));
+    t.after(() => fs.promises.rm(root, { recursive: true, force: true }));
+    const read = t.mock.method(fs.promises, "readdir", async () => {
+      throw Object.assign(new Error("Cannot list directory"), { code: "EACCES" });
+    });
+    const [denied] = await inspectLocalPaths([root]);
+    assert.equal(denied.exists, true);
+    assert.equal(denied.childrenUnavailable, true);
+    assert.equal(denied.childCount, null);
+    read.mock.restore();
+    const [empty] = await inspectLocalPaths([root]);
+    assert.equal(empty.childCount, 0);
+    assert.deepEqual(empty.children, []);
+  });
+
   it("inspects folders, nested children, images, and missing or unsafe paths safely", async (t) => {
     const tmp = await fs.promises.mkdtemp(path.join(os.tmpdir(), "subwake-chatfiles-"));
     t.after(() => fs.promises.rm(tmp, { recursive: true, force: true }));

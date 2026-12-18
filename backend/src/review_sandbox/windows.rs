@@ -267,7 +267,13 @@ Set-Location -LiteralPath 'Review:\' -ErrorAction Stop
             return Err(Fault::invalid("sandbox setup exceeded its deadline"));
         }
         ensure_active(&cancel)?;
-        let child = launch::start(&sid, &work, &scratch, &system, writable, &encoded, stdin)?;
+        // This directory inherits the private stage's read/execute-only
+        // grant. It is not part of the project snapshot or write-back.
+        let rg = crate::process::ripgrep::bundled()
+            .map(|tool| tool.stage(dir.path()))
+            .transpose()
+            .map_err(Fault::internal)?;
+        let child = launch::start(&sid, &work, &scratch, &system, writable, &encoded, stdin, rg.as_deref())?;
         Ok((
             child,
             Snapshot {
@@ -357,6 +363,21 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn native_commands_resolve_and_write_output_without_exe_suffix() -> anyhow::Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = dunce::canonicalize(project.path())?;
+        let script = r#"$ErrorActionPreference='Stop'
+if ((Get-Command cmd -CommandType Application).Source -ne $env:ComSpec) { exit 11 }
+cmd /d /c echo native-tool-ok
+exit $LASTEXITCODE"#;
+        let result = check(&root, script, 20).await?;
+        assert_eq!(result["exit_code"], 0, "{result}");
+        assert_eq!(result["stdout"].as_str().unwrap().trim(), "native-tool-ok");
+        Ok(())
+    }
+
     #[tokio::test]
     async fn workspace_changes_are_committed_from_an_isolated_process() -> anyhow::Result<()> {
         let project = tempfile::tempdir()?;

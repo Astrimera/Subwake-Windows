@@ -840,8 +840,9 @@
   box-shadow: 0 1px 2px rgba(48, 32, 112, 0.05);
 }
 
-[data-theme="light"] .cy-btn:hover:not(:disabled),
-[data-theme="prism-light"] .cy-btn:hover:not(:disabled) {
+/* Keep the foreground and background of primary actions paired on hover. */
+[data-theme="light"] .cy-btn:where(:not(.cy-btn-primary, .cy-btn-mint)):hover:not(:disabled),
+[data-theme="prism-light"] .cy-btn:where(:not(.cy-btn-primary, .cy-btn-mint)):hover:not(:disabled) {
   border-color: rgba(92, 66, 176, 0.24);
   background: rgba(255, 255, 255, 0.96);
 }
@@ -851,7 +852,7 @@
   background: rgba(34, 26, 72, 0.62);
 }
 
-[data-theme="prism"] .cy-btn:hover:not(:disabled) {
+[data-theme="prism"] .cy-btn:where(:not(.cy-btn-primary, .cy-btn-mint)):hover:not(:disabled) {
   border-color: rgba(196, 181, 253, 0.3);
   background: rgba(48, 36, 98, 0.78);
 }

@@ -16,6 +16,7 @@ use std::sync::Arc;
 struct ImportCodexBody {
     path: Option<PathBuf>,
     sync_models: Option<bool>,
+    keep_active: bool,
 }
 
 pub fn routes() -> Router<Arc<Service>> {
@@ -60,7 +61,13 @@ async fn import_codex(State(service): State<Arc<Service>>, bytes: Bytes) -> Resu
     let sync_models = input.sync_models.unwrap_or(true);
     let result = service
         .store
-        .import_codex_chatgpt_auth(&service.client, &service.chatgpt, input.path, sync_models)
+        .import_codex_chatgpt_auth(
+            &service.client,
+            &service.chatgpt,
+            input.path,
+            sync_models,
+            input.keep_active,
+        )
         .await?;
     Ok(Json(result))
 }

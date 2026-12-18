@@ -2,6 +2,8 @@ mod blobs;
 pub(crate) mod context;
 pub mod diff;
 mod guard;
+mod runtime_state;
+pub(crate) use runtime_state::persist_state;
 pub(crate) use guard::Directory;
 pub mod patch;
 pub mod paths;

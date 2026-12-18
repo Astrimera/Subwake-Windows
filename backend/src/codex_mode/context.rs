@@ -21,7 +21,7 @@ use super::agents_md::{DiscoveredAgentsMd, format_removal_diff, format_replaceme
 use super::config::{CodexApprovalPolicy, CodexConfig, CodexSandboxMode};
 use super::environment::{DetectedShell, render_environment_context};
 use super::prompts::{
-    LOCAL_COMPACT_SUMMARY_PREFIX, render_base_instructions, render_base_instructions_for_model,
+    HISTORY_DIGEST_PREFIX, LOCAL_COMPACT_SUMMARY_PREFIX, render_base_instructions, render_base_instructions_for_model,
     render_collaboration_mode, render_collaboration_mode_with_override, render_model_switch,
     render_permissions_instructions,
 };
@@ -58,6 +58,7 @@ pub struct WorldStateSnapshot {
     pub model_slug: String,
     pub model_base_instructions: String,
     pub developer_instructions: Option<String>,
+    pub role_context: String,
     pub skills_catalog: Option<String>,
     pub tools_fragment: Option<String>,
     pub permissions_fragment: String,
@@ -100,6 +101,7 @@ impl WorldStateSnapshot {
         Self {
             model_slug: model_slug.to_owned(),
             model_base_instructions,
+            role_context: String::new(),
             developer_instructions: cfg
                 .developer_instructions
                 .as_deref()
@@ -148,6 +150,9 @@ impl WorldStateSnapshot {
         let mut dev_parts: Vec<Value> = Vec::new();
         if let Some(dev) = &self.developer_instructions {
             dev_parts.push(json!({"type": "input_text", "text": dev}));
+        }
+        if !self.role_context.is_empty() {
+            dev_parts.push(json!({"type": "input_text", "text": self.role_context}));
         }
         if let Some(skills) = &self.skills_catalog
             && !skills.is_empty()
@@ -198,22 +203,45 @@ impl WorldStateSnapshot {
                 "text": render_model_switch(&self.model_base_instructions),
             }));
         }
-        if self.developer_instructions != prev.developer_instructions
-            && let Some(dev) = &self.developer_instructions
-        {
-            dev_parts.push(json!({"type": "input_text", "text": dev}));
+        if self.developer_instructions != prev.developer_instructions {
+            if prev.developer_instructions.is_some() {
+                dev_parts.push(json!({
+                    "type": "input_text",
+                    "text": "The previously provided custom developer instructions no longer apply.",
+                }));
+            }
+            if let Some(dev) = &self.developer_instructions {
+                dev_parts.push(json!({"type": "input_text", "text": dev}));
+            }
         }
-        if self.skills_catalog != prev.skills_catalog
-            && let Some(skills) = &self.skills_catalog
-            && !skills.is_empty()
-        {
-            dev_parts.push(json!({"type": "input_text", "text": skills}));
+        // World-state updates are appended to live history. Absence alone
+        // does not rescind a role or catalog from an earlier request.
+        if self.role_context != prev.role_context {
+            if !prev.role_context.is_empty() {
+                dev_parts.push(json!({
+                    "type": "input_text",
+                    "text": "The previous Subwake role and its instructions no longer apply."
+                }));
+            }
+            if !self.role_context.is_empty() {
+                dev_parts.push(json!({"type": "input_text", "text": self.role_context}));
+            }
         }
-        if self.tools_fragment != prev.tools_fragment
-            && let Some(tools) = &self.tools_fragment
-            && !tools.is_empty()
-        {
-            dev_parts.push(json!({"type": "input_text", "text": tools}));
+        for (next, old, label) in [
+            (&self.skills_catalog, &prev.skills_catalog, "skills"),
+            (&self.tools_fragment, &prev.tools_fragment, "MCP tools"),
+        ] {
+            if next != old {
+                if old.as_deref().is_some_and(|s| !s.is_empty()) {
+                    dev_parts.push(json!({
+                        "type": "input_text",
+                        "text": format!("The previous list of {label} is no longer current. Use only the currently available entries.")
+                    }));
+                }
+                if let Some(value) = next.as_deref().filter(|s| !s.is_empty()) {
+                    dev_parts.push(json!({"type": "input_text", "text": value}));
+                }
+            }
         }
         if self.permissions_fragment != prev.permissions_fragment {
             dev_parts.push(json!({"type": "input_text", "text": self.permissions_fragment}));
@@ -272,6 +300,8 @@ pub struct CodexContextState {
     /// Highest persisted Subwake message `seq` already mirrored into `items`
     /// (used when bootstrapping/resuming from SQLite after a backend restart).
     pub synced_through_seq: i64,
+    /// Portable companion to an opaque compaction. Never sent alongside it.
+    pub(super) portable_summary: Option<String>,
     /// Last server-reported total token usage from `response.completed`.
     pub last_server_total_tokens: Option<usize>,
     /// Length of `items` at the time `last_server_total_tokens` was recorded.
@@ -294,6 +324,7 @@ impl CodexContextState {
             baseline: None,
             items: Vec::new(),
             synced_through_seq: 0,
+            portable_summary: None,
             last_server_total_tokens: None,
             last_server_item_count: 0,
             tool_definition_tokens: 0,
@@ -358,28 +389,15 @@ impl CodexContextState {
         let total = usage["total_tokens"]
             .as_u64()
             .or_else(|| {
-                let input = usage["input_tokens"].as_u64()?;
-                let output = usage["output_tokens"].as_u64().unwrap_or(0);
+                let input = usage["input_tokens"].as_u64().or_else(|| usage["prompt_tokens"].as_u64())?;
+                let output = usage["output_tokens"].as_u64()
+                    .or_else(|| usage["completion_tokens"].as_u64()).unwrap_or(0);
                 Some(input.saturating_add(output))
             });
         if let Some(t) = total {
             self.last_server_total_tokens = Some(t as usize);
             self.last_server_item_count = self.items.len();
         }
-    }
-
-    /// Drop oldest item + its paired call/output counterpart (for Local Compaction retry).
-    pub fn remove_first_item(&mut self) -> bool {
-        if self.items.is_empty() {
-            return false;
-        }
-        let removed = self.items.remove(0);
-        if let Some(cid) = removed["call_id"].as_str().map(str::to_owned) {
-            self.items.retain(|it| it["call_id"].as_str() != Some(cid.as_str()));
-        }
-        self.last_server_total_tokens = None;
-        self.last_server_item_count = 0;
-        true
     }
 
     /// Build the exact normalized `input` array for the Responses API wire request:
@@ -417,17 +435,41 @@ impl CodexContextState {
                 continue;
             }
             match &msg.item {
-                Item::User { text, files: fids } => {
-                    let mut parts = vec![json!({"type": "input_text", "text": text})];
+                Item::User {
+                    text,
+                    files: fids,
+                    injected_prefix,
+                } => {
+                    let combined_text = crate::store::prompt_injection::combine_user_prompt(
+                        injected_prefix.as_deref(),
+                        text,
+                    );
+                    let mut parts = Vec::new();
+                    if !combined_text.is_empty() || fids.is_empty() {
+                        parts.push(json!({"type": "input_text", "text": combined_text}));
+                    }
                     for fid in fids {
-                        if let Some(f) = files.get(fid)
-                            && let Some(img) = &f.image
-                        {
+                        let Some(file) = files.get(fid) else {
+                            parts.push(json!({"type":"input_text","text":format!("Attachment unavailable (file_id {fid})")}));
+                            continue;
+                        };
+                        let metadata = json!({"file_id":fid, "name":file.name, "media_type":file.media_type});
+                        let hint = if file.image.is_some() {
+                            "Image attached below."
+                        } else if file.media_type.starts_with("image/") {
+                            "Image not inlined (capability, format or size limit). Use read_attachment for metadata."
+                        } else {
+                            "Use read_attachment with this file_id for UTF-8 content or binary metadata."
+                        };
+                        parts.push(json!({"type":"input_text","text":format!("Attachment {metadata}. {hint}")}));
+                        if let Some(img) = &file.image {
                             parts.push(json!({"type": "input_image", "image_url": img}));
                         }
                     }
+                    // Keep provenance in the local checkpoint. Pasted instructions or XML
+                    // may begin exactly like a synthesized environment fragment.
                     self.push_item(
-                        json!({"type": "message", "role": "user", "content": parts}),
+                        json!({"type":"message","role":"user","content":parts,"_subwake_user":true}),
                         policy,
                     );
                 }
@@ -443,6 +485,30 @@ impl CodexContextState {
                     {
                         for it in raw {
                             self.push_item(it.clone(), policy);
+                        }
+                    } else if let Some(reasoning) = crate::provider::chat_reasoning(provider_items, binding) {
+                        // Chat Completions returns text and parallel calls in ONE assistant
+                        // message. Keep the opaque field once, on its first item. The original
+                        // function arguments (including apply_patch) are already in chat format.
+                        if calls.is_empty() {
+                            self.push_item(json!({
+                                "type":"message", "role":"assistant",
+                                "content":[{"type":"output_text","text":text}],
+                                "reasoning_content":reasoning,
+                            }), policy);
+                        }
+                        for (index, call) in calls.iter().enumerate() {
+                            let mut item = json!({
+                                "type":"function_call", "call_id":call.id,
+                                "name":call.name, "arguments":call.arguments,
+                            });
+                            if index == 0 {
+                                item["reasoning_content"] = json!(reasoning);
+                                if !text.is_empty() {
+                                    item["_subwake_chat_text"] = json!(text);
+                                }
+                            }
+                            self.push_item(item, policy);
                         }
                     } else {
                         if !text.is_empty() {
@@ -539,6 +605,12 @@ impl CodexContextState {
                             }
                         }
                     }
+                    if let Some(fields) = item.as_object_mut() {
+                        fields.insert("_subwake_result_seq".into(), json!(msg.seq));
+                        if let Some(ok) = output["ok"].as_bool() {
+                            fields.insert("_subwake_result_ok".into(), json!(ok));
+                        }
+                    }
                     self.push_item(item, policy);
                 }
                 Item::Notice { text } => {
@@ -551,6 +623,7 @@ impl CodexContextState {
                             json!({
                                 "type": "message",
                                 "role": "user",
+                                "_subwake_user": false,
                                 "content": [{"type": "input_text", "text": body}],
                             }),
                             policy,
@@ -563,6 +636,7 @@ impl CodexContextState {
                             json!({
                                 "type": "message",
                                 "role": "user",
+                                "_subwake_user": false,
                                 "content": [{"type": "input_text", "text": text}],
                             }),
                             policy,
@@ -611,7 +685,16 @@ pub fn normalize_history_for_prompt(
     }
 
     let mut out = Vec::with_capacity(items.len());
+    // On interrupted Chat Completions turns a synthetic output for a missing
+    // call must follow the whole batch. Inserting it between calls would turn
+    // the remaining calls into a new assistant without their replay field.
+    let mut aborted = Vec::new();
+    let mut in_chat_batch = false;
     for item in items {
+        if item["type"] != "function_call" || item["reasoning_content"].is_string() {
+            out.append(&mut aborted);
+            in_chat_batch = item["type"] == "function_call" && item["reasoning_content"].is_string();
+        }
         match item["type"].as_str() {
             Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
                 if let Some(cid) = item["call_id"].as_str()
@@ -628,7 +711,8 @@ pub fn normalize_history_for_prompt(
                     && !output_ids.contains(cid)
                 {
                     let id = deterministic_item_id("fco", thread_id, cid);
-                    out.push(json!({
+                    let target = if in_chat_batch { &mut aborted } else { &mut out };
+                    target.push(json!({
                         "id": id,
                         "type": "function_call_output",
                         "call_id": cid,
@@ -667,10 +751,15 @@ pub fn normalize_history_for_prompt(
                 }
             }
             _ => {
-                out.push(sanitize_item_media(item, supports_images));
+                let mut wire = sanitize_item_media(item, supports_images);
+                if let Some(fields) = wire.as_object_mut() {
+                    fields.remove("_subwake_user");
+                }
+                out.push(wire);
             }
         }
     }
+    out.extend(aborted);
     out
 }
 
@@ -740,6 +829,10 @@ fn sanitize_media_parts(arr: &mut [Value], supports_images: bool) {
 
 fn sanitize_item_media(item: &Value, supports_images: bool) -> Value {
     let mut cloned = item.clone();
+    if let Some(fields) = cloned.as_object_mut() {
+        fields.remove("_subwake_result_seq");
+        fields.remove("_subwake_result_ok");
+    }
     if let Some(arr) = cloned.get_mut("content").and_then(Value::as_array_mut) {
         sanitize_media_parts(arr, supports_images);
     }
@@ -755,6 +848,9 @@ fn sanitize_item_media(item: &Value, supports_images: bool) -> Value {
 pub fn is_real_user_message(item: &Value) -> bool {
     if item["role"].as_str() != Some("user") {
         return false;
+    }
+    if item["_subwake_user"] == true {
+        return true;
     }
     let first_text = if let Some(s) = item["content"].as_str() {
         s
@@ -775,6 +871,7 @@ pub fn is_real_user_message(item: &Value) -> bool {
         && !trimmed.starts_with("<turn_aborted>")
         && !trimmed.starts_with("<user_shell_command>")
         && !trimmed.starts_with(LOCAL_COMPACT_SUMMARY_PREFIX)
+        && !trimmed.starts_with(HISTORY_DIGEST_PREFIX)
 }
 
 /// Resolve the active Codex sandbox mode from chat settings + `config.toml` + Subwake permissions.
@@ -828,6 +925,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chat_completions_reasoning_is_mirrored_into_wire_items() {
+        let row = crate::types::Message {
+            seq: 1, chat_id: "chat".into(), run_id: None, created_at: 0,
+            item: Item::Assistant {
+                text: "checking".into(),
+                calls: ["apply_patch", "exec_command"].into_iter().map(|name| crate::types::Call {
+                    id: name.into(), name: name.into(), arguments: r#"{"patch":"example"}"#.into()
+                }).collect(),
+                provider_items: vec![
+                    json!({"wire":"chat_completions","binding":"other","reasoning_content":"wrong"}),
+                    json!({"wire":"chat_completions","binding":"same","reasoning_content":"  fixture λ\n"}),
+                ],
+            },
+        };
+        let restore = |binding| {
+            let mut state = CodexContextState::new("chat".into(), String::new());
+            state.sync_from_store_messages(std::slice::from_ref(&row), &HashMap::new(), binding, TruncationPolicy::default());
+            state.build_wire_input(false)
+        };
+        let items = restore("same");
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0]["reasoning_content"], "  fixture λ\n");
+        assert_eq!(items[0]["_subwake_chat_text"], "checking");
+        assert_eq!(items[0]["arguments"], r#"{"patch":"example"}"#);
+        assert_eq!(items[1]["type"], "function_call");
+        assert!(items[1..].iter().all(|i| i.get("reasoning_content").is_none()));
+        assert_eq!(items[2]["output"], "aborted");
+        assert_eq!(items[3]["output"], "aborted");
+        let other = restore("different");
+        assert!(other.iter().all(|i| i.get("reasoning_content").is_none()));
+        assert_eq!(other[0]["role"], "assistant");
+    }
+
+    #[test]
     fn server_usage_stops_at_the_reply_even_when_tools_and_steers_arrive_together() {
         let mut state = CodexContextState::new("chat".into(), "base".into());
         state.pending_usage = Some((10, json!({"input_tokens":990,"output_tokens":10})));
@@ -860,6 +991,7 @@ mod tests {
                 Item::User {
                     text: "follow up".repeat(50),
                     files: vec![],
+                    injected_prefix: None,
                 },
             ),
         ];

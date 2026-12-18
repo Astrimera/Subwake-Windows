@@ -11,8 +11,11 @@ const CHECK_INTERVAL = 4 * 60 * 60 * 1000;
 const RETRY_INTERVAL = 15 * 60 * 1000;
 
 class DesktopUpdater {
-  constructor({ userData, installation, fetch, onChange }) {
+  constructor({ userData, installation, installedVersion, unavailableReason, fetch, onChange }) {
     this.installation = installation;
+    this.currentVersion = installation?.currentVersion.name ?? installedVersion ?? null;
+    this.unavailableReason = installation ? null : unavailableReason ?? "portable";
+    this.checkedAt = null;
     this.fetch = fetch;
     this.onChange = onChange;
     this.prefsPath = path.join(userData, "update-preferences.json");
@@ -34,7 +37,10 @@ class DesktopUpdater {
   }
 
   status() {
-    return { ...this.state, ...this.preferences, currentVersion: this.installation?.currentVersion.name ?? null };
+    return {
+      ...this.state, ...this.preferences, currentVersion: this.currentVersion, checkedAt: this.checkedAt,
+      enabled: !!this.installation && this.preferences.enabled, unavailableReason: this.unavailableReason,
+    };
   }
 
   publish(patch) {
@@ -72,6 +78,7 @@ class DesktopUpdater {
         await fs.rm(temp, { force: true }).catch(() => {});
       }
       this.preferences = settings;
+      this.checkedAt = null;
       this.ready = null;
       clearTimeout(this.timer);
       this.controller?.abort();
@@ -84,8 +91,15 @@ class DesktopUpdater {
     return write;
   }
 
-  check() {
-    if (this.stopped || this.installInFlight || !this.installation || !this.preferences.enabled) return;
+  async checkNow() {
+    // A one-off check never turns on automatic checks or starts installation.
+    await this.preferenceWrite;
+    await this.check(true);
+    return this.status();
+  }
+
+  check(manual = false) {
+    if (this.stopped || this.installInFlight || !this.installation || (!manual && !this.preferences.enabled)) return;
     if (this.job) return this.job;
     clearTimeout(this.timer);
     const controller = new AbortController();
@@ -100,7 +114,7 @@ class DesktopUpdater {
         await this.restoreCached(signal).catch(() => {});
         if (signal.aborted) return;
       }
-      this.publish(this.ready ? { phase: "ready" } : { ...this.emptyState(), phase: "error", problem });
+      this.publish(this.ready ? { phase: "ready", problem } : { ...this.emptyState(), phase: "error", problem });
       console.warn("Subwake update check failed:", error.message);
     };
     this.job = this.checkAndDownload(signal).catch(reportError).finally(() => {
@@ -140,13 +154,17 @@ class DesktopUpdater {
     signal.throwIfAborted();
     const update = await findUpdate(this.fetch, this.installation, this.preferences.channel, signal);
     signal.throwIfAborted();
+    this.checkedAt = Date.now();
     if (!update) {
       this.ready = null;
-      this.publish(this.emptyState());
+      this.publish({ ...this.emptyState(), phase: "idle" });
       await fs.rm(this.receiptPath, { force: true });
       return;
     }
-    if (this.ready?.signature === update.signature) return;
+    if (this.ready?.signature === update.signature) {
+      this.publish({ phase: "ready", problem: null });
+      return;
+    }
     this.ready = null;
     const version = update.version.name;
     if (!await verifyInstaller(this.installerPath, update, signal)) {
@@ -181,7 +199,8 @@ class DesktopUpdater {
       if (!isAuthentic(this.installation, update) || !await verifyInstaller(this.installerPath, update)) {
         this.ready = null;
         this.installInFlight = false;
-        void this.check();
+        if (this.preferences.enabled) void this.check();
+        else this.publish({ ...this.emptyState(), phase: "error", problem: "download" });
         return;
       }
       await launch(this.installerPath, update.version.name, this.installation.installDir);

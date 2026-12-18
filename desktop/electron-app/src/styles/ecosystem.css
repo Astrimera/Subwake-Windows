@@ -1714,6 +1714,19 @@
   overflow-y: auto;
 }
 
+.cy-cu-unlock {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  color: var(--fg-primary);
+  font-size: 12px;
+}
+
 .cy-cu-window-row {
   display: flex;
   align-items: center;

@@ -12,12 +12,84 @@ use super::Service;
 use crate::error::{Fault, Result};
 use crate::provider::RegistryReply;
 use crate::store::agent_architecture::AgentArchitecture;
+use crate::store::commitments::focus::Focus;
 use crate::types::{Chat, Item, Message, Run};
 use groups::{Group, group_messages};
 
 const HISTORY_PAGE: i64 = 300;
 
+fn is_memory_delta(item: &Item) -> bool {
+    matches!(item, Item::Notice { text }
+        if text.starts_with("<reference_context_update") && text.contains("\n[work_memory]\n"))
+}
+
+/// Checkpoint and ledger windows lose the source sequences. Use the original
+/// report content to avoid moving the quote after later system notices.
+fn trigger_slot(history: &[Item], focus: &Focus) -> Option<usize> {
+    if let Some(hash) = &focus.report_hash {
+        history
+            .iter()
+            .rposition(|item| {
+                matches!(item, Item::Notice { text }
+                if crate::types::digest(text.as_bytes()) == *hash)
+            })
+    } else {
+        history
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, item)| matches!(item, Item::User { .. }))
+            .nth(focus.later)
+            .map(|(index, _)| index)
+    }
+}
+
 impl Service {
+    /// Compare immediately before sending. Retain neither a read transaction nor
+    /// the actual reference text while loading attachments or calling a model.
+    pub(super) async fn coordinator_stamp(&self, chat: &Chat, run: &Run) -> Result<Option<String>> {
+        if chat.kind != "top" && !chat.is_responsibility {
+            return Ok(None);
+        }
+        let version = self.store.memory_context_version(chat).await?;
+        let focus = self
+            .store
+            .coordinator_focus(run)
+            .await?
+            .map(|f| f.fingerprint())
+            .transpose()?;
+        let (revision, latest): (i64, i64) = sqlx::query_as(
+            "SELECT history_revision,COALESCE((SELECT MAX(seq) FROM messages m
+                WHERE m.chat_id=c.id AND json_extract(m.item,'$.type')='user'),0)
+               FROM chats c WHERE c.id=?",
+        )
+        .bind(&chat.id)
+        .fetch_one(&self.store.pool)
+        .await?;
+        Ok(Some(crate::types::digest(&serde_json::to_vec(&(
+            version, revision, latest, focus,
+        ))?)))
+    }
+
+    async fn filter_context(
+        &self,
+        chat: &Chat,
+        run: &Run,
+        mut history: Vec<Item>,
+    ) -> Result<Vec<Item>> {
+        // A previous step may have saved the then-current profile as an
+        // advisory delta. Removing it from the frozen prompt alone is insufficient.
+        if history.iter().any(is_memory_delta) {
+            let live = self.store.active_work_memory(chat, Some(run)).await?;
+            history.retain(|item| {
+                !matches!(item, Item::Notice { text } if is_memory_delta(item)
+                    && crate::store::work_memory::memory_profile_invalidated(text, &live))
+            });
+        }
+        self.store.filter_memory_history(&mut history).await?;
+        Ok(history)
+    }
+
     pub(super) async fn history(
         &self,
         chat: &Chat,
@@ -28,13 +100,46 @@ impl Service {
     ) -> Result<Vec<Item>> {
         loop {
             let settings = self.store.agent_architecture().await?;
+            let focus = if chat.kind == "top" || chat.is_responsibility {
+                let live = self.store.coordinator_focus(run).await?;
+                self.world_state
+                    .turn_quote(&chat.id, &run.id, chat.history_revision, live)
+                    .await
+            } else {
+                None
+            };
             if chat.kind == "top" && settings.architecture == AgentArchitecture::Codex {
-                let history = self.personal_history(chat, run, budget).await;
+                let history = self.personal_history(chat, run, budget, focus).await;
                 if self.store.agent_architecture().await? == settings {
-                    return history;
+                    return self.filter_context(chat, run, history?).await;
                 }
                 continue;
             }
+            // Other architectures build a contiguous history suffix. Reserve
+            // the quote before compaction, then insert the transient reference.
+            let mut reference = Vec::new();
+            if let Some(f) = &focus {
+                if let Some(index) = &f.index {
+                    reference.push(index.clone());
+                }
+                if let Some(detail) = &f.detail {
+                    reference.push(detail.clone());
+                }
+                if !f.explicit
+                    && reference
+                        .iter()
+                        .map(groups::item_content_bytes)
+                        .sum::<usize>()
+                        + 2048
+                        > budget
+                {
+                    reference.clear();
+                }
+            }
+            let reserved = reference.iter().map(groups::item_content_bytes).sum();
+            let window_budget = budget.checked_sub(reserved).ok_or_else(|| {
+                Fault::invalid("The quoted commitment exceeds the available context window")
+            })?;
             let effective = match settings.architecture {
                 // `Service::turn` only runs Subwake native loops; if global architecture
                 // was switched to `codex` mid-run (or chat pinned `agent_mode = "subwake"`),
@@ -45,23 +150,36 @@ impl Service {
                 },
                 other => other,
             };
-            let history = match effective {
+            let mut history = match effective {
                 AgentArchitecture::Checkpoint => {
-                    self.checkpoint_history(chat, budget, selected, settings)
+                    self.checkpoint_history(chat, window_budget, selected, settings)
                         .await?
                 }
                 AgentArchitecture::RollingHistory => {
-                    self.rolling_history(chat, budget, selected).await?
+                    self.rolling_history(chat, window_budget, selected).await?
                 }
                 AgentArchitecture::Ledger | AgentArchitecture::Codex => {
-                    self.ledger_history(chat, budget, selected, settings)
+                    self.ledger_history(chat, window_budget, selected, settings)
                         .await?
                 }
             };
             // A settings save can race with the auxiliary model request.
-            if self.store.agent_architecture().await? == settings {
-                return Ok(history);
+            if self.store.agent_architecture().await? != settings {
+                continue;
             }
+            if let Some(f) = &focus
+                && !reference.is_empty()
+            {
+                let slot = trigger_slot(&history, f).unwrap_or(0);
+                history.splice(slot..slot, reference);
+            }
+            if chat.kind == "top" {
+                // Only use spare space after the complete transcript and required
+                // quotes. Transient recall must never enter a stored checkpoint.
+                self.insert_window_recall(chat, run, focus.as_ref(), budget, &mut history)
+                    .await?;
+            }
+            return self.filter_context(chat, run, history).await;
         }
     }
 
@@ -124,4 +242,17 @@ fn trim_probe_row(messages: &mut Vec<Message>) -> bool {
         messages.remove(0);
     }
     limited
+}
+
+#[test]
+fn report_keeps_its_context_when_a_later_notice_arrives() {
+    let history =
+        ["summary", "worker report", "context update"].map(|s| Item::Notice { text: s.into() });
+    let focus = Focus {
+        report_hash: Some(crate::types::digest(b"worker report")),
+        ..Default::default()
+    };
+    assert_eq!(trigger_slot(&history[..2], &focus), Some(1));
+    assert_eq!(trigger_slot(&history, &focus), Some(1));
+    assert_eq!(trigger_slot(&history[2..], &focus), None);
 }

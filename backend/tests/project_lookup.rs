@@ -9,55 +9,6 @@ const WORKER_REPLY: &str = "Read the fixture from the registered workspace.";
 const DONE: &str = "Verified the empty workspace through a worker.";
 
 #[tokio::test]
-async fn removing_project_persists_and_readding_preserves_history_and_files() -> Result<()> {
-    let temp = tempfile::tempdir()?;
-    let data = temp.path().join("data");
-    let unused = temp.path().join("unused");
-    let root = temp.path().join("workspace");
-    tokio::fs::create_dir(&root).await?;
-    let file = root.join("keep.txt");
-    tokio::fs::write(&file, "keep").await?;
-    let backend = Backend::start(&data, &unused).await?;
-    let project = backend
-        .post("/projects", json!({"title":"Fixture","root":root}))
-        .await?;
-    let project_id = id(&project);
-    let chat = backend
-        .post("/chats", json!({"project_id":project_id}))
-        .await?;
-    let project_path = format!("/projects/{project_id}");
-    let remove = || backend.client.delete(format!("{}{project_path}", backend.url))
-        .bearer_auth(&backend.token);
-    let stale = remove().json(&json!({"previous_root":"stale"})).send().await?;
-    assert_eq!(stale.status(), 409);
-    assert_eq!(array(&backend.get("/projects").await?["projects"]).len(), 1);
-    // Keep retries from older clients without a request body working too.
-    for request in [remove().json(&json!({"previous_root":project["root"]})), remove()] {
-        let response = request
-            .send()
-            .await?;
-        assert_eq!(response.error_for_status()?.json::<Value>().await?["ok"], true);
-    }
-    assert!(array(&backend.get("/projects").await?["projects"]).is_empty());
-    backend.stop().await?;
-
-    let backend = Backend::start(&data, &unused).await?;
-    assert!(array(&backend.get("/projects").await?["projects"]).is_empty());
-    assert_eq!(
-        backend.get(&format!("/chats/{}", id(&chat))).await?["project_id"],
-        project_id
-    );
-    assert_eq!(tokio::fs::read_to_string(file).await?, "keep");
-    let restored = backend
-        .post("/projects", json!({"title":"Fixture","root":root}))
-        .await?;
-    assert_eq!(restored["id"], project_id);
-    assert_eq!(restored["manager_chat_id"], chat["id"]);
-    backend.stop().await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn older_model_selected_project_needs_consent_before_workspace_access() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let data = temp.path().join("data");

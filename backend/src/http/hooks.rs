@@ -1,8 +1,8 @@
-use super::Body;
+use super::{Body, execpolicy::RuleQuery};
 use crate::engine::Service;
 use crate::error::Result;
 use crate::extensions::hooks::{HookSettings, ProjectHooks};
-use axum::extract::Path;
+use axum::extract::{Path, Query};
 use axum::{Json, Router, extract::State, routing::get};
 use serde::Deserialize;
 use std::sync::Arc;
@@ -16,15 +16,24 @@ pub fn routes() -> Router<Arc<Service>> {
         )
 }
 
-async fn get_hooks(State(service): State<Arc<Service>>) -> Result<Json<HookSettings>> {
-    Ok(Json(service.store.hook_settings().await?))
+async fn get_hooks(
+    State(service): State<Arc<Service>>,
+    Query(query): Query<RuleQuery>,
+) -> Result<Json<serde_json::Value>> {
+    query.response(service.store.hook_settings().await?)
 }
 
 async fn put_hooks(
     State(service): State<Arc<Service>>,
+    Query(query): Query<RuleQuery>,
     Body(settings): Body<HookSettings>,
-) -> Result<Json<HookSettings>> {
-    Ok(Json(service.store.save_hook_settings(settings).await?))
+) -> Result<Json<serde_json::Value>> {
+    query.response(
+        service
+            .store
+            .save_hook_settings(settings, query.expected_revision.as_deref())
+            .await?,
+    )
 }
 
 #[derive(Deserialize)]

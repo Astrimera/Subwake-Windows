@@ -128,6 +128,9 @@ pub(super) async fn pending(store: &Store) -> Result<()> {
     .fetch_all(&mut *tx)
     .await?;
     for record in records {
+        if super::super::commitments::dispatch::route_report(&mut tx, record.seq).await? {
+            continue;
+        }
         let task = require_task(&mut tx, &record.task_id).await?;
         if let Some(parent) = active_supervisor(&mut tx, &task).await? {
             deliver(&mut tx, &parent, record.seq, &record.detail).await?;
@@ -208,6 +211,7 @@ async fn wake(db: &mut SqliteConnection, task: &Task, record: Pending) -> Result
         input: Input {
             text: record.detail,
             files: vec![],
+            injected_prefix: None,
         },
         model_id: None,
         effort: None,

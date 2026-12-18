@@ -41,6 +41,15 @@ async fn restarts_strict_stdio_peer_to_negotiate_its_legacy_version() -> Result<
     assert_eq!(probe["connection"]["dialect"], "initialize");
     assert_eq!(probe["connection"]["version"], "2024-11-05");
     assert_eq!(probe["tools"], json!(["inspect"]));
+    let detailed = b
+        .post(
+            &format!("/extensions/mcp_servers/{}/probe?details=true", id(&entry)),
+            json!({}),
+        )
+        .await?;
+    assert_eq!(detailed["tools"][0]["name"], "inspect");
+    assert_eq!(detailed["tools"][0]["inputSchema"]["type"], "object");
+    assert_eq!(detailed["tools"][0]["description"], "");
     b.stop().await?;
     Ok(())
 }

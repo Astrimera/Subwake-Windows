@@ -42,6 +42,94 @@ fn custom_responses_sse(items: Vec<Value>) -> axum::response::Response {
 }
 
 #[tokio::test]
+async fn codex_catalog_matches_manager_quick_and_live_permissions_on_both_wires() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let workspace = dir.path().join("工作区");
+    std::fs::create_dir(&workspace)?;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let handler = |responses: bool| {
+        let captured = calls.clone();
+        move |Json(body): Json<Value>| {
+            captured.lock().unwrap().push(body);
+            async move {
+                if responses {
+                    responses_sse(Answer::Text("done"))
+                } else {
+                    support::chat_sse(Answer::Text("done"))
+                }
+            }
+        }
+    };
+    let server = Server::start(
+        Router::new()
+            .route("/v1/responses", post(handler(true)))
+            .route("/v1/chat/completions", post(handler(false))),
+    )
+    .await?;
+    let backend = Backend::start(&data, &dir.path().join("home")).await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let project = backend.post("/projects", json!({"root":workspace})).await?;
+    assert_eq!(project["title"], "工作区");
+    let manager = backend
+        .post(
+            "/chats",
+            json!({"project_id":id(&project),
+        "settings":{"agent_mode":"codex"}}),
+        )
+        .await?;
+    let quick = backend
+        .post(
+            "/chats",
+            json!({"project_id":id(&project),"mode":"quick",
+        "settings":{"agent_mode":"codex"}}),
+        )
+        .await?;
+    for wire in ["responses", "chat_completions"] {
+        let model = backend.add_model(&server.url, wire, wire).await?;
+        for (chat, full, shell, write, can_run, can_edit) in [
+            (&manager, false, "allow", "allow", false, false),
+            (&quick, false, "ask", "ask", true, true),
+            (&quick, false, "deny", "deny", false, false),
+            (&manager, true, "allow", "allow", true, true),
+        ] {
+            backend
+                .patch(
+                    "/permissions",
+                    json!({"full_access":full,"shell":shell,"write":write}),
+                )
+                .await?;
+            let run = backend.post(&format!("/chats/{}/runs", id(chat)),
+                json!({"request_id":fresh_id(),"model_id":model,"input":{"text":"tool catalog"}})).await?;
+            let result = backend
+                .poll(&format!("/runs/{}", id(&run)), |r| {
+                    r["state"] == "succeeded" || r["state"] == "failed"
+                })
+                .await?;
+            assert_eq!(result["state"], "succeeded", "{result}");
+            let request = calls.lock().unwrap().pop().unwrap();
+            let tools = request["tools"].as_array().unwrap();
+            let has = |name| {
+                tools.iter().any(|tool| {
+                    tool["name"] == name
+                        || tool["function"]["name"] == name
+                        || tool["tools"]
+                            .as_array()
+                            .is_some_and(|group| group.iter().any(|item| item["name"] == name))
+                })
+            };
+            assert_eq!(has("exec_command"), can_run, "{wire} {full} {shell}");
+            assert_eq!(has("write_stdin"), can_run);
+            assert_eq!(has("apply_patch"), can_edit);
+            assert!(has("spawn_agent") && has("read_attachment") && has("request_user_input"));
+        }
+    }
+    backend.stop().await
+}
+
+#[tokio::test]
 async fn codex_mode_full_wire_protocol_skills_agents_md_apply_patch_and_exec_command() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path().join("workspace");
@@ -815,6 +903,9 @@ async fn codex_mode_plan_mode_world_state_diff_and_multi_agent_spawn_wait() -> R
                 })
         });
     assert!(r3_has_plan);
+    for denied in ["exec_command", "write_stdin", "apply_patch", "update_plan"] {
+        assert!(reqs[3]["tools"].as_array().unwrap().iter().all(|tool| tool["name"] != denied));
+    }
     // `update_plan` rejected in Plan Mode with exact Codex error string!
     let plan_err_out = reqs[4]["input"]
         .as_array()
@@ -890,6 +981,97 @@ async fn question_preserves_completed_batch_results_and_resumes_pending_calls() 
     assert!(rebound.contains("blue"));
     assert!(!rebound.contains("synthetic_fixture_for_history_only"));
     assert!(rebound.contains("[REDACTED]"));
+    backend.stop().await
+}
+
+#[tokio::test]
+async fn interrupted_compaction_restores_local_progress_without_overwriting_the_good_checkpoint() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let force = "model_auto_compact_token_limit = 1\n";
+    std::fs::write(home.join("config.toml"), force)?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let capture = requests.clone();
+    let server = Server::start(Router::new().route("/v1/responses", post(move |Json(body): Json<Value>| {
+        let n = {
+            let mut rows = capture.lock().unwrap();
+            rows.push(body);
+            rows.len()
+        };
+        async move {
+            match n {
+                1 => responses_sse(Answer::Text("primary checkpoint")).into_response(),
+                2 => responses_sse(Answer::Text("verified progress")).into_response(),
+                3 | 4 => (axum::http::StatusCode::GATEWAY_TIMEOUT, "try later").into_response(),
+                7 => responses_sse(Answer::Text("fresh checkpoint")).into_response(),
+                9 => (axum::http::StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "120")], "wait").into_response(),
+                _ => responses_sse(Answer::Text("continued")).into_response(),
+            }
+        }
+    }))).await?;
+    let mut backend = Backend::start(&data, &home).await?;
+    let model = backend.add_model(&server.url, "compact", "responses").await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    let chat = backend.post("/chats", json!({"mode":"quick","settings":{"model_id":model,"agent_mode":"codex"}})).await?;
+    let pool = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(data.join("subwake.sqlite3")).read_only(true)).await?;
+    let saved = || sqlx::query_as::<_, (String, i64, String)>(
+        "SELECT kind,through_seq,text FROM summaries WHERE chat_id=? AND kind GLOB 'codex_window_v1:*' ORDER BY through_seq"
+    ).bind(id(&chat)).fetch_all(&pool);
+    let path = format!("/chats/{}/runs", id(&chat));
+    let mut primary = None;
+    for (i, text) in ["original goal", "continue carefully", "restart question", "new step", "rate limited"]
+        .into_iter().enumerate()
+    {
+        if i == 2 {
+            backend.stop().await?;
+            std::fs::write(home.join("config.toml"), "")?;
+            backend = Backend::start(&data, &home).await?;
+        } else if i == 3 {
+            std::fs::write(home.join("config.toml"), force)?;
+        }
+        let run = backend.post(&path, json!({"request_id":fresh_id(),"input":{"text":text}})).await?;
+        let result = backend.poll(&format!("/runs/{}", id(&run)), |r| {
+            r["state"] == "succeeded" || r["state"] == "failed"
+        }).await?;
+        let rows = saved().await?;
+        if i == 4 {
+            assert_eq!(result["state"], "failed");
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows.first(), primary.as_ref());
+            break;
+        }
+        assert_eq!(result["state"], "succeeded", "{result}");
+        if i == 1 || i == 2 {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows.first(), primary.as_ref());
+            assert_eq!(rows[1].0, format!("{}:recovery", rows[0].0));
+            assert!(rows[1].1 > rows[0].1);
+        } else {
+            assert_eq!(rows.len(), 1);
+            assert!(!rows[0].0.ends_with(":recovery"));
+            primary = Some(rows[0].clone());
+        }
+    }
+    let seen = requests.lock().unwrap().clone();
+    assert_eq!(seen.len(), 9);
+    assert!(seen[3].to_string().len() < seen[2].to_string().len());
+    for request in &seen[4..=5] {
+        let history = request["input"].to_string();
+        for marker in ["original goal", "primary checkpoint", "verified progress", "continue carefully",
+                       "Partial history recovered locally"] {
+            assert_eq!(history.matches(marker).count(), 1, "{marker}");
+        }
+    }
+    assert!(seen[5]["input"].to_string().contains("restart question"));
+    assert!(seen[7]["input"].to_string().contains("fresh checkpoint"));
+    let kinds: Vec<String> = sqlx::query_scalar(
+        "SELECT json_extract(data,'$.mode') FROM events WHERE chat_id=? AND kind='context.compacted' ORDER BY seq"
+    ).bind(id(&chat)).fetch_all(&pool).await?;
+    assert_eq!(kinds, ["codex_local", "codex_recovery", "codex_local"]);
+    pool.close().await;
     backend.stop().await
 }
 
@@ -1047,7 +1229,7 @@ async fn compacted_window_restores_once_and_replays_more_than_a_thousand_message
         .await?;
     assert_eq!(details["context_usage"]["used"], 11);
     assert_eq!(details["context_usage"]["model_id"], id(&model));
-    for (model, expected) in [(&model, true), (&other, false), (&model, true)] {
+    for model in [&model, &other, &model] {
         let run = backend
             .post(
                 &path,
@@ -1063,10 +1245,7 @@ async fn compacted_window_restores_once_and_replays_more_than_a_thousand_message
         let body = requests.lock().unwrap().last().unwrap().clone();
         assert_eq!(body["model"], model["spec"]["model"]);
         let items = body["input"].to_string();
-        assert_eq!(
-            items.matches("checkpoint-only-marker").count(),
-            usize::from(expected)
-        );
+        assert_eq!(items.matches("checkpoint-only-marker").count(), 1);
         for marker in [
             "original-goal",
             "post-checkpoint-1!",
@@ -1075,5 +1254,69 @@ async fn compacted_window_restores_once_and_replays_more_than_a_thousand_message
             assert_eq!(items.matches(marker).count(), 1);
         }
     }
+    backend.stop().await
+}
+
+#[tokio::test]
+async fn cold_history_reaches_current_input_before_a_bounded_smaller_retry() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    std::fs::write(home.join("config.toml"), "model_auto_compact_token_limit = 1\n")?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let captured = requests.clone();
+    let server = Server::start(Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let mut captured = captured.lock().unwrap();
+            captured.push(body);
+            let n = captured.len();
+            async move {
+                match n {
+                    1 => (axum::http::StatusCode::SERVICE_UNAVAILABLE, "try again").into_response(),
+                    2 => responses_sse(Answer::Text("new checkpoint")).into_response(),
+                    _ => responses_sse(Answer::Text("done")).into_response(),
+                }
+            }
+        }),
+    )).await?;
+    let backend = Backend::start(&data, &home).await?;
+    let model = backend.post("/models", json!({"spec":{
+        "name":"small","model":"small","url":format!("{}/v1",server.url),
+        "wire":"responses","efforts":["low","high"],"context_tokens":64000
+    }})).await?;
+    backend.put("/summary-settings", json!({"automatic":false})).await?;
+    let chat = backend.post("/chats", json!({"mode":"quick","settings":{
+        "model_id":id(&model),"agent_mode":"codex"
+    }})).await?;
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(data.join("subwake.sqlite3")),
+    ).await?;
+    sqlx::query("INSERT INTO messages(chat_id,run_id,item,created_at)
+        VALUES (?,NULL,json_object('type','user','files',json_array(),'text','original request'),1)")
+        .bind(id(&chat)).execute(&pool).await?;
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<134)
+        INSERT INTO messages(chat_id,run_id,item,created_at)
+        SELECT ?,NULL,json_object('type','assistant','calls',json_array(),'provider_items',json_array(),
+            'text',?||i),i+1 FROM n")
+        .bind(id(&chat)).bind("x".repeat(2400)).execute(&pool).await?;
+    let run = backend.post(&format!("/chats/{}/runs", id(&chat)), json!({
+        "request_id":fresh_id(),"input":{"text":"current question"},"effort":"high"
+    })).await?;
+    backend.poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "succeeded").await?;
+    let seen = requests.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[0]["input"].to_string().contains("current question"));
+    assert!(seen[0]["input"].to_string().contains("Partial history"));
+    assert!(seen[1]["input"].to_string().contains("Partial history"));
+    assert!(seen[1].to_string().len() < seen[0].to_string().len());
+    assert_eq!(seen[0]["reasoning"]["effort"], "low");
+    assert_eq!(seen[1]["reasoning"]["effort"], "low");
+    assert_eq!(seen[2]["reasoning"]["effort"], "high");
+    for marker in ["new checkpoint","original request","current question"] {
+        assert_eq!(seen[2]["input"].to_string().matches(marker).count(), 1);
+    }
+    pool.close().await;
     backend.stop().await
 }

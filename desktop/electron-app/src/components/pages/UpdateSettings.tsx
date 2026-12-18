@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { useI18n } from "../../i18n";
 import { cn } from "../../lib/format";
 import { desktopBridge } from "../../lib/ipc";
+import { handleRadioKeyDown } from "../../lib/radioGroup";
 import type { DesktopUpdatePreferences, DesktopUpdateStatus } from "../../types/protocol";
 import {
   IconAlert,
@@ -20,16 +21,19 @@ function formatVersionTag(version: string | null | undefined): string {
 }
 
 export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const [saving, setSaving] = useState(false);
   const [saveFailed, setSaveFailed] = useState(false);
   const [installingClick, setInstallingClick] = useState(false);
+  const [checking, setChecking] = useState(false);
+  const [actionError, setActionError] = useState<"check" | "install" | null>(null);
   const disabled = saving || status.phase === "installing" || status.phase === "unavailable";
 
   async function save(patch: Partial<DesktopUpdatePreferences>) {
     if (disabled) return;
     setSaving(true);
     setSaveFailed(false);
+    setActionError(null);
     try {
       await desktopBridge.setUpdatePreferences(patch);
     } catch {
@@ -39,13 +43,28 @@ export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
     }
   }
 
+  async function checkNow() {
+    if (checking || disabled) return;
+    setChecking(true);
+    setSaveFailed(false);
+    setActionError(null);
+    try {
+      await desktopBridge.checkForUpdate();
+    } catch {
+      setActionError("check");
+    } finally {
+      setChecking(false);
+    }
+  }
+
   async function handleInstallNow() {
     if (installingClick || status.phase !== "ready") return;
     setInstallingClick(true);
+    setActionError(null);
     try {
       await desktopBridge.installUpdate();
     } catch {
-      // Main process emits failure state back via onUpdateStatus
+      setActionError("install");
     } finally {
       setInstallingClick(false);
     }
@@ -53,15 +72,13 @@ export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
 
   const problems = {
     busy: "updates.busy",
-    check: "updates.checkFailed",
-    download: "updates.downloadFailed",
+    check: status.enabled ? "updates.checkFailed" : "updates.manualCheckFailed",
+    download: status.enabled ? "updates.downloadFailed" : "updates.manualDownloadFailed",
     install: "updates.installFailed",
   } as const;
-  const feedbackKey = saveFailed
-    ? "updates.saveFailed"
-    : status.problem
-      ? problems[status.problem]
-      : null;
+  const problem = actionError || status.problem;
+  const feedbackKey = saveFailed ? "updates.saveFailed" : problem ? problems[problem] : null;
+  const canCheck = ["idle", "off", "error", "checking"].includes(status.phase);
 
   const currentTag = formatVersionTag(status.currentVersion);
   const nextTag = formatVersionTag(status.version);
@@ -132,7 +149,7 @@ export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
           <span className="cy-page-card-icon">
             <IconDownload size={15} />
           </span>
-          <h2 id="cy-updates-title" className="cy-page-card-title">
+          <h2 data-setting="updates" id="cy-updates-title" className="cy-page-card-title">
             {t("updates.title")}
           </h2>
           {currentTag && (
@@ -163,6 +180,22 @@ export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
           </span>
         </div>
       </div>
+
+      {canCheck && (
+        <div className="cy-update-manual-row">
+          <span>
+            {status.checkedAt
+              ? t("updates.lastCheck", { time: new Date(status.checkedAt).toLocaleString(locale) })
+              : t("updates.manualHint")}
+          </span>
+          <button type="button" className="cy-btn cy-btn-sm cy-update-manual"
+            disabled={disabled || checking || status.phase === "checking"}
+            onClick={() => void checkNow()}>
+            <IconRefresh size={13} className={checking ? "cy-spin" : undefined} />
+            {t("updates.checkNow")}
+          </button>
+        </div>
+      )}
 
       {/* Active Download Progress Banner */}
       {status.phase === "downloading" && (
@@ -262,7 +295,7 @@ export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
             role="radiogroup"
             aria-labelledby="cy-update-channel-label"
           >
-            {channelOptions.map((opt) => {
+            {channelOptions.map((opt, index) => {
               const selected = status.channel === opt.value;
               return (
                 <button
@@ -270,6 +303,8 @@ export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
                   type="button"
                   role="radio"
                   aria-checked={selected}
+                  tabIndex={selected ? 0 : -1}
+                  onKeyDown={(event) => handleRadioKeyDown(event, channelOptions, index, channel => void save({ channel }))}
                   disabled={disabled}
                   className={cn("cy-settings-seg-btn", selected && "is-active")}
                   onClick={() => void save({ channel: opt.value })}
@@ -286,7 +321,8 @@ export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
       {status.phase === "unavailable" && (
         <div className="cy-update-callout" data-tone="info">
           <IconInfo size={14} className="cy-update-callout-icon" />
-          <span>{t("updates.unavailable")}</span>
+          <span>{status.unavailableReason === "publisher" ? t("updates.noPublisher")
+            : status.unavailableReason === "feed" ? t("updates.noFeed") : t("updates.unavailable")}</span>
         </div>
       )}
 

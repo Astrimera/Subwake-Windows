@@ -2,6 +2,59 @@ use super::catalog::{McpEntry, Plugin};
 use crate::error::{Fault, Result};
 use sqlx::SqliteConnection;
 
+impl crate::store::Store {
+    /// Explain removal conflicts without exporting chat settings or role prompts.
+    /// Include archived chats, as well as components that would disappear with a plugin.
+    pub async fn extension_usage(&self, kind: &str, id: &str) -> Result<serde_json::Value> {
+        let field = match kind {
+            "skills" => "$.skills",
+            "mcp_servers" => "$.mcp_servers",
+            "plugins" => "$.plugins",
+            "roles" => "$.role_id",
+            _ => return Err(Fault::missing("extension kind")),
+        };
+        let rows: Vec<(String, String, String, Option<String>, bool)> = sqlx::query_as(
+            "WITH targets(field,id) AS (
+                SELECT ?1, ?2
+                UNION ALL
+                SELECT '$.skills', j.value FROM plugins p, json_each(p.spec,'$.skills') j
+                  WHERE ?1='$.plugins' AND p.id=?2 AND NOT EXISTS (
+                    SELECT 1 FROM plugins o, json_each(o.spec,'$.skills') k
+                    WHERE o.id<>p.id AND k.value=j.value)
+                UNION ALL
+                SELECT '$.mcp_servers', j.value FROM plugins p, json_each(p.spec,'$.mcp_servers') j
+                  WHERE ?1='$.plugins' AND p.id=?2
+                  AND NOT EXISTS (SELECT 1 FROM independent_mcp_servers WHERE server_id=j.value)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM plugins o, json_each(o.spec,'$.mcp_servers') k
+                    WHERE o.id<>p.id AND k.value=j.value)
+            )
+            SELECT 'chat', c.id, c.title, p.title, c.archived
+              FROM chats c LEFT JOIN projects p ON c.project_id=p.id
+             WHERE EXISTS (
+                SELECT 1 FROM targets t, json_each(c.settings,t.field) j WHERE j.value=t.id)
+            UNION ALL
+            SELECT 'role', r.id, json_extract(r.spec,'$.name'), NULL, 0 FROM roles r
+             WHERE EXISTS (
+                SELECT 1 FROM targets t, json_each(r.spec,t.field) j WHERE j.value=t.id)
+            UNION ALL
+            SELECT 'plugin', p.id, json_extract(p.spec,'$.name'), NULL, 0 FROM plugins p
+             WHERE EXISTS (SELECT 1 FROM json_each(p.spec,?1) j WHERE j.value=?2)
+            ORDER BY 5, 1, 3, 2",
+        )
+        .bind(field)
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?;
+        let references = rows.into_iter().map(|(kind, id, name, project, archived)| {
+            serde_json::json!({
+                "kind":kind, "id":id, "name":name, "project":project, "archived":archived,
+            })
+        }).collect::<Vec<_>>();
+        Ok(serde_json::json!({"references":references}))
+    }
+}
+
 pub(super) async fn previous(db: &mut SqliteConnection, id: &str) -> Result<Option<Plugin>> {
     let spec: Option<String> = sqlx::query_scalar("SELECT spec FROM plugins WHERE id=?")
         .bind(id)

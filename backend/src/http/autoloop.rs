@@ -1,6 +1,7 @@
 use super::Body;
 use crate::acp::{
-    AcpWorker, AcpWorkerInput, AcpWorkerUpdate, CliTurnOptions, detect_local_cli_agents,
+    AcpWorker, AcpWorkerInput, AcpWorkerUpdate, CliTurnOptions, detect_desktop_agents,
+    detect_local_cli_agents,
 };
 use crate::engine::Service;
 use crate::error::{Fault, Result};
@@ -33,6 +34,9 @@ pub fn routes() -> Router<Arc<Service>> {
         )
         .route("/im-channels/{id}/test", post(test_im_channel))
         .route("/acp-workers", get(list_acp_workers).post(create_acp_worker))
+        .route("/acp-workers/desktop-status", get(desktop_status))
+        .route("/acp-workers/desktop-sessions/{kind}", get(desktop_sessions))
+        .route("/acp-workers/{id}/usage", get(acp_worker_usage))
         .route("/acp-workers/sync-detected", post(sync_detected_acp_workers))
         .route("/acp-workers/probe-all", post(probe_all_acp_workers))
         .route(
@@ -44,6 +48,7 @@ pub fn routes() -> Router<Arc<Service>> {
             put(update_acp_worker).delete(delete_acp_worker),
         )
         .route("/acp-workers/{id}/probe", post(probe_acp_worker))
+        .route("/acp-workers/{id}/desktop-messages", get(desktop_messages))
         .route("/acp-workers/{id}/run", post(run_acp_worker))
         .route("/tasks/{id}/findings", get(task_findings))
 }
@@ -97,8 +102,9 @@ async fn notices(
 async fn ack_notice(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
+    Query(version): Query<ChannelVersion>,
 ) -> Result<Json<AgentNotice>> {
-    Ok(Json(s.store.acknowledge_notice(&id).await?))
+    Ok(Json(s.store.acknowledge_notice(&id, version.expected_updated_at).await?))
 }
 
 async fn list_im_channels(
@@ -124,19 +130,49 @@ async fn update_im_channel(
     Ok(Json(s.store.save_im_channel(Some(&id), input).await?))
 }
 
+#[derive(Deserialize)]
+struct ChannelVersion {
+    expected_updated_at: Option<i64>,
+}
+
 async fn delete_im_channel(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
+    Query(version): Query<ChannelVersion>,
 ) -> Result<Json<Value>> {
-    s.store.delete_im_channel(&id).await?;
+    s.store.delete_im_channel(&id, version.expected_updated_at).await?;
     Ok(Json(json!({"ok": true})))
 }
 
 async fn test_im_channel(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
+    Query(version): Query<ChannelVersion>,
 ) -> Result<Json<Value>> {
-    Ok(Json(s.store.test_im_channel(&id).await?))
+    Ok(Json(s.store.test_im_channel(&id, version.expected_updated_at).await?))
+}
+
+async fn desktop_sessions(
+    Path(kind): Path<String>,
+    Query(query): Query<crate::acp::desktop::native::Query>,
+) -> Result<Json<Value>> {
+    Ok(Json(crate::acp::desktop::native::sessions(&kind, query).await?))
+}
+
+async fn desktop_messages(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(query): Query<crate::acp::desktop::native::Query>,
+) -> Result<Json<Value>> {
+    Ok(Json(s.store.desktop_messages(&id, query).await?))
+}
+
+async fn desktop_status(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
+    let items = s.store.desktop_workers().await?;
+    let detected = tokio::task::spawn_blocking(detect_desktop_agents)
+        .await
+        .map_err(Fault::internal)?;
+    Ok(Json(json!({"items":items, "detected":detected})))
 }
 
 async fn list_acp_workers(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
@@ -171,11 +207,27 @@ async fn update_acp_worker(
     Ok(Json(s.store.update_acp_worker(&id, input).await?))
 }
 
-async fn delete_acp_worker(
+async fn acp_worker_usage(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    s.store.delete_acp_worker(&id).await?;
+    Ok(Json(json!(s.store.worker_removal(&id).await?)))
+}
+
+#[derive(Deserialize)]
+struct WorkerDelete {
+    confirmation: Option<String>,
+}
+
+async fn delete_acp_worker(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(params): Query<WorkerDelete>,
+) -> Result<Json<Value>> {
+    match params.confirmation {
+        Some(token) => s.store.remove_acp_worker(&id, Some(&token)).await?,
+        None => s.store.delete_acp_worker(&id).await?,
+    }
     Ok(Json(json!({"ok": true})))
 }
 
@@ -183,7 +235,7 @@ async fn probe_acp_worker(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    let result = s.store.probe_acp_worker(&id).await?;
+    let result = s.store.probe_acp_worker_version(&id).await?;
     Ok(Json(json!({
         "worker_id": id,
         "probe": result
@@ -234,7 +286,7 @@ async fn sync_detected_acp_workers(State(s): State<Arc<Service>>) -> Result<Json
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AcpRunRequest {
-    project_id: String,
+    project_id: Option<String>,
     task_id: Option<String>,
     prompt: String,
     timeout_seconds: Option<u64>,
@@ -252,8 +304,18 @@ async fn run_acp_worker(
     Body(input): Body<AcpRunRequest>,
 ) -> Result<Json<Value>> {
     crate::types::nonempty(&input.prompt, 64 * 1024, "prompt")?;
-    let root = s.store.project_root(&input.project_id).await?;
-    let task_id = input.task_id.unwrap_or_else(crate::types::id);
+    let desktop = s.store.enabled_acp_worker(&id).await?.protocol == "desktop";
+    let (project_id, root) = match input.project_id {
+        Some(project) => {
+            let root = s.store.project_root(&project).await?;
+            (project, root)
+        }
+        None if desktop => ("__global__".into(), std::path::PathBuf::new()),
+        None => return Err(Fault::invalid("project_id is required for CLI/ACP workers")),
+    };
+    let task_id = input.task_id.unwrap_or_else(|| {
+        if desktop { format!("desktop:{id}") } else { crate::types::id() }
+    });
     let max_secs = input.timeout_seconds.unwrap_or(1800).clamp(5, 3600);
     let idle_secs = input
         .idle_timeout_seconds
@@ -264,7 +326,7 @@ async fn run_acp_worker(
         .run_acp_turn_with_options(
             None,
             &id,
-            &input.project_id,
+            &project_id,
             &root,
             &task_id,
             &input.prompt,

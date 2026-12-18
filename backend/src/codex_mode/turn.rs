@@ -6,7 +6,8 @@
 use super::agents_md::discover_agents_md;
 use super::apply_patch::apply_codex_patch;
 use super::compact::{
-    build_local_compacted_history, build_v2_compacted_history, local_compaction_prompt_item,
+    build_local_compacted_history, build_recovered_history, build_v2_compacted_history, local_compaction_prompt_item,
+    HistoryBudget, check_fit, framed_tokens,
     remote_compaction_trigger_item, compaction_limits, trim_trailing_outputs_for_remote_compact,
 };
 use super::config::{
@@ -53,6 +54,11 @@ pub struct CodexSession {
 }
 
 impl CodexSession {
+    pub(super) fn invalidate_history(&mut self) {
+        self.binding = None;
+        self.context = CodexContextState::new(self.context.thread_id.clone(), String::new());
+    }
+
     pub fn new(chat_id: String, base_instructions: String) -> Self {
         Self {
             binding: None,
@@ -66,6 +72,7 @@ impl CodexSession {
 
 struct PreparedTurnContext {
     scopes: crate::extensions::roles::RoleScope,
+    permissions: crate::types::Permissions,
     mcp_policy: tokio_util::sync::CancellationToken,
     cfg: CodexConfig,
     cwd: Option<PathBuf>,
@@ -83,6 +90,27 @@ struct PreparedTurnContext {
 }
 
 impl PreparedTurnContext {
+    /// Only filter known static restrictions here. The execution gate still
+    /// checks the live policy, hook arguments, terminal grants and approvals.
+    fn allows_builtin(&self, chat: &Chat, name: &str) -> bool {
+        use crate::types::Decision;
+        let Some(role_tool) = self.scopes.codex_role_tool(chat, name) else {
+            return false;
+        };
+        if !self.scopes.allows(role_tool, None, None) {
+            return false;
+        }
+        let decision = match name {
+            "exec_command" => self.permissions.shell,
+            // Polling an existing terminal does not require approval to send input.
+            "write_stdin" => return self.permissions.shell != Decision::Deny,
+            "apply_patch" => self.permissions.write,
+            _ => return true,
+        };
+        decision != Decision::Deny
+            && !(decision == Decision::Ask && self.approval == CodexApprovalPolicy::Never)
+    }
+
     async fn mcp_request<T>(&self, request: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         tokio::select! {
             biased;
@@ -307,19 +335,7 @@ impl Service {
         };
 
         let (permissions, scopes) = self.store.execution_policy(run).await?;
-        let mut catalog = self.store.catalog(&chat.settings).await?;
-        if chat.settings.role_id.is_none()
-            && ((catalog.servers.is_empty() && chat.settings.mcp_servers.is_empty())
-                || (catalog.skills.is_empty() && chat.settings.skills.is_empty()))
-        {
-            let installed = self.store.installed_catalog().await?;
-            if catalog.servers.is_empty() && chat.settings.mcp_servers.is_empty() {
-                catalog.servers = installed.servers;
-            }
-            if catalog.skills.is_empty() && chat.settings.skills.is_empty() {
-                catalog.skills = installed.skills;
-            }
-        }
+        let catalog = self.store.runtime_catalog(chat).await?;
 
         let data_dir = self.store.root.clone();
         let mut cfg = tokio::task::spawn_blocking({
@@ -356,7 +372,7 @@ impl Service {
 
         let extra_skill_roots: Vec<PathBuf> =
             catalog.skills.iter().map(|s| s.root.clone()).collect();
-        let (agents_md, skills) = tokio::task::spawn_blocking({
+        let (mut agents_md, skills) = tokio::task::spawn_blocking({
             let cwd = cwd.clone();
             let cfg_clone = cfg.clone();
             move || {
@@ -379,15 +395,17 @@ impl Service {
             .collect();
         let shell = detect_default_shell();
         let network_enabled = sandbox == CodexSandboxMode::DangerFullAccess;
-        // Keep Codex mode 100% pure and faithful to upstream `codex-rs`:
-        // rely on the model's native server `instructions_template` + standard Codex
-        // permissions / collaboration / skills / <tools> without injecting custom
-        // Subwake style patches. Only append explicit non-default `task_precision`
-        // (and official `persistent_instructions` on Proactive / Obsessive tiers).
+        // Keep the model's base prompt intact. Role instructions belong to
+        // the developer layer so role changes are tracked with other settings.
         let mut subwake_dev_parts: Vec<String> = Vec::new();
         let mut project_chat_tools = Vec::new();
         if self.store.is_project_manager(&chat.id).await? {
             use crate::tools::definitions;
+            if !scopes.allows_tier(crate::agents::Tier::of(chat), "exec_command") {
+                subwake_dev_parts.push(
+                    "This project manager has no direct shell or patch access. Use the available project tools to inspect progress. Delegate hands-on work to a worker when permitted.".to_owned(),
+                );
+            }
             project_chat_tools.extend([
                 definitions::search_chats(), definitions::read_chat(),
                 definitions::project_follow_up(), definitions::project_recheck(),
@@ -396,37 +414,40 @@ impl Service {
                 subwake_dev_parts.push(crate::tools::chat::MANAGER_HINT.to_owned());
             }
         }
-        if let Ok(global_intensity) = self.store.intensity_settings().await {
-            let effective = global_intensity.resolve(None, None, &chat.settings);
-            if effective.precision != crate::intensity::TaskPrecision::Standard {
-                let precision_text = global_intensity.precision_prompt(effective.precision);
-                subwake_dev_parts.push(format!(
-                    "<task_precision tier=\"{}\" level=\"{}/7\">\n{}\n</task_precision>",
-                    effective.precision.as_str(),
-                    effective.precision.level(),
-                    precision_text,
-                ));
-            }
-            if matches!(
-                effective.precision,
-                crate::intensity::TaskPrecision::Proactive
-                    | crate::intensity::TaskPrecision::Obsessive
-            ) {
-                let persistent = selected
-                    .model
-                    .spec
-                    .persistent_instructions
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(super::prompts::DEFAULT_PERSISTENT_INSTRUCTIONS);
-                subwake_dev_parts.push(persistent.to_owned());
-            }
-        }
+        super::directives::append(
+            &mut subwake_dev_parts,
+            &self.store,
+            chat,
+            run,
+            &selected.model.spec,
+            scopes.codex_role_tool(chat, "spawn_agent")
+                .is_some_and(|tool| scopes.allows(tool, None, None)),
+        )
+        .await?;
         let qq_hint = crate::qq_bridge::prompt_hint_for_chat(&self.store, &chat.id).await;
         let qq_bridge_enabled = !qq_hint.is_empty();
         if qq_bridge_enabled {
             subwake_dev_parts.push(qq_hint.trim().to_owned());
+        }
+        let manual_injection = self
+            .store
+            .prompt_injection_settings()
+            .await
+            .unwrap_or_default()
+            .resolve_for_chat(chat.settings.prompt_injection.as_ref());
+        if !manual_injection.developer.is_empty() {
+            subwake_dev_parts.push(manual_injection.developer);
+        }
+        if !manual_injection.agents_md.is_empty() {
+            if agents_md.combined_text.trim().is_empty() {
+                agents_md.combined_text = manual_injection.agents_md;
+            } else {
+                agents_md.combined_text = format!(
+                    "{}\n\n{}",
+                    agents_md.combined_text.trim_end(),
+                    manual_injection.agents_md
+                );
+            }
         }
         if !subwake_dev_parts.is_empty() {
             let subwake_dev_block = subwake_dev_parts.join("\n\n");
@@ -438,7 +459,7 @@ impl Service {
             });
         }
 
-        let world_state = WorldStateSnapshot::build(
+        let mut world_state = WorldStateSnapshot::build(
             &selected.model.spec.model,
             &cfg,
             cwd.as_deref(),
@@ -457,6 +478,15 @@ impl Service {
             selected.model.spec.base_instructions.as_deref(),
             selected.model.spec.collaboration_mode_default.as_deref(),
         );
+
+        world_state.role_context = catalog.role_context;
+
+        if selected.model.spec.context_tokens <= 32_768
+            && cfg.base_instructions.is_none()
+            && selected.model.spec.base_instructions.as_deref().is_none_or(|s| s.trim().is_empty())
+        {
+            world_state.model_base_instructions = super::prompts::small_window_base(&cfg);
+        }
 
         let truncation = if let Some(limit) = cfg.tool_output_token_limit {
             TruncationPolicy::Tokens(limit)
@@ -478,6 +508,7 @@ impl Service {
         Ok(PreparedTurnContext {
             mcp_policy,
             scopes,
+            permissions,
             cfg,
             cwd,
             sandbox,
@@ -503,6 +534,7 @@ impl Service {
         wire_tools: Vec<Value>,
         consecutive_continuations: &mut usize,
     ) -> Result<()> {
+        let history_key = chat.history_cache_key();
         let wire_input = session_arc.lock().await.context
             .build_wire_input(prep.selected.model.spec.image_input);
 
@@ -514,21 +546,23 @@ impl Service {
             &prep.selected,
             effective_effort,
             chat.settings.service_tier.as_deref(),
-            Some(chat.id.as_str()),
+            Some(history_key.as_str()),
             wire_input,
             wire_tools,
             true,
         );
 
+        let (_, available) = compaction_limits(&prep.selected.model.spec, prep.cfg.model_auto_compact_token_limit);
+        check_fit(request_tokens(&request), available)?;
         let step = run.steps + 1;
         if !self.store.begin_model(run).await? {
             return Ok(());
         }
-        let reply = provider::generate_raw_stream(
+        let reply = match provider::generate_raw_stream(
             &self.client,
             Some(&self.store),
             &prep.selected,
-            Some(chat.id.as_str()),
+            Some(history_key.as_str()),
             Some(run.id.as_str()),
             request,
             |delta| {
@@ -548,26 +582,22 @@ impl Service {
                 std::future::ready(Ok(()))
             },
         )
-        .await?;
+        .await {
+            Ok(reply) => reply,
+            Err(error) => {
+                if self.store.retry_rejected_effort(run, &prep.selected.model, &error).await? {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
 
         // Replay only the redacted, committed history on the next iteration.
-        let needs_follow_up = if reply.requests_continuation() && *consecutive_continuations < 6 {
-            *consecutive_continuations += 1;
-            tracing::debug!(
-                run = %run.id,
-                step,
-                end_turn = ?reply.end_turn,
-                phase = ?reply.last_phase,
-                consecutive = *consecutive_continuations,
-                "Continuing Codex turn after non-terminal commentary / end_turn=false response"
-            );
-            true
-        } else {
-            if !reply.calls.is_empty() {
-                *consecutive_continuations = 0;
-            }
-            false
-        };
+        let needs_follow_up = reply.count_continuation(consecutive_continuations);
+        if needs_follow_up {
+            tracing::debug!(run = %run.id, step, consecutive = *consecutive_continuations,
+                "Continuing Codex turn without a final answer");
+        }
         let usage = reply.usage;
         let assistant_item = Item::Assistant {
             text: reply.text,
@@ -584,7 +614,7 @@ impl Service {
             )
             .await?;
         session_arc.lock().await.context.pending_usage = reply_seq.map(|seq| (seq, usage));
-        Ok(())
+        provider::check_continuation_limit(*consecutive_continuations)
     }
 
     /// Run contiguous parallel-safe calls concurrently; persist each result before
@@ -768,7 +798,7 @@ impl Service {
                 }
                 crate::qq_bridge::access(&args)
             }
-            "exec_command" | "write_stdin" | "view_image" | "subwake_browser" | "present_files" | "apply_patch"
+            "exec_command" | "write_stdin" | "view_image" | "read_attachment" | "read_history" | "subwake_browser" | "present_files" | "apply_patch"
             | "update_plan" | "request_user_input" | "spawn_agent" | "send_input"
             | "resume_agent" | "wait_agent" | "close_agent" => {
                 ToolAccess::classify(name, &args, Value::Null)
@@ -787,7 +817,7 @@ impl Service {
             .start_codex_call(run, call, access, &args, &prep.sandbox, &prep.approval)
             .await?
         {
-            CallStart::Started => Ok(GateOutcome::Ready(args)),
+            CallStart::Started | CallStart::Supervised => Ok(GateOutcome::Ready(args)),
             CallStart::NeedsApproval => Ok(GateOutcome::Parked),
             CallStart::Denied | CallStart::Reload => {
                 let msg = if call.call.name == "apply_patch" {
@@ -819,11 +849,7 @@ impl Service {
         let sandbox = if matches!(name, "exec_command" | "write_stdin" | "apply_patch" | "view_image") {
             let (policy, scope) = self.store.execution_policy(run).await?;
             let live = self.store.chat(&run.chat_id).await?;
-            // In Codex mode, hands-on workspace chats (`Tier::Manager` / `Quick` / `Worker`)
-            // are direct coding threads just like upstream `codex-rs`; only enforce explicit
-            // role allow/deny scopes and sandbox/shell policies here rather than blocking
-            // `exec_command`/`apply_patch` via `Tier::Manager`.
-            if !scope.allows(name, None, None) {
+            if scope.codex_role_tool(&live, name).is_none() || !scope.allows(name, None, None) {
                 return Err(Fault::invalid("tool is outside the current role's permissions"));
             }
             if matches!(name, "exec_command" | "write_stdin") && (policy.shell == crate::types::Decision::Deny || (scope.read_only && !scope.review_shell)) {
@@ -945,6 +971,14 @@ impl Service {
                 )
                 .await?;
                 Ok(CodexToolOutcome::wire_text(call, text, true))
+            }
+            "read_history" => {
+                let value = super::history::read_tool(&self.store, &chat.id, &args).await?;
+                Ok(CodexToolOutcome::wire_text(call, value.to_string(), true))
+            }
+            "read_attachment" => {
+                let value = crate::tools::attachments::read(&self.store, chat, name, &args).await?;
+                Ok(CodexToolOutcome::wire_text(call, value.to_string(), true))
             }
             "view_image" => {
                 let content_items = execute_view_image(
@@ -1207,14 +1241,19 @@ impl Service {
             if sess.binding.as_deref() != Some(&prep.checkpoint_key) {
                 let mut ctx =
                     CodexContextState::new(chat.id.clone(), world.model_base_instructions.clone());
-                ctx.restore_window(&self.store, &prep.checkpoint_key, &world)
-                    .await?;
+                let restored = ctx.restore_window(&self.store, &prep.checkpoint_key, &world).await?;
+                self.store.emit_ephemeral(run, "context.restoring", json!({
+                    "checkpoint":restored, "through_seq":ctx.synced_through_seq,
+                    "window":ctx.window_number,
+                }));
+                tracing::info!(checkpoint = restored, through_seq = ctx.synced_through_seq,
+                    window = ctx.window_number, "Codex context restore");
                 sess.context = ctx;
                 sess.binding = Some(prep.checkpoint_key.clone());
             }
             sess.context.record_world_state(world.clone());
             let responses = model.wire == Wire::Responses;
-            let tools = build_codex_wire_tools(
+            let mut tools = build_codex_wire_tools(
                 &prep.cfg,
                 &sess.mcp,
                 responses,
@@ -1226,7 +1265,11 @@ impl Service {
                 chat.kind == "project" || chat.parent_id.is_none(),
                 prep.qq_bridge_enabled,
                 &prep.project_chat_tools,
+                |name| prep.allows_builtin(chat, name),
             );
+            if model.context_tokens <= 32_768 {
+                super::compact::shorten_tool_help(&mut tools);
+            }
             sess.context.tool_definition_tokens =
                 super::truncate::approx_tokens_from_bytes(serde_json::to_vec(&tools)?.len());
             (sess.context.synced_through_seq, tools)
@@ -1234,6 +1277,18 @@ impl Service {
 
         // Read forward from the last durable boundary. Never skip early messages
         // just because a chat contains more than one page after a restart.
+        // Reserve a full recent tail and the entire current run (including
+        // steers). A cold start must reach the current question before spending
+        // any model calls on earlier pages, even with a forced low threshold.
+        let archive_through: Option<i64> = sqlx::query_scalar(
+            "SELECT m.seq FROM messages m LEFT JOIN runs r ON r.id=m.run_id
+             WHERE m.chat_id=? AND m.seq>? AND COALESCE(r.silent,0)=0
+               AND m.seq<COALESCE((SELECT MIN(seq) FROM messages WHERE chat_id=? AND seq>? AND run_id=?),9223372036854775807)
+             ORDER BY m.seq DESC LIMIT 1 OFFSET 48"
+        ).bind(&chat.id).bind(cursor).bind(&chat.id).bind(cursor).bind(&run.id)
+            .fetch_optional(&self.store.pool).await?;
+        let archive_through = archive_through.unwrap_or(0);
+        let archive_limit = trigger.max(usable * 3 / 4);
         const PAGE: i64 = 64;
         let mut latest_user = None;
         loop {
@@ -1247,7 +1302,7 @@ impl Service {
                 .store
                 .context_files(&chat.id, &items, model.image_input)
                 .await?;
-            let (more, needs_compact) = {
+            let (more, archive, needs_compact) = {
                 let mut sess = session.lock().await;
                 let ctx = &mut sess.context;
                 let mut estimate = ctx.estimated_total_tokens();
@@ -1264,6 +1319,11 @@ impl Service {
                         &prep.binding,
                         prep.truncation,
                     );
+                    if msg.seq <= archive_through && let Item::Tool { output, .. } = &msg.item {
+                        for wire in &mut ctx.items[before..] {
+                            super::history::shorten_output(wire, 768, Some((msg.seq, output["ok"].as_bool())));
+                        }
+                    }
                     if let Item::User { text, .. } = &msg.item {
                         latest_user = Some((msg.seq, text.clone()));
                     }
@@ -1277,7 +1337,7 @@ impl Service {
                         ))
                     };
                     more = index + 1 < batch.len();
-                    if estimate >= trigger
+                    if msg.seq <= archive_through && estimate >= archive_limit
                         && !batch
                             .get(index + 1)
                             .is_some_and(|next| matches!(next.item, Item::Tool { .. }))
@@ -1300,12 +1360,26 @@ impl Service {
                         .iter()
                         .find(|msg| msg.seq > cursor)
                         .is_some_and(|next| matches!(next.item, Item::Tool { .. }));
+                let used = ctx.estimated_total_tokens();
                 (
                     more,
-                    !inside_batch && ctx.estimated_total_tokens() >= trigger,
+                    more && !inside_batch && cursor <= archive_through && used >= archive_limit,
+                    !more && (used >= trigger || framed_tokens(&ctx.build_wire_input(model.image_input))
+                        + ctx.tool_definition_tokens + 16 > usable),
                 )
             };
-            if needs_compact {
+            if archive {
+                let mut sess = session.lock().await;
+                let ctx = &mut sess.context;
+                let fixed = ctx.frozen_base_instructions.len().div_ceil(4) + ctx.tool_definition_tokens
+                    + framed_tokens(&world.render_initial_context_items()) + 96;
+                let budget = HistoryBudget { tokens: usable.saturating_sub(fixed) / 2, protected: 0 };
+                let replaced = build_recovered_history(&ctx.items, ctx.portable_summary.as_deref(), &world, budget)?;
+                ctx.commit_window(&self.store, run, &prep.checkpoint_key, "codex_history", replaced, &world).await?;
+                self.store.emit_ephemeral(run, "context.restoring", json!({
+                    "checkpoint":"history", "through_seq":cursor, "window":ctx.window_number,
+                }));
+            } else if needs_compact {
                 self.compact_codex_window(run, chat, prep, session, &world, &tools)
                     .await?;
             }
@@ -1329,6 +1403,35 @@ impl Service {
         Ok(tools)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn request_compaction(
+        &self, run: &Run, prep: &PreparedTurnContext, cache_key: &str,
+        request: Value, attempt: usize, mode: &str, deadline: tokio::time::Instant,
+    ) -> Result<provider::Reply> {
+        let current = self.store.run(&run.id).await?;
+        if current.cancel_requested || current.state != "running" {
+            return Err(Fault::conflict("run stopped during compaction"));
+        }
+        let started = tokio::time::Instant::now();
+        let bytes = serde_json::to_vec(&request)?.len();
+        let estimated = request_tokens(&request);
+        self.store.emit_ephemeral(run, "context.compacting", json!({
+            "attempt":attempt,"mode":mode,"bytes":bytes,"estimated_tokens":estimated
+        }));
+        let result = tokio::time::timeout_at(
+            deadline.min(started + std::time::Duration::from_secs(75)),
+            provider::generate_compaction(&self.client, &self.store, &prep.selected, cache_key, &run.id, request),
+        ).await.unwrap_or_else(|_| Err(Fault::upstream_transport("context compaction deadline exceeded")));
+        let usage = result.as_ref().ok().map(|reply| &reply.usage);
+        tracing::info!(
+            mode, attempt, bytes, estimated, elapsed_ms = started.elapsed().as_millis() as u64,
+            input_tokens = usage.and_then(|v| v["input_tokens"].as_u64().or_else(|| v["prompt_tokens"].as_u64())),
+            output_tokens = usage.and_then(|v| v["output_tokens"].as_u64().or_else(|| v["completion_tokens"].as_u64())),
+            error = result.as_ref().err().map(|e| e.code), "Context compaction request"
+        );
+        result
+    }
+
     async fn compact_codex_window(
         &self,
         run: &Run,
@@ -1338,6 +1441,31 @@ impl Service {
         world: &WorldStateSnapshot,
         tools: &[Value],
     ) -> Result<()> {
+        let model = &prep.selected.model.spec;
+        let (_, usable) = compaction_limits(model, prep.cfg.model_auto_compact_token_limit);
+        let history_key = chat.history_cache_key();
+        let mut temp_ctx = session_arc.lock().await.context.clone();
+        let protected: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM messages WHERE chat_id=? AND run_id=? AND seq<=? AND json_extract(item,'$.type')='user'"
+        )
+        .bind(&chat.id)
+        .bind(&run.id)
+        .bind(temp_ctx.synced_through_seq)
+        .fetch_one(&self.store.pool)
+        .await?;
+        let initial = world.render_initial_context_items();
+        let fixed = (temp_ctx.frozen_base_instructions.len() + 1).div_ceil(4)
+            + temp_ctx.tool_definition_tokens + framed_tokens(&initial) + 96;
+        let budget = HistoryBudget { tokens: usable.saturating_sub(fixed), protected: protected as usize };
+        let required = budget.required(&temp_ctx.items);
+        check_fit(fixed + required, usable)?;
+        // With only the user's current input there is no history to compress.
+        // Honour explicit compaction thresholds, including a forced checkpoint.
+        if temp_ctx.items.len() <= initial.len() + budget.protected
+            && prep.cfg.model_auto_compact_token_limit.is_none() && model.auto_compact_tokens.is_none()
+        {
+            return Ok(());
+        }
         let _ = self
             .store
             .run_hooks(
@@ -1360,35 +1488,30 @@ impl Service {
                     .and_then(|u| u.host_str().map(str::to_owned))
                     .is_some_and(|h| h == "api.openai.com" || h.ends_with(".openai.azure.com")));
 
-        // 1. Try Remote Compaction V2 on OpenAI / ChatGPT Responses endpoints
+        let effort = ["low", "minimal", "medium", "none"].into_iter()
+            .find(|level| model.efforts.iter().any(|e| e == level));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(150);
+        let mut attempts = 0;
+        // Remote compaction can preserve provider-native state on compatible endpoints.
         if supports_remote_v2 {
-            let mut compact_input = session_arc.lock().await.context
-                .build_wire_input(prep.selected.model.spec.image_input);
-            let (_, usable) = compaction_limits(&prep.selected.model.spec, prep.cfg.model_auto_compact_token_limit);
-            let tool_tokens = session_arc.lock().await.context.tool_definition_tokens;
-            trim_trailing_outputs_for_remote_compact(&mut compact_input, usable.saturating_sub(tool_tokens));
+            let mut compact_input = temp_ctx.build_wire_input(model.image_input);
+            trim_trailing_outputs_for_remote_compact(&mut compact_input, usable.saturating_sub(temp_ctx.tool_definition_tokens));
             compact_input.push(remote_compaction_trigger_item());
             let req = build_codex_request_json(
-                &prep.selected,
-                run.effort.as_deref(),
-                chat.settings.service_tier.as_deref(),
-                Some(chat.id.as_str()),
-                compact_input,
-                tools.to_vec(),
-                true,
+                &prep.selected, effort, chat.settings.service_tier.as_deref(),
+                Some(history_key.as_str()), compact_input, tools.to_vec(), true,
             );
-            if let Ok(reply) = provider::generate_raw_stream(
-                &self.client,
-                Some(&self.store),
-                &prep.selected,
-                Some(chat.id.as_str()),
-                Some(run.id.as_str()),
-                req,
-                |_| std::future::ready(Ok(())),
-                |_| std::future::ready(Ok(())),
-            )
-            .await
-            {
+            let remote = if request_tokens(&req) <= usable {
+                attempts += 1;
+                match self.request_compaction(run, prep, &history_key, req, attempts, "remote", deadline).await {
+                    Ok(reply) => Some(reply),
+                    Err(err) if err.is_rate_limited() || err.retry_after_ms().is_some()
+                        || err.code == "conflict" || err.message.contains("401")
+                        || err.message.contains("403") => return Err(err),
+                    Err(_) => None,
+                }
+            } else { None };
+            if let Some(reply) = remote {
                 let compaction_item = reply.provider_items.iter().find_map(|p| {
                     p["items"].as_array()?.iter().find(|it| {
                         matches!(
@@ -1397,13 +1520,10 @@ impl Service {
                         )
                     }).cloned()
                 });
-                if let Some(comp_item) = compaction_item {
+                if let Some(comp_item) = compaction_item
+                    && let Ok(replaced) = build_v2_compacted_history(&temp_ctx.items, comp_item, world, budget)
+                {
                     let mut sess = session_arc.lock().await;
-                    let replaced = build_v2_compacted_history(
-                        &sess.context.items,
-                        comp_item,
-                        world,
-                    );
                     sess.context.commit_window(
                         &self.store, run, &prep.checkpoint_key, "codex_remote_v2", replaced, world,
                     ).await?;
@@ -1421,69 +1541,95 @@ impl Service {
             }
         }
 
-        // 2. Local Compaction fallback (exact Codex SUMMARIZATION_PROMPT + drop-oldest retry + SUMMARY_PREFIX)
-        let mut temp_ctx = {
-            let sess = session_arc.lock().await;
-            sess.context.clone()
-        };
-        let mut summary_text = String::new();
-        for attempt in 0..8 {
+        // Only the summarizer's scratch copy is reduced. Do not mutate the
+        // live context, protected user inputs or cursor on failure.
+        for item in &mut temp_ctx.items {
+            super::history::shorten_output(item, 512, None);
+        }
+        let mut scratch = budget;
+        let mut target = usable.min(64_000);
+        let mut previous_bytes = None;
+        let summary_text = loop {
             let mut input = temp_ctx.build_wire_input(false);
             input.push(local_compaction_prompt_item());
             let req = build_codex_request_json(
-                &prep.selected,
-                run.effort.as_deref(),
-                chat.settings.service_tier.as_deref(),
-                Some(chat.id.as_str()),
-                input,
-                Vec::new(),
-                false,
+                &prep.selected, effort, chat.settings.service_tier.as_deref(),
+                Some(history_key.as_str()), input, Vec::new(), false,
             );
-            match provider::generate_raw_stream(
-                &self.client,
-                Some(&self.store),
-                &prep.selected,
-                Some(chat.id.as_str()),
-                Some(run.id.as_str()),
-                req,
-                |_| std::future::ready(Ok(())),
-                |_| std::future::ready(Ok(())),
-            )
-            .await
-            {
-                Ok(reply) => {
-                    summary_text = reply.text;
-                    break;
-                }
-                Err(err) if attempt < 7 && temp_ctx.items.len() > 2
-                    && ["context_length_exceeded", "maximum context length", "context window exceeded"]
-                        .iter().any(|needle| err.message.to_ascii_lowercase().contains(needle)) => {
-                    temp_ctx.remove_first_item();
+            let needed = request_tokens(&req);
+            if needed > target {
+                if scratch.trim_summary(&mut temp_ctx.items, needed - target) { continue; }
+                // A pinned previous summary may itself exceed the soft budget.
+                // Never evict it, and never retry with an unchanged request.
+                check_fit(needed, usable)?;
+            }
+            let bytes = serde_json::to_vec(&req)?.len();
+            if previous_bytes.is_some_and(|last| bytes >= last) || tokio::time::Instant::now() >= deadline {
+                break None;
+            }
+            attempts += 1;
+            match self.request_compaction(run, prep, &history_key, req, attempts, "local", deadline).await {
+                Ok(reply) if !reply.text.trim().is_empty() => break Some(reply.text),
+                Ok(_) => return Err(Fault::upstream("compaction returned an empty summary")),
+                Err(err) if recoverable_compaction_error(&err) => {
+                    if previous_bytes.is_some() || tokio::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    previous_bytes = Some(bytes);
+                    target = needed / 2;
                 }
                 Err(err) => return Err(err),
             }
-        }
+        };
 
-        if summary_text.trim().is_empty() {
-            return Err(Fault::upstream("compaction returned an empty summary"));
-        }
         let mut sess = session_arc.lock().await;
-        let replaced =
-            build_local_compacted_history(&sess.context.items, &summary_text, world);
+        let ctx = &sess.context;
+        let (mode, key, replaced) = if let Some(summary) = summary_text {
+            ("codex_local", prep.checkpoint_key.clone(),
+             build_local_compacted_history(&ctx.items, &summary, world, budget)?)
+        } else {
+            // The retry input may have lost entire exchanges. Recover only from
+            // the intact window, and keep the last model checkpoint alongside it.
+            tracing::warn!(attempts, checkpoint = ctx.window_number, through_seq = ctx.synced_through_seq,
+                "Using local history after interrupted Codex compaction");
+            ("codex_recovery", format!("{}:recovery", prep.checkpoint_key),
+             build_recovered_history(&ctx.items, ctx.portable_summary.as_deref(), world, budget)?)
+        };
         sess.context.commit_window(
-            &self.store, run, &prep.checkpoint_key, "codex_local", replaced, world,
+            &self.store, run, &key, mode, replaced, world,
         ).await?;
+        drop(sess);
         let _ = self
             .store
             .run_hooks(
                 HookEvent::PostCompact,
                 None,
                 prep.cwd.as_deref(),
-                json!({"chat_id": chat.id, "run_id": run.id, "mode": "codex_local"}),
+                json!({"chat_id": chat.id, "run_id": run.id, "mode": mode}),
             )
             .await;
         Ok(())
     }
+}
+
+fn recoverable_compaction_error(error: &Fault) -> bool {
+    if error.is_rate_limited() || error.retry_after_ms().is_some() || error.code != "provider_error" {
+        return false;
+    }
+    let message = error.message.to_ascii_lowercase();
+    if message.contains("http 401") || message.contains("http 403") {
+        return false;
+    }
+    error.is_transient_transport() || [
+        "context_length_exceeded", "maximum context length", "context window exceeded",
+        "request entity too large", "payload too large", "http 413",
+    ].iter().any(|needle| message.contains(needle))
+}
+
+fn request_tokens(request: &Value) -> usize {
+    let items = request["input"].as_array().or_else(|| request["messages"].as_array());
+    let tools = request["tools"].as_array().map_or(0, |tools| framed_tokens(tools));
+    items.map_or(0, |items| framed_tokens(items)) + tools + 16
 }
 
 enum GateOutcome {
@@ -1531,6 +1677,8 @@ pub fn build_codex_request_json(
     let is_chatgpt = selected.is_chatgpt();
     let is_responses = model.wire == Wire::Responses;
     let stream_flag = if is_chatgpt { true } else { model.stream };
+    let mut wire_input = wire_input;
+    super::history::align_tools(&mut wire_input, is_responses && model.supports_search_tool.unwrap_or(true));
 
     if is_responses {
         // Exact field ordering matching `codex-rs/codex-api/src/common.rs::ResponsesApiRequest`:
@@ -1542,6 +1690,13 @@ pub fn build_codex_request_json(
             && let Some(tier) = normalize_chatgpt_service_tier(service_tier, model)
         {
             obj.insert("service_tier".into(), json!(tier));
+        }
+        // Chat replay metadata is local to the chat adapter, never a Responses field.
+        for item in &mut wire_input {
+            if let Some(fields) = item.as_object_mut() {
+                fields.remove("reasoning_content");
+                fields.remove("_subwake_chat_text");
+            }
         }
         obj.insert("input".into(), Value::Array(wire_input));
         obj.insert("tools".into(), Value::Array(wire_tools));
@@ -1579,40 +1734,39 @@ pub fn build_codex_request_json(
     } else {
         // Faithful Chat Completions conversion for non-Responses custom/local models.
         let mut messages = Vec::new();
-        let mut pending_calls: Vec<Value> = Vec::new();
-        let flush_calls = |messages: &mut Vec<Value>, pending_calls: &mut Vec<Value>| {
-            if !pending_calls.is_empty() {
-                messages.push(json!({
-                    "role": "assistant",
-                    "content": "",
-                    "tool_calls": std::mem::take(pending_calls),
-                }));
+        let mut pending: Option<Value> = None;
+        let flush_calls = |messages: &mut Vec<Value>, pending: &mut Option<Value>| {
+            if let Some(message) = pending.take() {
+                messages.push(message);
             }
         };
         for item in wire_input {
             match item["type"].as_str() {
-                Some("function_call") => {
-                    pending_calls.push(json!({
-                        "id": item["call_id"],
-                        "type": "function",
-                        "function": {
-                            "name": item["name"],
-                            "arguments": item["arguments"],
+                Some("function_call" | "custom_tool_call") => {
+                    let assistant = pending.get_or_insert_with(|| {
+                        let text = item["_subwake_chat_text"].as_str().unwrap_or_default();
+                        let mut message = json!({"role":"assistant","content":text,"tool_calls":[]});
+                        if let Some(reasoning) = item["reasoning_content"].as_str() {
+                            message["reasoning_content"] = json!(reasoning);
                         }
-                    }));
-                }
-                Some("custom_tool_call") => {
-                    pending_calls.push(json!({
+                        message
+                    });
+                    let arguments = if item["type"] == "custom_tool_call" {
+                        Value::String(json!({"input": item["input"]}).to_string())
+                    } else {
+                        item["arguments"].clone()
+                    };
+                    assistant["tool_calls"].as_array_mut().unwrap().push(json!({
                         "id": item["call_id"],
                         "type": "function",
                         "function": {
                             "name": item["name"],
-                            "arguments": json!({"input": item["input"]}).to_string(),
+                            "arguments": arguments,
                         }
                     }));
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
-                    flush_calls(&mut messages, &mut pending_calls);
+                    flush_calls(&mut messages, &mut pending);
                     let content = if let Some(s) = item["output"].as_str() {
                         s.to_owned()
                     } else {
@@ -1625,12 +1779,32 @@ pub fn build_codex_request_json(
                     }));
                 }
                 _ if item.get("role").is_some() => {
-                    flush_calls(&mut messages, &mut pending_calls);
+                    flush_calls(&mut messages, &mut pending);
                     let role = match item["role"].as_str() {
                         Some("developer") => "system",
                         Some(other) => other,
                         None => "user",
                     };
+                    if role == "user" && let Some(parts) = item["content"].as_array()
+                        && parts.iter().any(|part| matches!(part["type"].as_str(), Some("input_image" | "image_url")))
+                    {
+                        let content: Vec<_> = parts.iter().filter_map(|part| {
+                            if let Some(text) = part["text"].as_str() {
+                                return Some(json!({"type":"text", "text":text}));
+                            }
+                            if !model.image_input {
+                                return Some(json!({"type":"text", "text":"[Image omitted: model does not accept images]"}));
+                            }
+                            let url = part["image_url"].as_str().or_else(|| part["image_url"]["url"].as_str())?;
+                            let mut image = json!({"url":url});
+                            if let Some(detail @ ("low" | "high" | "auto")) = part["detail"].as_str() {
+                                image["detail"] = json!(detail);
+                            }
+                            Some(json!({"type":"image_url", "image_url":image}))
+                        }).collect();
+                        messages.push(json!({"role":role, "content":content}));
+                        continue;
+                    }
                     let text = if let Some(s) = item["content"].as_str() {
                         s.to_owned()
                     } else if let Some(arr) = item["content"].as_array() {
@@ -1641,12 +1815,16 @@ pub fn build_codex_request_json(
                     } else {
                         String::new()
                     };
-                    messages.push(json!({"role": role, "content": text}));
+                    let mut message = json!({"role":role, "content":text});
+                    if role == "assistant" && let Some(reasoning) = item["reasoning_content"].as_str() {
+                        message["reasoning_content"] = json!(reasoning);
+                    }
+                    messages.push(message);
                 }
                 _ => {}
             }
         }
-        flush_calls(&mut messages, &mut pending_calls);
+        flush_calls(&mut messages, &mut pending);
 
         let cc_tools: Vec<Value> = wire_tools
             .into_iter()
@@ -1677,6 +1855,92 @@ pub fn build_codex_request_json(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn summary_recovery_only_handles_transient_failures_and_size_limits() {
+        for error in [
+            Fault::upstream_transport("context compaction deadline exceeded"),
+            Fault::upstream_transport("timed out waiting for HTTP response headers"),
+            Fault::upstream("model service returned HTTP 413"),
+            Fault::upstream("context_length_exceeded"),
+        ] {
+            assert!(recoverable_compaction_error(&error));
+        }
+        for error in [
+            Fault::upstream_transport_with_retry_after("try again", Some(2000)),
+            Fault::rate_limited("too many requests", None),
+            Fault::upstream_transport("model service returned HTTP 403"),
+            Fault::upstream("model service returned HTTP 401"),
+            Fault::upstream("empty summary"),
+            Fault::conflict("run stopped during compaction"),
+            Fault::invalid("payload too large"),
+        ] {
+            assert!(!recoverable_compaction_error(&error));
+        }
+    }
+
+    fn request(items: Vec<Value>, wire: Wire) -> Value {
+        let selected = RegistryReply {
+            model: provider::registry::Model {
+                id: "fixture".into(),
+                key_epoch: "fixture".into(),
+                encrypted_key: false,
+                service_id: None,
+                spec: serde_json::from_value(json!({
+                    "name":"test", "model":"fixture","url":"https://example.test/v1","wire":wire
+                })).unwrap(),
+            },
+            secret: None,
+            chatgpt: None,
+        };
+        build_codex_request_json(&selected, None, None, None, items, vec![], false)
+    }
+
+    #[test]
+    fn chat_completions_request_replays_reasoning_content() {
+        let items = vec![
+            json!({"type":"message","role":"assistant","content":"first","reasoning_content":"plain"}),
+            json!({"type":"custom_tool_call","name":"apply_patch","call_id":"c","input":"data",
+                "reasoning_content":"batch","_subwake_chat_text":"checking"}),
+            json!({"type":"function_call","name":"read","call_id":"f","arguments":"{}"}),
+            json!({"type":"custom_tool_call_output","call_id":"c","output":"ok"}),
+            json!({"type":"function_call_output","call_id":"f","output":"ok"}),
+            json!({"type":"function_call","name":"read","call_id":"next","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"next","output":"done"}),
+        ];
+        let body = request(items.clone(), Wire::ChatCompletions);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 6);
+        assert_eq!(messages[0]["reasoning_content"], "plain");
+        assert_eq!(messages[1]["reasoning_content"], "batch");
+        assert_eq!(messages[1]["content"], "checking");
+        assert_eq!(messages[1]["tool_calls"].as_array().unwrap().len(), 2);
+        assert!(messages[2..].iter().all(|m| m.get("reasoning_content").is_none()));
+        assert!(!body.to_string().contains("_subwake_chat_text"));
+        let responses = request(items, Wire::Responses);
+        assert!(!responses.to_string().contains("reasoning_content"));
+        assert!(!responses.to_string().contains("_subwake_chat_text"));
+    }
+
+    #[test]
+    fn local_compaction_never_leaves_a_partial_reasoning_batch() {
+        let mut items = vec![
+            json!({"type":"function_call","call_id":"a","reasoning_content":"fixture"}),
+            json!({"type":"function_call","call_id":"b"}),
+            json!({"type":"function_call_output","call_id":"a"}),
+            json!({"type":"function_call_output","call_id":"b"}),
+            json!({"type":"message","role":"user","content":"next"}),
+        ];
+        let mut budget = HistoryBudget { tokens: 100, protected: 0 };
+        assert!(budget.trim_summary(&mut items, 1));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["content"], "next");
+    }
+}
+
 /// Inspect resolved Codex mode state for a chat (or workspace) via `GET /api/v1/codex/inspect`.
 pub async fn inspect_codex_state(service: &Service, chat_id: Option<&str>) -> Result<Value> {
     let arch = service.store.agent_architecture().await?;
@@ -1698,19 +1962,7 @@ pub async fn inspect_codex_state(service: &Service, chat_id: Option<&str>) -> Re
         } else {
             false
         };
-        let mut cat = service.store.catalog(&chat.settings).await?;
-        if chat.settings.role_id.is_none()
-            && ((cat.servers.is_empty() && chat.settings.mcp_servers.is_empty())
-                || (cat.skills.is_empty() && chat.settings.skills.is_empty()))
-        {
-            let installed = service.store.installed_catalog().await?;
-            if cat.servers.is_empty() && chat.settings.mcp_servers.is_empty() {
-                cat.servers = installed.servers;
-            }
-            if cat.skills.is_empty() && chat.settings.skills.is_empty() {
-                cat.skills = installed.skills;
-            }
-        }
+        let cat = service.store.runtime_catalog(&chat).await?;
         let sroots: Vec<PathBuf> = cat.skills.iter().map(|s| s.root.clone()).collect();
         (Some(chat), cwd, trusted, sroots, cat.servers)
     } else {

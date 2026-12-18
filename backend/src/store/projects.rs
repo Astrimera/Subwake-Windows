@@ -54,16 +54,20 @@ pub(super) async fn project_manager(
     Ok(chat)
 }
 
+// Keep the project as the owner of its chats and history. Only explicit
+// registration of the same root can bring it back into the live catalog.
 pub(super) async fn require_registered(db: &mut SqliteConnection, id: &str) -> Result<Project> {
-    sqlx::query_as("SELECT * FROM projects WHERE id=? AND removed=0")
+    sqlx::query_as("SELECT p.* FROM projects p WHERE p.id=? AND NOT EXISTS
+        (SELECT 1 FROM preferences WHERE key='project_removed:'||p.id)")
         .bind(id)
         .fetch_optional(db)
         .await?
-        .ok_or_else(|| Fault::missing("project"))
+        .ok_or_else(|| Fault::missing("registered project"))
 }
 
 async fn registered(db: &mut SqliteConnection) -> Result<Vec<Project>> {
-    Ok(sqlx::query_as("SELECT * FROM projects WHERE removed=0 ORDER BY title,id")
+    Ok(sqlx::query_as("SELECT p.* FROM projects p WHERE NOT EXISTS
+        (SELECT 1 FROM preferences WHERE key='project_removed:'||p.id) ORDER BY title,id")
         .fetch_all(db)
         .await?)
 }
@@ -154,11 +158,12 @@ impl Store {
         let input = Input {
             text: message.text,
             files: Vec::new(),
+            injected_prefix: None,
         };
         input.validate()?;
         // A retry can arrive after the steered turn has already finished.
-        let prior: Option<(String, bool, String)> = sqlx::query_as(
-            "SELECT r.id, r.request_key<>i.request_key, json_extract(i.item,'$.text')
+        let prior: Option<(String, bool, String, Option<String>)> = sqlx::query_as(
+            "SELECT r.id, r.request_key<>i.request_key, json_extract(i.item,'$.text'), i.deleted_item_hash
              FROM inputs i JOIN runs r ON r.id=i.run_id
              WHERE r.chat_id=? AND i.request_key=?",
         )
@@ -166,8 +171,13 @@ impl Store {
         .bind(&key)
         .fetch_optional(&mut *tx)
         .await?;
-        let (run_id, steered) = if let Some((id, steered, text)) = prior {
-            if text != input.text {
+        let (run_id, steered) = if let Some((id, steered, text, deleted)) = prior {
+            let mismatch = if let Some(hash) = deleted {
+                crate::types::digest(&serde_json::to_vec(&crate::types::Item::from(input.clone()))?) != hash
+            } else {
+                text != input.text
+            };
+            if mismatch {
                 return Err(Fault::conflict(
                     "this dispatch already represents different input",
                 ));
@@ -220,7 +230,17 @@ impl Store {
     }
 
     pub async fn create_project(&self, title: String, root: String) -> Result<Project> {
-        self.save_project(root, Some(&title), None)
+        self.save_project(root, Some(&title), None, None)
+            .await
+            .map(|(project, _)| project)
+    }
+
+    pub(crate) async fn open_project_folder(
+        &self,
+        root: String,
+        restore_id: Option<&str>,
+    ) -> Result<Project> {
+        self.save_project(root, None, None, restore_id)
             .await
             .map(|(project, _)| project)
     }
@@ -235,7 +255,7 @@ impl Store {
         if !call.approved && !self.global_permissions().await?.full_access {
             return Err(Fault::conflict("project registration requires user approval"));
         }
-        self.save_project(root, title, Some(run)).await
+        self.save_project(root, title, Some(run), None).await
     }
 
     async fn save_project(
@@ -243,6 +263,7 @@ impl Store {
         root: String,
         title: Option<&str>,
         coordinator: Option<&Run>,
+        restore_id: Option<&str>,
     ) -> Result<(Project, bool)> {
         let model_selected = coordinator.is_some();
         let root = tokio::task::spawn_blocking(move || if model_selected {
@@ -260,6 +281,9 @@ impl Store {
         let path = root
             .to_str()
             .ok_or_else(|| Fault::invalid("project path must be Unicode"))?;
+        // A folder selection supplies no new name. Reuse an existing title,
+        // including on restore. Explicit titles still support renaming via API.
+        let preserve_title = title.is_none() || model_selected;
         let title = title.unwrap_or_else(|| {
             root.file_name()
                 .and_then(|name| name.to_str())
@@ -267,35 +291,45 @@ impl Store {
         });
         nonempty(title, 256, "project title")?;
         let mut tx = self.write().await?;
-        let existing = if let Some(run) = coordinator {
+        if let Some(run) = coordinator {
             assert_active(&mut tx, run).await?;
-            sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE root=? AND removed=0")
+        }
+        let existing = if preserve_title {
+            sqlx::query_as::<_, Project>("SELECT * FROM projects WHERE root=?")
                 .bind(path)
                 .fetch_optional(&mut *tx)
                 .await?
         } else {
             None
         };
+        // A stale Undo must not register a new folder or trust a different project.
+        if let Some(expected) = restore_id {
+            let removed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM preferences WHERE key=?)")
+                .bind(format!("project_removed:{expected}"))
+                .fetch_one(&mut *tx)
+                .await?;
+            if !removed || existing.as_ref().is_none_or(|p| p.id != expected) {
+                return Err(Fault::conflict("project folder changed since removal"));
+            }
+        }
         if let Some(project) = existing.as_ref().filter(|p| p.workspace_trusted) {
             return Ok((project.clone(), false));
         }
         let title = existing.as_ref().map_or(title, |project| project.title.as_str());
-        let restored: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM projects WHERE root=? AND removed=1)",
-        )
-        .bind(path)
-        .fetch_one(&mut *tx)
-        .await?;
         let project: Project = sqlx::query_as(
             "INSERT INTO projects(id,title,root) VALUES(?,?,?)
-             ON CONFLICT(root) DO UPDATE SET title=excluded.title,workspace_trusted=1,removed=0
-             RETURNING *",
+             ON CONFLICT(root) DO UPDATE SET title=excluded.title,workspace_trusted=1 RETURNING *",
         )
         .bind(id())
         .bind(title)
         .bind(path)
         .fetch_one(&mut *tx)
         .await?;
+        let restored = sqlx::query("DELETE FROM preferences WHERE key=?")
+            .bind(format!("project_removed:{}", project.id))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected() != 0;
         event(
             &mut tx,
             "project.saved",
@@ -309,29 +343,12 @@ impl Store {
         Ok((project, existing.is_none()))
     }
 
-    // Older clients remove by ID only. New clients also bind confirmation to
-    // the path shown in the dialog, even if the directory no longer exists.
-    pub async fn remove_project(&self, project_id: &str) -> Result<()> {
-        self.remove_project_if_current(project_id, None).await
-    }
-
-    pub(crate) async fn remove_project_if_current(
-        &self,
-        key: &str,
-        previous_root: Option<&str>,
-    ) -> Result<()> {
+    pub(crate) async fn remove_project(&self, key: &str, previous_root: &str) -> Result<()> {
         let mut tx = self.write().await?;
-        let Some(project) = sqlx::query_as::<_, Project>(
-            "SELECT * FROM projects WHERE id=? AND removed=0",
-        )
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await?
-        else {
-            // Retrying a completed removal is harmless.
-            return Ok(());
-        };
-        if previous_root.is_some_and(|root| root != project.root) {
+        // The folder may already be gone. Compare the stored path without
+        // touching the filesystem or requiring the old directory to exist.
+        let project = require_registered(&mut tx, key).await?;
+        if project.root != previous_root {
             return Err(Fault::conflict("project folder changed since selection"));
         }
         ensure_idle(&mut tx, key).await?;
@@ -344,7 +361,11 @@ impl Store {
         if scheduled {
             return Err(Fault::conflict("pause project responsibilities before removing it"));
         }
-        sqlx::query("UPDATE projects SET removed=1,workspace_trusted=0 WHERE id=?")
+        sqlx::query("INSERT INTO preferences(key,value) VALUES(?, '1')")
+            .bind(format!("project_removed:{key}"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE projects SET workspace_trusted=0 WHERE id=?")
             .bind(key)
             .execute(&mut *tx)
             .await?;
@@ -358,6 +379,70 @@ impl Store {
             .await?;
         event(&mut tx, "project.removed", None, None, None, json!({"project_id":key})).await?;
         self.commit(tx).await
+    }
+
+    /// A folder picker and explicit confirmation authorize the replacement root.
+    /// Keep the project, chats and history. Folder-specific grants don't transfer.
+    pub(crate) async fn relocate_project(
+        &self,
+        key: &str,
+        previous_root: &str,
+        root: String,
+    ) -> Result<Project> {
+        let root = tokio::task::spawn_blocking(move || absolute_directory(&root))
+            .await
+            .map_err(Fault::internal)??;
+        if root.starts_with(&self.root) || self.root.starts_with(&root) {
+            return Err(Fault::invalid("project and Subwake storage must be separate directories"));
+        }
+        let path = root.to_str().ok_or_else(|| Fault::invalid("project path must be Unicode"))?;
+        let mut tx = self.write().await?;
+        let old = require_registered(&mut tx, key).await?;
+        if path == old.root {
+            return Ok(old);
+        }
+        if old.root != previous_root {
+            return Err(Fault::conflict("project folder changed since selection"));
+        }
+        let taken: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM projects WHERE root=?)")
+            .bind(path)
+            .fetch_one(&mut *tx)
+            .await?;
+        if taken {
+            return Err(Fault::conflict("folder belongs to another project"));
+        }
+        ensure_idle(&mut tx, key).await?;
+        sqlx::query("DELETE FROM project_mcp_consents WHERE project_id=?")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM preferences WHERE key IN (?,?)")
+            .bind(format!("project_hooks:{key}:{}", old.root))
+            .bind(format!("project_hooks:{key}:{path}"))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM responsibility_probe_slots WHERE responsibility_id IN
+                       (SELECT id FROM responsibilities WHERE project_id=?)")
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        // Invalidate any outstanding scheduler observations for the old folder.
+        sqlx::query("UPDATE responsibilities SET revision=revision+1,updated_at=? WHERE project_id=?")
+            .bind(crate::types::now())
+            .bind(key)
+            .execute(&mut *tx)
+            .await?;
+        let project: Project = sqlx::query_as(
+            "UPDATE projects SET root=?,workspace_trusted=1 WHERE id=? RETURNING *",
+        )
+        .bind(path)
+        .bind(key)
+        .fetch_one(&mut *tx)
+        .await?;
+        event(&mut tx, "project.saved", None, None, None, json!({"project_id":key,"relocated":true})).await?;
+        super::emit(&mut tx, "responsibility.changed", json!({"project_id":key})).await?;
+        self.commit(tx).await?;
+        Ok(project)
     }
 
     pub async fn projects(&self) -> Result<Vec<Project>> {

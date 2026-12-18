@@ -434,7 +434,7 @@ async fn discover(
 }
 
 impl Store {
-    pub async fn probe_mcp(&self, id: &str, client: &Client) -> Result<Value> {
+    pub async fn probe_mcp(&self, id: &str, client: &Client, details: bool) -> Result<Value> {
         let entry = self.mcp_entry(id).await?;
         let (connection, tools) = tokio::time::timeout(
             Duration::from_secs(30),
@@ -442,8 +442,24 @@ impl Store {
         )
         .await
         .map_err(|_| Fault::upstream("MCP discovery timed out"))??;
-        Ok(json!({"id":id,"connection":connection.description(),
-            "tools":tools.into_iter().map(|(_,name,_)|name).collect::<Vec<_>>()}))
+        // Agent callers and older clients only request the compact name list.
+        let tools = tools
+            .into_iter()
+            .map(|(definition, name, _)| {
+                if !details {
+                    return Value::String(name);
+                }
+                let prefix = format!("{} / {}. ", entry.spec.name, name);
+                let description = definition.description.strip_prefix(&prefix)
+                    .unwrap_or(&definition.description);
+                json!({
+                    "name": name,
+                    "description": description,
+                    "inputSchema": definition.parameters,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"id":id, "connection":connection.description(), "tools":tools}))
     }
 }
 

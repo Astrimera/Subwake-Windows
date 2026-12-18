@@ -156,6 +156,16 @@ pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value, app
         }
     }
     let body = args.body.map_or(Value::Object(Map::new()), Value::Object);
+    if matches!(action.name, "cli.create" | "cli.update" | "cli.remove") {
+        let requested = body["kind"].as_str()
+            .and_then(crate::acp::adapters::normalize_kind)
+            .is_some_and(crate::acp::desktop::is_kind);
+        let existing = action.name != "cli.create"
+            && service.store.acp_worker(args.id.as_deref().unwrap_or_default()).await?.protocol == "desktop";
+        if requested || existing {
+            return Err(Fault::invalid("请由用户在桌面接入面板选择、修改或解除会话通道绑定。"));
+        }
+    }
     validate_model_credentials(action.name, &body)?;
     if action.name == "responsibility.update" && body["paused"] == false && body["plan"].is_null() {
         let key = args.id.as_deref().unwrap_or_default();
@@ -238,10 +248,16 @@ pub(crate) async fn execute(service: Arc<Service>, chat: &Chat, args: Value, app
 fn redact(value: &mut Value) {
     match value {
         Value::Object(fields) => {
+            if fields.get("protocol").and_then(Value::as_str) == Some("desktop") {
+                fields.remove("command");
+                fields.remove("args_json");
+            }
             fields.retain(|key, _| {
                 !matches!(
                     key.to_ascii_lowercase().as_str(),
                     "headers"
+                        | "desktop_channels"
+                        | "desktop_config"
                         | "env"
                         | "env_json"
                         | "api_key"
@@ -324,6 +340,14 @@ mod tests {
         assert!(root["groups"].as_array().unwrap().contains(&json!("cli")));
         assert!(root["groups"].as_array().unwrap().contains(&json!("memory")));
         assert!(root["groups"].as_array().unwrap().contains(&json!("system")));
+    }
+
+    #[test]
+    fn desktop_window_details_stay_in_the_local_panel() {
+        let mut data = json!({"detected":[{"desktop_channels":[{"title":"private"}],"desktop_config":"fixture"}],
+            "items":[{"protocol":"desktop", "command":"handle", "args_json":"anchor", "name":"selected"}]});
+        redact(&mut data);
+        assert_eq!(data, json!({"detected":[{}],"items":[{"protocol":"desktop","name":"selected"}]}));
     }
 
     #[test]

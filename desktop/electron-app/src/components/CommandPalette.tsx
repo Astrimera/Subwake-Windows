@@ -1,5 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AppPageId, SessionSummary, ThemePreference } from "../types/protocol";
+import { settingsShortcuts, type SettingsTarget } from "../lib/settingsSearch";
+import { catalogSearch } from "../lib/catalogSearch";
+import type { DraftLocation } from "../lib/composerDraft";
+import type { AppPageId, SessionSummary, ThemePreference, V1Project } from "../types/protocol";
+import type { ResponsibilityView } from "../lib/responsibilities";
+import { workScheduleLabel } from "../lib/workSchedule";
 import { useI18n } from "../i18n";
 import { ACTIVE_AGENT_STATUSES, cn } from "../lib/format";
 import {
@@ -34,7 +39,14 @@ import {
 
 export interface CommandPaletteProps {
   open: boolean;
+  drafts: DraftLocation[];
+  draftsOnly: boolean;
+  onChangeDraftsOnly: (only: boolean) => void;
+  onResumeDraft: (draft: DraftLocation) => void;
   sessions: SessionSummary[];
+  projects?: ReadonlyMap<string, V1Project>;
+  plans?: ResponsibilityView[];
+  onOpenPlan?: (id: string) => void;
   coordinatorName?: string | null;
   onClose: () => void;
   onSelectSession: (id: string) => void;
@@ -43,6 +55,9 @@ export interface CommandPaletteProps {
   onNewProject: () => void;
   onOpenGlobal: () => void;
   onOpenHistory: () => void;
+  onSearchHistory?: (query: string) => void;
+  onOpenSetting?: (target: SettingsTarget) => void;
+  developerMode?: boolean;
   onOpenModels: () => void;
   onOpenCliWorkers?: () => void;
   onOpenMonitor: () => void;
@@ -54,7 +69,7 @@ export interface CommandPaletteProps {
 
 interface PaletteItem {
   id: string;
-  group: "actions" | "sessions" | "appearance";
+  group: "actions" | "sessions" | "appearance" | "plans";
   label: string;
   subtitle?: string;
   keywords: string;
@@ -66,14 +81,16 @@ interface PaletteItem {
   run: () => void;
 }
 
-function matchesQuery(item: PaletteItem, terms: string[]): boolean {
-  if (terms.length === 0) return true;
-  const haystack = `${item.label} ${item.subtitle || ""} ${item.keywords}`.toLowerCase();
-  return terms.every((term) => haystack.includes(term));
-}
 
 export function CommandPalette({
   open,
+  drafts,
+  draftsOnly,
+  onChangeDraftsOnly,
+  onResumeDraft,
+  projects,
+  plans,
+  onOpenPlan,
   sessions,
   coordinatorName = null,
   onClose,
@@ -84,6 +101,9 @@ export function CommandPalette({
   onOpenGlobal,
   onOpenHistory,
   onOpenModels,
+  onSearchHistory,
+  onOpenSetting,
+  developerMode = false,
   onOpenCliWorkers,
   onOpenMonitor,
   onOpenHarnessImport,
@@ -94,17 +114,25 @@ export function CommandPalette({
   const { locale, setPreference: setLocalePref, t } = useI18n();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const listId = React.useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   useEffect(() => {
     if (!open) return;
+    const opener = document.activeElement;
     setQuery("");
     setActiveIndex(0);
     const frame = window.requestAnimationFrame(() => {
       inputRef.current?.focus();
     });
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (opener instanceof HTMLElement && opener.isConnected && opener.getClientRects().length &&
+          document.activeElement === document.body) {
+        opener.focus({ preventScroll: true });
+      }
+    };
   }, [open]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
@@ -112,6 +140,7 @@ export function CommandPalette({
       {
         id: "act:new-chat",
         group: "actions",
+        shortcut: "Ctrl+N",
         label: t("command.newChat"),
         keywords: "new chat conversation compose 新对话 新建对话 独立",
         icon: <IconCompose size={15} />,
@@ -158,7 +187,7 @@ export function CommandPalette({
               group: "actions" as const,
               label: t("command.openCliWorkers"),
               keywords:
-                "cli acp worker antigravity agy claude codex gemini opencode aider 外部 终端 连接 接入",
+                "cli acp worker antigravity agy claude codex gemini opencode aider chatgpt desktop windows 外部 终端 连接 接入 桌面 窗口",
               icon: <IconTerminal size={15} />,
               run: onOpenCliWorkers,
             },
@@ -235,10 +264,20 @@ export function CommandPalette({
               run: () => onNavigatePage("automations"),
             },
             {
+              id: "act:page-browser",
+              group: "actions" as const,
+              label: t("nav.browser"),
+              keywords: "内置浏览器 网页 分屏 browser web",
+              icon: <IconGlobe size={15} />,
+              shortcut: "Ctrl+9",
+              run: () => onNavigatePage("browser"),
+            },
+            {
               id: "act:page-settings",
               group: "actions" as const,
               label: t("command.openSettings"),
-              keywords: "settings account quota usage sandbox memory features 设置 账号 配额 沙箱",
+              shortcut: "Ctrl+,",
+              keywords: "settings features 设置",
               icon: <IconSettings size={15} />,
               run: () => onNavigatePage("settings"),
             },
@@ -257,6 +296,7 @@ export function CommandPalette({
         id: "act:toggle-inspector",
         group: "actions",
         label: t("command.toggleWorkspace"),
+        shortcut: "Ctrl+J",
         keywords: "workspace inspector right panel tasks 右侧 工作区 折叠 展开",
         icon: <IconSidebarRight size={15} />,
         run: onToggleInspector,
@@ -384,22 +424,37 @@ export function CommandPalette({
   ]);
 
   const { grouped, flatItems } = useMemo(() => {
-    const terms = query
-      .trim()
-      .toLowerCase()
-      .split(/\s+/)
-      .filter(Boolean);
+    const search = query.trim();
+    const matches = catalogSearch(search);
+    if (draftsOnly || (drafts.length && /^(?:草稿箱?|drafts?)$/i.test(search))) {
+      const items: PaletteItem[] = [];
+      for (const draft of drafts) {
+        const { session, target } = draft;
+        const label = session?.title || (draft.quick ? t("v1.quickNew") : t("sidebar.draftNewChat"));
+        const place = target?.kind === "project" ? target.label : target ? t("browser.noProject") : "";
+        const path = target?.kind === "project" ? target.cwd : session?.cwd;
+        const scope = draft.quick ? t("v1.quickTitle") : t("nav.subwake");
+        if (draftsOnly && !matches(label, place, path, scope)) continue;
+        items.push({
+          id: "draft:" + draft.key, group: "sessions",
+          label: [label, place].filter(Boolean).join(" · "),
+          subtitle: [scope, path].filter(Boolean).join(" · "), keywords: "",
+          icon: <IconCompose size={15} />, run: () => onResumeDraft(draft),
+        });
+      }
+      return { grouped: [{ key: "drafts", title: t("command.openDrafts"), items }], flatItems: items };
+    }
 
     const actions: PaletteItem[] = [];
     const sessionMatches: PaletteItem[] = [];
     const appearance: PaletteItem[] = [];
 
     for (const item of allItems) {
-      if (!matchesQuery(item, terms)) continue;
+      if (!matches(item.label, item.subtitle, item.keywords)) continue;
       if (item.group === "actions") {
         actions.push(item);
       } else if (item.group === "sessions") {
-        if (terms.length === 0 && sessionMatches.length >= 12) continue;
+        if (!search && sessionMatches.length >= 12) continue;
         if (sessionMatches.length >= 40) continue;
         sessionMatches.push(item);
       } else {
@@ -407,8 +462,23 @@ export function CommandPalette({
       }
     }
 
+    if (search && onOpenSetting) {
+      for (const { target, label, keywords } of settingsShortcuts(t, developerMode)) {
+        if (!matches(label, keywords, "settings 设置")) continue;
+        actions.push({
+          id: "setting:" + target.section + ":" + (target.anchor || ""),
+          label,
+          group: "actions",
+          subtitle: t("settings.title"),
+          keywords,
+          icon: <IconSettings size={15} />,
+          run: () => onOpenSetting(target),
+        });
+      }
+    }
+
     const groups: Array<{
-      key: "actions" | "sessions" | "appearance";
+      key: "actions" | "sessions" | "appearance" | "history" | "plans";
       title: string;
       items: PaletteItem[];
     }> = [];
@@ -419,6 +489,21 @@ export function CommandPalette({
         title: t("command.groupActions"),
         items: actions,
       });
+    }
+    if (search && plans?.length && onOpenPlan) {
+      const results: PaletteItem[] = [];
+      for (const item of plans) {
+        const name = item.project_id ? projects?.get(item.project_id)?.title : undefined;
+        const trigger = workScheduleLabel(item.plan.trigger, locale === "zh-CN");
+        if (!matches(item.plan.title, name, trigger, "定时 计划 事项 schedules plans")) continue;
+        results.push({
+          id: "plan:" + item.id, label: item.plan.title, group: "plans",
+          subtitle: [name, trigger, item.paused ? (locale === "zh-CN" ? "已暂停" : "Paused") : null].filter(Boolean).join(" · "),
+          keywords: "", icon: <IconCalendar size={15}/>, run: () => onOpenPlan(item.id),
+        });
+        if (results.length >= 16) break;
+      }
+      if (results.length) groups.push({ key: "plans", title: t("workChat.work"), items: results });
     }
     if (sessionMatches.length > 0) {
       groups.push({
@@ -435,15 +520,23 @@ export function CommandPalette({
       });
     }
 
-    return {
-      grouped: groups,
-      flatItems: [...actions, ...sessionMatches, ...appearance],
-    };
-  }, [allItems, query, t]);
+    if (search && onSearchHistory) {
+      const lookup: PaletteItem = {
+        id: "lookup:messages",
+        group: "actions",
+        label: t("command.queryHistory", { query: search }),
+        keywords: "",
+        icon: <IconHistory size={15} />,
+        run: () => onSearchHistory(search),
+      };
+      groups.push({ key: "history", title: t("command.openHistory"), items: [lookup] });
+    }
+    return { grouped: groups, flatItems: groups.flatMap((group) => group.items) };
+  }, [allItems, query, t, projects, plans, onOpenPlan, locale, onOpenSetting, onSearchHistory, developerMode, draftsOnly, drafts, onResumeDraft]);
 
   useEffect(() => {
     setActiveIndex(0);
-  }, [query]);
+  }, [query, draftsOnly]);
 
   useEffect(() => {
     if (activeIndex >= flatItems.length && flatItems.length > 0) {
@@ -457,7 +550,7 @@ export function CommandPalette({
     if (el) {
       el.scrollIntoView({ block: "nearest" });
     }
-  }, [activeIndex, open]);
+  }, [activeIndex, open, query]);
 
   const executeItem = useCallback(
     (item: PaletteItem | undefined) => {
@@ -471,6 +564,7 @@ export function CommandPalette({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
@@ -491,7 +585,7 @@ export function CommandPalette({
       } else if (e.key === "End") {
         e.preventDefault();
         setActiveIndex(flatItems.length - 1);
-      } else if (e.key === "Enter" && !e.isComposing) {
+      } else if (e.key === "Enter" && !e.isComposing && e.target === inputRef.current) {
         e.preventDefault();
         executeItem(flatItems[activeIndex]);
       }
@@ -526,12 +620,28 @@ export function CommandPalette({
             className="cy-cmd-input"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder={t("command.placeholder")}
-            aria-label={t("command.placeholder")}
+            placeholder={draftsOnly ? t("command.filterDrafts") : t("command.placeholder")}
+            aria-label={draftsOnly ? t("command.filterDrafts") : t("command.placeholder")}
+            role="combobox"
+            aria-expanded
+            aria-controls={listId}
+            aria-activedescendant={flatItems[activeIndex] ? listId + "-" + activeIndex : undefined}
             aria-autocomplete="list"
             autoComplete="off"
             spellCheck={false}
           />
+          {(drafts.length > 0 || draftsOnly) && (
+            <button type="button" className="cy-btn cy-btn-sm cy-cmd-draft-filter"
+              aria-pressed={draftsOnly}
+              title={t("command.openDrafts") + " · Ctrl+Shift+K"}
+              onClick={() => {
+                onChangeDraftsOnly(!draftsOnly);
+                setQuery("");
+                inputRef.current?.focus();
+              }}>
+              <IconCompose size={13} />{t("command.draftCount", { count: drafts.length })}
+            </button>
+          )}
           <button
             type="button"
             className="cy-cmd-esc-btn"
@@ -543,9 +653,9 @@ export function CommandPalette({
           </button>
         </div>
 
-        <div className="cy-cmd-results" role="listbox">
+        <div className="cy-cmd-results" role="listbox" id={listId}>
           {flatItems.length === 0 ? (
-            <div className="cy-cmd-empty">{t("command.noResults")}</div>
+            <div className="cy-cmd-empty">{draftsOnly && !drafts.length ? t("command.noDrafts") : t("command.noResults")}</div>
           ) : (
             grouped.map((section) => (
               <div key={section.key} className="cy-cmd-group" role="group" aria-label={section.title}>
@@ -560,6 +670,7 @@ export function CommandPalette({
                         itemRefs.current[idx] = el;
                       }}
                       type="button"
+                      id={listId + "-" + idx}
                       role="option"
                       aria-selected={isActive}
                       className={cn("cy-cmd-item", isActive && "is-active")}

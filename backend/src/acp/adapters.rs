@@ -1,6 +1,7 @@
 //! Market-wide external AI coding CLI catalog, binary discovery (including `F:\ai-clis\bin`),
 //! Windows-safe command construction, version probing, and per-CLI flag adaptation.
 
+use super::desktop;
 use crate::error::{Fault, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -13,7 +14,16 @@ use tokio::process::Command;
 pub enum EffectiveProtocol {
     Acp,
     Cli,
+    Desktop,
 }
+
+// Keep window bindings separate from the executable catalog. PATH discovery and
+// CLI auto-registration must never select a desktop app.
+pub(super) const DESKTOP_APPS: &[(&str, &str, &str)] = &[
+    ("chatgpt-desktop", "ChatGPT Desktop", "OpenAI"),
+    ("claude-desktop", "Claude Desktop", "Anthropic"),
+    ("antigravity-desktop", "Antigravity Desktop", "Google"),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliOutputMode {
@@ -406,7 +416,11 @@ pub fn normalize_kind(raw: &str) -> Option<&'static str> {
         "roocode" | "roo" | "roo-code" => "roocode",
         "openhands" | "open-hands" | "openhands-ai" => "openhands",
         "custom" | "custom-acp" | "custom_acp" | "acp" => "custom",
-        _ => return None,
+        _ => {
+            return DESKTOP_APPS
+                .iter()
+                .find_map(|&(id, _, _)| (id == key).then_some(id));
+        }
     };
     Some(canonical)
 }
@@ -421,11 +435,18 @@ pub fn normalize_protocol(raw: Option<&str>) -> Result<&'static str> {
         "" | "auto" => Ok("auto"),
         "cli" | "headless" | "stream-json" => Ok("cli"),
         "acp" | "jsonrpc" => Ok("acp"),
-        _ => Err(Fault::invalid("protocol must be auto, cli, or acp")),
+        "desktop" => Ok("desktop"),
+        _ => Err(Fault::invalid(
+            "protocol must be auto, cli, acp, or desktop",
+        )),
     }
 }
 
 pub fn effective_protocol(kind: &str, protocol: &str) -> EffectiveProtocol {
+    // Fail closed on a malformed/stale binding: a window id is never a program.
+    if desktop::is_kind(kind) || protocol.trim().eq_ignore_ascii_case("desktop") {
+        return EffectiveProtocol::Desktop;
+    }
     match protocol.trim().to_ascii_lowercase().as_str() {
         "acp" => EffectiveProtocol::Acp,
         "cli" => EffectiveProtocol::Cli,
@@ -756,6 +777,11 @@ pub fn resolve_acp_command_and_args(
 
 /// Build the exact, verified headless command invocation for any supported CLI.
 pub fn build_cli_invocation(p: CliRunParams<'_>) -> Result<CliInvocation> {
+    if desktop::is_kind(p.kind) {
+        return Err(Fault::invalid(
+            "desktop workers cannot be run as CLI programs",
+        ));
+    }
     let mut args: Vec<String> = Vec::new();
     let mut stdin_prompt: Option<String> = None;
     let mut temp_files: Vec<TempFileGuard> = Vec::new();
@@ -1363,6 +1389,7 @@ pub async fn probe_cli_worker(
     let eff = match effective_protocol(kind, protocol) {
         EffectiveProtocol::Acp => "acp",
         EffectiveProtocol::Cli => "cli",
+        EffectiveProtocol::Desktop => return desktop::probe(kind, command).await,
     };
     let resolved = find_binary(command);
     let Some(path) = resolved else {
@@ -1407,11 +1434,13 @@ pub async fn probe_cli_worker(
                         && !l.contains("DeprecationWarning")
                         && !l.starts_with("(Use `node --trace")
                 });
-            let ok = out.status.success() || ver.is_some();
+            // Some CLIs print a valid version on stderr. A failing wrapper can
+            // also print a diagnostic there, which is not a successful probe.
+            let ok = out.status.success();
             CliProbeResult {
                 ok,
                 resolved_command: Some(path),
-                version: ver.clone(),
+                version: if ok { ver } else { None },
                 effective_protocol: eff.into(),
                 error: if ok {
                     None
@@ -1433,6 +1462,57 @@ pub async fn probe_cli_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn probe_requires_zero_exit_even_with_nonempty_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = dir.path().join(if cfg!(windows) {
+            "check.cmd"
+        } else {
+            "check.sh"
+        });
+        for code in [7, 0] {
+            #[cfg(windows)]
+            std::fs::write(
+                &probe,
+                format!("@echo off\r\n@echo sample 2.0.1 1>&2\r\n@exit /b {code}\r\n"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(
+                    &probe,
+                    format!("#!/bin/sh\necho 'sample 2.0.1' >&2\nexit {code}\n"),
+                )
+                .unwrap();
+                std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let result =
+                probe_cli_worker("custom", probe.to_str().unwrap(), "cli", &BTreeMap::new()).await;
+            assert_eq!(result.ok, code == 0);
+            assert_eq!(
+                result.version.as_deref(),
+                (code == 0).then_some("sample 2.0.1")
+            );
+            assert_eq!(result.error.is_some(), code != 0);
+        }
+    }
+
+    #[test]
+    fn desktop_workers_never_resolve_to_executables() {
+        assert_eq!(normalize_protocol(Some("Desktop")).unwrap(), "desktop");
+        for &(kind, _, _) in DESKTOP_APPS {
+            assert_eq!(normalize_kind(&kind.to_uppercase()), Some(kind));
+            assert!(catalog_entry(kind).is_none());
+            for protocol in ["desktop", "auto", "cli", "acp"] {
+                assert_eq!(
+                    effective_protocol(kind, protocol),
+                    EffectiveProtocol::Desktop
+                );
+            }
+        }
+    }
 
     #[test]
     fn normalizes_market_cli_aliases() {

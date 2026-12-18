@@ -1,0 +1,157 @@
+.cy-reminder-shortcut {
+  position: relative;
+}
+.cy-reminder-shortcut > span {
+  position: absolute;
+  inset: -2px -5px auto auto;
+  min-width: 15px;
+  padding: 1px 4px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 13px;
+  font-weight: 650;
+  color: var(--bg-main);
+  background: var(--brand-mint);
+}
+.cy-work-inner [data-reminder-delivery]:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+  scroll-margin-block: 36px;
+}
+
+.cy-reminders {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  margin-bottom: 16px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+.cy-reminders > header, .cy-reminders h2,
+.cy-reminder-card > header, .cy-reminder-quote {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.cy-reminders > header {
+  flex-wrap: wrap;
+}
+.cy-reminder-create {
+  margin-inline-start: auto;
+}
+.cy-reminder-reference {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 4px;
+  font-size: 11px;
+  color: var(--fg-muted);
+}
+.cy-reminders h2 {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+.cy-reminders h2 svg, .cy-reminder-quote svg:first-child {
+  color: var(--brand-mint);
+}
+.cy-reminders-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(345px, 100%), 1fr));
+  gap: 10px;
+  align-items: start;
+}
+.cy-reminders-grid:empty { display: none; }
+.cy-reminder-card {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 13px 15px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg, 14px);
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.cy-reminder-card.is-inline {
+  width: min(100%, 520px);
+  margin: 6px 0;
+}
+.cy-reminder-card > header {
+  flex-wrap: wrap;
+  color: var(--fg-secondary);
+  font-size: 12px;
+}
+.cy-reminder-card time {
+  font-variant-numeric: tabular-nums;
+}
+.cy-reminder-card .cy-reminder-state {
+  margin-inline-start: auto;
+  font-size: 11px;
+}
+.cy-reminder-card.is-unread {
+  border-color: var(--brand-mint-border);
+  background: linear-gradient(120deg, var(--brand-mint-dim), transparent 80%), var(--bg-surface);
+}
+.cy-reminder-card.is-unread > header {
+  color: var(--brand-mint);
+  font-weight: 600;
+}
+.cy-reminder-card h3 {
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+}
+.cy-reminder-card .cy-work-actions {
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.cy-reminder-card .cy-work-actions .cy-btn {
+  font-size: 12px;
+  min-width: min-content;
+  min-height: 26px;
+  padding-inline: 7px;
+}
+.cy-reminder-date, .cy-reminder-date label {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+.cy-reminder-date input {
+  width: 100%;
+  min-width: 0;
+  color: var(--fg-primary);
+  background: var(--bg-main);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  padding: 6px 9px;
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+.cy-reminder-quote {
+  width: min(100%, 800px);
+  min-width: 0;
+  margin: 0 auto 6px;
+  padding: 5px 8px 5px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--fg-secondary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+.cy-reminder-quote strong {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+  color: var(--fg-primary);
+}

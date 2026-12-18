@@ -1,0 +1,10 @@
+.cy-snow-sky {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 36;
+  pointer-events: none;
+  user-select: none;
+  clip-path: inset(var(--titlebar-h) 0 0 0);
+}

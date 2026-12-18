@@ -1,10 +1,14 @@
 /* Left Activity Navigation Rail & Native Codex Workspace Styles */
 
 /* ==========================================================================
-   1. Left Activity Navigation Rail (52px) — Apple Liquid Glass & Jewel Tiles
+   1. Left Activity Navigation Rail (52px)
    ========================================================================== */
 
 .cy-navrail {
+  /* Tighten gradually at high zoom; even sizes keep the icon grid aligned. */
+  --rail-item: round(down, clamp(32px, 5vh + 6px, 38px), 2px);
+  --rail-gap: round(down, clamp(2px, 3vh - 13px, 6px), 2px);
+  --rail-break: round(down, clamp(8px, 6vh - 22px, 16px), 2px);
   position: relative;
   z-index: 32;
   display: flex;
@@ -63,15 +67,55 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  gap: var(--rail-gap);
   width: 100%;
 }
 
-.cy-navrail-divider {
-  width: 24px;
+.cy-navrail-top [data-group-start] {
+  margin-top: var(--rail-break);
+}
+
+.cy-navrail-divider,
+.cy-navrail-top [data-group-start]::before {
+  width: 22px;
   height: 1px;
-  margin: 2px 0 4px;
-  background: var(--border-hairline);
+  background: var(--border-strong);
+}
+
+.cy-navrail-top [data-group-start]::before {
+  content: "";
+  position: absolute;
+  top: calc((var(--rail-break) + var(--rail-gap)) / -2);
+  left: calc(50% - 11px);
+  pointer-events: none;
+}
+
+.cy-navrail-divider {
+  margin-bottom: 4px;
+}
+
+@media (max-height: 500px) {
+  .cy-navrail-top {
+    min-height: 0;
+    overflow-y: auto;
+    scrollbar-width: none;
+    padding-block: 6px;
+    scroll-padding-block: 6px;
+  }
+
+  /* Keep the tooltip outside the scroll clip and anchored to its own button. */
+  .cy-navrail-top .cy-navrail-btn {
+    anchor-name: --rail-target;
+    anchor-scope: --rail-target;
+  }
+
+  .cy-navrail-top .cy-navrail-tooltip {
+    position: fixed;
+    position-anchor: --rail-target;
+    left: calc(anchor(right) + 12px);
+    top: anchor(center);
+    position-visibility: anchors-visible;
+  }
 }
 
 .cy-navrail-update-progress {
@@ -247,224 +291,91 @@
 .cy-navrail-btn {
   position: relative;
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
-  width: 36px;
-  height: 36px;
+  width: var(--rail-item);
+  height: var(--rail-item);
   border-radius: 11px;
   border: 0;
-  --sq-rgb: 148, 163, 184;
-  --sq-fg: #cbd5e1;
-  color: var(--fg-muted);
+  color: var(--fg-secondary);
   background: transparent;
   transition:
-    background 150ms var(--ease-smooth),
-    color 150ms var(--ease-smooth),
-    transform 160ms var(--ease-spring),
-    box-shadow 180ms var(--ease-smooth);
+    background-color 140ms var(--ease-smooth),
+    color 140ms var(--ease-smooth),
+    box-shadow 140ms var(--ease-smooth);
 }
 
-.cy-navrail-btn[data-accent="blue"] {
-  --sq-rgb: 59, 130, 246;
-  --sq-fg: #60a5fa;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="blue"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="blue"] {
-  --sq-fg: #2563eb;
-}
+/* Only the current destination carries its section color. */
+.cy-navrail-btn[data-accent="indigo"] { --rail-color: #5146dc; }
+.cy-navrail-btn[data-accent="amber"] { --rail-color: #ab5408; }
+.cy-navrail-btn[data-accent="blue"] { --rail-color: #245fd0; }
+.cy-navrail-btn[data-accent="purple"] { --rail-color: #833ac5; }
+.cy-navrail-btn[data-accent="cyan"] { --rail-color: #08718d; }
+.cy-navrail-btn[data-accent="emerald"] { --rail-color: #08785f; }
+.cy-navrail-btn[data-accent="coral"] { --rail-color: #bd4926; }
+.cy-navrail-btn[data-accent="rose"] { --rail-color: #c3355a; }
+.cy-navrail-btn[data-accent="violet"] { --rail-color: #6b43d1; }
+.cy-navrail-btn[data-accent="slate"] { --rail-color: #475569; }
 
-.cy-navrail-btn[data-accent="indigo"] {
-  --sq-rgb: 99, 102, 241;
-  --sq-fg: #818cf8;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="indigo"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="indigo"] {
-  --sq-fg: #4f46e5;
-}
-
-.cy-navrail-btn[data-accent="emerald"] {
-  --sq-rgb: 16, 185, 129;
-  --sq-fg: #34d399;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="emerald"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="emerald"] {
-  --sq-fg: #059669;
-}
-
-.cy-navrail-btn[data-accent="amber"] {
-  --sq-rgb: 245, 158, 11;
-  --sq-fg: #fbbf24;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="amber"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="amber"] {
-  --sq-fg: #d97706;
-}
-
-.cy-navrail-btn[data-accent="cyan"] {
-  --sq-rgb: 14, 165, 233;
-  --sq-fg: #38bdf8;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="cyan"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="cyan"] {
-  --sq-fg: #0284c7;
-}
-
-.cy-navrail-btn[data-accent="violet"] {
-  --sq-rgb: 139, 92, 246;
-  --sq-fg: #a78bfa;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="violet"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="violet"] {
-  --sq-fg: #7c3aed;
-}
-
-.cy-navrail-btn[data-accent="coral"] {
-  --sq-rgb: 249, 115, 22;
-  --sq-fg: #fb923c;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="coral"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="coral"] {
-  --sq-fg: #ea580c;
-}
-
-.cy-navrail-btn[data-accent="purple"] {
-  --sq-rgb: 168, 85, 247;
-  --sq-fg: #c084fc;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="purple"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="purple"] {
-  --sq-fg: #9333ea;
-}
-
-.cy-navrail-btn[data-accent="rose"] {
-  --sq-rgb: 244, 63, 94;
-  --sq-fg: #fb7185;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="rose"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="rose"] {
-  --sq-fg: #e11d48;
-}
-
-.cy-navrail-btn[data-accent="slate"] {
-  --sq-rgb: 100, 116, 139;
-  --sq-fg: #cbd5e1;
-}
-[data-theme="light"] .cy-navrail-btn[data-accent="slate"],
-[data-theme="prism-light"] .cy-navrail-btn[data-accent="slate"] {
-  --sq-fg: #475569;
-}
-
-.cy-navrail-btn:hover {
-  background: rgba(255, 255, 255, 0.085);
+.cy-navrail-btn:where(:enabled:hover:not(.is-active, .cy-navrail-update-btn)) {
+  background-color: color-mix(in srgb, var(--fg-primary) 7%, transparent);
   color: var(--fg-primary);
 }
 
-[data-theme="light"] .cy-navrail-btn:hover {
-  background: rgba(15, 23, 42, 0.055);
-  color: var(--sq-fg);
-}
-
-[data-theme="prism"] .cy-navrail-btn:hover {
-  background: rgba(196, 181, 253, 0.13);
-  color: var(--sq-fg);
-}
-
-[data-theme="prism-light"] .cy-navrail-btn:hover {
-  background: rgba(124, 58, 237, 0.075);
-  color: var(--sq-fg);
-}
-
-.cy-navrail-btn:active {
-  transform: scale(0.93);
-}
-
 .cy-navrail-btn.is-active {
-  background: linear-gradient(
-    180deg,
-    rgba(var(--sq-rgb), 0.28) 0%,
-    rgba(var(--sq-rgb), 0.16) 100%
-  );
-  color: var(--sq-fg);
-  box-shadow: 0 0 0 0.5px rgba(var(--sq-rgb), 0.34),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.2),
-    0 6px 16px -6px rgba(var(--sq-rgb), 0.42);
+  background-color: var(--rail-color);
+  color: #fff;
+  box-shadow: inset 0 1px 0 #ffffff26,
+    0 2px 5px -1px color-mix(in srgb, var(--rail-color) 32%, transparent);
 }
 
-[data-theme="light"] .cy-navrail-btn.is-active {
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.98) 0%,
-    rgba(var(--sq-rgb), 0.13) 100%
-  );
-  color: var(--sq-fg);
-  box-shadow: 0 0 0 0.5px rgba(var(--sq-rgb), 0.24),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.98),
-    0 4px 12px -4px rgba(var(--sq-rgb), 0.24),
-    0 1px 2px rgba(15, 23, 42, 0.05);
-}
-
-[data-theme="prism"] .cy-navrail-btn.is-active {
-  background: linear-gradient(
-    180deg,
-    rgba(var(--sq-rgb), 0.34) 0%,
-    rgba(var(--sq-rgb), 0.18) 100%
-  );
-  color: var(--sq-fg);
-  box-shadow: 0 0 0 0.5px rgba(var(--sq-rgb), 0.4),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.22),
-    0 6px 18px -5px rgba(var(--sq-rgb), 0.5);
-}
-
-[data-theme="prism-light"] .cy-navrail-btn.is-active {
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.92) 0%,
-    rgba(var(--sq-rgb), 0.16) 100%
-  );
-  color: var(--sq-fg);
-  box-shadow: 0 0 0 0.5px rgba(var(--sq-rgb), 0.26),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.96),
-    0 4px 14px -4px rgba(var(--sq-rgb), 0.26),
-    0 1px 2px rgba(88, 62, 168, 0.06);
-}
-
-.cy-navrail-btn.is-active .cy-navrail-icon {
-  color: var(--sq-fg);
-  animation: cy-icon-pop 260ms var(--ease-spring);
-}
-
-/* Replaced by luminous Apple Jewel Squircle tile */
 .cy-navrail-active-bar {
-  display: none;
+  position: absolute;
+  left: calc((var(--rail-item) - 52px) / 2);
+  width: 3px;
+  height: 18px;
+  border-radius: 0 3px 3px 0;
+  background: color-mix(in srgb, var(--rail-color) 70%, var(--fg-primary));
+  transform: scaleY(0);
+  transition: transform 160ms var(--ease-smooth);
+  pointer-events: none;
+}
+
+.cy-navrail-btn.is-active .cy-navrail-active-bar {
+  transform: scaleY(1);
 }
 
 .cy-navrail-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: color var(--dur-fast) var(--ease-smooth), transform var(--dur-fast) var(--ease-spring);
+  transition: transform 120ms var(--ease-smooth);
 }
 
-.cy-navrail-btn:hover .cy-navrail-icon {
-  transform: scale(1.05);
+.cy-navrail-btn:enabled:active .cy-navrail-icon {
+  transform: scale(0.9);
 }
 
-/* Numeric Unread / Attention Badge (Apple System Red) */
+.cy-navrail-icon:has(+ .cy-navrail-badge) {
+  translate: -1px 2px;
+}
+
 .cy-navrail-badge {
   position: absolute;
-  top: 2px;
-  right: 2px;
+  top: -5px;
+  right: -5px;
   min-width: 15px;
   height: 15px;
-  padding: 0 4px;
+  padding: 0 3px;
   border-radius: var(--radius-pill);
-  background: #ff3b30;
-  color: #ffffff;
-  font-size: 9.5px;
-  font-weight: 700;
+  background: #d82c43;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 650;
   line-height: 15px;
   text-align: center;
-  box-shadow: 0 0 0 1.5px var(--bg-sidebar), 0 2px 6px rgba(255, 59, 48, 0.36);
+  box-shadow: 0 0 0 1.5px var(--bg-sidebar);
   pointer-events: none;
   animation: cy-badge-pop 280ms var(--ease-spring);
 }
@@ -474,18 +385,31 @@
   color: #14120c;
 }
 
-/* Monitor Active Agents Pulse Dot */
 .cy-navrail-pulse {
   position: absolute;
-  top: 6px;
-  right: 6px;
+  top: 2px;
+  right: 2px;
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--brand-mint);
-  box-shadow: 0 0 0 2px var(--bg-titlebar), 0 0 8px var(--brand-mint);
-  animation: cy-breathe 1.8s ease-in-out infinite;
+  background: var(--tone-done);
+  box-shadow: 0 0 0 1.5px var(--bg-sidebar);
   pointer-events: none;
+}
+
+.cy-navrail-badge + .cy-navrail-pulse {
+  top: auto;
+  bottom: 2px;
+}
+
+/* The room drawer already renders the name and counts from aria-label. */
+[data-room-nav] > .cy-navrail .cy-navrail-badge,
+[data-room-nav] > .cy-navrail .cy-navrail-active-bar {
+  display: none;
+}
+
+[data-room-nav] > .cy-navrail .cy-navrail-icon {
+  translate: none;
 }
 
 /* Native Engine Connection Status Dot Button */

@@ -11,6 +11,8 @@ pub struct Fault {
     status: StatusCode,
     transient_transport: bool,
     retry_after_ms: Option<i64>,
+    /// Only set on an explicit provider rejection of reasoning.effort.
+    pub(crate) effort_fallback: Option<(&'static str, &'static str)>,
     pub code: &'static str,
     pub message: String,
 }
@@ -23,6 +25,7 @@ impl Fault {
             status,
             transient_transport: false,
             retry_after_ms: None,
+            effort_fallback: None,
             code,
             message: message.into(),
         }
@@ -64,6 +67,7 @@ impl Fault {
             status: StatusCode::TOO_MANY_REQUESTS,
             transient_transport: false,
             retry_after_ms,
+            effort_fallback: None,
             code: "rate_limited",
             message: message.into(),
         }

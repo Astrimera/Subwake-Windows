@@ -41,6 +41,7 @@ impl Store {
             || due > ts
             || item.limited_until.is_some_and(|until| until > ts)
             || !matches!(item.plan.trigger, WorkTrigger::CommandProbe { .. })
+            || super::commitments::recurring::editing(&mut tx, &item).await?
         {
             return Ok(ProbeAuthorization::Wait);
         }
@@ -83,6 +84,7 @@ impl Store {
         ).bind(&item.id).bind(item.revision).bind(due).bind(next_state).bind(ts)
             .execute(&mut *tx).await?;
         if waiting && state != Some("pending") {
+            super::commitments::recurring::awaiting_probe(&mut tx, &item, due, ts).await?;
             emit(&mut tx, "responsibility.changed", json!({"id":item.id})).await?;
         }
         tx.commit().await?;

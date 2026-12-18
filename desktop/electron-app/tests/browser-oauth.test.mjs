@@ -26,7 +26,7 @@ it("preserves native popup, navigation and project tab behavior in isolated Elec
     const evidence = fs.existsSync(receipt) ? JSON.parse(fs.readFileSync(receipt, "utf8")) : null;
     assert.ok(evidence?.ok, JSON.stringify({ evidence, error: result.error?.message, stderr: result.stderr }));
     assert.equal(result.status, 0);
-    assert.equal(evidence.checks.length, 15);
+    assert.equal(evidence.checks.length, 18);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

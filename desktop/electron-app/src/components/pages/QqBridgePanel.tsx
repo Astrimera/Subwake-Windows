@@ -3,9 +3,12 @@ import { useI18n } from "../../i18n";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Call } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
+import { WorkActionDialog, type WorkDecision } from "./WorkActionDialog";
 import {
   deleteQqChatBinding,
   formatBindableChatOption,
+  qqBindingError,
+  qqRebindWarning,
   upsertQqChatBinding,
   type QqBindableChatView,
   type QqChatBindingView,
@@ -114,6 +117,8 @@ interface LoginSessionSnapshot {
 
 interface QqBridgeStatus {
   id: string;
+  transport?: "native_sdk" | "onebot_legacy";
+  checks_napcat_target?: boolean;
   config: QqBridgeConfigView;
   chat_bindings?: QqChatBindingView[];
   bindable_chats?: QqBindableChatView[];
@@ -163,7 +168,7 @@ function formFromConfig(cfg: QqBridgeConfigView): DraftForm {
     qq_account: cfg.qq_account || "",
     allowed_users: Array.isArray(cfg.allowed_users) ? [...cfg.allowed_users] : [],
     onebot_url: cfg.onebot_url || "http://127.0.0.1:13001",
-    listen_port: String(cfg.listen_port || 13002),
+    listen_port: String(cfg.listen_port ?? 13002),
     napcat_dir: cfg.napcat_dir || "",
     send_roots_text: (cfg.send_roots || []).join("\n"),
     onebot_token: "",
@@ -194,49 +199,57 @@ function formatMb(bytes: number): string {
 }
 
 export interface QqBridgePanelProps {
+  active?: boolean;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
+export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
   const { locale } = useI18n();
   const zh = locale === "zh-CN";
 
   const [tab, setTab] = useState<"general" | "advanced">("general");
   const [status, setStatus] = useState<QqBridgeStatus | null>(null);
-  const [form, setForm] = useState<DraftForm | null>(null);
+  const [edits, setEdits] = useState<Partial<DraftForm>>({});
+  const [decision, setDecision] = useState<WorkDecision | null>(null);
+  const form = status ? { ...formFromConfig(status.config), ...edits } : null;
   const [whitelistInput, setWhitelistInput] = useState("");
   const [bindingChatId, setBindingChatId] = useState("");
   const [bindingQqInput, setBindingQqInput] = useState("");
   const [bindingLabelInput, setBindingLabelInput] = useState("");
-  const [dirty, setDirty] = useState(false);
+  const advancedDirty = Object.keys(edits).some(key => key !== "allowed_users");
+  const generalDirty = Boolean(edits.allowed_users || whitelistInput.trim());
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [logTab, setLogTab] = useState<"incoming" | "outgoing">("incoming");
-  const [confirmOverwriteNapcat, setConfirmOverwriteNapcat] = useState(false);
-  const dirtyRef = useRef(false);
+  const [overwriteTarget, setOverwriteTarget] = useState("");
+  const napcatTarget = status && {
+    qq_account: status.config.qq_account,
+    napcat_dir: status.config.napcat_dir,
+    updated_at: status.config.updated_at,
+  };
+  const targetKey = napcatTarget ? JSON.stringify(napcatTarget) : "";
+  const confirmOverwriteNapcat = !advancedDirty && !!targetKey && overwriteTarget === targetKey;
+  const nativeTransport = status?.transport === "native_sdk";
+  const missingPort = form?.listen_port === "0" && !status?.bound_port;
+  const [statusError, setStatusError] = useState("");
 
   const fastPollRef = useRef(false);
 
-  useEffect(() => {
-    dirtyRef.current = dirty;
-  }, [dirty]);
-
   const applyStatus = useCallback((next: QqBridgeStatus, forceResetForm = false) => {
     setStatus(next);
+    setStatusError("");
     fastPollRef.current = Boolean(
       next.install_progress?.active || next.login_session?.active
     );
-    if (forceResetForm || !dirtyRef.current) {
-      setForm(formFromConfig(next.config));
-      if (forceResetForm) {
-        setDirty(false);
-      }
+    if (forceResetForm) {
+      setEdits({});
+      setWhitelistInput("");
     }
   }, []);
 
   useEffect(() => {
-    if (busyAction) return;
+    if (!active || busyAction) return;
     let mounted = true;
     let timer: ReturnType<typeof setTimeout>;
     const controller = new AbortController();
@@ -248,11 +261,10 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
         });
         if (mounted) {
           applyStatus(next, false);
-          setError("");
         }
       } catch (failure) {
         if (mounted && !(failure instanceof DOMException && failure.name === "AbortError")) {
-          setError(failure instanceof Error ? failure.message : String(failure));
+          setStatusError(failure instanceof Error ? failure.message : String(failure));
         }
       } finally {
         if (mounted) {
@@ -267,11 +279,13 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [busyAction, applyStatus]);
+  }, [active, busyAction, applyStatus]);
 
   function updateField<K extends keyof DraftForm>(key: K, value: DraftForm[K]) {
-    setForm((prev) => (prev ? { ...prev, [key]: value } : prev));
-    setDirty(true);
+    setOverwriteTarget("");
+    setEdits(prev => ({ ...prev, [key]: value }));
+    setError("");
+    setNotice("");
   }
 
   function showToast(msg: string, tone: "info" | "success" | "error" = "success") {
@@ -326,10 +340,10 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
   }
 
   async function handleAddChatBinding() {
-    const targetChatId = bindingChatId || status?.bindable_chats?.[0]?.chat_id || "";
+    const targetChatId = selectedBindableChatId;
     const qq = bindingQqInput.trim();
     if (!targetChatId) {
-      setError(zh ? "请先选择一个项目经理对话" : "Please select a Project Manager chat first");
+      setError(zh ? "请先选择一个对话" : "Choose a chat first");
       return;
     }
     if (!/^\d{5,16}$/.test(qq)) {
@@ -338,6 +352,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
       );
       return;
     }
+    if (busy || (bindingWarning && !window.confirm(bindingWarning))) return;
     setBusyAction("binding_save");
     setError("");
     setNotice("");
@@ -345,17 +360,18 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
       const next = (await upsertQqChatBinding({
         qq_user: qq,
         chat_id: targetChatId,
-        label: bindingLabelInput.trim(),
+        label: bindingLabelInput.trim() || undefined,
+        expected_chat_id: priorBinding?.chat_id,
       })) as unknown as QqBridgeStatus;
       applyStatus(next, false);
       setBindingQqInput("");
       setBindingLabelInput("");
       showToast(
-        zh ? `已将 QQ ${qq} 链接到指定项目经理对话` : `Linked QQ ${qq} to project manager`,
+        zh ? `已将 QQ ${qq} 链接到选中的对话` : `Linked QQ ${qq} to the selected chat`,
         "success"
       );
     } catch (failure) {
-      showToast(failure instanceof Error ? failure.message : String(failure), "error");
+      showToast(qqBindingError(failure, zh), "error");
     } finally {
       setBusyAction(null);
     }
@@ -371,13 +387,12 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
       const next = (await upsertQqChatBinding({
         qq_user: binding.qq_user,
         chat_id: binding.chat_id,
-        label: binding.label,
-        sync_all_replies: patch.sync_all_replies ?? binding.sync_all_replies,
-        forward_approvals: patch.forward_approvals ?? binding.forward_approvals,
+        expected_chat_id: binding.chat_id,
+        ...patch,
       })) as unknown as QqBridgeStatus;
       applyStatus(next, false);
     } catch (failure) {
-      showToast(failure instanceof Error ? failure.message : String(failure), "error");
+      showToast(qqBindingError(failure, zh), "error");
     } finally {
       setBusyAction(null);
     }
@@ -388,14 +403,14 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
     setError("");
     setNotice("");
     try {
-      const next = (await deleteQqChatBinding(binding.qq_user)) as unknown as QqBridgeStatus;
+      const next = (await deleteQqChatBinding(binding.qq_user, binding.chat_id)) as unknown as QqBridgeStatus;
       applyStatus(next, false);
       showToast(
         zh ? `已解除 QQ ${binding.qq_user} 的项目对话链接` : `Unlinked QQ ${binding.qq_user}`,
         "info"
       );
     } catch (failure) {
-      showToast(failure instanceof Error ? failure.message : String(failure), "error");
+      showToast(qqBindingError(failure, zh), "error");
     } finally {
       setBusyAction(null);
     }
@@ -410,27 +425,23 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
     const scope = options?.scope || "all";
     const regenerateSecrets = Boolean(options?.regenerateSecrets);
     const mergedUsers = parsePendingWhitelist(form.allowed_users, whitelistInput);
-    if (whitelistInput.trim()) {
-      setWhitelistInput("");
-    }
-
     const payload: Record<string, unknown> = {
-      qq_account: form.qq_account.trim(),
       allowed_users: mergedUsers,
     };
 
     if (scope === "all") {
+      payload.qq_account = form.qq_account.trim();
       const sendRoots = form.send_roots_text
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const listenPort = Number.parseInt(form.listen_port.trim() || "13002", 10);
+      const listenPort = Number(form.listen_port);
       if (
-        !Number.isFinite(listenPort) ||
+        !/^\d+$/.test(form.listen_port) || !Number.isInteger(listenPort) ||
         (listenPort !== 0 && (listenPort < 1024 || listenPort > 65535))
       ) {
         throw new Error(
-          zh ? "本地事件端口必须在 1024 - 65535 之间" : "Listen port must be 1024-65535"
+          zh ? "请输入 1024–65535 的整数端口，或用 0 自动分配。" : "Use port 1024–65535 or 0 for automatic assignment."
         );
       }
       payload.onebot_url = form.onebot_url.trim();
@@ -457,7 +468,16 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
     const next = await v1Call<QqBridgeStatus>("PUT", CONFIG_ENDPOINT, payload, {
       timeout: 20_000,
     });
-    applyStatus(next, true);
+    applyStatus(next);
+    setWhitelistInput(current => current === whitelistInput ? "" : current);
+    // Keep unsaved advanced edits and edits made while this save was in flight.
+    setEdits(current => {
+      const remaining = { ...current };
+      for (const key of Object.keys(edits) as Array<keyof DraftForm>) {
+        if ((scope === "all" || key === "allowed_users") && edits[key] === current[key]) delete remaining[key];
+      }
+      return remaining;
+    });
     if (!options?.silentToast) {
       showToast(
         regenerateSecrets
@@ -499,7 +519,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
     setError("");
     setNotice("");
     try {
-      if (dirty || whitelistInput.trim()) {
+      if (generalDirty) {
         await saveDraft({ scope: "general", silentToast: true });
       }
       const next = await v1Call<QqBridgeStatus>(
@@ -559,7 +579,16 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
     }
   }
 
-  async function handleImportPath(targetPath: string) {
+  async function handleImportPath(targetPath: string, reviewed = false) {
+    if (!reviewed && (advancedDirty || generalDirty)) {
+      setDecision({
+        title: zh ? "替换当前配置？" : "Replace the current configuration?",
+        detail: zh ? "导入成功后会替换尚未保存的设置。" : "A successful import will replace your unsaved edits.",
+        label: zh ? "继续导入" : "Continue import",
+        action: () => void handleImportPath(targetPath, true),
+      });
+      return;
+    }
     setBusyAction("import");
     setError("");
     setNotice("");
@@ -623,21 +652,27 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
       | "generate_napcat_config",
     extra?: Record<string, unknown>
   ) {
+    const usesSavedTarget = action === "generate_napcat_config" || action === "start_napcat";
+    if (usesSavedTarget && (advancedDirty || !napcatTarget)) return;
     setBusyAction(action);
     setError("");
     setNotice("");
     try {
-      if ((action === "start" || action === "send_test") && (dirty || whitelistInput.trim())) {
+      if ((action === "start" || action === "send_test") && (generalDirty || (tab === "advanced" && advancedDirty))) {
         await saveDraft({ scope: tab === "general" ? "general" : "all", silentToast: true });
       }
       const next = await v1Call<QqBridgeStatus>(
         "POST",
         CONTROL_ENDPOINT,
-        { action, ...extra },
+        {
+          action, ...extra,
+          ...(usesSavedTarget && status?.checks_napcat_target
+            ? { expected_napcat_target: napcatTarget } : {}),
+        },
         { timeout: 25_000 }
       );
-      applyStatus(next, action === "start" || action === "stop");
-      setConfirmOverwriteNapcat(false);
+      applyStatus(next);
+      setOverwriteTarget("");
 
       if (action === "start") {
         showToast(zh ? "QQ 总控连接已开启" : "QQ bridge started", "success");
@@ -662,7 +697,9 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
         }
       } else if (action === "start_napcat") {
         showToast(
-          next.napcat_launch?.message || (zh ? "已启动 NapCat" : "NapCat launched"),
+          next.napcat_launch?.message || (next.transport === "native_sdk"
+            ? (zh ? "已请求恢复本机 QQ 连接" : "Requested a native QQ reconnect")
+            : (zh ? "已启动 NapCat" : "NapCat launched")),
           "success"
         );
       } else if (action === "send_test") {
@@ -690,7 +727,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
     } catch (failure) {
       const msg = failure instanceof Error ? failure.message : String(failure);
       if (action === "generate_napcat_config" && msg.includes("已存在")) {
-        setConfirmOverwriteNapcat(true);
+        setOverwriteTarget(targetKey);
       }
       showToast(msg, "error");
     } finally {
@@ -782,7 +819,9 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
   const selectedBindableChatId =
     bindingChatId && bindableChats.some((c) => c.chat_id === bindingChatId)
       ? bindingChatId
-      : bindableChats[0]?.chat_id || "";
+      : "";
+  const priorBinding = chatBindings.find((binding) => binding.qq_user === bindingQqInput.trim());
+  const bindingWarning = qqRebindWarning(priorBinding, bindableChats.find((c) => c.chat_id === selectedBindableChatId), zh);
   const chatTitleById = new Map<string, string>();
   for (const b of chatBindings) {
     chatTitleById.set(b.chat_id, formatBindableChatOption(b, zh));
@@ -794,13 +833,14 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
   }
   const canStart = Boolean(
     status?.ready ||
-      chatBindings.length > 0 ||
+      chatBindings.some((binding) => !binding.archived) ||
       (form && form.allowed_users.length > 0) ||
       whitelistInput.trim().length >= 5
   );
 
   return (
     <div className="cy-cu-console">
+      {active && decision && <WorkActionDialog decision={decision} close={() => setDecision(null)} />}
       {/* Compact Friendly Status Card */}
       <section
         className="cy-plugin-detail-section cy-cu-session-card"
@@ -818,8 +858,8 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
               </h3>
               <span className="cy-cu-session-sub">
                 {zh
-                  ? "用 QQ 私聊连接总控，并可将指定 QQ 号直接链接到单个项目经理对话"
-                  : "Connect QQ private chats to the Coordinator or link peers directly to specific Project Managers"}
+                  ? "通过 QQ 私聊连接总控，或将联系人链接到指定对话"
+                  : "Connect QQ private chats to the Coordinator or link contacts to individual chats"}
               </span>
             </div>
           </div>
@@ -878,10 +918,10 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
           </button>
         ) : null}
 
-        {error ? (
+        {error || statusError ? (
           <div className="cy-qq-banner is-error" role="alert">
             <IconAlert size={13} />
-            <span>{error}</span>
+            <span>{error || statusError}</span>
           </div>
         ) : null}
 
@@ -892,7 +932,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
           </div>
         ) : null}
 
-        {status?.last_error && !error ? (
+        {status?.last_error && !error && !statusError ? (
           <div className="cy-qq-banner is-error">
             <IconAlert size={13} />
             <span>{status.last_error}</span>
@@ -919,6 +959,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
           onClick={() => setTab("advanced")}
         >
           <span>{zh ? "高级设置" : "Advanced"}</span>
+          {advancedDirty && <span className="cy-status-dot" data-tone="warn" title={zh ? "有未保存的高级设置" : "Unsaved advanced settings"}/>}
           {uncertainItems.length > 0 ? (
             <span className="cy-qq-tab-badge">{uncertainItems.length}</span>
           ) : null}
@@ -1131,8 +1172,8 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
 
             <p className="cy-cu-scope-hint">
               {zh
-                ? "这里的 QQ 号直接连接顶层总控（Kevin），拥有总控对话与全局审批能力；若要让其他人仅与某个项目经理对话，请在下方添加项目经理链接。"
-                : "QQ accounts listed here talk to the top Coordinator directly. To let another person chat only with a specific Project Manager, add a link below."}
+                ? "这里的 QQ 号直接连接总控，拥有总控对话与全局审批能力。若只希望联系人连接某个对话，请在下方添加对话链接。"
+                : "QQ accounts listed here talk to the top Coordinator directly. To connect a contact to an individual chat, add a link below."}
             </p>
 
             {form.allowed_users.length > 0 ? (
@@ -1163,9 +1204,9 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                 className="cy-input"
                 value={whitelistInput}
                 placeholder={zh ? "输入你的 QQ 号，按回车添加" : "Enter your QQ number and press Enter"}
-                onChange={(e) => setWhitelistInput(e.target.value)}
+                onChange={(e) => { setWhitelistInput(e.target.value); setError(""); setNotice(""); }}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                     e.preventDefault();
                     handleAddWhitelistUser();
                   }
@@ -1183,7 +1224,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
             </div>
 
             <div className="cy-qq-general-save-row">
-              {dirty || whitelistInput.trim() ? (
+              {generalDirty ? (
                 <span className="cy-tag" data-tone="warn">
                   {zh ? "有未保存更改" : "Unsaved changes"}
                 </span>
@@ -1204,12 +1245,12 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
             </div>
           </section>
 
-          {/* 3. Project Manager QQ Links Card */}
-          <section className="cy-cu-subcard" aria-label={zh ? "项目经理 QQ 链接" : "Project Manager QQ Links"}>
+          {/* 3. QQ Chat Links Card */}
+          <section className="cy-cu-subcard" aria-label={zh ? "对话 QQ 链接" : "QQ Chat Links"}>
             <div className="cy-cu-subcard-head">
               <div className="cy-cu-subcard-title">
                 <IconChat size={13} />
-                <span>{zh ? "项目经理 QQ 链接" : "Project Manager QQ Links"}</span>
+                <span>{zh ? "对话 QQ 链接" : "QQ Chat Links"}</span>
               </div>
               <span className="cy-cu-scope-hint">
                 {zh ? `已链接 ${chatBindings.length} 个` : `${chatBindings.length} linked`}
@@ -1218,8 +1259,8 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
 
             <p className="cy-cu-scope-hint">
               {zh
-                ? "把其他人的 QQ 号直接链接到指定项目经理对话。对方私聊你的 QQ 小号时，消息只会进入对应项目经理并自动回传回复，不会触及总控或其他项目。"
-                : "Link another person's QQ number directly to a designated Project Manager chat. Messages stay strictly isolated from the Coordinator and other projects."}
+                ? "每个联系人只能链接一个对话。链接后，私聊消息会进入所选对话。归档对话暂停同步。"
+                : "Link each contact to one chat. Private messages go to the selected chat. Archived chats stop syncing."}
             </p>
 
             {chatBindings.length > 0 ? (
@@ -1242,7 +1283,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                           <input
                             type="checkbox"
                             checked={b.sync_all_replies}
-                            disabled={busy}
+                            disabled={busy || b.archived}
                             onChange={(e) =>
                               void handleToggleChatBinding(b, {
                                 sync_all_replies: e.target.checked,
@@ -1255,7 +1296,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                           <input
                             type="checkbox"
                             checked={b.forward_approvals}
-                            disabled={busy}
+                            disabled={busy || b.archived}
                             onChange={(e) =>
                               void handleToggleChatBinding(b, {
                                 forward_approvals: e.target.checked,
@@ -1269,7 +1310,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                         <button
                           type="button"
                           className="cy-btn cy-btn-sm"
-                          disabled={busy}
+                          disabled={busy || b.archived}
                           title={zh ? "发测试消息给此联系人" : "Send test message"}
                           onClick={() =>
                             void runControl("send_test", {
@@ -1297,21 +1338,22 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
               </div>
             ) : (
               <div className="cy-qq-chip-empty">
-                {zh ? "暂未链接任何项目经理联系人" : "No Project Manager QQ links yet"}
+                {zh ? "暂未链接任何联系人" : "No QQ chat links yet"}
               </div>
             )}
 
             <div className="cy-qq-binding-add-grid">
               <select
                 className="cy-input"
-                aria-label={zh ? "选择项目经理对话" : "Select Project Manager chat"}
+                aria-label={zh ? "选择对话" : "Select chat"}
                 value={selectedBindableChatId}
                 disabled={busy || bindableChats.length === 0}
                 onChange={(e) => setBindingChatId(e.target.value)}
               >
+                {bindableChats.length > 0 && <option value="">{zh ? "请选择目标对话" : "Choose the destination chat"}</option>}
                 {bindableChats.length === 0 ? (
                   <option value="">
-                    {zh ? "暂无可链接的项目对话（请先在侧边栏创建项目）" : "No project chats available"}
+                    {zh ? "暂无可链接的对话，请先新建对话" : "No chats available"}
                   </option>
                 ) : (
                   bindableChats.map((c) => (
@@ -1329,7 +1371,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                 placeholder={zh ? "对方 QQ 号" : "Peer QQ number"}
                 onChange={(e) => setBindingQqInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 && !e.repeat) {
                     e.preventDefault();
                     void handleAddChatBinding();
                   }
@@ -1343,7 +1385,7 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                 placeholder={zh ? "备注（可选）" : "Label (optional)"}
                 onChange={(e) => setBindingLabelInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229 && !e.repeat) {
                     e.preventDefault();
                     void handleAddChatBinding();
                   }
@@ -1356,9 +1398,10 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                 onClick={() => void handleAddChatBinding()}
               >
                 <IconPlus size={12} />
-                <span>{zh ? "添加链接" : "Add Link"}</span>
+                <span>{bindingWarning ? (zh ? "改绑…" : "Move link…") : zh ? "添加链接" : "Add Link"}</span>
               </button>
             </div>
+            {bindingWarning && <p className="cy-qq-chat-pop-banner is-error" role="alert">{bindingWarning}</p>}
           </section>
         </>
       ) : null}
@@ -1521,12 +1564,15 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                       "cy-btn cy-btn-sm",
                       confirmOverwriteNapcat ? "cy-btn-warn-soft" : ""
                     )}
-                    disabled={busy || !form.napcat_dir.trim() || !form.qq_account.trim()}
-                    onClick={() =>
-                      void runControl("generate_napcat_config", {
-                        overwrite: confirmOverwriteNapcat,
-                      })
-                    }
+                    disabled={busy || advancedDirty || missingPort || !form.napcat_dir.trim() || !form.qq_account.trim()}
+                    onClick={(event) => {
+                      if (event.detail <= 1) {
+                        void runControl("generate_napcat_config", { overwrite: confirmOverwriteNapcat });
+                      }
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+                    }}
                   >
                     <span>
                       {confirmOverwriteNapcat
@@ -1541,13 +1587,22 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                   <button
                     type="button"
                     className="cy-btn cy-btn-sm"
-                    disabled={busy || !form.napcat_dir.trim()}
+                    disabled={busy || advancedDirty || (!nativeTransport && !form.napcat_dir.trim())}
                     onClick={() => void runControl("start_napcat")}
                   >
                     <IconTerminal size={12} />
-                    <span>{zh ? "启动 NapCat" : "Start NapCat"}</span>
+                    <span>{nativeTransport
+                      ? (zh ? "恢复本机 QQ 连接" : "Reconnect native QQ")
+                      : (zh ? "启动 NapCat" : "Start NapCat")}</span>
                   </button>
                 </div>
+                {(advancedDirty || (missingPort && form.napcat_dir.trim())) && (
+                  <span className="cy-cu-scope-hint" role="status">
+                    {advancedDirty
+                      ? (zh ? "请先保存高级设置，再写入配置或启动连接。" : "Save advanced settings before writing the config or starting a connection.")
+                      : (zh ? "请先开启连接以获取自动端口，或保存固定端口后再写入配置。" : "Connect first to assign a port, or save a fixed port before writing the config.")}
+                  </span>
+                )}
               </div>
 
               <label className="cy-qq-field">
@@ -1562,12 +1617,12 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
               </label>
 
               <label className="cy-qq-field">
-                <span>{zh ? "本地事件监听端口" : "Event Listen Port"}</span>
+                <span>{zh ? "本地事件监听端口（0 为自动）" : "Event port (0 for auto)"}</span>
                 <input
                   type="number"
                   className="cy-input cy-mono"
                   value={form.listen_port}
-                  min={1024}
+                  min={0}
                   max={65535}
                   onChange={(e) => updateField("listen_port", e.target.value)}
                 />
@@ -1712,7 +1767,13 @@ export function QqBridgePanel({ onNotify }: QqBridgePanelProps) {
                 type="button"
                 className="cy-btn cy-btn-sm"
                 disabled={busy}
-                onClick={() => void handleSave("all", true)}
+                onClick={() => setDecision({
+                  title: zh ? "重置连接密钥？" : "Rotate connection secrets?",
+                  detail: zh ? "将保存当前设置并替换两个密钥。更新本地客户端配置后才能重新连接。"
+                    : "This saves your settings and replaces both secrets. Update the local client configuration before reconnecting.",
+                  label: zh ? "重置密钥" : "Rotate secrets",
+                  action: () => void handleSave("all", true),
+                })}
               >
                 <IconRefresh size={12} />
                 <span>{zh ? "重置随机密钥" : "Rotate Secrets"}</span>

@@ -42,6 +42,7 @@ const subwakeBridge = Object.freeze({
     const cleanOptions =
       options && typeof options === "object"
         ? {
+            multiple: options.multiple !== false,
             title:
               typeof options.title === "string" ? options.title : undefined,
             filters: Array.isArray(options.filters)
@@ -128,6 +129,7 @@ const subwakeBridge = Object.freeze({
       if (state && typeof state === "object") {
         listener({
           maximized: Boolean(state.maximized),
+          hidden: Boolean(state.hidden),
           platform:
             typeof state.platform === "string" ? state.platform : "win32",
         });
@@ -173,13 +175,14 @@ const subwakeBridge = Object.freeze({
       scope: input.scope,
       fileName: input.fileName,
       content: input.content,
+      expectedRevision: input.expectedRevision,
       projectCwd:
         typeof input.projectCwd === "string" ? input.projectCwd : null,
     });
   },
 
-  deleteAgentRole(targetPath) {
-    return ipcRenderer.invoke("subwake:delete-agent-role", targetPath);
+  deleteAgentRole(targetPath, expectedRevision) {
+    return ipcRenderer.invoke("subwake:delete-agent-role", targetPath, expectedRevision);
   },
 
   getTraySettings() {
@@ -198,6 +201,8 @@ const subwakeBridge = Object.freeze({
     const cleanInfo =
       info && typeof info === "object"
         ? {
+            locale: info.locale === "zh-CN" || info.locale === "en-US" ? info.locale : undefined,
+            scheduled: Number.isSafeInteger(info.scheduled) ? info.scheduled : 0,
             running:
               typeof info.running === "number" && Number.isFinite(info.running)
                 ? info.running
@@ -218,6 +223,10 @@ const subwakeBridge = Object.freeze({
 
   getUpdateStatus() {
     return ipcRenderer.invoke("subwake:get-update-status");
+  },
+
+  checkForUpdate() {
+    return ipcRenderer.invoke("subwake:check-for-update");
   },
 
   setUpdatePreferences(patch) {
@@ -250,6 +259,9 @@ const subwakeBridge = Object.freeze({
       if (patch.notificationsEnabled !== undefined) {
         cleanPatch.notificationsEnabled = Boolean(patch.notificationsEnabled);
       }
+      if (patch.notificationPreviews !== undefined) {
+        cleanPatch.notificationPreviews = Boolean(patch.notificationPreviews);
+      }
     }
     return ipcRenderer.invoke("subwake:set-desktop-preferences", cleanPatch);
   },
@@ -261,6 +273,8 @@ const subwakeBridge = Object.freeze({
     const cleanPayload = {
       title: typeof payload.title === "string" ? payload.title : "",
       body: typeof payload.body === "string" ? payload.body : "",
+      deliverySeq: Number.isSafeInteger(payload.deliverySeq) ? payload.deliverySeq : undefined,
+      locale: typeof document !== "undefined" && document.documentElement.lang === "zh-CN" ? "zh-CN" : "en-US",
       tag: typeof payload.tag === "string" ? payload.tag : undefined,
       sessionId:
         typeof payload.sessionId === "string" ? payload.sessionId : undefined,
@@ -279,6 +293,7 @@ const subwakeBridge = Object.freeze({
     const handler = (_event, payload) => {
       if (payload && typeof payload === "object") {
         listener({
+          deliverySeq: Number.isSafeInteger(payload.deliverySeq) ? payload.deliverySeq : undefined,
           sessionId:
             typeof payload.sessionId === "string"
               ? payload.sessionId
@@ -353,8 +368,9 @@ const subwakeBridge = Object.freeze({
     });
   },
 
-  gitCommit(cwd, message) {
+  gitCommit(cwd, message, expectedStaged, confirmedTree) {
     return ipcRenderer.invoke("subwake:git-commit", {
+      expectedStaged, confirmedTree,
       cwd: typeof cwd === "string" ? cwd : "",
       message: typeof message === "string" ? message : "",
     });
@@ -385,6 +401,17 @@ const subwakeBridge = Object.freeze({
     });
   },
 
+  saveSvgCopy(name, content) {
+    return ipcRenderer.invoke("subwake:save-svg-copy", { name, content });
+  },
+
+  saveFollowupsFile(defaultName, content) {
+    return ipcRenderer.invoke("subwake:save-followups", {
+      defaultName: typeof defaultName === "string" ? defaultName : "followups.json",
+      content: typeof content === "string" ? content : "",
+    });
+  },
+
   listAutomations() {
     return ipcRenderer.invoke("subwake:automations-list");
   },
@@ -394,6 +421,10 @@ const subwakeBridge = Object.freeze({
       return Promise.reject(new Error("Invalid automation payload"));
     }
     return ipcRenderer.invoke("subwake:automations-save", item);
+  },
+
+  setAutomationEnabled(id, enabled) {
+    return ipcRenderer.invoke("subwake:automations-enabled", id, enabled);
   },
 
   deleteAutomation(id) {
@@ -590,11 +621,16 @@ const subwakeBridge = Object.freeze({
     return ipcRenderer.invoke("subwake:v1-capabilities");
   },
 
-  v1FileContent(fileId) {
+  v1FileContent(fileId, previewOnly = false) {
     return ipcRenderer.invoke(
       "subwake:v1-file-content",
-      typeof fileId === "string" ? fileId : ""
+      typeof fileId === "string" ? fileId : "",
+      previewOnly === true
     );
+  },
+
+  v1SaveFile(fileId) {
+    return ipcRenderer.invoke("subwake:v1-save-file", typeof fileId === "string" ? fileId : "");
   },
 
   v1OpenFile(opts) {

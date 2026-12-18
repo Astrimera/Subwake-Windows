@@ -61,6 +61,7 @@ pub async fn select_model(
 ) -> Result<Model> {
     let row = sqlx::query_as(
         "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id FROM model_registry WHERE (? IS NULL OR id=?)
+                             AND id NOT IN (SELECT model_id FROM unavailable_subscription_models)
                              ORDER BY created_at,id LIMIT 1",
     )
     .bind(id)
@@ -80,7 +81,8 @@ pub async fn select_model(
 }
 
 pub async fn select_models(db: &mut SqliteConnection) -> Result<Vec<Model>> {
-    let rows=sqlx::query_as("SELECT id,spec,secret IS NOT NULL,key_epoch,service_id FROM model_registry ORDER BY created_at,id")
+    let rows=sqlx::query_as("SELECT id,spec,secret IS NOT NULL,key_epoch,service_id FROM model_registry
+        WHERE id NOT IN (SELECT model_id FROM unavailable_subscription_models) ORDER BY created_at,id")
         .fetch_all(db).await?;
     rows.into_iter().map(model).collect()
 }

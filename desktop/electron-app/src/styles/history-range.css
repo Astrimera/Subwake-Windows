@@ -1,0 +1,155 @@
+/* A short-lived export notice must not cover the range or undo buttons. */
+body:has(.cy-range-bar, .cy-range-notice) .cy-toast-stack {
+  top: 100px;
+  bottom: auto;
+}
+body:has(.cy-range-bar, .cy-range-notice) .cy-toast-stack .cy-toast {
+  pointer-events: none;
+}
+body:has(.cy-range-bar, .cy-range-notice) .cy-toast-stack .cy-toast button {
+  pointer-events: auto;
+}
+
+.cy-msg-action-btn.cy-msg-select-range:hover {
+  background: var(--tone-error-soft);
+  color: var(--tone-error);
+}
+
+/* Leave the composer mounted to preserve unsent text, selections and files. */
+.cy-composer-dock-inner.is-selecting-history > :not(.cy-range-bar) {
+  display: none !important;
+}
+
+.cy-range-bar, .cy-range-notice {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 12px 14px 12px 18px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 20px;
+  box-shadow: var(--shadow-sm);
+  color: var(--fg-primary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+.cy-range-bar:focus { outline: none; }
+.cy-range-copy {
+  display: grid;
+  gap: 3px;
+  flex: 1 1 240px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.cy-range-copy strong { font-weight: 600; }
+.cy-range-copy span, .cy-range-estimate {
+  font-size: 12px;
+  color: var(--fg-secondary);
+}
+.cy-range-copy .cy-range-paired { color: var(--tone-warn); }
+.cy-range-estimate { margin: 6px 0; line-height: 1.5; }
+.cy-range-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+.cy-range-actions .cy-btn { min-height: 34px; padding: 6px 12px; }
+.cy-range-actions .cy-btn-ghost { padding-inline: 8px; }
+.cy-range-notice {
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto 10px;
+  padding: 6px 9px 6px 14px;
+  gap: 8px;
+  border-radius: 14px;
+}
+.cy-range-notice > svg { color: var(--tone-done); }
+.cy-range-notice > span { flex: 1 1 auto; min-width: 0; }
+.cy-range-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 8px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--tone-active);
+  background: var(--accent-soft);
+}
+.cy-range-link:disabled { opacity: .6; }
+.cy-range-link:not(:disabled):hover { background: var(--accent-border); }
+
+/* Render hit targets only during selection. The left column makes the
+   endpoints legible without covering a message, even in a narrow split. */
+.cy-range-row {
+  position: relative;
+  isolation: isolate;
+  min-width: 0;
+  min-height: 36px;
+  padding-left: 52px;
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr);
+}
+.cy-range-row::before {
+  content: "";
+  position: absolute;
+  inset: -5px -5px -5px 0;
+  border-radius: 16px;
+  pointer-events: none;
+  z-index: -1;
+}
+.cy-range-row:hover::before { background: var(--bg-surface-hover); }
+.cy-range-row[data-range]::before { background: var(--accent-soft); }
+.cy-range-row[data-range]:not([data-range="inside"])::before {
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.cy-range-content { min-width: 0; }
+.cy-range-content .cy-msg-actions, .cy-range-content .cy-msg-receipt-row { display: none; }
+.cy-range-target {
+  position: absolute;
+  inset: -4px 0;
+  z-index: 1;
+  background: transparent;
+  border: 0;
+  padding: 0;
+  border-radius: 14px;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.cy-range-target:disabled { cursor: default; opacity: 1; }
+.cy-range-target:focus-visible { outline: 2px solid var(--tone-active); outline-offset: 3px; }
+.cy-range-mark {
+  display: grid;
+  place-items: center;
+  position: absolute;
+  width: 19px;
+  height: 19px;
+  top: 50%;
+  left: 16px;
+  margin-top: -10px;
+  border-radius: 50%;
+  border: 1.5px solid var(--fg-muted);
+  color: var(--fg-inverse);
+  background: var(--bg-main);
+}
+.cy-range-target:not(:disabled):hover .cy-range-mark { border-color: var(--accent); }
+.cy-range-row[data-range] .cy-range-mark { border-color: var(--accent); background: var(--accent); color: white; }
+.cy-range-target:has(.cy-range-endpoint) .cy-range-mark { margin-top: -18px; }
+.cy-range-endpoint {
+  position: absolute;
+  left: 0;
+  top: calc(50% + 2px);
+  width: 51px;
+  line-height: 16px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tone-active);
+}

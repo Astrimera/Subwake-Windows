@@ -7,6 +7,7 @@ param(
     [string]$UpdatePublicKeyFile,
     [string]$BackendBinary,
     [string]$FrontendDist,
+    [string]$RipgrepArchive,
     [string]$QqNodeRoot,
     [string]$QqSdkRoot
 )
@@ -173,6 +174,7 @@ Get-ChildItem -Path $desktopAssets -File | ForEach-Object {
 $stagedBackendDir = Join-Path $stagingRoot 'backend'
 [void](New-Item -ItemType Directory -Path $stagedBackendDir -Force)
 Copy-Item -Path $backendExe -Destination (Join-Path $stagedBackendDir 'subwake-backend.exe') -Force
+& (Join-Path $PSScriptRoot 'stage-ripgrep.ps1') -Destination (Join-Path $stagedBackendDir 'tools\ripgrep') -Archive $RipgrepArchive
 Copy-Item -Path $launcherExe -Destination (Join-Path $stagingRoot 'Subwake.exe') -Force
 if ($QqNodeRoot) {
     Write-Host 'Staging pinned native QQ and Node.js runtime...' -ForegroundColor Cyan

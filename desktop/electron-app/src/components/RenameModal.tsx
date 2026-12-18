@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import type { SessionSummary } from "../types/protocol";
+import { measureChatTitle } from "../lib/composerDraft";
 import { useI18n } from "../i18n";
 import { IconAlert, IconEdit, IconX } from "./Icons";
 
@@ -11,7 +12,6 @@ export interface RenameModalProps {
   onClose: () => void;
 }
 
-const MAX_TITLE_LENGTH = 120;
 
 export function RenameModal({
   session,
@@ -42,7 +42,7 @@ export function RenameModal({
   useEffect(() => {
     if (!session) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !saving) {
+      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !saving) {
         e.preventDefault();
         onClose();
       }
@@ -53,8 +53,13 @@ export function RenameModal({
 
   if (!session) return null;
 
-  const trimmed = title.trim();
-  const canSubmit = trimmed.length > 0 && !saving;
+  const coordinator = session.chat_kind === "top";
+  const { title: trimmed, valid, used, limit, tooLong, invalid } = measureChatTitle(title, coordinator);
+  const canSubmit = valid && !saving;
+  const warning = invalid ? t("sidebar.renameInvalid")
+    : tooLong ? (coordinator ? t("settings.coordinatorNameRequired") : t("sidebar.renameOverLimit", { count: used - limit }))
+    : error;
+  const label = t(coordinator ? "settings.coordinatorNameLabel" : "sidebar.renameTitle");
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -82,7 +87,7 @@ export function RenameModal({
                 <IconEdit size={15} />
               </span>
               <h2 className="cy-modal-title" id={titleId}>
-                {t("sidebar.renameTitle")}
+                {label}
               </h2>
             </div>
             <button
@@ -99,7 +104,7 @@ export function RenameModal({
 
           <div className="cy-modal-body cy-rename-body">
             <label htmlFor={inputId} className="cy-sr-only">
-              {t("sidebar.renameTitle")}
+              {label}
             </label>
             <input
               ref={inputRef}
@@ -107,22 +112,23 @@ export function RenameModal({
               type="text"
               className="cy-input cy-rename-input"
               value={title}
-              maxLength={MAX_TITLE_LENGTH}
+              aria-invalid={tooLong || invalid}
+              aria-describedby={`${inputId}-count`}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder={t("sidebar.renamePlaceholder")}
+              placeholder={t(coordinator ? "settings.coordinatorNamePlaceholder" : "sidebar.renamePlaceholder")}
               disabled={saving}
               autoComplete="off"
               spellCheck={false}
             />
-            <div className="cy-rename-counter cy-tabular">
-              {title.length} / {MAX_TITLE_LENGTH}
+            <div id={`${inputId}-count`} className="cy-rename-counter cy-tabular">
+              {t(coordinator ? "sidebar.renameNameCount" : "sidebar.renameByteCount", { used, limit })}
             </div>
 
-            {error && (
+            {warning && (
               <div className="cy-alert" role="alert">
                 <div className="cy-summary-alert-text">
                   <IconAlert size={15} className="cy-summary-alert-icon" />
-                  <span>{error}</span>
+                  <span>{warning}</span>
                 </div>
               </div>
             )}

@@ -6,6 +6,47 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use support::{Answer, Backend, Server, array, call, chat_sse, id, last_chat_tool};
 
+#[tokio::test]
+async fn top_effort_validation_uses_the_bound_lead_and_rejects_stale_policy_writes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
+    let spec = |name: &str, effort: &str| {
+        json!({"spec":{"name":name,"model":name,"url":"http://127.0.0.1:1/v1",
+            "wire":"chat_completions","efforts":[effort]}})
+    };
+    backend.post("/models", spec("first", "low")).await?;
+    let lead = backend.post("/models", spec("lead", "high")).await?;
+    let route = "/orchestration-settings";
+    let revision = backend.get(route).await?["revision"].clone();
+    let saved = backend
+        .put(
+            route,
+            json!({
+                "expected_revision":revision, "roles":{"lead":{"model_id":id(&lead)}}
+            }),
+        )
+        .await?;
+    assert!(
+        backend
+            .put(route, json!({"expected_revision":revision,"enabled":false}))
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.get(route).await?, saved);
+    let chat = backend
+        .patch("/chats/top", json!({"settings":{"effort":"high"}}))
+        .await?;
+    assert!(chat["settings"]["model_id"].is_null());
+    assert_eq!(chat["settings"]["effort"], "high");
+    assert!(
+        backend
+            .patch("/chats/top", json!({"settings":{"effort":"low"}}))
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
 fn next_unseen_tool<'a>(body: &'a Value, seen_count: &mut usize) -> Option<(&'a str, Value)> {
     let tools: Vec<&Value> = array(&body["messages"])
         .iter()

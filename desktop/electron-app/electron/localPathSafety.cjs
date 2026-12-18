@@ -60,4 +60,72 @@ async function openLocalPath(shell, targetPath, revealOnly = false) {
   return openResolvedLocalPath(shell, requested, real, revealOnly);
 }
 
-module.exports = { WINDOWS_RESERVED_DEVICE_RE, assertSafeLocalPathString, openLocalPath, openResolvedLocalPath };
+// The destination is exclusively created. Neither Save As nor reopening a
+// temporary attachment may replace a user's existing file or edited copy.
+async function writeNewCopy(destination, buffer) {
+  const file = await fs.open(assertSafeLocalPathString(destination), "wx", 0o600);
+  try {
+    await file.writeFile(buffer);
+  } catch (error) {
+    await file.close().catch(() => {});
+    await fs.unlink(destination).catch(() => {});
+    throw error;
+  }
+  await file.close();
+}
+
+async function cacheFolder(root, name) {
+  if (!name || name === "." || name === ".." || path.basename(name) !== name) throw new Error("Invalid cache folder");
+  const folder = assertSafeLocalPathString(path.join(root, name));
+  try {
+    await fs.mkdir(folder, { mode: 0o700 });
+  } catch (error) {
+    if (error?.code !== "EEXIST") throw error;
+  }
+  const stat = await fs.lstat(folder);
+  if (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(folder, await fs.realpath(folder))) {
+    throw new Error("Invalid attachment cache directory");
+  }
+  return folder;
+}
+
+const cacheWrites = new Map();
+
+async function cacheAttachment(temp, id, filename, buffer) {
+  if (!filename || path.basename(filename) !== filename || filename === "." || filename === "..") {
+    throw new Error("Invalid attachment filename");
+  }
+  const root = await cacheFolder(await fs.realpath(temp), "subwake-v1-files");
+  const folder = await cacheFolder(root, id);
+  const { name, ext } = path.parse(filename);
+  // Serialize the short local write so two Open / Reveal clicks reuse one file.
+  const key = path.join(folder, filename);
+  const task = (cacheWrites.get(key) || Promise.resolve()).catch(() => {}).then(async () => {
+    for (let i = 1; i <= 64; i++) {
+      const current = i === 1 ? key : path.join(folder, name + " (" + i + ")" + ext);
+      try {
+        await writeNewCopy(current, buffer);
+        return current;
+      } catch (error) {
+        if (error?.code !== "EEXIST") throw error;
+      }
+      try {
+        const stat = await fs.lstat(current);
+        if (stat.isFile() && !stat.isSymbolicLink() && stat.size === buffer.length &&
+            (await fs.readFile(current)).equals(buffer)) return current;
+      } catch (error) {
+        // A locked copy may still be open in its editor.
+        if (!["EACCES", "EBUSY", "ENOENT", "EPERM"].includes(error?.code)) throw error;
+      }
+    }
+    throw new Error("Too many edited copies. Save the original under a different name.");
+  });
+  cacheWrites.set(key, task);
+  try { return await task; }
+  finally { if (cacheWrites.get(key) === task) cacheWrites.delete(key); }
+}
+
+module.exports = {
+  WINDOWS_RESERVED_DEVICE_RE, assertSafeLocalPathString, openLocalPath, openResolvedLocalPath,
+  writeNewCopy, cacheAttachment,
+};

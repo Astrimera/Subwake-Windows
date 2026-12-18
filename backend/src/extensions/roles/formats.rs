@@ -5,7 +5,7 @@ use crate::types::{Decision, Permissions, nonempty};
 use serde_json::Value;
 use std::path::Path;
 
-pub(super) fn load(file: &Path, format: Option<&str>) -> Result<Role> {
+pub(super) fn load(file: &Path, format: Option<&str>) -> Result<(Role, String)> {
     if !file.is_absolute() {
         return Err(Fault::invalid("use an absolute agent role file"));
     }
@@ -144,7 +144,7 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<Role> {
             permissions = permissions.restrict(&declared);
         }
     }
-    Ok(Role {
+    let role = Role {
         id: crate::extensions::stable_id(root, "role", &file.to_string_lossy()),
         name: name.into(),
         description: description.into(),
@@ -159,7 +159,8 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<Role> {
         mcp_servers,
         completion_checks,
         report,
-    })
+    };
+    Ok((role, crate::imports::config_digest(&file, format, &bytes)))
 }
 
 fn frontmatter(raw: &str) -> Result<(Value, String)> {

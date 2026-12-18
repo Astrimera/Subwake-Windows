@@ -110,6 +110,7 @@ export function ChatgptSubscriptionCard({
 
   const [status, setStatus] = useState<V1ChatgptAuthStatus | null>(initialStatus);
   const [loading, setLoading] = useState(!initialStatus);
+  const [unavailable, setUnavailable] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [confirmDisconnect, setConfirmDisconnect] = useState(false);
   const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
@@ -118,31 +119,41 @@ export function ChatgptSubscriptionCard({
   onUpdatedRef.current = onUpdated;
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+  const statusRequest = useRef(0);
 
   useEffect(() => {
     if (initialStatus) {
+      statusRequest.current++;
       setStatus(initialStatus);
+      setUnavailable(false);
       setLoading(false);
     }
   }, [initialStatus]);
 
+  // SSE, a manual action and the sign-in poll can all be in flight. Responses
+  // from before a profile switch or disconnect cannot restore stale controls.
   const refreshStatus = useCallback(async () => {
     if (!hasDesktopBridge()) {
       setLoading(false);
       return;
     }
+    const request = ++statusRequest.current;
     try {
       const next = await v1Api.getChatgptAuth();
+      if (request !== statusRequest.current) return;
       setStatus(next);
+      setUnavailable(false);
+      return next;
     } catch {
-      // Ignore transient status fetch failure if backend is booting
+      if (request === statusRequest.current) setUnavailable(true);
     } finally {
-      setLoading(false);
+      if (request === statusRequest.current) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void refreshStatus();
+    return () => { statusRequest.current++; };
   }, [refreshStatus]);
 
   // Listen to backend auth.chatgpt_changed SSE for instant local card updates.
@@ -166,11 +177,9 @@ export function ChatgptSubscriptionCard({
     const prevActiveId = status?.active_account_id ?? status?.account?.id ?? null;
     const timer = window.setInterval(() => {
       if (!active) return;
-      void v1Api
-        .getChatgptAuth()
+      void refreshStatus()
         .then((next) => {
-          if (!active) return;
-          setStatus(next);
+          if (!active || !next) return;
           const nextActiveId = next.active_account_id ?? next.account?.id ?? null;
           if (!next.pending_login && next.connected && nextActiveId !== prevActiveId) {
             void onUpdatedRef.current?.();
@@ -189,7 +198,9 @@ export function ChatgptSubscriptionCard({
       active = false;
       window.clearInterval(timer);
     };
-  }, [bi, hasPendingLogin, status?.account?.id, status?.active_account_id]);
+  }, [bi, hasPendingLogin, refreshStatus, status?.account?.id, status?.active_account_id]);
+
+  const isConnected = !!(status?.connected && status.account);
 
   const handleStartLogin = useCallback(async () => {
     if (busyAction || !hasDesktopBridge()) return;
@@ -241,6 +252,8 @@ export function ChatgptSubscriptionCard({
         let added = 0;
         let updated = 0;
         let lastModelsSynced = 0;
+        let batchSynced = false;
+        let importedActive = false;
         let lastTotalCount = 0;
         let lastLabel = "";
         const errors: string[] = [];
@@ -252,10 +265,14 @@ export function ChatgptSubscriptionCard({
             const res = await v1Api.importCodexAuth({
               ...(targetPath ? { path: targetPath } : {}),
               sync_models: isLast,
+              ...(isConnected ? { keep_active: true } : {}),
             });
             if (res.updated_existing) updated += 1;
             else added += 1;
             lastModelsSynced = res.models_synced;
+            const active = res.account.is_active !== false;
+            importedActive ||= active;
+            batchSynced = isLast && active;
             lastTotalCount = res.account_count ?? lastTotalCount;
             const planTag = res.account.plan_type
               ? ` (${formatPlanLabel(res.account.plan_type)})`
@@ -263,44 +280,60 @@ export function ChatgptSubscriptionCard({
             lastLabel = `${res.account.email || res.account.account_id}${planTag}`;
           } catch (err) {
             const name = targetPath ? targetPath.split(/[\\/]/).pop() || targetPath : "auth.json";
-            errors.push(`${name}: ${errMsg(err)}`);
+            const index = targets.length > 1 ? `#${i + 1} ` : "";
+            errors.push(`${index}${name} · ${errMsg(err)}`);
           }
         }
 
+        const succeeded = added + updated;
+        // A bad final file must not leave the successful accounts without
+        // models. Sync only once for the current account after a mixed batch.
+        if (importedActive && !batchSynced) {
+          try {
+            lastModelsSynced = (await v1Api.syncChatgptModels()).synced_count;
+            batchSynced = true;
+          } catch (reason) {
+            errors.push(bi("模型同步失败", "Model sync failed") + " · " + errMsg(reason));
+          }
+        }
         await refreshStatus();
         await onUpdated?.();
 
-        const succeeded = added + updated;
         if (succeeded > 0) {
           if (targets.length === 1) {
             const countHint =
               lastTotalCount > 1
                 ? bi(`（当前共 ${lastTotalCount} 个账号）`, ` (${lastTotalCount} accounts total)`)
                 : "";
+            const result = batchSynced
+              ? bi(`已同步 ${lastModelsSynced} 个模型`, `${lastModelsSynced} models synced`)
+              : bi("当前账号未切换", "Active account unchanged");
             onNotify?.(
               updated > 0
                 ? bi(
-                    `已更新 ChatGPT 账号 · ${lastLabel}${countHint}，已同步 ${lastModelsSynced} 个模型`,
-                    `Updated ChatGPT account · ${lastLabel}${countHint} (${lastModelsSynced} models synced)`
+                    `已更新 ChatGPT 账号 · ${lastLabel}${countHint}，${result}`,
+                    `Updated ChatGPT account · ${lastLabel}${countHint} · ${result}`
                   )
                 : bi(
-                    `已新增 ChatGPT 账号 · ${lastLabel}${countHint}，已同步 ${lastModelsSynced} 个模型`,
-                    `Added ChatGPT account · ${lastLabel}${countHint} (${lastModelsSynced} models synced)`
+                    `已新增 ChatGPT 账号 · ${lastLabel}${countHint}，${result}`,
+                    `Added ChatGPT account · ${lastLabel}${countHint} · ${result}`
                   ),
               "success"
             );
           } else {
             onNotify?.(
               bi(
-                `已导入 ${succeeded} 个 auth.json（新增 ${added}，更新 ${updated}，当前共 ${lastTotalCount || succeeded} 个账号）`,
-                `Imported ${succeeded} auth.json files (${added} added, ${updated} updated, ${lastTotalCount || succeeded} total)`
+                `已导入 ${succeeded} 个文件（新增 ${added}，更新 ${updated}，失败 ${targets.length - succeeded}）` +
+                  (batchSynced ? `，已同步 ${lastModelsSynced} 个模型` : ""),
+                `Imported ${succeeded} files (${added} added, ${updated} updated, ${targets.length - succeeded} failed)` +
+                  (batchSynced ? `, synced ${lastModelsSynced} models` : "")
               ),
               errors.length > 0 ? "info" : "success"
             );
           }
         }
         if (errors.length > 0) {
-          const joined = errors.join("；");
+          const joined = errors.join("\n");
           setError(joined);
           if (succeeded === 0) onNotify?.(joined, "error");
         }
@@ -312,7 +345,7 @@ export function ChatgptSubscriptionCard({
         setBusyAction(null);
       }
     },
-    [bi, busyAction, onNotify, onUpdated, refreshStatus]
+    [bi, busyAction, isConnected, onNotify, onUpdated, refreshStatus]
   );
 
   const handlePickCustomCodexAuth = useCallback(async () => {
@@ -506,10 +539,34 @@ export function ChatgptSubscriptionCard({
     return [];
   }, [status]);
 
-  const isConnected = Boolean(status?.connected && status.account);
   const isPending = !isConnected && hasPendingLogin;
   const quota = status?.quota ?? null;
-  const busy = busyAction !== null;
+  const busy = busyAction !== null || loading || unavailable;
+  const accountIds = accounts.map(account => account.id).sort().join(",");
+  useEffect(() => {
+    setConfirmDisconnect(false);
+    setConfirmRemoveId(null);
+  }, [accountIds, status?.active_account_id]);
+  useEffect(() => {
+    if (!confirmDisconnect && !confirmRemoveId) return;
+    const dismiss = () => {
+      setConfirmDisconnect(false);
+      setConfirmRemoveId(null);
+    };
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismiss();
+      }
+    };
+    window.addEventListener("keydown", escape, true);
+    const timer = window.setTimeout(dismiss, 6000);
+    return () => {
+      window.removeEventListener("keydown", escape, true);
+      window.clearTimeout(timer);
+    };
+  }, [confirmDisconnect, confirmRemoveId]);
 
   const renderQuotaBar = (label: string, win?: V1ChatgptQuotaWindow | null) => {
     if (!win) return null;
@@ -602,7 +659,9 @@ export function ChatgptSubscriptionCard({
               )}
             </div>
             <p className="cy-models-section-desc">
-              {loading
+              {unavailable
+                ? bi("暂时无法确认订阅状态", "Subscription status unavailable")
+                : loading
                 ? bi("正在检查 ChatGPT 订阅状态…", "Checking ChatGPT subscription status…")
                 : isConnected && status?.account
                   ? bi(
@@ -776,10 +835,10 @@ export function ChatgptSubscriptionCard({
                     type="button"
                     className="cy-btn cy-btn-danger cy-btn-sm"
                     disabled={busy}
-                    onClick={() => void handleDisconnect()}
+                    onClick={event => { if (event.detail <= 1) void handleDisconnect(); }}
                   >
                     <IconLogOut size={12} />
-                    <span>{bi(accounts.length > 1 ? "确认全部退出" : "确认退出", accounts.length > 1 ? "Sign Out All" : "Confirm Sign Out")}</span>
+                    <span>{bi(accounts.length > 1 ? "确认全部退出" : "确认退出", accounts.length > 1 ? "Confirm Sign Out All" : "Confirm Sign Out")}</span>
                   </button>
                 </>
               ) : (
@@ -787,7 +846,7 @@ export function ChatgptSubscriptionCard({
                   type="button"
                   className="cy-btn cy-btn-ghost cy-btn-sm"
                   disabled={busy}
-                  onClick={() => setConfirmDisconnect(true)}
+                    onClick={() => { setConfirmRemoveId(null); setConfirmDisconnect(true); }}
                 >
                   <IconLogOut size={12} />
                   <span>{bi(accounts.length > 1 ? "全部退出" : "退出", accounts.length > 1 ? "Sign Out All" : "Sign Out")}</span>
@@ -844,6 +903,11 @@ export function ChatgptSubscriptionCard({
         </div>
       )}
 
+      {unavailable && <div className="cy-alert" role="alert">
+        <span>{bi("暂时无法确认当前账号，请刷新后再操作。", "Could not verify the active account. Refresh to try again.")}</span>
+        <button type="button" className="cy-btn cy-btn-sm" disabled={loading || busyAction !== null}
+          onClick={() => { setLoading(true); void refreshStatus(); }}>{bi("重试", "Retry")}</button>
+      </div>}
       {error && (
         <div className="cy-alert" role="alert">
           <span className="cy-alert-inline">
@@ -872,6 +936,7 @@ export function ChatgptSubscriptionCard({
               type="button"
               className="cy-link-btn"
               disabled={busy}
+              title={bi("保留当前账号。导入后可点「使用」切换。", "Keep the active account. Choose Use to switch after importing.")}
               onClick={() => void handlePickCustomCodexAuth()}
             >
               {bi("+ 导入其他 auth.json", "+ Import another auth.json")}
@@ -961,7 +1026,7 @@ export function ChatgptSubscriptionCard({
                           type="button"
                           className="cy-btn cy-btn-danger cy-btn-sm"
                           disabled={busy}
-                          onClick={() => void handleRemoveAccount(acc)}
+                          onClick={event => { if (event.detail <= 1) void handleRemoveAccount(acc); }}
                         >
                           {bi("确认移除", "Remove")}
                         </button>
@@ -973,7 +1038,7 @@ export function ChatgptSubscriptionCard({
                         disabled={busy}
                         title={bi("移除此账号", "Remove account")}
                         aria-label={bi("移除此账号", "Remove account")}
-                        onClick={() => setConfirmRemoveId(acc.id)}
+                        onClick={() => { setConfirmDisconnect(false); setConfirmRemoveId(acc.id); }}
                       >
                         <IconTrash size={12} />
                       </button>

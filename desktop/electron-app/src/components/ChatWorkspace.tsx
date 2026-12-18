@@ -1,4 +1,9 @@
 import { useChatSearch } from "./useChatSearch";
+import type { ChatModelDefault, ComposerModel } from "../lib/modelSelection";
+import { ReminderCard, type ReminderControls } from "./ReminderCards";
+import { isDesktopWorker, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
+import { HistoryBar, RangeRow, useHistoryRange } from "./HistoryRange";
+import type { HistoryChange } from "../lib/historyRange";
 import React, {
   useCallback,
   useEffect,
@@ -13,10 +18,12 @@ import {
   basename,
   cn,
   computeReplyActivity,
+  modelProgressText,
+  formatCliElapsed,
+  formatRunError,
   formatTimeDivider,
   groupConversationMessages,
   messageDisplayText,
-  modelEfforts,
   parseSessionOptions,
   sessionActivityKey,
   shouldShowTimeDivider,
@@ -29,17 +36,20 @@ import {
   pairToLegacyIntensity,
   resolveChatIntensityPair,
 } from "../lib/intensity";
-import { loadChatExport } from "../lib/v1Client";
+import { loadChatExport, v1Api } from "../lib/v1Client";
+import type { LightboxImage } from "../types/protocol";
+import { SaveAttachmentButton } from "./SaveAttachmentButton";
 import { readWorkProposal, workApi, type WorkProposal } from "../lib/responsibilities";
 import type { StartCliChatOptions } from "./pages/CliWorkersPanel";
 import { normalizePresentedPathKey, readPresentedChatFiles } from "../lib/chatFiles";
 import {
-  applyDroppedFilesToDraft,
+  attachDroppedFiles,
   isExternalFileDrag,
-  resolveDroppedFiles,
 } from "../lib/droppedFiles";
+import { focusDraft, newDraftKey } from "../lib/composerDraft";
 import {
   buildV1ConversationMessages,
+  readCommitmentCard,
   canSteerV1Run,
   isV1RunActive,
   v1PermissionsToLegacy,
@@ -49,6 +59,7 @@ import type {
   ChatMessageJump,
   ComposerAttachment,
   CoordinatorState,
+  CoordinatorMessage,
   LocalProject,
   MediaPreview,
   ModelConnections,
@@ -65,16 +76,17 @@ import type {
   V1CliStatusSnapshot,
   V1ExtensionsCatalog,
   V1GlobalIntensitySettings,
-  V1ModelCapabilities,
   V1GlobalPermissionPatch,
   V1GlobalPermissions,
+  V1PromptInjectionSettings,
   V1Role,
   V1Run,
-  V1UncertainCall,
 } from "../types/protocol";
 import { ApprovalCard } from "./ApprovalCard";
 import { ChatQqBridgePopover } from "./ChatQqBridgePopover";
 import { Composer } from "./Composer";
+import { ModelRetryButton } from "./ModelRetryButton";
+import { ToolRecoveryCard } from "./ToolRecoveryCard";
 import {
   SubwakeMarkLarge,
   SubwakeMarkSmall,
@@ -99,12 +111,14 @@ import {
   IconRefresh,
   IconSearch,
   IconShare,
+  IconGitBranch,
   IconSidebarRight,
   IconStop,
   IconSummary,
-  IconSvgFile,
+  IconTrash,
+  IconUndo,
   IconTerminal,
-  IconWrench,
+  IconMonitor,
   IconX,
 } from "./Icons";
 import { MessageItem, ProcessGroupItem, TimeDivider, WaitingBubble } from "./MessageItem";
@@ -118,6 +132,13 @@ export interface ChatHierarchyNav {
 }
 
 export interface ChatWorkspaceProps {
+  shortcutsEnabled?: boolean;
+  pendingRead?: { chatId: string; through: number; add: (id: string, through: number) => void };
+  onBranch?: (message: CoordinatorMessage) => void;
+  onHistoryChange?: HistoryChange;
+  onRetryModel?: (run: V1Run, failureSeq: number, modelId: string, effort: string) => Promise<void>;
+  historyRevision?: number;
+  onUnarchive?: (id: string) => Promise<void>;
   state: CoordinatorState | null;
   session: SessionSummary | null;
   selectedSessionId: string | null;
@@ -155,21 +176,20 @@ export interface ChatWorkspaceProps {
   onChangeSettings: (patch: Record<string, unknown>) => Promise<void>;
   activeRun?: V1Run | null;
   messageJump?: ChatMessageJump | null;
-  recoveryCalls?: V1UncertainCall[];
+  settledStreamKeys?: ReadonlyMap<number, string>;
   v1ChatSettings?: V1ChatSettings | null;
   globalPermissions?: V1GlobalPermissions | null;
   onChangeGlobalPermissions?: (patch: V1GlobalPermissionPatch) => void;
   globalIntensitySettings?: V1GlobalIntensitySettings | null;
   onOpenIntensitySettings?: () => void;
+  promptInjectionSettings?: V1PromptInjectionSettings | null;
+  onOpenPromptInjectionSettings?: () => void;
   v1Roles?: V1Role[];
   v1Extensions?: V1ExtensionsCatalog | null;
-  v1CapabilitiesByModel?: Record<string, V1ModelCapabilities>;
+  supportsProjectHooks?: boolean;
+  modelDefault?: ChatModelDefault;
   onCancelRun?: (runId: string) => Promise<void>;
-  onResolveRecovery?: (
-    runId: string,
-    callId: string,
-    action: "skip" | "retry"
-  ) => Promise<void>;
+  onRecoveredRun: (run: V1Run) => void;
   onChangeV1Settings?: (settings: V1ChatSettings) => Promise<void>;
   chatMode?: "workspace" | "quick";
   coordinatorName?: string | null;
@@ -180,13 +200,16 @@ export interface ChatWorkspaceProps {
   headerActions?: React.ReactNode;
   workConversation?: {
     actions?: React.ReactNode;
+    reminders?: ReminderControls;
+    replyBanner?: React.ReactNode;
     onPlanInChat?: () => void;
-    renderProposal: (proposal: WorkProposal) => React.ReactNode;
+    renderProposal: (proposal: WorkProposal, messageTimeMs: number) => React.ReactNode;
   };
   onSendMessage: (payload: {
     text: string;
     attachments: ComposerAttachment[];
     input: Array<Record<string, unknown>>;
+    injectedPrefix?: string;
     model: string;
     effort: string;
     taskIntensity: TaskIntensity;
@@ -272,21 +295,7 @@ function sanitizeExportFilename(title: string): string {
   return `${cleaned || "subwake-conversation"}-${stamp}.md`;
 }
 
-function formatCallArguments(raw: string): string {
-  const trimmed = (raw || "").trim();
-  if (!trimmed) return "{}";
-  try {
-    return JSON.stringify(JSON.parse(trimmed), null, 2);
-  } catch {
-    return trimmed;
-  }
-}
 
-interface LightboxImage {
-  src: string;
-  name: string;
-  path?: string;
-}
 
 function DelegatedApprovalDisclosure({
   request,
@@ -403,6 +412,13 @@ const MessageReceiptRow = React.memo(function MessageReceiptRow({
 });
 
 export function ChatWorkspace({
+  shortcutsEnabled = true,
+  pendingRead,
+  onBranch,
+  onHistoryChange,
+  onRetryModel,
+  historyRevision = 0,
+  onUnarchive,
   state,
   session,
   selectedSessionId,
@@ -438,17 +454,20 @@ export function ChatWorkspace({
   onChangeSettings,
   activeRun,
   messageJump,
-  recoveryCalls,
+  settledStreamKeys,
   v1ChatSettings,
   globalPermissions,
   onChangeGlobalPermissions,
   globalIntensitySettings,
   onOpenIntensitySettings,
+  promptInjectionSettings = null,
+  onOpenPromptInjectionSettings,
   v1Roles,
   v1Extensions,
-  v1CapabilitiesByModel,
+  supportsProjectHooks,
+  modelDefault,
   onCancelRun,
-  onResolveRecovery,
+  onRecoveredRun,
   onChangeV1Settings,
   chatMode = "workspace",
   coordinatorName = null,
@@ -463,8 +482,6 @@ export function ChatWorkspace({
   onSendMessage,
 }: ChatWorkspaceProps) {
   const { locale, t } = useI18n();
-  const [selectedModel, setSelectedModel] = useState<string>(() => session?.model || "");
-  const [selectedEffort, setSelectedEffort] = useState<string>(() => session?.effort || "");
   const [taskIntensity, setTaskIntensity] = useState<TaskIntensity>(
     () => session?.task_intensity || "standard"
   );
@@ -493,12 +510,10 @@ export function ChatWorkspace({
   const [permissions, setPermissions] = useState<PermissionSelection>(() =>
     extractPermissions(session?.options)
   );
-  const [sending, setSending] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
   const headerMoreRef = useRef<HTMLDivElement>(null);
   const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({});
-  const [resolvingRecoveryIds, setResolvingRecoveryIds] = useState<Record<string, boolean>>({});
   const [cancellingRun, setCancellingRun] = useState(false);
   const [localError, setLocalError] = useState("");
   const [paneDragging, setPaneDragging] = useState(false);
@@ -535,6 +550,7 @@ export function ChatWorkspace({
   const [hasNewBelow, setHasNewBelow] = useState(false);
   const [lightbox, setLightbox] = useState<LightboxImage | null>(null);
   const [lightboxZoomed, setLightboxZoomed] = useState(false);
+  const [lightboxError, setLightboxError] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchIndex, setSearchIndex] = useState(0);
@@ -546,12 +562,15 @@ export function ChatWorkspace({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const pendingSnapRef = useRef<number | null>(null);
   const programmaticScrollRef = useRef(false);
   const programmaticScrollRafRef = useRef<number | null>(null);
   const smoothScrollTargetRef = useRef(false);
   const loadingOlderRef = useRef(Boolean(loadingOlderMessages));
   loadingOlderRef.current = Boolean(loadingOlderMessages);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const searchOpener = useRef<HTMLElement | null>(null);
+  const searchJump = useRef<number>();
   const prefillSeqRef = useRef(0);
   const lastExternalNonceRef = useRef<number | null>(null);
   const forwardedSourceRef = useRef<"external" | "quote" | null>(null);
@@ -624,10 +643,12 @@ export function ChatWorkspace({
 
   // The workspace stays mounted when the user moves from a chat to a draft.
   const draftComposerSettings = isDraftingNew ? v1ChatSettings : null;
+  // App already tracks pending saves. Mirroring these in local state can
+  // retain a rejected selection or flash a previous chat's model.
+  const selectedModel = (isDraftingNew ? draftComposerSettings?.model_id : session?.model) ?? "";
+  const selectedEffort = (isDraftingNew ? draftComposerSettings?.effort : session?.effort) ?? "";
   useEffect(() => {
     if (isDraftingNew) {
-      setSelectedModel(draftComposerSettings?.model_id ?? "");
-      setSelectedEffort(draftComposerSettings?.effort ?? "");
       const resolvedDraft = resolveChatIntensityPair(draftComposerSettings, globalIntensitySettings);
       setModelIntensity(resolvedDraft.modelIntensity);
       setTaskPrecision(resolvedDraft.taskPrecision);
@@ -642,8 +663,6 @@ export function ChatWorkspace({
       return;
     }
     if (!session) return;
-    setSelectedModel(session.model || "");
-    setSelectedEffort(session.effort || "");
     const resolvedSession = resolveChatIntensityPair(
       {
         model_intensity: session.model_intensity ?? v1ChatSettings?.model_intensity,
@@ -664,8 +683,6 @@ export function ChatWorkspace({
     globalIntensitySettings,
     isDraftingNew,
     session?.id,
-    session?.model,
-    session?.effort,
     session?.task_intensity,
     session?.model_intensity,
     session?.task_precision,
@@ -762,21 +779,20 @@ export function ChatWorkspace({
     setResettingCliSession(true);
     try {
       await workApi.resetAcpSession(targetTaskId);
-      onToast?.("已重置该外部 CLI 会话，下次发送将重新建立干净会话", "done");
+      onToast?.(t(isDesktopWorker(boundCliWorker) ? "cli.peerReleased" : "cli.resetDone"), "done");
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
       setResettingCliSession(false);
     }
-  }, [activeRun?.task_id, onToast, resettingCliSession, selectedSessionId, session?.id]);
+  }, [activeRun?.task_id, boundCliWorker, onToast, resettingCliSession, selectedSessionId, session?.id, t]);
 
   const replyActivity = useMemo(() => {
     if (isDraftingNew || isV1Terminal || waitingForReports) return null;
     if (activeCliTurn && activeCliTurn.state === "running") {
       const elapsed = Math.max(0, Math.floor((nowMs - activeCliTurn.started_at) / 1000));
-      const elapsedLabel =
-        elapsed >= 60 ? `${Math.floor(elapsed / 60)}分${(elapsed % 60).toString().padStart(2, "0")}秒` : `${elapsed}s`;
-      const act = activeCliTurn.activity?.trim() || "正在执行…";
+      const elapsedLabel = formatCliElapsed(t, elapsed);
+      const act = activeCliTurn.activity?.trim() || t("cli.executing");
       return `${activeCliTurn.worker_name} · ${act} (${elapsedLabel})`;
     }
     if (activeRun) {
@@ -794,28 +810,20 @@ export function ChatWorkspace({
         return t("activity.waitingAgents");
       }
       if (activeRun.state === "running") {
-        if (state?.activity?.retrying) {
-          const count = state.activity.retries || 0;
-          const max = state.activity.retry_max_attempts || 0;
-          if (count > 0 && max > 0) {
-            return t("activity.retryingCountOf", { count, max });
-          }
-          return count > 0
-            ? t("activity.retryingCount", { count })
-            : t("activity.retrying");
-        }
+        const progress = modelProgressText(state?.activity, t);
+        if (progress) return progress;
         const startedAt = modelStartedAt ?? activeRun.started_at ?? activeRun.created_at;
         if (startedAt) {
           const startedSec = startedAt > 1_000_000_000_000 ? startedAt / 1000 : startedAt;
           const seconds = Math.max(0, Math.floor(nowMs / 1000 - startedSec));
           if (boundCliWorker) {
-            return `${boundCliWorker.name} 执行中 (${seconds}s)`;
+            return `${t("cli.workerRunning", { name: boundCliWorker.name })} (${seconds}s)`;
           }
           return seconds >= 15
             ? t("activity.thinkingElapsed", { seconds })
             : t("activity.thinking");
         }
-        return boundCliWorker ? `${boundCliWorker.name} 执行中…` : t("activity.thinking");
+        return boundCliWorker ? t("cli.workerRunning", { name: boundCliWorker.name }) : t("activity.thinking");
       }
       return null;
     }
@@ -853,7 +861,7 @@ export function ChatWorkspace({
   const rawShowWaitingBubble = Boolean(
     !isV1Terminal &&
       replyActivity &&
-      (!hasVisibleStreamingFinal || state?.activity?.retrying || state?.activity?.stalled)
+      (!hasVisibleStreamingFinal || state?.activity?.context_stage || state?.activity?.retrying || state?.activity?.stalled)
   );
   const prevHadStreamingFinalRef = useRef(hasVisibleStreamingFinal);
   const [showWaitingBubble, setShowWaitingBubble] = useState(rawShowWaitingBubble);
@@ -884,12 +892,7 @@ export function ChatWorkspace({
     streamKey,
   ]);
 
-  const showRecoveryCard = Boolean(
-    !isDraftingNew &&
-      activeRun?.state === "needs_recovery" &&
-      recoveryCalls &&
-      recoveryCalls.length > 0
-  );
+  const showRecoveryCard = !isDraftingNew && activeRun?.state === "needs_recovery";
 
   const isEmptyView =
     isDraftingNew ||
@@ -908,27 +911,26 @@ export function ChatWorkspace({
   }, []);
 
   const openSearchBar = useCallback(() => {
+    if (!searchOpen && document.activeElement instanceof HTMLElement) {
+      searchOpener.current = document.activeElement;
+    }
+    searchJump.current = messageJump?.nonce;
     setSearchOpen(true);
     focusSearchInput();
-  }, [focusSearchInput]);
+  }, [focusSearchInput, searchOpen, messageJump?.nonce]);
 
   const closeSearchBar = useCallback(() => {
     setSearchOpen(false);
+    const previous = searchOpener.current;
+    searchOpener.current = null;
+    if (previous?.isConnected && previous.getClientRects().length) previous.focus({ preventScroll: true });
   }, []);
 
-  const toggleSearchBar = useCallback(() => {
-    setSearchOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        focusSearchInput();
-      }
-      return next;
-    });
-  }, [focusSearchInput]);
+  const toggleSearchBar = searchOpen ? closeSearchBar : openSearchBar;
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (lightbox) return;
+      if (!shortcutsEnabled || lightbox || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
       const scrollEl = scrollRef.current;
       if (!scrollEl || scrollEl.offsetParent === null) return;
 
@@ -946,21 +948,47 @@ export function ChatWorkspace({
 
       if (event.key === "Escape" && searchOpen) {
         event.preventDefault();
-        setSearchOpen(false);
+        closeSearchBar();
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [lightbox, openSearchBar, searchOpen]);
+  }, [shortcutsEnabled, lightbox, openSearchBar, closeSearchBar, searchOpen]);
 
+  // A deep link into this same conversation takes precedence over an old Find.
+  const interruptedSearch = searchOpen && searchJump.current !== messageJump?.nonce;
+  useLayoutEffect(() => {
+    if (interruptedSearch) {
+      setSearchOpen(false);
+      setSearchQuery("");
+      searchOpener.current = null;
+    }
+  }, [interruptedSearch]);
   const trimmedSearch = searchQuery.trim().toLowerCase();
 
   const { matches: matchedBlockIds, activeId: activeMatchBlockId, safeIndex: safeSearchIndex,
-    displayedBlocks, loading: searchLoading, error: searchError, retry: retrySearch } = useChatSearch(
-    isDraftingNew ? null : selectedSessionId, searchOpen ? trimmedSearch : "", searchIndex,
-    state?.messages, conversationBlocks, hierarchyNav?.role === "coordinator" || hierarchyNav?.role === "manager"
+    displayedBlocks, excerpt, loading: searchLoading, error: searchError, retry: retrySearch,
+    leaveExcerpt, locating, unavailable, paging } = useChatSearch(
+    isDraftingNew ? null : selectedSessionId, searchOpen && !interruptedSearch ? trimmedSearch : "", searchIndex,
+    state?.messages, conversationBlocks, hierarchyNav?.role === "coordinator" || hierarchyNav?.role === "manager",
+    messageJump, historyRevision
   );
+
+  const rangeBlocked = Boolean(session?.archived || isV1Active);
+  const history = useHistoryRange({
+    chatId: isDraftingNew ? null : selectedSessionId,
+    historyRevision,
+    onChange: onHistoryChange,
+    blocked: rangeBlocked,
+    escapeEnabled: shortcutsEnabled && !lightbox && !searchOpen && !headerMoreOpen,
+    reportError: setLocalError,
+  });
+  const blockedHint = rangeBlocked
+    ? session?.archived ? t("historyRange.archived") : t("historyRange.busy")
+    : undefined;
+
+  const branch = !history.active && !history.busy && !session?.acp_worker_id ? onBranch : undefined;
 
   const matchedBlockIdSet = useMemo(
     () => new Set(matchedBlockIds),
@@ -971,26 +999,50 @@ export function ChatWorkspace({
     setSearchIndex(0);
   }, [trimmedSearch]);
 
+  const cancelAutoScrollGuard = useCallback(() => {
+    smoothScrollTargetRef.current = false;
+    programmaticScrollRef.current = false;
+    if (pendingSnapRef.current !== null) {
+      window.cancelAnimationFrame(pendingSnapRef.current);
+      pendingSnapRef.current = null;
+    }
+    if (programmaticScrollRafRef.current !== null) {
+      window.cancelAnimationFrame(programmaticScrollRafRef.current);
+      programmaticScrollRafRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => cancelAutoScrollGuard, [cancelAutoScrollGuard]);
+
   const scrollToBlock = useCallback((blockId: string, focus = false) => {
     const container = scrollRef.current;
     if (!container) return false;
     const nodes = container.querySelectorAll<HTMLElement>("[data-block-id]");
     for (const node of nodes) {
       if (node.getAttribute("data-block-id") === blockId) {
+        cancelAutoScrollGuard();
         stickToBottomRef.current = false;
+        const distance = Math.abs(node.getBoundingClientRect().top - container.getBoundingClientRect().top);
         node.scrollIntoView({
-          behavior: focus || window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+          behavior: focus || distance > container.clientHeight * 2 ||
+            window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",
           block: "center",
         });
         if (focus) {
           node.tabIndex = -1;
           node.focus({ preventScroll: true });
+          if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+            node.animate(
+              [{ backgroundColor: "var(--brand-mint-dim)" }, { backgroundColor: "transparent" }],
+              { duration: 1800, easing: "ease-out" }
+            );
+          }
         }
         return true;
       }
     }
     return false;
-  }, []);
+  }, [cancelAutoScrollGuard]);
 
   useEffect(() => {
     if (!activeMatchBlockId) return;
@@ -1014,37 +1066,74 @@ export function ChatWorkspace({
     if (targetId) scrollToBlock(targetId);
   }, [matchedBlockIds, safeSearchIndex, scrollToBlock]);
 
-  // Scroll management
-  const snapScrollToBottom = useCallback(() => {
-    const el = scrollRef.current;
-    if (!el) return;
-    programmaticScrollRef.current = true;
-    el.scrollTop = el.scrollHeight;
-    if (programmaticScrollRafRef.current !== null) {
-      window.cancelAnimationFrame(programmaticScrollRafRef.current);
-    }
-    programmaticScrollRafRef.current = window.requestAnimationFrame(() => {
-      programmaticScrollRef.current = false;
-      programmaticScrollRafRef.current = null;
-    });
-  }, []);
-
+  const showingWelcome = isEmptyView && displayedBlocks.length === 0;
+  // A mounted chat can be behind a modal, showing a history excerpt or
+  // miniature on the room wall. A receipt belongs to the actual scrollport.
+  const markLatest = shortcutsEnabled && !showingWelcome && !searchOpen && !excerpt && !locating && !unavailable && !searchError &&
+    !lightbox && !history.active && !headerMoreOpen && pendingRead?.chatId === selectedSessionId
+    ? pendingRead : undefined;
   useEffect(() => {
+    const viewport = scrollRef.current;
+    if (!viewport || !markLatest) return;
+    let frame = 0, acknowledged = false;
+    const check = () => {
+      frame = 0;
+      if (document.visibilityState !== "visible" || !document.hasFocus() ||
+          viewport.clientHeight < 54 || viewport.closest("[inert], [hidden], .is-hidden") ||
+          viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 8) return;
+      const bounds = viewport.getBoundingClientRect();
+      const lastLine = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.bottom - 20);
+      if (!lastLine || !viewport.contains(lastLine)) return;
+      acknowledged = true;
+      markLatest.add(markLatest.chatId, markLatest.through);
+    };
+    const schedule = () => {
+      if (!acknowledged && !frame) frame = requestAnimationFrame(check);
+    };
+    schedule();
+    const observer = new ResizeObserver(schedule);
+    observer.observe(viewport);
+    viewport.addEventListener("scroll", schedule, { passive: true });
+    viewport.addEventListener("scrollend", schedule);
+    document.addEventListener("visibilitychange", schedule);
+    window.addEventListener("focus", schedule);
+    document.addEventListener("transitionend", schedule);
     return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      viewport.removeEventListener("scroll", schedule);
+      viewport.removeEventListener("scrollend", schedule);
+      document.removeEventListener("visibilitychange", schedule);
+      window.removeEventListener("focus", schedule);
+      document.removeEventListener("transitionend", schedule);
+    };
+  }, [markLatest]);
+
+  useLayoutEffect(() => {
+    if (showingWelcome && scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [showingWelcome, selectedSessionId]);
+
+  // Coalesce React commits and resize callbacks. A synchronous scrollTop write
+  // can stall the renderer until the next frame when a window is occluded.
+  const snapScrollToBottom = useCallback(() => {
+    if (pendingSnapRef.current !== null) return;
+    pendingSnapRef.current = window.requestAnimationFrame(() => {
+      pendingSnapRef.current = null;
+      const el = scrollRef.current;
+      if (!el || el.classList.contains("is-empty") || !stickToBottomRef.current ||
+          loadingOlderRef.current || !el.clientHeight) return;
+      const height = el.scrollHeight;
+      if (height - el.scrollTop - el.clientHeight <= 1) return;
+      programmaticScrollRef.current = true;
+      el.scrollTop = height;
       if (programmaticScrollRafRef.current !== null) {
         window.cancelAnimationFrame(programmaticScrollRafRef.current);
-        programmaticScrollRafRef.current = null;
       }
-    };
-  }, []);
-
-  const cancelAutoScrollGuard = useCallback(() => {
-    smoothScrollTargetRef.current = false;
-    programmaticScrollRef.current = false;
-    if (programmaticScrollRafRef.current !== null) {
-      window.cancelAnimationFrame(programmaticScrollRafRef.current);
-      programmaticScrollRafRef.current = null;
-    }
+      programmaticScrollRafRef.current = window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+        programmaticScrollRafRef.current = null;
+      });
+    });
   }, []);
 
   const scrollToBottom = useCallback((smooth = true) => {
@@ -1053,7 +1142,9 @@ export function ChatWorkspace({
     stickToBottomRef.current = true;
     setShowScrollBtn(false);
     setHasNewBelow(false);
-    if (smooth) {
+    cancelAutoScrollGuard();
+    if (smooth && el.scrollHeight - el.scrollTop < el.clientHeight * 3 &&
+        !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
       smoothScrollTargetRef.current = true;
       el.scrollTo({
         top: el.scrollHeight,
@@ -1063,11 +1154,11 @@ export function ChatWorkspace({
       smoothScrollTargetRef.current = false;
       snapScrollToBottom();
     }
-  }, [snapScrollToBottom]);
+  }, [cancelAutoScrollGuard, snapScrollToBottom]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
-    if (!el) return;
+    if (!el || el.classList.contains("is-empty")) return;
     const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
     const nearBottom = distanceFromBottom < 96;
     if (programmaticScrollRef.current) {
@@ -1103,10 +1194,7 @@ export function ChatWorkspace({
     setSearchOpen(false);
     setSearchQuery("");
     setSearchIndex(0);
-    const frame = window.requestAnimationFrame(() => {
-      snapScrollToBottom();
-    });
-    return () => window.cancelAnimationFrame(frame);
+    snapScrollToBottom();
   }, [selectedSessionId, isDraftingNew, snapScrollToBottom]);
 
   // Stick to bottom as messages stream or arrive, and flag new replies when scrolled up
@@ -1159,6 +1247,16 @@ export function ChatWorkspace({
   }, [streamKey, isEmptyView, snapScrollToBottom]);
 
   const jumpedNonce = useRef(0);
+  function jumpToLatest() {
+    if (excerpt || locating || unavailable || searchError) {
+      if (messageJump) jumpedNonce.current = messageJump.nonce;
+      if (searchOpen) closeSearchBar();
+      leaveExcerpt();
+      scrollToBottom(false);
+    } else {
+      scrollToBottom(true);
+    }
+  }
   useEffect(() => {
     if (!messageJump || selectedSessionId !== messageJump.chatId ||
         jumpedNonce.current === messageJump.nonce) return;
@@ -1166,99 +1264,28 @@ export function ChatWorkspace({
       if (scrollToBlock(`msg:${messageJump.seq}`, true)) jumpedNonce.current = messageJump.nonce;
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [conversationBlocks, messageJump, scrollToBlock, selectedSessionId]);
+  }, [displayedBlocks, messageJump, scrollToBlock, selectedSessionId]);
 
   // Explicit user setting handlers
   const handleChangeModel = useCallback(
-    (nextModel: string) => {
-      setSelectedModel(nextModel);
+    (nextModel: string, option?: ComposerModel) => {
+      // Use the clicked row's capability-filtered metadata, including for Default.
+      const effort = option?.efforts.includes(selectedEffort) ? selectedEffort : "";
+      const tier = v1ChatSettings?.service_tier ?? permissions.serviceTier ?? null;
+      const serviceTier = option?.isChatgpt && tier && (
+        !option.serviceTiers.length ||
+        option.serviceTiers.some((item) => item.id.toLowerCase() === tier.toLowerCase())
+      ) ? tier : null;
 
-      // Reset effort if unsupported by newly selected model
-      let nextEffort = selectedEffort;
-      if (nextEffort) {
-        const customMatch = connections?.models?.find(
-          (m) => m.id === nextModel || m.model === nextModel
-        );
-        const prefMatch = connections?.preferenceModels?.find(
-          (m) => m.id === nextModel || m.model === nextModel
-        );
-        const nativeMatch = (state?.models || []).find(
-          (m) => m.id === nextModel || m.model === nextModel
-        );
-        const baseSupported =
-          customMatch && customMatch.efforts.length > 0
-            ? customMatch.efforts
-            : prefMatch?.efforts && prefMatch.efforts.length > 0
-              ? prefMatch.efforts
-              : modelEfforts(nativeMatch);
-        const caps = v1CapabilitiesByModel?.[nextModel];
-        const supported = caps?.overrides
-          ? baseSupported.filter((lvl) => caps.overrides[`effort:${lvl}`] !== false)
-          : baseSupported;
-        if (supported.length > 0 && !supported.includes(nextEffort)) {
-          nextEffort = "";
-          setSelectedEffort("");
-        }
-      }
-
-      // Reset service tier if newly selected model is not ChatGPT or does not support current tier
-      const resolvedTargetId =
-        nextModel ||
-        connections?.preferenceModels?.[0]?.id ||
-        state?.models?.[0]?.id ||
-        "";
-      const targetPref = connections?.preferenceModels?.find(
-        (m) => m.id === resolvedTargetId || m.model === resolvedTargetId
-      );
-      const targetNative = (state?.models || []).find(
-        (m) => m.id === resolvedTargetId || m.model === resolvedTargetId
-      );
-      const isTargetChatgpt = Boolean(
-        targetPref
-          ? targetPref.auth === "chatgpt" || targetPref.source === "openai"
-          : targetNative?.auth === "chatgpt"
-      );
-      const targetTiers = targetPref?.serviceTiers || targetNative?.serviceTiers || [];
-      let nextServiceTier =
-        v1ChatSettings?.service_tier ?? permissions.serviceTier ?? null;
-      if (!isTargetChatgpt) {
-        nextServiceTier = null;
-      } else if (
-        nextServiceTier &&
-        targetTiers.length > 0 &&
-        !targetTiers.some(
-          (tier) => tier.id.toLowerCase() === nextServiceTier!.toLowerCase()
-        )
-      ) {
-        nextServiceTier = null;
-      }
-      if (nextServiceTier !== (permissions.serviceTier ?? null)) {
-        setPermissions((prev) => ({ ...prev, serviceTier: nextServiceTier }));
-      }
-
-      void onChangeSettings({
-        model: nextModel,
-        effort: nextEffort,
-        serviceTier: nextServiceTier,
-      }).catch((err) => {
+      void onChangeSettings({ model: nextModel, effort, serviceTier }).catch((err) => {
         setLocalError(err instanceof Error ? err.message : String(err));
       });
     },
-    [
-      connections?.models,
-      connections?.preferenceModels,
-      onChangeSettings,
-      permissions.serviceTier,
-      selectedEffort,
-      state?.models,
-      v1CapabilitiesByModel,
-      v1ChatSettings?.service_tier,
-    ]
+    [onChangeSettings, permissions.serviceTier, selectedEffort, v1ChatSettings?.service_tier]
   );
 
   const handleChangeEffort = useCallback(
     (nextEffort: string) => {
-      setSelectedEffort(nextEffort);
       void onChangeSettings({ effort: nextEffort }).catch((err) => {
         setLocalError(err instanceof Error ? err.message : String(err));
       });
@@ -1388,38 +1415,19 @@ export function ChatWorkspace({
     [cancellingRun, onCancelRun]
   );
 
-  const handleResolveRecoveryClick = useCallback(
-    async (runId: string, callId: string, action: "skip" | "retry") => {
-      if (!onResolveRecovery || resolvingRecoveryIds[callId]) return;
-      setResolvingRecoveryIds((prev) => ({ ...prev, [callId]: true }));
-      setLocalError("");
-      try {
-        await onResolveRecovery(runId, callId, action);
-      } catch (err) {
-        setLocalError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setResolvingRecoveryIds((prev) => {
-          const next = { ...prev };
-          delete next[callId];
-          return next;
-        });
-      }
-    },
-    [onResolveRecovery, resolvingRecoveryIds]
-  );
 
   const handleSubmit = useCallback(
     async (payload: {
       text: string;
       attachments: ComposerAttachment[];
       input: Array<Record<string, unknown>>;
+      injectedPrefix?: string;
     }) => {
       if (isDraftingNew && !newTarget && !workspacePath) {
         const msg = t("chat.noWorkspaceError");
         setLocalError(msg);
         throw new Error(msg);
       }
-      setSending(true);
       setLocalError("");
       stickToBottomRef.current = true;
       setHasNewBelow(false);
@@ -1437,10 +1445,8 @@ export function ChatWorkspace({
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        setLocalError(msg);
+        if (prevStreamKeyRef.current === streamKey) setLocalError(msg);
         throw err;
-      } finally {
-        setSending(false);
       }
     },
     [
@@ -1460,12 +1466,14 @@ export function ChatWorkspace({
   );
 
   const handleLoadOlderClick = useCallback(async () => {
-    if (!onLoadOlderMessages || loadingOlderMessages) return;
+    if ((!onLoadOlderMessages && !excerpt) || loadingOlderMessages) return;
     const el = scrollRef.current;
     const prevHeight = el?.scrollHeight ?? 0;
     const prevTop = el?.scrollTop ?? 0;
+    cancelAutoScrollGuard();
     stickToBottomRef.current = false;
-    await onLoadOlderMessages();
+    if (excerpt) await excerpt.earlier();
+    else await onLoadOlderMessages?.();
     window.requestAnimationFrame(() => {
       const node = scrollRef.current;
       if (!node || prevHeight <= 0) return;
@@ -1474,23 +1482,24 @@ export function ChatWorkspace({
         node.scrollTop = prevTop + delta;
       }
     });
-  }, [loadingOlderMessages, onLoadOlderMessages]);
+  }, [cancelAutoScrollGuard, loadingOlderMessages, onLoadOlderMessages, excerpt]);
 
   const handleOpenLightbox = useCallback((img: LightboxImage) => {
     setLightboxZoomed(false);
+    setLightboxError("");
     setLightbox(img);
   }, []);
 
   const headerTitle = useMemo(() => {
     if (isDraftingNew) {
       if (newTarget?.kind === "project") return newTarget.label;
-      return t("chat.defaultTitle");
+      return t(chatMode === "quick" ? "v1.quickTitle" : "chat.defaultTitle");
     }
     if (session?.scope === "global") {
       return coordinatorName?.trim() || session.title || t("sidebar.globalSubwake");
     }
     return session?.title || t("chat.defaultTitle");
-  }, [coordinatorName, isDraftingNew, newTarget, session?.scope, session?.title, t]);
+  }, [chatMode, coordinatorName, isDraftingNew, newTarget, session?.scope, session?.title, t]);
 
   const headerTone = useMemo(() => {
     if (isDraftingNew || !session) return "idle";
@@ -1538,9 +1547,7 @@ export function ChatWorkspace({
 
   const draftKey = useMemo(() => {
     if (!isDraftingNew && selectedSessionId) return selectedSessionId;
-    if (chatMode === "quick") return "new:quick";
-    if (newTarget?.kind === "project") return `new:project:${newTarget.cwd}`;
-    return "new:loose";
+    return newDraftKey(chatMode === "quick", newTarget);
   }, [chatMode, isDraftingNew, newTarget, selectedSessionId]);
 
   const effectiveWorkspacePath = useMemo(() => {
@@ -1556,8 +1563,12 @@ export function ChatWorkspace({
     return "";
   }, [isDraftingNew, newTarget, session?.cwd, workspacePath]);
 
+  const exportRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => { exportRequest.current?.abort(); }, [session?.id, historyRevision]);
   const handleExportMarkdown = useCallback(async () => {
     if (exporting || !session?.id) return;
+    const controller = new AbortController();
+    exportRequest.current = controller;
     setExporting(true);
     setLocalError("");
     try {
@@ -1574,7 +1585,8 @@ export function ChatWorkspace({
       lines.push("");
       lines.push("---");
 
-      const history = await loadChatExport(session.id);
+      const history = await loadChatExport(session.id, controller.signal);
+      if (controller.signal.aborted) return;
       const blocks = groupConversationMessages(buildV1ConversationMessages(history));
       for (const block of blocks) {
         if (block.kind !== "message") continue;
@@ -1607,11 +1619,15 @@ export function ChatWorkspace({
         onToast?.(t("chat.exportedSuccess", { path: result.path }), "done");
       }
     } catch (err) {
+      if (controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
       setLocalError(msg);
       onToast?.(msg, "error");
     } finally {
-      setExporting(false);
+      if (exportRequest.current === controller) {
+        exportRequest.current = null;
+        setExporting(false);
+      }
     }
   }, [
     session?.id,
@@ -1624,6 +1640,9 @@ export function ChatWorkspace({
   ]);
 
   const activeError = operationError || localError || pollError;
+  const sessionError = !isDraftingNew && !(showRecoveryCard &&
+    session?.error === "backend stopped during a tool call; confirm its effects before retrying")
+    ? session?.error : null;
 
   // Stable visual key for user (optimistic -> input -> persisted) and assistant
   // (live stream -> persisted msg) promotions so React keeps the exact same DOM node
@@ -1634,12 +1653,17 @@ export function ChatWorkspace({
       if (block.message.stable_key) {
         return block.message.stable_key;
       }
+      // An excerpt can render before the normal page. Give both the
+      // committed stream's key so exchanging them preserves the focused row.
+      if (block.message.role === "assistant" && block.message.seq != null) {
+        return settledStreamKeys?.get(block.message.seq) ?? block.message.id;
+      }
       if (block.message.role === "user" && block.message.request_id) {
         return `user-req:${block.message.request_id}`;
       }
       return block.message.id;
     },
-    []
+    [settledStreamKeys]
   );
 
   const getBlockMaxSeq = useCallback(
@@ -1751,8 +1775,9 @@ export function ChatWorkspace({
 
   useEffect(() => {
     const onBack = hierarchyNav?.onNavigateParent;
-    if (!onBack) return;
+    if (!onBack || !shortcutsEnabled || lightbox) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === "ArrowLeft") {
         if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
         e.preventDefault();
@@ -1761,7 +1786,7 @@ export function ChatWorkspace({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hierarchyNav?.onNavigateParent]);
+  }, [hierarchyNav?.onNavigateParent, shortcutsEnabled, lightbox]);
 
   const showWorkerBack = Boolean(
     !isDraftingNew &&
@@ -1842,18 +1867,17 @@ export function ChatWorkspace({
       const files = Array.from(event.dataTransfer?.files || []);
       if (files.length === 0) return;
 
-      void resolveDroppedFiles(files)
-        .then((outcome) => {
-          const applied = applyDroppedFilesToDraft(draftKey, outcome);
+      void attachDroppedFiles(draftKey, files, t)
+        .then((applied) => {
           if (applied.notice) {
             flashDropNotice(applied.notice);
           }
         })
         .catch(() => {
-          setLocalError("读取拖入的文件失败，请重试或点击输入框 + 号选择");
+          setLocalError(t("chat.attachmentReadError"));
         });
     },
-    [draftKey, flashDropNotice]
+    [draftKey, flashDropNotice, t]
   );
 
   return (
@@ -1865,10 +1889,10 @@ export function ChatWorkspace({
         paneDragging && "is-file-dragging",
         workConversation && "cy-coordinator-conversation"
       )}
-      onDragEnter={handlePaneDragEnter}
-      onDragOver={handlePaneDragOver}
+      onDragEnter={session?.archived || history.active ? undefined : handlePaneDragEnter}
+      onDragOver={session?.archived || history.active ? undefined : handlePaneDragOver}
       onDragLeave={handlePaneDragLeave}
-      onDrop={handlePaneDrop}
+      onDrop={session?.archived || history.active ? undefined : handlePaneDrop}
     >
       <header className="cy-chat-header cy-chat-header-codex">
         <div className="cy-chat-header-left">
@@ -1921,12 +1945,12 @@ export function ChatWorkspace({
                 activeCliTurn?.state === "running" && "is-running"
               )}
               onClick={() => onOpenCliWorkers?.()}
-              title={`当前会话已绑定外部 CLI：${boundCliWorker?.name || activeCliTurn?.worker_name}（点击管理 CLI 连接）`}
+              title={t("cli.manageWorker", { name: boundCliWorker?.name || activeCliTurn?.worker_name })}
             >
               {activeCliTurn?.state === "running" ? (
                 <span className="cy-status-dot is-breathing" data-tone="done" aria-hidden="true" />
               ) : (
-                <IconTerminal size={11} />
+                isDesktopWorker(boundCliWorker) ? <IconMonitor size={11} /> : <IconTerminal size={11} />
               )}
               <span>{boundCliWorker?.name || activeCliTurn?.worker_name}</span>
             </button>
@@ -1972,11 +1996,14 @@ export function ChatWorkspace({
           {headerActions}
           {!isDraftingNew &&
           session &&
-          session.id !== "top" &&
+          session.id !== "top" && !session.archived && !session.is_responsibility &&
           session.scope !== "global" &&
           hierarchyNav?.role !== "worker" ? (
             <ChatQqBridgePopover
+              key={session.id}
               chatId={session.id}
+              projectId={session.project_id}
+              isManager={Boolean(session.project_id && hierarchyNav?.role === "manager")}
               chatTitle={
                 hierarchyNav?.projectLabel &&
                 session.title &&
@@ -1998,7 +2025,10 @@ export function ChatWorkspace({
                     "cy-chat-hdr-btn",
                     headerMoreOpen && "is-active"
                   )}
-                  onClick={() => setHeaderMoreOpen((v) => !v)}
+                  onClick={() => {
+                    if (!headerMoreOpen && history.available) void history.reload();
+                    setHeaderMoreOpen((v) => !v);
+                  }}
                   title={t("chat.moreActions")}
                   aria-label={t("chat.moreActions")}
                   aria-haspopup="menu"
@@ -2046,6 +2076,31 @@ export function ChatWorkspace({
                       <IconShare size={14} />
                       <span>{t("chat.exportMarkdown")}</span>
                     </button>
+                    {branch && lastMsg?.branchable && lastMsg.seq && (
+                      <button type="button" className="cy-chat-more-item" role="menuitem"
+                        onClick={() => { setHeaderMoreOpen(false); branch(lastMsg); }}>
+                        <IconGitBranch size={14} />
+                        <span>{t("chat.branchFromHere")}</span>
+                      </button>
+                    )}
+                    {history.available && !history.active && <>
+                      <button type="button" className="cy-chat-more-item" role="menuitem"
+                        disabled={rangeBlocked || history.busy}
+                        title={blockedHint}
+                        onClick={() => { setHeaderMoreOpen(false); history.begin(); }}>
+                        <IconTrash size={14} />
+                        <span>{t("historyRange.menu")}</span>
+                      </button>
+                      {history.undo && (
+                        <button type="button" className="cy-chat-more-item" role="menuitem"
+                          title={blockedHint || t("historyRange.summary", { messages: history.undo.message_count, tools: history.undo.tool_count })}
+                          disabled={rangeBlocked || history.busy}
+                          onClick={() => { setHeaderMoreOpen(false); void history.submit("undo"); }}>
+                          <IconUndo size={14} />
+                          <span>{t("historyRange.undoMenu")}</span>
+                        </button>
+                      )}
+                    </>}
                     <div className="cy-chat-more-sep" role="separator" />
                     <button
                       type="button"
@@ -2106,13 +2161,13 @@ export function ChatWorkspace({
         </div>
       </header>
 
-      {activeError || (!isDraftingNew && session?.error) ? (
+      {activeError || sessionError ? (
         <div className="cy-chat-banners">
-          {activeError ? (
+          {activeError && sessionError !== activeError ? (
             <div className="cy-alert" role="alert">
               <div className="cy-alert-content">
                 <IconAlert size={15} />
-                <span>{activeError}</span>
+                <span>{formatRunError(t, activeError)}</span>
               </div>
               <button
                 type="button"
@@ -2128,11 +2183,11 @@ export function ChatWorkspace({
               </button>
             </div>
           ) : null}
-          {!isDraftingNew && session?.error && session.error !== activeError ? (
+          {session && sessionError ? (
             <div className="cy-alert cy-alert-warn" role="status">
               <div className="cy-alert-content">
                 <IconAlert size={15} />
-                <span>{session.error}</span>
+                <span>{formatRunError(t, sessionError)}</span>
               </div>
               {boundCliWorker ? (
                 <button
@@ -2140,11 +2195,22 @@ export function ChatWorkspace({
                   className="cy-btn cy-btn-sm"
                   disabled={resettingCliSession}
                   onClick={() => void handleResetBoundCliSession()}
-                  title="清除旧的外部 CLI 会话绑定，下次发送将重新开启干净会话"
+                  title={t(isDesktopWorker(boundCliWorker) ? "cli.releaseHelp" : "cli.resetHint")}
                 >
                   <IconRefresh size={12} className={cn(resettingCliSession && "cy-spin")} />
-                  <span>重置 CLI 会话</span>
+                  <span>{t(isDesktopWorker(boundCliWorker) ? "cli.releasePeer" : "cli.resetSession")}</span>
                 </button>
+              ) : onRetryModel && activeRun?.state === "failed" && activeRun.chat_id === session.id ? (
+                <ModelRetryButton
+                  key={`${activeRun.id}:${activeRun.updated_at}:${historyRevision}`}
+                  runId={activeRun.id}
+                  onRetry={async (seq) => {
+                    setLocalError("");
+                    onClearError();
+                    await onRetryModel(activeRun, seq, selectedModel, selectedEffort);
+                  }}
+                  onError={setLocalError}
+                />
               ) : null}
             </div>
           ) : null}
@@ -2166,6 +2232,7 @@ export function ChatWorkspace({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Escape") {
                   e.preventDefault();
                   closeSearchBar();
@@ -2231,15 +2298,26 @@ export function ChatWorkspace({
           </div>
         ) : null}
 
+        {!searchOpen && (locating || unavailable || searchError) && (
+          <div className="cy-chat-search-bar cy-chat-jump-state" role="status">
+            <span>{t(locating ? "history.locating" : unavailable ? "history.sourceUnavailable" : "history.sourceError")}</span>
+            {searchError && <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm" onClick={retrySearch}>
+              {t("common.retry")}
+            </button>}
+            <button type="button" className="cy-chat-search-btn" onClick={jumpToLatest} aria-label={t("app.close")}>
+              <IconX size={13}/>
+            </button>
+          </div>
+        )}
         <div
           ref={scrollRef}
-          className="cy-chat-scroll"
+          className={cn("cy-chat-scroll", showingWelcome && "is-empty")}
           onScroll={handleScroll}
           onWheel={cancelAutoScrollGuard}
           onTouchStart={cancelAutoScrollGuard}
           onPointerDown={cancelAutoScrollGuard}
         >
-          {isEmptyView && displayedBlocks.length === 0 ? (
+          {showingWelcome ? (
             workConversation ? (
               <section className="cy-coordinator-welcome">
                 <h2>
@@ -2247,11 +2325,18 @@ export function ChatWorkspace({
                     ? t("chat.emptyTitleNamed", { name: coordinatorName.trim() })
                     : t("workChat.welcome")}
                 </h2>
-                {workConversation.onPlanInChat && (
-                  <button type="button" className="cy-btn cy-btn-sm" onClick={workConversation.onPlanInChat}>
-                    <IconCalendar size={14} />{t("workChat.begin")}
-                  </button>
-                )}
+                <div className="cy-coordinator-actions">
+                  {!projects?.length && onPickNewChatProject && (
+                    <button type="button" className="cy-btn cy-btn-sm" onClick={onPickNewChatProject}>
+                      <IconFolder size={14} />{t("chat.addProject")}
+                    </button>
+                  )}
+                  {workConversation.onPlanInChat && (
+                    <button type="button" className="cy-btn cy-btn-sm" onClick={workConversation.onPlanInChat}>
+                      <IconCalendar size={14} />{t("workChat.begin")}
+                    </button>
+                  )}
+                </div>
               </section>
             ) : <section
               className="cy-empty-state"
@@ -2277,32 +2362,24 @@ export function ChatWorkspace({
               <p className="cy-empty-subtitle">
                 {chatMode === "quick" ? t("v1.quickEmptyHeroSubtitle") : t("chat.emptySubtitle")}
               </p>
-              {chatMode === "quick" && onOpenImportChats ? (
-                <div style={{ marginTop: 4 }}>
-                  <button
-                    type="button"
-                    className="cy-btn cy-btn-sm"
-                    onClick={onOpenImportChats}
-                  >
-                    <IconDownload size={13} />
-                    <span>{t("v1.harnessImportTitle")}</span>
-                  </button>
-                </div>
-              ) : null}
               {isDraftingNew && enabledCliWorkers.length > 0 && (onChangeV1Settings || onStartCliChat) ? (
                 <div className="cy-empty-cli-bar">
                   <span className="cy-empty-cli-label">
                     <IconTerminal size={12} />
-                    <span>直接使用外部 CLI 开始：</span>
+                    <span>{t("cli.quickStart")}</span>
                   </span>
                   <div className="cy-empty-cli-pills">
                     {enabledCliWorkers.slice(0, 6).map((worker) => {
                       const selected = v1ChatSettings?.acp_worker_id === worker.id;
+                      const blocked = isDesktopWorker(worker) && !selected && requiresReadOnly(v1ChatSettings);
                       return (
                         <button
                           key={worker.id}
                           type="button"
                           className={cn("cy-empty-cli-pill", selected && "is-selected")}
+                          disabled={blocked}
+                          title={blocked ? t("cli.desktopReadOnly") : isDesktopWorker(worker)
+                            ? t(isHarnessWorker(worker) ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
                           onClick={() => {
                             if (onChangeV1Settings && v1ChatSettings) {
                               void onChangeV1Settings({
@@ -2332,34 +2409,36 @@ export function ChatWorkspace({
                         className="cy-empty-cli-pill is-manage"
                         onClick={onOpenCliWorkers}
                       >
-                        <span>管理 / 发起任务…</span>
+                        <span>{t("cli.manageTasks")}</span>
                       </button>
                     ) : null}
                   </div>
                 </div>
               ) : null}
               <div className="cy-empty-tips">
-                <div className="cy-empty-tip-card">
-                  <span className="cy-empty-tip-icon" aria-hidden="true">
-                    <IconCpu size={16} />
-                  </span>
-                  <h3 className="cy-empty-tip-title">{t("chat.emptyTip1Title")}</h3>
-                  <p className="cy-empty-tip-desc">{t("chat.emptyTip1Desc")}</p>
-                </div>
-                <div className="cy-empty-tip-card">
-                  <span className="cy-empty-tip-icon" aria-hidden="true">
-                    <IconLayers size={16} />
-                  </span>
-                  <h3 className="cy-empty-tip-title">{t("chat.emptyTip2Title")}</h3>
-                  <p className="cy-empty-tip-desc">{t("chat.emptyTip2Desc")}</p>
-                </div>
-                <div className="cy-empty-tip-card">
-                  <span className="cy-empty-tip-icon is-mint" aria-hidden="true">
-                    <IconSvgFile size={16} />
-                  </span>
-                  <h3 className="cy-empty-tip-title">{t("chat.emptyTip3Title")}</h3>
-                  <p className="cy-empty-tip-desc">{t("chat.emptyTip3Desc")}</p>
-                </div>
+                <button type="button" className="cy-empty-tip-card" onClick={onOpenModels}>
+                  <span className="cy-empty-tip-icon" aria-hidden="true"><IconCpu size={16} /></span>
+                  <span className="cy-empty-tip-title">{t("chat.emptyTip1Title")}</span>
+                  <span className="cy-empty-tip-desc">{t("chat.emptyTip1Desc")}</span>
+                </button>
+                {onOpenCliWorkers && <button type="button" className="cy-empty-tip-card" onClick={onOpenCliWorkers}>
+                  <span className="cy-empty-tip-icon" aria-hidden="true"><IconTerminal size={16} /></span>
+                  <span className="cy-empty-tip-title">{t("chat.emptyTip2Title")}</span>
+                  <span className="cy-empty-tip-desc">{t("chat.emptyTip2Desc")}</span>
+                </button>}
+                {chatMode === "quick" && onOpenImportChats ? (
+                  <button type="button" className="cy-empty-tip-card" onClick={onOpenImportChats}>
+                    <span className="cy-empty-tip-icon is-mint" aria-hidden="true"><IconDownload size={16} /></span>
+                    <span className="cy-empty-tip-title">{t("v1.harnessTabChats")}</span>
+                    <span className="cy-empty-tip-desc">{t("chat.importFromDisk")}</span>
+                  </button>
+                ) : (
+                  <button type="button" className="cy-empty-tip-card" onClick={onShowAside}>
+                    <span className="cy-empty-tip-icon is-mint" aria-hidden="true"><IconLayers size={16} /></span>
+                    <span className="cy-empty-tip-title">{t("chat.emptyTip3Title")}</span>
+                    <span className="cy-empty-tip-desc">{t("chat.emptyTip3Desc")}</span>
+                  </button>
+                )}
               </div>
             </section>
           ) : (
@@ -2375,15 +2454,15 @@ export function ChatWorkspace({
                   : undefined
               }
             >
-              {hasOlderMessages && onLoadOlderMessages && !isDraftingNew && !trimmedSearch ? (
+              {!isDraftingNew && (excerpt ? excerpt.hasEarlier : hasOlderMessages && onLoadOlderMessages && !(searchOpen && trimmedSearch)) ? (
                 <div style={{ display: "flex", justifyContent: "center", padding: "6px 0 12px" }}>
                   <button
                     type="button"
                     className="cy-btn cy-btn-ghost cy-btn-sm"
-                    disabled={loadingOlderMessages}
+                    disabled={loadingOlderMessages || paging}
                     onClick={() => void handleLoadOlderClick()}
                   >
-                    {loadingOlderMessages ? <IconRefresh size={12} className="cy-spin" /> : null}
+                    {loadingOlderMessages || paging ? <IconRefresh size={12} className="cy-spin" /> : null}
                     <span>{t("history.loadOlder")}</span>
                   </button>
                 </div>
@@ -2405,7 +2484,9 @@ export function ChatWorkspace({
                     set.add(normalizePresentedPathKey(item.path));
                   }
                 }
-                return displayedBlocks.map((block) => {
+                return displayedBlocks.map((block, index) => {
+                  const gap = excerpt && excerpt.hasGap && index === excerpt.gapIndex ? excerpt : null;
+                  if (gap) lastDividerTimestamp = null;
                   const blockTimestamp =
                     block.kind === "process"
                       ? block.messages[0]?.created ?? null
@@ -2422,79 +2503,100 @@ export function ChatWorkspace({
                   const proposal = workConversation && block.kind === "message"
                     && block.message.tool_name === "propose_responsibility"
                     ? readWorkProposal(block.message.tool_output) : null;
+                  const reminder = workConversation?.reminders && block.kind === "message"
+                    && block.message.tool_name === "manage_commitment"
+                    ? readCommitmentCard(block.message.tool_output) : null;
+                  const content = block.kind === "process" ? (
+                    <ProcessGroupItem
+                      blockId={block.id}
+                      onPreviewArtifact={onOpenArtifactPreview}
+                      summary={block.summary}
+                      messages={block.messages}
+                      sessionId={session?.id || selectedSessionId || ""}
+                      isStreaming={
+                        !isV1Terminal &&
+                        block.messages.some((m) => m.status === "streaming")
+                      }
+                      isNew={enterAnim === "process"}
+                      workspacePath={effectiveWorkspacePath}
+                      searchHighlight={isSearchMatch}
+                      searchActive={isSearchActive}
+                      onOpenSvg={onOpenSvg}
+                      onOpenImageLightbox={handleOpenLightbox}
+                      onError={setLocalError}
+                    />
+                  ) : reminder && workConversation?.reminders ? (
+                    <div data-block-id={key} className={cn(isSearchMatch && "cy-proposal-search-match", isSearchActive && "is-active")}>
+                      <ReminderCard initial={reminder} controls={workConversation.reminders} inline />
+                    </div>
+                  ) : proposal && workConversation ? (
+                    <div data-block-id={key} className={cn(isSearchMatch && "cy-proposal-search-match", isSearchActive && "is-active")}>
+                      {workConversation.renderProposal(proposal, Math.round(block.message.created * 1000))}
+                    </div>
+                  ) : (
+                    <>
+                      <MessageItem
+                        message={block.message}
+                        sessionId={session?.id || selectedSessionId || ""}
+                        assistantName={
+                          session?.scope === "global" ? coordinatorName : undefined
+                        }
+                        isStreaming={
+                          !isV1Terminal && block.message.status === "streaming"
+                        }
+                        enterAnimation={
+                          enterAnim === "send" || enterAnim === "receive"
+                            ? enterAnim
+                            : null
+                        }
+                        workspacePath={effectiveWorkspacePath}
+                        onQuote={handleQuoteMessage}
+                        onBranch={branch}
+                        onSelectRange={history.available && !rangeBlocked && !history.active ? history.begin : undefined}
+                        searchHighlight={isSearchMatch}
+                        searchActive={isSearchActive}
+                        onOpenSvg={onOpenSvg}
+                        onOpenImageLightbox={handleOpenLightbox}
+                        onPreviewArtifact={onOpenArtifactPreview}
+                        excludeAutoPaths={
+                          block.message.role === "assistant" &&
+                          block.message.tool_name !== "present_files"
+                            ? presentedPathsByRun.get(block.message.run_id || "__global__")
+                            : undefined
+                        }
+                        onError={setLocalError}
+                      />
+                      {block.message.role === "user" && block.message.input_state ? (
+                        <MessageReceiptRow
+                          inputState={block.message.input_state}
+                          isNew={enterAnim === "send"}
+                          label={
+                            block.message.input_state === "applied"
+                              ? t("v1.inputApplied")
+                              : block.message.input_state === "closed"
+                                ? t("v1.inputClosed")
+                                : t("v1.inputAccepted")
+                          }
+                        />
+                      ) : null}
+                    </>
+                  );
                   return (
                     <React.Fragment key={stableKey}>
+                      {gap && (
+                        <div className="cy-history-gap" role="group" aria-label={t("history.skippedContext")}>
+                          <span>{gap.gap === null ? t("history.skippedContext") : t("history.skippedBlocks", { count: gap.gap })}</span>
+                          <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm" disabled={paging} onClick={gap.later}>
+                            {t("history.showNext")}
+                          </button>
+                        </div>
+                      )}
                       {showDivider && typeof blockTimestamp === "number" ? (
                         <TimeDivider timestamp={blockTimestamp} />
                       ) : null}
-                      {block.kind === "process" ? (
-                        <ProcessGroupItem
-                          blockId={block.id}
-                          summary={block.summary}
-                          messages={block.messages}
-                          sessionId={session?.id || selectedSessionId || ""}
-                          isStreaming={
-                            !isV1Terminal &&
-                            block.messages.some((m) => m.status === "streaming")
-                          }
-                          isNew={enterAnim === "process"}
-                          workspacePath={effectiveWorkspacePath}
-                          searchHighlight={isSearchMatch}
-                          searchActive={isSearchActive}
-                          onOpenSvg={onOpenSvg}
-                          onOpenImageLightbox={handleOpenLightbox}
-                          onError={setLocalError}
-                        />
-                      ) : proposal && workConversation ? (
-                        <div data-block-id={key} className={cn(isSearchMatch && "cy-proposal-search-match", isSearchActive && "is-active")}>
-                          {workConversation.renderProposal(proposal)}
-                        </div>
-                      ) : (
-                        <>
-                          <MessageItem
-                            message={block.message}
-                            sessionId={session?.id || selectedSessionId || ""}
-                            assistantName={
-                              session?.scope === "global" ? coordinatorName : undefined
-                            }
-                            isStreaming={
-                              !isV1Terminal && block.message.status === "streaming"
-                            }
-                            enterAnimation={
-                              enterAnim === "send" || enterAnim === "receive"
-                                ? enterAnim
-                                : null
-                            }
-                            workspacePath={effectiveWorkspacePath}
-                            onQuote={handleQuoteMessage}
-                            searchHighlight={isSearchMatch}
-                            searchActive={isSearchActive}
-                            onOpenSvg={onOpenSvg}
-                            onOpenImageLightbox={handleOpenLightbox}
-                            onPreviewArtifact={onOpenArtifactPreview}
-                            excludeAutoPaths={
-                              block.message.role === "assistant" &&
-                              block.message.tool_name !== "present_files"
-                                ? presentedPathsByRun.get(block.message.run_id || "__global__")
-                                : undefined
-                            }
-                            onError={setLocalError}
-                          />
-                          {block.message.role === "user" && block.message.input_state ? (
-                            <MessageReceiptRow
-                              inputState={block.message.input_state}
-                              isNew={enterAnim === "send"}
-                              label={
-                                block.message.input_state === "applied"
-                                  ? t("v1.inputApplied")
-                                  : block.message.input_state === "closed"
-                                    ? t("v1.inputClosed")
-                                    : t("v1.inputAccepted")
-                              }
-                            />
-                          ) : null}
-                        </>
-                      )}
+                      {history.active
+                        ? <RangeRow control={history} block={block}>{content}</RangeRow>
+                        : content}
                     </React.Fragment>
                   );
                 });
@@ -2542,11 +2644,11 @@ export function ChatWorkspace({
           )}
         </div>
 
-        {showScrollBtn || hasNewBelow ? (
+        {showScrollBtn || hasNewBelow || excerpt ? (
           <button
             type="button"
             className={cn("cy-scroll-bottom-btn", hasNewBelow && "has-new")}
-            onClick={() => scrollToBottom(true)}
+            onClick={jumpToLatest}
             aria-label={
               hasNewBelow ? t("chat.newMessagesBelow") : t("chat.scrollToBottom")
             }
@@ -2563,68 +2665,11 @@ export function ChatWorkspace({
       </div>
 
       <div className="cy-composer-dock">
-        <div className="cy-composer-dock-inner">
-          {showRecoveryCard && activeRun && recoveryCalls ? (
-            <section
-              className="cy-recovery-card"
-              role="region"
-              aria-label={t("v1.recoveryTitle")}
-            >
-              <div className="cy-recovery-header">
-                <span className="cy-recovery-icon" aria-hidden="true">
-                  <IconWrench size={14} />
-                </span>
-                <div className="cy-recovery-titles">
-                  <h3 className="cy-recovery-title">{t("v1.recoveryTitle")}</h3>
-                  <p className="cy-recovery-desc">{t("v1.recoveryDesc")}</p>
-                </div>
-              </div>
-              <div className="cy-recovery-list">
-                {recoveryCalls.map((item) => {
-                  const busy = Boolean(resolvingRecoveryIds[item.id]);
-                  const formattedArgs = formatCallArguments(item.call.arguments);
-                  return (
-                    <div key={item.id} className="cy-recovery-item">
-                      <div className="cy-recovery-item-head">
-                        <span className="cy-recovery-call-name cy-mono">
-                          {item.call.name}
-                        </span>
-                        <div className="cy-recovery-item-actions">
-                          <button
-                            type="button"
-                            className="cy-btn cy-btn-sm"
-                            disabled={busy || !onResolveRecovery}
-                            onClick={() =>
-                              void handleResolveRecoveryClick(activeRun.id, item.id, "skip")
-                            }
-                          >
-                            <IconX size={12} />
-                            <span>
-                              {busy ? t("v1.recoveryResolving") : t("v1.recoverySkip")}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            className="cy-btn cy-btn-primary cy-btn-sm"
-                            disabled={busy || !onResolveRecovery}
-                            onClick={() =>
-                              void handleResolveRecoveryClick(activeRun.id, item.id, "retry")
-                            }
-                          >
-                            <IconRefresh size={12} className={cn(busy && "cy-spin")} />
-                            <span>
-                              {busy ? t("v1.recoveryResolving") : t("v1.recoveryRetry")}
-                            </span>
-                          </button>
-                        </div>
-                      </div>
-                      <pre className="cy-recovery-call-args cy-mono">{formattedArgs}</pre>
-                    </div>
-                  );
-                })}
-              </div>
-            </section>
-          ) : null}
+        <div className={cn("cy-composer-dock-inner", history.active && "is-selecting-history")}>
+          <HistoryBar control={history} />
+          {showRecoveryCard && (
+            <ToolRecoveryCard key={activeRun.id} runId={activeRun.id} onRun={onRecoveredRun} />
+          )}
 
           {activeCliTurn && activeCliTurn.state === "running" ? (
             <div className="cy-chat-cli-live-bar" role="status" aria-live="polite">
@@ -2632,27 +2677,23 @@ export function ChatWorkspace({
               <div className="cy-chat-cli-live-copy">
                 <div className="cy-chat-cli-live-top">
                   <strong className="cy-chat-cli-live-name">{activeCliTurn.worker_name}</strong>
-                  <span className="cy-chat-cli-live-step">{activeCliTurn.activity || "正在执行…"}</span>
+                  <span className="cy-chat-cli-live-step">{activeCliTurn.activity || t("cli.executing")}</span>
                 </div>
                 <div className="cy-chat-cli-live-meta">
                   <span>
-                    已运行{" "}
-                    {(() => {
-                      const s = Math.max(0, Math.floor((nowMs - activeCliTurn.started_at) / 1000));
-                      return s >= 60 ? `${Math.floor(s / 60)}分${(s % 60).toString().padStart(2, "0")}秒` : `${s}s`;
-                    })()}
+                    {t("cli.elapsed", { duration: formatCliElapsed(t, (nowMs - activeCliTurn.started_at) / 1000) })}
                   </span>
                   <span>·</span>
                   <span>
                     {(() => {
                       const idle = Math.max(0, Math.floor((nowMs - activeCliTurn.last_activity_at) / 1000));
-                      return idle < 5 ? "刚刚收到输出" : `上次输出 ${idle}s 前`;
+                      return idle < 5 ? t("cli.fresh") : t("cli.lastOutput", { duration: formatCliElapsed(t, idle) });
                     })()}
                   </span>
                   {activeCliTurn.step_count > 0 ? (
                     <>
                       <span>·</span>
-                      <span>第 {activeCliTurn.step_count} 步</span>
+                      <span>{t("cli.steps", { n: activeCliTurn.step_count })}</span>
                     </>
                   ) : null}
                 </div>
@@ -2664,7 +2705,7 @@ export function ChatWorkspace({
                   onClick={() => void handleCancelRun(activeRun.id)}
                 >
                   <IconStop size={11} />
-                  <span>中止</span>
+                  <span>{t("cli.cancel")}</span>
                 </button>
               ) : null}
             </div>
@@ -2677,8 +2718,21 @@ export function ChatWorkspace({
             </div>
           ) : null}
 
-          <Composer
+          {workConversation?.replyBanner}
+          {session?.archived && !isDraftingNew ? (
+            <div className="cy-composer-gate">
+              <p className="cy-composer-gate-text" role="status">{t("chat.archivedReadOnly")}</p>
+              {onUnarchive && (
+                <button type="button" className="cy-btn cy-btn-primary"
+                  onClick={() => void onUnarchive(session.id)}>
+                  {t("v1.quickUnarchive")}
+                </button>
+              )}
+            </div>
+          ) : <Composer
             mode="coordinator"
+            interactionActive={shortcutsEnabled && !lightbox && !searchOpen && !headerMoreOpen}
+            onOpenPreview={onOpenArtifactPreview}
             variant="dot"
             isTopCoordinator={
               !isDraftingNew &&
@@ -2686,12 +2740,14 @@ export function ChatWorkspace({
                 selectedSessionId === "top" ||
                 session?.scope === "global")
             }
+            historyRevision={historyRevision}
             contextChatId={isDraftingNew ? undefined : session?.id || selectedSessionId || undefined}
+            contextProjectId={isDraftingNew ? undefined : session?.project_id ?? undefined}
             draftKey={draftKey}
-            sending={sending}
             connections={connections}
             models={state?.models || []}
             selectedModel={selectedModel}
+            modelDefault={modelDefault}
             selectedEffort={selectedEffort}
             taskIntensity={taskIntensity}
             modelIntensity={modelIntensity}
@@ -2701,7 +2757,10 @@ export function ChatWorkspace({
             newChatTarget={newTarget}
             showNewChatBanner={Boolean(newTarget)}
             projects={projects}
-            onChangeNewChatTarget={onChangeNewChatTarget}
+            onChangeNewChatTarget={onChangeNewChatTarget && ((target) => {
+              onChangeNewChatTarget(target);
+              focusDraft(newDraftKey(chatMode === "quick", target));
+            })}
             onPickNewChatProject={onPickNewChatProject}
             workspaceLabel={effectiveWorkspaceLabel}
             workspaceRoot={effectiveWorkspacePath}
@@ -2712,6 +2771,7 @@ export function ChatWorkspace({
                 : undefined
             }
             isRunning={isSteering}
+            queuedBehindDecision={showRecoveryCard || activeRun?.state === "waiting_approval"}
             onInterrupt={
               isSteering && activeRun && onCancelRun
                 ? () => void handleCancelRun(activeRun.id)
@@ -2722,6 +2782,7 @@ export function ChatWorkspace({
             onChangeGlobalPermissions={onChangeGlobalPermissions}
             v1Roles={v1Roles}
             v1Extensions={v1Extensions}
+            supportsProjectHooks={supportsProjectHooks}
             globalCoordinator={hierarchyNav?.role === "coordinator"}
             onChangeV1Settings={onChangeV1Settings}
             prefill={forwardedPrefill}
@@ -2734,11 +2795,13 @@ export function ChatWorkspace({
             onChangeTaskPrecision={handleChangeTaskPrecision}
             onChangeIntensityPair={handleChangeIntensityPair}
             onOpenIntensitySettings={onOpenIntensitySettings}
+            promptInjectionSettings={promptInjectionSettings}
+            onOpenPromptInjectionSettings={onOpenPromptInjectionSettings}
             onChangePermissions={handleChangePermissions}
             onOpenModels={onOpenModels}
             onOpenCliWorkers={onOpenCliWorkers}
             onSubmit={handleSubmit}
-          />
+          />}
         </div>
       </div>
 
@@ -2748,8 +2811,8 @@ export function ChatWorkspace({
             <span className="cy-chat-drop-icon">
               <IconFolderOpen size={26} />
             </span>
-            <div className="cy-chat-drop-title">松开鼠标添加附件</div>
-            <div className="cy-chat-drop-sub">支持图片、文档、压缩包、代码或文件夹</div>
+            <div className="cy-chat-drop-title">{t("chat.dropFilesHere")}</div>
+            <div className="cy-chat-drop-sub">{t("chat.dropFileTypes")}</div>
           </div>
         </div>
       ) : null}
@@ -2774,38 +2837,25 @@ export function ChatWorkspace({
                 {lightbox.name}
               </span>
               <div className="cy-lightbox-actions">
-                {lightbox.path ? (
-                  <>
-                    <button
-                      type="button"
-                      className="cy-btn cy-btn-ghost cy-btn-sm"
-                      onClick={() =>
-                        void desktopBridge
-                          .openPathSafe(lightbox.path!, false)
-                          .catch((err) =>
-                            setLocalError(err instanceof Error ? err.message : String(err))
-                          )
-                      }
-                    >
-                      <IconExternalLink size={13} />
-                      <span>{t("chat.attachmentOpenFile")}</span>
+                <SaveAttachmentButton fileId={lightbox.fileId} name={lightbox.name} variant="preview"
+                  onError={setLightboxError} onSaved={() => setLightboxError("")} />
+                {(lightbox.path || lightbox.fileId) && [false, true].map(reveal => {
+                  const label = t(reveal ? "chat.attachmentRevealFile" : "chat.attachmentOpenFile");
+                  return (
+                    <button key={String(reveal)} type="button" className="cy-icon-btn"
+                      title={label} aria-label={label} onClick={async () => {
+                        setLightboxError("");
+                        try {
+                          if (lightbox.fileId) await v1Api.openFile(lightbox.fileId, reveal);
+                          else if (lightbox.path) await desktopBridge.openPathSafe(lightbox.path, reveal);
+                        } catch (error) {
+                          setLightboxError(error instanceof Error ? error.message : String(error));
+                        }
+                      }}>
+                      {reveal ? <IconFolderOpen size={16}/> : <IconExternalLink size={16}/>}
                     </button>
-                    <button
-                      type="button"
-                      className="cy-btn cy-btn-ghost cy-btn-sm"
-                      onClick={() =>
-                        void desktopBridge
-                          .openPathSafe(lightbox.path!, true)
-                          .catch((err) =>
-                            setLocalError(err instanceof Error ? err.message : String(err))
-                          )
-                      }
-                    >
-                      <IconFolderOpen size={13} />
-                      <span>{t("chat.attachmentRevealFile")}</span>
-                    </button>
-                  </>
-                ) : null}
+                  );
+                })}
                 <button
                   type="button"
                   className="cy-icon-btn"
@@ -2820,6 +2870,7 @@ export function ChatWorkspace({
                 </button>
               </div>
             </div>
+            {lightboxError && <div role="alert" className="cy-alert">{lightboxError}</div>}
             <div
               className={cn("cy-lightbox-stage", lightboxZoomed && "is-zoomed")}
               onClick={() => setLightboxZoomed((prev) => !prev)}

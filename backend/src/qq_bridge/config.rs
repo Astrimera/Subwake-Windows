@@ -188,6 +188,7 @@ pub struct ChatBindingView {
     pub project_id: Option<String>,
     pub project_name: Option<String>,
     pub is_manager: bool,
+    pub archived: bool,
     pub label: String,
     pub forward_approvals: bool,
     pub sync_all_replies: bool,
@@ -212,6 +213,9 @@ pub struct BindableChatView {
 pub struct ChatBindingUpsert {
     pub qq_user: String,
     pub chat_id: String,
+    /// Compare against the binding the user actually saw when confirming a move.
+    #[serde(default)]
+    pub expected_chat_id: Option<String>,
     #[serde(default)]
     pub label: Option<String>,
     #[serde(default)]
@@ -611,7 +615,7 @@ pub(crate) async fn list_chat_binding_views(
     chat_id: Option<&str>,
 ) -> Result<Vec<ChatBindingView>> {
     Ok(sqlx::query_as(
-        "SELECT b.qq_user, b.chat_id, c.title AS chat_title, c.kind AS chat_kind,
+        "SELECT b.qq_user, b.chat_id, c.title AS chat_title, c.kind AS chat_kind, c.archived,
                 c.project_id, p.title AS project_name,
                 CASE WHEN p.manager_chat_id = c.id THEN 1 ELSE 0 END AS is_manager,
                 b.label, b.forward_approvals, b.sync_all_replies,
@@ -619,7 +623,7 @@ pub(crate) async fn list_chat_binding_views(
          FROM qq_bridge_chat_bindings b
          JOIN chats c ON c.id = b.chat_id
          LEFT JOIN projects p ON p.id = c.project_id
-         WHERE c.archived = 0 AND c.kind != 'top' AND c.kind != 'agent' AND c.is_responsibility = 0
+         WHERE c.kind != 'top' AND c.kind != 'agent' AND c.is_responsibility = 0
            AND (? IS NULL OR b.chat_id = ?)
          ORDER BY is_manager DESC, b.created_at ASC, b.qq_user ASC",
     )
@@ -752,7 +756,7 @@ pub(crate) async fn upsert_chat_binding(
     let qq_user = validate_qq_id(&req.qq_user, "qq_user")?;
     let chat_id = req.chat_id.trim().to_owned();
     if chat_id.is_empty() {
-        return Err(Fault::invalid("请选择要链接的项目经理对话"));
+        return Err(Fault::invalid("请选择要链接的对话"));
     }
     if chat_id == "top" {
         return Err(Fault::invalid(
@@ -784,11 +788,19 @@ pub(crate) async fn upsert_chat_binding(
     };
     if kind == "top" || kind == "agent" || is_resp != 0 {
         return Err(Fault::invalid(
-            "仅支持链接项目经理或项目对话，不支持链接子代理或长期事项",
+            "仅支持链接项目负责人、项目对话或独立对话",
         ));
     }
     if archived != 0 {
         return Err(Fault::conflict("目标对话已归档，请先取消归档"));
+    }
+    let wechat_bound: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wechat_account WHERE chat_id=?)")
+            .bind(&chat_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if wechat_bound {
+        return Err(Fault::conflict("目标对话已绑定微信，请先解除微信绑定"));
     }
 
     let existing: Option<ChatBinding> = sqlx::query_as(
@@ -809,25 +821,23 @@ pub(crate) async fn upsert_chat_binding(
         }
     }
 
-    let same_chat = existing.as_ref().is_some_and(|e| e.chat_id == chat_id);
+    let original = existing.as_ref().map(|e| e.chat_id.as_str());
+    let same_chat = original == Some(chat_id.as_str());
+    if let Some(expected) = req.expected_chat_id.as_deref() {
+        if original != Some(expected) {
+            return Err(Fault::conflict("QQ binding changed since selection"));
+        }
+    } else if original.is_some() && !same_chat {
+        return Err(Fault::conflict("confirm the existing QQ binding before reassignment"));
+    }
     let label = match req.label {
         Some(raw) => truncate_chars(raw.trim(), 48),
         None => existing.as_ref().map(|e| e.label.clone()).unwrap_or_default(),
     };
-    let forward_approvals = req.forward_approvals.unwrap_or_else(|| {
-        if same_chat {
-            existing.as_ref().is_some_and(|e| e.forward_approvals)
-        } else {
-            false
-        }
-    });
-    let sync_all_replies = req.sync_all_replies.unwrap_or_else(|| {
-        if same_chat {
-            existing.as_ref().is_none_or(|e| e.sync_all_replies)
-        } else {
-            true
-        }
-    });
+    let forward_approvals = req.forward_approvals
+        .unwrap_or_else(|| existing.as_ref().is_some_and(|e| e.forward_approvals));
+    let sync_all_replies = req.sync_all_replies
+        .unwrap_or_else(|| existing.as_ref().is_none_or(|e| e.sync_all_replies));
     let (watermark_seq, created_at) = if same_chat {
         let prev = existing.as_ref().unwrap();
         (prev.watermark_seq, prev.created_at)
@@ -938,7 +948,7 @@ pub(crate) async fn upsert_chat_binding(
     store.commit(tx).await?;
 
     let view: ChatBindingView = sqlx::query_as(
-        "SELECT b.qq_user, b.chat_id, c.title AS chat_title, c.kind AS chat_kind,
+        "SELECT b.qq_user, b.chat_id, c.title AS chat_title, c.kind AS chat_kind, c.archived,
                 c.project_id, p.title AS project_name,
                 CASE WHEN p.manager_chat_id = c.id THEN 1 ELSE 0 END AS is_manager,
                 b.label, b.forward_approvals, b.sync_all_replies,
@@ -954,16 +964,25 @@ pub(crate) async fn upsert_chat_binding(
     Ok(view)
 }
 
-pub(crate) async fn delete_chat_binding(store: &Store, raw_qq: &str) -> Result<bool> {
+pub(crate) async fn delete_chat_binding(
+    store: &Store,
+    raw_qq: &str,
+    expected_chat_id: Option<&str>,
+) -> Result<bool> {
     let _guard = store.qq_delivery_lock.lock().await;
     let qq_user = validate_qq_id(raw_qq, "qq_user")?;
     let mut tx = store.write().await?;
-    let removed = sqlx::query("DELETE FROM qq_bridge_chat_bindings WHERE qq_user = ?")
+    let removed = sqlx::query("DELETE FROM qq_bridge_chat_bindings WHERE qq_user = ? AND (? IS NULL OR chat_id=?)")
         .bind(&qq_user)
+        .bind(expected_chat_id)
+        .bind(expected_chat_id)
         .execute(&mut *tx)
         .await?
         .rows_affected()
         > 0;
+    if !removed && expected_chat_id.is_some() {
+        return Err(Fault::conflict("QQ binding changed since selection"));
+    }
     cancel_unauthorized_outgoing(&mut tx).await?;
     emit(
         &mut tx,
@@ -1592,11 +1611,12 @@ pub(crate) fn build_napcat_onebot_payload(cfg: &QqBridgeConfig) -> Result<Value>
     let onebot_url = Url::parse(&cfg.onebot_url)
         .map_err(|_| Fault::invalid("onebot_url 格式无效"))?;
     let api_port = onebot_url.port_or_known_default().unwrap_or(13001);
-    let listen_port = if cfg.listen_port == 0 {
-        DEFAULT_LISTEN_PORT
-    } else {
-        cfg.listen_port
-    };
+    let listen_port = cfg.listen_port;
+    if listen_port == 0 {
+        return Err(Fault::invalid(
+            "自动分配的事件端口尚未就绪，请先开启连接或设置固定端口",
+        ));
+    }
     Ok(json!({
         "network": {
             "httpServers": [
@@ -1652,19 +1672,40 @@ pub(crate) fn write_napcat_onebot_config(cfg: &QqBridgeConfig, overwrite: bool) 
     let config_dir = napcat_root.join("napcat").join("config");
     std::fs::create_dir_all(&config_dir).map_err(Fault::internal)?;
     let target = config_dir.join(format!("onebot11_{}.json", cfg.qq_account.trim()));
-    if target.exists() && !overwrite {
-        return Err(Fault::conflict(format!(
+    let exists = || {
+        Fault::conflict(format!(
             "NapCat 配置文件已存在 ({})，如需覆盖请勾选覆盖写入",
             target.display()
-        )));
+        ))
+    };
+    let existed = target.try_exists().map_err(Fault::internal)?;
+    if existed && !overwrite {
+        return Err(exists());
     }
-    if target.exists() && overwrite {
-        let backup = config_dir.join(format!("onebot11_{}.json.bak", cfg.qq_account.trim()));
-        let _ = std::fs::copy(&target, &backup);
+    let staged = tempfile::NamedTempFile::new_in(&config_dir).map_err(Fault::internal)?;
+    serde_json::to_writer_pretty(staged.as_file(), &payload)?;
+    staged.as_file().sync_all().map_err(Fault::internal)?;
+    if existed {
+        // A failed backup must leave both the old config and any prior backup
+        // intact. Stage both files beside the target so replacement is atomic.
+        let backup = target.with_extension("json.bak");
+        let mut copy = tempfile::NamedTempFile::new_in(&config_dir).map_err(Fault::internal)?;
+        {
+            let mut original = std::fs::File::open(&target).map_err(Fault::internal)?;
+            std::io::copy(&mut original, &mut copy).map_err(Fault::internal)?;
+        }
+        copy.as_file().sync_all().map_err(Fault::internal)?;
+        copy.persist(&backup).map_err(|e| Fault::internal(e.error))?;
+        staged.persist(&target).map_err(|e| Fault::internal(e.error))?;
+    } else {
+        staged.persist_noclobber(&target).map_err(|e| {
+            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                exists()
+            } else {
+                Fault::internal(e.error)
+            }
+        })?;
     }
-
-    let serialized = serde_json::to_string_pretty(&payload)?;
-    std::fs::write(&target, serialized).map_err(Fault::internal)?;
     Ok(target)
 }
 

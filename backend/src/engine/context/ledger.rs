@@ -706,7 +706,7 @@ impl Service {
                 let usage = json!({"stage":"mask","reclaimed_bytes":reclaimed});
                 if let Some(stored) = self
                     .store
-                    .write_context_checkpoint(next.clone(), version, settings, usage)
+                    .write_context_checkpoint(next.clone(), version, chat.history_revision, settings, usage)
                     .await?
                     && stored.updated_at == next.updated_at
                 {
@@ -769,6 +769,7 @@ async fn anchor(
     if store.agent_architecture().await? != settings {
         return Ok(());
     }
+    let history_revision = store.chat(chat).await?.history_revision;
     let current = store.summary(chat, KIND).await?;
     if current.as_ref().map_or(0, |summary| summary.through_seq) != from {
         return Ok(());
@@ -820,7 +821,7 @@ async fn anchor(
         }
     };
     store
-        .write_context_checkpoint(next, version, settings, usage)
+        .write_context_checkpoint(next, version, history_revision, settings, usage)
         .await?;
     Ok(())
 }
@@ -837,6 +838,7 @@ async fn summarize(
             "Current ledger, for reference only. Do not repeat its entries.\n{reference}\n\nArchived records leaving the active context\n{records}"
         ),
         files: vec![],
+        injected_prefix: None,
     }];
     let reply = tokio::time::timeout(
         ANCHOR_TIMEOUT,
@@ -914,6 +916,7 @@ mod tests {
             Item::User {
                 text: "Keep the public API stable.".into(),
                 files: vec![],
+                injected_prefix: None,
             },
         )];
         for step in 0..6 {

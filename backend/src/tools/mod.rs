@@ -1,5 +1,6 @@
-mod attachments;
+pub(crate) mod attachments;
 pub(crate) mod chat;
+mod commitments;
 pub(crate) mod definitions;
 mod mcp_result;
 pub(crate) mod present_files;
@@ -22,6 +23,7 @@ use tokio::sync::Mutex;
 pub struct Tools {
     pub definitions: Vec<Definition>,
     pub instructions: String,
+    pub(crate) role_context: String,
     pub unavailable: Vec<String>,
     pub(crate) full_access: bool,
     chat_access: chat::ChatAccess,
@@ -40,25 +42,7 @@ impl Tools {
         mcp_access: Decision,
         roles: &RoleScope,
     ) -> Result<Self> {
-        let mut catalog = store.catalog(&chat.settings).await?;
-        let is_personal_surface = chat.kind == "top" || chat.is_responsibility;
-        if chat.settings.role_id.is_none()
-            && ((catalog.skills.is_empty() && chat.settings.skills.is_empty())
-                || (!is_personal_surface
-                    && catalog.servers.is_empty()
-                    && chat.settings.mcp_servers.is_empty()))
-        {
-            let installed = store.installed_catalog().await?;
-            if catalog.skills.is_empty() && chat.settings.skills.is_empty() {
-                catalog.skills = installed.skills;
-            }
-            if !is_personal_surface
-                && catalog.servers.is_empty()
-                && chat.settings.mcp_servers.is_empty()
-            {
-                catalog.servers = installed.servers;
-            }
-        }
+        let mut catalog = store.runtime_catalog(chat).await?;
         catalog
             .servers
             .retain(|entry| mcp_access != Decision::Deny && roles.allows_server(&entry.id));
@@ -102,7 +86,7 @@ impl Tools {
             .collect();
         if !enabled_clis.is_empty() {
             instructions.push_str(&format!(
-                "\n- External CLIs ready for agent dispatch (`cli=...` on spawn_agent/delegate_task/follow_up_chat): {}",
+                "\n- External workers for explicit dispatch (`cli=...` on spawn_agent/delegate_task/follow_up_chat): {}. Use a *-desktop worker only when the user requests that desktop app. It sends text to the user's bound open conversation, using that app's permissions.",
                 enabled_clis.join(", ")
             ));
         }
@@ -136,10 +120,32 @@ impl Tools {
         }
         definitions.push(definitions::agent_credentials());
         definitions.push(crate::browser::definition());
+        // The global full-access setting does not widen reminder ownership.
+        if tier == Tier::Coordinator && chat.id == "top" && !assigned {
+            definitions.push(definitions::manage_commitment());
+            instructions.push_str(
+                "\nFor tracked work, pass commitment={cid:id,bound_rev:rev,change_seq,dispatch_id} from manage_commitment. \
+                 Distinct required slots may share the initial version. Use independent tasks with checks or artifacts. \
+                 Bound reports update local cards without waking you.",
+            );
+        } else {
+            for definition in &mut definitions {
+                if matches!(definition.name.as_str(), "delegate_task" | "spawn_agent" | "start_manager" | "follow_up_task" | "follow_up_chat")
+                    && let Some(fields) = definition.parameters["properties"].as_object_mut()
+                {
+                    fields.remove("commitment");
+                }
+            }
+        }
         if roles.allows_tier(tier, "long_term_memory") {
             definitions.push(definitions::long_term_memory());
+            if tier == Tier::Coordinator && chat.id == "top" && !assigned {
+                definitions.push(definitions::manage_preference());
+            }
             definitions.push(if chat_access == chat::ChatAccess::ManagedProject {
                 definitions::project_recheck()
+            } else if tier == Tier::Coordinator && chat.id == "top" && !assigned {
+                definitions::coordinator_recheck()
             } else {
                 definitions::schedule_followup()
             });
@@ -199,6 +205,7 @@ impl Tools {
             definitions,
             instructions,
             unavailable,
+            role_context: catalog.role_context,
             skills: catalog.skills,
             mcp,
             root,
@@ -357,6 +364,12 @@ impl Tools {
         match name {
             "update_plan" => store.execute_update_plan(run, &args).await,
             "long_term_memory" => store.agent_memory(run, args).await,
+            "manage_preference" => store.manage_preference(run, args).await,
+            "manage_commitment" => commitments::execute(store, chat, run, &call.id, args).await,
+            "schedule_followup" if args.get("commitment").is_some() => {
+                // Invalid work bindings must never degrade to an ordinary model wakeup.
+                store.schedule_work_recheck(run, &call.id, args).await
+            }
             "schedule_followup" if self.chat_access == chat::ChatAccess::ManagedProject => {
                 if let Some(output) = store.prior_dispatch_output(run, call, &args).await? {
                     return Ok(output);
@@ -414,7 +427,9 @@ impl Tools {
             }
             "search_chats" => self.chat_access.search(store, chat, &args).await,
             "read_chat" => self.chat_access.read_chat(store, chat, &args).await,
-            "propose_responsibility" => responsibilities::propose(store, run, &call.id, args).await,
+            "propose_responsibility" => {
+                responsibilities::propose(store, chat, run, &call.id, args).await
+            }
             "delegate_task" | "spawn_agent" | "start_manager" | "follow_up_task" | "follow_up_chat" => {
                 if let Some(output) = store.prior_dispatch_output(run, call, &args).await? {
                     return Ok(output);
@@ -471,11 +486,12 @@ impl Tools {
             }
             "review_task" => {
                 let task = store
-                    .review_task(
+                    .review_task_in_context(
                         required(&args, "task_id")?,
                         required(&args, "expected_run_id")?,
                         Some(&chat.id),
                         required(&args, "note")?,
+                        Some(run),
                     )
                     .await?;
                 Ok(json!({"ok":true,"task":task}))
@@ -553,11 +569,18 @@ pub(crate) fn tool_alias(detail: &Value) -> Option<String> {
 }
 
 async fn list_cli_workers_output(store: &Store) -> Result<Value> {
-    let workers = store.acp_workers().await?;
+    let mut workers = store.acp_workers().await?;
+    for w in &mut workers {
+        if w.protocol == "desktop" {
+            w.command.clear();
+            w.args_json = "[]".into();
+        }
+    }
     let detected = tokio::task::spawn_blocking(crate::acp::detect_local_cli_agents)
         .await
         .map_err(Fault::internal)?;
-    let available: Vec<_> = detected.into_iter().filter(|d| d.available).collect();
+    let available: Vec<_> = detected.into_iter()
+        .filter(|d| d.available && d.default_protocol != "desktop").collect();
     Ok(json!({
         "ok": true,
         "workers": workers,

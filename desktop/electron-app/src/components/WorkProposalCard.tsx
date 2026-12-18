@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { useI18n } from "../i18n";
-import { ALL_DAYS, WORK_DAYS, planWithLocalTime, workApi, type Responsibility, type WorkProposal, type WorkTrigger } from "../lib/responsibilities";
+import { ALL_DAYS, WORK_DAYS, planWithLocalTime, workApi, type LocalDelivery, type Responsibility, type WorkProposal, type WorkTrigger } from "../lib/responsibilities";
 import type { V1Project } from "../types/protocol";
 import { IconCalendar, IconCheck, IconKey } from "./Icons";
+import { LocalDeliveryBadge, LocalDeliveryField } from "./LocalDeliveryField";
 
 function scheduleLabel(trigger: WorkTrigger, locale: string) {
   const chinese = locale === "zh-CN";
@@ -48,19 +49,26 @@ interface Props {
   proposal: WorkProposal;
   project?: V1Project;
   created?: Responsibility;
+  listedAfterReceipt?: boolean;
+  recurringSupported?: boolean;
   onReview: (proposal: WorkProposal) => void;
   onCreated: (item: Responsibility) => void;
   onOpenChat: (id: string) => void;
+  onManage?: () => void;
 }
 
-export function WorkProposalCard({ proposal, project, created, onReview, onCreated, onOpenChat }: Props) {
+export function WorkProposalCard({ proposal, project, created, listedAfterReceipt, recurringSupported, onReview, onCreated, onOpenChat, onManage }: Props) {
   const { locale, t } = useI18n();
   const [pending, setPending] = useState(false);
+  const [delivery, setDelivery] = useState<LocalDelivery>("off");
   const [error, setError] = useState("");
   const plan = created?.plan ?? planWithLocalTime(proposal);
+  const saved = created ?? proposal.receipt;
+  const removed = !created && proposal.receipt && listedAfterReceipt;
+  const statusLabel = t(removed ? "workChat.removed" : created?.paused ? "workChat.paused" : saved ? "workChat.created" : "workChat.draft");
   const needsProjectReview = !project && Boolean(proposal.project_id || proposal.project_hint);
   const requestedCredentials = Boolean(plan.credential_ids?.length || plan.credential_keys?.length);
-  const canConfirm = !needsProjectReview && !requestedCredentials;
+  const canConfirm = !saved && !needsProjectReview && !requestedCredentials;
   const projectName = project?.title || (!created ? proposal.project_hint : null);
 
   async function confirm() {
@@ -68,7 +76,7 @@ export function WorkProposalCard({ proposal, project, created, onReview, onCreat
     setError("");
     setPending(true);
     try {
-      onCreated(await workApi.create(proposal.request_id, project?.id ?? null, plan));
+      onCreated(await workApi.create(proposal.request_id, project?.id ?? null, plan, recurringSupported ? delivery : undefined));
     } catch (failure) {
       setError((failure instanceof Error ? failure.message : String(failure))
         .replace(/^Error invoking remote method '[^']+': Error: /, ""));
@@ -78,16 +86,22 @@ export function WorkProposalCard({ proposal, project, created, onReview, onCreat
   }
 
   return (
-    <section className="cy-chat-work-proposal" aria-label={t(created ? "workChat.created" : "workChat.draft")}>
+    <section className="cy-chat-work-proposal" aria-label={statusLabel}>
       <div className="cy-chat-work-proposal-label">
-        {created ? <IconCheck size={14} /> : <IconCalendar size={14} />}
-        {t(created ? "workChat.created" : "workChat.draft")}
+        {saved && !removed ? <IconCheck size={14} /> : <IconCalendar size={14} />}
+        {statusLabel}
       </div>
       <h3>{plan.title}</h3>
       <p>{plan.objective}</p>
       <dl>
-        <div><dt>{t("workChat.project")}</dt><dd>{projectName || t(!created && needsProjectReview ? "workChat.pickProject" : "workChat.noProject")}</dd></div>
+        <div><dt>{t("workChat.project")}</dt><dd>{projectName || t(!saved && needsProjectReview ? "workChat.pickProject" : "workChat.noProject")}</dd></div>
         <div><dt>{t("workChat.trigger")}</dt><dd>{scheduleLabel(plan.trigger, locale)}</dd></div>
+        {!removed && saved?.next_at != null && !created?.paused && (
+          <div>
+            <dt>{t(created ? "workChat.nextRun" : "workChat.firstRun")}</dt>
+            <dd>{new Date(saved.next_at).toLocaleString(locale, { dateStyle: "medium", timeStyle: "short" })}</dd>
+          </div>
+        )}
         <div><dt>{t("workChat.deliverable")}</dt><dd>{plan.deliverable}</dd></div>
         {requestedCredentials && (
           <div>
@@ -107,17 +121,26 @@ export function WorkProposalCard({ proposal, project, created, onReview, onCreat
           </div>
         )}
       </dl>
+      {recurringSupported && !created && canConfirm &&
+        <LocalDeliveryField chosen={delivery} disabled={pending} onChoose={setDelivery} />}
+      {recurringSupported && created?.local_delivery && created.local_delivery !== "off" &&
+        <LocalDeliveryBadge mode={created.local_delivery} />}
       <div className="cy-work-actions">
-        {created ? (
-          <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(created.chat_id)}>
-            {t("workChat.openWorkChat")}
-          </button>
+        {saved ? (
+          <>
+            {!removed && <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(saved.chat_id)}>
+              {t("workChat.openWorkChat")}
+            </button>}
+            {onManage && <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm" onClick={onManage}>
+              {t("workChat.manage")}
+            </button>}
+          </>
         ) : (
           <>
             {canConfirm && <button type="button" className="cy-btn cy-btn-primary cy-btn-sm" disabled={pending}
               onClick={() => void confirm()}>{t(pending ? "workChat.creating" : "workChat.confirm")}</button>}
             <button type="button" className={canConfirm ? "cy-btn cy-btn-ghost cy-btn-sm" : "cy-btn cy-btn-primary cy-btn-sm"}
-              disabled={pending} onClick={() => onReview(proposal)}>
+              disabled={pending} onClick={() => onReview(recurringSupported ? { ...proposal, reviewedDelivery: delivery } : proposal)}>
               {t("workChat.editDraft")}
             </button>
           </>

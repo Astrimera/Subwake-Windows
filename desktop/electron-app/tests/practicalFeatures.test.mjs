@@ -10,6 +10,14 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(__dirname, "..");
 const require = createRequire(import.meta.url);
 
+async function waitForUpdate(check, description) {
+  const end = Date.now() + 3000;
+  while (!check()) {
+    if (Date.now() >= end) assert.fail("Timed out waiting for " + description);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+
 const gitWorkspace = require(path.join(appRoot, "electron", "gitWorkspace.cjs"));
 const automationsMod = require(
   path.join(appRoot, "electron", "automationsManager.cjs")
@@ -499,6 +507,8 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
       assert.deepEqual(delRes, { ok: true });
       assert.deepEqual(await mgr2.list(), []);
       assert.deepEqual(await mgr2.remove("nonexistent"), { ok: false });
+      await assert.rejects(mgr2.setEnabled(saved.id, true), /Invalid automation/);
+      assert.deepEqual(await mgr2.list(), []);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -567,6 +577,13 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
       assert.equal(dupRes.ok, false);
       assert.match(dupRes.error, /already running/i);
 
+      assert.deepEqual(await mgr.remove(item.id), { ok: false });
+      const paused = await mgr.setEnabled(item.id, false);
+      assert.equal(paused.lastStatus, "running");
+      assert.equal(paused.nextRunAt, null);
+      const resumed = await mgr.setEnabled(item.id, true);
+      assert.ok(resumed.nextRunAt > fakeNow);
+      assert.equal(resumed.runs[0].turnId, "turn-auto-1");
       // Stream agent text and complete turn
       fakeNow += 5000;
       mockClient.emit({
@@ -583,8 +600,7 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
         },
       });
 
-      // Wait briefly for async finalize persist
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForUpdate(() => notifications.length === 1, "completion notification");
 
       const afterComplete = (await mgr.list())[0];
       assert.equal(afterComplete.lastStatus, "completed");
@@ -603,7 +619,7 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
       // Test scheduled tick firing when nextRunAt <= now
       fakeNow = afterComplete.nextRunAt + 1000;
       await mgr.tick();
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForUpdate(() => updates.at(-1)?.[0]?.runs?.[0]?.turnId === "turn-auto-2", "scheduled turn");
 
       const duringTick = (await mgr.list())[0];
       assert.equal(duringTick.lastStatus, "running");
@@ -622,7 +638,7 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
           },
         },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitForUpdate(() => notifications.length === 2, "failure notification");
 
       const afterFail = (await mgr.list())[0];
       assert.equal(afterFail.lastStatus, "failed");
@@ -672,7 +688,9 @@ describe("electron/automationsManager.cjs — AutomationsManager persistence & e
       mockClient.setFailOnMethod(null);
       const startRes = await mgr.runNow(item.id);
       assert.equal(startRes.ok, true);
-      await new Promise((r) => setTimeout(r, 70));
+      // The timeout marks the run failed before its asynchronous disk write
+      // and notification complete. Wait for the observable completion.
+      await waitForUpdate(() => notifications.length === 2, "timeout notification");
 
       const afterTimeout = (await mgr.list())[0];
       assert.equal(afterTimeout.lastStatus, "failed");

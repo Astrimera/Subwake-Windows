@@ -1,7 +1,7 @@
 use crate::error::{Fault, Result};
 use sqlx::SqliteConnection;
 
-pub const VERSION: i64 = 21;
+pub const VERSION: i64 = 25;
 
 pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -> Result<()> {
     let mut version: i64 = sqlx::query_scalar("PRAGMA user_version")
@@ -191,21 +191,63 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
         version = 20;
     }
     if version == 20 {
-        sqlx::query(
-            "ALTER TABLE projects ADD COLUMN removed INTEGER NOT NULL DEFAULT 0
-             CHECK (removed IN (0, 1))",
-        )
-        .execute(&mut *db)
-        .await?;
+        sqlx::raw_sql(include_str!("schema_v21.sql"))
+            .execute(&mut *db)
+            .await?;
         sqlx::query("PRAGMA user_version=21")
             .execute(&mut *db)
             .await?;
         version = 21;
+    }
+    if version == 21 {
+        sqlx::raw_sql(include_str!("schema_v22.sql"))
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("PRAGMA user_version=22").execute(&mut *db).await?;
+        version = 22;
+    }
+    if version == 22 {
+        sqlx::raw_sql(include_str!("schema_v23.sql"))
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("PRAGMA user_version=23").execute(&mut *db).await?;
+        version = 23;
+    }
+    if version == 23 {
+        sqlx::raw_sql(include_str!("schema_v24.sql"))
+            .execute(&mut *db)
+            .await?;
+        sqlx::query("PRAGMA user_version=24").execute(&mut *db).await?;
+        version = 24;
+    }
+    if version == 24 {
+        for sql in [
+            include_str!("schema_v25.sql"),
+            include_str!("schema_v25_memory.sql"),
+            include_str!("schema_v25_dream.sql"),
+            include_str!("schema_v25_recurring.sql"),
+            include_str!("schema_v25_guard.sql"),
+        ] {
+            sqlx::raw_sql(sql).execute(&mut *db).await?;
+        }
+        sqlx::query("PRAGMA user_version=25").execute(&mut *db).await?;
+        version = 25;
     }
     if version != VERSION {
         return Err(Fault::conflict(
             "database requires a different Subwake backend version",
         ));
     }
+    // Additive only. Earlier desktops can still open the database on rollback.
+    // Creation receipts hold hashes and IDs, never message or settings bodies.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS chat_creation_receipts (
+             request_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL,
+             chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE
+         )",
+    )
+    .execute(&mut *db)
+    .await?;
+    sqlx::raw_sql(include_str!("read_indexes.sql")).execute(db).await?;
     Ok(())
 }

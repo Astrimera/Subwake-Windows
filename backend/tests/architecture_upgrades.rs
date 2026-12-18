@@ -205,6 +205,37 @@ async fn snapshots_turn_diff_rewind_and_chat_fork_end_to_end() -> Result<()> {
     // 2. Verify conversation Fork duplicates history cleanly into a new chat.
     let msgs = backend.get(&format!("/chats/{chat_id}/messages")).await?;
     let first_seq = array(&msgs["messages"])[0]["seq"].as_i64().unwrap();
+    let mid_call = array(&msgs["messages"])
+        .iter()
+        .find(|m| m["item"]["calls"].as_array().is_some_and(|calls| !calls.is_empty()))
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let revision = chat["history_revision"].as_i64().unwrap_or(0);
+    for (seq, version, error) in [
+        (first_seq, revision + 1, "history changed"),
+        (mid_call, revision, "split a tool exchange"),
+        (i64::MAX, revision, "history changed"),
+    ] {
+        let err = backend
+            .post(
+                &format!("/chats/{chat_id}/fork"),
+                json!({"at_message_seq":seq, "as_quick":true, "expected_history_revision":version}),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(error), "{err}");
+    }
+    let last = array(&msgs["messages"]).last().unwrap()["seq"].clone();
+    let complete = backend
+        .post(
+            &format!("/chats/{chat_id}/fork"),
+            json!({"at_message_seq":last,"as_quick":true,"expected_history_revision":revision}),
+        )
+        .await?;
+    assert_eq!(complete["mode"], "quick");
+    let full = backend.get(&format!("/chats/{}/messages", id(&complete))).await?;
+    assert_eq!(array(&full["messages"]).len(), array(&msgs["messages"]).len());
     backend.post(&format!("/chats/{chat_id}/files"),
         json!({"name":"private-later.txt","data_base64":"bGF0ZXI="})).await?;
     let forked = backend
@@ -236,6 +267,15 @@ async fn snapshots_turn_diff_rewind_and_chat_fork_end_to_end() -> Result<()> {
     assert_eq!(std::fs::read_to_string(workspace.join("hello.txt"))?, "new edits by user");
     assert!(workspace.join("created.txt").exists());
     std::fs::write(workspace.join("hello.txt"), "line1\nline2_modified\n")?;
+
+    // A user only approved the listed file versions, even if an additional
+    // write has no conflict on disk.
+    let stale = backend.post(&format!("/chats/{chat_id}/rewind"),
+        json!({"target_message_seq":first_seq,"mode":"files","expected_snapshot_seqs":[-1]}))
+        .await.unwrap_err();
+    assert!(stale.to_string().contains("409"), "{stale}");
+    assert!(workspace.join("created.txt").exists());
+    assert_eq!(std::fs::read_to_string(workspace.join("hello.txt"))?, "line1\nline2_modified\n");
 
     // 3. Verify Rewind restores hello.txt, removes created.txt, and trims messages.
     let rewound = backend
@@ -463,6 +503,10 @@ async fn plan_mode_hooks_ssrf_block_and_worktree_isolation_end_to_end() -> Resul
         })
         .await?;
     let target_chat = task["target_chat_id"].as_str().unwrap();
+    let active_path = format!("/chats/{target_chat}?include_workspace=true");
+    let active_checkout = backend.get(&active_path).await?;
+    assert_eq!(active_checkout["workspace"]["task_id"], task_id);
+    assert_eq!(active_checkout["workspace"]["path"], wt_path);
     let register = format!("/chats/{target_chat}/workspace-file");
     let db = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(tmp.path().join("data/subwake.sqlite3"))).await?;
     sqlx::query("UPDATE projects SET workspace_trusted=0 WHERE id=?").bind(&project_id).execute(&db).await?;
@@ -472,12 +516,17 @@ async fn plan_mode_hooks_ssrf_block_and_worktree_isolation_end_to_end() -> Resul
     db.close().await;
     let displaced = std::path::Path::new(wt_path).with_extension("displaced");
     std::fs::rename(wt_path, &displaced)?;
+    assert!(backend.get(&active_path).await.is_err());
     let unavailable = backend.post(&register, json!({"path":"README.md"})).await.unwrap_err();
     assert!(unavailable.to_string().contains("409"), "{unavailable}");
     std::fs::rename(&displaced, wt_path)?;
 
     let pending = std::path::Path::new(wt_path).join("uncommitted.txt");
     std::fs::write(&pending, "keep my changes")?;
+    let info = backend.get(&format!("/tasks/{task_id}/worktree")).await?;
+    assert_eq!(info["worktree"]["git"]["dirty_files"], 1);
+    assert_eq!(info["worktree"]["git"]["ignored_files"], 0);
+    assert_eq!(info["worktree"]["git"]["branch"], wt_info["worktree"]["worktree"]["branch_name"]);
     let declined = backend.post(&format!("/tasks/{task_id}/worktree/cleanup"),
         json!({"delete_branch":true})).await.unwrap_err();
     assert!(declined.to_string().contains("409"), "{declined}");
@@ -501,6 +550,9 @@ async fn plan_mode_hooks_ssrf_block_and_worktree_isolation_end_to_end() -> Resul
         )
         .await?;
     assert_eq!(cleaned["ok"], true, "{cleaned}");
+    let closed_view = backend.get(&active_path).await?;
+    assert_eq!(closed_view["workspace"]["state"], "cleaned");
+    assert!(closed_view["workspace"].get("path").is_none());
     let closed = backend.post(&register, json!({"path":"README.md"})).await.unwrap_err();
     assert!(closed.to_string().contains("409"), "{closed}");
 

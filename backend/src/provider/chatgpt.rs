@@ -1276,7 +1276,8 @@ impl Store {
         let pending_expires_at = broker.pending_expires_at().await;
         let (codex_import_available, codex_auth_path) = probe_codex_auth_available();
         let model_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM models WHERE json_extract(spec,'$.auth')='chatgpt'",
+            "SELECT COUNT(*) FROM models WHERE json_extract(spec,'$.auth')='chatgpt'
+               AND id NOT IN (SELECT model_id FROM unavailable_subscription_models)",
         )
         .fetch_one(&self.pool)
         .await?;
@@ -1368,23 +1369,16 @@ impl Store {
         &self,
         tokens: StoredTokens,
         source: &str,
+        keep_active: bool,
     ) -> Result<(ChatgptAccountSummary, bool, usize)> {
         let encrypted = secret::protect(&serde_json::to_string(&tokens)?)?;
         let ts = now();
         let mut tx = self.write().await?;
-        let prior_account: Option<String> = sqlx::query_scalar(
-            "SELECT account_id FROM chatgpt_accounts ORDER BY is_active DESC, updated_at DESC, id DESC LIMIT 1",
+        let prior: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM chatgpt_accounts ORDER BY is_active DESC, updated_at DESC, id DESC LIMIT 1",
         )
         .fetch_optional(&mut *tx)
         .await?;
-        if prior_account.as_deref() != Some(&tokens.account_id) {
-            sqlx::query(
-                "UPDATE models SET key_epoch=? WHERE json_extract(spec,'$.auth')='chatgpt'",
-            )
-            .bind(id())
-            .execute(&mut *tx)
-            .await?;
-        }
         // Upsert by account identity so additional ChatGPT accounts coexist instead of wiping prior ones.
         let existing_rows: Vec<(String, Option<String>)> =
             sqlx::query_as("SELECT id, email FROM chatgpt_accounts WHERE account_id=?")
@@ -1401,6 +1395,19 @@ impl Store {
             .map(|(rid, _)| rid)
             .collect();
         let updated_existing = !matching_ids.is_empty();
+        // Adding a second profile must not briefly route an in-flight turn to
+        // it. Decide inside this transaction, including replacement of the
+        // current row by a fresh generation for the same account.
+        let replaces_active = prior.as_ref().is_some_and(|id| matching_ids.contains(id));
+        let activate = !keep_active || prior.is_none() || replaces_active;
+        if activate && !replaces_active {
+            sqlx::query(
+                "UPDATE models SET key_epoch=? WHERE json_extract(spec,'$.auth')='chatgpt'",
+            )
+            .bind(id())
+            .execute(&mut *tx)
+            .await?;
+        }
         for old_id in &matching_ids {
             sqlx::query("DELETE FROM chatgpt_accounts WHERE id=?")
                 .bind(old_id)
@@ -1408,16 +1415,18 @@ impl Store {
                 .await?;
         }
 
-        sqlx::query("UPDATE chatgpt_accounts SET is_active=0")
-            .execute(&mut *tx)
-            .await?;
-
         // A new login/import gets its own generation row_id, even when refreshing the same account.
         let row_id = id();
+        let active_id = prior.as_deref().filter(|_| !activate).unwrap_or(&row_id);
+        sqlx::query("UPDATE chatgpt_accounts SET is_active=(id=?) WHERE is_active<>(id=?)")
+            .bind(active_id)
+            .bind(active_id)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "INSERT INTO chatgpt_accounts
             (id,account_id,email,plan_type,user_id,source,tokens,expires_at,created_at,updated_at,is_active)
-            VALUES(?,?,?,?,?,?,?,?,?,?,1)",
+            VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         )
         .bind(&row_id)
         .bind(&tokens.account_id)
@@ -1429,6 +1438,7 @@ impl Store {
         .bind(tokens.expires_at)
         .bind(ts)
         .bind(ts)
+        .bind(activate)
         .execute(&mut *tx)
         .await?;
 
@@ -1441,7 +1451,8 @@ impl Store {
             "auth.chatgpt_changed",
             json!({
                 "status": "connected",
-                "active_account_id": row_id,
+                "active_account_id": active_id,
+                "is_active": activate,
                 "account_id": tokens.account_id,
                 "email": tokens.email,
                 "plan_type": tokens.plan_type,
@@ -1461,7 +1472,7 @@ impl Store {
                 source: source.to_owned(),
                 expires_at: tokens.expires_at,
                 updated_at: ts,
-                is_active: true,
+                is_active: activate,
             },
             updated_existing,
             total_accounts as usize,
@@ -1473,7 +1484,7 @@ impl Store {
         tokens: StoredTokens,
         source: &str,
     ) -> Result<ChatgptAccountSummary> {
-        let (summary, _, _) = self.save_chatgpt_tokens_inner(tokens, source).await?;
+        let (summary, _, _) = self.save_chatgpt_tokens_inner(tokens, source, false).await?;
         Ok(summary)
     }
 
@@ -1485,7 +1496,6 @@ impl Store {
         self.chatgpt_access_token_for(client, None, rejected).await
     }
 
-    /// Switches active ChatGPT account to another connected account when the current account
     /// Switches active ChatGPT account to another connected account when the current account
     /// hits HTTP 429 rate-limit / quota exhaustion. Never downgrades a paid account (pro/plus/team/enterprise)
     /// to a `free` account whose Codex model entitlements would reject Pro/Plus models.
@@ -1846,6 +1856,7 @@ impl Store {
         broker: &Broker,
         custom_path: Option<PathBuf>,
         sync_models: bool,
+        keep_active: bool,
     ) -> Result<Value> {
         if !cfg!(windows) {
             return Err(Fault::invalid(
@@ -1874,11 +1885,11 @@ impl Store {
             if let Some(active) = slot.take() {
                 active.cancel.cancel();
             }
-            self.save_chatgpt_tokens_inner(tokens, "codex_import")
+            self.save_chatgpt_tokens_inner(tokens, "codex_import", keep_active)
                 .await?
         };
 
-        let models_synced = if sync_models {
+        let models_synced = if sync_models && account.is_active {
             match self.sync_chatgpt_models(client).await {
                 Ok(res) => res["synced_count"].as_u64().unwrap_or(0),
                 Err(err) => {
@@ -1897,7 +1908,10 @@ impl Store {
             0
         };
 
-        let quota = self.refresh_chatgpt_quota(client).await.ok();
+        let quota = self
+            .refresh_chatgpt_quota_for(client, Some(&account.id))
+            .await
+            .ok();
 
         Ok(json!({
             "account": account,
@@ -2148,6 +2162,7 @@ impl Store {
         }
 
         let mut kept_ids = BTreeSet::new();
+        let mut availability_changed = false;
         let ts = now();
         for mut spec in specs {
             if let Some((existing_id, _)) = existing.iter().find(|(_, slug)| slug == &spec.model) {
@@ -2180,8 +2195,14 @@ impl Store {
                     .execute(&mut *tx)
                     .await?;
                 kept_ids.insert(existing_id.clone());
-                if change.rows_affected() > 0 {
-                    emit(&mut tx, "model.saved", json!({"id": existing_id})).await?;
+                let restored = sqlx::query("DELETE FROM unavailable_subscription_models WHERE model_id=?")
+                    .bind(existing_id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected() > 0;
+                availability_changed |= restored;
+                if change.rows_affected() > 0 || restored {
+                    emit(&mut tx, "model.saved", json!({"id": existing_id, "available":true})).await?;
                 }
             } else {
                 let new_id = id();
@@ -2204,15 +2225,21 @@ impl Store {
             if kept_ids.contains(existing_id) {
                 continue;
             }
-            let in_use: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE model_id=? AND state NOT IN ('succeeded','failed','cancelled'))",
+            let hidden = sqlx::query(
+                "INSERT INTO unavailable_subscription_models(model_id,missing_since)
+                 VALUES(?,?) ON CONFLICT(model_id) DO NOTHING",
             )
             .bind(existing_id)
-            .fetch_one(&mut *tx)
+            .bind(ts)
+            .execute(&mut *tx)
             .await?;
-            if !in_use {
-                delete_model_record(&mut tx, existing_id).await?;
+            if hidden.rows_affected() > 0 {
+                availability_changed = true;
+                emit(&mut tx, "model.saved", json!({"id": existing_id, "available":false})).await?;
             }
+        }
+        if availability_changed {
+            emit(&mut tx, "responsibility.changed", json!({"models_changed":true})).await?;
         }
 
         emit(

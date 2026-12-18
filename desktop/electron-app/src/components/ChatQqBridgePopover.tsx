@@ -5,6 +5,9 @@ import {
   controlQqBridge,
   deleteQqChatBinding,
   getQqBridgeStatus,
+  qqBindingError,
+  qqChatKind,
+  qqRebindWarning,
   upsertQqChatBinding,
   type QqBridgeSummaryStatus,
   type QqChatBindingView,
@@ -23,6 +26,8 @@ import {
 export interface ChatQqBridgePopoverProps {
   chatId: string;
   chatTitle: string;
+  projectId?: string | null;
+  isManager: boolean;
   refreshNonce?: number;
   onOpenQqSettings?: () => void;
   onToast?: (msg: string, tone?: "info" | "done" | "error") => void;
@@ -31,6 +36,8 @@ export interface ChatQqBridgePopoverProps {
 export function ChatQqBridgePopover({
   chatId,
   chatTitle,
+  projectId,
+  isManager,
   refreshNonce = 0,
   onOpenQqSettings,
   onToast,
@@ -47,10 +54,12 @@ export function ChatQqBridgePopover({
   const [notice, setNotice] = useState("");
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
+  const refresh = useRef(0);
   const loadStatus = useCallback(async (signal?: AbortSignal) => {
+    const version = ++refresh.current;
     try {
       const next = await getQqBridgeStatus(signal);
-      if (!signal?.aborted) {
+      if (!signal?.aborted && refresh.current === version) {
         setStatus(next);
       }
     } catch {
@@ -96,6 +105,12 @@ export function ChatQqBridgePopover({
     [status, chatId]
   );
 
+  const target = status?.bindable_chats?.find((chat) => chat.chat_id === chatId) || {
+    chat_id: chatId, chat_title: chatTitle, project_id: projectId, is_manager: isManager,
+  };
+  const existing = status?.chat_bindings?.find((binding) => binding.qq_user === qqInput.trim());
+  const warning = qqRebindWarning(existing, target, zh);
+  const heading = zh ? `${qqChatKind(target, zh)} QQ 桥接` : `${qqChatKind(target, zh)} QQ Bridge`;
   const running = Boolean(status?.running);
   const qqOnline = Boolean(status?.probe?.reachable && status?.probe?.online);
   const linkedCount = chatBindings.length;
@@ -149,6 +164,7 @@ export function ChatQqBridgePopover({
       );
       return;
     }
+    if (busy || (warning && !window.confirm(warning))) return;
     setBusy(true);
     setError("");
     setNotice("");
@@ -156,17 +172,20 @@ export function ChatQqBridgePopover({
       const next = await upsertQqChatBinding({
         qq_user: qq,
         chat_id: chatId,
-        label: labelInput.trim(),
+        label: labelInput.trim() || undefined,
+        expected_chat_id: existing?.chat_id,
       });
+      ++refresh.current;
       setStatus(next);
       setQqInput("");
       setLabelInput("");
       notify(
-        zh ? `已将 QQ ${qq} 链接到此项目经理` : `Linked QQ ${qq} to this manager`,
+        zh ? `已将 QQ ${qq} 链接到此对话` : `Linked QQ ${qq} to this chat`,
         "done"
       );
     } catch (failure) {
-      notify(failure instanceof Error ? failure.message : String(failure), "error");
+      notify(qqBindingError(failure, zh), "error");
+      void loadStatus();
     } finally {
       setBusy(false);
     }
@@ -182,13 +201,14 @@ export function ChatQqBridgePopover({
       const next = await upsertQqChatBinding({
         qq_user: binding.qq_user,
         chat_id: binding.chat_id,
-        label: binding.label,
-        sync_all_replies: patch.sync_all_replies ?? binding.sync_all_replies,
-        forward_approvals: patch.forward_approvals ?? binding.forward_approvals,
+        expected_chat_id: binding.chat_id,
+        ...patch,
       });
+      ++refresh.current;
       setStatus(next);
     } catch (failure) {
-      notify(failure instanceof Error ? failure.message : String(failure), "error");
+      notify(qqBindingError(failure, zh), "error");
+      void loadStatus();
     } finally {
       setBusy(false);
     }
@@ -199,14 +219,16 @@ export function ChatQqBridgePopover({
     setError("");
     setNotice("");
     try {
-      const next = await deleteQqChatBinding(binding.qq_user);
+      const next = await deleteQqChatBinding(binding.qq_user, binding.chat_id);
+      ++refresh.current;
       setStatus(next);
       notify(
         zh ? `已解除 QQ ${binding.qq_user} 的链接` : `Unlinked QQ ${binding.qq_user}`,
         "info"
       );
     } catch (failure) {
-      notify(failure instanceof Error ? failure.message : String(failure), "error");
+      notify(qqBindingError(failure, zh), "error");
+      void loadStatus();
     } finally {
       setBusy(false);
     }
@@ -222,6 +244,7 @@ export function ChatQqBridgePopover({
         user_id: binding.qq_user,
         chat_id: binding.chat_id,
       });
+      ++refresh.current;
       setStatus(next);
       notify(
         zh
@@ -230,7 +253,8 @@ export function ChatQqBridgePopover({
         "done"
       );
     } catch (failure) {
-      notify(failure instanceof Error ? failure.message : String(failure), "error");
+      notify(qqBindingError(failure, zh), "error");
+      void loadStatus();
     } finally {
       setBusy(false);
     }
@@ -242,10 +266,12 @@ export function ChatQqBridgePopover({
     setNotice("");
     try {
       const next = await controlQqBridge({ action: "start" });
+      ++refresh.current;
       setStatus(next);
       notify(zh ? "QQ 桥接已开启" : "QQ Bridge started", "done");
     } catch (failure) {
-      notify(failure instanceof Error ? failure.message : String(failure), "error");
+      notify(qqBindingError(failure, zh), "error");
+      void loadStatus();
     } finally {
       setBusy(false);
     }
@@ -264,13 +290,13 @@ export function ChatQqBridgePopover({
         title={
           linkedCount > 0
             ? zh
-              ? `已链接 ${linkedCount} 个 QQ 联系人到此项目经理`
-              : `${linkedCount} QQ user(s) linked to this Project Manager`
+              ? `已链接 ${linkedCount} 个 QQ 联系人到此对话`
+              : `${linkedCount} QQ user(s) linked to this chat`
             : zh
-              ? "QQ 桥接 · 链接联系人到此项目经理"
-              : "QQ Bridge · Link QQ user to this Project Manager"
+              ? "QQ 桥接 · 链接联系人到此对话"
+              : "QQ Bridge · Link QQ user to this chat"
         }
-        aria-label={zh ? "项目经理 QQ 桥接" : "Project Manager QQ Bridge"}
+        aria-label={heading}
         aria-haspopup="dialog"
         aria-expanded={open}
       >
@@ -289,12 +315,12 @@ export function ChatQqBridgePopover({
         <div
           className="cy-qq-chat-popover"
           role="dialog"
-          aria-label={zh ? "项目经理 QQ 桥接" : "Project Manager QQ Bridge"}
+          aria-label={heading}
         >
           <div className="cy-qq-chat-pop-head">
             <div className="cy-qq-chat-pop-title-group">
               <strong className="cy-qq-chat-pop-title">
-                {zh ? "项目经理 QQ 桥接" : "Project Manager QQ Link"}
+                {heading}
               </strong>
               <span className="cy-qq-chat-pop-sub" title={chatTitle}>
                 {chatTitle}
@@ -363,8 +389,8 @@ export function ChatQqBridgePopover({
             {chatBindings.length === 0 ? (
               <div className="cy-qq-chat-binding-empty">
                 {zh
-                  ? "暂未链接联系人。添加对方的 QQ 号后，对方私聊你的 QQ 小号即可直接和此项目经理对话，与总控及其他项目完全隔离。"
-                  : "No QQ users linked yet. Linked QQ users chat directly with this Project Manager, isolated from the Coordinator and other projects."}
+                  ? "暂未链接联系人。链接后，对方私聊你的 QQ 小号时，消息会进入当前对话。"
+                  : "No contacts linked. A linked contact’s private messages will go to this chat."}
               </div>
             ) : (
               chatBindings.map((b) => (
@@ -459,6 +485,7 @@ export function ChatQqBridgePopover({
                 onChange={(e) => setLabelInput(e.target.value)}
               />
             </div>
+            {warning && <div role="alert" className="cy-qq-chat-pop-banner is-error">{warning}</div>}
             <div className="cy-qq-chat-add-foot">
               {onOpenQqSettings ? (
                 <button
@@ -480,7 +507,7 @@ export function ChatQqBridgePopover({
                 disabled={busy || !qqInput.trim()}
               >
                 <IconPlus size={12} />
-                <span>{zh ? "链接此 QQ" : "Link QQ"}</span>
+                <span>{warning ? (zh ? "改绑此 QQ…" : "Move link…") : zh ? "链接此 QQ" : "Link QQ"}</span>
               </button>
             </div>
           </form>

@@ -10,7 +10,7 @@ use crate::store::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{get, post, put},
 };
 use serde::{Deserialize, Serialize};
@@ -49,21 +49,45 @@ async fn list(State(s): State<Arc<Service>>) -> Result<Json<Entries<Responsibili
 
 async fn create(
     State(s): State<Arc<Service>>,
+    agent: Option<axum::Extension<super::agent_app::AgentRequest>>,
     Body(input): Body<NewResponsibility>,
 ) -> Result<Json<Responsibility>> {
+    if agent.is_some() {
+        return Err(crate::error::Fault::invalid(
+            "use propose_responsibility for user-requested schedules; custom delivery requires desktop confirmation",
+        ));
+    }
     Ok(Json(s.store.create_responsibility(input).await?))
 }
 
 async fn update(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
+    agent: Option<axum::Extension<super::agent_app::AgentRequest>>,
     Body(input): Body<UpdateResponsibility>,
 ) -> Result<Json<Responsibility>> {
+    if agent.is_some() && (input.paused != Some(true)
+        || input.plan.is_some() || input.local_delivery.is_some()) {
+        return Err(crate::error::Fault::invalid(
+            "changing a plan, resuming it or changing its delivery route requires desktop confirmation",
+        ));
+    }
     Ok(Json(s.store.update_responsibility(&id, input).await?))
 }
 
-async fn remove(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    s.store.delete_responsibility(&id).await?;
+#[derive(Deserialize)]
+struct ResponsibilityVersion {
+    expected_updated_at: Option<i64>,
+}
+
+async fn remove(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(version): Query<ResponsibilityVersion>,
+) -> Result<Json<Value>> {
+    for run_id in s.store.delete_responsibility(&id, version.expected_updated_at).await? {
+        s.interrupt_cancelled_run(&run_id).await;
+    }
     Ok(Json(json!({"ok": true})))
 }
 
@@ -125,8 +149,9 @@ async fn replay_run(
 async fn rotate_webhook_secret(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
+    Query(version): Query<ResponsibilityVersion>,
 ) -> Result<Json<Value>> {
-    let secret = s.store.rotate_responsibility_webhook_secret(&id).await?;
+    let secret = s.store.rotate_webhook_if_unchanged(&id, version.expected_updated_at).await?;
     Ok(Json(json!({
         "ok": true,
         "responsibility_id": id,
@@ -170,20 +195,35 @@ async fn memories(
 
 async fn remember(
     State(s): State<Arc<Service>>,
-    Body(input): Body<NewMemory>,
+    agent: Option<axum::Extension<super::agent_app::AgentRequest>>,
+    Body(mut input): Body<NewMemory>,
 ) -> Result<Json<WorkMemory>> {
+    input.from_agent = agent.is_some();
     Ok(Json(s.store.remember(input).await?))
 }
 
 async fn edit_memory(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
-    Body(input): Body<MemoryEdit>,
+    agent: Option<axum::Extension<super::agent_app::AgentRequest>>,
+    Body(mut input): Body<MemoryEdit>,
 ) -> Result<Json<WorkMemory>> {
+    input.from_agent = agent.is_some();
     Ok(Json(s.store.edit_work_memory(&id, input).await?))
 }
 
-async fn forget(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    s.store.forget_work_memory(&id).await?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ForgetQuery {
+    expected_revision: Option<i64>,
+}
+
+async fn forget(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    agent: Option<axum::Extension<super::agent_app::AgentRequest>>,
+    axum::extract::Query(q): axum::extract::Query<ForgetQuery>,
+) -> Result<Json<Value>> {
+    s.store.forget_work_memory(&id, q.expected_revision, agent.is_some()).await?;
     Ok(Json(json!({"ok":true})))
 }

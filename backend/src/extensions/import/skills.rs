@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct SkillsImport {
     pub path: PathBuf,
+    pub expected_ids: Option<Vec<String>>,
     #[serde(default)]
     pub preview: bool,
 }
@@ -94,7 +95,17 @@ impl Store {
                 .await
                 .map_err(Fault::internal)?;
             match package {
-                Ok(package) => entries.push(self.import_skill(package, request.preview).await?),
+                Ok(package) => {
+                    // The ID covers the full captured tree, including resources.
+                    let changed = !request.preview && request.expected_ids.as_ref()
+                        .is_some_and(|ids| !ids.contains(&package.skill.id));
+                    let mut receipt = self.import_skill(package, request.preview || changed).await?;
+                    if changed {
+                        receipt.status = "changed";
+                        receipt.id = None;
+                    }
+                    entries.push(receipt);
+                }
                 Err(error) => entries.push(Receipt {
                     name,
                     id: None,
@@ -105,7 +116,7 @@ impl Store {
                 }),
             }
         }
-        Ok(json!({"preview":request.preview,"entries":entries}))
+        Ok(json!({"preview":request.preview,"checks_ids":true,"entries":entries}))
     }
 
     async fn import_skill(&self, package: Package, preview: bool) -> Result<Receipt> {

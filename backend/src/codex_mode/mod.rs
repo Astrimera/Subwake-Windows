@@ -14,6 +14,8 @@ pub mod apply_patch;
 pub mod compact;
 pub mod config;
 pub mod context;
+mod directives;
+mod history;
 pub mod environment;
 pub mod mcp;
 mod mcp_consent;
@@ -66,6 +68,21 @@ impl CodexSessionRegistry {
         for session in sessions {
             session.lock().await.mcp = mcp::CodexMcpManager::default();
         }
+    }
+
+    /// Editing history must not tear down terminals or MCP connections. The
+    /// next turn will rebuild the context using the retained database rows.
+    pub(crate) async fn invalidate_history(&self, chat_id: &str) -> crate::error::Result<()> {
+        let session = self.sessions.lock().await.get(chat_id).cloned();
+        if let Some(session) = session {
+            // The caller holds the database writer. A turn holding the session
+            // lock may itself be waiting on the writer, so never wait here.
+            let mut session = session.try_lock().map_err(|_| {
+                crate::error::Fault::conflict("stop or finish active runs before editing history")
+            })?;
+            session.invalidate_history();
+        }
+        Ok(())
     }
 
     pub async fn reset_chat(&self, chat_id: &str) {

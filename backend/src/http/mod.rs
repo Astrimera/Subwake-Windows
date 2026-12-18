@@ -4,6 +4,7 @@ mod autoloop;
 mod catalog;
 mod chatgpt_auth;
 mod chats;
+mod commitments;
 mod compat_models;
 mod compat_projects;
 mod credentials;
@@ -11,6 +12,7 @@ mod execpolicy;
 mod files;
 mod hooks;
 mod oauth;
+mod prompt_injection;
 mod responsibilities;
 mod work;
 
@@ -51,8 +53,12 @@ where
 
 pub fn router(service: Arc<Service>, token: String) -> Router {
     let api = api_routes().layer(from_fn_with_state(Arc::new(token), authenticate));
+    let bridge = Router::new()
+        .route("/desktop-mcp/{kind}", post(crate::acp::desktop::rpc))
+        .layer(from_fn_with_state(Arc::new(crate::acp::desktop::bridge_token()), authenticate));
     Router::new()
         .nest("/api/v1", api)
+        .merge(bridge)
         .merge(autoloop::webhook_routes())
         .route("/oauth/mcp/callback", get(oauth::callback))
         .with_state(service)
@@ -90,15 +96,18 @@ fn api_routes() -> Router<Arc<Service>> {
         )
         .route("/memory/consolidate", post(consolidate_memory))
         .route("/memory/reconcile", post(reconcile_memory))
+        .route("/permissions/reviews", get(command_reviews))
         .route("/events", get(events))
         .route("/codex/inspect", get(codex_inspect))
         .route("/admin/shutdown", post(shutdown))
         .route("/admin/shutdown-for-update", post(shutdown_for_update))
         .route("/admin/quit", post(quit))
         .merge(chats::routes())
+        .merge(commitments::routes())
         .merge(work::routes())
         .merge(responsibilities::routes())
         .merge(agent_architecture::routes())
+        .merge(prompt_injection::routes())
         .merge(execpolicy::routes())
         .merge(hooks::routes())
         .merge(autoloop::routes())
@@ -152,6 +161,7 @@ async fn capabilities() -> Json<Value> {
         "agent_credentials",
         "coordinator_app_control",
         "responsibility_proposals",
+        "coordinator_scheduling",
         "model_capabilities",
         "plugin_import",
         "project_instructions",
@@ -159,13 +169,20 @@ async fn capabilities() -> Json<Value> {
         "coordinator_project_registration",
         "project_manager_chat",
         "project_removal",
+        "project_folder_picker",
+        "project_restore",
+        "quick_chat_branch",
+        "model_step_retry",
+        "project_file_mentions",
         "unlimited_run_steps",
         "project_skills",
         "agent_roles",
         "global_permissions",
+        "command_supervision",
         "global_full_access",
         "prompt_driven_intensity",
         "multi_model_orchestration",
+        "settings_revision_guard",
         "coordinator_profile",
         "three_tier_delegation",
         "delegation_wakeups",
@@ -177,11 +194,16 @@ async fn capabilities() -> Json<Value> {
         "skill_document",
         "mcp_streamable_http",
         "events_replay",
+        "task_reports",
         "qq_bridge",
         "silent_responsibilities",
         "structured_ask_user",
         "im_channels",
         "followup_later",
+        "commitments",
+        "work_commitments",
+        "recurring_commitments",
+        "memory_revisions",
         "lane_coalescing",
         "hop_ttl_audit",
         "untrusted_data_fence",
@@ -197,6 +219,7 @@ async fn capabilities() -> Json<Value> {
         "workspace_sandbox",
         "persistent_terminals",
         "file_snapshots_rewind",
+        "chat_message_deletion",
         "turn_diff_tracker",
         "chat_fork",
         "plan_mode",
@@ -205,10 +228,18 @@ async fn capabilities() -> Json<Value> {
         "mcp_session_pool",
         "steer_preempt",
         "codex_agent_mode",
+        "manual_prompt_injection",
         "subwake_browser",
     ];
+    if !crate::store::commitments::accepting_new() {
+        features.push("followups_readonly");
+    }
     if cfg!(windows) {
         features.push("computer_use_ultra");
+        #[cfg(windows)]
+        if crate::process::ripgrep::bundled().is_some() {
+            features.push("bundled_ripgrep");
+        }
         features.push("mcp_oauth");
         features.push("chatgpt_auth");
         features.push("chatgpt_multi_account");
@@ -271,6 +302,10 @@ async fn global_permissions(
     Ok(Json(service.store.global_permissions().await?))
 }
 
+async fn command_reviews(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
+    Ok(Json(json!({"reviews":service.store.command_reviews().await?})))
+}
+
 async fn update_permissions(
     State(service): State<Arc<Service>>,
     agent: Option<axum::Extension<agent_app::AgentRequest>>,
@@ -278,6 +313,9 @@ async fn update_permissions(
 ) -> Result<Json<crate::store::GlobalPermissions>> {
     let updated = match agent {
         Some(request) => {
+            if patch.supervisor_model_id.is_some() {
+                return Err(Fault::invalid("choose the supervisor in the desktop permissions panel"));
+            }
             service
                 .store
                 .apply_permission_change(patch, request.approved)
@@ -348,17 +386,18 @@ async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
             ..Default::default()
         })
         .await?;
-    let tasks = store.tasks(None, None, None, 200).await?;
+    let tasks = store.monitor_tasks(200).await?;
     let profile = store.coordinator_profile().await?;
     let coordinator_name = (!profile.name.trim().is_empty()).then(|| profile.name.clone());
     Ok(Json(
         json!({"cursor":cursor,"top_chat_id":"top","coordinator_name":coordinator_name,"coordinator_profile":profile,"projects":store.projects().await?,
         "chats":chats.rows,"chats_next_cursor":chats.next_cursor,"tasks":tasks.rows,"tasks_next_cursor":tasks.next_cursor,
-        "runs":store.runs(None,None,200).await?,"approvals":store.approvals(true).await?,
+        "runs":store.snapshot_runs(200).await?,"approvals":store.approvals(true).await?,
         "models":store.models_with_probes().await?,"model_preferences":store.model_preferences().await?.preferences,
         "global_permissions":store.global_permissions().await?,
         "intensity_settings":store.intensity_settings().await?,
         "orchestration_settings":store.orchestration_settings().await?,
+        "prompt_injection_settings":store.prompt_injection_settings().await?,
         "summary_settings":store.summary_settings().await?}),
     ))
 }
@@ -434,6 +473,7 @@ async fn events(
 struct EpisodesQuery {
     chat_id: Option<String>,
     limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 async fn personal_episodes(
@@ -443,7 +483,7 @@ async fn personal_episodes(
     let chat_id = query.chat_id.as_deref().unwrap_or("top");
     let episodes = service
         .store
-        .personal_episodes(chat_id, query.limit.unwrap_or(60))
+        .personal_episodes_page(chat_id, query.limit.unwrap_or(60), query.offset.unwrap_or(0))
         .await?;
     let dream = service.store.dream_settings().await?;
     let health = service.store.memory_health_counts(chat_id).await?;
@@ -463,11 +503,17 @@ async fn update_personal_episode(
     Ok(Json(serde_json::to_value(episode)?))
 }
 
+#[derive(Deserialize)]
+struct EpisodeDelete {
+    expected_updated_at: Option<i64>,
+}
+
 async fn delete_personal_episode(
     State(service): State<Arc<Service>>,
     Path(id): Path<String>,
+    Query(query): Query<EpisodeDelete>,
 ) -> Result<Json<Value>> {
-    service.store.delete_personal_episode(&id).await?;
+    service.store.delete_personal_episode(&id, query.expected_updated_at).await?;
     Ok(Json(json!({ "ok": true, "id": id })))
 }
 

@@ -17,6 +17,17 @@ impl Store {
         actor: Option<&str>,
         note: &str,
     ) -> Result<Task> {
+        self.review_task_in_context(id, expected_run, actor, note, None).await
+    }
+
+    pub(crate) async fn review_task_in_context(
+        &self,
+        id: &str,
+        expected_run: &str,
+        actor: Option<&str>,
+        note: &str,
+        reviewer: Option<&Run>,
+    ) -> Result<Task> {
         nonempty(note, 32 * 1024, "review note")?;
         let mut tx = self.write().await?;
         let task = require_task(&mut tx, id).await?;
@@ -34,6 +45,7 @@ impl Store {
         if task.state != "review" {
             return Err(Fault::conflict("task is not ready for review"));
         }
+        super::commitments::dispatch::review_authorized(&mut tx, id, expected_run, reviewer).await?;
         let workspace_head = task_workspace_git_head(&mut tx, &task).await?;
         super::findings::apply_resolutions_in_tx(&mut tx, id, note, workspace_head.as_deref())
             .await?;
@@ -61,6 +73,11 @@ impl Store {
         .bind(id)
         .fetch_one(&mut *tx)
         .await?;
+        if has_resolved_blocking > 0 && workspace_head.is_none()
+            && (prior_verified_commit.is_some() || task.spec.isolation.as_deref() == Some("worktree"))
+        {
+            return Err(Fault::conflict("cannot verify the Git commit for this task branch"));
+        }
         if has_resolved_blocking > 0
             && let (Some(current_head), Some(prev_head)) =
                 (workspace_head.as_deref(), prior_verified_commit.as_deref())
@@ -90,6 +107,12 @@ impl Store {
         .bind(now())
         .bind(id)
         .execute(&mut *tx)
+        .await?;
+        // A supervisor's text and a task state alone cannot verify work.
+        // Pass the checked artifacts and commands of this exact run.
+        super::commitments::evidence::accept_review(
+            &mut tx, id, expected_run, workspace_head.as_deref(), &evidence,
+        )
         .await?;
         event(
             &mut tx,
@@ -351,15 +374,29 @@ pub(super) async fn evidence(db: &mut SqliteConnection, task: &Task, run: &str) 
 }
 
 async fn task_workspace_git_head(db: &mut SqliteConnection, task: &Task) -> Result<Option<String>> {
-    let root: Option<String> = sqlx::query_scalar(
-        "SELECT p.root FROM chats c JOIN projects p ON p.id=c.project_id WHERE c.id=?",
+    let location: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT p.root, w.project_root, w.branch_name
+         FROM chats c JOIN projects p ON p.id=c.project_id
+         LEFT JOIN task_worktrees w ON w.task_id=(
+           SELECT wt.task_id FROM task_worktrees wt JOIN tasks t ON wt.task_id=t.id
+           WHERE t.target_chat_id=c.id AND c.kind='agent'
+           ORDER BY wt.created_at DESC,wt.task_id DESC LIMIT 1
+         ) WHERE c.id=?",
     )
     .bind(&task.target_chat_id)
     .fetch_optional(&mut *db)
     .await?;
-    Ok(root
-        .as_deref()
-        .and_then(|p| super::findings::workspace_git_head(std::path::Path::new(p))))
+    let Some((root, assigned, branch)) = location else { return Ok(None) };
+    if assigned.is_some_and(|registered| registered != root)
+        || (task.spec.isolation.as_deref() == Some("worktree") && branch.is_none())
+    {
+        return Ok(None);
+    }
+    tokio::task::spawn_blocking(move || {
+        super::findings::workspace_git_head(std::path::Path::new(&root), branch.as_deref())
+    })
+    .await
+    .map_err(Fault::internal)
 }
 
 pub(super) async fn settle_task(db: &mut SqliteConnection, run: &Run, state: &str) -> Result<()> {

@@ -276,7 +276,7 @@ async function inspectDirectoryChildren(realDirPath, options, nativeImage) {
   try {
     dirents = await fs.promises.readdir(realDirPath, { withFileTypes: true });
   } catch {
-    return { childCount: 0, dirCount: 0, fileCount: 0, children: [] };
+    return { childCount: null, dirCount: null, fileCount: null, children: null, childrenUnavailable: true };
   }
 
   let visible = dirents.filter((d) => !isNoiseEntry(d.name));
@@ -284,9 +284,33 @@ async function inspectDirectoryChildren(realDirPath, options, nativeImage) {
     visible = dirents;
   }
 
-  const rows = [];
+  // Dirent supplies the type for ordinary entries. Sort first and read file
+  // metadata only for the rows that can actually fit on the card.
+  const entries = [];
+  let dirCount = 0;
   for (const d of visible) {
-    const full = path.join(realDirPath, d.name);
+    let isDir = d.isDirectory();
+    if (!isDir && !d.isFile()) {
+      // Preserve the established treatment of working links and skip broken ones.
+      try {
+        isDir = (await fs.promises.stat(path.join(realDirPath, d.name))).isDirectory();
+      } catch {
+        continue;
+      }
+    }
+    if (isDir) dirCount++;
+    entries.push({ name: d.name, isDir });
+  }
+  entries.sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+  });
+  const childCount = entries.length;
+  const fileCount = childCount - dirCount;
+  const sliced = [];
+  for (const entry of entries) {
+    if (sliced.length >= maxChildren) break;
+    const full = path.join(realDirPath, entry.name);
     let stat;
     try {
       stat = await fs.promises.stat(full);
@@ -294,31 +318,20 @@ async function inspectDirectoryChildren(realDirPath, options, nativeImage) {
       continue;
     }
     const isDir = stat.isDirectory();
-    const ext = isDir ? "" : extOf(d.name);
-    const category = classifyExtension(ext, d.name, isDir);
-    rows.push({
+    const ext = isDir ? "" : extOf(entry.name);
+    sliced.push({
       path: full,
-      name: d.name,
+      name: entry.name,
       isDir,
       exists: true,
       bytes: isDir ? null : stat.size,
       modifiedAt: Math.round(stat.mtimeMs),
       ext,
-      category,
+      category: classifyExtension(ext, entry.name, isDir),
       childCount: null,
       thumbnailUrl: null,
     });
   }
-
-  rows.sort((a, b) => {
-    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-    return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
-  });
-
-  const childCount = rows.length;
-  const dirCount = rows.filter((r) => r.isDir).length;
-  const fileCount = childCount - dirCount;
-  const sliced = rows.slice(0, maxChildren);
 
   let thumbBudget = MAX_CHILD_THUMBNAILS;
   for (const row of sliced) {
@@ -376,6 +389,7 @@ async function inspectOnePath(rawPath, options, nativeImage) {
     base.dirCount = dirInfo.dirCount;
     base.fileCount = dirInfo.fileCount;
     base.children = dirInfo.children;
+    if (dirInfo.childrenUnavailable) base.childrenUnavailable = true;
   } else if (!isDir && category === "image" && options?.includeThumbnails) {
     base.thumbnailUrl = await buildImageThumbnail(realPath, ext, stat.size, nativeImage);
   }
@@ -497,7 +511,7 @@ async function previewLocalFile(targetPath, nativeImage = null) {
           path: realPath,
           size: stat.size,
           mime,
-          text: slice.toString("utf8"),
+          text: new TextDecoder().decode(slice, { stream: stat.size > MAX_PREVIEW_TEXT_BYTES }),
           truncated: stat.size > MAX_PREVIEW_TEXT_BYTES,
         };
       }

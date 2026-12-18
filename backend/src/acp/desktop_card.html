@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Subwake 会话连接</title>
+<style>
+  :root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; }
+  body { margin: 0; color: var(--color-text-primary, CanvasText); }
+  main { border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: 16px; padding: 16px; }
+  header, footer { display: flex; align-items: center; gap: 12px; }
+  header div { flex: 1; min-width: 0; }
+  h1 { margin: 0; font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
+  small, label { font-size: 12px; }
+  small { opacity: .7; }
+  p { font-size: 13px; margin: 10px 0 14px; }
+  footer { flex-wrap: wrap; justify-content: space-between; }
+  label { display: flex; align-items: center; gap: 5px; }
+  input { margin: 0; accent-color: #127464; }
+  button { border: 0; border-radius: 9px; color: white; background: #12695f; font: inherit; padding: 6px 15px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button:hover:enabled { filter: brightness(1.13); }
+  #reject, button[aria-pressed=true] { color: inherit; background: color-mix(in srgb, currentColor 9%, transparent); }
+  #status { font-size: 13px; overflow-wrap: anywhere; }
+  #status::before { content: ''; display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #9299a1; margin-right: 7px; }
+  #status[data-tone=online]::before { background: #1da588; }
+  #status[data-tone=warn]::before { background: #db8327; }
+  #review { padding: 10px; margin-top: 12px; background: color-mix(in srgb, currentColor 5%, transparent); border-radius: 10px; }
+  #preview { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 160px; overflow-y: auto; margin: 0 0 12px; }
+</style>
+<main>
+  <header>
+    <div><small>Subwake</small><h1 id="title" dir="auto">连接当前会话</h1></div>
+    <button id="toggle" type="button" aria-pressed="false" disabled>开启</button>
+  </header>
+  <p>开启后，Subwake 可以向本对话发送文字。助手通过 subwake_reply 回传答复。无需读取其他对话。</p>
+  <footer>
+    <span id="status" role="status">正在检查宿主支持…</span>
+    <label><input id="manual" type="checkbox">逐条确认</label>
+  </footer>
+  <section id="review" hidden>
+    <p id="preview" dir="auto"></p>
+    <button id="approve" type="button">发送到当前会话</button>
+    <button id="reject" type="button">拒绝</button>
+  </section>
+</main>
+<script>
+(() => {
+  "use strict";
+  const el = id => document.getElementById(id);
+  const toggle = el("toggle");
+  function status(text, tone = "") {
+    el("status").textContent = text;
+    el("status").dataset.tone = tone;
+  }
+  if (window.parent === window) {
+    status("请在支持 MCP Apps 的对话中打开此卡片。", "warn");
+    return;
+  }
+
+  // Only the immediate host may complete a request. Pin its origin after
+  // initialization, allowing opaque sandbox origins as specified by MCP Apps.
+  const calls = new Map();
+  let nextId = 0, origin = null;
+  function send(packet) {
+    window.parent.postMessage({ jsonrpc: "2.0", ...packet },
+      origin && origin !== "null" ? origin : "*");
+  }
+  function rpc(method, params, timeout = 12000) {
+    return new Promise((resolve, reject) => {
+      const id = ++nextId;
+      const timer = setTimeout(() => {
+        calls.delete(id);
+        reject(new Error("timeout"));
+      }, timeout);
+      calls.set(id, { resolve, reject, timer });
+      send({ id, method, params });
+    });
+  }
+  let ready = false, channel = null, active = false, epoch = 0;
+  let pollTimer, pending = null, closed = false;
+  const seen = new Set();
+  function showChannel() {
+    if (!ready || !channel || closed) return;
+    toggle.disabled = false;
+    status("等待开启");
+  }
+  async function tool(name, args = {}) {
+    const result = await rpc("tools/call", { name, arguments: { ...channel, ...args } });
+    if (!result || result.isError) throw new Error("tool rejected");
+    return result.structuredContent;
+  }
+  function clearReview() {
+    el("preview").textContent = "";
+    el("review").hidden = true;
+  }
+  function declineUnsent(id) {
+    return tool("subwake_ack", { request_id: id, accepted: false });
+  }
+  async function pause(reason = "已暂停", tone = "") {
+    const wasActive = active;
+    // A poll claims a request before the operator decides. Release that claim,
+    // but never reject a message that may already be on its way to the host.
+    const unsent = pending && !pending.started ? pending.id : null;
+    active = false;
+    const generation = ++epoch;
+    clearTimeout(pollTimer);
+    pending = null;
+    clearReview();
+    toggle.textContent = "开启";
+    toggle.setAttribute("aria-pressed", "false");
+    toggle.disabled = true;
+    el("manual").disabled = false;
+    status(reason, tone);
+    if (wasActive) {
+      const requests = [tool("subwake_pause")];
+      if (unsent) requests.push(declineUnsent(unsent));
+      const [paused, declined] = await Promise.allSettled(requests);
+      if (generation !== epoch) return;
+      if (paused.status === "rejected") status(reason + " · 已停止轮询，未收到暂停回执", "warn");
+      else if (declined?.status === "rejected") status(reason + " · 消息未发送，未收到取消回执", "warn");
+      else if (unsent) status(reason + " · 待确认的消息未发送", tone);
+    }
+    toggle.disabled = closed || !ready || !channel;
+  }
+  async function deliver(approved) {
+    const item = pending;
+    if (!item || item.started || !active) return;
+    item.started = true;
+    clearReview();
+    const generation = epoch;
+    let accepted = false;
+    if (approved) {
+      status("等待宿主确认，请按提示操作…");
+      try {
+        const note = "请完成以上请求，并调用 subwake_reply 回传最终答复。参数为 " +
+          JSON.stringify({ request_id: item.id, text: "在此填写最终答复" }) + "。";
+        const reply = await rpc("ui/message", {
+          role: "user", content: [{ type: "text", text: item.text + "\n\n" + note }]
+        }, 120000);
+        if (!reply || typeof reply !== "object") throw new Error("uncertain");
+        accepted = !reply.isError;
+      } catch (error) {
+        if (error.message !== "rpc rejected") {
+          if (epoch === generation) void pause("发送结果不确定，请核对本对话。不会自动重发。", "warn");
+          return;
+        }
+      }
+    }
+    try {
+      await tool("subwake_ack", { request_id: item.id, accepted });
+    } catch {
+      if (epoch === generation) void pause("无法确认回执，请核对本对话。不会自动重发。", "warn");
+      return;
+    }
+    if (epoch !== generation) return;
+    pending = null;
+    if (!accepted) {
+      void pause(approved ? "宿主拒绝发送。可尝试开启逐条确认。" : "已拒绝本条消息并暂停。", "warn");
+    } else status("宿主已接受消息", "online");
+  }
+  function receive(data) {
+    const id = data.request_id;
+    if (typeof id !== "string" || !id || id.length > 256 ||
+        typeof data.text !== "string" || !data.text.trim()) throw new Error("bad message");
+    if (seen.has(id)) return;
+    if (pending) throw new Error("another request already in flight");
+    // Remember before any async work, including operator approval. Never resubmit
+    // on a delayed poll, host rejection, missing acknowledgement or pause/resume.
+    seen.add(id);
+    pending = { id, text: data.text, started: false };
+    if (!el("manual").checked) return void deliver(true);
+    el("preview").textContent = data.text;
+    el("review").hidden = false;
+    status("请确认来自 Subwake 的消息");
+  }
+  async function poll(generation) {
+    if (!active || generation !== epoch) return;
+    try {
+      const data = await tool("subwake_poll");
+      if (!active || generation !== epoch) {
+        // A poll can finish after pause. Only release an unseen claim from
+        // that poll, never an approved delivery or a newer review.
+        const id = data?.request_id;
+        if (data?.state === "pending" && typeof id === "string" && id && id.length <= 256 && !seen.has(id)) {
+          seen.add(id);
+          await declineUnsent(id);
+        }
+        return;
+      }
+      const current = data?.state === "pending" ? data.request_id : data?.active_request_id;
+      if (pending && !pending.started && current !== pending.id) {
+        pending = null;
+        clearReview();
+        status("请求已取消或过期，未发送。", "warn");
+      }
+      if (data?.state === "pending") receive(data);
+      else if (data?.state === "offline") return void pause("通道已离线，请重新连接。", "warn");
+      else if (data?.state === "unbound") status("请在 Subwake 中绑定本会话");
+      else if (data?.state !== "idle") throw new Error("unknown channel state");
+      else if (!pending) status(current ? "等待助手回传答复" : "已连接", "online");
+      pollTimer = setTimeout(() => poll(generation), 2000);
+    } catch {
+      if (generation === epoch) void pause("通道不可用，请检查 Subwake 和宿主授权。", "warn");
+    }
+  }
+  toggle.onclick = () => {
+    if (active) return void pause();
+    if (closed || !ready || !channel || toggle.disabled) return;
+    active = true;
+    el("manual").disabled = true;
+    toggle.textContent = "暂停";
+    toggle.setAttribute("aria-pressed", "true");
+    status("正在连接…");
+    void poll(++epoch);
+  };
+  el("approve").onclick = () => void deliver(true);
+  el("reject").onclick = () => void deliver(false);
+
+  window.addEventListener("message", event => {
+    if (event.source !== window.parent || (origin !== null && event.origin !== origin)) return;
+    const msg = event.data;
+    if (msg?.jsonrpc !== "2.0") return;
+    if (msg.method === "ui/resource-teardown" && msg.id != null) {
+      closed = true;
+      void pause();
+      send({ id: msg.id, result: {} });
+      return;
+    }
+    if (!msg.method && calls.has(msg.id) && ("error" in msg || "result" in msg)) {
+      const call = calls.get(msg.id);
+      calls.delete(msg.id);
+      clearTimeout(call.timer);
+      if (origin === null) origin = event.origin;
+      if (msg.error) call.reject(new Error("rpc rejected"));
+      else call.resolve(msg.result);
+      return;
+    }
+    if (closed || !ready || msg.id != null) return;
+    if (msg.method === "ui/notifications/tool-cancelled") {
+      closed = true;
+      void pause("连接已取消。");
+    }
+    if (msg.method === "ui/notifications/tool-result" && !channel) {
+      const result = msg.params;
+      const meta = result?._meta?.subwake;
+      if (result?.isError || typeof meta?.channel !== "string" || !meta.channel ||
+          typeof meta.capability !== "string" || !meta.capability) {
+        status("未获得会话通道，请重新调用 subwake_connect。", "warn");
+        return;
+      }
+      channel = { channel: meta.channel, capability: meta.capability };
+      if (typeof meta.title === "string" && meta.title.trim()) el("title").textContent = meta.title;
+      showChannel();
+    }
+  });
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => {
+      if (ready && !closed) send({ method: "ui/notifications/size-changed",
+        params: { height: document.body.scrollHeight } });
+    }).observe(document.body);
+  }
+  rpc("ui/initialize", {
+    protocolVersion: "2026-01-26", appInfo: { name: "Subwake", version: "1.0.0" },
+    appCapabilities: {}
+  }).then(host => {
+    if (closed) return;
+    if (host?.protocolVersion !== "2026-01-26") throw new Error("unsupported version");
+    const caps = host.hostCapabilities;
+    ready = !!caps?.serverTools && !!caps?.message?.text;
+    status(ready ? "正在获取会话通道…" : "宿主未声明工具调用或文字消息支持。", ready ? "" : "warn");
+    send({ method: "ui/notifications/initialized", params: {} });
+  }).catch(() => status("无法连接 MCP Apps 宿主。", "warn"));
+})();
+</script>
+</html>

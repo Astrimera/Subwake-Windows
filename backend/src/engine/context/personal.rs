@@ -1,22 +1,15 @@
-//! Dot/Poke/ChatGPT-inspired 4-layer Personal Context Pipeline for the Global
-//! Coordinator (`top`).
-//!
-//! Keeps project/coding chats on `ledger.rs` while giving `top` a clean,
-//! multi-topic, cache-friendly working memory:
-//! - Layer 1 (frozen in `instructions`): Core User Profile (`preference` only)
-//! - Layer 2 (workstreams directory): compact 1-line index of active projects
-//!   and active responsibilities (zero LLM cost, replaces single-objective ledger)
-//! - Layer 3 (turn-time hybrid recall): CJK+ASCII topic recall across
-//!   `personal_episodes`, archival memories, and recent factual check summaries,
-//!   cached per `(chat_id, latest_user_seq)` and spliced right before the latest
-//!   user message so multi-step tool loops keep 100% prompt cache hits
-//! - Layer 4 (clean recent window): recent human-visible dialogue + active-run
-//!   verbatim tool trace; completed prior runs automatically fold raw tool
-//!   outputs and drop legacy pre-P1 cron prompt boilerplate
+//! Coordinator context is a bounded view of one timeline. Resolve the focus
+//! from this run, keep confirmed answers as sourced reference data and merge
+//! other user turns in time order without splitting tool exchanges.
+#[cfg(test)]
+mod regressions;
+mod source;
 
 use super::Service;
 use super::groups::item_content_bytes;
-use crate::error::Result;
+use super::world_state::RecallKey;
+use crate::error::{Fault, Result};
+use crate::store::commitments::focus::Focus;
 use crate::types::{Chat, Item, Message, Run};
 use std::collections::BTreeSet;
 
@@ -48,145 +41,414 @@ fn clip_chars(text: &str, max_chars: usize) -> String {
     }
 }
 
+fn user_text(msg: &Message) -> Option<&str> {
+    match &msg.item {
+        Item::User { text, .. } if !text.trim().is_empty() => Some(text.trim()),
+        _ => None,
+    }
+}
+
+fn continuation(text: &str) -> bool {
+    let text = text
+        .trim_end_matches(['。', '！', '!', '.', '？', '?'])
+        .trim()
+        .to_lowercase();
+    matches!(
+        text.as_str(),
+        "继续"
+            | "继续吧"
+            | "接着"
+            | "接着做"
+            | "接着来"
+            | "继续做"
+            | "按刚才选的继续"
+            | "go on"
+            | "continue"
+            | "keep going"
+    )
+}
+
+fn recall_query(messages: &[Message], id: &str) -> Option<(i64, String)> {
+    let latest = messages
+        .iter()
+        .rev()
+        .find(|m| m.run_id.as_deref() == Some(id) && user_text(m).is_some())?;
+    let text = user_text(latest)?;
+    if continuation(text) {
+        let earlier = || messages.iter().rev().filter(|m| m.seq < latest.seq);
+        let seed = earlier()
+            .filter(|m| m.run_id.as_deref() == Some(id))
+            .filter_map(user_text)
+            .find(|t| !continuation(t))
+            .or_else(|| earlier().find_map(user_text).filter(|t| !continuation(t)));
+        if let Some(seed) = seed {
+            return Some((latest.seq, clip_chars(seed, 1024)));
+        }
+    }
+    Some((latest.seq, text.to_owned()))
+}
+
+/// Only attach an advisory to the matching input still present in the
+/// contiguous suffix. A cropped trigger cannot borrow a later user's slot.
+fn plain_window_query(history: &[Item], later: usize, text: &str) -> Option<(usize, String)> {
+    let (slot, item) = history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, item)| matches!(item, Item::User { .. }))
+        .nth(later)?;
+    if !matches!(item, Item::User { text: actual, .. } if actual == text) {
+        return None;
+    }
+    if continuation(text)
+        && let Some(seed) = history[..slot].iter().rev().find_map(|prior| match prior {
+            Item::User { text, .. } if !text.trim().is_empty() => Some(text.trim()),
+            _ => None,
+        })
+        && !continuation(seed)
+    {
+        return Some((slot, clip_chars(seed, 1024)));
+    }
+    Some((slot, text.trim().to_owned()))
+}
+
 impl Service {
+    async fn turn_recall(
+        &self,
+        chat: &Chat,
+        active_run: &Run,
+        focus: Option<&Focus>,
+        (seq, text): (i64, &str),
+        report: Option<i64>,
+    ) -> Result<Option<Item>> {
+        let key = RecallKey {
+            run_id: active_run.id.clone(),
+            user_seq: seq,
+            query_hash: crate::types::digest(text.as_bytes()),
+            report_seq: report,
+            turn_start_step: active_run.turn_start_step,
+            revision: chat.history_revision,
+            memory_version: self.store.memory_context_version(chat).await?,
+            focus: focus
+                .map(Focus::fingerprint)
+                .transpose()?
+                .unwrap_or_default(),
+        };
+        let recall = if let Some(block) = self.world_state.cached_turn_recall(&chat.id, &key).await
+        {
+            block
+        } else {
+            let mut scope = chat.clone();
+            if let Some(project) = focus.and_then(|f| f.project.clone()) {
+                scope.project_id = Some(project);
+            }
+            let block = self
+                .store
+                .hybrid_recall_for_turn(&scope, text, MAX_RECALL_BYTES)
+                .await?;
+            self.world_state
+                .store_turn_recall(&chat.id, key, block.clone())
+                .await;
+            block
+        };
+        Ok((!recall.is_empty()).then(|| advisory(&recall)))
+    }
+
+    pub(super) async fn insert_window_recall(
+        &self,
+        chat: &Chat,
+        run: &Run,
+        focus: Option<&Focus>,
+        budget: usize,
+        history: &mut Vec<Item>,
+    ) -> Result<()> {
+        let spare = budget.saturating_sub(history.iter().map(item_content_bytes).sum());
+        if spare == 0 {
+            return Ok(());
+        }
+        let (slot, seq, query) = if let Some(selected) = focus {
+            let (Some(slot), Some(text)) = (
+                super::trigger_slot(history, selected),
+                selected.query.as_deref(),
+            ) else {
+                return Ok(());
+            };
+            (slot, selected.seq, text.to_owned())
+        } else {
+            let Some((seq, later, text)) = self.store.plain_coordinator_input(run).await? else {
+                return Ok(());
+            };
+            let Some((slot, query)) = plain_window_query(history, later, &text) else {
+                return Ok(());
+            };
+            (slot, seq, query)
+        };
+        let report = focus.and_then(|selected| selected.report_hash.as_ref().map(|_| seq));
+        if let Some(recalled) = self
+            .turn_recall(chat, run, focus, (seq, &query), report)
+            .await?
+            && item_content_bytes(&recalled) <= spare.min(MAX_RECALL_BYTES + 160)
+        {
+            history.insert(slot, recalled);
+        }
+        Ok(())
+    }
+
     pub(super) async fn personal_history(
         &self,
         chat: &Chat,
         active_run: &Run,
         budget: usize,
+        focus: Option<Focus>,
     ) -> Result<Vec<Item>> {
-        let mut messages = self
-            .store
-            .messages(&chat.id, None, RECENT_MESSAGE_FETCH_LIMIT)
-            .await?;
-
-        // If a very long active run exceeded the 300-row fetch window, keep its
-        // original user objective anchored at the front so the model never loses
-        // sight of what the user asked.
-        if let Some(first) = messages.first()
-            && first.run_id.as_deref() == Some(active_run.id.as_str())
-            && !matches!(first.item, Item::User { .. })
-            && let Some(origin_user) = self
-                .store
-                .first_run_user_message(&chat.id, &active_run.id)
-                .await?
-            && origin_user.seq < first.seq
+        let source::Snapshot {
+            messages,
+            through,
+            report,
+            cut,
+        } = source::load(&self.store, active_run, budget).await?;
+        let id = active_run.id.as_str();
+        // Explicit cards and worker events select their own context. A bare
+        // "continue" on a card cannot inherit a different task's topic.
+        let latest_user = if let Some(selected) = focus.as_ref() {
+            selected.query.as_ref().map(|q| (selected.seq, q.clone()))
+        } else {
+            recall_query(&messages, id).filter(|(seq, _)| report.is_none_or(|r| *seq > r))
+        };
+        let recall = match &latest_user {
+            Some((seq, text)) => {
+                self.turn_recall(chat, active_run, focus.as_ref(), (*seq, text), report)
+                    .await?
+            }
+            None => None,
+        };
+        let first_own = messages.iter().find(|m| m.run_id.as_deref() == Some(id));
+        let last_own_user = messages
+            .iter()
+            .rev()
+            .find(|m| m.run_id.as_deref() == Some(id) && matches!(m.item, Item::User { .. }));
+        let latest_intervening = first_own.and_then(|start| {
+            messages.iter().rev().find(|m| {
+                m.seq > start.seq
+                    && m.run_id.as_deref() != Some(id)
+                    && matches!(m.item, Item::User { .. })
+            })
+        });
+        let interleaved = latest_intervening.is_some();
+        let mut refs = Vec::new();
+        // Confirmed question cards may have fallen out of the active raw trace.
+        if cut.is_some()
+            || messages.iter().any(|m| {
+                m.run_id.as_deref() == Some(id)
+                    && matches!(&m.item,Item::Tool{name,..} if name=="ask_user")
+            })
         {
-            messages.insert(0, origin_user);
+            refs.extend(
+                self.store
+                    .answered_question_refs(&chat.id, id, through)
+                    .await?,
+            );
+        }
+        // Only carry decisions from the immediately preceding exchange. Never
+        // import another task's choices on a worker wakeup or a scheduled run.
+        if focus.is_none()
+            && !interleaved
+            && report.is_none()
+            && active_run.wakeup_cause.is_none()
+            && let Some(start) = first_own
+            && let Some(current) = last_own_user.and_then(user_text)
+            && (continuation(current)
+                || current.contains("刚才选")
+                || current.contains("刚才的选择"))
+            && let Some(previous) = messages
+                .iter()
+                .rev()
+                .find(|m| m.seq < start.seq && matches!(m.item, Item::User { .. }))
+            && let Some(owner) = previous.run_id.as_deref()
+        {
+            refs.extend(
+                self.store
+                    .answered_question_refs(&chat.id, owner, start.seq - 1)
+                    .await?
+                    .into_iter()
+                    .filter(|(seq, _)| *seq > previous.seq),
+            );
+        }
+        let mut context = String::new();
+        if interleaved {
+            context.push_str("Concurrent tasks share this chat. The marked inputs belong to the resumed task. Other turns are chronological context. Respect later corrections, and do not act on unrelated requests again.\n");
+        }
+        if report.is_some_and(|r| last_own_user.is_none_or(|u| r > u.seq)) {
+            context.push_str("This task resumed on a worker report. Use the reported outcome. Do not redispatch the original request or repeat completed actions.\n");
+        }
+        if let Some(end) = cut {
+            context.push_str(&format!("Older execution details through message #{end} were omitted. Earlier user inputs are retained separately. Use read_chat with a message sequence for details.\n"));
+        }
+        if !context.is_empty() {
+            // Before the trigger, never after the final tool or worker result.
+            refs.push((0, advisory(&context)));
         }
 
-        // Identify the latest user message seq + text so Layer 2/3 can be
-        // computed once per user turn and cached by `(chat_id, latest_user_seq)`
-        // for byte-stable prefix caching across all steps of the same turn.
-        let latest_user = messages.iter().rev().find_map(|m| match &m.item {
-            Item::User { text, .. } if !text.trim().is_empty() => Some((m.seq, text.as_str())),
-            _ => None,
-        });
-
-        let turn_context_block = if let Some((user_seq, user_text)) = latest_user {
-            if let Some(cached) = self
-                .world_state
-                .cached_turn_recall(&chat.id, user_seq)
-                .await
+        let mandatory: usize = messages
+            .iter()
+            .filter(|m| {
+                m.run_id.as_deref() == Some(id)
+                    && (matches!(m.item, Item::User { .. }) || Some(m.seq) == report)
+            })
+            .map(|m| {
+                let mut cost = item_content_bytes(&m.item);
+                if interleaved && matches!(m.item, Item::User { .. }) {
+                    cost += item_content_bytes(&resume_marker(m.seq));
+                }
+                cost
+            })
+            .sum();
+        let ref_cost = group_bytes(&refs);
+        // Optional hints yield to user edits and the latest complete exchange.
+        let latest_bytes = latest_intervening.map_or(0, |m| item_content_bytes(&m.item));
+        let exchange = latest_exchange_bytes(&messages, id, report);
+        let spare = budget.saturating_sub(mandatory + latest_bytes + ref_cost + exchange.max(2048));
+        let mut material = vec![];
+        let mut reserved = 0;
+        let mut splice = latest_user.map(|x| x.0);
+        let mut required = false;
+        if let Some(selected) = focus {
+            splice = Some(selected.seq);
+            required = selected.explicit;
+            let detail = selected
+                .detail
+                .filter(|d| required || item_content_bytes(d) <= spare);
+            reserved = detail.as_ref().map_or(0, item_content_bytes);
+            if let Some(index) = selected.index
+                && reserved + item_content_bytes(&index) <= spare
             {
-                cached
-            } else {
-                let workstreams = self.store.active_workstreams_index().await?;
-                let recalled = self
-                    .store
-                    .hybrid_recall_for_turn(chat, user_text, MAX_RECALL_BYTES)
-                    .await?;
-                let combined = match (workstreams.is_empty(), recalled.is_empty()) {
-                    (true, true) => String::new(),
-                    (false, true) => workstreams,
-                    (true, false) => recalled,
-                    (false, false) => format!("{workstreams}\n\n{recalled}"),
-                };
-                self.world_state
-                    .store_turn_recall(&chat.id, user_seq, combined.clone())
-                    .await;
-                combined
+                reserved += item_content_bytes(&index);
+                material.push(index);
             }
-        } else {
-            String::new()
-        };
-
-        // Keep completed prior-turn budget strictly independent of active-run size
-        // so growing tool traces inside an active run never evict prior turns
-        // mid-run and invalidate the prompt KV-cache prefix.
-        let completed_budget = (budget / 4).min(MAX_COMPLETED_WINDOW_BYTES).max(2048);
-        let active_budget = budget
-            .saturating_sub(completed_budget + turn_context_block.len() + 2048)
-            .max(8192);
-
+            material.extend(detail);
+        }
+        if let Some(recalled) = recall
+            && item_content_bytes(&recalled) <= MAX_RECALL_BYTES + 160
+            && reserved + item_content_bytes(&recalled) <= spare
+        {
+            reserved += item_content_bytes(&recalled);
+            material.push(recalled);
+        }
+        let available = budget.saturating_sub(reserved + ref_cost);
+        let prior = dialogue_budget(budget, available, mandatory, latest_bytes, exchange);
         let cleaned = build_clean_recent_window(
             &messages,
-            &active_run.id,
-            completed_budget,
-            active_budget,
-        );
-        let splice_seq = latest_user.map(|(seq, _)| seq);
-        Ok(assemble_personal_history(
-            cleaned,
-            &turn_context_block,
-            splice_seq,
-        ))
+            id,
+            prior,
+            available.saturating_sub(prior),
+            report,
+            refs,
+        )?;
+        let history = assemble_personal_history(cleaned, material, splice, required)?;
+        let used: usize = history.iter().map(item_content_bytes).sum();
+        if used > budget {
+            return Err(Fault::invalid(
+                "Coordinator inputs and required evidence exceed the context window. Choose a larger context model.",
+            ));
+        }
+        tracing::debug!(run=%id, through, interleaved, report, cut, used, budget, "compiled coordinator timeline");
+        Ok(history)
     }
 }
 
-/// Splice Layer 3 advisory recall cleanly right before `latest_user` so every
-/// tool step in the active turn shares an identical byte-for-byte KV-cache prefix.
-fn assemble_personal_history(
-    cleaned: Vec<(i64, Item)>,
-    turn_context_block: &str,
-    splice_seq: Option<i64>,
-) -> Vec<Item> {
-    let mut history = Vec::with_capacity(cleaned.len() + 1);
-    let mut recall_spliced = false;
-
-    for (seq, item) in cleaned {
-        if !recall_spliced
-            && !turn_context_block.is_empty()
-            && splice_seq == Some(seq)
-            && matches!(item, Item::User { .. })
-        {
-            history.push(Item::Notice {
-                text: format!(
-                    "<reference_context_update authority=\"advisory_only\">\n{turn_context_block}\n</reference_context_update>"
-                ),
-            });
-            recall_spliced = true;
+// The usual cap is for background dialogue. A single newer user correction
+// may be larger, in which case borrow space from optional execution history.
+/// Reserve the latest complete exchange and any later notices before
+/// considering optional recall. User inputs and the report are counted above.
+fn latest_exchange_bytes(messages: &[Message], id: &str, report: Option<i64>) -> usize {
+    let mut bytes = 0;
+    for msg in messages
+        .iter()
+        .rev()
+        .filter(|m| m.run_id.as_deref() == Some(id))
+    {
+        if matches!(msg.item, Item::User { .. }) || Some(msg.seq) == report {
+            continue;
         }
-        history.push(item);
+        bytes += item_content_bytes(&msg.item);
+        if matches!(msg.item, Item::Assistant { .. }) {
+            break;
+        }
     }
+    bytes
+}
 
-    if !recall_spliced && !turn_context_block.is_empty() {
-        history.insert(
-            0,
-            Item::Notice {
-                text: format!(
-                    "<reference_context_update authority=\"advisory_only\">\n{turn_context_block}\n</reference_context_update>"
-                ),
-            },
-        );
+fn dialogue_budget(
+    budget: usize,
+    available: usize,
+    mandatory: usize,
+    latest: usize,
+    exchange: usize,
+) -> usize {
+    let spare = available.saturating_sub(mandatory);
+    // If even dropping all older dialogue would not fit this exchange, the
+    // result must use a recovery handle anyway. Keep the usual dialogue share.
+    let reserve = if exchange <= spare.saturating_sub(latest) {
+        exchange.max(1024)
+    } else {
+        1024
+    };
+    (budget / 4)
+        .min(MAX_COMPLETED_WINDOW_BYTES)
+        .min(spare.saturating_sub(reserve))
+        .max(latest.min(spare))
+}
+
+fn resume_marker(seq: i64) -> Item {
+    advisory(&format!("Resumed task input #{seq} follows."))
+}
+
+fn advisory(text: &str) -> Item {
+    Item::Notice {
+        text: format!(
+            "<reference_context_update authority=\"advisory_only\">\n{text}\n</reference_context_update>"
+        ),
     }
+}
 
-    history
+/// Attach current references at an atomic boundary before the trigger.
+fn assemble_personal_history(
+    mut cleaned: Vec<(i64, Item)>,
+    material: Vec<Item>,
+    splice: Option<i64>,
+    required: bool,
+) -> Result<Vec<Item>> {
+    if let Some(seq) = splice
+        && !material.is_empty()
+    {
+        let slot = cleaned.iter().rposition(|(s, item)| {
+            *s == seq && matches!(item, Item::User { .. } | Item::Notice { .. })
+        });
+        if let Some(index) = slot {
+            // PendingExchange places notices after all paired tool results.
+            // Insert here, not at the raw database sequence position.
+            cleaned.splice(index..index, material.into_iter().map(|item| (seq, item)));
+        } else if required {
+            return Err(Fault::conflict(
+                "Commitment reply no longer in current history",
+            ));
+        }
+    }
+    Ok(cleaned.into_iter().map(|(_, item)| item).collect())
 }
 
 struct PendingExchange {
     items: Vec<(i64, Item)>,
     waiting: BTreeSet<String>,
-    notices: Vec<(i64, Item)>,
+    deferred: Vec<(i64, Item)>,
 }
 
 impl PendingExchange {
-    fn finish(mut self) -> Vec<(i64, Item)> {
+    fn finish(self, groups: &mut Vec<Vec<(i64, Item)>>) {
         if !self.waiting.is_empty() {
             // An assistant turn with tool calls never received all matching tool outputs
             // (e.g. interrupted run or truncated window). Strip unmatched calls/outputs
             // so the provider never receives a dangling function_call or orphan output.
-            let mut out = Vec::new();
             if let Some((seq, mut first)) = self.items.into_iter().next() {
                 if let Item::Assistant {
                     text,
@@ -197,15 +459,16 @@ impl PendingExchange {
                     calls.clear();
                     provider_items.clear();
                     if !text.trim().is_empty() {
-                        out.push((seq, first));
+                        groups.push(vec![(seq, first)]);
                     }
                 }
             }
-            out.extend(self.notices);
-            return out;
+        } else {
+            groups.push(self.items);
         }
-        self.items.extend(self.notices);
-        self.items
+        // A steer or report can arrive before all parallel outputs commit.
+        // Keep its original sequence, but splice it only after the exchange.
+        groups.extend(self.deferred.into_iter().map(|row| vec![row]));
     }
 }
 
@@ -228,31 +491,25 @@ fn group_active_run_messages(messages: &[Message], active_run_id: &str) -> Vec<V
                 {
                     exchange.items.push((msg.seq, msg.item.clone()));
                     if exchange.waiting.is_empty() {
-                        let done = pending.take().unwrap().finish();
-                        if !done.is_empty() {
-                            groups.push(done);
-                        }
+                        pending.take().unwrap().finish(&mut groups);
                     }
                 }
                 // Orphaned `Item::Tool` without a preceding matching assistant call
                 // is intentionally discarded so provider APIs never reject it.
                 continue;
             }
-            Item::Notice { .. } if pending.is_some() => {
+            Item::Notice { .. } | Item::User { .. } if pending.is_some() => {
                 pending
                     .as_mut()
                     .unwrap()
-                    .notices
+                    .deferred
                     .push((msg.seq, msg.item.clone()));
                 continue;
             }
             _ => {}
         }
         if let Some(exchange) = pending.take() {
-            let finished = exchange.finish();
-            if !finished.is_empty() {
-                groups.push(finished);
-            }
+            exchange.finish(&mut groups);
         }
         match &msg.item {
             Item::Assistant { calls, .. } if !calls.is_empty() => {
@@ -260,7 +517,7 @@ fn group_active_run_messages(messages: &[Message], active_run_id: &str) -> Vec<V
                 pending = Some(PendingExchange {
                     items: vec![(msg.seq, msg.item.clone())],
                     waiting,
-                    notices: Vec::new(),
+                    deferred: Vec::new(),
                 });
             }
             _ => {
@@ -270,10 +527,7 @@ fn group_active_run_messages(messages: &[Message], active_run_id: &str) -> Vec<V
     }
 
     if let Some(exchange) = pending.take() {
-        let finished = exchange.finish();
-        if !finished.is_empty() {
-            groups.push(finished);
-        }
+        exchange.finish(&mut groups);
     }
 
     groups
@@ -283,32 +537,42 @@ fn group_bytes(group: &[(i64, Item)]) -> usize {
     group.iter().map(|(_, item)| item_content_bytes(item)).sum()
 }
 
-/// Filter and compact `top` messages into Layer 4 working RAM:
-/// - Active run (`msg.run_id == active_run_id`) stays verbatim in atomic
-///   tool-exchange groups so in-flight tool loops and encrypted reasoning
-///   envelopes stay 100% paired and valid even across 300+ message runs.
-/// - Completed prior runs drop raw tool outputs, drop empty tool-only assistant
-///   turns, drop legacy pre-P1 cron/followup boilerplate, and keep crisp
-///   human-visible conversation turns within `MAX_RECENT_HUMAN_TURNS` and
-///   `completed_budget` (independent of active-run size for prefix cache stability).
+/// Select dialogue and atomic exchanges independently, then merge by source order.
 fn build_clean_recent_window(
     messages: &[Message],
     active_run_id: &str,
     completed_budget: usize,
     active_budget: usize,
-) -> Vec<(i64, Item)> {
+    report: Option<i64>,
+    refs: Vec<(i64, Item)>,
+) -> Result<Vec<(i64, Item)>> {
+    let first = messages
+        .iter()
+        .find(|m| m.run_id.as_deref() == Some(active_run_id))
+        .map_or(i64::MAX, |m| m.seq);
     let mut completed_clean: Vec<(i64, Item)> = Vec::new();
     for msg in messages {
         if msg.run_id.as_deref() == Some(active_run_id) {
             continue;
         }
         match &msg.item {
-            Item::User { text, files } => {
+            Item::User {
+                text,
+                files,
+                injected_prefix,
+            } => {
                 completed_clean.push((
                     msg.seq,
-                    Item::User {
-                        text: clip_chars(text.trim(), 3000),
-                        files: files.clone(),
+                    if msg.seq > first {
+                        msg.item.clone()
+                    } else {
+                        Item::User {
+                            text: clip_chars(text.trim(), 3000),
+                            files: files.clone(),
+                            injected_prefix: injected_prefix
+                                .as_deref()
+                                .map(|p| clip_chars(p.trim(), 2000)),
+                        }
                     },
                 ));
             }
@@ -347,76 +611,143 @@ fn build_clean_recent_window(
         }
     }
 
-    // 1. Select prior completed turns within their own stable byte & turn budget.
-    let mut selected_completed_rev: Vec<(i64, Item)> = Vec::new();
-    let mut completed_used = 0usize;
-    let mut completed_turns = 0usize;
-    for (seq, item) in completed_clean.into_iter().rev() {
-        let bytes = item_content_bytes(&item);
-        if completed_turns >= MAX_RECENT_HUMAN_TURNS {
+    // Reserve the most recent prior question and its last visible no-call
+    // answer before filling the remaining dialogue slots with progress.
+    let previous = messages.iter().rev().find(|m| {
+        m.run_id.as_deref() != Some(active_run_id) && matches!(m.item, Item::User { .. })
+    });
+    let answer = previous.and_then(|user| {
+        messages.iter().rev().find(|m| {
+            m.seq > user.seq
+                && m.run_id == user.run_id
+                && matches!(&m.item, Item::Assistant { text, calls, .. }
+                    if calls.is_empty() && !text.trim().is_empty())
+        })
+    });
+    let mut prior_used = 0usize;
+    let mut prior_count = 0usize;
+    let mut selected = BTreeSet::new();
+    let concurrent = previous.is_some_and(|p| p.seq > first);
+    let intervening = messages.iter().rev().filter(|m| {
+        m.seq > first
+            && m.run_id.as_deref() != Some(active_run_id)
+            && matches!(m.item, Item::User { .. })
+    });
+    for anchor in intervening.chain([previous, answer].into_iter().flatten()) {
+        if selected.contains(&anchor.seq) {
+            continue;
+        }
+        if prior_count >= MAX_RECENT_HUMAN_TURNS {
             break;
         }
-        if completed_used + bytes > completed_budget && !selected_completed_rev.is_empty() {
-            break;
-        }
-        if matches!(item, Item::User { .. } | Item::Assistant { .. }) {
-            completed_turns += 1;
-        }
-        completed_used += bytes;
-        selected_completed_rev.push((seq, item));
-    }
-    selected_completed_rev.reverse();
-
-    // 2. Group active-run items atomically and enforce `active_budget` strictly
-    //    on complete tool-exchange boundaries while preserving the run's opening user prompt.
-    let active_groups = group_active_run_messages(messages, active_run_id);
-    let mut active_selected: Vec<(i64, Item)> = Vec::new();
-    if !active_groups.is_empty() {
-        let first_user_idx = active_groups
-            .iter()
-            .position(|g| g.len() == 1 && matches!(g[0].1, Item::User { .. }));
-        let pinned_bytes = first_user_idx.map_or(0, |idx| group_bytes(&active_groups[idx]));
-        let tail_budget = active_budget.saturating_sub(pinned_bytes);
-
-        let mut tail_indices = Vec::new();
-        let mut active_used = 0usize;
-        for (idx, group) in active_groups.iter().enumerate().rev() {
-            if Some(idx) == first_user_idx {
-                continue;
-            }
-            let bytes = group_bytes(group);
-            if active_used + bytes > tail_budget && !tail_indices.is_empty() {
+        if let Some((seq, item)) = completed_clean.iter().find(|(s, _)| *s == anchor.seq) {
+            let bytes = item_content_bytes(item);
+            if prior_used + bytes <= completed_budget {
+                prior_used += bytes;
+                prior_count += 1;
+                selected.insert(*seq);
+            } else {
                 break;
             }
-            active_used += bytes;
-            tail_indices.push(idx);
-        }
-        tail_indices.reverse();
-
-        if let Some(pin_idx) = first_user_idx
-            && !tail_indices.contains(&pin_idx)
-        {
-            tail_indices.push(pin_idx);
-            tail_indices.sort_unstable();
-        }
-        for (pos, &idx) in tail_indices.iter().enumerate() {
-            if pos > 0 && idx > tail_indices[pos - 1] + 1 {
-                let seq_hint = active_groups[tail_indices[pos - 1]][0].0;
-                active_selected.push((
-                    seq_hint,
-                    Item::Notice {
-                        text: "<reference_context_update authority=\"advisory_only\">\n[active_run_window]\nEarlier intermediate tool exchanges in this long run were trimmed to stay within the active context budget. Use read_chat if you need an earlier verbatim tool result.\n</reference_context_update>".into(),
-                    },
-                ));
-            }
-            active_selected.extend(active_groups[idx].iter().cloned());
         }
     }
+    for (seq, item) in completed_clean.iter().rev() {
+        if selected.contains(seq) {
+            continue;
+        }
+        let bytes = item_content_bytes(item);
+        if prior_count >= MAX_RECENT_HUMAN_TURNS || prior_used + bytes > completed_budget {
+            break;
+        }
+        prior_used += bytes;
+        prior_count += usize::from(!matches!(item, Item::Notice { .. }));
+        selected.insert(*seq);
+    }
+    let mut timeline: Vec<Vec<(i64, Item)>> = completed_clean
+        .into_iter()
+        .filter(|(s, _)| selected.contains(s))
+        .map(|pair| vec![pair])
+        .collect();
+    let mut groups = group_active_run_messages(messages, active_run_id);
+    if concurrent && previous.is_some_and(|p| !selected.contains(&p.seq)) {
+        return Err(Fault::invalid(
+            "Cannot fit the latest intervening user instruction in the coordinator window",
+        ));
+    }
 
-    let mut combined = Vec::with_capacity(selected_completed_rev.len() + active_selected.len());
-    combined.extend(selected_completed_rev);
-    combined.extend(active_selected);
-    combined
+    // Only the group key is sorted. Moving an interleaved foreign message
+    // between a call and its outputs would make the provider reject the turn.
+    let mut remaining = active_budget;
+    let mut keep = BTreeSet::new();
+    for (i, g) in groups.iter_mut().enumerate() {
+        let is_user = matches!(g[0].1, Item::User { .. });
+        if is_user && concurrent {
+            let seq = g[0].0;
+            g.insert(0, (seq, resume_marker(seq)));
+        }
+        if is_user || g.iter().any(|(s, _)| Some(*s) == report) {
+            remaining = remaining.checked_sub(group_bytes(g)).ok_or_else(|| {
+                Fault::invalid(
+                    "Coordinator user inputs and latest report exceed the available model window",
+                )
+            })?;
+            keep.insert(i);
+        }
+    }
+    let group_count = groups.len();
+    let latest_exchange = groups
+        .iter()
+        .rposition(|g| matches!(g[0].1, Item::Assistant { .. }));
+    let mut gap = None;
+    for (i, g) in groups.iter_mut().enumerate().rev() {
+        if keep.contains(&i) {
+            continue;
+        }
+        let mut bytes = group_bytes(g);
+        if bytes > remaining && (i + 1 == group_count || Some(i) == latest_exchange && g.len() > 1)
+        {
+            // An oversized latest result must not force a user correction out.
+            // Keep each call ID paired and point to the exact public result.
+            for (seq, item) in g.iter_mut() {
+                if let Item::Tool { output, .. } = item {
+                    let ok = output.get("ok").and_then(serde_json::Value::as_bool);
+                    *output = serde_json::json!({"ok":ok,"truncated":true,"message_seq":*seq,"retrieve":"read_chat"});
+                }
+            }
+            bytes = group_bytes(g);
+            if bytes > remaining {
+                return Err(Fault::invalid(
+                    "Latest coordinator tool group exceeds the remaining context window",
+                ));
+            }
+        }
+        if bytes > remaining {
+            gap = Some(g.last().unwrap().0);
+            break;
+        }
+        remaining -= bytes;
+        keep.insert(i);
+    }
+    if let Some(seq) = gap {
+        let notice = advisory(&format!(
+            "Earlier execution details were trimmed near #{seq}. User inputs were retained. Read exact tool results using read_chat by message sequence."
+        ));
+        if item_content_bytes(&notice) <= remaining {
+            timeline.push(vec![(0, notice)]);
+        }
+    }
+    for (i, g) in groups.into_iter().enumerate() {
+        if keep.contains(&i) {
+            timeline.push(g)
+        }
+    }
+    for (seq, item) in refs {
+        if seq == 0 || !timeline.iter().flatten().any(|(s, _)| *s == seq) {
+            timeline.push(vec![(seq, item)]);
+        }
+    }
+    timeline.sort_by_key(|g| g[0].0);
+    Ok(timeline.into_iter().flatten().collect())
 }
 
 #[cfg(test)]
@@ -474,6 +805,7 @@ mod tests {
                 Item::User {
                     text: "帮我看一下 GIS".into(),
                     files: vec![],
+                    injected_prefix: None,
                 },
             ),
             msg(
@@ -499,6 +831,7 @@ mod tests {
                 Item::User {
                     text: "现在帮我复习第二章".into(),
                     files: vec![],
+                    injected_prefix: None,
                 },
             ),
             msg(
@@ -525,7 +858,9 @@ mod tests {
             ),
         ];
 
-        let cleaned = build_clean_recent_window(&messages, "active-run", 24 * 1024, 64 * 1024);
+        let cleaned =
+            build_clean_recent_window(&messages, "active-run", 24 * 1024, 64 * 1024, None, vec![])
+                .unwrap();
         let seqs: Vec<i64> = cleaned.iter().map(|(s, _)| *s).collect();
         assert_eq!(seqs, vec![4, 5, 7, 8, 9]);
     }
@@ -540,6 +875,7 @@ mod tests {
                 Item::User {
                     text: "previous topic".into(),
                     files: vec![],
+                    injected_prefix: None,
                 },
             ),
             msg(
@@ -559,6 +895,7 @@ mod tests {
                 Item::User {
                     text: "original homework request".into(),
                     files: vec![],
+                    injected_prefix: None,
                 },
             ),
             msg(
@@ -620,7 +957,8 @@ mod tests {
 
         // Tight active_budget (1200 bytes) forces Exchange 1 (4KB) to be trimmed,
         // while keeping prior completed turns (1, 2), origin user (10), and Exchange 2 (14, 15).
-        let cleaned = build_clean_recent_window(&messages, "long-run", 8 * 1024, 1200);
+        let cleaned =
+            build_clean_recent_window(&messages, "long-run", 8 * 1024, 1200, None, vec![]).unwrap();
         // Orphan tool output (seq 11) must NEVER appear
         assert!(!cleaned.iter().any(|(_, item)| matches!(
             item,
@@ -630,7 +968,11 @@ mod tests {
         assert!(cleaned.iter().any(|(s, _)| *s == 1));
         assert!(cleaned.iter().any(|(s, _)| *s == 2));
         // Origin user prompt survived
-        assert!(cleaned.iter().any(|(s, item)| *s == 10 && matches!(item, Item::User { .. })));
+        assert!(
+            cleaned
+                .iter()
+                .any(|(s, item)| *s == 10 && matches!(item, Item::User { .. }))
+        );
         // Latest exchange survived as a complete pair (14 + 15), mid exchange (12 + 13) dropped atomically
         assert!(!cleaned.iter().any(|(s, _)| *s == 12 || *s == 13));
         assert!(cleaned.iter().any(|(s, _)| *s == 14));
@@ -645,6 +987,7 @@ mod tests {
                 Item::User {
                     text: "帮我看看项目状态".into(),
                     files: vec![],
+                    injected_prefix: None,
                 },
             ),
             (
@@ -664,9 +1007,13 @@ mod tests {
         ];
 
         let recall = "project A summary";
-        let step1 = assemble_personal_history(base_prior.clone(), recall, Some(1));
+        let step1 =
+            assemble_personal_history(base_prior.clone(), vec![advisory(recall)], Some(1), false)
+                .unwrap();
         assert!(matches!(&step1[0], Item::Notice { text } if text.contains(recall)));
-        assert!(!step1.iter().any(|it| matches!(it, Item::Notice { text } if text.contains("[communication_style]"))));
+        assert!(!step1.iter().any(
+            |it| matches!(it, Item::Notice { text } if text.contains("[communication_style]"))
+        ));
 
         let mut step2_cleaned = base_prior;
         step2_cleaned.push((
@@ -681,7 +1028,9 @@ mod tests {
                 provider_items: vec![],
             },
         ));
-        let step2 = assemble_personal_history(step2_cleaned, recall, Some(1));
+        let step2 =
+            assemble_personal_history(step2_cleaned, vec![advisory(recall)], Some(1), false)
+                .unwrap();
         assert_eq!(step2.len(), step1.len() + 1);
         for idx in 0..step1.len() {
             assert_eq!(

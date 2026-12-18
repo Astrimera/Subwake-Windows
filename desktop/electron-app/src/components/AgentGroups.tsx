@@ -5,6 +5,7 @@ import {
   ACTIVE_AGENT_STATUSES,
   cn,
   resolveModelDisplayName,
+  resolveModelReference,
   statusTone,
 } from "../lib/format";
 import { isV1RunActive } from "../lib/v1Adapters";
@@ -129,9 +130,7 @@ export function AgentGroups({
       Boolean(agent.agentPath) &&
       agent.agentPath !== displayName;
 
-    const matchedModel = agent.model
-      ? models.find((m) => m.id === agent.model || m.model === agent.model)
-      : undefined;
+    const matchedModel = resolveModelReference(models, agent.model);
     const modelDisplayName =
       resolveModelDisplayName(models, agent.model) ||
       t("inspector.notRecorded");

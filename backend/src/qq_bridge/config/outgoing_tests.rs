@@ -156,6 +156,7 @@ async fn bound_chat_outgoing_is_strictly_scoped_and_revoked_on_unbind_or_rebind(
             ChatBindingUpsert {
                 qq_user: owner.into(),
                 chat_id: chat_a.id.clone(),
+                expected_chat_id: None,
                 label: Some("冲突".into()),
                 forward_approvals: None,
                 sync_all_replies: None,
@@ -170,15 +171,16 @@ async fn bound_chat_outgoing_is_strictly_scoped_and_revoked_on_unbind_or_rebind(
         ChatBindingUpsert {
             qq_user: guest.into(),
             chat_id: chat_a.id.clone(),
+            expected_chat_id: None,
             label: Some("合作伙伴".into()),
-            forward_approvals: None,
-            sync_all_replies: None,
+            forward_approvals: Some(true),
+            sync_all_replies: Some(false),
         },
     )
     .await?;
     assert_eq!(bound.chat_id, chat_a.id);
-    assert!(!bound.forward_approvals);
-    assert!(bound.sync_all_replies);
+    assert!(bound.forward_approvals);
+    assert!(!bound.sync_all_replies);
 
     // Guest cannot receive top-scoped messages or chat_b messages; only chat_a.
     assert_eq!(
@@ -194,18 +196,24 @@ async fn bound_chat_outgoing_is_strictly_scoped_and_revoked_on_unbind_or_rebind(
         1
     );
 
-    // Rebinding guest from chat_a to chat_b immediately revokes chat_a's queued outbox!
-    upsert_chat_binding(
-        &store,
-        ChatBindingUpsert {
-            qq_user: guest.into(),
-            chat_id: chat_b.id.clone(),
-            label: Some("合作伙伴".into()),
-            forward_approvals: None,
-            sync_all_replies: None,
-        },
-    )
-    .await?;
+    // A move requires confirmation of the original target and keeps its options.
+    let mut redirect = ChatBindingUpsert {
+        qq_user: guest.into(),
+        chat_id: chat_b.id.clone(),
+        expected_chat_id: None,
+        label: None,
+        forward_approvals: None,
+        sync_all_replies: None,
+    };
+    assert!(upsert_chat_binding(&store, redirect.clone()).await.is_err());
+    redirect.expected_chat_id = Some(chat_b.id.clone());
+    assert!(upsert_chat_binding(&store, redirect.clone()).await.is_err());
+    redirect.expected_chat_id = Some(chat_a.id.clone());
+    let moved = upsert_chat_binding(&store, redirect).await?;
+    assert_eq!(moved.label, bound.label);
+    assert!(moved.forward_approvals);
+    assert!(!moved.sync_all_replies);
+    assert!(delete_chat_binding(&store, guest, Some(&chat_a.id)).await.is_err());
     assert!(claim_next_outgoing(&store).await?.is_none());
     let status: String =
         sqlx::query_scalar("SELECT status FROM qq_bridge_outgoing WHERE dedup_key = 'a_msg'")
@@ -218,7 +226,7 @@ async fn bound_chat_outgoing_is_strictly_scoped_and_revoked_on_unbind_or_rebind(
         enqueue_outgoing(&store, vec![chat_draft("b_msg_2", guest, &chat_b.id, "text")]).await?,
         1
     );
-    assert!(delete_chat_binding(&store, guest).await?);
+    assert!(delete_chat_binding(&store, guest, Some(&chat_b.id)).await?);
     assert!(claim_next_outgoing(&store).await?.is_none());
     Ok(())
 }

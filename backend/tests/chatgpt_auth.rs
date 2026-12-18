@@ -365,19 +365,21 @@ async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh()
         .route(
             "/wham/usage",
             get(|headers: HeaderMap| async move {
-                assert_eq!(
-                    headers
-                        .get("ChatGPT-Account-ID")
-                        .and_then(|v| v.to_str().ok()),
-                    Some("acct-pro-001")
-                );
+                let (plan, used) = match headers
+                    .get("ChatGPT-Account-ID")
+                    .and_then(|v| v.to_str().ok())
+                {
+                    Some("acct-pro-001") => ("pro", 12),
+                    Some("acct-plus-002") => ("plus", 27),
+                    _ => panic!("missing or unknown quota account"),
+                };
                 Json(json!({
-                    "plan_type": "pro",
+                    "plan_type": plan,
                     "rate_limit": {
                         "allowed": true,
                         "limit_reached": false,
                         "primary_window": {
-                            "used_percent": 12,
+                            "used_percent": used,
                             "limit_window_seconds": 18000,
                             "reset_at": 1800000000
                         },
@@ -517,7 +519,7 @@ async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh()
 
     // The subscription features remain available after the supervisor migration.
     let caps = backend.get("/capabilities").await?;
-    assert_eq!(caps["schema_version"], 20);
+    assert_eq!(caps["schema_version"], 25);
     assert!(array(&caps["features"]).contains(&json!("chatgpt_auth")));
     assert!(array(&caps["features"]).contains(&json!("chatgpt_multi_account")));
     assert!(array(&caps["features"]).contains(&json!("chatgpt_service_tier")));
@@ -716,19 +718,25 @@ async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh()
         .await?;
     changes_catalog.store(true, std::sync::atomic::Ordering::SeqCst);
     backend.post("/auth/chatgpt/models/sync", json!({})).await?;
-    let cleaned = backend
-        .get(&format!("/chats/{}", saved_chat["id"].as_str().unwrap()))
-        .await?;
-    assert!(cleaned["settings"]["model_id"].is_null());
-    assert!(cleaned["settings"]["service_tier"].is_null());
-    assert!(backend.get("/summary-settings").await?["model_id"].is_null());
-    db.close().await;
+    let chat_path = format!("/chats/{}", saved_chat["id"].as_str().unwrap());
+    let retained = backend.get(&chat_path).await?;
+    assert_eq!(retained["settings"]["model_id"], model_id);
+    assert_eq!(retained["settings"]["service_tier"], "priority");
+    assert_eq!(backend.get("/summary-settings").await?["model_id"], model_id);
+    assert!(array(&backend.get("/models").await?["models"]).iter().all(|m| m["id"] != model_id));
     changes_catalog.store(false, std::sync::atomic::Ordering::SeqCst);
+    let restored = backend.post("/auth/chatgpt/models/sync", json!({})).await?;
+    assert_eq!(restored["models"][0]["id"], model_id);
+    assert_eq!(restored["models"][0]["spec"]["name"], "Local alias");
+    assert_eq!(epoch().await?, original_epoch);
+    db.close().await;
 
     // 6. Disconnect removes account & ChatGPT models (leaves custom API model intact)
     backend.delete("/auth/chatgpt").await?;
     let status3 = backend.get("/auth/chatgpt").await?;
     assert_eq!(status3["connected"], false);
+    assert!(backend.get(&chat_path).await?["settings"]["model_id"].is_null());
+    assert!(backend.get("/summary-settings").await?["model_id"].is_null());
     assert_eq!(array(&backend.get("/models").await?["models"]).len(), 1);
 
     // 7. One-click Codex import restores account, models, and quota without modifying Codex auth.json
@@ -791,6 +799,7 @@ async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh()
     assert_eq!(imported2["account"]["email"], "plus@example.test");
     assert_eq!(imported2["updated_existing"], false);
     assert_eq!(imported2["account_count"], 2);
+    assert_eq!(imported2["quota"]["primary"]["used_percent"], 27.0);
 
     let multi = backend.get("/auth/chatgpt").await?;
     assert_eq!(multi["connected"], true);
@@ -833,6 +842,39 @@ async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh()
     let after_remove = backend.get("/auth/chatgpt").await?;
     assert_eq!(after_remove["account"]["email"], "plus@example.test");
     assert_eq!(array(&after_remove["accounts"]).len(), 1);
+
+    // The desktop's additional file picker must leave the selected profile
+    // (and its published model catalog) alone, including duplicate imports.
+    let active_catalog = backend.get("/models").await?;
+    for existing in [false, true] {
+        let kept = backend
+            .post(
+                "/auth/chatgpt/import-codex",
+                json!({"keep_active": true, "sync_models": true}),
+            )
+            .await?;
+        assert_eq!(kept["account"]["is_active"], false);
+        assert_eq!(kept["updated_existing"], existing);
+        assert_eq!(kept["models_synced"], 0);
+        assert_eq!(kept["quota"]["primary"]["used_percent"], 12.0);
+        let status = backend.get("/auth/chatgpt").await?;
+        assert_eq!(status["active_account_id"], second_row_id);
+        assert_eq!(status["quota"]["primary"]["used_percent"], 27.0);
+        assert_eq!(array(&status["accounts"]).len(), 2);
+        assert_eq!(backend.get("/models").await?["models"], active_catalog["models"]);
+    }
+    let refreshed = backend
+        .post(
+            "/auth/chatgpt/import-codex",
+            json!({"keep_active":true, "path":second_auth_path, "sync_models":false}),
+        )
+        .await?;
+    assert_eq!(refreshed["updated_existing"], true);
+    assert_eq!(refreshed["account"]["is_active"], true);
+    let status = backend.get("/auth/chatgpt").await?;
+    assert_ne!(status["active_account_id"], second_row_id);
+    assert_eq!(status["active_account_id"], refreshed["account"]["id"]);
+    assert_eq!(array(&status["accounts"]).len(), 2);
 
     backend.stop().await?;
     Ok(())

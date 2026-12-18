@@ -1,6 +1,7 @@
 use super::{
     ChatMode, NewChat, Store,
     chats::insert_chat,
+    commitments::dispatch::{Binding, Recipient, check_route},
     events::event,
     requests::{Submission, insert_submission, set_model, steer},
     require_chat,
@@ -15,10 +16,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
-fn default_forward_user_message() -> bool {
-    true
-}
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChatFollowUp {
@@ -26,8 +23,8 @@ pub struct ChatFollowUp {
     pub project_id: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
-    #[serde(default = "default_forward_user_message")]
-    pub forward_user_message: bool,
+    /// Omitted = forward once per destination. Explicit true requests a resend.
+    pub forward_user_message: Option<bool>,
     pub title: Option<String>,
     #[serde(default)]
     pub new_chat: bool,
@@ -39,6 +36,36 @@ pub struct ChatFollowUp {
     pub acp_worker_id: Option<String>,
 }
 
+/// A report can wake the same supervisor run. Its previous user message is
+/// still in history, so a run boundary alone cannot identify a new request.
+/// Fortunately the receiver's enqueue receipt and the supervisor's successful
+/// tool result share an internal call ID, even across a restart. The receipt's
+/// accepted_after is a global messages.seq watermark taken inside enqueue.
+async fn already_forwarded(
+    db: &mut SqliteConnection,
+    actor: &Run,
+    destination: &str,
+    source_seq: i64,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM calls c
+            JOIN runs r ON r.id=json_extract(c.output,'$.run_id')
+            JOIN inputs i ON i.run_id=r.id AND i.request_key='chat-followup:' || c.id
+            WHERE c.run_id=? AND c.state='done' AND json_extract(c.call,'$.name')='follow_up_chat'
+              AND json_extract(c.output,'$.ok')=1 AND json_extract(c.output,'$.forwarded_verbatim')=1
+              AND r.chat_id=? AND i.accepted_after>=?
+              AND i.user_authored=0 AND i.rewound=0 AND i.deleted_item_hash IS NULL
+              AND (i.message_seq IS NOT NULL OR r.state NOT IN ('succeeded','failed','cancelled'))
+        )",
+    )
+    .bind(&actor.id)
+    .bind(destination)
+    .bind(source_seq)
+    .fetch_one(db)
+    .await?)
+}
+
 /// Mechanical verbatim-passthrough resolver for Coordinator -> project chat routing.
 /// Eliminates "telephone game" distortion and mid-layer scope narrowing:
 /// - On a direct user turn with `forward_user_message == true`:
@@ -46,7 +73,7 @@ pub struct ChatFollowUp {
 ///     message verbatim so the coding session inspects the real repo directly.
 ///   - Otherwise (continuing an existing chat with an added note), preserves the
 ///     user's verbatim message upfront followed by the note.
-/// - On autonomous wakeup runs (no direct user message in this run), uses `text`.
+/// - If there is no new direct input for this destination, require a fresh note.
 fn resolve_followup_text(
     origin_user_text: Option<&str>,
     note: Option<&str>,
@@ -66,9 +93,8 @@ fn resolve_followup_text(
             }
         }
         (_, Some(note)) => Ok((note.to_owned(), false)),
-        (Some(raw), None) => Ok((raw.to_owned(), true)),
-        (None, None) => Err(Fault::invalid(
-            "follow-up text is required when not forwarding a direct user turn",
+        (_, None) => Err(Fault::invalid(
+            "provide a follow-up note when there is no new user request to forward",
         )),
     }
 }
@@ -99,13 +125,28 @@ impl Store {
         request: Submission,
         allow_extra_review_round: bool,
     ) -> Result<Run> {
+        self.follow_up_task_bound(actor, task_id, request, allow_extra_review_round, None).await
+    }
+
+    pub(crate) async fn follow_up_task_bound(
+        &self,
+        actor: Option<&Run>,
+        task_id: &str,
+        request: Submission,
+        allow_extra_review_round: bool,
+        binding: Option<&Binding>,
+    ) -> Result<Run> {
         nonempty(&request.request_id, 160, "request_id")?;
         let key = if actor.is_some() {
             format!("agent:{}", request.request_id)
         } else {
             format!("user:{}", request.request_id)
         };
-        let hash = digest(&serde_json::to_vec(&(&request, allow_extra_review_round))?);
+        let hash = match binding {
+            None => digest(&serde_json::to_vec(&(&request, allow_extra_review_round))?),
+            Some(link) => digest(&serde_json::to_vec(&(&request, allow_extra_review_round, link))?),
+        };
+        let request_key = request.request_id.clone();
         let mut tx = self.write().await?;
         let mut task = require_task(&mut tx, task_id).await?;
         let full_access = super::permissions::full_access(&mut tx).await?;
@@ -178,6 +219,9 @@ impl Store {
             .as_deref()
             .ok_or_else(|| Fault::conflict("task has no active run"))?;
         let run = require_run(&mut tx, current).await?;
+        if !run.terminal() && actor.is_some() {
+            check_route(&mut tx, &run.id, binding.is_some()).await?;
+        }
         let user_authored = actor.is_none();
         if let Some(actor) = actor
             && run.terminal()
@@ -250,6 +294,15 @@ impl Store {
             .await?;
             require_run(&mut tx, &run.id).await?
         };
+        if let Some(binding) = binding {
+            let actor = actor.ok_or_else(|| Fault::invalid("a coordinator run is required"))?;
+            let call_id = request_key.strip_prefix("agent-followup:")
+                .ok_or_else(|| Fault::invalid("missing internal follow-up call"))?;
+            let receiver = Recipient {
+                run: &selected, task_id, request_key: &request_key, forwarded_verbatim: false,
+            };
+            binding.bind(&mut tx, actor, call_id, receiver).await?;
+        }
         sqlx::query(
             "INSERT INTO task_followups(task_id,request_key,request_hash,run_id) VALUES(?,?,?,?)",
         )
@@ -274,6 +327,19 @@ impl Store {
         call_id: &str,
         request: ChatFollowUp,
     ) -> Result<Value> {
+        self.follow_up_chat_bound(actor, call_id, request, None).await
+    }
+
+    pub(crate) async fn follow_up_chat_bound(
+        &self,
+        actor: &Run,
+        call_id: &str,
+        request: ChatFollowUp,
+        binding: Option<&Binding>,
+    ) -> Result<Value> {
+        if binding.is_some() && (request.cli.is_some() || request.acp_worker_id.is_some()) {
+            return Err(Fault::invalid("use a local worker for tracked dispatches"));
+        }
         if let Some(title) = request.title.as_deref() {
             nonempty(title, 256, "chat title")?;
         }
@@ -304,28 +370,6 @@ impl Store {
                 super::responsibilities::MAX_WAKEUP_HOPS
             )));
         }
-
-        let origin_user_text: Option<String> = if source.kind == "top" {
-            sqlx::query_scalar::<_, Option<String>>(
-                "SELECT json_extract(item, '$.text') FROM messages
-                 WHERE chat_id=? AND run_id=? AND json_extract(item, '$.type')='user'
-                 ORDER BY seq DESC LIMIT 1",
-            )
-            .bind(&source.id)
-            .bind(&actor.id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten()
-        } else {
-            None
-        };
-        let (effective_text, forwarded_verbatim) = resolve_followup_text(
-            origin_user_text.as_deref(),
-            request.text.as_deref(),
-            request.new_chat,
-            request.forward_user_message,
-        )?;
-        nonempty(&effective_text, 96 * 1024, "follow-up text")?;
 
         let explicit_chat_id = request
             .chat_id
@@ -429,6 +473,34 @@ impl Store {
             return Err(Fault::invalid("provide chat_id or project_id"));
         };
 
+        let origin: Option<(i64, String)> = if source.kind == "top" {
+            sqlx::query_as(
+                "SELECT m.seq,json_extract(m.item,'$.text') FROM messages m
+                 JOIN inputs i ON i.run_id=m.run_id AND i.message_seq=m.seq
+                 WHERE m.chat_id=? AND m.run_id=? AND json_extract(m.item,'$.type')='user'
+                   AND i.user_authored=1 AND i.rewound=0 AND i.deleted_item_hash IS NULL
+                 ORDER BY m.seq DESC LIMIT 1",
+            )
+            .bind(&source.id)
+            .bind(&actor.id)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        let forward = match (request.forward_user_message, &origin) {
+            (Some(explicit), _) => explicit,
+            (None, Some((seq, _))) => !already_forwarded(&mut tx, actor, &target.id, *seq).await?,
+            (None, None) => false,
+        };
+        let (effective_text, forwarded_verbatim) = resolve_followup_text(
+            origin.as_ref().map(|(_, text)| text.as_str()),
+            request.text.as_deref(),
+            request.new_chat,
+            forward,
+        )?;
+        nonempty(&effective_text, 96 * 1024, "follow-up text")?;
+
         let request_key = format!("chat-followup:{call_id}");
         let live_run_id: Option<String> = sqlx::query_scalar(
             "SELECT id FROM runs
@@ -483,6 +555,7 @@ impl Store {
 
         if let Some(active_id) = live_run_id {
             let live_run = require_run(&mut tx, &active_id).await?;
+            check_route(&mut tx, &live_run.id, binding.is_some()).await?;
             let task_id = if let Some(tid) = existing_task_id {
                 sqlx::query(
                     "UPDATE tasks SET state='open', supervisor_run_id=?, active_run_id=?, updated_at=? WHERE id=?",
@@ -535,11 +608,18 @@ impl Store {
                 Input {
                     text: effective_text,
                     files: Vec::new(),
+                    injected_prefix: None,
                 },
                 false,
             )
             .await?;
             let updated_run = require_run(&mut tx, &live_run.id).await?;
+            if let Some(binding) = binding {
+                let receiver = Recipient {
+                    run: &updated_run, task_id: &task_id, request_key: &request_key, forwarded_verbatim,
+                };
+                binding.bind(&mut tx, actor, call_id, receiver).await?;
+            }
             self.commit(tx).await?;
             return Ok(json!({
                 "ok": true,
@@ -555,10 +635,11 @@ impl Store {
         }
 
         let submission = Submission {
-            request_id: request_key,
+            request_id: request_key.clone(),
             input: Input {
                 text: effective_text.clone(),
                 files: Vec::new(),
+                injected_prefix: None,
             },
             model_id: request.model_id.clone(),
             effort: request.effort.clone(),
@@ -648,6 +729,12 @@ impl Store {
             (tid, run)
         };
 
+        if let Some(binding) = binding {
+            let receiver = Recipient {
+                run: &run, task_id: &task_id, request_key: &request_key, forwarded_verbatim,
+            };
+            binding.bind(&mut tx, actor, call_id, receiver).await?;
+        }
         self.commit(tx).await?;
         Ok(json!({
             "ok": true,
@@ -718,6 +805,88 @@ pub(super) async fn attach_run(db: &mut SqliteConnection, task: &Task, run: &Run
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::regressions::{assistant, claim, fresh, prompt};
+    use crate::types::{Call, Item};
+
+    async fn dispatch(store: &Store, top: &Run, args: Value) -> anyhow::Result<Value> {
+        let calls = vec![Call {
+            id: id(),
+            name: "follow_up_chat".into(),
+            arguments: args.to_string(),
+        }];
+        let item = Item::Assistant {
+            text: String::new(),
+            calls: calls.clone(),
+            provider_items: vec![],
+        };
+        store.record_reply(top, &item, &calls, Value::Null).await?;
+        let pending = store.next_call(top).await?.unwrap();
+        let output = store
+            .follow_up_chat(top, &pending.id, serde_json::from_value(args)?)
+            .await?;
+        store.finish_call(top, &pending, &output).await?;
+        Ok(output)
+    }
+
+    #[tokio::test]
+    async fn resumed_coordinator_forwards_once_per_user_input_and_destination() -> anyhow::Result<()>
+    {
+        let (_temp, store) = fresh().await?;
+        let a = store.create_chat(NewChat::default()).await?;
+        let b = store.create_chat(NewChat::default()).await?;
+        store
+            .submit("top", prompt("start", "prepare a draft"))
+            .await?;
+        let top = claim(&store).await?;
+        store.apply_inputs(&top).await?;
+        let first = dispatch(&store, &top, json!({"chat_id":a.id})).await?;
+        assert_eq!(first["forwarded_verbatim"], true);
+        assistant(&store, &top, None).await?;
+        assert!(store.finish_answer(&top).await?);
+        assert!(store.run(&top.id).await?.awaiting_reports);
+        let worker = claim(&store).await?;
+        store.apply_inputs(&worker).await?;
+        assistant(&store, &worker, None).await?;
+        assert!(store.finish_answer(&worker).await?);
+        store.deliver_pending_reports().await?;
+        let resumed = claim(&store).await?;
+        assert_eq!(resumed.id, top.id);
+        assert!(resumed.turn_start_step > 0);
+        store.apply_inputs(&resumed).await?;
+
+        let note = dispatch(
+            &store,
+            &resumed,
+            json!({"chat_id":a.id,"text":"check citations"}),
+        )
+        .await?;
+        assert_eq!(note["forwarded_verbatim"], false);
+        assert_eq!(note["task_id"], first["task_id"]);
+        let received = store.inputs(&a.id, None, 10).await?;
+        assert_eq!(received.len(), 2);
+        assert!(matches!(&received[1].item, Item::User { text, .. } if text == "check citations"));
+        let other = dispatch(&store, &resumed, json!({"chat_id":b.id})).await?;
+        assert_eq!(other["forwarded_verbatim"], true);
+        let repeat = dispatch(
+            &store,
+            &resumed,
+            json!({"chat_id":a.id,"forward_user_message":true}),
+        )
+        .await?;
+        assert_eq!(repeat["forwarded_verbatim"], true);
+
+        // Identical words at a new message sequence are still a new request.
+        store
+            .steer(&top.id, "again", prompt("again", "prepare a draft").input)
+            .await?;
+        store.apply_inputs(&resumed).await?;
+        let next = dispatch(&store, &resumed, json!({"chat_id":a.id})).await?;
+        assert_eq!(next["forwarded_verbatim"], true);
+        assert_eq!(next["steered"], true);
+        let note = dispatch(&store, &resumed, json!({"chat_id":a.id,"text":"verify"})).await?;
+        assert_eq!(note["forwarded_verbatim"], false);
+        Ok(())
+    }
 
     #[test]
     fn followup_text_forwards_user_verbatim_and_blocks_fresh_chat_rewrites() {
@@ -773,5 +942,7 @@ mod tests {
         .unwrap();
         assert!(!verbatim);
         assert_eq!(msg, "修一下登录问题");
+        assert!(resolve_followup_text(Some("do not send this"), None, false, false).is_err());
+        assert!(resolve_followup_text(None, None, false, true).is_err());
     }
 }

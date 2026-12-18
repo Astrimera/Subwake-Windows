@@ -1,3 +1,4 @@
+import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   LocalProject,
@@ -10,6 +11,7 @@ import type {
   V1Skill,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
+import type { ShowReferences } from "../ExtensionUsageDialog";
 import { ComputerUseSession } from "./ComputerUseSession";
 import { QqBridgePanel } from "./QqBridgePanel";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
@@ -34,8 +36,10 @@ import {
 import "../../styles/ecosystem.css";
 
 export interface PluginsPageProps {
+  active?: boolean;
   projects: LocalProject[];
   activeWorkspace: string;
+  onShowReferences?: ShowReferences;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1RefreshNonce?: number;
   focusPluginRequest?: { id: string; nonce: number } | null;
@@ -199,6 +203,8 @@ function renderMcpTransportDetails(
 }
 
 export function PluginsPage({
+  active = true,
+  onShowReferences,
   onNotify,
   v1RefreshNonce,
   focusPluginRequest,
@@ -229,24 +235,17 @@ export function PluginsPage({
 
   useEffect(() => {
     if (focusPluginRequest?.id) {
+      setSearchQuery("");
       setSelectedPluginId(focusPluginRequest.id);
     }
   }, [focusPluginRequest]);
 
   // 2-step delete confirmation
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const { pending: confirmDeleteId, confirm: confirmDelete, clear: clearDelete } = useDeleteConfirmation();
+  useEffect(() => { clearDelete(); }, [selectedPluginId, clearDelete]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const reqIdRef = useRef(0);
-  const deleteTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (deleteTimerRef.current !== null) {
-        window.clearTimeout(deleteTimerRef.current);
-      }
-    };
-  }, []);
 
   const loadCatalog = useCallback(async (manual = false) => {
     if (!hasDesktopBridge()) {
@@ -317,10 +316,12 @@ export function PluginsPage({
     return map;
   }, [catalog.mcp_servers]);
 
+  const plugins = catalog.plugins;
+
   const filteredPlugins = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return catalog.plugins;
-    return catalog.plugins.filter((p) => {
+    if (!q) return plugins;
+    return plugins.filter((p) => {
       const linkedSkillNames = (p.skills || [])
         .map((id) => skillById.get(id)?.name || id)
         .join(" ");
@@ -339,12 +340,12 @@ export function PluginsPage({
         .toLowerCase();
       return hay.includes(q);
     });
-  }, [catalog.plugins, searchQuery, skillById, mcpById]);
+  }, [plugins, searchQuery, skillById, mcpById]);
 
   const selectedPlugin = useMemo(() => {
     if (!selectedPluginId) return null;
-    return catalog.plugins.find((p) => p.id === selectedPluginId) ?? null;
-  }, [catalog.plugins, selectedPluginId]);
+    return plugins.find((p) => p.id === selectedPluginId) ?? null;
+  }, [plugins, selectedPluginId]);
 
   const reportStatusLabel = useCallback(
     (status: string): string => {
@@ -392,6 +393,7 @@ export function PluginsPage({
       setPendingPreview(null);
       await loadCatalog(true);
       if (created?.id) {
+        setSearchQuery("");
         setSelectedPluginId(created.id);
       }
       onNotify?.(
@@ -407,37 +409,25 @@ export function PluginsPage({
   }, [committing, loadCatalog, onNotify, pendingPreview, t]);
 
   const handleDeletePlugin = useCallback(
-    async (plugin: V1Plugin, e?: React.MouseEvent) => {
-      e?.stopPropagation();
+    async (plugin: V1Plugin) => {
       if (deletingId) return;
-      if (confirmDeleteId !== plugin.id) {
-        setConfirmDeleteId(plugin.id);
-        if (deleteTimerRef.current !== null) {
-          window.clearTimeout(deleteTimerRef.current);
-        }
-        deleteTimerRef.current = window.setTimeout(() => {
-          setConfirmDeleteId(null);
-          deleteTimerRef.current = null;
-        }, 4000);
-        return;
-      }
 
       setDeletingId(plugin.id);
       try {
         await v1Api.removeExtension("plugins", plugin.id);
-        setConfirmDeleteId(null);
         if (selectedPluginId === plugin.id) {
           setSelectedPluginId(null);
         }
         await loadCatalog(true);
         onNotify?.(t("plugins.pluginUninstalled"), "success");
       } catch (err) {
+        if (await onShowReferences?.("plugins", plugin.id, plugin.name)) return;
         onNotify?.(errorMessage(err), "error");
       } finally {
         setDeletingId(null);
       }
     },
-    [confirmDeleteId, deletingId, loadCatalog, onNotify, selectedPluginId, t]
+    [deletingId, loadCatalog, onNotify, onShowReferences, selectedPluginId, t]
   );
 
   const previewReport = useMemo(
@@ -732,6 +722,8 @@ export function PluginsPage({
                 <IconPuzzle size={24} />
               </div>
               <p className="cy-eco-empty-text">{t("plugins.noPlugins")}</p>
+              {searchQuery.trim() && <button className="cy-btn cy-btn-sm" type="button"
+                onClick={() => setSearchQuery("")}>{t("common.clear")}</button>}
               <button
                 type="button"
                 className="cy-btn cy-btn-mint cy-btn-sm"
@@ -769,6 +761,7 @@ export function PluginsPage({
                     )}
                     onClick={() => setSelectedPluginId(plugin.id)}
                     onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget || e.nativeEvent.isComposing) return;
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
                         setSelectedPluginId(plugin.id);
@@ -852,7 +845,7 @@ export function PluginsPage({
                               isConfirming ? "cy-btn-danger" : ""
                             )}
                             disabled={deletingId === plugin.id}
-                            onClick={(e) => void handleDeletePlugin(plugin, e)}
+                            onClick={e => { if (confirmDelete(e, plugin.id)) void handleDeletePlugin(plugin); }}
                           >
                             <IconTrash size={12} />
                             <span>
@@ -922,14 +915,14 @@ export function PluginsPage({
                   type="button"
                   className={cn(
                     "cy-btn cy-btn-sm",
-                    confirmDeleteId === selectedPlugin.id ? "cy-btn-danger" : ""
+                    confirmDeleteId === "detail:" + selectedPlugin.id ? "cy-btn-danger" : ""
                   )}
                   disabled={deletingId === selectedPlugin.id}
-                  onClick={() => void handleDeletePlugin(selectedPlugin)}
+                  onClick={e => { if (confirmDelete(e, "detail:" + selectedPlugin.id)) void handleDeletePlugin(selectedPlugin); }}
                 >
                   <IconTrash size={12} />
                   <span>
-                    {confirmDeleteId === selectedPlugin.id
+                    {confirmDeleteId === "detail:" + selectedPlugin.id
                       ? t("models.confirmDelete")
                       : t("plugins.uninstall")}
                   </span>
@@ -939,9 +932,9 @@ export function PluginsPage({
 
             <div className="cy-plugin-detail-body">
               {selectedPlugin.id === "computer-use-ultra" ? (
-                <ComputerUseSession />
+                <ComputerUseSession active={active} />
               ) : selectedPlugin.id === "qq-bridge" ? (
-                <QqBridgePanel onNotify={onNotify} />
+                <QqBridgePanel active={active} onNotify={onNotify} />
               ) : <>
               {selectedPlugin.description ? (
                 <p className="cy-plugin-detail-desc">{selectedPlugin.description}</p>

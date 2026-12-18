@@ -1,3 +1,4 @@
+import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   SubwakeAgentRoleEntry,
@@ -9,11 +10,15 @@ import type {
   V1CliStatusSnapshot,
 } from "../../types/protocol";
 import { useI18n } from "../../i18n";
+import type { ShowReferences } from "../ExtensionUsageDialog";
+import { modelLabel } from "../../lib/modelSelection";
 import { basename, cn, normalizePath } from "../../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
 import { CustomSelect } from "../CustomSelect";
 import { CliWorkersPanel, type StartCliChatOptions } from "./CliWorkersPanel";
+import { GlobalRules } from "./GlobalRules";
+import { useLocalRoleFiles } from "./useLocalRoleFiles";
 import {
   IconAlert,
   IconBook,
@@ -39,6 +44,8 @@ import {
 export interface AgentsHooksPageProps {
   projects: LocalProject[];
   activeWorkspace: string;
+  onShowReferences?: ShowReferences;
+  focusRoleRequest?: { id: string; nonce: number } | null;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1Models?: V1Model[];
   v1RefreshNonce?: number;
@@ -48,11 +55,12 @@ export interface AgentsHooksPageProps {
   onCancelRun?: (runId: string) => Promise<void> | void;
 }
 
-type AgentsTabId = "v1Roles" | "cliWorkers" | "localToml";
+type AgentsTabId = "v1Roles" | "cliWorkers" | "localToml" | "rules";
 
 interface PendingRoleImport {
   file: string;
   role: V1Role;
+  changed?: boolean;
   modelAliases: Record<string, string>;
   repreviewing: boolean;
 }
@@ -128,6 +136,8 @@ function roleScopeTone(scope: SubwakeAgentRoleEntry["scope"]): "active" | "mint"
 export function AgentsHooksPage({
   projects,
   activeWorkspace,
+  onShowReferences,
+  focusRoleRequest,
   onNotify,
   v1Models,
   v1RefreshNonce,
@@ -136,7 +146,7 @@ export function AgentsHooksPage({
   onOpenChat,
   onCancelRun,
 }: AgentsHooksPageProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
 
   const [activeTab, setActiveTab] = useState<AgentsTabId>("v1Roles");
   const [searchQuery, setSearchQuery] = useState("");
@@ -150,6 +160,12 @@ export function AgentsHooksPage({
   const [rolesLoading, setRolesLoading] = useState(true);
   const [rolesError, setRolesError] = useState<string | null>(null);
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!focusRoleRequest) return;
+    setSearchQuery("");
+    setActiveTab("v1Roles");
+    setSelectedRoleId(focusRoleRequest.id);
+  }, [focusRoleRequest]);
 
   const [fallbackModels, setFallbackModels] = useState<V1Model[]>([]);
   const availableModels = useMemo(
@@ -163,20 +179,11 @@ export function AgentsHooksPage({
   const [pendingImport, setPendingImport] = useState<PendingRoleImport | null>(null);
 
   // 2-step delete with 409 conflict display
-  const [confirmDeleteRoleId, setConfirmDeleteRoleId] = useState<string | null>(null);
+  const { pending: confirmDeleteRoleId, confirm: confirmDelete, clear: clearDelete } = useDeleteConfirmation();
   const [deletingRoleId, setDeletingRoleId] = useState<string | null>(null);
   const [deleteBlockedError, setDeleteBlockedError] = useState<string | null>(null);
 
   const v1RolesReqIdRef = useRef(0);
-  const v1DeleteTimerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (v1DeleteTimerRef.current !== null) {
-        window.clearTimeout(v1DeleteTimerRef.current);
-      }
-    };
-  }, []);
 
   const loadV1Roles = useCallback(async (preferId?: string | null) => {
     if (!hasDesktopBridge()) {
@@ -226,7 +233,7 @@ export function AgentsHooksPage({
   const modelNameById = useMemo(() => {
     const map = new Map<string, string>();
     for (const m of availableModels) {
-      map.set(m.id, m.spec?.name || m.spec?.model || m.id);
+      map.set(m.id, modelLabel(m));
     }
     return map;
   }, [availableModels]);
@@ -262,9 +269,9 @@ export function AgentsHooksPage({
   }, [filteredRoles, selectedRoleId]);
 
   useEffect(() => {
-    setConfirmDeleteRoleId(null);
+    clearDelete();
     setDeleteBlockedError(null);
-  }, [selectedV1Role?.id]);
+  }, [selectedV1Role?.id, activeTab, clearDelete]);
 
   const decisionLabel = useCallback(
     (d: V1Decision): string => {
@@ -281,10 +288,10 @@ export function AgentsHooksPage({
     [t]
   );
 
-  const handleStartRoleImport = useCallback(async () => {
+  const handleStartRoleImport = useCallback(async (source?: string) => {
     if (importingPreview || committingImport) return;
     try {
-      const picked = await desktopBridge.pickSingleFile({
+      const picked = source ? { canceled: false, path: source } : await desktopBridge.pickSingleFile({
         title: t("v1.rolesImportBtn"),
         filters: [{ name: "Role Files", extensions: ["toml", "md"] }],
       });
@@ -312,16 +319,15 @@ export function AgentsHooksPage({
 
   const handlePreviewModelAliasChange = useCallback(
     async (hint: string, nextModelId: string) => {
-      if (!pendingImport) return;
+      if (!pendingImport || pendingImport.repreviewing || committingImport) return;
       const nextAliases: Record<string, string> = { ...pendingImport.modelAliases };
       if (nextModelId) {
         nextAliases[hint] = nextModelId;
       } else {
         delete nextAliases[hint];
       }
-      setPendingImport((prev) =>
-        prev ? { ...prev, modelAliases: nextAliases, repreviewing: true } : null
-      );
+      const reviewing = { ...pendingImport, modelAliases: nextAliases, repreviewing: true };
+      setPendingImport(reviewing);
       try {
         const updated = await v1Api.importRole({
           file: pendingImport.file,
@@ -331,29 +337,37 @@ export function AgentsHooksPage({
           preview: true,
         });
         setPendingImport((prev) =>
-          prev && prev.file === pendingImport.file
+          prev === reviewing
             ? { ...prev, role: updated, modelAliases: nextAliases, repreviewing: false }
             : prev
         );
       } catch (err) {
         onNotify?.(formatError(err), "error");
-        setPendingImport((prev) => (prev ? { ...prev, repreviewing: false } : null));
+        setPendingImport((prev) => prev === reviewing ? pendingImport : prev);
       }
     },
-    [onNotify, pendingImport]
+    [committingImport, onNotify, pendingImport]
   );
 
   const handleConfirmRoleImport = useCallback(async () => {
-    if (!pendingImport || committingImport) return;
+    if (!pendingImport?.role.preview_digest || committingImport || pendingImport.repreviewing) return;
     setCommittingImport(true);
     try {
       const hasAliases = Object.keys(pendingImport.modelAliases).length > 0;
       const created = await v1Api.importRole({
         file: pendingImport.file,
+        expected_digest: pendingImport.role.preview_digest,
         ...(hasAliases ? { model_aliases: pendingImport.modelAliases } : {}),
         preview: false,
       });
+      if (created.preview_digest) {
+        const modelAliases = created.model_hint && created.model_id
+          ? { [created.model_hint]: created.model_id } : {};
+        setPendingImport({ ...pendingImport, role: created, modelAliases, changed: true });
+        return;
+      }
       setPendingImport(null);
+      setSearchQuery("");
       await loadV1Roles(created?.id ?? null);
       onNotify?.(`${t("agentsPage.savedRole")}: ${created.name}`, "success");
     } catch (err) {
@@ -367,25 +381,14 @@ export function AgentsHooksPage({
     async (role: V1Role) => {
       if (deletingRoleId) return;
       setDeleteBlockedError(null);
-      if (confirmDeleteRoleId !== role.id) {
-        setConfirmDeleteRoleId(role.id);
-        if (v1DeleteTimerRef.current !== null) {
-          window.clearTimeout(v1DeleteTimerRef.current);
-        }
-        v1DeleteTimerRef.current = window.setTimeout(() => {
-          setConfirmDeleteRoleId(null);
-          v1DeleteTimerRef.current = null;
-        }, 4000);
-        return;
-      }
 
       setDeletingRoleId(role.id);
       try {
         await v1Api.deleteRole(role.id);
-        setConfirmDeleteRoleId(null);
         await loadV1Roles(null);
         onNotify?.(`${t("agentsPage.deleteRole")}: ${role.name}`, "success");
       } catch (err) {
+        if (await onShowReferences?.("roles", role.id, role.name)) return;
         const msg = isConflictError(err) ? t("v1.rolesDeleteBlocked") : formatError(err);
         setDeleteBlockedError(msg);
         onNotify?.(msg, "error");
@@ -393,7 +396,7 @@ export function AgentsHooksPage({
         setDeletingRoleId(null);
       }
     },
-    [confirmDeleteRoleId, deletingRoleId, loadV1Roles, onNotify, t]
+    [deletingRoleId, loadV1Roles, onNotify, onShowReferences, t]
   );
 
   /* ---------------------------------------------------------------------- */
@@ -401,147 +404,45 @@ export function AgentsHooksPage({
   /* ---------------------------------------------------------------------- */
 
   const projectCwd = useMemo(
-    () => (activeWorkspace || projects[0]?.cwd || "").trim() || null,
+    () => (activeWorkspace || (projects.length === 1 ? projects[0].cwd : "") || "").trim() || null,
     [activeWorkspace, projects]
   );
 
-  const [localRoles, setLocalRoles] = useState<SubwakeAgentRoleEntry[]>([]);
-  const [localLoading, setLocalLoading] = useState(false);
-  const [localLoadedOnce, setLocalLoadedOnce] = useState(false);
-  const [localError, setLocalError] = useState<string | null>(null);
-  const [selectedLocalKey, setSelectedLocalKey] = useState<string | null>(null);
-  const [draftContent, setDraftContent] = useState("");
-  const [savingLocal, setSavingLocal] = useState(false);
+  const {
+    localLoading, localError, localRoles, loadLocalRoles, savingLocal, setSelectedLocalKey,
+    selectedLocalRole, confirmDeleteLocalPath, handleDeleteLocalRole, handleSaveLocalRole,
+    draftContent, setDraftContent, localIsDirty, drafts, conflict, discardLocalEdit, mutate, diskContent,
+  } = useLocalRoleFiles(activeTab === "localToml", projectCwd, onNotify);
   const [creatingLocal, setCreatingLocal] = useState(false);
+  const [createRoot, setCreateRoot] = useState<string | null>(null);
   const [newFileName, setNewFileName] = useState("");
   const [newScope, setNewScope] = useState<"user" | "project">("user");
   const [newContent, setNewContent] = useState(() => buildRoleTemplate("custom_specialist"));
   const [newContentTouched, setNewContentTouched] = useState(false);
-  const [confirmDeleteLocalPath, setConfirmDeleteLocalPath] = useState<string | null>(null);
+  const invalidRoot = newScope === "project" && (!createRoot || createRoot !== projectCwd);
+  const createFile = normalizeTomlFileName(newFileName);
+  const validFile = /^[a-zA-Z0-9_-]{1,64}\.toml$/.test(createFile);
+  const createTouched = !!newFileName || newContentTouched;
 
-  const loadLocalRoles = useCallback(
-    async (preferKey?: string | null) => {
-      if (!hasDesktopBridge()) return;
-      setLocalLoading(true);
-      setLocalError(null);
-      try {
-        const list = await desktopBridge.listAgentRoles(projectCwd);
-        const safe = Array.isArray(list) ? list : [];
-        setLocalRoles(safe);
-        setLocalLoadedOnce(true);
-        setSelectedLocalKey((prev) => {
-          const target = preferKey ?? prev;
-          if (
-            target &&
-            safe.some(
-              (r) => r.id === target || normalizePath(r.path) === normalizePath(target)
-            )
-          ) {
-            const match = safe.find(
-              (r) => r.id === target || normalizePath(r.path) === normalizePath(target)
-            );
-            return match ? match.id || match.path : null;
-          }
-          return safe[0] ? safe[0].id || safe[0].path : null;
-        });
-      } catch (err) {
-        setLocalError(formatError(err));
-      } finally {
-        setLocalLoading(false);
-      }
-    },
-    [projectCwd]
-  );
+  function resetCreation() {
+    setCreatingLocal(false);
+    setNewFileName("");
+    setNewScope("user");
+    setNewContent(buildRoleTemplate("custom_specialist"));
+    setNewContentTouched(false);
+    setCreateRoot(null);
+  }
 
-  useEffect(() => {
-    if (activeTab === "localToml" && !localLoadedOnce) {
-      void loadLocalRoles();
-    }
-  }, [activeTab, localLoadedOnce, loadLocalRoles]);
-
-  const selectedLocalRole = useMemo(() => {
-    if (!selectedLocalKey) return localRoles[0] ?? null;
-    return (
-      localRoles.find(
-        (r) =>
-          r.id === selectedLocalKey ||
-          normalizePath(r.path) === normalizePath(selectedLocalKey)
-      ) ??
-      localRoles[0] ??
-      null
-    );
-  }, [localRoles, selectedLocalKey]);
-
-  useEffect(() => {
-    setDraftContent(selectedLocalRole?.content ?? "");
-    setConfirmDeleteLocalPath(null);
-  }, [selectedLocalRole?.id, selectedLocalRole?.path, selectedLocalRole?.content]);
-
-  const localIsDirty = Boolean(
-    selectedLocalRole && !selectedLocalRole.readOnly && draftContent !== selectedLocalRole.content
-  );
-
-  const handleSaveLocalRole = useCallback(async () => {
-    if (!selectedLocalRole || selectedLocalRole.readOnly || savingLocal) return;
-    setSavingLocal(true);
-    try {
-      const saved = await desktopBridge.saveAgentRole({
-        scope: selectedLocalRole.scope === "project" ? "project" : "user",
-        fileName: basename(selectedLocalRole.path),
-        content: draftContent,
-        projectCwd: selectedLocalRole.scope === "project" ? projectCwd : null,
-      });
-      await loadLocalRoles(saved.id || saved.path);
-      onNotify?.(t("agentsPage.savedRole"), "success");
-    } catch (err) {
-      onNotify?.(formatError(err), "error");
-    } finally {
-      setSavingLocal(false);
-    }
-  }, [draftContent, loadLocalRoles, onNotify, projectCwd, savingLocal, selectedLocalRole, t]);
-
-  const handleDeleteLocalRole = useCallback(async () => {
-    if (!selectedLocalRole || selectedLocalRole.readOnly || selectedLocalRole.scope === "builtin") {
-      return;
-    }
-    if (confirmDeleteLocalPath !== selectedLocalRole.path) {
-      setConfirmDeleteLocalPath(selectedLocalRole.path);
-      return;
-    }
-    try {
-      await desktopBridge.deleteAgentRole(selectedLocalRole.path);
-      setConfirmDeleteLocalPath(null);
-      await loadLocalRoles(null);
-    } catch (err) {
-      onNotify?.(formatError(err), "error");
-    }
-  }, [confirmDeleteLocalPath, loadLocalRoles, onNotify, selectedLocalRole]);
-
-  const handleCreateLocalSubmit = useCallback(
-    async (e: React.FormEvent) => {
-      e.preventDefault();
-      if (savingLocal) return;
-      const fileName = normalizeTomlFileName(newFileName);
-      if (!fileName || fileName === ".toml") return;
-      setSavingLocal(true);
-      try {
-        const saved = await desktopBridge.saveAgentRole({
-          scope: newScope,
-          fileName,
-          content: newContent,
-          projectCwd: newScope === "project" ? projectCwd : null,
-        });
-        setCreatingLocal(false);
-        await loadLocalRoles(saved.id || saved.path);
-        onNotify?.(t("agentsPage.savedRole"), "success");
-      } catch (err) {
-        onNotify?.(formatError(err), "error");
-      } finally {
-        setSavingLocal(false);
-      }
-    },
-    [loadLocalRoles, newContent, newFileName, newScope, onNotify, projectCwd, savingLocal, t]
-  );
+  async function handleCreateLocalSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (invalidRoot || !validFile) return;
+    if (await mutate(() => desktopBridge.saveAgentRole({
+      scope: newScope,
+      fileName: createFile,
+      content: newContent,
+      projectCwd: newScope === "project" ? createRoot : null,
+    }))) resetCreation();
+  }
 
   const roleScopeLabel = useCallback(
     (scope: SubwakeAgentRoleEntry["scope"]): string => {
@@ -703,7 +604,7 @@ export function AgentsHooksPage({
           </div>
         </div>
 
-        <div className="cy-page-actions">
+        {activeTab !== "rules" && <div className="cy-page-actions">
           <button
             type="button"
             className="cy-btn cy-btn-mint"
@@ -722,23 +623,21 @@ export function AgentsHooksPage({
             <button
               type="button"
               className="cy-btn"
+              disabled={creatingLocal || savingLocal}
               onClick={() => {
+                if (!createTouched) setCreateRoot(projectCwd);
                 setCreatingLocal(true);
-                setNewFileName("");
-                setNewScope("user");
-                setNewContent(buildRoleTemplate("custom_specialist"));
-                setNewContentTouched(false);
               }}
             >
               <IconPlus size={14} />
-              <span>{t("agentsPage.newRole")}</span>
+              <span>{t(createTouched ? "agentsPage.resumeRole" : "agentsPage.newRole")}</span>
             </button>
           ) : null}
 
           <button
             type="button"
             className="cy-btn cy-btn-icon"
-            disabled={activeTab === "v1Roles" ? rolesLoading : localLoading}
+            disabled={activeTab === "v1Roles" ? rolesLoading : localLoading || savingLocal}
             title={t("agentsPage.refresh")}
             aria-label={t("agentsPage.refresh")}
             onClick={() => {
@@ -753,7 +652,7 @@ export function AgentsHooksPage({
               )}
             />
           </button>
-        </div>
+        </div>}
       </header>
 
       {/* Top Tabs */}
@@ -778,7 +677,7 @@ export function AgentsHooksPage({
           onClick={() => setActiveTab("cliWorkers")}
         >
           <IconTerminal size={14} />
-          <span>外部 CLI</span>
+          <span>{t("settings.navCli")}</span>
           {cliConnectedCount !== null ? (
             <span className="cy-page-tab-count">{cliConnectedCount}</span>
           ) : null}
@@ -793,14 +692,22 @@ export function AgentsHooksPage({
         >
           <IconFileCode size={14} />
           <span>TOML</span>
-          {localLoadedOnce ? (
+          {localRoles.length > 0 ? (
             <span className="cy-page-tab-count">{localRoles.length}</span>
           ) : null}
         </button>
+        <button type="button" role="tab" aria-selected={activeTab === "rules"}
+          className={cn("cy-page-tab", activeTab === "rules" && "is-active")}
+          onClick={() => setActiveTab("rules")}>
+          <IconShield size={14} />
+          <span>{locale === "zh-CN" ? "命令与钩子" : "Commands & hooks"}</span>
+        </button>
       </div>
 
+      <GlobalRules active={activeTab === "rules"}/>
+
       {/* Role Import Preview Card (Step 1 -> Model Alias Mapping -> Step 2 Commit) */}
-      {pendingImport ? (
+      {pendingImport && activeTab === "v1Roles" ? (
         <div className="cy-v1-inline-drawer">
           <section
             className="cy-card cy-v1-preview-card"
@@ -838,7 +745,7 @@ export function AgentsHooksPage({
                 <button
                   type="button"
                   className="cy-btn cy-btn-mint cy-btn-sm"
-                  disabled={committingImport || pendingImport.repreviewing}
+                  disabled={committingImport || pendingImport.repreviewing || !pendingImport.role.preview_digest}
                   onClick={() => void handleConfirmRoleImport()}
                 >
                   {committingImport ? (
@@ -846,12 +753,15 @@ export function AgentsHooksPage({
                   ) : (
                     <IconCheck size={12} />
                   )}
-                  <span>{t("v1.extPreviewConfirm")}</span>
+                  <span>{t(pendingImport.role.replaces_existing ? "agentsPage.updateRole" : "v1.extPreviewConfirm")}</span>
                 </button>
               </div>
             </div>
 
             {/* Interactive Model Alias Mapping Dropdown when model_hint is present */}
+            {pendingImport.changed && <div className="cy-alert" role="alert">{t("agentsPage.importChanged")}</div>}
+            {!pendingImport.role.preview_digest && <div className="cy-alert" role="alert">{t("agentsPage.importRefresh")}</div>}
+            {pendingImport.role.replaces_existing && <span className="cy-tag" data-tone="warn">{t("agentsPage.replaceExisting")}</span>}
             {pendingImport.role.model_hint ? (
               <div className="cy-v1-alias-picker-box">
                 <div className="cy-v1-alias-picker-head">
@@ -886,12 +796,12 @@ export function AgentsHooksPage({
                     pendingImport.role.model_id ??
                     ""
                   }
-                  disabled={pendingImport.repreviewing}
+                  disabled={pendingImport.repreviewing || committingImport}
                   options={[
                     { value: "", label: t("v1.rolesSelectModel") },
                     ...availableModels.map((m) => ({
                       value: m.id,
-                      label: `${m.spec.name} (${m.spec.model})`,
+                      label: modelLabel(m, true),
                     })),
                   ]}
                   onChange={(val) =>
@@ -1002,6 +912,11 @@ export function AgentsHooksPage({
                   <div className="cy-skeleton cy-skeleton-row" />
                   <div className="cy-skeleton cy-skeleton-row" />
                   <div className="cy-skeleton cy-skeleton-row" />
+                </div>
+              ) : filteredRoles.length === 0 && searchQuery.trim() ? (
+                <div className="cy-empty-card">
+                  <p className="cy-empty-desc">{t("agentsPage.noMatchingRoles")}</p>
+                  <button type="button" className="cy-btn cy-btn-sm" onClick={() => setSearchQuery("")}>{t("common.clear")}</button>
                 </div>
               ) : filteredRoles.length === 0 ? (
                 <div className="cy-empty-card">
@@ -1123,7 +1038,7 @@ export function AgentsHooksPage({
                           confirmDeleteRoleId === selectedV1Role.id ? "cy-btn-danger" : ""
                         )}
                         disabled={deletingRoleId === selectedV1Role.id}
-                        onClick={() => void handleDeleteV1Role(selectedV1Role)}
+                        onClick={e => { if (confirmDelete(e, selectedV1Role.id)) void handleDeleteV1Role(selectedV1Role); }}
                       >
                         <IconTrash size={13} />
                         <span>
@@ -1186,7 +1101,7 @@ export function AgentsHooksPage({
             </div>
           </div>
         </>
-      ) : activeTab === "cliWorkers" ? (
+      ) : activeTab === "rules" ? null : activeTab === "cliWorkers" ? (
         /* ================================================================ */
         /* TAB 2: External Coding CLI / ACP Workers Hub                     */
         /* ================================================================ */
@@ -1199,8 +1114,8 @@ export function AgentsHooksPage({
                 className="cy-input cy-input-with-icon"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="筛选 CLI（如 agy、claude、codex、gemini）"
-                aria-label="筛选外部 CLI"
+                placeholder={t("cli.searchHint")}
+                aria-label={t("cli.search")}
               />
               {searchQuery ? (
                 <button
@@ -1236,7 +1151,7 @@ export function AgentsHooksPage({
         /* ================================================================ */
         <div className="cy-page-split">
           <div className="cy-page-list-col" role="list" aria-label="TOML">
-            {localError ? (
+            {localError && (!conflict || creatingLocal) ? (
               <div className="cy-alert" role="alert">
                 <span className="cy-alert-inline">
                   <IconAlert size={14} />
@@ -1259,11 +1174,8 @@ export function AgentsHooksPage({
               </div>
             ) : (
               localRoles.map((role) => {
-                const key = role.id || role.path;
-                const isSelected =
-                  selectedLocalRole &&
-                  (selectedLocalRole.id === role.id ||
-                    normalizePath(selectedLocalRole.path) === normalizePath(role.path));
+                const key = normalizePath(role.path);
+                const isSelected = selectedLocalRole && normalizePath(selectedLocalRole.path) === key;
                 return (
                   <div
                     key={key}
@@ -1289,6 +1201,7 @@ export function AgentsHooksPage({
                       <p className="cy-card-item-desc">{role.description}</p>
                     ) : null}
                     <div className="cy-card-item-meta">
+                      {!!drafts[key] && <span className="cy-tag" data-tone="warn">{t("agentsPage.fileDraft")}</span>}
                       <span className="cy-tag" data-tone={roleScopeTone(role.scope)}>
                         {roleScopeLabel(role.scope)}
                       </span>
@@ -1310,6 +1223,7 @@ export function AgentsHooksPage({
                   <button
                     type="button"
                     className="cy-icon-btn"
+                    disabled={savingLocal}
                     onClick={() => setCreatingLocal(false)}
                     aria-label={t("app.close")}
                   >
@@ -1327,6 +1241,7 @@ export function AgentsHooksPage({
                       type="text"
                       className="cy-input cy-mono"
                       value={newFileName}
+                      disabled={savingLocal}
                       onChange={(e) => {
                         const v = e.target.value;
                         setNewFileName(v);
@@ -1338,6 +1253,7 @@ export function AgentsHooksPage({
                       placeholder={t("agentsPage.roleFileNamePlaceholder")}
                       required
                     />
+                    {newFileName && !validFile && <span className="cy-field-hint" role="alert">{t("agentsPage.fileNameHint")}</span>}
                   </div>
                   <div className="cy-field">
                     <span className="cy-field-label">{t("agentsPage.roleScopeLabel")}</span>
@@ -1345,6 +1261,7 @@ export function AgentsHooksPage({
                       <button
                         type="button"
                         className={cn("cy-scope-seg-btn", newScope === "user" && "is-active")}
+                        disabled={savingLocal}
                         onClick={() => setNewScope("user")}
                       >
                         {t("agentsPage.scopeUser")}
@@ -1355,12 +1272,14 @@ export function AgentsHooksPage({
                           "cy-scope-seg-btn",
                           newScope === "project" && "is-active"
                         )}
-                        disabled={!projectCwd}
-                        onClick={() => setNewScope("project")}
+                        disabled={!projectCwd || savingLocal}
+                        onClick={() => { setCreateRoot(projectCwd); setNewScope("project"); }}
                       >
                         {t("agentsPage.scopeProject")}
                       </button>
                     </div>
+                    {newScope === "project" && <span className="cy-truncate cy-mono" title={createRoot ?? ""}>{createRoot}</span>}
+                    {invalidRoot && <span role="alert">{t("agentsPage.fileProjectChanged")}</span>}
                   </div>
                 </div>
 
@@ -1371,6 +1290,7 @@ export function AgentsHooksPage({
                   <textarea
                     id="cy-local-role-content"
                     className="cy-code-editor is-standalone"
+                    disabled={savingLocal}
                     value={newContent}
                     onChange={(e) => {
                       setNewContent(e.target.value);
@@ -1383,14 +1303,15 @@ export function AgentsHooksPage({
                   <button
                     type="button"
                     className="cy-btn cy-btn-sm"
-                    onClick={() => setCreatingLocal(false)}
+                    disabled={savingLocal}
+                    onClick={resetCreation}
                   >
-                    {t("app.cancel")}
+                    {t(createTouched ? "agentsPage.discardFile" : "app.cancel")}
                   </button>
                   <button
                     type="submit"
                     className="cy-btn cy-btn-mint cy-btn-sm"
-                    disabled={savingLocal || !normalizeTomlFileName(newFileName)}
+                    disabled={savingLocal || localLoading || !validFile || invalidRoot}
                   >
                     <IconSave size={13} />
                     <span>
@@ -1424,6 +1345,13 @@ export function AgentsHooksPage({
                     ) : null}
                   </div>
                   <div className="cy-v1-preview-actions">
+                    <button type="button" className="cy-btn cy-btn-sm"
+                      disabled={importingPreview || committingImport || localIsDirty || savingLocal || localLoading}
+                      title={localIsDirty ? t("agentsPage.saveBeforePreview") : t("agentsPage.previewImport")}
+                      onClick={() => void handleStartRoleImport(selectedLocalRole.path)}>
+                      <IconDownload size={12} />
+                      <span>{t("agentsPage.previewImport")}</span>
+                    </button>
                     <button
                       type="button"
                       className="cy-btn cy-btn-sm"
@@ -1443,7 +1371,8 @@ export function AgentsHooksPage({
                             ? "cy-btn-danger"
                             : ""
                         )}
-                        onClick={() => void handleDeleteLocalRole()}
+                        disabled={localIsDirty || savingLocal || localLoading}
+                        onClick={e => void handleDeleteLocalRole(e)}
                       >
                         <IconTrash size={12} />
                         <span>
@@ -1456,17 +1385,28 @@ export function AgentsHooksPage({
                   </div>
                 </div>
 
+                {conflict && <>
+                  <div className="cy-alert" role="alert">{t("agentsPage.fileChanged")}</div>
+                  {diskContent !== undefined && <details key={selectedLocalRole.path}>
+                    <summary className="cy-role-disk-toggle">{t("agentsPage.showSaved")}</summary>
+                    <pre className="cy-role-disk cy-mono" tabIndex={0}>{diskContent}</pre>
+                  </details>}
+                </>}
                 <div className="cy-code-editor-shell">
                   <div className="cy-code-editor-bar">
                     <span className="cy-code-editor-file">
                       {localIsDirty ? <span className="cy-dirty-dot" /> : null}
-                      <span className="cy-truncate">{selectedLocalRole.path}</span>
+                      <span className="cy-truncate" title={selectedLocalRole.path}>{selectedLocalRole.path}</span>
                     </span>
+                    {localIsDirty && <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm"
+                      disabled={savingLocal || localLoading} onClick={discardLocalEdit}>
+                      {t("agentsPage.discardFile")}
+                    </button>}
                     {!selectedLocalRole.readOnly ? (
                       <button
                         type="button"
                         className="cy-btn cy-btn-mint cy-btn-sm"
-                        disabled={!localIsDirty || savingLocal}
+                        disabled={!localIsDirty || savingLocal || localLoading || conflict}
                         onClick={() => void handleSaveLocalRole()}
                       >
                         <IconSave size={12} />
@@ -1481,7 +1421,14 @@ export function AgentsHooksPage({
                   <textarea
                     className="cy-code-editor"
                     value={draftContent}
-                    readOnly={selectedLocalRole.readOnly}
+                    readOnly={selectedLocalRole.readOnly || savingLocal}
+                    aria-label={t("agentsPage.roleContentLabel")}
+                    onKeyDown={event => {
+                      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
+                        event.preventDefault();
+                        void handleSaveLocalRole();
+                      }
+                    }}
                     onChange={(e) => setDraftContent(e.target.value)}
                   />
                 </div>

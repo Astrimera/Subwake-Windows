@@ -202,6 +202,31 @@ async fn coordinator_dispatches_both_tiers_and_wakes_on_each_reply() -> Result<(
 }
 
 #[tokio::test]
+async fn monitor_keeps_active_assignments_outside_the_recent_page() -> Result<()> {
+    let (_temp, store) = fresh().await?;
+    for name in ["first", "second", "third"] {
+        let mut spec = task_spec(name, "");
+        spec.target_chat_id = None;
+        store.delegate("top", None, spec).await?;
+    }
+    let page = store.tasks(None, None, None, 1).await?;
+    assert_eq!(page.rows.len(), 1);
+    let visible = store.monitor_tasks(1).await?;
+    assert_eq!(visible.next_cursor, page.next_cursor);
+    assert_eq!(visible.rows.len(), 3);
+    let recent = store.runs(None, None, 1).await?;
+    assert_eq!(recent.len(), 1);
+    let live = store.snapshot_runs(1).await?;
+    assert_eq!(live.len(), 3);
+    assert_eq!(recent[0].id, live[0].id);
+    store.request_cancel(&live[2].id).await?;
+    let next = store.snapshot_runs(1).await?;
+    assert_eq!(next.len(), 2);
+    assert!(next.iter().all(|r| r.id != live[2].id));
+    Ok(())
+}
+
+#[tokio::test]
 async fn unanchored_report_wakes_idle_coordinator_and_survives_cancellation() -> Result<()> {
     let (_temp, store) = fresh().await?;
     let mut spec = task_spec("direct worker", "");
@@ -326,6 +351,20 @@ async fn auto_midrun_progress_wakes_supervisor_with_cooldown_and_buffers_skipped
         .await?;
     assert_eq!(store.run(&top.id).await?.state, "waiting_workers");
 
+    // A full page of short updates must not starve the next real milestone.
+    for _ in 0..16 {
+        crate::store::insert_message(
+            &mut *store.pool.acquire().await?,
+            &worker.chat_id,
+            Some(&worker.id),
+            &Item::Assistant {
+                text: "仍在处理".into(),
+                calls: vec![],
+                provider_items: vec![],
+            },
+            now(),
+        ).await?;
+    }
     // Step 1: real milestone commentary wakes top Coordinator automatically
     let worker = store.run(&worker.id).await?;
     let call1 = make_call("c1");
@@ -425,8 +464,8 @@ async fn quick_chat_listing_excludes_spawned_agent_subchats_but_preserves_them_i
         .fork_with_settings(
             &parent.id,
             ForkRequest {
-                at_message_seq: None,
                 title: Some("Codex sub-agent".into()),
+                ..Default::default()
             },
             Some((
                 parent.settings.clone(),

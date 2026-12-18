@@ -204,6 +204,27 @@ impl Broker {
         store.save_oauth(&session.server, &token).await
     }
 
+    pub async fn pending_until(&self, server: &str) -> Option<i64> {
+        let now = now();
+        self.pending.lock().await.values()
+            .find(|session| session.server == server && session.expires_at > now)
+            .map(|session| session.expires_at)
+    }
+
+    // Cancel only the browser flow the user saw. Refreshing an existing
+    // authorization must not discard the current credential on cancellation.
+    pub async fn cancel_pending(&self, store: &Store, server: &str, until: i64) -> Result<()> {
+        let lock = store.oauth_lock(server).await;
+        let _serial = lock.lock().await;
+        let mut pending = self.pending.lock().await;
+        let count = pending.len();
+        pending.retain(|_, session| session.server != server || session.expires_at != until);
+        if pending.len() == count {
+            return Err(Fault::conflict("MCP login is no longer pending"));
+        }
+        Ok(())
+    }
+
     pub async fn disconnect(&self, store: &Store, server: &str) -> Result<serde_json::Value> {
         let lock = store.oauth_lock(server).await;
         let _serial = lock.lock().await;

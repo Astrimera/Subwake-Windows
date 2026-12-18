@@ -42,10 +42,14 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/capabilities$/, methods: new Set(["GET"]) },
   { pattern: /^\/state$/, methods: new Set(["GET"]) },
   { pattern: /^\/permissions$/, methods: new Set(["GET", "PATCH"]) },
+  { pattern: /^\/permissions\/reviews$/, methods: new Set(["GET"]) },
   { pattern: /^\/coordinator-profile$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/intensity-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/orchestration-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/agent-architecture$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/prompt-injection$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/prompt-injection\/import-codex-agents$/, methods: new Set(["POST"]) },
+  { pattern: /^\/developer-mode$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/codex\/inspect$/, methods: new Set(["GET"]) },
   { pattern: /^\/execpolicy$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/projects\/[^/]+\/hooks$/, methods: new Set(["GET", "PUT", "DELETE"]) },
@@ -55,13 +59,17 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/events$/, methods: new Set(["GET"]) },
   { pattern: /^\/admin\/shutdown$/, methods: new Set(["POST"]) },
 
+  { pattern: /^\/projects\/[^/]+\/root$/, methods: new Set(["PUT"]) },
   { pattern: /^\/projects$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/projects\/[^/]+$/, methods: new Set(["DELETE"]) },
   { pattern: /^\/projects\/[^/]+\/context$/, methods: new Set(["GET"]) },
+  { pattern: /^\/projects\/[^/]+\/file-matches$/, methods: new Set(["GET"]) },
 
   { pattern: /^\/chats$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/chats\/[^/]+$/, methods: new Set(["GET", "PATCH"]) },
   { pattern: /^\/chats\/[^/]+\/messages$/, methods: new Set(["GET"]) },
+  { pattern: /^\/chats\/[^/]+\/messages\/delete$/, methods: new Set(["POST"]) },
+  { pattern: /^\/chats\/[^/]+\/messages\/undo$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/chats\/[^/]+\/inputs$/, methods: new Set(["GET"]) },
   { pattern: /^\/chats\/[^/]+\/runs$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/chats\/[^/]+\/summary$/, methods: new Set(["GET", "POST"]) },
@@ -78,6 +86,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/runs\/[^/]+\/model$/, methods: new Set(["PATCH"]) },
   { pattern: /^\/runs\/[^/]+\/cancel$/, methods: new Set(["POST"]) },
   { pattern: /^\/runs\/[^/]+\/recovery$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/runs\/[^/]+\/retry$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/runs\/[^/]+\/diff$/, methods: new Set(["GET"]) },
 
   { pattern: /^\/tasks$/, methods: new Set(["GET"]) },
@@ -86,6 +95,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/tasks\/[^/]+\/follow-up$/, methods: new Set(["POST"]) },
   { pattern: /^\/tasks\/[^/]+\/review$/, methods: new Set(["POST"]) },
   { pattern: /^\/tasks\/[^/]+\/findings$/, methods: new Set(["GET"]) },
+  { pattern: /^\/tasks\/[^/]+\/reports$/, methods: new Set(["GET"]) },
   { pattern: /^\/tasks\/[^/]+\/worktree$/, methods: new Set(["GET"]) },
   { pattern: /^\/tasks\/[^/]+\/worktree\/cleanup$/, methods: new Set(["POST"]) },
 
@@ -116,6 +126,11 @@ const V1_ROUTE_RULES = [
   },
 
   { pattern: /^\/model-preferences$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/commitments$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/commitments\/[^/]+$/, methods: new Set(["GET"]) },
+  { pattern: /^\/commitments\/[^/]+\/actions$/, methods: new Set(["POST"]) },
+  { pattern: /^\/commitment-deliveries$/, methods: new Set(["GET"]) },
+  { pattern: /^\/commitment-deliveries\/[^/]+\/[1-9]\d*\/(?:ack|claim-popup)$/, methods: new Set(["POST"]) },
   { pattern: /^\/responsibilities$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/responsibilities\/keep-alive$/, methods: new Set(["GET"]) },
   { pattern: /^\/responsibilities\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
@@ -128,6 +143,10 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/im-channels\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
   { pattern: /^\/im-channels\/[^/]+\/test$/, methods: new Set(["POST"]) },
   { pattern: /^\/acp-workers$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/acp-workers\/desktop-status$/, methods: new Set(["GET"]) },
+  { pattern: /^\/acp-workers\/desktop-sessions\/(chatgpt|claude|antigravity)-desktop$/, methods: new Set(["GET"]) },
+  { pattern: /^\/acp-workers\/[^/]+\/desktop-messages$/, methods: new Set(["GET"]) },
+  { pattern: /^\/acp-workers\/[^/]+\/usage$/, methods: new Set(["GET"]) },
   { pattern: /^\/acp-workers\/sync-detected$/, methods: new Set(["POST"]) },
   { pattern: /^\/acp-workers\/probe-all$/, methods: new Set(["POST"]) },
   { pattern: /^\/acp-workers\/sessions\/[^/]+$/, methods: new Set(["DELETE"]) },
@@ -145,6 +164,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/summary-settings$/, methods: new Set(["GET", "PUT"]) },
 
   { pattern: /^\/extensions$/, methods: new Set(["GET"]) },
+  { pattern: /^\/extensions\/(?:skills|mcp_servers|plugins|roles)\/[^/]+\/usage$/, methods: new Set(["GET"]) },
   { pattern: /^\/extensions\/computer-use-ultra\/session$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/extensions\/computer-use-ultra\/windows$/, methods: new Set(["GET"]) },
   { pattern: /^\/extensions\/computer-use-ultra\/preview$/, methods: new Set(["POST"]) },
@@ -923,7 +943,13 @@ function sendV1HttpJson(endpoint, method, fullPath, body, options = {}) {
           const text = Buffer.concat(chunks).toString("utf8");
           const statusCode = response.statusCode || 500;
           if (statusCode >= 400) {
-            finish(reject, extractV1Error(statusCode, text));
+            const error = extractV1Error(statusCode, text);
+            // Electron's invoke bridge only preserves the message on rejected calls.
+            // Let the reminder editor detect a stale version and reload its card.
+            if (statusCode === 409 && /^\/api\/v1\/commitments(?:[/?]|$)/.test(fullPath)) {
+              error.message = "HTTP 409: " + error.message;
+            }
+            finish(reject, error);
             return;
           }
           if (text.length === 0) {

@@ -11,6 +11,8 @@ use std::time::Duration;
 pub struct PromptSummaryView {
     summary: Option<Summary>,
     target_seq: i64,
+    total_prompts: i64,
+    covered_prompts: i64,
     partial: bool,
 }
 
@@ -48,17 +50,21 @@ impl Service {
 
     pub async fn prompt_summary(&self, chat: &str) -> Result<PromptSummaryView> {
         self.store.chat(chat).await?;
-        let target_seq = self.store.prompt_watermark(chat).await?;
         let summary = self.store.summary(chat, "prompt").await?;
-        let partial = summary.as_ref().map_or(0, |summary| summary.through_seq) < target_seq;
+        let through = summary.as_ref().map_or(0, |summary| summary.through_seq);
+        let (target_seq, total_prompts, covered_prompts) =
+            self.store.prompt_progress(chat, through).await?;
         Ok(PromptSummaryView {
             summary,
             target_seq,
-            partial,
+            total_prompts,
+            covered_prompts,
+            partial: covered_prompts < total_prompts,
         })
     }
 
     pub async fn refresh_prompt_summary(&self, chat: &str) -> Result<PromptSummaryView> {
+        let history_revision = self.store.chat(chat).await?.history_revision;
         let initial = self.prompt_summary(chat).await?;
         if initial.target_seq == 0 {
             return Ok(initial);
@@ -95,24 +101,33 @@ impl Service {
             && draft.through_offset == 0
             && let Some(previous) = initial.summary
         {
+            if self.store.chat(chat).await?.history_revision != history_revision {
+                return self.prompt_summary(chat).await;
+            }
             let mut visible = previous;
             visible.error = draft.error;
             return Ok(PromptSummaryView {
                 summary: Some(visible),
                 target_seq: initial.target_seq,
+                total_prompts: initial.total_prompts,
+                covered_prompts: initial.covered_prompts,
                 partial: true,
             });
         }
         draft.updated_at = now().max(revision.unwrap_or(0) + 1);
-        let summary = self.store.write_summary(draft, revision).await?;
-        let partial = partial
-            || summary.as_ref().is_none_or(|saved| {
-                saved.through_seq < initial.target_seq || saved.model_id != model.model.id
-            });
+        let summary = self.store.write_summary(draft, revision, history_revision).await?;
+        if summary.is_none() {
+            return self.prompt_summary(chat).await;
+        }
+        let through = summary.as_ref().map_or(0, |saved| saved.through_seq);
+        let (target_seq, total_prompts, covered_prompts) =
+            self.store.prompt_progress(chat, through).await?;
         Ok(PromptSummaryView {
             summary,
-            target_seq: initial.target_seq,
-            partial,
+            target_seq,
+            total_prompts,
+            covered_prompts,
+            partial: partial || covered_prompts < total_prompts,
         })
     }
 }

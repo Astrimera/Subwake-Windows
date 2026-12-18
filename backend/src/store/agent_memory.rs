@@ -173,8 +173,16 @@ impl Store {
                     }
                     _ => return Err(Fault::invalid("invalid memory scope for this conversation")),
                 };
+                if tier == Tier::Coordinator && matches!(kind, MemoryKind::Preference)
+                    && scope_chat_id.is_none() && responsibility_id.is_none() {
+                    // Legacy tool calls share the direct-user source check. A legacy
+                    // update cannot silently remove a manually selected expiration.
+                    let record = self.save_user_preference(run, &key, &text, project_id.as_deref(), None, true).await?;
+                    return Ok(json!({"ok":true,"memory":record}));
+                }
                 let mut draft = MemoryDraft {
                     kind,
+                    agent_key: None,
                     text,
                     project_id,
                     scope_chat_id,
@@ -194,18 +202,21 @@ impl Store {
                 let mut tx = self.write().await?;
                 assert_active(&mut tx, run).await?;
                 validate(&mut tx, &mut draft).await?;
+                let source_seq = super::work_memory::scoped_agent_source(&mut tx, run, &draft, &key).await?;
                 let memory_id = id();
                 let time = now();
                 let record: WorkMemory = sqlx::query_as(
                     "INSERT INTO work_memories(id,request_key,create_hash,kind,text,project_id,
                      responsibility_id,scope_chat_id,agent_key,source,source_chat_id,source_run_id,
-                     created_at,updated_at)
-                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                     created_at,updated_at,authority,source_message_seq)
+                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'agent',?)
                      ON CONFLICT(COALESCE(scope_chat_id,''),COALESCE(project_id,''),COALESCE(responsibility_id,''),agent_key)
                      WHERE agent_key IS NOT NULL DO UPDATE SET kind=excluded.kind,
                      text=excluded.text,responsibility_id=excluded.responsibility_id,
                      source=excluded.source,source_chat_id=excluded.source_chat_id,
-                     source_run_id=excluded.source_run_id,updated_at=excluded.updated_at
+                     source_run_id=excluded.source_run_id,updated_at=excluded.updated_at,
+                     authority='agent',revision=work_memories.revision+1,source_message_seq=excluded.source_message_seq
+                     WHERE work_memories.authority NOT IN ('direct','manual','dream')
                      RETURNING *",
                 )
                 .bind(&memory_id)
@@ -222,8 +233,9 @@ impl Store {
                 .bind(&draft.source_run_id)
                 .bind(time)
                 .bind(time)
-                .fetch_one(&mut *tx)
-                .await?;
+                .bind(source_seq)
+                .fetch_optional(&mut *tx)
+                .await?.ok_or_else(||Fault::conflict("this memory is protected from automatic replacement"))?;
                 super::work_memory::sync_fts_upsert(&mut tx, &record.id, &record.kind, &record.text, &record.source).await?;
                 emit(&mut tx, "work.memory_changed", json!({"id":record.id})).await?;
                 self.commit(tx).await?;
@@ -232,6 +244,17 @@ impl Store {
             Action::Forget { id } => {
                 let mut tx = self.write().await?;
                 assert_active(&mut tx, run).await?;
+                let previous: WorkMemory = sqlx::query_as("SELECT * FROM work_memories WHERE id=?")
+                    .bind(&id).fetch_optional(&mut *tx).await?
+                    .ok_or_else(|| Fault::missing("memory in this conversation's scope"))?;
+                if previous.kind == "preference" {
+                    if tier == Tier::Coordinator {
+                        super::work_memory::validate_forget_source(&mut tx,run,&previous).await?;
+                    } else if previous.authority != "agent" {
+                        return Err(Fault::invalid("only the user's coordinator can forget this preference"));
+                    }
+                    super::work_memory::remember_suppression(&mut tx,&previous).await?;
+                }
                 let changed = sqlx::query(
                     "DELETE FROM work_memories WHERE id=?
                      AND (? OR scope_chat_id=? OR (scope_chat_id IS NULL

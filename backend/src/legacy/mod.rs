@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 pub struct ImportRequest {
     pub file: PathBuf,
     pub kind: Kind,
+    pub expected_digest: Option<String>,
     #[serde(default)]
     pub preview: bool,
     // Older clients can send this flag. Credentials always require fresh entry.
@@ -66,9 +67,10 @@ impl Store {
             preview,
             ..
         } = request;
-        let (file, entries) = tokio::task::spawn_blocking(move || load(&file, kind))
+        let (file, entries, preview_digest) = tokio::task::spawn_blocking(move || load(&file, kind))
             .await
             .map_err(Fault::internal)??;
+        crate::imports::check_preview(request.expected_digest.as_deref(), &preview_digest)?;
         let mut tx = self.write().await?;
         let mut results = vec![];
         for (index, item) in entries.into_iter().enumerate() {
@@ -102,11 +104,11 @@ impl Store {
             .await?;
             self.commit(tx).await?;
         }
-        Ok(json!({"preview":preview,"entries":results}))
+        Ok(json!({"preview":preview,"preview_digest":preview_digest,"entries":results}))
     }
 }
 
-fn load(file: &Path, kind: Kind) -> Result<(PathBuf, Vec<Value>)> {
+fn load(file: &Path, kind: Kind) -> Result<(PathBuf, Vec<Value>, String)> {
     let file =
         dunce::canonicalize(file).map_err(|_| Fault::missing("old Subwake configuration file"))?;
     let root = file
@@ -129,7 +131,8 @@ fn load(file: &Path, kind: Kind) -> Result<(PathBuf, Vec<Value>)> {
             "legacy import is limited to 500 entries per file",
         ));
     }
-    Ok((file, list.clone()))
+    let preview_digest = crate::imports::config_digest(&file, key, &bytes);
+    Ok((file, list.clone(), preview_digest))
 }
 
 pub(super) fn source_key(file: &Path, name: &str) -> String {

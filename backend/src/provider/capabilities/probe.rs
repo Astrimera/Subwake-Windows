@@ -196,7 +196,11 @@ async fn tool_roundtrip(client: &reqwest::Client, selected: &RegistryReply) -> R
 }
 
 fn user(text: String, files: Vec<String>) -> Item {
-    Item::User { text, files }
+    Item::User {
+        text,
+        files,
+        injected_prefix: None,
+    }
 }
 
 async fn ask(

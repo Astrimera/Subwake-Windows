@@ -24,6 +24,7 @@ pub const FORMATS: &[&str] = &[
 #[serde(deny_unknown_fields)]
 pub struct ChatImport {
     pub files: Vec<PathBuf>,
+    pub expected_digests: Option<Vec<String>>,
     #[serde(default)]
     pub format: Format,
     pub project_id: Option<String>,
@@ -34,6 +35,7 @@ pub struct ChatImport {
 #[derive(Serialize)]
 struct Receipt {
     file: String,
+    source_digest: Option<String>,
     title: Option<String>,
     format: Option<Format>,
     status: &'static str,
@@ -59,6 +61,7 @@ impl Store {
             }
         }
         let mut entries = Vec::with_capacity(request.files.len());
+        let context = serde_json::to_string(&(request.format, &request.project_id))?;
         for file in request.files {
             let name = file
                 .file_name()
@@ -66,24 +69,38 @@ impl Store {
                 .to_string_lossy()
                 .into_owned();
             let format = request.format;
+            let context = context.clone();
+            let expected = request.expected_digests.as_ref();
             let parsed = tokio::task::spawn_blocking(move || {
-                let (_, bytes) = read_file(&file, 64 * 1024 * 1024)?;
-                formats::parse(utf8(&bytes)?, format)
+                let (path, bytes) = read_file(&file, 64 * 1024 * 1024)?;
+                let identity = super::config_digest(&path, &context, &bytes);
+                formats::parse(utf8(&bytes)?, format).map(|transcript| (identity, transcript))
             })
             .await
             .map_err(Fault::internal)?;
             let receipt = match parsed {
-                Ok(transcript) => {
-                    self.import_chat(
+                Ok((identity, transcript)) => {
+                    // Batch import is per-file. Keep valid entries even if
+                    // another source changed after the user reviewed it.
+                    let changed = !request.preview && expected.is_some_and(|ids| !ids.contains(&identity));
+                    let mut receipt = self.import_chat(
                         name,
                         transcript,
                         request.project_id.as_deref(),
-                        request.preview,
+                        request.preview || changed,
                     )
-                    .await?
+                    .await?;
+                    if changed {
+                        receipt.status = "changed";
+                        receipt.chat_id = None;
+                    } else {
+                        receipt.source_digest = Some(identity);
+                    }
+                    receipt
                 }
                 Err(error) => Receipt {
                     file: name,
+                    source_digest: None,
                     title: None,
                     format: None,
                     status: "requires_configuration",
@@ -113,6 +130,7 @@ impl Store {
         ))?);
         let mut receipt = Receipt {
             file,
+            source_digest: None,
             title: Some(transcript.title),
             format: Some(transcript.format),
             status: "ready",
@@ -153,6 +171,7 @@ impl Store {
                 formats::Role::User => Item::User {
                     text: turn.text,
                     files: vec![],
+                    injected_prefix: None,
                 },
                 formats::Role::Assistant => Item::Assistant {
                     text: turn.text,

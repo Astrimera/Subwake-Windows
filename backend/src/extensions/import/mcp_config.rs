@@ -28,7 +28,7 @@ pub enum McpFormat {
 pub(in crate::extensions) fn inspect(
     path: &Path,
     requested: McpFormat,
-) -> Result<(McpFormat, Components)> {
+) -> Result<(McpFormat, Components, String)> {
     let (file, bytes) = read_file(path, 256 * 1024)?;
     let root = file
         .parent()
@@ -91,7 +91,11 @@ pub(in crate::extensions) fn inspect(
             Err(error) => parts.record("mcp", name, "requires_configuration", &error.message),
         }
     }
-    Ok((format, parts))
+    // Independent imports list successful servers separately. Plugin-only
+    // instructions are misleading in the configuration review.
+    parts.report.retain(|entry| entry.status != "available");
+    let preview_digest = crate::imports::config_digest(&file, &serde_json::to_string(&format)?, &bytes);
+    Ok((format, parts, preview_digest))
 }
 
 fn convert_opencode(entry: &Value) -> Result<Value> {

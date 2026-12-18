@@ -66,13 +66,16 @@ cargo test --locked
 | `POST /admin/shutdown` | 返回 `{ok:true}` 后停止接单 |
 | `POST /admin/quit` | 持久化用户的退出请求并返回 `{ok:true}`。进程退出时取消所有未结束轮次和待审批调用，将待回报写入历史。退出被打断时，下次启动先完成取消，再恢复调度 |
 | `GET /projects` | `{projects}`，项目的 `manager_chat_id` 是固定负责人会话 ID，首次启动前为空 |
-| `DELETE /projects/{id}` | 返回 `{ok:true}`。支持 `project_removal` 的客户端提交 `{previous_root}` 核对原路径，兼容旧版空请求体。移除项目和对话的列表项，保留文件和历史，撤销项目钩子与 MCP 授权。重新添加同一目录会恢复原项目。路径已变、有活动任务或未暂停的项目长期事项时返回 409 |
-| `POST /projects` | `{title,root}`，根目录为已存在、绝对、可解析的项目目录。同一路径更新标题 |
+| `POST /projects` | `{title,root}`，根目录为已存在、绝对、可解析的项目目录。同一路径更新标题，重新添加已移除的目录会恢复原项目、负责人和历史对话 |
+| `DELETE /projects/{id}` | 需要 `project_removal`。提交 `{previous_root}`，使用上次读取的原始路径。移除项目和对话的列表项，保留文件和历史，撤销项目钩子与 MCP 授权。目录已不存在时仍可移除。路径已变、有活动任务或未暂停的项目长期事项时返回 409 |
 | `GET /chats` | `{chats,next_cursor}`。可用 `mode=quick` 或 `mode=workspace` 筛选。查询 `project` 接受项目 ID、名称或登记路径，`search` 匹配标题和历史文本。`archived=true` 包含归档。续页使用同样的筛选条件和 `cursor` |
 | `POST /chats` | `{title?,project_id?,settings?,mode?}`，返回 `Chat`。`mode` 接受 `quick` 或 `workspace`，默认 `workspace` |
 | `GET /chats/{id}` | 单个 `Chat` |
 | `PATCH /chats/{id}` | `{title?,pinned?,archived?,read_through?,settings?}`。settings 用完整对象替换，read_through 为已显示的最大消息 seq |
 | `GET /chats/{id}/messages` | `{messages}`，按 seq 升序，支持 `before`（不含）及 `limit` 分页 |
+| `POST /chats/{id}/messages/delete` | 预览或确认删除一个闭区间，包含区间内的消息、工具记录和相关活动 |
+| `GET /chats/{id}/messages/undo` | 返回 `{chat_id,history_revision,undo}`。当前会话无可撤销记录时 `undo` 为 `null` |
+| `POST /chats/{id}/messages/undo` | 用 `{history_revision,batch_id}` 撤销本会话最近一次删除 |
 | `GET /chats/{id}/inputs` | `{inputs}`，接受输入回执，按输入 seq 升序，支持 `before`、`limit` |
 | `GET /chats/{id}/runs` | `{runs}`，按新到旧，支持 `before` 及 `limit` |
 | `POST /chats/{id}/runs` | 发送一条消息，返回 `Run` |
@@ -101,9 +104,29 @@ cargo test --locked
 - 重启会重新排队模型阶段和已完成工具后的阶段。派工、跟进、回报和验收可复用已提交的回执。已发出但结果不明的工作区工具进入 `needs_recovery`，用户核对实际副作用后选择 `skip` 或 `retry`。重试会重新检查权限并生成独立的新审批 ID。待审批和待子任务保留原关联。UI 以持久化运行状态为准。
 - `Message` 形如 `{seq,chat_id,run_id,item,created_at}`。`item.type` 取 `user`、`assistant`、`tool`、`notice`。`user.files` 为附件 ID，`assistant` 含 `text` 及 `calls`，`tool` 含 `name`、`call_id` 与 `output`。
 
+### 删除和撤销聊天区间
+
+后端能力标记为 `chat_message_deletion`。桌面端从「更多操作」进入「按区间删除记录」，或点击消息旁的删除按钮选定起点。再次点选确定另一端，可反向选择。单条记录可直接检查范围。后端按本会话的持久化顺序解析首尾及中间所有记录，包含折叠的工具和未加载的历史。
+
+```json
+{
+  "history_revision": 0,
+  "range": { "between": { "start": { "message": 12 }, "end": { "message": 67 } } }
+}
+```
+
+1. 将 `Chat.history_revision` 和范围发给 `/messages/delete`。可用 `"range":"all"` 选择整个会话。已取消且未入消息表的 `closed` 回执使用 `{"input":{"seq":8,"after":12}}`，其中 `after` 取回执的 `accepted_after`，表示它排在哪条消息之后。
+2. 首次只返回预览。核对 `message_count`、`tool_count` 和跨边界配对数 `paired`，用户确认后在原请求上增加响应中的 `confirmation`。调用和结果配对处理，保留区间外的独立正文和其他调用。正在运行、等待审批、待恢复或已归档的会话暂不接受操作。遇到版本冲突时刷新并重新选取。
+3. 删除及撤销分别产生 `chat.messages_deleted` 和 `chat.messages_restored`。按 `history_revision` 去重，重新读取消息、输入和摘要，清空旧的分页、搜索和流式缓存。上下文用量的 `history_only` 表示聊天记录估算，后续请求会更新用量。
+4. 用 `undo.id` 作为下一次撤销请求的 `batch_id`。本机数据库按会话保存撤销副本，重启后可逆序逐次恢复。恢复保留后续新消息，不重发输入、不重复执行工具，也不改变工作区文件。独立的会话回退会丢弃超出回退点的删除批次。
+
 ### 全局工具权限
 
-`GET /permissions` 返回 `{permissions:{write,shell,mcp},full_access,revision}`，同 `GET /state` 的 `global_permissions` 字段。`PATCH /permissions` 按字段合并，例如 `{"shell":"allow"}`。三个字段各取 `ask`、`allow` 或 `deny`。前端按 `revision` 接收 `permissions.changed` 事件。新库三项均为 `ask`，升级保留原有权限。完全访问默认关闭。
+`GET /permissions` 返回 `{permissions:{write,shell,mcp},full_access,supervisor_model_id,revision}`，同 `GET /state` 的 `global_permissions` 字段。`PATCH /permissions` 按字段合并，例如 `{"shell":"allow"}`。三个字段各取 `ask`、`allow` 或 `deny`。前端按 `revision` 接收 `permissions.changed` 事件。新库三项均为 `ask`，升级保留原有权限。完全访问和自动监督默认关闭。
+
+支持 `command_supervision` 的后端接受 `{"supervisor_model_id":"<模型 ID>"}`，传空字符串关闭，关闭时读取值为 `null`。自动监督与完全访问互斥。启用后，原生和 Codex 模式会在执行每次终端调用前送审，包括已有终端的新输入。空轮询和中断不送审。禁止执行的命令直接拒绝，需要提权或明确要求人工审批的操作仍须本人确认。文件写入和 MCP 各自使用原权限。外部应用自行执行的命令不经过此入口。
+
+监督请求包含本次调用参数、项目目录、当前用户任务或派工说明，可能产生模型调用费用。监督模型没有工具。与执行模型相同、检测到敏感信息或载荷过大时不送审，转人工。超时（30 秒）、请求失败或无效回复同样转人工。审批详情中的 `supervision` 说明原因。`GET /permissions/reviews` 返回 `{reviews:[...]}`，按时间倒序列出最近 20 条 `command.reviewed` 事件，包含工具名、模型、决定及理由，不另存命令参数。
 
 在常规模式下，每次工具调用合并派工链、会话父链的角色限制和显式 `permission_ceiling`。定时任务通过 `permission_ceiling` 保留自己的运行上限。
 
@@ -236,6 +259,10 @@ cargo test --locked
 探测使用合成提示、图像和内置回显工具，可能产生 API 费用。每项 `checks[feature]` 返回 `{status,detail,checked_at}`，其中 `status` 为 `verified` 或 `failed`。空请求探测 `text`、`streaming`、`tools`、`vision` 和所有登记过的 `effort:<level>`。流式检查要求实际收到 SSE，工具检查要求完整的工具调用与回执往返，视觉检查要求识别合成图片，思考等级检查确认端点接受配置并能完成请求。手动声明优先于探测结果，移除键即可撤销。未验证且无手动声明的能力可用于普通对话的既有设置，自动派工按已确认的能力过滤。上游地址、模型配置或凭据绑定变化后，旧探测结果会失效。代理可用 `list_models` 的 `requires` 列出匹配项。
 
 对话摘要默认自动处理已接受的用户原文，包括跟进。代理的派工内容与执行日志留在执行记录中。`model_id:null` 时优先选已填输入及输出单价且两者之和最低的模型，价格应使用同一计量单位。未填写两项价格的模型排在其后。UI 展示 `summary.text`、`through_seq`、`model_id` 和 `error`。以 `target_seq` 和 `partial` 显示刷新进度。手动刷新单次最多处理 24 批或约 30 秒，部分完成后可继续刷新。执行上下文采用当前 run 的模型压缩并保留近期完整工具调用。遗漏范围会附可检索的消息位置。窗口预算按字节估计，原历史保存在消息库。
+
+Codex 模式按会话复用 `codex_window_v1:*` 检查点。恢复时优先选择有效消息边界上进度最靠后的记录，同一进度优先使用当前模型和账号的原始窗口。切换模型时重建可见用户文本和文字摘要，重新加载当前工作目录、权限、技能与工具。远程加密压缩项只在原绑定复用。新版远程检查点同时保存有限的可读进度，旧版从保留的可见对话提取进度并明确提示信息可能不全。检查点不可读时尝试前一个有效窗口。编辑或回退历史时沿用原有失效机制。
+
+恢复时先同步到最新问题，保留本次运行和之前最近 48 条消息的常规回放策略。更早的大型工具输出提供首尾节选及消息编号。`read_history` 只能按 `message_seq` 分页读取本聊天可见且已脱敏的工具结果。过大的旧历史按完整工具批次在本地整理。摘要请求保留上次压缩标记，使用独立的 64,000 tokens 软预算和模型支持的低推理档。单次请求最多等待 75 秒，整轮压缩请求共用 150 秒期限。仅对允许缩小重试的本地摘要请求再试一次，不改变正常回答的重试次数。失败或取消时不保存失败的摘要。界面使用 `context.restoring`、`context.compacting` 展示临时状态，`context.compacted` 表示窗口已持久化。
 
 ### 插件、项目规则与角色
 

@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { usePaneResize } from "../lib/usePaneResize";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
@@ -47,6 +48,7 @@ export interface BrowserPanelProps {
   coordinatorName?: string | null;
   /** Dock width in pixels (only used when mode === "dock"). */
   dockWidth?: number;
+  maxDockWidth?: number;
   onChangeDockWidth?: (width: number) => void;
   status: BuiltinBrowserStatus | null;
   onStatusChange?: (status: BuiltinBrowserStatus) => void;
@@ -96,6 +98,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   projects,
   coordinatorName = null,
   dockWidth = 560,
+  maxDockWidth = 1200,
   onChangeDockWidth,
   status,
   onStatusChange,
@@ -109,7 +112,9 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   const [urlDraft, setUrlDraft] = useState("");
   const [omniboxFocused, setOmniboxFocused] = useState(false);
   const [startSearchDraft, setStartSearchDraft] = useState("");
-  const [draggingDock, setDraggingDock] = useState(false);
+  const [dismissedNotice, setDismissedNotice] = useState("");
+  const actionId = useRef(0);
+  const [actionError, setActionError] = useState<"external" | "action" | null>(null);
   const [resMenuOpen, setResMenuOpen] = useState(false);
   const [preferredViewport, setPreferredViewport] = useState(() => loadStoredBrowserViewport());
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
@@ -139,6 +144,8 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   const tabId = activeTab?.id;
   const tabUrl = activeTab?.url;
   const tabLoading = !!activeTab?.loading;
+  const loadNotice = activeTab?.navigation_error || (activeTab?.can_retry_stopped ? "stopped" : null);
+  const noticeKey = tabId + "/" + activeTab?.navigation_id + "/" + loadNotice;
   const inRoom = roomPlacement !== undefined;
   const nativeVisible = !!status?.window_visible;
   const source = useMemo(() => inRoom && tabId && tabUrl && tabUrl !== "about:blank" && !tabLoading
@@ -173,7 +180,9 @@ export const BrowserPanel = React.memo(function BrowserPanel({
     setOmniboxFocused(false);
     setStartSearchDraft("");
     setResMenuOpen(false);
-  }, [groupId]);
+    setActionError(null);
+    return () => { actionId.current++; };
+  }, [active, groupId, tabId]);
 
   // Close resolution preset menu on outside click or Escape
   useEffect(() => {
@@ -204,15 +213,27 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   const runAction = useCallback(
     async (payload: Record<string, unknown>) => {
       if (!hasDesktopBridge() || groupId === undefined) return;
+      const serial = ++actionId.current;
+      setActionError(null);
+      const external = payload.action === "external";
       try {
-        await desktopBridge.runBuiltinBrowserAction({ project_id: groupId, tab_id: tabId, ...payload });
-        const fresh = await desktopBridge.getBuiltinBrowserStatus();
-        if (fresh && onStatusChange) onStatusChange(fresh);
+        if (external) {
+          if (typeof tabUrl === "string" && !(await desktopBridge.openExternal(tabUrl)).ok && serial === actionId.current) {
+            setActionError("external");
+          }
+          return;
+        }
+        const result = await desktopBridge.runBuiltinBrowserAction({ project_id: groupId, tab_id: tabId, ...payload });
+        if (serial !== actionId.current || result?.cancelled || result?.canceled) return;
+        if (result?.ok === false) setActionError("action");
+        // A refresh failure does not mean that a navigation action failed.
+        const fresh = await desktopBridge.getBuiltinBrowserStatus().catch(() => null);
+        if (fresh && serial === actionId.current) onStatusChange?.(fresh);
       } catch {
-        // non-fatal UI command error
+        if (serial === actionId.current) setActionError(external ? "external" : "action");
       }
     },
-    [onStatusChange, groupId, tabId]
+    [onStatusChange, groupId, tabId, tabUrl]
   );
 
   const syncViewport = useCallback(() => {
@@ -331,29 +352,12 @@ export const BrowserPanel = React.memo(function BrowserPanel({
     [dockWidth, mode, onChangeDockWidth, runAction]
   );
 
-  const handleDockResizeStart = useCallback(
-    (e: React.PointerEvent) => {
-      if (mode !== "dock" || !onChangeDockWidth) return;
-      e.preventDefault();
-      setDraggingDock(true);
-      const startX = e.clientX;
-      const startW = dockWidth;
-      const minW = minDockWidthForViewport(logicalWidth);
-      const onMove = (ev: PointerEvent) => {
-        const maxW = Math.max(460, Math.floor(window.innerWidth * 0.68));
-        const next = Math.max(minW, Math.min(maxW, Math.round(startW + (startX - ev.clientX))));
-        onChangeDockWidth(next);
-      };
-      const onUp = () => {
-        setDraggingDock(false);
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-      };
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-    },
-    [mode, dockWidth, logicalWidth, onChangeDockWidth]
-  );
+  const dockMax = Math.max(360, Math.min(1200, maxDockWidth));
+  const dockMin = Math.min(dockMax, minDockWidthForViewport(logicalWidth));
+  const { dragging: draggingDock, start: handleDockResizeStart, keyDown: handleDockKey } = usePaneResize({
+    side: "right", enabled: active && mode === "dock" && !!onChangeDockWidth,
+    min: dockMin, max: dockMax, width: dockWidth, onResize: next => onChangeDockWidth?.(next),
+  });
 
   const zoomPct = Math.round((activeTab?.zoom_factor ?? 1) * 100);
   const displayScalePct = Math.round((fittedViewport?.scale ?? status?.viewport?.scale ?? 1) * 100);
@@ -386,7 +390,12 @@ export const BrowserPanel = React.memo(function BrowserPanel({
           onPointerDown={handleDockResizeStart}
           role="separator"
           aria-orientation="vertical"
-          aria-label="Resize browser panel"
+          aria-label={t("browser.resizeDock")}
+          tabIndex={onChangeDockWidth ? 0 : -1}
+          aria-valuemin={dockMin}
+          aria-valuemax={dockMax}
+          aria-valuenow={dockWidth}
+          onKeyDown={handleDockKey}
         />
       ) : null}
 
@@ -437,6 +446,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
                   className={cn("cy-browser-tab", tab.id === tabId && "is-active")}
                   onClick={() => void runAction({ action: "switch_tab", tab_id: tab.id })}
                   onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return;
                     if (e.key === "Enter" || e.key === " ") {
                       e.preventDefault();
                       void runAction({ action: "switch_tab", tab_id: tab.id });
@@ -446,7 +456,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
                   <span className="cy-browser-tab-icon" aria-hidden="true">
                     {tab.loading ? (
                       <span className="cy-browser-tab-spinner" />
-                    ) : tab.favicon ? (
+                    ) : tab.favicon?.startsWith("data:image/") ? (
                       <img
                         src={tab.favicon}
                         alt=""
@@ -467,6 +477,10 @@ export const BrowserPanel = React.memo(function BrowserPanel({
                     title={t("browser.closeTab")}
                     onClick={(e) => {
                       e.stopPropagation();
+                      const current = e.currentTarget.closest<HTMLElement>('[role="tab"]');
+                      const next = current?.nextElementSibling?.matches('[role="tab"]')
+                        ? current.nextElementSibling : current?.previousElementSibling ?? current?.nextElementSibling;
+                      if (e.detail === 0 && next instanceof HTMLElement) next.focus();
                       void runAction({ action: "close_tab", tab_id: tab.id });
                     }}
                   >
@@ -529,11 +543,13 @@ export const BrowserPanel = React.memo(function BrowserPanel({
           <button
             type="button"
             className="cy-browser-icon-btn"
-            disabled={!activeTab || showStartPage}
+            disabled={!activeTab || (showStartPage && !activeTab.can_retry_stopped)}
             title={activeTab?.loading ? t("browser.stop") : t("browser.reload")}
             aria-label={activeTab?.loading ? t("browser.stop") : t("browser.reload")}
             onClick={() =>
-              void runAction({ action: "reload", stop_if_loading: true })
+              void runAction(activeTab?.loading
+                ? { action: "stop", navigation_id: activeTab.navigation_id }
+                : { action: "reload", retry_stopped: activeTab?.can_retry_stopped, navigation_id: activeTab?.navigation_id })
             }
           >
             {activeTab?.loading ? <IconX size={14} /> : <IconRefresh size={14} />}
@@ -570,6 +586,13 @@ export const BrowserPanel = React.memo(function BrowserPanel({
               e.currentTarget.select();
             }}
             onBlur={() => setOmniboxFocused(false)}
+            onKeyDown={e => {
+              if (e.key !== "Escape" || e.nativeEvent.isComposing || e.keyCode === 229) return;
+              e.preventDefault();
+              e.stopPropagation();
+              setUrlDraft(tabUrl && tabUrl !== "about:blank" ? tabUrl : "");
+              e.currentTarget.blur();
+            }}
             onChange={(e) => setUrlDraft(e.target.value)}
           />
         </form>
@@ -667,11 +690,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
             disabled={!canOpenExternal}
             title={t("browser.openExternal")}
             aria-label={t("browser.openExternal")}
-            onClick={() => {
-              if (activeTab?.url) {
-                void desktopBridge.openExternal(activeTab.url).catch(() => {});
-              }
-            }}
+            onClick={() => void runAction({ action: "external" })}
           >
             <IconExternalLink size={14} />
           </button>
@@ -701,6 +720,31 @@ export const BrowserPanel = React.memo(function BrowserPanel({
           </div>
         ) : null}
       </div>
+
+      {activeTab && !tabLoading && loadNotice && dismissedNotice !== noticeKey && (
+        <div className="cy-browser-failure" role="status">
+          <span>
+            {loadNotice === "timeout" ? t("browser.loadTimeout")
+              : loadNotice === "failed" ? t("browser.loadFailure") : t("browser.loadStopped")}
+            {activeTab.retry_host && <bdi>{activeTab.retry_host}</bdi>}
+          </span>
+          {activeTab.can_retry_stopped && (
+            <button type="button" className="cy-btn cy-btn-sm" onClick={() => void runAction({
+              action: "reload", retry_stopped: true, navigation_id: activeTab.navigation_id,
+            })}>{t("common.retry")}</button>
+          )}
+          <button type="button" className="cy-browser-icon-btn" onClick={() => setDismissedNotice(noticeKey)}
+            aria-label={t("common.close")} title={t("common.close")}><IconX size={14} /></button>
+        </div>
+      )}
+
+      {actionError && !loadNotice && (
+        <div className="cy-browser-failure" role="alert">
+          <span>{t(actionError === "external" ? "browser.externalFailed" : "browser.actionFailed")}</span>
+          <button type="button" className="cy-browser-icon-btn" onClick={() => setActionError(null)}
+            aria-label={t("common.close")} title={t("common.close")}><IconX size={14} /></button>
+        </div>
+      )}
 
       {/* Embedded Native Chromium Viewport Stage */}
       <div className={cn("cy-browser-stage", !showStartPage && "is-framed")}>

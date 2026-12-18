@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
+import type { LightboxImage } from "../types/protocol";
 import { cn, formatBytes } from "../lib/format";
+import { canInlinePreviewFile } from "../lib/chatFiles";
 import { apiRequest, desktopBridge } from "../lib/ipc";
 import { v1Api } from "../lib/v1Client";
+import { SaveAttachmentButton } from "./SaveAttachmentButton";
 import type { AttachmentMeta, MediaPreview, SvgDocumentRef } from "../types/protocol";
 import {
   IconExternalLink,
+  IconEye,
   IconFile,
   IconFolderOpen,
   IconImage,
@@ -19,24 +23,29 @@ export interface MediaAttachmentsProps {
   messageId: string;
   attachments: AttachmentMeta[];
   workspacePath?: string;
+  onPreviewArtifact?: (preview: MediaPreview) => void;
   onOpenSvg: (doc: SvgDocumentRef) => void;
-  onOpenImageLightbox: (img: { src: string; name: string; path?: string }) => void;
+  onOpenImageLightbox: (img: LightboxImage) => void;
   onError?: (msg: string) => void;
 }
 
 const MAX_PREVIEW_CACHE = 64;
+const MAX_CACHED_IMAGE_CHARS = 32 * 1024 * 1024;
 const previewCache = new Map<string, MediaPreview>();
 
 function cachePreview(key: string, value: MediaPreview): void {
   if (previewCache.has(key)) {
     previewCache.delete(key);
   }
+  if (!value.image_url || value.image_url.length > MAX_CACHED_IMAGE_CHARS) return;
   previewCache.set(key, value);
-  if (previewCache.size > MAX_PREVIEW_CACHE) {
+  let total = 0;
+  for (const entry of previewCache.values()) total += entry.image_url?.length ?? 0;
+  while (previewCache.size > MAX_PREVIEW_CACHE || total > MAX_CACHED_IMAGE_CHARS) {
     const oldest = previewCache.keys().next().value;
-    if (oldest !== undefined) {
-      previewCache.delete(oldest);
-    }
+    if (oldest === undefined) break;
+    total -= previewCache.get(oldest)?.image_url?.length ?? 0;
+    previewCache.delete(oldest);
   }
 }
 
@@ -45,7 +54,7 @@ interface LazyImageAttachmentProps {
   messageId: string;
   attachment: AttachmentMeta;
   workspacePath?: string;
-  onOpenImageLightbox: (img: { src: string; name: string; path?: string }) => void;
+  onOpenImageLightbox: (img: LightboxImage) => void;
   onError?: (msg: string) => void;
 }
 
@@ -111,7 +120,7 @@ function LazyImageAttachment({
     setLoadError("");
 
     const loadPromise: Promise<MediaPreview> = fileId
-      ? v1Api.readFileContent(fileId).then((res) => ({
+      ? v1Api.readFileContent(fileId, true).then((res) => ({
           name: res.file?.name || attachment.name,
           path: res.file?.workspace_path || undefined,
           mime: res.file?.media_type || attachment.media_type,
@@ -234,6 +243,7 @@ function LazyImageAttachment({
   }, [attachment.index, effectivePath, fileId, messageId, onError, opening, sessionId, workspacePath]);
 
   const handleRetry = useCallback(() => {
+    setPreview(null);
     setLoadError("");
     setRetryToken((n) => n + 1);
   }, []);
@@ -279,6 +289,7 @@ function LazyImageAttachment({
               <IconRefresh size={13} />
               <span>{t("app.retry")}</span>
             </button>
+            <SaveAttachmentButton fileId={fileId} name={displayName} variant="image" disabled={opening} onError={onError} />
             <button
               type="button"
               className="cy-icon-btn"
@@ -298,7 +309,7 @@ function LazyImageAttachment({
             className="cy-media-image-btn"
             onClick={() =>
               onOpenImageLightbox({
-                src: safeImageUrl,
+                src: safeImageUrl, fileId,
                 name: displayName,
                 path: effectivePath || undefined,
               })
@@ -311,6 +322,12 @@ function LazyImageAttachment({
               alt={displayName}
               className="cy-media-image-thumb"
               loading="lazy"
+              onError={() => {
+                // A successful file read can still contain an undecodable image.
+                // Keep the failed preview until Retry so we never auto-reload it.
+                if (previewCache.get(cacheKey) === preview) previewCache.delete(cacheKey);
+                setLoadError(t("chat.attachmentImageInvalid"));
+              }}
             />
             <span className="cy-media-zoom-badge" aria-hidden="true">
               <IconZoomIn size={14} />
@@ -328,6 +345,7 @@ function LazyImageAttachment({
               <span className="cy-media-filename">{displayName}</span>
               {sizeLabel ? <span className="cy-media-size cy-tabular">{sizeLabel}</span> : null}
             </button>
+            <SaveAttachmentButton fileId={fileId} name={displayName} variant="image" disabled={opening} onError={onError} />
             {fileId || effectivePath ? (
               <button
                 type="button"
@@ -363,6 +381,7 @@ function LazyImageAttachment({
               <IconExternalLink size={13} />
               <span>{t("chat.attachmentOpenFile")}</span>
             </button>
+            <SaveAttachmentButton fileId={fileId} name={displayName} variant="image" disabled={opening} onError={onError} />
             <button
               type="button"
               className="cy-icon-btn"
@@ -385,6 +404,7 @@ interface FileAttachmentCardProps {
   messageId: string;
   attachment: AttachmentMeta;
   workspacePath?: string;
+  onPreviewArtifact?: (preview: MediaPreview) => void;
   onError?: (msg: string) => void;
 }
 
@@ -393,16 +413,36 @@ function FileAttachmentCard({
   messageId,
   attachment,
   workspacePath,
+  onPreviewArtifact,
   onError,
 }: FileAttachmentCardProps) {
   const { t } = useI18n();
   const [opening, setOpening] = useState(false);
+  const ext = attachment.name?.split(".").pop()?.toLowerCase();
+  const previewable = Boolean(onPreviewArtifact && attachment.file_id &&
+    (attachment.media_type?.startsWith("text/") || canInlinePreviewFile(undefined, ext)
+      || (ext && ["lock", "diff", "patch"].includes(ext))));
+  const label = previewable ? t("chat.attachmentPreview", { name: attachment.name }) :
+    t("chat.attachmentOpenFile") + " " + attachment.name;
+  const request = useRef(0);
+  useEffect(() => () => { request.current++; }, [attachment.file_id]);
 
   const handleOpen = useCallback(async () => {
     if (opening) return;
+    const token = ++request.current;
     setOpening(true);
     try {
-      if (attachment.file_id) {
+      if (previewable && onPreviewArtifact && attachment.file_id) {
+        const result = await v1Api.readFileContent(attachment.file_id, true);
+        if (token !== request.current) return;
+        const file = result.file;
+        onPreviewArtifact({
+          file_id: attachment.file_id, name: file.name || attachment.name,
+          workspaceRoot: file.chat_id === sessionId ? workspacePath : undefined,
+          path: file.workspace_path || undefined, mime: file.media_type, size: file.bytes,
+          text: result.text, image_url: result.dataUrl, truncated: result.truncated,
+        });
+      } else if (attachment.file_id) {
         await v1Api.openFile(attachment.file_id, false, workspacePath);
       } else {
         await apiRequest("/api/coordinator/open", {
@@ -416,7 +456,8 @@ function FileAttachmentCard({
     } finally {
       setOpening(false);
     }
-  }, [attachment.file_id, attachment.index, messageId, onError, opening, sessionId, workspacePath]);
+  }, [attachment.file_id, attachment.index, attachment.name, messageId, onError, opening,
+    sessionId, workspacePath, previewable, onPreviewArtifact]);
 
   const handleReveal = useCallback(async () => {
     if (opening) return;
@@ -446,20 +487,25 @@ function FileAttachmentCard({
         className="cy-media-file-main"
         onClick={() => void handleOpen()}
         disabled={opening}
-        title={t("chat.attachmentOpenFile")}
-        aria-label={`${t("chat.attachmentOpenFile")}: ${attachment.name}`}
+        title={label}
+        aria-label={label}
       >
         <span className="cy-media-file-icon" aria-hidden="true">
           <IconFile size={15} />
         </span>
         <span className="cy-media-file-info">
           <span className="cy-media-filename">{attachment.name}</span>
-          <span className="cy-media-subtext">{t("chat.attachmentOpenFile")}</span>
+          <span className="cy-media-subtext">{previewable
+            ? [t("chat.attachmentPreviewHere"), formatBytes(attachment.bytes)].filter(Boolean).join(" · ")
+            : t("chat.attachmentOpenFile")}</span>
         </span>
-        <IconExternalLink size={13} className="cy-media-file-arrow" />
+        {previewable ? <IconEye size={14} className="cy-media-file-arrow" />
+          : <IconExternalLink size={13} className="cy-media-file-arrow" />}
       </button>
 
       <span className="cy-media-file-divider" aria-hidden="true" />
+      <SaveAttachmentButton fileId={attachment.file_id} name={attachment.name} variant="file"
+        disabled={opening} onError={onError} />
 
       <button
         type="button"
@@ -553,6 +599,8 @@ function SvgAttachmentCard({
       </button>
 
       <span className="cy-media-file-divider" aria-hidden="true" />
+      <SaveAttachmentButton fileId={attachment.file_id} name={attachment.name} variant="file"
+        disabled={revealing} onError={onError} />
 
       <button
         type="button"
@@ -573,12 +621,28 @@ export function MediaAttachments({
   messageId,
   attachments,
   workspacePath,
+  onPreviewArtifact,
   onOpenSvg,
   onOpenImageLightbox,
   onError,
 }: MediaAttachmentsProps) {
+  const { t } = useI18n();
   if (!attachments || attachments.length === 0) {
     return null;
+  }
+
+  // During an optimistic send there is no persisted message to query via
+  // the legacy media path. Wait for all file IDs before enabling actions.
+  const pending = attachments.filter((item) => item.pending_upload);
+  if (pending.length) {
+    const total = attachments.length;
+    return (
+      <div className="cy-attachments cy-attachments-pending" role="status">
+        <IconRefresh size={13} className="cy-spin" />
+        <span>{t("chat.attachmentUploading", { done: total - pending.length, total })}</span>
+        <span className="cy-truncate" title={pending[0].name}>{pending[0].name}</span>
+      </div>
+    );
   }
 
   const images = attachments.filter((item) => item.kind === "image");
@@ -621,6 +685,7 @@ export function MediaAttachments({
                 sessionId={sessionId}
                 messageId={messageId}
                 attachment={item}
+                onPreviewArtifact={onPreviewArtifact}
                 workspacePath={workspacePath}
                 onError={onError}
               />

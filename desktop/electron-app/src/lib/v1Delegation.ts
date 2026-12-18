@@ -1,13 +1,17 @@
-import type { AgentTask, CoordinatorAgent, V1Chat, V1InputReceipt, V1Message } from "../types/protocol";
+import type { AgentTask, CoordinatorAgent, V1Chat, V1InputReceipt, V1Message, V1TaskReport } from "../types/protocol";
 import type { TaskPlanNode } from "./format";
 
 export type DelegationRole = "coordinator" | "manager" | "worker";
 export type DelegationReportKind = "progress" | "result" | "blocked" | "failed" | "cancelled";
 
-export function delegationRole(chat: Pick<V1Chat, "kind" | "mode"> | null | undefined): DelegationRole | null {
+export function delegationRole(
+  chat: Pick<V1Chat, "id" | "kind" | "mode"> | null | undefined,
+  managerId?: string | null
+): DelegationRole | null {
   if (chat?.kind === "top") return "coordinator";
   if (chat?.kind === "agent") return "worker";
-  if (chat?.mode !== "quick" && (chat?.kind === "project" || chat?.kind === "standalone")) return "manager";
+  if (chat?.kind === "project" && managerId && managerId === chat.id) return "manager";
+  if (chat?.mode !== "quick" && chat?.kind === "standalone") return "manager";
   return null;
 }
 
@@ -34,7 +38,7 @@ const REPORT_KINDS: Record<string, DelegationReportKind> = {
 // The persisted v1 notice pairs a human-readable excerpt with a routing footer.
 // Read the footer from the end so an excerpt can contain arbitrary text and line breaks.
 const REPORT_ORIGIN = /\n任务 (\S+) · 对话 (\S+) · 执行 (\S+)(?: · 消息 (\d+))?(?: · 待处理审批 (\S+))?$/;
-const REPORT_HEADER = /^下属回报 · [^\n]+ · (进展|已回报|需要处理|执行失败|已取消)(?:\n|$)/;
+const REPORT_HEADER = /^下属回报 · [\s\S]+? · (进展|已回报|需要处理|执行失败|已取消)(?:\n|$)/;
 
 function decodeNotice(text: string) {
   const origin = REPORT_ORIGIN.exec(text);
@@ -54,6 +58,16 @@ function decodeNotice(text: string) {
 
 export function isDelegationNotice(text: string): boolean {
   return decodeNotice(text) !== null;
+}
+
+export function mapTaskReports(rows: V1TaskReport[], taskId: string): DelegationReport[] {
+  const reports: DelegationReport[] = [];
+  for (const row of rows) {
+    const notice = decodeNotice(row.detail);
+    if (notice?.taskId !== taskId) continue;
+    reports.push({ ...notice, id: String(row.seq), pending: row.pending, createdAt: row.created_at });
+  }
+  return reports;
 }
 
 export function collectDelegationReports(

@@ -145,6 +145,54 @@ test("turning updates off aborts the request and persists the channel preference
   assert.equal(reopened.status().channel, "beta");
 });
 
+test("manual checks deduplicate, keep background updates off and refuse a changed installer", async (t) => {
+  const userData = await isolated(t);
+  await fs.writeFile(path.join(userData, "update-preferences.json"), JSON.stringify({ enabled: false }));
+  let calls = 0, downloads = 0;
+  const transport = fixtureFetch(payload, () => { downloads++; });
+  const updater = new DesktopUpdater({
+    userData, installation, onChange: () => {},
+    fetch(url, opts) {
+      if (url.startsWith("https://api.github.com/")) calls++;
+      return transport(url, opts);
+    },
+  });
+  t.after(() => updater.stop());
+  await updater.start();
+  assert.equal(updater.status().phase, "off");
+  assert.equal(calls, 0);
+  await Promise.all([updater.checkNow(), updater.checkNow()]);
+  assert.equal(calls, 1);
+  assert.equal(downloads, 1);
+  assert.equal(updater.status().phase, "ready");
+  assert.equal(updater.status().enabled, false);
+  assert.ok(updater.status().checkedAt > 0);
+  assert.ok(!updater.timer);
+  await fs.writeFile(path.join(userData, "updates", SETUP_NAME), Buffer.alloc(payload.length, 7));
+  let launches = 0;
+  await updater.install(() => { launches++; });
+  assert.equal(launches, 0);
+  assert.equal(updater.status().phase, "error");
+  assert.equal(updater.status().problem, "download");
+  assert.equal(calls, 1);
+  assert.equal(updater.status().enabled, false);
+});
+
+test("a local build displays its version and cannot make an unverified one-off check", async (t) => {
+  const userData = await isolated(t);
+  const updater = new DesktopUpdater({
+    userData, installation: null, installedVersion: "0.4.0", unavailableReason: "publisher",
+    onChange: () => {}, fetch: () => assert.fail("unexpected fetch"),
+  });
+  t.after(() => updater.stop());
+  await updater.start();
+  const status = await updater.checkNow();
+  assert.equal(status.phase, "unavailable");
+  assert.equal(status.enabled, false);
+  assert.equal(status.currentVersion, "0.4.0");
+  assert.equal(status.unavailableReason, "publisher");
+});
+
 test("a corrupted release never becomes installable", async (t) => {
   const userData = await isolated(t);
   const updater = new DesktopUpdater({
@@ -204,8 +252,12 @@ test("only a packaged public Ed25519 key can enable the installed updater", asyn
   const read = () => releasesModule.readInstallation(execPath, appPath, "win32", "x64");
   const setKey = (publicKeyPem) => fs.writeFile(path.join(appPath, "update-feed.json"),
     JSON.stringify({ repository: installation.repository, publicKeyPem }));
+  const inspect = () => releasesModule.installationInfo(execPath, appPath, "win32", "x64");
+  assert.equal(inspect().unavailableReason, "feed");
   await setKey(undefined);
   assert.equal(read(), null);
+  assert.equal(inspect().unavailableReason, "publisher");
+  assert.equal(inspect().installedVersion, "0.4.0");
   await setKey(publisher.privateKey.export({ format: "pem", type: "pkcs8" }));
   assert.equal(read(), null);
   await setKey(publisher.publicKey.export({ format: "pem", type: "spki" }));

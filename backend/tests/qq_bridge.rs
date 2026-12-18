@@ -465,6 +465,11 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
     assert!(gen_path.is_file());
     let gen_json: Value = serde_json::from_str(&std::fs::read_to_string(&gen_path)?)?;
     assert_eq!(
+        gen_json["network"]["httpClients"][0]["url"],
+        imported["event_endpoint"]
+    );
+    assert_eq!(generated["config"]["listen_port"], 0);
+    assert_eq!(
         gen_json["network"]["httpServers"][0]["token"],
         onebot_token
     );

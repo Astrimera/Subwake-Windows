@@ -10,6 +10,10 @@
   background: var(--bg-main);
 }
 
+.cy-quick-shell.is-sidebar-closed .cy-quick-sb {
+  display: none;
+}
+
 .cy-quick-sb {
   width: var(--sidebar-w, 268px);
   min-width: 240px;
@@ -323,6 +327,20 @@
   outline: none;
 }
 
+.cy-quick-item-rename:focus {
+  outline: 2px solid var(--brand-mint-border);
+}
+
+.cy-quick-item-rename[aria-invalid="true"] {
+  border-color: var(--tone-error);
+}
+
+.cy-quick-rename-error {
+  color: var(--tone-error);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
 .cy-quick-sb-empty {
   display: flex;
   flex-direction: column;
@@ -344,6 +362,7 @@
 }
 
 .cy-quick-stage {
+  container: thread-stage / inline-size;
   position: relative;
   flex: 1;
   min-width: 0;

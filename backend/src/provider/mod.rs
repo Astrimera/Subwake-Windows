@@ -122,17 +122,38 @@ pub struct Reply {
 }
 
 impl Reply {
-    /// Returns true when the model explicitly signaled that it has not finished the turn
-    /// (`end_turn == Some(false)` or `commentary`/`partial_answer` phase without tool calls),
-    /// matching `codex-rs/core/src/session/turn.rs:3637-3639`.
+    /// A provider-side action such as a search may complete without producing
+    /// any answer. It is progress, just like commentary or an interrupted turn.
     pub fn requests_continuation(&self) -> bool {
         self.calls.is_empty()
-            && (self.end_turn == Some(false)
+            && (self.text.trim().is_empty()
+                || self.end_turn == Some(false)
                 || matches!(
                     self.last_phase.as_deref(),
                     Some("commentary" | "partial_answer")
                 ))
     }
+
+    pub(crate) fn count_continuation(&self, count: &mut usize) -> bool {
+        if self.requests_continuation() {
+            *count += 1;
+            true
+        } else {
+            *count = 0;
+            false
+        }
+    }
+}
+
+/// Check after committing the partial response with answer_ready=false, so
+/// neither the scheduler nor the parent can report an unfinished turn as done.
+pub(crate) fn check_continuation_limit(count: usize) -> Result<()> {
+    if count > 6 {
+        return Err(Fault::upstream(
+            "Model did not produce a final answer after 6 continuations. Partial progress was saved. Retry to continue.",
+        ));
+    }
+    Ok(())
 }
 
 pub struct Prompt<'a> {
@@ -402,6 +423,14 @@ pub fn model_binding(selected: &RegistryReply) -> Result<String> {
     ))
 }
 
+/// Provider sidecars are only valid for the connection that produced them.
+/// Never replay another provider's private fields when the model changes.
+pub(crate) fn chat_reasoning<'a>(items: &'a [Value], binding: &str) -> Option<&'a str> {
+    items.iter()
+        .filter(|item| item["wire"] == "chat_completions" && item["binding"] == binding)
+        .find_map(|item| item["reasoning_content"].as_str())
+}
+
 /// Stream a pre-assembled wire JSON request (used by Codex native mode so its
 /// exact `ResponsesApiRequest` payload reuses Subwake's WebSocket, HTTP SSE,
 /// ChatGPT sticky routing, quota tracking, 401 refresh, 429 failover, and retries).
@@ -516,7 +545,50 @@ async fn read_error_body_snippet(response: reqwest::Response) -> Option<String> 
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn extract_error_detail_and_code(body: &str) -> (Option<String>, Option<String>) {
+// Some catalogs advertise "ultra" to clients before it is accepted by the
+// actual endpoint. Require both the rejected value and an explicit alternative.
+// Neither an arbitrary 400 nor text merely mentioning a level is sufficient.
+fn effort_fallback(err: &Value, message: &str) -> Option<(&'static str, &'static str)> {
+    let prefix = "[ReasoningEffortParam] [reasoning.effort] [invalid_enum_value]";
+    let code = err.get("code").and_then(Value::as_str);
+    let param = err.get("param").and_then(Value::as_str);
+    if code.is_some_and(|c| !matches!(c, "invalid_enum_value" | "invalid_request_error"))
+        || param.is_some_and(|p| p != "reasoning.effort")
+        || err
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| !matches!(t, "invalid_request_error" | "invalid_enum_value" | "error"))
+    {
+        return None;
+    }
+    let detail = match message.trim().strip_prefix(prefix) {
+        Some(rest) => rest.trim_start(),
+        None if code == Some("invalid_enum_value") && param == Some("reasoning.effort") => {
+            message.trim()
+        }
+        _ => return None,
+    };
+    let values = detail.strip_prefix("Invalid value: 'ultra'. Supported values are:")?;
+    let mut supports_max = false;
+    for level in values.trim().trim_end_matches('.').split(',') {
+        let level = level.trim().trim_start_matches("and ");
+        let level = level.strip_prefix('\'')?.strip_suffix('\'')?;
+        if level == "ultra" || !level.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        supports_max |= level == "max";
+    }
+    supports_max.then_some(("ultra", "max"))
+}
+
+#[derive(Default)]
+struct ProviderErrorDetail {
+    message: Option<String>,
+    code: Option<String>,
+    effort_fallback: Option<(&'static str, &'static str)>,
+}
+
+fn extract_error_detail_and_code(body: &str) -> ProviderErrorDetail {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         let msg = v
             .pointer("/error/message")
@@ -534,9 +606,18 @@ fn extract_error_detail_and_code(body: &str) -> (Option<String>, Option<String>)
             .or_else(|| v.get("code").and_then(Value::as_str))
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
-        return (msg, code);
+        let err = v.get("error").or_else(|| v.get("detail")).unwrap_or(&v);
+        let effort_fallback = msg.as_deref().and_then(|m| effort_fallback(err, m));
+        return ProviderErrorDetail {
+            message: msg,
+            code,
+            effort_fallback,
+        };
     }
-    (None, None)
+    ProviderErrorDetail {
+        effort_fallback: effort_fallback(&Value::Null, body),
+        ..Default::default()
+    }
 }
 
 fn is_transient_403(
@@ -610,7 +691,50 @@ async fn execute_stream_request<F, Fut, R, RFut, OnReset>(
     request: Value,
     text: F,
     reasoning: R,
+    on_reset: OnReset,
+) -> Result<Reply>
+where
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+    R: FnMut(String) -> RFut + Send,
+    RFut: Future<Output = Result<()>> + Send,
+    OnReset: FnMut() + Send,
+{
+    execute_stream_with_policy(client, store, selected, prompt, request, text, reasoning, on_reset, false).await
+}
+
+/// Compaction owns its own shrinking retry budget. Do not retry the same
+/// oversized prompt in the transport or start a second WebSocket retry loop.
+pub(crate) async fn generate_compaction(
+    client: &reqwest::Client,
+    store: &Store,
+    selected: &RegistryReply,
+    cache_key: &str,
+    turn_id: &str,
+    request: Value,
+) -> Result<Reply> {
+    let client = effective_client(client, &selected.model.spec.endpoint()?)?;
+    let prompt = Prompt {
+        effort: None, service_tier: None, cache_key: Some(cache_key), turn_id: Some(turn_id),
+        instructions: "", history: &[], files: &HashMap::new(), tools: &[],
+    };
+    execute_stream_with_policy(
+        &client, Some(store), selected, &prompt, request,
+        |_| std::future::ready(Ok(())), |_| std::future::ready(Ok(())), || {}, true,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_stream_with_policy<F, Fut, R, RFut, OnReset>(
+    client: &reqwest::Client,
+    store: Option<&Store>,
+    selected: &RegistryReply,
+    prompt: &Prompt<'_>,
+    request: Value,
+    text: F,
+    reasoning: R,
     mut on_reset: OnReset,
+    compact: bool,
 ) -> Result<Reply>
 where
     F: FnMut(String) -> Fut + Send,
@@ -654,7 +778,7 @@ where
                 );
             }
         };
-        if responses_ws::should_use(selected, &endpoint) {
+        if !compact && responses_ws::should_use(selected, &endpoint) {
             let ws_access = if is_chatgpt {
                 active_chatgpt.as_ref()
             } else {
@@ -898,7 +1022,16 @@ where
                 call = call.bearer_auth(key);
             }
 
-            let failure = match tokio::time::timeout(MODEL_FIRST_RESPONSE_TIMEOUT, call.send()).await {
+            let started = std::time::Instant::now();
+            let response = tokio::time::timeout(MODEL_FIRST_RESPONSE_TIMEOUT, call.send()).await;
+            if compact {
+                tracing::info!(
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    status = response.as_ref().ok().and_then(|r| r.as_ref().ok()).map(|r| r.status().as_u16()),
+                    "Compaction HTTP response headers"
+                );
+            }
+            let failure = match response {
                 Err(_) => {
                     use_fresh_client = true;
                     pre_header_failures += 1;
@@ -1121,10 +1254,10 @@ where
                         error
                     } else {
                         let body_text = read_error_body_snippet(response).await;
-                        let (parsed_detail, parsed_code) = body_text
+                        let detail = body_text
                             .as_deref()
                             .map(extract_error_detail_and_code)
-                            .unwrap_or((None, None));
+                            .unwrap_or_default();
                         let fallback_detail = if is_chatgpt && status == StatusCode::BAD_REQUEST {
                             body_text
                                 .as_deref()
@@ -1134,12 +1267,17 @@ where
                         } else {
                             None
                         };
-                        let error_msg = parsed_detail
+                        let error_msg = detail.message
                             .or(fallback_detail)
                             .unwrap_or_else(|| {
                                 format!("model service returned HTTP {}", status.as_u16())
                             });
-                        let error = Fault::upstream(error_msg);
+                        let mut error = Fault::upstream(error_msg);
+                        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+                            && parse_retry_after_ms(&headers).is_none()
+                        {
+                            error.effort_fallback = detail.effort_fallback;
+                        }
                         if is_chatgpt
                             && !upgraded_from_free
                             && is_chatgpt_model_unsupported_error(&error)
@@ -1177,7 +1315,7 @@ where
                                 is_chatgpt,
                                 &headers,
                                 body_text.as_deref(),
-                                parsed_code.as_deref(),
+                                detail.code.as_deref(),
                             )
                         {
                             transient_403_retries += 1;
@@ -1209,7 +1347,7 @@ where
                     describe_reqwest_send_error(&error)
                 }
             };
-            if attempt >= MODEL_MAX_ATTEMPTS {
+            if compact || attempt >= MODEL_MAX_ATTEMPTS {
                 return Err(failure);
             }
             retry_num += 1;

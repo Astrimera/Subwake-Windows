@@ -55,7 +55,8 @@ type NavRailAccent =
 interface TopNavItem {
   id: AppPageId;
   labelKey: string;
-  shortcut: string;
+  shortcutKey: string;
+  startsGroup?: boolean;
   accent: NavRailAccent;
   renderIcon: () => React.ReactNode;
 }
@@ -64,67 +65,73 @@ const TOP_NAV_ITEMS: TopNavItem[] = [
   {
     id: "subwake",
     labelKey: "nav.subwake",
-    shortcut: "Ctrl+1",
+    shortcutKey: "1",
     accent: "indigo",
-    renderIcon: () => <SubwakeMarkSmall size={19} />,
+    renderIcon: () => <SubwakeMarkSmall size={22} />,
   },
   {
     id: "quick",
     labelKey: "nav.quick",
-    shortcut: "Ctrl+2",
+    shortcutKey: "2",
     accent: "amber",
-    renderIcon: () => <IconZap size={17} />,
+    renderIcon: () => <IconZap size={20} />,
   },
   {
     id: "skills",
+    startsGroup: true,
     labelKey: "nav.skills",
-    shortcut: "Ctrl+3",
+    shortcutKey: "3",
     accent: "blue",
-    renderIcon: () => <IconBook size={17} />,
+    renderIcon: () => <IconBook size={20} />,
   },
   {
     id: "plugins",
     labelKey: "nav.plugins",
-    shortcut: "Ctrl+4",
+    shortcutKey: "4",
     accent: "purple",
-    renderIcon: () => <IconPuzzle size={17} />,
+    renderIcon: () => <IconPuzzle size={20} />,
   },
   {
     id: "mcp",
     labelKey: "nav.mcp",
-    shortcut: "Ctrl+5",
+    shortcutKey: "5",
     accent: "cyan",
-    renderIcon: () => <IconPlug size={17} />,
+    renderIcon: () => <IconPlug size={20} />,
   },
   {
     id: "agents",
     labelKey: "nav.agents",
-    shortcut: "Ctrl+6",
+    shortcutKey: "6",
     accent: "emerald",
-    renderIcon: () => <IconUsers size={17} />,
+    renderIcon: () => <IconUsers size={20} />,
   },
   {
     id: "automations",
+    startsGroup: true,
     labelKey: "nav.automations",
-    shortcut: "Ctrl+7",
+    shortcutKey: "7",
     accent: "coral",
-    renderIcon: () => <IconCalendar size={17} />,
+    renderIcon: () => <IconCalendar size={20} />,
   },
   {
     id: "monitor",
     labelKey: "nav.monitor",
-    shortcut: "Ctrl+8",
+    shortcutKey: "8",
     accent: "rose",
-    renderIcon: () => <IconActivity size={17} />,
+    renderIcon: () => <IconActivity size={20} />,
   },
   {
     id: "browser",
     labelKey: "nav.browser",
-    shortcut: "Ctrl+9",
+    shortcutKey: "9",
     accent: "violet",
-    renderIcon: () => <IconGlobe size={17} />,
+    renderIcon: () => <IconGlobe size={20} />,
   },
 ];
+
+export function navRailPageForKey(key: string): AppPageId | undefined {
+  return TOP_NAV_ITEMS.find((item) => item.shortcutKey === key)?.id;
+}
 
 function formatBadgeCount(count: number): string {
   return count > 99 ? "99+" : String(count);
@@ -146,6 +153,16 @@ export const NavRail = React.memo(function NavRail({
   builtinBrowserStatus = null,
 }: NavRailProps) {
   const { t } = useI18n();
+  const activeButton = React.useRef<HTMLButtonElement>(null);
+
+  React.useEffect(() => {
+    // At high zoom a shortcut can select a destination outside the visible rail.
+    const button = activeButton.current;
+    const list = button?.parentElement;
+    if (list && list.scrollHeight > list.clientHeight) {
+      button?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }, [activePage]);
 
   const nativeTone: "ready" | "starting" | "error" | "stopped" =
     nativeStatus.state === "ready"
@@ -193,18 +210,23 @@ export const NavRail = React.memo(function NavRail({
               ? (builtinBrowserStatus?.tab_count || 1)
               : runningAutomationsCount;
 
-          const ariaLabel = showUnread
-            ? `${label} (${t("sidebar.unreadLabel", { count: unreadForItem })})`
-            : label;
+          const countLabel = showUnread
+            ? t("sidebar.unreadLabel", { count: unreadForItem })
+            : showApprovals
+              ? t("sidebar.projectNeedsApproval", { count: pendingApprovalsCount })
+              : "";
 
           return (
             <button
               key={item.id}
+              ref={isActive ? activeButton : undefined}
               disabled={item.id === "quick" && !quickSupported}
               type="button"
               className={cn("cy-navrail-btn", isActive && "is-active")}
               data-accent={item.accent}
-              aria-label={ariaLabel}
+              data-group-start={item.startsGroup}
+              aria-label={countLabel ? `${label} (${countLabel})` : label}
+              aria-keyshortcuts={`Control+${item.shortcutKey}`}
               aria-current={isActive ? "page" : undefined}
               onClick={() => onSelectPage(item.id)}
             >
@@ -231,12 +253,13 @@ export const NavRail = React.memo(function NavRail({
 
               <span className="cy-navrail-tooltip" role="tooltip">
                 <span>{label}</span>
+                {showApprovals && <span>{countLabel}</span>}
                 {showPulse ? (
                   <span className="cy-navrail-tooltip-count cy-tabular">
                     {pulseCount}
                   </span>
                 ) : null}
-                <kbd className="cy-navrail-kbd">{item.shortcut}</kbd>
+                <kbd className="cy-navrail-kbd">Ctrl+{item.shortcutKey}</kbd>
               </span>
             </button>
           );
@@ -404,12 +427,13 @@ export const NavRail = React.memo(function NavRail({
           className={cn("cy-navrail-btn", activePage === "settings" && "is-active")}
           data-accent="slate"
           aria-label={t("nav.settings")}
+          aria-keyshortcuts="Control+,"
           aria-current={activePage === "settings" ? "page" : undefined}
           onClick={() => onSelectPage("settings")}
         >
           <span className="cy-navrail-active-bar" aria-hidden="true" />
           <span className="cy-navrail-icon" aria-hidden="true">
-            <IconSettings size={17} />
+            <IconSettings size={20} />
           </span>
           <span className="cy-navrail-tooltip" role="tooltip">
             <span>{t("nav.settings")}</span>

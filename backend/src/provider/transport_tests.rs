@@ -20,6 +20,48 @@ use std::{
     time::Duration,
 };
 
+#[test]
+fn effort_recovery_requires_an_explicit_rejection_and_no_started_output() {
+    let rejection = "Invalid value: 'ultra'. Supported values are: 'none', 'xhigh', and 'max'.";
+    let prefix = "[ReasoningEffortParam] [reasoning.effort] [invalid_enum_value]";
+    let err = json!({"param":"reasoning.effort","code":"invalid_enum_value","message":rejection});
+    let classify =
+        |err: &serde_json::Value| super::responses::classify_stream_error(Some(err), "unspecified");
+    let fallback = Some(("ultra", "max"));
+    let http = json!({"error": err}).to_string();
+    assert_eq!(
+        super::extract_error_detail_and_code(&http).effort_fallback,
+        fallback
+    );
+    assert_eq!(classify(&err).effort_fallback, fallback);
+    assert_eq!(
+        classify(&json!(format!("{prefix} {rejection}"))).effort_fallback,
+        fallback
+    );
+    for invalid in [
+        json!({"param":"verbosity","code":"invalid_enum_value","message":rejection}),
+        json!({"param":"reasoning.effort","code":"invalid_enum_value","message":rejection.replace("max", "high")}),
+        json!({"param":"reasoning.effort","code":"invalid_enum_value","message":rejection.replace("ultra", "xhigh")}),
+        json!({"code":"invalid_api_key","message":format!("{prefix} {rejection}")}),
+        json!({"code":"rate_limit_exceeded","message":format!("{prefix} {rejection}")}),
+        json!({"type":"invalid_request_error","retry_after":90,"message":format!("{prefix} {rejection}")}),
+        json!({"message":format!("{prefix} {rejection} Other error.")}),
+        json!({"message":rejection}),
+    ] {
+        assert!(classify(&invalid).effort_fallback.is_none(), "{invalid}");
+    }
+    let mut stream = super::responses::ResponseEvents::default();
+    stream
+        .push_event(json!({"type":"response.output_text.delta","delta":"partial"}))
+        .unwrap();
+    let error = stream
+        .push_event(json!({"type":"response.failed","response":{"error":err}}))
+        .err()
+        .unwrap();
+    assert!(error.effort_fallback.is_none());
+    assert!(!error.is_transient_transport());
+}
+
 #[derive(Clone, Copy, Debug)]
 enum FirstResponse {
     NoHeaders,

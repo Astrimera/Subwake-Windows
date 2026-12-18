@@ -1,5 +1,5 @@
-import type { ProjectRemovalTarget } from "../RemoveProjectDialog";
-import { addLocalProject } from "../../lib/localProjects";
+import type { SettingsSectionId, SettingsTarget } from "../../lib/settingsSearch";
+import { measureChatTitle } from "../../lib/composerDraft";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AccountsState,
@@ -17,7 +17,6 @@ import type {
   NativeMemoryStatus,
   NativePermissionProfile,
   DesktopUpdateStatus,
-  NativeProject,
   NativeRateLimitSnapshot,
   NativeRateLimitWindow,
   NativeRateLimitsResponse,
@@ -37,9 +36,9 @@ import type {
   V1ModelCapabilities,
   V1ModelService,
   V1OrchestrationSettings,
+  V1PromptInjectionSettings,
   V1GlobalPermissionPatch,
   V1GlobalPermissions,
-  V1Project,
   V1ServiceDiscoverResponse,
   V1ServiceInput,
   V1SummarySettings,
@@ -48,13 +47,14 @@ import type {
 import { ModelCredentialFields } from "../ModelCredentialFields";
 import type { ModelCredentialDraft } from "../../lib/modelCredentialDraft";
 import { useI18n } from "../../i18n";
+import { apiProviderName, modelLabel } from "../../lib/modelSelection";
+import { useModelFilter } from "../ModelFilter";
 import { ModelProbeStatus } from "../ModelProbeStatus";
 import { UpdateSettings } from "./UpdateSettings";
 import {
   apiRequest,
   desktopBridge,
   hasDesktopBridge,
-  makeRequestId,
 } from "../../lib/ipc";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
 import {
@@ -63,11 +63,12 @@ import {
   type BatchModelProbeProgress,
 } from "../../lib/modelBatchProbe";
 import {
+  filterModelEffortsByCapabilities,
   parseTopLevelTomlStrings,
   saveDefaultPolicyPrefs,
   upsertTopLevelTomlString,
 } from "../../lib/v1Adapters";
-import { basename, cn, formatBytes, normalizePath } from "../../lib/format";
+import { cn, formatBytes } from "../../lib/format";
 import {
   getActivePrismToneConfig,
   isDefaultPrismToneConfig,
@@ -137,12 +138,16 @@ import { PermissionMatrix } from "../PermissionMatrix";
 import { ProjectHookPermission } from "./ProjectHookPermission";
 import { AgentArchitectureSettingsSection } from "./AgentArchitectureSettingsSection";
 import { CliWorkersPanel, type StartCliChatOptions } from "./CliWorkersPanel";
+import type { DesktopPromptTarget } from "../../lib/desktopWorkers";
 import { IntensitySettingsSection } from "./IntensitySettingsSection";
 import { OrchestrationSettingsSection } from "./OrchestrationSettingsSection";
+import { PromptInjectionSettingsSection } from "./PromptInjectionSettingsSection";
 import "../../styles/modals.css";
+import { handleRadioKeyDown } from "../../lib/radioGroup";
+import { SnowControls, type SnowControlProps } from "../SnowControls";
 import "../../styles/settings.css";
 
-export interface SettingsPageProps {
+export interface SettingsPageProps extends SnowControlProps {
   desktopUpdate?: DesktopUpdateStatus | null;
   themePref: ThemePreference;
   onChangeTheme: (theme: ThemePreference) => void;
@@ -150,6 +155,8 @@ export interface SettingsPageProps {
   onChangeAccentColor?: (hex: string) => void;
   ui3dMode?: boolean;
   onToggleUi3dMode?: (next?: boolean) => void;
+  christmasMode: boolean;
+  onToggleChristmasMode: (enabled: boolean) => void;
   prismSettings?: PrismSettings;
   onUpdatePrismSettings?: (patch: {
     tone?: PrismTone;
@@ -157,17 +164,17 @@ export interface SettingsPageProps {
     toneConfig?: Partial<PrismToneConfig>;
   }) => void;
   onResetPrismSettings?: () => void;
-  requestedSection?: { section: SettingsSectionId; nonce: number } | null;
+  requestedSection?: SettingsTarget & { nonce: number; desktop?: DesktopPromptTarget } | null;
+  onDesktopTargetHandled?: () => void;
   uiScale?: UiScale;
   onChangeUiScale?: (scale: UiScale) => void;
   chatDensity?: ChatDensity;
   onChangeChatDensity?: (density: ChatDensity) => void;
   connections: ModelConnections | null;
   onConnectionsUpdated: () => void;
-  v1Projects: V1Project[];
   projects: LocalProject[];
-  onProjectsUpdated: (projects: LocalProject[]) => void;
-  onRemoveProject: (project: ProjectRemovalTarget) => void;
+  onAddProject: () => Promise<unknown>;
+  onRemoveProject: (project: LocalProject) => void;
   backendReady?: boolean;
   backendError?: string;
   onReconnectBackend?: () => void;
@@ -176,6 +183,7 @@ export interface SettingsPageProps {
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1Capabilities?: V1Capabilities | null;
   v1Models?: V1Model[];
+  capabilitiesByModel?: Record<string, V1ModelCapabilities>;
   v1ChatgptAuth?: V1ChatgptAuthStatus | null;
   summarySettings?: V1SummarySettings | null;
   globalPermissions?: V1GlobalPermissions | null;
@@ -186,6 +194,8 @@ export interface SettingsPageProps {
   onCoordinatorProfileSaved?: (profile: V1CoordinatorProfile) => void;
   v1OrchestrationSettings?: V1OrchestrationSettings | null;
   onOrchestrationSettingsSaved?: (settings: V1OrchestrationSettings) => void;
+  v1PromptInjectionSettings?: V1PromptInjectionSettings | null;
+  onPromptInjectionSettingsSaved?: (settings: V1PromptInjectionSettings) => void;
   onModelPreferencesSaved?: (slots: (string | null)[]) => void;
   onV1Refresh?: () => Promise<void> | void;
   liveCliTurns?: Record<string, V1CliStatusSnapshot>;
@@ -194,29 +204,6 @@ export interface SettingsPageProps {
   onCancelRun?: (runId: string) => Promise<void> | void;
 }
 
-type SettingsSectionId =
-  | "account"
-  | "models"
-  | "cli"
-  | "intensity"
-  | "orchestration"
-  | "architecture"
-  | "general"
-  | "permissions"
-  | "projects"
-  | "memory";
-
-interface MergedProjectEntry {
-  key: string;
-  path: string;
-  label: string;
-  nativeId?: string;
-  localId?: string;
-  v1Id?: string;
-  isNative: boolean;
-  isLocal: boolean;
-  isV1: boolean;
-}
 
 interface V1ServiceDraft extends ModelCredentialDraft {
   name: string;
@@ -673,35 +660,6 @@ function readInitialChatDensity(): ChatDensity {
   return "default";
 }
 
-function handleRadioKeyDown<T extends string>(
-  e: React.KeyboardEvent<HTMLButtonElement>,
-  options: ReadonlyArray<{ value: T }>,
-  currentIndex: number,
-  onSelect: (value: T) => void
-) {
-  if (
-    e.key !== "ArrowLeft" &&
-    e.key !== "ArrowRight" &&
-    e.key !== "Home" &&
-    e.key !== "End"
-  ) {
-    return;
-  }
-  e.preventDefault();
-  const count = options.length;
-  let nextIdx = currentIndex;
-  if (e.key === "ArrowRight") nextIdx = (currentIndex + 1) % count;
-  else if (e.key === "ArrowLeft") nextIdx = (currentIndex - 1 + count) % count;
-  else if (e.key === "Home") nextIdx = 0;
-  else if (e.key === "End") nextIdx = count - 1;
-  const target = options[nextIdx];
-  if (target) {
-    onSelect(target.value);
-    const parent = e.currentTarget.parentElement;
-    const buttons = parent?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
-    buttons?.[nextIdx]?.focus();
-  }
-}
 
 export function SettingsPage({
   desktopUpdate,
@@ -711,19 +669,26 @@ export function SettingsPage({
   onChangeAccentColor,
   ui3dMode = false,
   onToggleUi3dMode,
+  christmasMode,
+  onToggleChristmasMode,
+  snowPlayEnabled,
+  onToggleSnowPlay,
+  snowDensity,
+  onChangeSnowDensity,
+  onClearSnow,
   prismSettings,
   onUpdatePrismSettings,
   onResetPrismSettings,
   requestedSection = null,
+  onDesktopTargetHandled,
   uiScale,
   onChangeUiScale,
   chatDensity,
   onChangeChatDensity,
   connections,
   onConnectionsUpdated,
-  v1Projects,
   projects,
-  onProjectsUpdated,
+  onAddProject,
   onRemoveProject,
   backendReady = true,
   backendError = "",
@@ -733,6 +698,7 @@ export function SettingsPage({
   onNotify,
   v1Capabilities = null,
   v1Models,
+  capabilitiesByModel,
   v1ChatgptAuth = null,
   summarySettings = null,
   globalPermissions,
@@ -743,6 +709,8 @@ export function SettingsPage({
   onCoordinatorProfileSaved,
   v1OrchestrationSettings = null,
   onOrchestrationSettingsSaved,
+  v1PromptInjectionSettings = null,
+  onPromptInjectionSettingsSaved,
   onModelPreferencesSaved,
   onV1Refresh,
   liveCliTurns,
@@ -757,6 +725,10 @@ export function SettingsPage({
   );
 
   const [section, setSection] = useState<SettingsSectionId>("models");
+  const [edited, setEdited] = useState<Partial<Record<SettingsSectionId, boolean>>>({});
+  const trackDraft = useCallback((id: SettingsSectionId, dirty: boolean) => {
+    setEdited((prev) => Boolean(prev[id]) === dirty ? prev : { ...prev, [id]: dirty });
+  }, []);
   const lastRequestedSectionNonceRef = useRef<number | null>(null);
   const [prismStudioExpanded, setPrismStudioExpanded] = useState<boolean>(false);
 
@@ -776,14 +748,12 @@ export function SettingsPage({
     setCoordinatorNameError("");
   }, [v1CoordinatorProfile?.name, v1CoordinatorProfile?.revision]);
 
+  const coordinatorTitle = measureChatTitle(coordinatorNameDraft, true);
+  const coordinatorWarning = coordinatorTitle.tooLong || coordinatorTitle.invalid
+    ? t("settings.coordinatorNameRequired") : coordinatorNameError;
   const handleSaveCoordinatorName = useCallback(async () => {
-    const trimmed = coordinatorNameDraft.trim();
-    const chars = Array.from(trimmed);
-    const hasControl = chars.some((ch) => {
-      const code = ch.codePointAt(0) ?? 0;
-      return code < 32 || code === 127;
-    });
-    if (chars.length === 0 || chars.length > 32 || hasControl) {
+    const { title: trimmed, valid } = measureChatTitle(coordinatorNameDraft, true);
+    if (!valid) {
       setCoordinatorNameError(t("settings.coordinatorNameRequired"));
       return;
     }
@@ -809,6 +779,32 @@ export function SettingsPage({
     lastRequestedSectionNonceRef.current = requestedSection.nonce;
     setSection(requestedSection.section);
   }, [requestedSection]);
+
+  const paneRef = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const pane = paneRef.current;
+    if (!pane) return;
+    const anchor = requestedSection?.section === section ? requestedSection.anchor : undefined;
+    const target = anchor ? pane.querySelector<HTMLElement>(`[data-setting="${anchor}"]`) : null;
+    if (!target) {
+      pane.scrollTop = 0;
+      return;
+    }
+    const frame = requestAnimationFrame(() => {
+      const row = target.closest<HTMLElement>(".cy-setting-row, .cy-page-card") ?? target;
+      // Only scroll the settings pane. Scrolling its ancestors can move the 3D room.
+      pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top - 20;
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      row.setAttribute("data-jump", "true");
+    });
+    const timer = window.setTimeout(() => pane.querySelector("[data-jump]")?.removeAttribute("data-jump"), 1800);
+    return () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      pane.querySelector("[data-jump]")?.removeAttribute("data-jump");
+    };
+  }, [section, requestedSection]);
 
   // Account & Usage state
   const [accountInfo, setAccountInfo] = useState<NativeAccountInfo | null>(null);
@@ -862,6 +858,7 @@ export function SettingsPage({
   );
   const [closeToTray, setCloseToTray] = useState(true);
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
+  const [notificationPreviews, setNotificationPreviews] = useState(true);
   const [prefsBusy, setPrefsBusy] = useState(false);
 
   const activeUiScale: UiScale = uiScale ?? localUiScale;
@@ -886,6 +883,7 @@ export function SettingsPage({
   const [rawConfigExists, setRawConfigExists] = useState(false);
   const [rawConfigContent, setRawConfigContent] = useState("");
   const configRevision = useRef("");
+  const configOperation = useRef(false);
   const [rawConfigSavedContent, setRawConfigSavedContent] = useState("");
   const [rawConfigLoaded, setRawConfigLoaded] = useState(false);
   const [rawConfigLoading, setRawConfigLoading] = useState(false);
@@ -899,17 +897,7 @@ export function SettingsPage({
   const [savingConfigKey, setSavingConfigKey] = useState<string | null>(null);
 
   // Projects state
-  const [nativeProjects, setNativeProjects] = useState<NativeProject[]>([]);
   const [projectsBusy, setProjectsBusy] = useState(false);
-
-  useEffect(() => {
-    if (section !== "projects") return;
-    let current = true;
-    void desktopBridge.listProjects().then((items) => {
-      if (current) onProjectsUpdated(items);
-    }).catch(() => {});
-    return () => { current = false; };
-  }, [section, onProjectsUpdated]);
 
   // Memory, Experimental Features & Diagnostics state
   const [memoryStatus, setMemoryStatus] = useState<NativeMemoryStatus | null>(null);
@@ -925,7 +913,11 @@ export function SettingsPage({
   // Rust v1 Backend State (Models, Shared Services, Capabilities, Summary, Projects & Legacy Import)
   const [localV1Caps, setLocalV1Caps] = useState<V1Capabilities | null>(v1Capabilities);
   const [v1Health, setV1Health] = useState<V1Health | null>(null);
+  const diagnosticRequest = useRef(0);
   const [v1DiagLoading, setV1DiagLoading] = useState(false);
+  const [diagnosticState, setDiagnosticState] = useState<
+    "unchecked" | "ready" | "offline" | "notReady" | "missingHealth" | "missingCapabilities"
+  >("unchecked");
   const [v1ModelsList, setV1ModelsList] = useState<V1Model[]>(v1Models || []);
   const [v1Services, setV1Services] = useState<V1ModelService[]>([]);
   const [v1ServicesSupported, setV1ServicesSupported] = useState(
@@ -966,6 +958,13 @@ export function SettingsPage({
   const v1BatchProbeAbortRef = useRef<AbortController | null>(null);
   const [v1OpenCapsId, setV1OpenCapsId] = useState<string | null>(null);
   const [v1CapsByModel, setV1CapsByModel] = useState<Record<string, V1ModelCapabilities>>({});
+  const routingModels = useMemo(() => (v1Models ?? []).map((model) => ({
+    ...model,
+    spec: {
+      ...model.spec,
+      efforts: filterModelEffortsByCapabilities(model, capabilitiesByModel?.[model.id] ?? v1CapsByModel[model.id]),
+    },
+  })), [v1Models, capabilitiesByModel, v1CapsByModel]);
   const [v1LoadingCapsId, setV1LoadingCapsId] = useState<string | null>(null);
   const [v1ProbingCapsId, setV1ProbingCapsId] = useState<string | null>(null);
   const [v1SavingOverrideKey, setV1SavingOverrideKey] = useState<string | null>(null);
@@ -992,6 +991,7 @@ export function SettingsPage({
     rawConfigLoaded && rawConfigContent !== rawConfigSavedContent;
   const rawConfigDirtyRef = useRef(rawConfigDirty);
   rawConfigDirtyRef.current = rawConfigDirty;
+  useEffect(() => trackDraft("permissions", rawConfigDirty), [rawConfigDirty, trackDraft]);
   const rawConfigLoadedRef = useRef(rawConfigLoaded);
   rawConfigLoadedRef.current = rawConfigLoaded;
 
@@ -1032,6 +1032,7 @@ export function SettingsPage({
           if (!cancelled && prefs) {
             setCloseToTray(prefs.closeToTray !== false);
             setNotificationsEnabled(prefs.notificationsEnabled !== false);
+            setNotificationPreviews(prefs.notificationPreviews !== false);
             return;
           }
         } catch {
@@ -1089,8 +1090,9 @@ export function SettingsPage({
   }, []);
 
   // Load raw ~/.codex/config.toml file safely via Electron desktop bridge
-  const loadRawConfig = useCallback(async () => {
-    if (!hasDesktopBridge()) return;
+  const loadRawConfig = useCallback(async (discard = false) => {
+    if (!hasDesktopBridge() || configOperation.current || (rawConfigDirtyRef.current && !discard)) return;
+    configOperation.current = true;
     setRawConfigLoading(true);
     setRawConfigError("");
     try {
@@ -1111,6 +1113,7 @@ export function SettingsPage({
       setRawConfigError(msg);
       notifyRef.current?.(msg, "error");
     } finally {
+      configOperation.current = false;
       setRawConfigLoading(false);
     }
   }, []);
@@ -1127,10 +1130,6 @@ export function SettingsPage({
       setPermissionsLoading(false);
     }
   }, [loadRawConfig]);
-
-  const loadNativeProjects = useCallback(async () => {
-    setNativeProjects([]);
-  }, []);
 
   const loadMemorySection = useCallback(async () => {
     setMemoryLoading(false);
@@ -1165,26 +1164,32 @@ export function SettingsPage({
 
   const loadV1Diagnostics = useCallback(async () => {
     if (!hasV1Bridge) return;
+    const request = ++diagnosticRequest.current;
     setV1DiagLoading(true);
     try {
       const [capsRes, healthRes] = await Promise.allSettled([
         v1Api.capabilities(),
         v1Api.health(),
       ]);
-      if (capsRes.status === "fulfilled" && capsRes.value) {
-        setLocalV1Caps(capsRes.value);
-        setV1BackendAvailable(true);
-        if (Array.isArray(capsRes.value.features) && capsRes.value.features.length > 0) {
-          setV1ServicesSupported(hasV1Feature(capsRes.value, "model_services"));
-          setV1CapsSupported(hasV1Feature(capsRes.value, "model_capabilities"));
+      if (request !== diagnosticRequest.current) return;
+      const caps = capsRes.status === "fulfilled" ? capsRes.value : null;
+      const health = healthRes.status === "fulfilled" ? healthRes.value : null;
+      setV1Health(health);
+      if (caps) {
+        setLocalV1Caps(caps);
+        if (caps.features?.length) {
+          setV1ServicesSupported(hasV1Feature(caps, "model_services"));
+          setV1CapsSupported(hasV1Feature(caps, "model_capabilities"));
         }
       }
-      if (healthRes.status === "fulfilled" && healthRes.value) {
-        setV1Health(healthRes.value);
-        setV1BackendAvailable(true);
-      }
+      if (caps || health) setV1BackendAvailable(true);
+      // Startup capabilities can still drive navigation, but cannot certify
+      // the result of a later live health check.
+      setDiagnosticState(!health ? (caps ? "missingHealth" : "offline")
+        : health.status !== "ready" ? "notReady"
+        : caps ? "ready" : "missingCapabilities");
     } finally {
-      setV1DiagLoading(false);
+      if (request === diagnosticRequest.current) setV1DiagLoading(false);
     }
   }, [hasV1Bridge]);
 
@@ -1219,24 +1224,15 @@ export function SettingsPage({
     }
   }, [hasV1Bridge, effectiveV1Caps]);
 
-  // Fetch Rust v1 data lazily on section switch & initial mount
+  // Consumers of a new capabilities object must not trigger another check.
+  const haveCapabilities = Boolean(effectiveV1Caps);
   useEffect(() => {
-    if (!hasV1Bridge) return;
-    if (!effectiveV1Caps) {
-      void loadV1Diagnostics();
-    }
-    if (section === "models") {
-      void loadV1ModelsSection();
-    } else if (section === "memory") {
-      void loadV1Diagnostics();
-    }
-  }, [
-    section,
-    hasV1Bridge,
-    effectiveV1Caps,
-    loadV1ModelsSection,
-    loadV1Diagnostics,
-  ]);
+    if (hasV1Bridge && (section === "memory" || !haveCapabilities)) void loadV1Diagnostics();
+  }, [section, hasV1Bridge, haveCapabilities, loadV1Diagnostics]);
+
+  useEffect(() => {
+    if (hasV1Bridge && section === "models") void loadV1ModelsSection();
+  }, [section, hasV1Bridge, loadV1ModelsSection]);
 
   // Subscribe to Rust v1 SSE events for live settings sync
   useEffect(() => {
@@ -1332,8 +1328,6 @@ export function SettingsPage({
     if (!nativeReady) return;
     if (section === "account") {
       void loadAccountSection();
-    } else if (section === "projects") {
-      void loadNativeProjects();
     } else if (section === "memory") {
       void loadMemorySection();
     }
@@ -1342,22 +1336,8 @@ export function SettingsPage({
     nativeReady,
     connections?.chatgpt,
     loadAccountSection,
-    loadNativeProjects,
     loadMemorySection,
   ]);
-
-  // Lazy-load raw ~/.codex/config.toml when user expands the raw editor card
-  useEffect(() => {
-    if (
-      section === "permissions" &&
-      rawConfigOpen &&
-      !rawConfigLoaded &&
-      !rawConfigLoading &&
-      hasDesktopBridge()
-    ) {
-      void loadRawConfig();
-    }
-  }, [section, rawConfigOpen, rawConfigLoaded, rawConfigLoading, loadRawConfig]);
 
   useEffect(() => {
     return () => {
@@ -1834,6 +1814,9 @@ export function SettingsPage({
     [v1Services]
   );
 
+  const modelFilter = useModelFilter(v1ModelsList, v1ServicesById);
+  const serviceNameSize = new TextEncoder().encode(svcDraft.name.trim()).byteLength;
+
   const v1LinkedCountByService = useMemo(() => {
     const counts = new Map<string, number>();
     for (const m of v1ModelsList) {
@@ -1911,7 +1894,7 @@ export function SettingsPage({
   }, []);
 
   const handleProbeAllV1Models = useCallback(async () => {
-    const ids = v1ModelsList.map((m) => m.id);
+    const ids = modelFilter.visible.map((m) => m.id);
     if (ids.length === 0 || v1BatchProbeRunning) return;
 
     v1BatchProbeAbortRef.current?.abort();
@@ -1992,7 +1975,7 @@ export function SettingsPage({
         void onV1RefreshRef.current?.();
       }
     }
-  }, [v1ModelsList, v1BatchProbeRunning, loadV1ModelsSection, t]);
+  }, [modelFilter.visible, v1BatchProbeRunning, loadV1ModelsSection, t]);
 
   const handleToggleV1CapsDrawer = useCallback(
     async (modelId: string) => {
@@ -2109,7 +2092,7 @@ export function SettingsPage({
       event.preventDefault();
       const name = svcDraft.name.trim();
       const url = svcDraft.url.trim();
-      if (!name || !url) return;
+      if (!name || !url || new TextEncoder().encode(name).byteLength > 128) return;
       const payload: V1ServiceInput = {
         name,
         url,
@@ -2175,7 +2158,7 @@ export function SettingsPage({
   }, []);
 
   const handleRegisterV1Discovered = useCallback(
-    async (svc: V1ModelService, upstreamId: string) => {
+    async (svc: V1ModelService, upstreamId: string, efforts?: string[] | null) => {
       const key = `${svc.id}::${upstreamId}`;
       setSvcRegisteringKey(key);
       try {
@@ -2186,7 +2169,7 @@ export function SettingsPage({
             url: svc.url,
             wire: svcDiscoverWire,
             context_tokens: 64000,
-            efforts: [],
+            efforts: efforts ?? [],
             image_input: false,
             stream: true,
           },
@@ -2292,20 +2275,17 @@ export function SettingsPage({
     }
   }, [closeToTray, prefsBusy]);
 
-  const handleToggleNotifications = useCallback(async () => {
+  const handleToggleNotifications = useCallback(async (preview = false) => {
     if (prefsBusy) return;
-    const next = !notificationsEnabled;
-    setNotificationsEnabled(next);
+    const next = preview ? !notificationPreviews : !notificationsEnabled;
+    const apply = preview ? setNotificationPreviews : setNotificationsEnabled;
+    apply(next);
     setPrefsBusy(true);
     try {
-      const res = await desktopBridge.setDesktopPreferences({
-        notificationsEnabled: next,
-      });
-      setNotificationsEnabled(
-        typeof res?.notificationsEnabled === "boolean"
-          ? res.notificationsEnabled
-          : next
-      );
+      const res = await desktopBridge.setDesktopPreferences(preview
+        ? { notificationPreviews: next } : { notificationsEnabled: next });
+      setNotificationsEnabled(res.notificationsEnabled !== false);
+      setNotificationPreviews(res.notificationPreviews !== false);
       if (
         typeof res?.closeToTray === "boolean" &&
         window.subwake?.setDesktopPreferences
@@ -2313,12 +2293,12 @@ export function SettingsPage({
         setCloseToTray(res.closeToTray);
       }
     } catch (err) {
-      setNotificationsEnabled(!next);
+      apply(!next);
       notifyRef.current?.(errorMessage(err), "error");
     } finally {
       setPrefsBusy(false);
     }
-  }, [notificationsEnabled, prefsBusy]);
+  }, [notificationsEnabled, notificationPreviews, prefsBusy]);
 
   /* ------------------------------------------------------------------------ */
   /* Permissions & Sandbox Actions                                            */
@@ -2326,7 +2306,8 @@ export function SettingsPage({
 
   const handleConfigWrite = useCallback(
     async (keyPath: string, value: unknown) => {
-      if (!hasDesktopBridge() || savingConfigKey !== null) return;
+      if (!hasDesktopBridge() || configOperation.current || savingConfigKey !== null) return;
+      configOperation.current = true;
       setSavingConfigKey(keyPath);
       setRawConfigError("");
       try {
@@ -2360,10 +2341,13 @@ export function SettingsPage({
         saveDefaultPolicyPrefs(parsed);
         notifyRef.current?.(t("settings.rawConfigSaved"), "success");
       } catch (err) {
-        const msg = errorMessage(err);
+        const detail = errorMessage(err);
+        const msg = detail.includes("Cannot safely update this entry")
+          ? t("settings.configManual") : detail;
         setRawConfigError(msg);
         notifyRef.current?.(msg, "error");
       } finally {
+        configOperation.current = false;
         setSavingConfigKey(null);
       }
     },
@@ -2371,30 +2355,37 @@ export function SettingsPage({
   );
 
   const handleSaveRawConfig = useCallback(async () => {
-    if (!hasDesktopBridge() || rawConfigSaving || rawConfigLoading) return;
+    if (!hasDesktopBridge() || configOperation.current || !rawConfigDirty || rawConfigSaving || rawConfigLoading) return;
+    configOperation.current = true;
     setRawConfigSaving(true);
     setRawConfigError("");
     try {
-      const res = await desktopBridge.saveCodexConfig(rawConfigContent, configRevision.current);
+      // Textareas expose LF regardless of the file's line endings.
+      const content = rawConfigSavedContent.includes("\r\n")
+        ? rawConfigContent.replace(/\r?\n/g, "\r\n") : rawConfigContent;
+      const res = await desktopBridge.saveCodexConfig(content, configRevision.current);
       configRevision.current = res.revision;
       if (res?.path) {
         setRawConfigPath(res.path);
       }
-      const parsed = parseTopLevelTomlStrings(rawConfigContent);
+      const parsed = parseTopLevelTomlStrings(content);
       setRawConfigExists(true);
-      setRawConfigSavedContent(rawConfigContent);
+      setRawConfigContent(content);
+      setRawConfigSavedContent(content);
       setRawConfigLoaded(true);
       setNativeConfig(parsed);
       saveDefaultPolicyPrefs(parsed);
       notifyRef.current?.(t("settings.rawConfigSaved"), "success");
     } catch (err) {
-      const msg = errorMessage(err);
+      const msg = errorMessage(err).includes("Configuration changed on disk")
+        ? t("settings.configChanged") : errorMessage(err);
       setRawConfigError(msg);
       notifyRef.current?.(msg, "error");
     } finally {
+      configOperation.current = false;
       setRawConfigSaving(false);
     }
-  }, [rawConfigContent, rawConfigSaving, rawConfigLoading, t]);
+  }, [rawConfigContent, rawConfigSavedContent, rawConfigDirty, rawConfigSaving, rawConfigLoading, t]);
 
   const handleCopyLayerJson = useCallback(async (layerKey: string, text: string) => {
     try {
@@ -2428,104 +2419,19 @@ export function SettingsPage({
   /* Projects Actions                                                         */
   /* ------------------------------------------------------------------------ */
 
-  const mergedProjects = useMemo<MergedProjectEntry[]>(() => {
-    const map = new Map<string, MergedProjectEntry>();
+  const sortedProjects = useMemo(
+    () => [...projects].sort((a, b) => a.label.localeCompare(b.label)), [projects]
+  );
 
-    for (const vp of v1Projects) {
-      if (!vp.root) continue;
-      const key = normalizePath(vp.root);
-      if (!key) continue;
-      map.set(key, {
-        key,
-        path: vp.root,
-        label: vp.title || basename(vp.root),
-        v1Id: vp.id,
-        isNative: false,
-        isLocal: false,
-        isV1: true,
-      });
-    }
-
-    for (const np of nativeProjects) {
-      const rootPath = np.roots?.[0]?.path;
-      if (!rootPath) continue;
-      const key = normalizePath(rootPath);
-      if (!key) continue;
-      const existing = map.get(key);
-      if (existing) {
-        existing.nativeId = np.id;
-        existing.isNative = true;
-      } else {
-        map.set(key, {
-          key,
-          path: rootPath,
-          label: np.name || basename(rootPath),
-          nativeId: np.id,
-          isNative: true,
-          isLocal: false,
-          isV1: false,
-        });
-      }
-    }
-
-    for (const lp of projects) {
-      const key = normalizePath(lp.cwd);
-      if (!key) continue;
-      const existing = map.get(key);
-      if (existing) {
-        existing.localId = lp.id;
-        existing.isLocal = true;
-      } else {
-        map.set(key, {
-          key,
-          path: lp.cwd,
-          label: lp.label || basename(lp.cwd),
-          localId: lp.id,
-          isNative: false,
-          isLocal: true,
-          isV1: false,
-        });
-      }
-    }
-
-    return [...map.values()].sort((a, b) => a.label.localeCompare(b.label));
-  }, [v1Projects, nativeProjects, projects]);
-
-  const handleAddProject = useCallback(async () => {
+  const handleAddProject = async () => {
     if (projectsBusy) return;
     setProjectsBusy(true);
     try {
-      const picked = await desktopBridge.pickFolder();
-      if (picked.canceled || !picked.path) return;
-      const folderPath = picked.path;
-      const label = picked.label || basename(folderPath);
-
-      if (hasV1Bridge) {
-        try {
-          await v1Api.createProject(label, folderPath);
-        } catch (err) {
-          notifyRef.current?.(errorMessage(err), "error");
-        }
-      }
-
-      onProjectsUpdated(await addLocalProject({
-        id: makeRequestId(),
-        cwd: folderPath,
-        label,
-        createdAt: Date.now(),
-      }));
-
-      await onV1RefreshRef.current?.();
-    } catch (err) {
-      notifyRef.current?.(errorMessage(err), "error");
+      await onAddProject();
     } finally {
       setProjectsBusy(false);
     }
-  }, [
-    projectsBusy,
-    hasV1Bridge,
-    onProjectsUpdated,
-  ]);
+  };
 
   const handleOpenFolder = useCallback(async (folderPath: string) => {
     try {
@@ -2592,10 +2498,16 @@ export function SettingsPage({
         file: legacyPreview.file,
         kind: legacyPreview.kind,
         preview: false,
+        expected_digest: legacyPreview.response.preview_digest,
       });
       setLegacyPreview((prev) =>
-        prev ? { ...prev, committed: true, response } : null
+        prev ? { ...prev, committed: !response.preview, response } : null
       );
+      if (response.preview) {
+        setLegacyError(t("v1.configImportChanged"));
+        notifyRef.current?.(t("v1.configImportChanged"), "info");
+        return;
+      }
       await loadV1ModelsSection();
       await onV1RefreshRef.current?.();
       connectionsUpdatedRef.current();
@@ -2779,8 +2691,38 @@ export function SettingsPage({
     return map;
   }, [configOrigins]);
 
-  const nativeStatusTone = backendReady ? "done" : "error";
-  const nativeStatusLabel = backendReady ? t("nav.nativeOnline") : t("nav.nativeOffline");
+
+  const developerModeEnabled = Boolean(v1PromptInjectionSettings?.developer_mode);
+  useEffect(() => {
+    if (!developerModeEnabled) trackDraft("prompts", false);
+  }, [developerModeEnabled, trackDraft]);
+  const [devModeBusy, setDevModeBusy] = useState(false);
+
+  const handleToggleDeveloperMode = useCallback(async () => {
+    if (devModeBusy) return;
+    const nextEnabled = !developerModeEnabled;
+    setDevModeBusy(true);
+    try {
+      const view = await v1Api.setDeveloperMode(nextEnabled);
+      onPromptInjectionSettingsSaved?.(view.settings);
+      onNotify?.(
+        nextEnabled
+          ? t("settings.developerModeEnabledToast")
+          : t("settings.developerModeDisabledToast"),
+        "success"
+      );
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : String(err), "error");
+    } finally {
+      setDevModeBusy(false);
+    }
+  }, [devModeBusy, developerModeEnabled, onNotify, onPromptInjectionSettingsSaved, t]);
+
+  useEffect(() => {
+    if (!developerModeEnabled && section === "prompts") {
+      setSection("general");
+    }
+  }, [developerModeEnabled, section]);
 
   const navItems: Array<{
     id: SettingsSectionId;
@@ -2827,6 +2769,16 @@ export function SettingsPage({
       accent: "purple",
       icon: <IconLayers size={14} />,
     },
+    ...(developerModeEnabled
+      ? [
+          {
+            id: "prompts" as const,
+            label: t("settings.navPrompts"),
+            accent: "violet" as const,
+            icon: <IconSparkles size={14} />,
+          },
+        ]
+      : []),
     {
       id: "general",
       label: t("settings.navGeneral"),
@@ -3974,7 +3926,7 @@ export function SettingsPage({
                 <IconDownload size={15} />
               </span>
               <div>
-                <h2 className="cy-page-card-title">
+                <h2 data-setting="subscription" className="cy-page-card-title">
                   {bi(
                     "导入旧版 Subwake 自定义 API 模型",
                     "Import Legacy Subwake Custom API Models"
@@ -4133,7 +4085,7 @@ export function SettingsPage({
               </span>
               <div>
                 <div className="cy-page-card-title-row">
-                  <h2 className="cy-page-card-title">{t("v1.servicesTitle")}</h2>
+                  <h2 data-setting="providers" className="cy-page-card-title">{t("v1.servicesTitle")}</h2>
                   <span className="cy-pill cy-tabular">{v1Services.length}</span>
                 </div>
                 <p className="cy-page-card-desc">{t("v1.servicesDesc")}</p>
@@ -4167,14 +4119,16 @@ export function SettingsPage({
                     type="text"
                     className="cy-input"
                     required
-                    maxLength={120}
+                    maxLength={128}
                     placeholder="OpenAI / OpenRouter / Local vLLM"
                     value={svcDraft.name}
+                    aria-invalid={serviceNameSize > 128}
                     disabled={modelsBusy}
                     onChange={(e) =>
                       setSvcDraft((prev) => ({ ...prev, name: e.target.value }))
                     }
                   />
+                  {serviceNameSize > 128 && <small role="alert" className="cy-work-error">{t("v1.servicesNameSize", { n: serviceNameSize })}</small>}
                 </label>
 
                 <label className="cy-field">
@@ -4186,11 +4140,13 @@ export function SettingsPage({
                     maxLength={2048}
                     placeholder="https://api.openai.com/v1"
                     value={svcDraft.url}
+                    readOnly={Boolean(svcEditingId)}
                     disabled={modelsBusy}
                     onChange={(e) =>
                       setSvcDraft((prev) => ({ ...prev, url: e.target.value }))
                     }
                   />
+                  {svcEditingId && <small className="cy-service-help">{t("v1.servicesFixedUrl")}</small>}
                 </label>
               </div>
 
@@ -4216,7 +4172,7 @@ export function SettingsPage({
                   <button
                     type="submit"
                     className="cy-btn cy-btn-primary cy-btn-sm"
-                    disabled={modelsBusy}
+                    disabled={modelsBusy || serviceNameSize > 128}
                   >
                     {modelsBusy && <IconRefresh size={12} className="cy-spin" />}
                     <span>{modelsBusy ? t("app.saving") : t("app.save")}</span>
@@ -4272,9 +4228,12 @@ export function SettingsPage({
                               {svc.api_key_env}
                             </span>
                           )}
-                          <span className="cy-pill cy-tabular">
+                          {linkedCount ? <button type="button" className="cy-pill cy-tabular cy-linked-models"
+                            title={t("v1.servicesLinkedView")} onClick={() => modelFilter.showLinked(svc)}>
                             {t("v1.servicesLinkedModels", { count: linkedCount })}
-                          </span>
+                          </button> : <span className="cy-pill cy-tabular">
+                            {t("v1.servicesLinkedModels", { count: linkedCount })}
+                          </span>}
                         </div>
                         <div
                           className="cy-custom-model-endpoint cy-mono"
@@ -4339,7 +4298,7 @@ export function SettingsPage({
                               disabled={modelsBusy}
                               aria-label={`${t("app.delete")} ${svc.name}`}
                               title={t("app.delete")}
-                              onClick={() => setSvcRemovingId(svc.id)}
+                              onClick={() => linkedCount ? modelFilter.showLinked(svc, undefined, true) : setSvcRemovingId(svc.id)}
                             >
                               <IconTrash size={13} />
                             </button>
@@ -4403,7 +4362,8 @@ export function SettingsPage({
                             {filteredDiscovered.map((dm) => {
                               const regKey = `${svc.id}::${dm.id}`;
                               const isRegistering = svcRegisteringKey === regKey;
-                              const isRegistered = dm.registered_model_ids.length > 0;
+                              const registered = modelFilter.registered(svc.id, dm.id, svcDiscoverWire);
+                              const isRegistered = Boolean(registered);
                               return (
                                 <div key={dm.id} className="cy-discover-row">
                                   <div className="cy-discover-row-id">
@@ -4420,17 +4380,18 @@ export function SettingsPage({
                                   <button
                                     type="button"
                                     className="cy-btn cy-btn-sm"
-                                    disabled={isRegistering}
+                                    disabled={Boolean(svcRegisteringKey) || modelsBusy}
                                     onClick={() =>
-                                      void handleRegisterV1Discovered(svc, dm.id)
+                                      registered ? modelFilter.showLinked(svc, registered)
+                                        : void handleRegisterV1Discovered(svc, dm.id, dm.efforts)
                                     }
                                   >
                                     {isRegistering ? (
                                       <IconRefresh size={11} className="cy-spin" />
-                                    ) : (
+                                    ) : registered ? <IconCheck size={11} /> : (
                                       <IconPlus size={11} />
                                     )}
-                                    <span>{t("v1.servicesRegisterModel")}</span>
+                                    <span>{t(registered ? "v1.servicesShowModel" : "v1.servicesRegisterModel")}</span>
                                   </button>
                                 </div>
                               );
@@ -4451,7 +4412,7 @@ export function SettingsPage({
       <section className="cy-page-card">
         <div className="cy-page-card-head">
           <div>
-            <h2 className="cy-page-card-title">
+            <h2 data-setting="summary" className="cy-page-card-title">
               {t("models.summarySectionTitle")}
             </h2>
             <p className="cy-page-card-desc">{t("models.summarySectionDesc")}</p>
@@ -4484,7 +4445,7 @@ export function SettingsPage({
                   : []),
                 ...v1ModelsList.map((entry) => ({
                   value: entry.id,
-                  label: `${entry.spec.name} (${entry.spec.model})`,
+                  label: modelLabel(entry, true, v1ServicesById.get(entry.service_id || "")?.name),
                 })),
               ]}
               onChange={(val) =>
@@ -4537,7 +4498,7 @@ export function SettingsPage({
                 : []),
               ...preferenceModels.map((entry) => ({
                 value: entry.id,
-                label: entry.name,
+                label: [entry.name, entry.providerName].filter(Boolean).join(" · "),
               })),
             ]}
             onChange={(val) => void handleSummaryModelChange(val)}
@@ -4550,7 +4511,7 @@ export function SettingsPage({
         <section className="cy-page-card">
           <div className="cy-page-card-head">
             <div>
-              <h2 className="cy-page-card-title">
+              <h2 data-setting="preference" className="cy-page-card-title">
                 {t("models.preferencesTitle")}
               </h2>
               <p className="cy-page-card-desc">
@@ -4597,7 +4558,7 @@ export function SettingsPage({
                           ? connections?.chatgpt
                             ? t("models.sourceChatgpt")
                             : t("models.sourceOpenai")
-                          : t("models.sourceApi");
+                          : [t("models.sourceApi"), entry.providerName].filter(Boolean).join(" · ");
                       return {
                         value: entry.id,
                         label: `${entry.name} · ${sourceLabel}`,
@@ -4638,7 +4599,7 @@ export function SettingsPage({
       <section className="cy-page-card">
         <div className="cy-page-card-head">
           <div className="cy-page-card-title-row">
-            <h2 className="cy-page-card-title">
+            <h2 data-setting="api" className="cy-page-card-title">
               {t("models.customModelsTitle")}
             </h2>
             <span className="cy-pill cy-tabular">
@@ -4676,11 +4637,11 @@ export function SettingsPage({
                 <button
                   type="button"
                   className="cy-btn cy-btn-sm"
-                  disabled={modelsBusy || v1ProbingModelIds.size > 0}
+                  disabled={modelsBusy || v1ProbingModelIds.size > 0 || modelFilter.visible.length === 0}
                   onClick={() => void handleProbeAllV1Models()}
                 >
                   <IconZap size={12} />
-                  <span>{t("v1.probeAllModelsBtn")}</span>
+                  <span>{modelFilter.filtered ? t("chat.probeMatches", { n: modelFilter.visible.length }) : t("v1.probeAllModelsBtn")}</span>
                 </button>
               )
             )}
@@ -4783,7 +4744,8 @@ export function SettingsPage({
             </div>
           ) : (
             <div className="cy-custom-model-list">
-              {v1ModelsList.map((model) => {
+              {modelFilter.filter}
+              {modelFilter.visible.map((model) => {
                 const protocolLabel =
                   model.spec.wire === "chat_completions"
                     ? "Chat Completions"
@@ -4792,6 +4754,8 @@ export function SettingsPage({
                 const linkedSvc = model.service_id
                   ? v1ServicesById.get(model.service_id)
                   : undefined;
+                const providerName = model.spec.auth !== "chatgpt" &&
+                  apiProviderName(model.spec.url, linkedSvc?.name || model.providerName);
                 const isRemoving = removingModelId === model.id;
                 const isProbing = v1ProbingModelIds.has(model.id);
                 const probeError = v1ProbeErrorsByModel[model.id];
@@ -4818,10 +4782,10 @@ export function SettingsPage({
                               <span>{t("models.sourceChatgpt")}</span>
                             </span>
                           )}
-                          {linkedSvc && (
+                          {providerName && (
                             <span className="cy-pill" data-tone="active">
                               <IconPlug size={10} />
-                              <span>{linkedSvc.name}</span>
+                              <span>{providerName}</span>
                             </span>
                           )}
                           {!linkedSvc && model.encrypted_key && (
@@ -5284,11 +5248,12 @@ export function SettingsPage({
 
     const shortcuts: Array<{ label: string; keys: string[] }> = [
       { label: t("settings.shortcutCommandPalette"), keys: ["Ctrl", "K"] },
+      { label: t("command.openDrafts"), keys: ["Ctrl", "Shift", "K"] },
       { label: t("settings.shortcutSearchChat"), keys: ["Ctrl", "F"] },
       { label: t("settings.shortcutNewChat"), keys: ["Ctrl", "N"] },
       { label: t("settings.shortcutToggleSidebar"), keys: ["Ctrl", "B"] },
       { label: t("settings.shortcutToggleWorkspace"), keys: ["Ctrl", "J"] },
-      { label: t("settings.shortcutSwitchPages"), keys: ["Ctrl", "1–8"] },
+      { label: t("settings.shortcutSwitchPages"), keys: ["Ctrl", "1–9"] },
       { label: t("settings.shortcutSettings"), keys: ["Ctrl", ","] },
       { label: t("settings.shortcutSend"), keys: ["Enter"] },
       { label: t("settings.shortcutNewline"), keys: ["Shift", "Enter"] },
@@ -5315,7 +5280,7 @@ export function SettingsPage({
                 <IconEdit size={15} />
               </span>
               <div>
-                <h2 className="cy-page-card-title">
+                <h2 data-setting="coordinator" className="cy-page-card-title">
                   {t("settings.coordinatorNameTitle")}
                 </h2>
                 <p className="cy-page-card-desc">
@@ -5330,16 +5295,17 @@ export function SettingsPage({
               className="cy-input cy-coord-name-input"
               aria-label={t("settings.coordinatorNameLabel")}
               value={coordinatorNameDraft}
-              maxLength={32}
+              aria-invalid={Boolean(coordinatorWarning)}
+              disabled={coordinatorNameSaving}
               placeholder={t("settings.coordinatorNamePlaceholder")}
               onChange={(e) => {
                 setCoordinatorNameDraft(e.target.value);
                 if (coordinatorNameError) setCoordinatorNameError("");
               }}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
                   e.preventDefault();
-                  void handleSaveCoordinatorName();
+                  if (coordinatorTitle.title !== v1CoordinatorProfile?.name) void handleSaveCoordinatorName();
                 }
               }}
             />
@@ -5348,7 +5314,7 @@ export function SettingsPage({
               className="cy-btn cy-btn-primary cy-btn-sm"
               disabled={
                 coordinatorNameSaving ||
-                coordinatorNameDraft.trim().length === 0 ||
+                !coordinatorTitle.valid ||
                 coordinatorNameDraft.trim() === (v1CoordinatorProfile?.name || "").trim()
               }
               onClick={() => void handleSaveCoordinatorName()}
@@ -5361,10 +5327,10 @@ export function SettingsPage({
               </span>
             </button>
           </div>
-          {coordinatorNameError ? (
+          {coordinatorWarning ? (
             <div className="cy-update-callout" data-tone="error" role="alert">
               <IconAlert size={14} className="cy-update-callout-icon" />
-              <span>{coordinatorNameError}</span>
+              <span>{coordinatorWarning}</span>
             </div>
           ) : null}
         </section>
@@ -5376,8 +5342,38 @@ export function SettingsPage({
               <span className="cy-page-card-icon">
                 <IconSun size={15} />
               </span>
-              <h2 className="cy-page-card-title">{t("settings.themeLabel")}</h2>
+              <h2 data-setting="theme" className="cy-page-card-title">{t("settings.themeLabel")}</h2>
             </div>
+          </div>
+
+          <div className="cy-setting-list cy-christmas-card">
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span data-setting="snow" className="cy-setting-label">{t("settings.christmasModeLabel")}</span>
+                <span className="cy-setting-desc" id="cy-christmas-desc">
+                  {t("settings.christmasModeDesc")}
+                  {christmasMode && " " + t("snowPlay.hint")}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="cy-switch"
+                role="switch"
+                aria-label={t("settings.christmasModeLabel")}
+                aria-describedby="cy-christmas-desc"
+                aria-checked={christmasMode}
+                onClick={() => onToggleChristmasMode(!christmasMode)}
+              >
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+            {christmasMode && (
+              <SnowControls
+                snowDensity={snowDensity} onChangeSnowDensity={onChangeSnowDensity}
+                snowPlayEnabled={snowPlayEnabled} onToggleSnowPlay={onToggleSnowPlay}
+                onClearSnow={onClearSnow}
+              />
+            )}
           </div>
 
           <div
@@ -5920,7 +5916,7 @@ export function SettingsPage({
             {onToggleUi3dMode && (
               <div className="cy-setting-row">
                 <div className="cy-setting-info">
-                  <span className="cy-setting-label">
+                  <span data-setting="room" className="cy-setting-label">
                     {t("settings.ui3dModeLabel")}
                   </span>
                   <span className="cy-setting-desc">
@@ -5950,7 +5946,7 @@ export function SettingsPage({
 
             <div className="cy-setting-row">
               <div className="cy-setting-info">
-                <span className="cy-setting-label">
+                <span data-setting="language" className="cy-setting-label">
                   {t("settings.languageLabel")}
                 </span>
               </div>
@@ -5980,7 +5976,7 @@ export function SettingsPage({
 
             <div className="cy-setting-row">
               <div className="cy-setting-info">
-                <span className="cy-setting-label">
+                <span data-setting="scale" className="cy-setting-label">
                   {t("settings.uiScaleLabel")}
                 </span>
               </div>
@@ -6020,7 +6016,7 @@ export function SettingsPage({
 
             <div className="cy-setting-row">
               <div className="cy-setting-info">
-                <span className="cy-setting-label">
+                <span data-setting="density" className="cy-setting-label">
                   {t("settings.chatDensityLabel")}
                 </span>
               </div>
@@ -6067,7 +6063,7 @@ export function SettingsPage({
               <span className="cy-page-card-icon">
                 <IconSliders size={15} />
               </span>
-              <h2 className="cy-page-card-title">{t("settings.trayTitle")}</h2>
+              <h2 data-setting="tray" className="cy-page-card-title">{t("settings.trayTitle")}</h2>
             </div>
           </div>
 
@@ -6097,7 +6093,7 @@ export function SettingsPage({
             <div className="cy-setting-row">
               <div className="cy-setting-info">
                 <span
-                  id="cy-notif-label"
+                  id="cy-notif-label" data-setting="notification"
                   className="cy-setting-label cy-setting-label-with-icon"
                 >
                   <IconBell size={14} className="cy-setting-label-icon" />
@@ -6119,6 +6115,76 @@ export function SettingsPage({
                 <span className="cy-switch-thumb" />
               </button>
             </div>
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span id="cy-notif-preview" className="cy-setting-label">{t("settings.notificationPreviews")}</span>
+                <span id="cy-notif-preview-hint" className="cy-setting-desc">{t("settings.notificationPreviewsHint")}</span>
+              </div>
+              <button type="button" className="cy-switch" role="switch" aria-checked={notificationPreviews}
+                aria-labelledby="cy-notif-preview" aria-describedby="cy-notif-preview-hint"
+                disabled={prefsBusy || !notificationsEnabled} onClick={() => void handleToggleNotifications(true)}>
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Developer Mode Card */}
+        <section className="cy-page-card">
+          <div className="cy-page-card-head">
+            <div className="cy-page-card-title-row">
+              <span className="cy-page-card-icon is-violet">
+                <IconFileCode size={15} />
+              </span>
+              <div>
+                <h2 data-setting="developer" className="cy-page-card-title">
+                  {t("settings.developerModeTitle")}
+                </h2>
+                <p className="cy-page-card-desc">
+                  {t("settings.developerModeSubtitle")}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="cy-setting-list">
+            <div className="cy-setting-row">
+              <div className="cy-setting-meta">
+                <span
+                  id="cy-dev-mode-label"
+                  className="cy-setting-label cy-setting-label-with-icon"
+                >
+                  <IconSparkles size={14} className="cy-setting-label-icon" />
+                  <span>{t("settings.developerModeToggle")}</span>
+                </span>
+                <span className="cy-setting-desc">
+                  {t("settings.developerModeDesc")}
+                </span>
+              </div>
+              <div className="cy-pi-dev-controls">
+                {developerModeEnabled ? (
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-ghost cy-btn-sm"
+                    onClick={() => setSection("prompts")}
+                  >
+                    <span>{t("settings.developerModeOpenPrompts")}</span>
+                    <IconChevronRight size={12} />
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={developerModeEnabled}
+                  aria-labelledby="cy-dev-mode-label"
+                  className="cy-switch"
+                  disabled={devModeBusy || !backendReady}
+                  onClick={() => void handleToggleDeveloperMode()}
+                >
+                  <span className="cy-switch-thumb" />
+                </button>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -6131,7 +6197,7 @@ export function SettingsPage({
               <span className="cy-page-card-icon">
                 <IconCommand size={15} />
               </span>
-              <h2 className="cy-page-card-title">
+              <h2 data-setting="shortcuts" className="cy-page-card-title">
                 {t("settings.shortcutsTitle")}
               </h2>
             </div>
@@ -6201,7 +6267,7 @@ export function SettingsPage({
     const webSearch = readStringConfig(nativeConfig, "web_search", "cached");
 
     const disabledControls =
-      !hasDesktopBridge() || permissionsLoading || savingConfigKey !== null;
+      !hasDesktopBridge() || permissionsLoading || savingConfigKey !== null || rawConfigLoading || rawConfigDirty || rawConfigSaving;
 
     const serviceTierOptions: CustomSelectOption[] = [
       { value: "", label: t("chat.serviceTierDefault") },
@@ -6278,12 +6344,19 @@ export function SettingsPage({
             <div className="cy-page-card-head">
               <div className="cy-page-card-title-row">
                 <span className="cy-page-card-icon"><IconShield size={15} /></span>
-                <h2 className="cy-page-card-title">{t("v1.permGlobal")}</h2>
+                <h2 data-setting="supervision" className="cy-page-card-title">{t("v1.permGlobal")}</h2>
               </div>
             </div>
             <div className="cy-v1-perm-matrix">
               <PermissionMatrix
                 permissions={globalPermissions.permissions}
+                supervisorModelId={globalPermissions.supervisor_model_id}
+                onSupervisorChange={(supervisor_model_id) => onChangeGlobalPermissions({ supervisor_model_id })}
+                supervisorOptions={v1ModelsList.map((model) => ({
+                  value: model.id,
+                  label: modelLabel(model, true, v1ServicesById.get(model.service_id || "")?.name),
+                  description: model.spec.auth === "chatgpt" ? t("models.sourceChatgpt") : t("models.sourceApi"),
+                }))}
                 fullAccess={globalPermissions.full_access}
                 onFullAccessChange={(full_access) => onChangeGlobalPermissions({ full_access })}
                 onChange={onChangeGlobalPermissions}
@@ -6305,6 +6378,9 @@ export function SettingsPage({
               </h2>
             </div>
           </div>
+
+          {rawConfigDirty && <p className="cy-setting-desc" role="status">{t("settings.configEditHint")}</p>}
+          {rawConfigError && !rawConfigOpen && <p className="cy-alert" role="alert">{rawConfigError}</p>}
 
           <div className="cy-setting-list">
             <div className="cy-setting-row">
@@ -6577,19 +6653,20 @@ export function SettingsPage({
                           rawConfigLoading ||
                           rawConfigSaving
                         }
-                        onClick={() => void loadRawConfig()}
+                        onClick={() => void loadRawConfig(true)}
                       >
                         <IconRefresh
                           size={12}
                           className={rawConfigLoading ? "cy-spin" : undefined}
                         />
-                        <span>{t("settings.rawConfigReload")}</span>
+                        <span>{t(rawConfigDirty ? "settings.configDiscardReload" : "settings.rawConfigReload")}</span>
                       </button>
                       <button
                         type="button"
                         className="cy-btn cy-btn-primary cy-btn-sm"
                         disabled={
                           !hasDesktopBridge() ||
+                          !rawConfigDirty ||
                           rawConfigLoading ||
                           rawConfigSaving
                         }
@@ -6625,7 +6702,7 @@ export function SettingsPage({
                     autoCapitalize="off"
                     autoCorrect="off"
                     value={rawConfigContent}
-                    disabled={rawConfigLoading || rawConfigSaving}
+                    disabled={rawConfigLoading || rawConfigSaving || savingConfigKey !== null || !rawConfigLoaded}
                     onChange={(e) => {
                       setRawConfigContent(e.target.value);
                       if (rawConfigError) setRawConfigError("");
@@ -6694,19 +6771,19 @@ export function SettingsPage({
             <h2 className="cy-page-card-title">
               {t("settings.projectsTitle")}
             </h2>
-            <span className="cy-pill cy-tabular">{mergedProjects.length}</span>
+            <span className="cy-pill cy-tabular">{sortedProjects.length}</span>
           </div>
         </div>
 
-        {mergedProjects.length === 0 ? (
+        {sortedProjects.length === 0 ? (
           <div className="cy-page-empty-box">
             <IconFolder size={22} />
             <p>{t("settings.projectsEmpty")}</p>
           </div>
         ) : (
           <div className="cy-project-list">
-            {mergedProjects.map((item) => (
-              <div key={item.key} className="cy-project-item">
+            {sortedProjects.map((item) => (
+              <div key={item.id} className="cy-project-item">
                 <div className="cy-project-info">
                   <span className="cy-project-icon" aria-hidden="true">
                     <IconFolder size={16} />
@@ -6714,30 +6791,16 @@ export function SettingsPage({
                   <div className="cy-project-text">
                     <div className="cy-project-title-row">
                       <span className="cy-project-name">{item.label}</span>
-                      {item.isV1 && (
-                        <span className="cy-pill" data-tone="active">
-                          Rust v1
-                        </span>
-                      )}
-                      {item.isNative && (
-                        <span className="cy-pill" data-tone="done">
-                          {t("settings.projectsNativeBadge")}
-                        </span>
-                      )}
-                      {item.isLocal && (
-                        <span className="cy-pill">
-                          {t("settings.projectsLocalBadge")}
-                        </span>
-                      )}
+                      <span className="cy-pill" data-tone="active">Rust v1</span>
                     </div>
                     <span
                       className="cy-project-path cy-mono"
-                      title={item.path}
+                      title={item.cwd}
                     >
-                      {item.path}
+                      {item.cwd}
                     </span>
-                    {item.v1Id && hasV1Feature(effectiveV1Caps, "project_hook_permissions") && (
-                      <ProjectHookPermission key={item.v1Id} projectId={item.v1Id} />
+                    {hasV1Feature(effectiveV1Caps, "project_hook_permissions") && (
+                      <ProjectHookPermission key={item.id} projectId={item.id} />
                     )}
                   </div>
                 </div>
@@ -6746,7 +6809,7 @@ export function SettingsPage({
                   <button
                     type="button"
                     className="cy-btn cy-btn-sm"
-                    onClick={() => void handleOpenFolder(item.path)}
+                    onClick={() => void handleOpenFolder(item.cwd)}
                   >
                     <IconFolderOpen size={13} />
                     <span>{t("settings.projectsOpenFolder")}</span>
@@ -6755,7 +6818,7 @@ export function SettingsPage({
                     type="button"
                     className="cy-btn cy-btn-ghost cy-btn-sm cy-model-del-btn"
                     disabled={projectsBusy}
-                    onClick={() => onRemoveProject({ id: item.v1Id, label: item.label, cwd: item.path })}
+                    onClick={() => onRemoveProject(item)}
                   >
                     <IconTrash size={13} />
                     <span>{t("settings.projectsRemove")}</span>
@@ -6776,7 +6839,7 @@ export function SettingsPage({
                 <IconDownload size={15} />
               </span>
               <div>
-                <h2 className="cy-page-card-title">{t("v1.harnessImportCardTitle")}</h2>
+                <h2 data-setting="imports" className="cy-page-card-title">{t("v1.harnessImportCardTitle")}</h2>
                 <p className="cy-page-card-desc">{t("v1.harnessImportCardDesc")}</p>
               </div>
             </div>
@@ -7007,6 +7070,30 @@ export function SettingsPage({
     }
   };
 
+  const diagnosticIssue = {
+    unchecked: "",
+    ready: "",
+    offline: bi("无法连接后端，请检查服务并重新刷新。", "Cannot reach the backend. Check the service and refresh."),
+    missingHealth: bi("已获取能力清单，但无法确认后端状态。", "Capabilities loaded, but the health check failed."),
+    missingCapabilities: bi("后端已响应，但无法获取能力清单。", "The backend responded, but capabilities could not be loaded."),
+    notReady: bi("后端仍未就绪，请稍后刷新。", "The backend is not ready yet. Refresh in a moment."),
+  }[diagnosticState];
+  const diagnosticTone = v1DiagLoading ? "active" : diagnosticState === "ready" ? "done"
+    : diagnosticState === "offline" ? "error" : diagnosticIssue ? "warn" : "idle";
+  const diagnosticLabel = v1DiagLoading ? bi("正在检查", "Checking")
+    : diagnosticState === "ready" ? t("v1.backendReady")
+    : diagnosticState === "offline" ? bi("无法连接", "Unavailable")
+    : diagnosticState === "notReady" ? bi("尚未就绪", "Starting")
+    : diagnosticIssue ? bi("检查不完整", "Partial result") : t("status.unknown");
+  const checkedCaps = diagnosticState === "offline" || diagnosticState === "missingCapabilities"
+    ? null : localV1Caps;
+
+  const checkingConnection = hasV1Bridge && (v1DiagLoading || !!diagnosticIssue);
+  const nativeStatusTone = checkingConnection ? diagnosticTone : backendReady ? "done" : "error";
+  const nativeStatusLabel = checkingConnection ? diagnosticLabel
+    : backendReady ? t("nav.nativeOnline") : t("nav.nativeOffline");
+  const checkedApiVersion = checkedCaps?.api_version ?? v1Health?.api_version;
+
   const renderMemorySection = () => (
     <>
       <header className="cy-settings-section-header">
@@ -7046,7 +7133,7 @@ export function SettingsPage({
               </span>
               <div>
                 <h2 className="cy-page-card-title">
-                  {t("v1.backendReady")}
+                  {bi("后端诊断", "Backend diagnostics")}
                 </h2>
                 <p className="cy-page-card-desc">
                   {bi(
@@ -7058,27 +7145,9 @@ export function SettingsPage({
             </div>
 
             <div className="cy-page-card-actions">
-              <span
-                className="cy-pill"
-                data-tone={
-                  v1Health?.status === "ready" || effectiveV1Caps
-                    ? "done"
-                    : "idle"
-                }
-              >
-                <span
-                  className="cy-status-dot"
-                  data-tone={
-                    v1Health?.status === "ready" || effectiveV1Caps
-                      ? "done"
-                      : "idle"
-                  }
-                />
-                <span>
-                  {v1Health?.status === "ready" || effectiveV1Caps
-                    ? t("v1.backendReady")
-                    : t("status.unknown")}
-                </span>
+              <span className="cy-pill" role="status" data-tone={diagnosticTone}>
+                <span className="cy-status-dot" data-tone={diagnosticTone} />
+                <span>{diagnosticLabel}</span>
               </span>
               <button
                 type="button"
@@ -7095,12 +7164,16 @@ export function SettingsPage({
             </div>
           </div>
 
+          {!v1DiagLoading && diagnosticIssue && (
+            <div className="cy-alert cy-alert-warn" role="alert">{diagnosticIssue}</div>
+          )}
+
           <div className="cy-diag-metrics">
             <div className="cy-kpi-tile">
               <span className="cy-kpi-label">API Version</span>
               <span className="cy-kpi-value cy-mono cy-tabular">
-                {effectiveV1Caps?.api_version != null
-                  ? `v${effectiveV1Caps.api_version}`
+                {checkedCaps?.api_version != null
+                  ? `v${checkedCaps.api_version}`
                   : v1Health?.api_version != null
                     ? `v${v1Health.api_version}`
                     : "—"}
@@ -7110,31 +7183,31 @@ export function SettingsPage({
             <div className="cy-kpi-tile">
               <span className="cy-kpi-label">Backend Version</span>
               <span className="cy-kpi-value cy-mono cy-tabular">
-                {effectiveV1Caps?.backend_version || v1Health?.version || "—"}
+                {checkedCaps?.backend_version || v1Health?.version || "—"}
               </span>
             </div>
 
             <div className="cy-kpi-tile">
               <span className="cy-kpi-label">Schema Version</span>
               <span className="cy-kpi-value cy-mono cy-tabular">
-                {effectiveV1Caps?.schema_version != null
-                  ? `v${effectiveV1Caps.schema_version}`
+                {checkedCaps?.schema_version != null
+                  ? `v${checkedCaps.schema_version}`
                   : "—"}
               </span>
             </div>
           </div>
 
-          {effectiveV1Caps && (
+          {checkedCaps && (
             <div className="cy-v1-caps-groups">
               <div className="cy-v1-caps-group">
                 <div className="cy-field-label">
                   {bi("后端能力特性（features）", "Advertised Features")}
                 </div>
-                {effectiveV1Caps.features.length === 0 ? (
+                {checkedCaps.features.length === 0 ? (
                   <span className="cy-models-muted-hint">—</span>
                 ) : (
                   <div className="cy-v1-feature-chips">
-                    {effectiveV1Caps.features.map((feat) => (
+                    {checkedCaps.features.map((feat) => (
                       <span
                         key={feat}
                         className="cy-pill cy-mono"
@@ -7152,11 +7225,11 @@ export function SettingsPage({
                 <div className="cy-field-label">
                   {bi("支持的 MCP 协议版本（mcp_versions）", "Supported MCP Protocol Versions")}
                 </div>
-                {effectiveV1Caps.mcp_versions.length === 0 ? (
+                {checkedCaps.mcp_versions.length === 0 ? (
                   <span className="cy-models-muted-hint">—</span>
                 ) : (
                   <div className="cy-v1-feature-chips">
-                    {effectiveV1Caps.mcp_versions.map((ver) => (
+                    {checkedCaps.mcp_versions.map((ver) => (
                       <span
                         key={ver}
                         className="cy-pill cy-mono"
@@ -7186,11 +7259,11 @@ export function SettingsPage({
               </h2>
               <p className="cy-page-card-desc">
                 {t("v1.backendStatusTitle")}
-                {effectiveV1Caps?.backend_version
-                  ? ` · v${effectiveV1Caps.backend_version}`
+                {checkedCaps?.backend_version
+                  ? ` · v${checkedCaps.backend_version}`
                   : ""}
-                {effectiveV1Caps?.schema_version
-                  ? ` · Schema v${effectiveV1Caps.schema_version}`
+                {checkedCaps?.schema_version
+                  ? ` · Schema v${checkedCaps.schema_version}`
                   : ""}
               </p>
             </div>
@@ -7233,7 +7306,7 @@ export function SettingsPage({
           <div className="cy-kpi-tile">
             <span className="cy-kpi-label">API Version</span>
             <span className="cy-kpi-value cy-mono cy-tabular">
-              v{effectiveV1Caps?.api_version ?? 1}
+              {checkedApiVersion != null ? `v${checkedApiVersion}` : "—"}
             </span>
           </div>
 
@@ -7313,6 +7386,10 @@ export function SettingsPage({
                     {item.icon}
                   </span>
                   <span className="cy-settings-nav-label">{item.label}</span>
+                  {edited[item.id] && (
+                    <span className="cy-settings-draft-dot" role="img"
+                      title={t("settings.unsavedDraft")} aria-label={t("settings.unsavedDraft")} />
+                  )}
                 </button>
               );
             })}
@@ -7335,9 +7412,8 @@ export function SettingsPage({
       </aside>
 
       {/* Right Scrollable Settings Content Pane */}
-      <main className="cy-settings-content">
+      <main ref={paneRef} className="cy-settings-content">
         <div
-          key={section}
           className={cn(
             "cy-settings-container",
             section === "cli" && "is-wide"
@@ -7357,6 +7433,8 @@ export function SettingsPage({
               </div>
               <CliWorkersPanel
                 showSearch
+                desktopTarget={requestedSection?.desktop}
+                onDesktopTargetHandled={onDesktopTargetHandled}
                 onNotify={onNotify}
                 projects={projects}
                 liveCliTurns={liveCliTurns}
@@ -7366,27 +7444,48 @@ export function SettingsPage({
               />
             </>
           )}
-          {section === "intensity" && (
-            <IntensitySettingsSection
-              v1Capabilities={effectiveV1Caps}
-              v1Models={v1Models}
-              intensitySettings={v1IntensitySettings}
-              onIntensitySettingsSaved={onIntensitySettingsSaved}
-              onNavigateModels={() => setSection("models")}
-              onNotify={onNotify}
-            />
+          {/* Retain only unsaved forms when navigating between sections. */}
+          {(section === "intensity" || edited.intensity) && (
+            <div style={{ display: section === "intensity" ? "contents" : "none" }}>
+              <IntensitySettingsSection
+                onDraft={trackDraft}
+                v1Capabilities={effectiveV1Caps}
+                v1Models={v1Models}
+                intensitySettings={v1IntensitySettings}
+                onIntensitySettingsSaved={onIntensitySettingsSaved}
+                onNavigateModels={() => setSection("models")}
+                onNotify={onNotify}
+              />
+            </div>
           )}
-          {section === "orchestration" && (
-            <OrchestrationSettingsSection
-              v1Capabilities={effectiveV1Caps}
-              v1Models={v1Models}
-              orchestrationSettings={v1OrchestrationSettings}
-              onOrchestrationSettingsSaved={onOrchestrationSettingsSaved}
-              onNavigateModels={() => setSection("models")}
-              onNotify={onNotify}
-            />
+          {(section === "orchestration" || edited.orchestration) && (
+            <div style={{ display: section === "orchestration" ? "contents" : "none" }}>
+              <OrchestrationSettingsSection
+                onDraft={trackDraft}
+                v1Capabilities={effectiveV1Caps}
+                v1Models={routingModels}
+                orchestrationSettings={v1OrchestrationSettings}
+                onOrchestrationSettingsSaved={onOrchestrationSettingsSaved}
+                onNavigateModels={() => setSection("models")}
+                onNotify={onNotify}
+              />
+            </div>
           )}
-          {section === "architecture" && <AgentArchitectureSettingsSection />}
+          {(section === "architecture" || edited.architecture) && (
+            <div style={{ display: section === "architecture" ? "contents" : "none" }}>
+              <AgentArchitectureSettingsSection onDraft={trackDraft} />
+            </div>
+          )}
+          {developerModeEnabled && (section === "prompts" || edited.prompts) && (
+            <div style={{ display: section === "prompts" ? "contents" : "none" }}>
+              <PromptInjectionSettingsSection
+                onDraft={trackDraft}
+                promptInjectionSettings={v1PromptInjectionSettings}
+                onPromptInjectionSettingsSaved={onPromptInjectionSettingsSaved}
+                onNotify={onNotify}
+              />
+            </div>
+          )}
           {section === "general" && renderGeneralSection()}
           {section === "permissions" && renderPermissionsSection()}
           {section === "projects" && renderProjectsSection()}

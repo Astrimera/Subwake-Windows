@@ -26,6 +26,8 @@ const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
 const { performance } = require("node:perf_hooks");
+const { Script } = require("node:vm");
+const { assertSafeLocalPathString } = require("./localPathSafety.cjs");
 const {
   createMousePersona,
   buildHumanMousePath,
@@ -240,6 +242,22 @@ function withTimeout(promise, ms, label = "Operation timed out") {
       if (typeof timer.unref === "function") timer.unref();
     }),
   ]);
+}
+
+// Choose the wrapper by syntax before sending any code to the page. A runtime
+// rejection can occur after a click or submission and must never trigger replay.
+function wrapPageScript(source, awaitPromise) {
+  const first = awaitPromise
+    ? `(async () => { return (\n${source}\n); })()`
+    : `(() => {\n${source}\n})()`;
+  try {
+    // Parse only. The source must execute exclusively in its browser tab.
+    new Script(first);
+    return first;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+    return `(async () => {\n${source}\n})()`;
+  }
 }
 
 function execJs(wc, script, userGesture = true, timeoutMs = 12000) {
@@ -1858,6 +1876,7 @@ function createBuiltinBrowserManager({
       const wc = tab.view.webContents;
       const destroyed = wc.isDestroyed();
       const url = destroyed ? "" : wc.getURL() || "";
+      const retryUrl = tab.retryAfterStop;
       list.push({
         id: tab.id,
         title: destroyed ? "" : wc.getTitle() || "",
@@ -1868,6 +1887,10 @@ function createBuiltinBrowserManager({
         selected_in_project: selectedTabByProject.get(tab.projectId) === tab.id,
         active: tab.id === presentedTabId(),
         loading: destroyed ? false : tab.loading || wc.isLoading(),
+        navigation_id: tab.navigationId || 0,
+        can_retry_stopped: Boolean(retryUrl),
+        retry_host: retryUrl && URL.canParse(retryUrl) ? new URL(retryUrl).host : null,
+        navigation_error: tab.navigationError || null,
         can_go_back: destroyed ? false : wc.navigationHistory?.canGoBack?.() ?? wc.canGoBack(),
         can_go_forward: destroyed ? false : wc.navigationHistory?.canGoForward?.() ?? wc.canGoForward(),
         zoom_factor: destroyed ? 1 : Number(tab.userZoomFactor || 1),
@@ -2524,7 +2547,13 @@ function createBuiltinBrowserManager({
     // Re-enforce canonical viewport zoom across cross-origin navigations because Chromium's
     // per-origin HostZoomMap otherwise resets zoomFactor to 1.0 on new origins.
     wc.on("did-start-navigation", (_ev, _url, _isInPlace, isMainFrame) => {
-      if (isMainFrame !== false) applyTabZoom(tab);
+      if (isMainFrame !== false) {
+        tab.navigationId = (tab.navigationId || 0) + 1;
+        tab.navigationError = null;
+        tab.retryAfterStop = null;
+        applyTabZoom(tab);
+        broadcastChromeState();
+      }
     });
     wc.on("did-start-loading", () => {
       tab.loading = true;
@@ -2555,6 +2584,8 @@ function createBuiltinBrowserManager({
       }
     });
     wc.on("did-navigate", () => {
+      tab.explicitLoad = null;
+      tab.retryAfterStop = null;
       tab.favicon = "";
       tab.cursor.pageSynced = false;
       tab.cursor.buttons = 0;
@@ -2607,6 +2638,7 @@ function createBuiltinBrowserManager({
     } else {
       await withTimeout(wc.loadURL("about:blank"), 4000, "Initial blank tab load timed out").catch(() => {});
     }
+    liveTabContents(tab);
     broadcastChromeState();
     return tab;
   }
@@ -2637,6 +2669,7 @@ function createBuiltinBrowserManager({
     if (!tab) throw new Error(`Tab not found: ${tabId}`);
     // Remove first: closing a live guest also synchronously emits destroyed.
     tabs.delete(tabId);
+    tab.pendingLoad?.cancel();
     const host = resolveHostWindow();
     if (host && !host.isDestroyed() && tab.attachedToHost) {
       try {
@@ -2746,70 +2779,104 @@ function createBuiltinBrowserManager({
     return created;
   }
 
+  function navigationCancelled(tab) {
+    return Object.assign(new Error("Browser navigation cancelled"), {
+      code: "NAV_CANCELLED", tabId: tab.id,
+    });
+  }
+
+  function liveTabContents(tab) {
+    if (tabs.get(tab.id) !== tab || tab.view.webContents.isDestroyed()) throw navigationCancelled(tab);
+    return tab.view.webContents;
+  }
+
   async function loadTabUrl(tab, url, waitUntil = "domcontentloaded", timeoutMs = 25000) {
-    const wc = tab.view.webContents;
-    if (wc.isDestroyed()) throw new Error("Tab webContents was destroyed");
+    const wc = liveTabContents(tab);
     const deadline = Math.max(1000, Math.min(120000, Number(timeoutMs) || 25000));
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const done = (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        wc.removeListener("dom-ready", onDomReady);
-        wc.removeListener("did-finish-load", onFinishLoad);
-        wc.removeListener("did-fail-load", onFailLoad);
-        wc.removeListener("did-navigate", onDidNavigate);
-        wc.removeListener("destroyed", onDestroyed);
-        if (err) reject(err);
-        else resolve();
-      };
-      const onDidNavigate = () => {
-        if (waitUntil === "commit") done();
-      };
-      const onDomReady = () => {
-        if (waitUntil === "domcontentloaded") done();
-      };
-      const onFinishLoad = () => {
-        done();
-      };
-      const onDestroyed = () => {
-        done(new Error("Tab closed during navigation"));
-      };
-      const onFailLoad = (_ev, errorCode, errorDesc, validatedUrl, isMainFrame) => {
-        if (!isMainFrame || errorCode === -3) return; // -3 = ERR_ABORTED (normal redirect)
-        done(new Error(`Navigation failed (${errorCode} ${errorDesc}) for ${validatedUrl || url}`));
-      };
-      const timer = setTimeout(() => done(), deadline);
-      if (typeof timer.unref === "function") timer.unref();
-      wc.on("dom-ready", onDomReady);
-      wc.on("did-finish-load", onFinishLoad);
-      wc.on("did-fail-load", onFailLoad);
-      wc.on("did-navigate", onDidNavigate);
-      wc.once("destroyed", onDestroyed);
-      wc.loadURL(url).catch((err) => {
-        // ERR_ABORTED (-3) happens on SPA/redirect navigations; treat as non-fatal
-        if (err && (err.code === "ERR_ABORTED" || err.errno === -3)) {
-          done();
-        } else {
-          done(err);
+    // A second address can be submitted before the first load (or its final
+    // settle delay) completes. Neither request may claim the other's page.
+    tab.pendingLoad?.cancel();
+    const navigation = { url, cancel: () => {} };
+    tab.pendingLoad = tab.explicitLoad = navigation;
+    tab.navigationError = null;
+    tab.retryAfterStop = null;
+    try {
+      await new Promise((resolve, reject) => {
+        let settled = false;
+        const done = (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          wc.removeListener("dom-ready", onDomReady);
+          wc.removeListener("did-finish-load", onFinishLoad);
+          wc.removeListener("did-fail-load", onFailLoad);
+          wc.removeListener("did-navigate", onDidNavigate);
+          wc.removeListener("destroyed", onDestroyed);
+          if (err) reject(err);
+          else resolve();
+        };
+        navigation.cancel = () => done(navigationCancelled(tab));
+        const onDidNavigate = () => {
+          if (waitUntil === "commit") done();
+        };
+        const onDomReady = () => {
+          if (waitUntil === "domcontentloaded") done();
+        };
+        const onFinishLoad = () => done();
+        const onDestroyed = () => navigation.cancel();
+        const failed = (reason) => {
+          if (settled) return;
+          if (tab.pendingLoad !== navigation || wc.isDestroyed()) return navigation.cancel();
+          tab.navigationError = reason;
+          // Only offer the explicit address. Never repeat a page POST or a
+          // form submission when Chromium stops before commit.
+          if (tab.explicitLoad === navigation) tab.retryAfterStop = url;
+          done(Object.assign(new Error(reason === "timeout" ? "Navigation timed out" : "Page failed to load"), {
+            code: "NAV_FAILED", tabId: tab.id,
+          }));
+          if (reason === "timeout") wc.stop();
+          broadcastChromeState();
+        };
+        const onFailLoad = (_ev, errorCode, _description, _target, isMainFrame) => {
+          if (isMainFrame && errorCode !== -3) failed("failed");
+        };
+        const timer = setTimeout(() => failed("timeout"), deadline);
+        timer.unref?.();
+        wc.on("dom-ready", onDomReady);
+        wc.on("did-finish-load", onFinishLoad);
+        wc.on("did-fail-load", onFailLoad);
+        wc.on("did-navigate", onDidNavigate);
+        wc.once("destroyed", onDestroyed);
+        try {
+          wc.loadURL(url).catch((err) => {
+            if (err?.code === "ERR_ABORTED" || err?.errno === -3) navigation.cancel();
+            else failed("failed");
+          });
+        } catch {
+          failed("failed");
         }
       });
-    }).then(async () => {
       applyTabZoom(tab);
       if (waitUntil === "networkidle") {
-        await waitForNetworkIdle(tab, Math.min(deadline, 10000));
+        if (!await waitForNetworkIdle(tab, Math.min(deadline, 10000))) {
+          throw new Error("Page did not become idle before timeout");
+        }
       } else {
         await sleep(120);
       }
+      if (tab.pendingLoad !== navigation || wc.isDestroyed()) throw navigationCancelled(tab);
       applyTabZoom(tab);
-    });
+    } finally {
+      if (tab.explicitLoad === navigation) tab.explicitLoad = null;
+      if (tab.pendingLoad === navigation) tab.pendingLoad = null;
+    }
   }
 
   async function waitForNetworkIdle(tab, timeoutMs = 8000) {
     const start = Date.now();
     const quietMs = 550;
     while (Date.now() - start < timeoutMs) {
+      liveTabContents(tab);
       const recent = tab.network[tab.network.length - 1];
       const inFlight = tab.network.some(
         (e) => e.status === null && e.error === null && Date.now() - e.started_at < 15000
@@ -4284,8 +4351,12 @@ function createBuiltinBrowserManager({
   }
 
   async function setInputFiles(tab, params) {
-    const files = Array.isArray(params.files) ? params.files.map(String).filter(Boolean) : [];
-    if (files.length === 0) throw new Error("files array is required");
+    if (!Array.isArray(params.files) || !params.files.length) throw new Error("files array is required");
+    const files = params.files.map(assertSafeLocalPathString);
+    for (const file of files) {
+      const info = await fs.promises.stat(file).catch(() => null);
+      if (!info?.isFile()) throw new Error("Select an existing local file");
+    }
     const wc = tab.view.webContents;
     const wasAttached = Boolean(tab.cdpAttached && wc.debugger && wc.debugger.isAttached());
     try {
@@ -4295,27 +4366,30 @@ function createBuiltinBrowserManager({
         "Runtime.evaluate",
         {
           expression: `(() => {
-        const ref = ${JSON.stringify(params.ref || "")};
-        const sel = ${JSON.stringify(params.selector || "")};
-        return ref ? (window.__subwakeRefs && window.__subwakeRefs.get(ref)?.el) : document.querySelector(sel);
-      })()`,
+            const ref = ${JSON.stringify(params.ref || "")};
+            const sel = ${JSON.stringify(params.selector || "")};
+            const el = ref ? window.__subwakeRefs?.get(ref)?.el : document.querySelector(sel);
+            if (!el?.isConnected || el.tagName !== "INPUT" || el.type !== "file" || el.matches(":disabled")) {
+              return "Target is not an available file input";
+            }
+            if (!el.multiple && ${files.length} > 1) return "This input accepts only one file";
+            return el;
+          })()`,
           returnByValue: false,
         },
         6000
       );
       const objectId = evalRes?.result?.objectId;
-      if (!objectId) throw new Error("File input element not found");
-      const nodeRes = await cdpCommand(dbg, "DOM.requestNode", { objectId }, 6000);
-      await cdpCommand(
-        dbg,
-        "DOM.setFileInputFiles",
-        {
-          nodeId: nodeRes.nodeId,
-          files,
-        },
-        6000
-      );
-      return { ok: true, files_attached: files.length };
+      if (evalRes?.exceptionDetails) throw new Error("Invalid file input selector");
+      if (!objectId) throw new Error(evalRes?.result?.value || "File input element not found");
+      // DOM.requestNode can return an unusable nodeId before the frontend has
+      // fetched a document tree. Use the actual element handle directly.
+      try {
+        await cdpCommand(dbg, "DOM.setFileInputFiles", { objectId, files }, 6000);
+        return { ok: true, files_attached: files.length };
+      } finally {
+        await cdpCommand(dbg, "Runtime.releaseObject", { objectId }, 1500).catch(() => {});
+      }
     } finally {
       if (!wasAttached && tab.cursor.buttons === 0) {
         detachCdp(tab, { force: true });
@@ -4421,7 +4495,8 @@ function createBuiltinBrowserManager({
         if (cmd === "focus") host.focus();
       }
       if (typeof onRevealRequested === "function") {
-        onRevealRequested({ focus: cmd === "focus", mode: cmd === "maximize" ? "page" : "auto" });
+        const explicit = cmd === "show" || cmd === "restore" || cmd === "focus";
+        onRevealRequested({ focus: cmd === "focus", mode: cmd === "maximize" ? "page" : explicit ? "user" : "auto" });
       }
       broadcastChromeState();
       return getStatus();
@@ -4577,7 +4652,7 @@ function createBuiltinBrowserManager({
       allowCreateOnConflict: action === "navigate",
       allowReadShared: READ_SHARED_ACTIONS.has(action),
     });
-    const wc = tab.view.webContents;
+    const wc = liveTabContents(tab);
     const wantsSnapshot = Boolean(payload.include_snapshot ?? payload.return_snapshot);
 
     switch (action) {
@@ -4604,6 +4679,7 @@ function createBuiltinBrowserManager({
         if (wc.navigationHistory?.canGoBack?.()) wc.navigationHistory.goBack();
         else if (wc.canGoBack()) wc.goBack();
         await sleep(220);
+        liveTabContents(tab);
         broadcastChromeState();
         return { ok: true, tab_id: tab.id, url: wc.getURL(), title: wc.getTitle() };
       }
@@ -4611,18 +4687,34 @@ function createBuiltinBrowserManager({
         if (wc.navigationHistory?.canGoForward?.()) wc.navigationHistory.goForward();
         else if (wc.canGoForward()) wc.goForward();
         await sleep(220);
+        liveTabContents(tab);
         broadcastChromeState();
         return { ok: true, tab_id: tab.id, url: wc.getURL(), title: wc.getTitle() };
       }
+      case "stop":
       case "reload": {
-        if (tab.loading && payload.stop_if_loading) {
-          wc.stop();
+        if (action === "stop" || payload.stop_if_loading) {
+          const sameNavigation = payload.navigation_id == null || payload.navigation_id === (tab.navigationId || 0);
+          if (sameNavigation && (tab.loading || wc.isLoading())) {
+            tab.retryAfterStop = tab.explicitLoad?.url || null;
+            tab.pendingLoad?.cancel();
+            wc.stop();
+          }
+          broadcastChromeState();
+          return { ok: true, tab_id: tab.id };
+        }
+        if (payload.retry_stopped) {
+          if (!tab.retryAfterStop || payload.navigation_id !== tab.navigationId) throw navigationCancelled(tab);
+          const url = tab.retryAfterStop;
+          tab.retryAfterStop = null;
+          await loadTabUrl(tab, url);
         } else if (payload.ignore_cache) {
           wc.reloadIgnoringCache();
         } else {
           wc.reload();
         }
         await sleep(280);
+        liveTabContents(tab);
         broadcastChromeState();
         return { ok: true, tab_id: tab.id, url: wc.getURL(), title: wc.getTitle() };
       }
@@ -4832,15 +4924,7 @@ function createBuiltinBrowserManager({
       case "eval_js": {
         const script = String(payload.expression || payload.script || "");
         if (!script.trim()) throw new Error("expression/script is required");
-        const wrapped = payload.await_promise === false
-          ? `(() => { ${script} })()`
-          : `(async () => { return (${script}); })()`;
-        let value;
-        try {
-          value = await execJs(wc, wrapped, true, 15000);
-        } catch {
-          value = await execJs(wc, `(async () => { ${script} })()`, true, 15000);
-        }
+        const value = await execJs(wc, wrapPageScript(script, payload.await_promise !== false), true, 15000);
         return { ok: true, tab_id: tab.id, result: value === undefined ? null : value };
       }
       case "network": {
@@ -4935,13 +5019,25 @@ function createBuiltinBrowserManager({
     if (fromUser) {
       projectId = typeof payload?.project_id === "string" || payload?.project_id === null
         ? payload.project_id : viewport.projectId;
+      // Report expected interruptions without logging native errors or URLs.
+      // Agent actions still fail so an old page cannot count as success.
+      const userAction = () => handleSingleAction(payload, projectId).catch((err) => {
+        if (err?.code === "NAV_CANCELLED") return { ok: false, tab_id: err.tabId, cancelled: true };
+        if (err?.code === "NAV_FAILED") return { ok: false, tab_id: err.tabId, error: err.message };
+        throw err;
+      });
       // The tab strip must remain usable while another tab waits for a response.
       if (label === "switch_tab" || label === "open_tab" || label === "close_tab") {
-        return handleSingleAction(payload, projectId);
+        return userAction();
       }
-      // Keep queued toolbar commands on the tab the user clicked them in.
+      // Pin commands to the tab the user clicked, even if the group selection changes.
       const target = projectId === undefined ? presentedTabId() : selectedTabByProject.get(projectId);
       if (target && !payload?.tab_id) payload = { ...payload, tab_id: target };
+      // Chromium orders navigation per WebContents and cancels superseded loads.
+      // Interactive controls cannot wait on an unrelated tab or an agent batch.
+      if (["navigate", "back", "forward", "stop", "reload"].includes(label)) {
+        return userAction();
+      }
     }
     const requestedTimeout = Number(payload?.timeout_ms);
     const actionTimeoutMs =

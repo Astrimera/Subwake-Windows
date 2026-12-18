@@ -378,6 +378,36 @@
   min-height: 0;
 }
 
+/* Keep status colors and finite transitions visible without driving a
+   full-window repaint for a blinking dot on every display refresh. */
+:root[data-motion]:not([data-motion="interactive"]) {
+  --prism-flow-play: paused !important;
+}
+:root[data-motion]:not([data-motion="interactive"]) :is(
+  .cy-tb-backend-dot, .cy-sb-row-dot, .cy-status-dot, .cy-chat-hdr-live-dot,
+  .cy-scroll-new-dot, .cy-navrail-update-dot, .cy-navrail-native-dot,
+  .cy-cu-status-dot, .cy-inspector-live-pulse, .cy-update-status-dot, .cy-cli-live-dot
+),
+:root[data-motion]:not([data-motion="interactive"]) .cy-composer-shell::before,
+:root[data-motion]:not([data-motion="interactive"]) :is(
+  .cy-theme-preview-prism, .cy-theme-preview-prism-light
+)::after {
+  animation-play-state: paused !important;
+}
+
+/* A pending reply or docked browser can outlive the window's visibility.
+   Pause looping indicators only. Finite animations still deliver animationend. */
+:root[data-motion="hidden"] :is(
+  .cy-spin, .cy-skeleton, .cy-waiting-dots span, .cy-browser-tab-spinner,
+  .cy-browser-ai-dot, .cy-browser-progress-bar, .cy-composer-mic-btn.is-listening,
+  .cy-composer-voice-dot, .cy-qq-progress-fill.is-indeterminate
+),
+:root[data-motion="hidden"] .cy-waiting-pill::after,
+:root[data-motion="hidden"] .cy-cu-session-card[data-state="busy"]::before,
+:root[data-motion="hidden"] .cy-task-card[data-tone="active"]::before {
+  animation-play-state: paused !important;
+}
+
 /* Reduced Motion Respect */
 @media (prefers-reduced-motion: reduce) {
   *,

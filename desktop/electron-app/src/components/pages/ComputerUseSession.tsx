@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../../i18n";
 import { v1Call } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
@@ -116,7 +116,7 @@ function formatActionLabel(action: string, zh: boolean): string {
   return pair ? (zh ? pair[0] : pair[1]) : action;
 }
 
-export function ComputerUseSession() {
+export function ComputerUseSession({ active = true }: { active?: boolean }) {
   const { locale } = useI18n();
   const zh = locale === "zh-CN";
 
@@ -128,9 +128,21 @@ export function ComputerUseSession() {
   const [preview, setPreview] = useState<PreviewState | null>(null);
   const [previewingId, setPreviewingId] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [statusError, setStatusError] = useState("");
+  const [windowsError, setWindowsError] = useState("");
+  const [unlock, setUnlock] = useState<string | null>(null);
+  const listRequest = useRef<AbortController>();
+  const previewRequest = useRef<AbortController>();
+  const actionSeq = useRef(0);
+
+  const clearPreview = useCallback(() => {
+    previewRequest.current?.abort();
+    setPreviewingId(null);
+    setPreview(null);
+  }, []);
 
   useEffect(() => {
-    if (operation) return;
+    if (!active || operation) return;
     let mounted = true;
     let timer: ReturnType<typeof setTimeout>;
     const controller = new AbortController();
@@ -141,11 +153,11 @@ export function ComputerUseSession() {
         });
         if (mounted) {
           setStatus(next);
-          setError("");
+          setStatusError("");
         }
       } catch (failure) {
         if (mounted) {
-          setError(failure instanceof Error ? failure.message : String(failure));
+          setStatusError(failure instanceof Error ? failure.message : String(failure));
         }
       } finally {
         if (mounted) timer = setTimeout(() => void refresh(), 2500);
@@ -157,31 +169,65 @@ export function ComputerUseSession() {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [operation]);
+  }, [active, operation]);
 
   const loadWindows = useCallback(async () => {
+    listRequest.current?.abort();
+    const ticket = new AbortController();
+    listRequest.current = ticket;
     setLoadingWindows(true);
-    setError("");
+    setWindowsError("");
     try {
-      const res = await v1Call<WindowsResponse>("GET", WINDOWS_ENDPOINT);
-      setWindows(Array.isArray(res?.windows) ? res.windows : []);
+      const res = await v1Call<WindowsResponse>("GET", WINDOWS_ENDPOINT, undefined, { signal: ticket.signal });
+      if (ticket.signal.aborted) return;
+      const current = Array.isArray(res?.windows) ? res.windows : [];
+      setWindows(current);
+      setPreview(old => old && current.some(win => win.window_id === old.windowId) ? old : null);
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      if (!ticket.signal.aborted) setWindowsError(failure instanceof Error ? failure.message : String(failure));
     } finally {
-      setLoadingWindows(false);
+      if (!ticket.signal.aborted) setLoadingWindows(false);
     }
   }, []);
 
   useEffect(() => {
+    if (!active) {
+      setStatus(null);
+      setOperation(null);
+      setUnlock(null);
+    }
+    return () => {
+      actionSeq.current++;
+    };
+  }, [active]);
+
+  // Listing windows starts the native worker on demand. Opening a plugin
+  // card must not implicitly start it or undo an explicit Stop.
+  const canList = active && status?.available && status.state !== "stopped";
+  useEffect(() => {
+    if (!canList) {
+      setWindows([]);
+      setWindowsError("");
+      setLoadingWindows(false);
+      clearPreview();
+      return;
+    }
     void loadWindows();
-  }, [loadWindows]);
+    return () => {
+      listRequest.current?.abort();
+      previewRequest.current?.abort();
+    };
+  }, [canList, clearPreview, loadWindows]);
 
   async function runSessionAction(
     action: "start" | "stop" | "pause" | "resume" | "update_policy",
     extra?: { allow_foreground_fallback?: boolean; allowed_window_ids?: string[] }
   ) {
+    const seq = ++actionSeq.current;
     setError("");
+    setUnlock(null);
     setOperation(action);
+    if (action === "stop" || action === "pause" || extra?.allowed_window_ids) clearPreview();
     try {
       const next = await v1Call<SessionStatus>(
         "POST",
@@ -189,18 +235,20 @@ export function ComputerUseSession() {
         { action, ...extra },
         { timeout: 30_000 }
       );
+      if (seq !== actionSeq.current) return;
       setStatus(next);
-      if (action === "start" || action === "update_policy") {
-        void loadWindows();
-      }
+      setStatusError("");
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      if (seq === actionSeq.current) setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
-      setOperation(null);
+      if (seq === actionSeq.current) setOperation(null);
     }
   }
 
   async function handlePreviewWindow(win: HostWindow) {
+    previewRequest.current?.abort();
+    const ticket = new AbortController();
+    previewRequest.current = ticket;
     setError("");
     setPreviewingId(win.window_id);
     try {
@@ -211,7 +259,8 @@ export function ComputerUseSession() {
         width?: number;
         height?: number;
         error?: string;
-      }>("POST", PREVIEW_ENDPOINT, { window_id: win.window_id }, { timeout: 25_000 });
+      }>("POST", PREVIEW_ENDPOINT, { window_id: win.window_id }, { timeout: 25_000, signal: ticket.signal });
+      if (ticket.signal.aborted) return;
       if (!res?.image_png) {
         throw new Error(
           res?.error || (zh ? "该窗口暂无法后台截取画面" : "Could not capture this window")
@@ -226,9 +275,9 @@ export function ComputerUseSession() {
         dataUrl: `data:image/png;base64,${res.image_png}`,
       });
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : String(failure));
+      if (!ticket.signal.aborted) setError(failure instanceof Error ? failure.message : String(failure));
     } finally {
-      setPreviewingId(null);
+      if (!ticket.signal.aborted) setPreviewingId(null);
     }
   }
 
@@ -238,11 +287,13 @@ export function ComputerUseSession() {
   );
 
   function handleTogglePinWindow(windowId: string) {
+    if (!status || operation) return;
     const exists = allowedIds.includes(windowId);
     const nextIds = exists
       ? allowedIds.filter((id) => id !== windowId)
       : [...allowedIds, windowId];
-    void runSessionAction("update_policy", { allowed_window_ids: nextIds });
+    if (!nextIds.length) setUnlock(JSON.stringify(allowedIds));
+    else void runSessionAction("update_policy", { allowed_window_ids: nextIds });
   }
 
   const filteredWindows = useMemo(() => {
@@ -260,7 +311,7 @@ export function ComputerUseSession() {
   const paused = Boolean(status?.paused);
   const busy = Boolean(operation) || status?.state === "busy";
   const unavailable = status?.available === false;
-  const sessionTone = busy
+  const sessionTone = busy && !paused
     ? "busy"
     : paused
       ? "unavailable"
@@ -272,7 +323,7 @@ export function ComputerUseSession() {
             ? "stopped"
             : "checking";
 
-  const stateLabel = busy
+  const stateLabel = busy && !paused
     ? (zh ? "执行中" : "Busy")
     : paused
       ? (zh ? "已暂停" : "Paused")
@@ -328,7 +379,7 @@ export function ComputerUseSession() {
               "cy-btn cy-btn-sm",
               ready ? "cy-btn-danger-soft" : "cy-btn-primary"
             )}
-            disabled={busy || unavailable}
+            disabled={!status || busy || unavailable}
             onClick={() => void runSessionAction(ready ? "stop" : "start")}
           >
             {operation === "start" || operation === "stop" ? (
@@ -351,7 +402,7 @@ export function ComputerUseSession() {
               "cy-btn cy-btn-sm",
               paused ? "cy-btn-primary" : "cy-btn-warn-soft"
             )}
-            disabled={busy || unavailable}
+            disabled={unavailable || operation === "pause" || operation === "resume" || (paused && busy)}
             onClick={() => void runSessionAction(paused ? "resume" : "pause")}
           >
             {paused ? <IconPlay size={12} /> : <IconPause size={12} />}
@@ -367,7 +418,7 @@ export function ComputerUseSession() {
           <input
             type="checkbox"
             checked={Boolean(status?.allow_foreground_fallback)}
-            disabled={busy || unavailable}
+            disabled={!status || busy || unavailable}
             onChange={(e) =>
               void runSessionAction("update_policy", {
                 allow_foreground_fallback: e.target.checked,
@@ -388,10 +439,10 @@ export function ComputerUseSession() {
           </span>
         </label>
 
-        {error && (
+        {(error || statusError || windowsError) && (
           <div role="alert" className="cy-cu-session-error">
             <IconAlert size={14} />
-            <span>{error}</span>
+            <span>{error || statusError || windowsError}</span>
           </div>
         )}
       </section>
@@ -424,7 +475,7 @@ export function ComputerUseSession() {
                 type="button"
                 className="cy-icon-btn"
                 title={zh ? "关闭预览" : "Close preview"}
-                onClick={() => setPreview(null)}
+                onClick={clearPreview}
               >
                 <IconX size={13} />
               </button>
@@ -448,13 +499,12 @@ export function ComputerUseSession() {
             </span>
           </div>
           <div className="cy-cu-subcard-tools">
-            {status?.restricted || allowedIds.length > 0 ? (
+            {!status ? null : status.restricted || allowedIds.length > 0 ? (
               <button
                 type="button"
                 className="cy-btn cy-btn-xs"
-                onClick={() =>
-                  void runSessionAction("update_policy", { allowed_window_ids: [] })
-                }
+                disabled={Boolean(operation) || unavailable}
+                onClick={() => setUnlock(JSON.stringify(allowedIds))}
               >
                 <span>
                   {zh
@@ -471,7 +521,7 @@ export function ComputerUseSession() {
               type="button"
               className="cy-icon-btn"
               title={zh ? "刷新窗口列表" : "Refresh windows"}
-              disabled={loadingWindows}
+              disabled={!canList || loadingWindows || Boolean(operation)}
               onClick={() => void loadWindows()}
             >
               <IconRefresh size={13} className={loadingWindows ? "cy-spin" : undefined} />
@@ -479,6 +529,21 @@ export function ComputerUseSession() {
           </div>
         </div>
 
+        {unlock === JSON.stringify(allowedIds) && (
+          <div className="cy-cu-unlock" role="alert">
+            <span>{zh ? "解除最后一项限制后，助手将可访问所有窗口。" : "Removing the last restriction allows the assistant to access every window."}</span>
+            <div className="cy-work-actions">
+              <button type="button" className="cy-btn cy-btn-sm" onClick={() => setUnlock(null)}>{zh ? "取消" : "Cancel"}</button>
+              <button type="button" className="cy-btn cy-btn-sm cy-btn-danger" disabled={Boolean(operation) || unavailable}
+                onClick={() => void runSessionAction("update_policy", { allowed_window_ids: [] })}>
+                {zh ? "允许全部窗口" : "Allow all windows"}
+              </button>
+            </div>
+          </div>
+        )}
+        {status?.restricted && !allowedIds.length && (
+          <p className="cy-cu-scope-hint">{zh ? "控制范围已锁定。请重新钉选允许使用的窗口。" : "Access is locked. Pin windows again to allow control."}</p>
+        )}
         <div className="cy-cu-window-search">
           <IconSearch size={13} />
           <input
@@ -496,7 +561,9 @@ export function ComputerUseSession() {
         <div className="cy-cu-window-list">
           {filteredWindows.length === 0 ? (
             <div className="cy-cu-empty">
-              {loadingWindows
+              {!canList && status?.state === "stopped"
+                ? (zh ? "启动引擎后可查看窗口并限定控制范围。" : "Start the worker to see windows and limit access.")
+                : loadingWindows
                 ? (zh ? "正在扫描宿主机窗口…" : "Scanning host windows…")
                 : (zh ? "没有匹配的可见窗口" : "No matching open windows")}
             </div>
@@ -566,6 +633,8 @@ export function ComputerUseSession() {
                     <button
                       type="button"
                       className={cn("cy-icon-btn", pinned && "is-active")}
+                      disabled={!status || Boolean(operation) || unavailable}
+                      aria-pressed={pinned}
                       title={
                         pinned
                           ? (zh ? "取消限定此窗口" : "Unpin window")

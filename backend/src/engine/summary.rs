@@ -14,7 +14,7 @@ impl Service {
         before: i64,
         model: Option<&RegistryReply>,
     ) -> Result<Option<Summary>> {
-        self.store.chat(chat).await?;
+        let history_revision = self.store.chat(chat).await?.history_revision;
         let saved = self.store.summary(chat, kind).await?;
         let previous_version = saved.as_ref().map(|s| s.updated_at);
         let mut summary = saved.unwrap_or_else(|| Summary::empty(chat, kind));
@@ -28,7 +28,7 @@ impl Service {
         if !self.advance_summary(&mut summary, before, model).await? {
             return Ok(previous_version.map(|_| summary));
         }
-        self.store.write_summary(summary, previous_version).await
+        self.store.write_summary(summary, previous_version, history_revision).await
     }
 
     pub(super) async fn advance_summary(
@@ -44,7 +44,7 @@ impl Service {
             "SELECT seq,item FROM messages WHERE chat_id=? AND seq>? AND seq<? ORDER BY seq LIMIT 96"
         } else {
             "SELECT i.seq,i.item FROM inputs i JOIN runs r ON r.id=i.run_id
-             WHERE r.chat_id=? AND i.user_authored=1 AND i.seq>? AND i.seq<? ORDER BY i.seq LIMIT 96"
+             WHERE r.chat_id=? AND i.rewound=0 AND i.user_authored=1 AND i.seq>? AND i.seq<? ORDER BY i.seq LIMIT 96"
         };
         let rows: Vec<(i64, String)> = sqlx::query_as(query)
             .bind(chat)
@@ -135,6 +135,7 @@ impl Service {
         let history = [Item::User {
             text: format!("Previous summary\n{previous}\n\nNew material\n{text}"),
             files: vec![],
+            injected_prefix: None,
         }];
         let reply = tokio::time::timeout(
             Duration::from_secs(25),

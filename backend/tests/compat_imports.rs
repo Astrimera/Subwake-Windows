@@ -7,6 +7,46 @@ use std::path::Path;
 use support::{Answer, Backend, Server, array, chat_sse, id};
 
 #[tokio::test]
+async fn role_review_tracks_file_model_mapping_and_destination() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let role = temp.path().join("review.toml");
+    let original =
+        "name = \"Demo\"\nmodel = \"review-model\"\ndeveloper_instructions = \"Initial\"\n";
+    std::fs::write(&role, original)?;
+    let back = Backend::start(&temp.path().join("data"), &temp.path().join("unused")).await?;
+    let preview = "/roles/import?with_revision=true";
+    let query = json!({"file":role,"preview":true});
+    let initial = back.post(preview, query.clone()).await?;
+    assert_eq!(initial["replaces_existing"], false);
+    let request = |view: &Value| json!({"file":role,"expected_digest":view["preview_digest"]});
+    std::fs::write(&role, original.replace("Initial", "Updated"))?;
+    assert!(back.post("/roles/import", request(&initial)).await.is_err());
+    std::fs::write(&role, original)?;
+    let server = Server::start(Router::new()).await?;
+    let model = back
+        .add_model(&server.url, "review-model", "chat_completions")
+        .await?;
+    assert!(back.post("/roles/import", request(&initial)).await.is_err());
+    assert_eq!(back.get("/roles").await?["roles"], json!([]));
+    let resolved = back.post(preview, query.clone()).await?;
+    assert_eq!(resolved["model_id"], model);
+    let saved = back.post("/roles/import", request(&resolved)).await?;
+    assert!(saved.get("preview_digest").is_none());
+    assert!(
+        back.post("/roles/import", request(&resolved))
+            .await
+            .is_err()
+    );
+    let replacing = back.post(preview, query).await?;
+    assert_eq!(replacing["replaces_existing"], true);
+    assert_eq!(
+        back.post("/roles/import", request(&replacing)).await?,
+        saved
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn plugin_confirmation_covers_resources_and_install_survives_source_removal() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let source = temp.path().join("plugin");
@@ -141,11 +181,16 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
     let request = json!({"file":models,"kind":"models","include_credentials":true});
     let mut preview = request.clone();
     preview["preview"] = json!(true);
-    assert_eq!(
-        back.post("/imports/legacy", preview).await?["entries"][0]["status"],
-        "requires_credential"
-    );
-    let imported = back.post("/imports/legacy", request).await?;
+    let reviewed = back.post("/imports/legacy", preview).await?;
+    assert_eq!(reviewed["entries"][0]["status"], "requires_credential");
+    let mut confirmed = request.clone();
+    confirmed["expected_digest"] = reviewed["preview_digest"].clone();
+    let saved = std::fs::read(&models)?;
+    std::fs::write(&models, "[]")?;
+    let stale = back.post("/imports/legacy", confirmed.clone()).await;
+    assert!(stale.unwrap_err().to_string().contains("import source changed"));
+    std::fs::write(&models, saved)?;
+    let imported = back.post("/imports/legacy", confirmed).await?;
     assert_eq!(imported["entries"][0]["status"], "requires_credential");
     let model = imported["entries"][0]["id"].as_str().unwrap();
     let catalog = back.get("/models").await?;
@@ -259,6 +304,74 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
         "SUBWAKE_MCP_TOKEN"
     );
     back.stop().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn effort_only_role_survives_catalog_resolution_and_ignores_unsupported_models() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let model = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            if body["model"] == "capable" {
+                assert_eq!(body["reasoning_effort"], "high");
+            } else {
+                assert!(body["reasoning_effort"].is_null());
+            }
+            chat_sse(Answer::Text("ready"))
+        }),
+    ))
+    .await?;
+    let backend = Backend::start(&temp.path().join("data"), &temp.path().join("home")).await?;
+    backend
+        .put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let capable = backend
+        .add_model(&model.url, "capable", "chat_completions")
+        .await?;
+    let simple = backend
+        .post(
+            "/models",
+            json!({"spec":{
+                "name":"basic","model":"basic","url":format!("{}/v1",model.url),
+                "wire":"chat_completions","efforts":[]
+            }}),
+        )
+        .await?;
+    let path = temp.path().join("portable.md");
+    std::fs::write(
+        &path,
+        "---\nname: portable\neffort: high\n---\nCheck the work.",
+    )?;
+    let role = backend.post("/roles/import", json!({"file":path})).await?;
+    assert!(role["model_id"].is_null());
+    assert_eq!(role["effort"], "high");
+    for (selected, expected) in [
+        (capable.as_str(), json!("high")),
+        (id(&simple), Value::Null),
+    ] {
+        let chat = backend
+            .post(
+                "/chats",
+                json!({"mode":"quick","settings":{"role_id":id(&role)}}),
+            )
+            .await?;
+        let run = backend
+            .post(
+                &format!("/chats/{}/runs", id(&chat)),
+                json!({"request_id":selected,"model_id":selected,"input":{"text":"Review"}}),
+            )
+            .await?;
+        let done = backend
+            .poll(&format!("/runs/{}", id(&run)), |v| {
+                matches!(v["state"].as_str(), Some("succeeded" | "failed"))
+            })
+            .await?;
+        assert_eq!(done["state"], "succeeded", "{done}");
+        assert_eq!(done["effort"], expected);
+    }
+    backend.stop().await?;
     Ok(())
 }
 

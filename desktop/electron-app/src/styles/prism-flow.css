@@ -45,15 +45,17 @@
 /* Subtle viewport-tracked glass-layer ambient sheen above the fluid canvas */
 .cy-prism-atmosphere-cursor {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
+  width: 300px;
+  height: 300px;
   pointer-events: none;
-  opacity: var(--prism-cursor-alpha, 0);
-  transition: opacity 260ms var(--ease-smooth);
+  opacity: 0;
 }
 
 [data-theme="prism"] .cy-prism-atmosphere-cursor {
   background: radial-gradient(
-    150px circle at var(--prism-mx, 50%) var(--prism-my, 45%),
+    150px circle at center,
     rgba(var(--prism-c2-rgb, 116, 84, 214), 0.14) 0%,
     rgba(var(--prism-c0-rgb, 34, 184, 154), 0.08) 34%,
     rgba(var(--prism-c3-rgb, 204, 93, 155), 0.04) 58%,
@@ -63,7 +65,7 @@
 
 [data-theme="prism-light"] .cy-prism-atmosphere-cursor {
   background: radial-gradient(
-    150px circle at var(--prism-mx, 50%) var(--prism-my, 45%),
+    150px circle at center,
     rgba(255, 255, 255, 0.34) 0%,
     rgba(var(--prism-c2-rgb, 166, 146, 238), 0.1) 34%,
     rgba(var(--prism-c1-rgb, 120, 186, 240), 0.06) 58%,
@@ -330,6 +332,7 @@
    3. Living Flowing Prism Borders, Hairlines & Accent Surfaces
    ============================================================================ */
 
+/* Quantize slow gradients so they do not repaint at monitor refresh rate. */
 /* TitleBar bottom prism hairline: continuously flowing + mouse specular hotspot */
 [data-theme="prism"] .cy-titlebar::after {
   height: 1.5px;
@@ -350,7 +353,7 @@
       rgba(var(--prism-c0-rgb, 34, 184, 154), 0.16) 100%
     );
   background-size: 100% 100%, 240% 100%;
-  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
@@ -373,20 +376,20 @@
       rgba(var(--prism-c0-rgb, 106, 214, 194), 0.16) 100%
     );
   background-size: 100% 100%, 240% 100%;
-  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
 /* Flowing Composer iridescent rim (gently alive at rest, luminous on hover/focus) */
 [data-theme="prism"] .cy-composer-shell::before {
   opacity: 0.44;
-  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
 [data-theme="prism-light"] .cy-composer-shell::before {
   opacity: 0.48;
-  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
@@ -412,14 +415,14 @@
 [data-theme="prism"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble,
 [data-theme="prism-light"] .cy-chat-workspace:not(.cy-chat-bubbles) .cy-msg-user-bubble {
   background: linear-gradient(
-    var(--prism-tilt-angle, 132deg),
+    var(--prism-tilt-angle, 126deg),
     var(--prism-accent-1, #2a6fd4) 0%,
     var(--prism-accent-2, #6d47d9) 52%,
     var(--prism-accent-3, #c43f8e) 100%
   );
   color: #ffffff;
   background-size: 215% 215%;
-  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
@@ -430,7 +433,7 @@
   background: var(--accent-prism-grad);
   color: var(--fg-user-bubble);
   background-size: 215% 215%;
-  animation: cy-prism-flow var(--prism-flow-dur, 36s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur, 36s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
@@ -439,14 +442,14 @@
 [data-theme="prism"] .cy-btn-mint:not(:disabled),
 [data-theme="prism-light"] .cy-btn-mint:not(:disabled) {
   background: linear-gradient(
-    var(--prism-tilt-angle, 132deg),
+    var(--prism-tilt-angle, 126deg),
     var(--prism-accent-1, #2a6fd4) 0%,
     var(--prism-accent-2, #6d47d9) 52%,
     var(--prism-accent-3, #c43f8e) 100%
   );
   color: #ffffff;
   background-size: 220% 220%;
-  animation: cy-prism-flow var(--prism-flow-dur, 34s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur, 34s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
@@ -457,7 +460,7 @@
   background: var(--accent-prism-grad);
   color: var(--fg-user-bubble);
   background-size: 220% 220%;
-  animation: cy-prism-flow var(--prism-flow-dur, 34s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur, 34s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
@@ -466,7 +469,7 @@
 [data-theme="prism"] .cy-composer-send.cy-composer-dot-send.is-ready,
 [data-theme="prism-light"] .cy-composer-send.cy-composer-dot-send.is-ready {
   background: linear-gradient(
-    var(--prism-tilt-angle, 132deg),
+    var(--prism-tilt-angle, 126deg),
     var(--prism-accent-0, #1c8f78) 0%,
     var(--prism-accent-1, #2a6fd4) 36%,
     var(--prism-accent-2, #6d47d9) 70%,
@@ -474,7 +477,7 @@
   );
   color: #ffffff;
   background-size: 220% 220%;
-  animation: cy-prism-flow var(--prism-flow-dur-fast, 26s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur-fast, 26s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
@@ -485,7 +488,7 @@
   background: var(--accent-prism-grad);
   color: var(--fg-user-bubble);
   background-size: 220% 220%;
-  animation: cy-prism-flow var(--prism-flow-dur-fast, 26s) ease-in-out infinite;
+  animation: cy-prism-flow var(--prism-flow-dur-fast, 26s) steps(500) infinite;
   animation-play-state: var(--prism-flow-play, running);
 }
 
@@ -621,7 +624,7 @@
     transparent 92%
   );
   background-size: 240% 240%;
-  animation: cy-prism-flow 7.5s ease-in-out infinite;
+  animation: cy-prism-flow 7.5s steps(75) infinite;
 }
 
 .cy-theme-preview-prism-light::after {

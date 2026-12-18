@@ -126,6 +126,7 @@ mod tests {
         let mut history = vec![Item::User {
             text: "inspect".into(),
             files: vec![user_img.id.clone()],
+            injected_prefix: None,
         }];
         for (i, fid) in tool_imgs.iter().enumerate() {
             history.push(Item::Tool {

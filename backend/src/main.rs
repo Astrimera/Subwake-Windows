@@ -11,6 +11,9 @@ struct Args {
     /// Let the installed launcher check that a candidate supports restoring the originating run.
     #[arg(long, hide = true)]
     print_restart_protocol: bool,
+    /// Serve the Subwake conversation card to a local desktop MCP host over stdio.
+    #[arg(long)]
+    desktop_mcp: Option<String>,
     #[arg(long, env = "SUBWAKE_DATA_DIR")]
     data_dir: Option<PathBuf>,
     #[arg(long, env = "SUBWAKE_COORDINATOR_NAME")]
@@ -29,6 +32,13 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(kind) = args.desktop_mcp {
+        let root = match args.data_dir {
+            Some(root) => root,
+            None => default_data_dir()?,
+        };
+        return subwake_backend::serve_desktop_mcp(&kind, root).await;
+    }
     if args.print_restart_protocol {
         println!("SUBWAKE_RESTART_V1");
         return Ok(());

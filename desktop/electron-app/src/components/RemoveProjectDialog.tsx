@@ -3,11 +3,9 @@ import { useI18n } from "../i18n";
 import type { LocalProject } from "../types/protocol";
 import { IconTrash } from "./Icons";
 
-export type ProjectRemovalTarget = Pick<LocalProject, "label" | "cwd"> & { id?: string };
-
 interface Props {
-  project: ProjectRemovalTarget;
-  onRemove: (project: ProjectRemovalTarget) => Promise<void>;
+  project: LocalProject;
+  onRemove: (project: LocalProject) => Promise<void>;
   onCancel: () => void;
 }
 

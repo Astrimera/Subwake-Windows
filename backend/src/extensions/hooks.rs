@@ -141,10 +141,28 @@ impl Store {
         Ok(settings)
     }
 
-    pub async fn save_hook_settings(&self, settings: HookSettings) -> Result<HookSettings> {
+    pub async fn save_hook_settings(
+        &self,
+        settings: HookSettings,
+        expected_revision: Option<&str>,
+    ) -> Result<HookSettings> {
         settings.validate()?;
         let encoded = serde_json::to_string(&settings)?;
         let mut tx = self.write().await?;
+        if let Some(expected) = expected_revision {
+            let current: Option<String> = sqlx::query_scalar("SELECT value FROM preferences WHERE key=?")
+                .bind(PREFERENCE_KEY)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let settings: HookSettings = current
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default();
+            if expected != crate::types::digest(&serde_json::to_vec(&settings)?) {
+                return Err(Fault::conflict("global hooks changed, reload before saving"));
+            }
+        }
         sqlx::query(
             "INSERT INTO preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         )
@@ -308,6 +326,16 @@ impl Store {
                 }
             }
             sensitive |= crate::store::secret_history::redact_hook_payload(&mut payload);
+            if matches!(event, HookEvent::PreToolUse | HookEvent::PostToolUse)
+                && let (Some(run_id), Some(name)) = (payload["run_id"].as_str(), tool_name)
+                && let Some(reason) = self.guard_tool_hook(run_id, name, &payload["tool_input"]).await?
+            {
+                return Ok(HookOutcome {
+                    blocked: true,
+                    reason: Some(format!("Assignment no longer permits this tool ({reason})")),
+                    ..Default::default()
+                });
+            }
             let exec_root = workdir.unwrap_or(&self.root);
             let timeout = Duration::from_secs(rule.timeout_seconds);
             let invoke = async {

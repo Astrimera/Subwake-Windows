@@ -15,6 +15,7 @@ export interface QqChatBindingView {
   project_name?: string | null;
   is_manager: boolean;
   label: string;
+  archived?: boolean;
   forward_approvals: boolean;
   sync_all_replies: boolean;
   watermark_seq: number;
@@ -64,6 +65,7 @@ export interface QqChatBindingUpsert {
   qq_user: string;
   chat_id: string;
   label?: string;
+  expected_chat_id?: string;
   forward_approvals?: boolean;
   sync_all_replies?: boolean;
 }
@@ -76,10 +78,10 @@ export function upsertQqChatBinding(input: QqChatBindingUpsert) {
   return v1Call<QqBridgeSummaryStatus>("PUT", QQ_BINDINGS_ENDPOINT, input);
 }
 
-export function deleteQqChatBinding(qqUser: string) {
+export function deleteQqChatBinding(qqUser: string, chatId: string) {
   return v1Call<QqBridgeSummaryStatus>(
     "DELETE",
-    `${QQ_BINDINGS_ENDPOINT}/${encodeURIComponent(qqUser)}`
+    `${QQ_BINDINGS_ENDPOINT}/${encodeURIComponent(qqUser)}?chat_id=${encodeURIComponent(chatId)}`
   );
 }
 
@@ -87,16 +89,43 @@ export function controlQqBridge(body: Record<string, unknown>) {
   return v1Call<QqBridgeSummaryStatus>("POST", QQ_CONTROL_ENDPOINT, body);
 }
 
+type ChatLabel = Pick<QqBindableChatView, "chat_id" | "chat_title" | "project_id" | "project_name" | "is_manager"> & { archived?: boolean };
+
+export function qqChatKind(chat: Pick<ChatLabel, "project_id" | "is_manager">, zh: boolean): string {
+  return chat.is_manager ? (zh ? "项目负责人" : "Project manager")
+    : chat.project_id ? (zh ? "项目对话" : "Project chat") : (zh ? "独立对话" : "Standalone chat");
+}
+
 export function formatBindableChatOption(
-  chat: Pick<QqBindableChatView, "chat_title" | "project_name" | "is_manager">,
+  chat: ChatLabel,
   zh: boolean
 ): string {
   const base =
     chat.project_name && chat.project_name.trim() && chat.project_name !== chat.chat_title
       ? `${chat.project_name} · ${chat.chat_title}`
       : chat.chat_title || chat.project_name || (zh ? "项目对话" : "Project chat");
-  if (chat.is_manager) {
-    return zh ? `${base}（项目经理）` : `${base} (Manager)`;
-  }
-  return base;
+  const role = qqChatKind(chat, zh);
+  const state = chat.archived ? (zh ? " · 已归档" : " · Archived") : "";
+  return `${base} · ${role}${state} · #${chat.chat_id.slice(-6)}`;
+}
+
+export function qqRebindWarning(
+  existing: QqChatBindingView | undefined, target: ChatLabel | undefined, zh: boolean
+): string {
+  if (!existing || !target || existing.chat_id === target.chat_id) return "";
+  const from = formatBindableChatOption(existing, zh);
+  const to = formatBindableChatOption(target, zh);
+  const opts = zh
+    ? `同步全部回复${existing.sync_all_replies ? "开启" : "关闭"}，转发审批${existing.forward_approvals ? "开启" : "关闭"}`
+    : `Sync all replies ${existing.sync_all_replies ? "on" : "off"}, forward approvals ${existing.forward_approvals ? "on" : "off"}`;
+  return zh
+    ? `已绑定「${from}」。要改绑到「${to}」吗？原对话将停止同步。保留现有设置（${opts}）。`
+    : `Move this contact from “${from}” to “${to}”? Sync to the original chat will stop. Settings will be kept (${opts}).`;
+}
+
+export function qqBindingError(failure: unknown, zh: boolean): string {
+  const message = failure instanceof Error ? failure.message : String(failure);
+  return /QQ binding changed|confirm the existing QQ binding/.test(message)
+    ? (zh ? "绑定已变更，请核对最新对话后重试。" : "This binding changed. Check the current chat and try again.")
+    : message;
 }

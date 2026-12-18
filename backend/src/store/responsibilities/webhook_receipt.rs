@@ -120,6 +120,7 @@ mod tests {
             .update_responsibility(
                 &work.id,
                 UpdateResponsibility {
+                    local_delivery: None,
                     revision: work.revision,
                     plan: None,
                     paused: Some(true),

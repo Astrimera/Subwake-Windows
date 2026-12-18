@@ -174,16 +174,24 @@ pub(crate) fn codex_wire_spec() -> Value {
     })
 }
 
+// Match the desktop's handling of action names before permission checks,
+// request validation and screenshot extraction.
+fn action_is(args: &Value, name: &str) -> bool {
+    args["action"].as_str().is_some_and(|action| {
+        action
+            .trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+            .eq_ignore_ascii_case(name)
+    })
+}
+
 fn payload_uploads_local_files(args: &Value) -> bool {
-    if args["action"].as_str() == Some("set_input_files") {
+    if action_is(args, "set_input_files") {
         return true;
     }
-    if args["action"].as_str() == Some("batch")
+    if action_is(args, "batch")
         && let Some(items) = args["actions"].as_array()
     {
-        return items
-            .iter()
-            .any(|step| step["action"].as_str() == Some("set_input_files"));
+        return items.iter().any(|step| action_is(step, "set_input_files"));
     }
     false
 }
@@ -197,9 +205,12 @@ pub(crate) fn access(args: &Value) -> ToolAccess {
     ToolAccess::Ordinary
 }
 
-fn validate_file_upload_paths(args: &Value) -> Result<()> {
+fn validate_browser_action(args: &Value) -> Result<()> {
     let check_step = |step: &Value| -> Result<()> {
-        if step["action"].as_str() != Some("set_input_files") {
+        if !step["action"].is_string() {
+            return Err(Fault::invalid("browser action must be a string"));
+        }
+        if !action_is(step, "set_input_files") {
             return Ok(());
         }
         let files = step["files"]
@@ -216,19 +227,22 @@ fn validate_file_upload_paths(args: &Value) -> Result<()> {
                 return Err(Fault::invalid("file upload path contains NUL byte"));
             }
             let p = Path::new(raw);
-            if !p.exists() || !p.is_file() {
-                return Err(Fault::invalid(format!(
-                    "set_input_files target does not exist or is not a file: {raw}"
-                )));
+            if !p.is_absolute() || raw.starts_with("//") || raw.starts_with(r"\\") || !p.is_file() {
+                return Err(Fault::invalid(
+                    "set_input_files requires an existing absolute local file",
+                ));
             }
         }
         Ok(())
     };
     check_step(args)?;
-    if args["action"].as_str() == Some("batch")
+    if action_is(args, "batch")
         && let Some(steps) = args["actions"].as_array()
     {
         for step in steps {
+            if action_is(step, "batch") {
+                return Err(Fault::invalid("nested browser batches are not supported"));
+            }
             check_step(step)?;
         }
     }
@@ -305,7 +319,7 @@ pub(crate) async fn execute_with_media(
     if !args.is_object() {
         return Err(Fault::invalid("subwake_browser arguments must be an object"));
     }
-    validate_file_upload_paths(&args)?;
+    validate_browser_action(&args)?;
     let endpoint = read_runtime_endpoint(&store.root)?;
 
     // Dedicated no_proxy client so system proxies (e.g. Clash/v2ray) never intercept 127.0.0.1!
@@ -372,6 +386,26 @@ pub(crate) async fn execute_with_media(
     if let Some(obj) = payload.as_object_mut() {
         persist_image_field(store, run, obj, &mut artifacts, &mut screenshot_data_url).await?;
 
+        // Current desktop batches wrap each result inside steps[].result.
+        // Store every image in order, preserving only references in tool text.
+        if let Some(steps) = obj.get_mut("steps").and_then(Value::as_array_mut) {
+            for step in steps {
+                if action_is(step, "screenshot")
+                    && let Some(result) = step.get_mut("result").and_then(Value::as_object_mut)
+                {
+                    persist_image_field(
+                        store,
+                        run,
+                        result,
+                        &mut artifacts,
+                        &mut screenshot_data_url,
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        // Earlier browser runtimes supplied a flat results array.
         if let Some(results) = obj.get_mut("results").and_then(Value::as_array_mut) {
             for item in results.iter_mut() {
                 if let Some(item_obj) = item.as_object_mut() {
@@ -478,6 +512,20 @@ mod tests {
                                 Json(json!({"ok": false, "error": "unauthorized"})),
                             );
                         }
+                        if body["action"] == "batch" {
+                            let step = json!({
+                                "action": "screenshot", "ok": true,
+                                "result": {"ok": true, "image": {"format": "png", "base64": TINY_PNG_B64}}
+                            });
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "ok": true, "steps": [
+                                        step, {"action":"snapshot","result":{"text":"page text"}}, step
+                                    ]
+                                })),
+                            );
+                        }
                         if body["action"] == "screenshot" {
                             return (
                                 StatusCode::OK,
@@ -560,6 +608,31 @@ mod tests {
                 .starts_with("data:image/png;base64,")
         );
 
+        let batch = execute_with_media(
+            &store,
+            &run,
+            json!({
+                "action":"batch", "actions":[
+                    {"action":"screenshot"}, {"action":"snapshot"}, {"action":"screenshot"}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+        let ids = batch.value["artifact_files"].as_array().unwrap();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(
+            batch.value["steps"][0]["result"]["image"]["file_id"],
+            ids[0]
+        );
+        assert_eq!(
+            batch.value["steps"][2]["result"]["image"]["file_id"],
+            ids[1]
+        );
+        assert_eq!(batch.value["steps"][1]["result"]["text"], "page text");
+        assert!(!batch.value.to_string().contains("base64"));
+        assert!(batch.screenshot_data_url.unwrap().ends_with(TINY_PNG_B64));
+
         // 5. Wrong token fails cleanly
         std::fs::write(
             dir.path().join(RUNTIME_FILENAME),
@@ -581,6 +654,15 @@ mod tests {
 
     #[test]
     fn browser_access_grants_direct_control_and_gates_local_file_upload() {
+        assert!(matches!(
+            access(&json!({"action": " Batch ", "actions": [{"action": "SET_INPUT_FILES"}]})),
+            ToolAccess::Confirm
+        ));
+        assert!(
+            validate_browser_action(&json!({"action": "batch", "actions": [{"action":"batch"}]}))
+                .is_err()
+        );
+        assert!(validate_browser_action(&json!({"action": 42})).is_err());
         assert!(matches!(
             access(&json!({"action": "navigate", "url": "https://example.com"})),
             ToolAccess::Ordinary

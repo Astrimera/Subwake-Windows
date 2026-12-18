@@ -21,6 +21,7 @@ pub(super) fn prompt(key: &str, text: &str) -> Submission {
         input: Input {
             text: text.into(),
             files: vec![],
+            injected_prefix: None,
         },
         model_id: None,
         effort: None,
@@ -83,9 +84,9 @@ async fn project_removal_persists_without_deleting_files_chats_or_the_manager() 
     let manager = store.create_chat(create("workspace")?).await?;
     let quick = store.create_chat(create("quick")?).await?;
     let visible = || super::ChatFilter { project: Some(project.id.as_str()), ..Default::default() };
-    assert!(store.remove_project_if_current(&project.id, Some("stale")).await.is_err());
+    assert!(store.remove_project(&project.id, "stale").await.is_err());
     assert_eq!(store.find_chats(visible()).await?.rows.len(), 2);
-    store.remove_project_if_current(&project.id, Some(&project.root)).await?;
+    store.remove_project(&project.id, &project.root).await?;
     assert_eq!(std::fs::read_to_string(&sentinel)?, "preserve");
     store.pool.close().await;
     let store = Store::open(dunce::canonicalize(data.path())?).await?;
@@ -97,13 +98,24 @@ async fn project_removal_persists_without_deleting_files_chats_or_the_manager() 
     assert!(store.create_chat(create("workspace")?).await.is_err());
     assert!(store.create_chat(create("quick")?).await.is_err());
     assert!(store.submit(&quick.id, prompt("removed", "blocked")).await.is_err());
-    let restored = store.create_project("restored".into(), root).await?;
+    assert!(store.relocate_project(&project.id, &project.root, root.clone()).await.is_err());
+    let other = tempfile::tempdir()?;
+    assert!(store.open_project_folder(root.clone(), Some("wrong-id")).await.is_err());
+    assert!(store.open_project_folder(other.path().display().to_string(), Some(&project.id)).await.is_err());
+    assert!(store.projects().await?.is_empty());
+    let restored = store.open_project_folder(root.clone(), Some(&project.id)).await?;
     assert_eq!(restored.id, project.id);
+    assert_eq!(restored.title, project.title);
+    assert!(store.open_project_folder(root.clone(), Some(&project.id)).await.is_err());
+    assert_eq!(store.open_project_folder(root.clone(), None).await?.title, project.title);
+    let renamed = store.create_project("restored".into(), root).await?;
+    assert_eq!(renamed.title, "restored");
+    assert_eq!(renamed.id, project.id);
     assert_eq!(restored.manager_chat_id.as_ref(), Some(&manager.id));
     assert_eq!(store.find_chats(visible()).await?.rows.len(), 2);
     assert_eq!(store.workspace(&quick).await?, dunce::canonicalize(dir.path())?);
     store.submit(&quick.id, prompt("busy", "test")).await?;
-    assert!(store.remove_project_if_current(&project.id, Some(&project.root)).await.is_err());
+    assert!(store.remove_project(&project.id, &project.root).await.is_err());
     assert_eq!(store.projects().await?.len(), 1);
     Ok(())
 }
@@ -114,8 +126,173 @@ async fn project_removal_works_when_the_directory_is_already_missing() -> Result
     let dir = tempfile::tempdir()?;
     let project = store.create_project("old".into(), dir.path().display().to_string()).await?;
     dir.close()?;
-    store.remove_project_if_current(&project.id, Some(&project.root)).await?;
+    store.remove_project(&project.id, &project.root).await?;
     assert!(store.projects().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn moving_a_project_retains_manager_and_chats_and_rejects_stale_or_busy_changes() -> Result<()> {
+    let (_data, store) = fresh().await?;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().join("old");
+    let next = dir.path().join("new");
+    let occupied = dir.path().join("other");
+    std::fs::create_dir(&root)?;
+    std::fs::create_dir(&occupied)?;
+    let project = store.create_project("sample".into(), root.display().to_string()).await?;
+    let other = store.create_project("other".into(), occupied.display().to_string()).await?;
+    let create = |mode: &str| serde_json::from_value::<NewChat>(
+        json!({"title":"same","project_id":project.id,"mode":mode}),
+    );
+    let quick = store.create_chat(create("quick")?).await?;
+    let manager = store.create_chat(create("workspace")?).await?;
+    assert_ne!(manager.id, quick.id);
+    assert!(store.relocate_project(&project.id, &project.root, other.root).await.is_err());
+    std::fs::rename(&root, &next)?;
+    let path = next.display().to_string();
+    assert!(store.relocate_project(&project.id, "stale", path.clone()).await.is_err());
+    let saved = store.relocate_project(&project.id, &project.root, path).await?;
+    assert_eq!(saved.id, project.id);
+    assert_eq!(saved.manager_chat_id.as_deref(), Some(manager.id.as_str()));
+    assert_eq!(store.create_chat(create("workspace")?).await?.id, manager.id);
+    assert_eq!(store.workspace(&quick).await?, dunce::canonicalize(&next)?);
+    let alternative = dir.path().join("alt");
+    std::fs::create_dir(&alternative)?;
+    store.submit(&quick.id, prompt("first", "busy")).await?;
+    assert!(store.relocate_project(&saved.id, &saved.root, alternative.display().to_string()).await.is_err());
+    assert_eq!(store.workspace(&quick).await?, dunce::canonicalize(&next)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unassigned_chats_are_filtered_in_sql_before_the_page_limit() -> Result<()> {
+    use super::{ChatFilter, ChatMode};
+    let (_data, store) = fresh().await?;
+    let workspace = tempfile::tempdir()?;
+    let project = store.create_project("new".into(), workspace.path().display().to_string()).await?;
+    let loose = store.create_chat(NewChat { mode: ChatMode::Quick, ..Default::default() }).await?;
+    for _ in 0..3 {
+        store.create_chat(NewChat {
+            mode: ChatMode::Quick, project_id: Some(project.id.clone()), ..Default::default()
+        }).await?;
+    }
+    let page = store.find_chats(ChatFilter {
+        unassigned:true, mode:Some(ChatMode::Quick), limit:Some(1), ..Default::default()
+    }).await?;
+    assert_eq!(page.rows.len(), 1);
+    assert_eq!(page.rows[0].chat.id, loose.id);
+    assert!(page.next_cursor.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_prompt_groups_every_steer_once_and_includes_readable_attachment_metadata() -> Result<()> {
+    let (_data, store) = fresh().await?;
+    let chat = store.create_chat(Default::default()).await?;
+    store.submit(&chat.id, prompt("start", "initial")).await?;
+    let run = claim(&store).await?;
+    store.apply_inputs(&run).await?;
+    assert_eq!(store.cli_prompt(&run, String::new(), false).await?, "initial");
+    assistant(&store, &run, None).await?;
+    let file = store.store_file(&chat.id, None, "notes.txt".into(), None, b"file-only-token".to_vec()).await?;
+    let first = Input { text:"additional one".into(), files:vec![file.id.clone()], injected_prefix: None };
+    store.steer(&run.id, "first", first.clone()).await?;
+    store.steer(&run.id, "second", prompt("ignored", "additional two").input).await?;
+    store.steer(&run.id, "first", first).await?;
+    store.apply_inputs(&run).await?;
+    assert!(store.cli_prompt(&run, "fallback".into(), true).await.is_err());
+    let payload = store.cli_prompt(&run, "fallback".into(), false).await?;
+    assert!(payload.starts_with("additional one"));
+    assert!(payload.ends_with("\n\nadditional two"));
+    assert_eq!(payload.matches("additional one").count(), 1);
+    assert_eq!(payload.matches("file-only-token").count(), 1);
+    assert!(payload.contains("notes.txt"));
+    assert!(!payload.contains("initial"));
+    let receipts = store.inputs(&chat.id, None, 10).await?;
+    let tail = store.input_range(&chat.id, Some(receipts[0].seq), None, 1).await?;
+    assert_eq!(tail[0].request_id, "first");
+    Ok(())
+}
+
+#[tokio::test]
+async fn chat_creation_receipt_is_atomic_and_survives_restart() -> Result<()> {
+    let (data, store) = fresh().await?;
+    let chat = || super::NewChat {
+        mode: super::ChatMode::Quick,
+        title: Some("Receipt test".into()),
+        ..Default::default()
+    };
+    let key = Some("new-chat-probe");
+    let (a, b) = tokio::try_join!(
+        store.create_chat_once(chat(), key),
+        store.create_chat_once(chat(), key)
+    )?;
+    assert_eq!(a.id, b.id);
+    drop(store);
+    let reopened = Store::open(dunce::canonicalize(data.path())?).await?;
+    assert_eq!(reopened.create_chat_once(chat(), key).await?.id, a.id);
+    assert!(reopened.create_chat_once(Default::default(), key).await.is_err());
+    assert_ne!(reopened.create_chat(chat()).await?.id, a.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn visible_text_indexes_preserve_search_and_unread_counts() -> Result<()> {
+    let (_data, store) = fresh().await?;
+    let chat = store.create_chat(Default::default()).await?;
+    store.submit(&chat.id, prompt("start", "测试 MixedCase")).await?;
+    let run = claim(&store).await?;
+    store.apply_inputs(&run).await?;
+    let notice = store.append_system_notice(&run, "可见通知".into()).await?;
+    store.append_system_notice(&run, String::new()).await?;
+    assistant(&store, &run, None).await?;
+    assert!(store.finish_answer(&run).await?);
+    for search in ["测试 mixedcase", "可见通知", "FiXtUrE"] {
+        let page = store.find_chats(super::ChatFilter { search, ..Default::default() }).await?;
+        assert_eq!(page.rows.len(), 1);
+        assert_eq!(page.rows[0].chat.id, chat.id);
+        assert_eq!(page.rows[0].unread, 2);
+        assert!(page.rows[0].search_match.is_none());
+        let mut rows = page.rows;
+        store.add_chat_search_matches(&mut rows, search).await?;
+        let hit = rows[0].search_match.as_ref().unwrap();
+        assert!(hit.matched.eq_ignore_ascii_case(search));
+        if search == "可见通知" {
+            assert_eq!(hit.seq, notice);
+        }
+    }
+    store.change_chat(&chat.id, serde_json::from_value(json!({"read_through":notice}))?).await?;
+    let filter = || super::ChatFilter { search: "可见通知", ..Default::default() };
+    assert_eq!(store.find_chats(filter()).await?.rows[0].unread, 1);
+    sqlx::query("UPDATE runs SET silent=1 WHERE id=?")
+        .bind(&run.id).execute(&store.pool).await?;
+    assert_eq!(store.find_chats(filter()).await?.rows[0].unread, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rewind_excludes_receipts_and_search_hits_but_preserves_idempotent_replay() -> Result<()> {
+    let (_data, store) = fresh().await?;
+    let chat = store.create_chat(Default::default()).await?;
+    for key in ["retain", "remove-from-search"] {
+        store.submit(&chat.id, prompt(key, key)).await?;
+        let run = claim(&store).await?;
+        store.apply_inputs(&run).await?;
+        assistant(&store, &run, None).await?;
+        assert!(store.finish_answer(&run).await?);
+    }
+    let messages = store.messages(&chat.id, None, 20).await?;
+    let target = messages[1].seq;
+    store.rewind_chat(&chat.id, serde_json::from_value(json!({
+        "target_message_seq":target, "mode":"conversation"
+    }))?).await?;
+    let key = "remove-from-search";
+    store.submit(&chat.id, prompt(key, key)).await?;
+    assert!(store.claim(std::iter::empty(), &ALL_LANES).await?.is_none());
+    assert_eq!(store.messages(&chat.id, None, 20).await?.len(), 2);
+    assert_eq!(store.inputs(&chat.id, None, 20).await?.len(), 1);
+    assert!(store.find_chats(super::ChatFilter { search:key, ..Default::default() }).await?.rows.is_empty());
     Ok(())
 }
 

@@ -60,6 +60,7 @@
   font-size: calc(24px * var(--mount-scale)); font-weight: 600; line-height: 1.18;
   letter-spacing: .015em; white-space: nowrap; pointer-events: none;
 }
+.cy-room-station[data-working] .cy-station-plate { visibility: hidden; }
 .cy-room-browser-frame { width: 100%; height: 100%; display: block; object-fit: contain; object-position: center top; }
 .cy-station-target {
   position: absolute; inset: 0; border: 0; background: transparent; padding: 0;

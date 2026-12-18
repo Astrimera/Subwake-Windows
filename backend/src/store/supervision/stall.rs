@@ -74,6 +74,8 @@ async fn prerequisites(db: &mut SqliteConnection, task_id: &str) -> Result<Vec<P
 }
 
 async fn analyze_supervisor(db: &mut SqliteConnection, run: &Run) -> Result<ProgressState> {
+    // Tracked work has a durable, independent delivery path. Waiting here
+    // would leave the originating turn parked forever without a wake event.
     let children: Vec<ChildRow> = sqlx::query_as(
         "SELECT t.id AS task_id,
                 COALESCE(json_extract(t.spec,'$.title'), t.id) AS title,
@@ -85,6 +87,8 @@ async fn analyze_supervisor(db: &mut SqliteConnection, run: &Run) -> Result<Prog
          JOIN runs child ON child.id = t.active_run_id
          WHERE t.supervisor_run_id = ?
            AND child.state NOT IN ('succeeded','failed','cancelled')
+           AND NOT EXISTS(SELECT 1 FROM commitment_links l
+             WHERE l.target_run_id=child.id AND l.role='dispatch')
          ORDER BY t.created_at, t.id",
     )
     .bind(&run.id)
@@ -397,7 +401,7 @@ impl Store {
                  SELECT 1 FROM calls c WHERE c.run_id=r.id AND c.state='waiting'
                )
                AND NOT EXISTS(
-                 SELECT 1 FROM inputs i WHERE i.run_id=r.id AND i.message_seq IS NULL
+                 SELECT 1 FROM inputs i WHERE i.run_id=r.id AND i.rewound=0 AND i.message_seq IS NULL
                )
                AND NOT EXISTS(
                  SELECT 1 FROM delegation_reports rep

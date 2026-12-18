@@ -12,6 +12,7 @@ use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use sqlx::SqliteConnection;
 use std::time::Duration;
 
 const VALID_CHANNEL_KINDS: &[&str] =
@@ -31,6 +32,28 @@ pub struct AgentNotice {
     pub acknowledged: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+// The existing SQLite column is unique across all chats. Keep older rows
+// readable and the public key unchanged without rewriting a user's database.
+const NOTICE_KEY_PREFIX: &str = "\u{1e}notice-v1:";
+
+fn notice_scope(chat: Option<&str>, responsibility: Option<&str>) -> String {
+    format!("{NOTICE_KEY_PREFIX}{}:", json!([chat, responsibility]))
+}
+
+impl AgentNotice {
+    fn public(mut self) -> Self {
+        if let Some(key) = self.dedupe_key.as_mut()
+            && key.starts_with(NOTICE_KEY_PREFIX)
+        {
+            let prefix = notice_scope(self.chat_id.as_deref(), self.responsibility_id.as_deref());
+            if let Some(raw) = key.strip_prefix(&prefix) {
+                *key = raw.to_owned();
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +114,7 @@ impl ImChannelRow {
 pub struct ImChannelUpsert {
     pub kind: String,
     pub name: String,
+    pub expected_updated_at: Option<i64>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     pub endpoint_url: Option<String>,
@@ -184,6 +208,13 @@ fn validate_channel_url(raw: &str) -> Result<String> {
     }
 }
 
+fn check_channel_revision(row: &ImChannelRow, expected: Option<i64>) -> Result<()> {
+    if expected.is_some_and(|version| version != row.updated_at) {
+        return Err(Fault::conflict("notification channel changed, reload before continuing"));
+    }
+    Ok(())
+}
+
 fn normalize_notify_kinds(kinds: Option<Vec<String>>) -> Result<Vec<String>> {
     let raw = kinds.unwrap_or_else(|| vec!["ask".into(), "notice".into()]);
     let mut out = Vec::new();
@@ -201,10 +232,48 @@ fn normalize_notify_kinds(kinds: Option<Vec<String>>) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Delivery is fixed when work is dispatched. Do not infer it from the current
+/// plan or task supervisor: either can change before a reply is collected.
+/// A report-only wakeup and a delegated continuation inherit the originating
+/// run's restriction. UNION also terminates if a child wakes its own parent.
+pub(crate) async fn local_delivery_in(db: &mut SqliteConnection, run_id: &str) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "WITH RECURSIVE lineage(id) AS (
+           SELECT ?1
+           UNION
+           SELECT json_extract(r.wakeup_cause,'$.parent_run_id')
+           FROM lineage p JOIN runs r ON r.id=p.id
+           WHERE json_valid(r.wakeup_cause)
+           UNION
+           SELECT d.child_run_id FROM lineage p JOIN runs r ON r.id=p.id
+           JOIN delegation_reports d ON d.wake_run_id=r.id
+           WHERE r.request_key GLOB 'delegation-report:*'
+           UNION
+           SELECT c.run_id FROM lineage p JOIN inputs i ON i.run_id=p.id
+           JOIN calls c ON c.id=substr(i.request_key,instr(i.request_key,':')+1)
+           WHERE i.user_authored=0 AND (i.request_key GLOB 'chat-followup:*'
+                                     OR i.request_key GLOB 'agent-followup:*')
+         )
+         SELECT EXISTS(SELECT 1 FROM lineage p JOIN runs r ON r.id=p.id
+           WHERE (CASE WHEN json_valid(r.wakeup_cause)
+                       THEN json_extract(r.wakeup_cause,'$.local_cid') END) IS NOT NULL
+              OR EXISTS(SELECT 1 FROM responsibility_runs rr
+                        WHERE rr.run_id=p.id AND rr.local_cid IS NOT NULL)
+              OR EXISTS(SELECT 1 FROM commitment_links l
+                        WHERE l.role IN ('dispatch','cycle') AND l.target_run_id=p.id))",
+    )
+    .bind(run_id)
+    .fetch_one(db)
+    .await?)
+}
+
 impl Store {
-    /// Upserts a non-blocking `notice` or `fyi` card. When `dedupe_key` is provided and already
-    /// exists, updates the card in place without creating spam duplicates.
-    pub async fn upsert_notice(&self, input: NewNotice) -> Result<(AgentNotice, bool)> {
+    pub(crate) async fn local_delivery_only(&self, run_id: &str) -> Result<bool> {
+        local_delivery_in(&mut *self.pool.acquire().await?, run_id).await
+    }
+
+    /// Upsert progress within the originating chat and responsibility.
+    pub async fn upsert_notice(&self, input: NewNotice) -> Result<Option<(AgentNotice, bool)>> {
         let kind = match input.kind.trim().to_ascii_lowercase().as_str() {
             "notice" => "notice",
             "fyi" => "fyi",
@@ -220,11 +289,31 @@ impl Store {
             .map(|s| s.chars().take(160).collect::<String>());
         let ts = now();
         let mut tx = self.write().await?;
-        let existing_id: Option<String> = if let Some(key) = &dedupe {
-            sqlx::query_scalar("SELECT id FROM agent_notices WHERE dedupe_key = ?")
-                .bind(key)
-                .fetch_optional(&mut *tx)
-                .await?
+        // Check before dedupe. An isolated run must not change the body or
+        // unread state of an existing globally visible notice either.
+        if let Some(run_id) = &input.run_id
+            && local_delivery_in(&mut tx, run_id).await?
+        {
+            return Ok(None);
+        }
+        let scoped = dedupe.as_deref().map(|key| {
+            let prefix = notice_scope(input.chat_id.as_deref(), input.responsibility_id.as_deref());
+            format!("{prefix}{key}")
+        });
+        let existing_id: Option<String> = if let Some(key) = &scoped {
+            let legacy = dedupe
+                .as_deref()
+                .filter(|s| !s.starts_with(NOTICE_KEY_PREFIX));
+            sqlx::query_scalar(
+                "SELECT id FROM agent_notices WHERE dedupe_key IN (?, ?)
+                 AND chat_id IS ? AND responsibility_id IS ? LIMIT 1",
+            )
+            .bind(key)
+            .bind(legacy)
+            .bind(&input.chat_id)
+            .bind(&input.responsibility_id)
+            .fetch_optional(&mut *tx)
+            .await?
         } else {
             None
         };
@@ -233,7 +322,7 @@ impl Store {
                 "UPDATE agent_notices
                  SET kind=?, title=?, text=?, about=?, chat_id=COALESCE(?, chat_id),
                      run_id=COALESCE(?, run_id), responsibility_id=COALESCE(?, responsibility_id),
-                     acknowledged=0, updated_at=?
+                     acknowledged=0, updated_at=MAX(updated_at+1, ?)
                  WHERE id=? RETURNING *",
             )
             .bind(kind)
@@ -255,7 +344,7 @@ impl Store {
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?) RETURNING *",
             )
             .bind(id())
-            .bind(&dedupe)
+            .bind(&scoped)
             .bind(kind)
             .bind(input.title.trim())
             .bind(input.text.trim())
@@ -269,6 +358,7 @@ impl Store {
             .await?;
             (row, true)
         };
+        let notice = notice.public();
         emit(
             &mut tx,
             "notice.updated",
@@ -281,31 +371,46 @@ impl Store {
         )
         .await?;
         self.commit(tx).await?;
-        Ok((notice, created))
+        Ok(Some((notice, created)))
     }
 
     pub async fn notices(&self, unread_only: bool, limit: i64) -> Result<Vec<AgentNotice>> {
-        Ok(sqlx::query_as(
+        Ok(sqlx::query_as::<_, AgentNotice>(
             "SELECT * FROM agent_notices
              WHERE (NOT ? OR acknowledged = 0)
-             ORDER BY updated_at DESC LIMIT ?",
+             ORDER BY updated_at DESC, id LIMIT ?",
         )
         .bind(unread_only)
         .bind(limit.clamp(1, 200))
         .fetch_all(&self.pool)
-        .await?)
+        .await?
+        .into_iter()
+        .map(AgentNotice::public)
+        .collect())
     }
 
-    pub async fn acknowledge_notice(&self, notice_id: &str) -> Result<AgentNotice> {
+    pub async fn acknowledge_notice(
+        &self,
+        notice_id: &str,
+        expected: Option<i64>,
+    ) -> Result<AgentNotice> {
         let mut tx = self.write().await?;
-        let row: AgentNotice = sqlx::query_as(
-            "UPDATE agent_notices SET acknowledged = 1, updated_at = ? WHERE id = ? RETURNING *",
-        )
-        .bind(now())
-        .bind(notice_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .ok_or_else(|| Fault::missing("notice"))?;
+        if let Some(expected) = expected {
+            let stamp: Option<i64> =
+                sqlx::query_scalar("SELECT updated_at FROM agent_notices WHERE id=?")
+                    .bind(notice_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if stamp.is_some_and(|value| value != expected) {
+                return Err(Fault::conflict("notice changed before acknowledgement"));
+            }
+        }
+        let row: AgentNotice =
+            sqlx::query_as("UPDATE agent_notices SET acknowledged = 1 WHERE id = ? RETURNING *")
+                .bind(notice_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| Fault::missing("notice"))?;
         emit(
             &mut tx,
             "notice.updated",
@@ -313,7 +418,7 @@ impl Store {
         )
         .await?;
         self.commit(tx).await?;
-        Ok(row)
+        Ok(row.public())
     }
 
     pub async fn im_channels(&self) -> Result<Vec<ImChannelSummary>> {
@@ -351,6 +456,8 @@ impl Store {
                 .fetch_optional(&mut *tx)
                 .await?
                 .ok_or_else(|| Fault::missing("im channel"))?;
+            check_channel_revision(&old, input.expected_updated_at)?;
+            let ts = ts.max(old.updated_at.saturating_add(1));
             let replacement = supplied_endpoint
                 .filter(|s| *s != old.endpoint_url)
                 .map(validate_channel_url)
@@ -420,8 +527,16 @@ impl Store {
         Ok(row.summary())
     }
 
-    pub async fn delete_im_channel(&self, channel_id: &str) -> Result<()> {
+    pub async fn delete_im_channel(&self, channel_id: &str, expected: Option<i64>) -> Result<()> {
         let mut tx = self.write().await?;
+        if expected.is_some() {
+            let current = sqlx::query_as("SELECT * FROM im_channels WHERE id = ?")
+                .bind(channel_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| Fault::missing("im channel"))?;
+            check_channel_revision(&current, expected)?;
+        }
         let deleted = sqlx::query("DELETE FROM im_channels WHERE id = ?")
             .bind(channel_id)
             .execute(&mut *tx)
@@ -435,7 +550,10 @@ impl Store {
     }
 
     /// Dispatches a card to all enabled external IM channels subscribed to `card.kind`.
-    pub async fn dispatch_im_card(&self, card: OutboundCard) -> Result<usize> {
+    pub async fn dispatch_im_card(&self, run_id: &str, card: OutboundCard) -> Result<usize> {
+        if self.local_delivery_only(run_id).await? {
+            return Ok(0);
+        }
         let rows: Vec<ImChannelRow> = sqlx::query_as("SELECT * FROM im_channels WHERE enabled = 1")
             .fetch_all(&self.pool)
             .await?;
@@ -469,12 +587,13 @@ impl Store {
         Ok(sent)
     }
 
-    pub async fn test_im_channel(&self, channel_id: &str) -> Result<Value> {
+    pub async fn test_im_channel(&self, channel_id: &str, expected: Option<i64>) -> Result<Value> {
         let row: ImChannelRow = sqlx::query_as("SELECT * FROM im_channels WHERE id = ?")
             .bind(channel_id)
             .fetch_optional(&self.pool)
             .await?
             .ok_or_else(|| Fault::missing("im channel"))?;
+        check_channel_revision(&row, expected)?;
         let secret = match row.secret_blob.as_deref() {
             Some(blob) if !blob.is_empty() => Some(unprotect_secret(blob)?),
             _ => None,
@@ -664,6 +783,68 @@ async fn validate_receipt(kind: &str, mut response: reqwest::Response) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scoped_notice_keeps_legacy_card_and_does_not_ack_newer_progress() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(tmp.path().to_owned()).await?;
+        sqlx::query("INSERT INTO agent_notices(id, dedupe_key, kind, title, text, chat_id, acknowledged, created_at, updated_at) VALUES ('old','build','fyi','Build','old','chat1',1,1,1)")
+            .execute(&store.pool).await?;
+        let notice = |chat: &str, schedule: Option<&str>, text: &str| NewNotice {
+            dedupe_key: Some("build".into()),
+            kind: "fyi".into(),
+            title: "Build".into(),
+            text: text.into(),
+            about: None,
+            chat_id: Some(chat.into()),
+            run_id: None,
+            responsibility_id: schedule.map(str::to_owned),
+        };
+        let (one, created) = store
+            .upsert_notice(notice("chat1", None, "A"))
+            .await?
+            .unwrap();
+        assert!(!created);
+        assert_eq!(one.id, "old");
+        let (two, created) = store
+            .upsert_notice(notice("chat2", None, "B"))
+            .await?
+            .unwrap();
+        assert!(created);
+        let (three, created) = store
+            .upsert_notice(notice("chat2", Some("schedule"), "C"))
+            .await?
+            .unwrap();
+        assert!(created);
+        assert_ne!(two.id, three.id);
+        let (latest, created) = store
+            .upsert_notice(notice("chat2", None, "D"))
+            .await?
+            .unwrap();
+        assert!(!created);
+        assert_eq!(two.id, latest.id);
+        assert!(
+            store
+                .acknowledge_notice(&two.id, Some(two.updated_at))
+                .await
+                .is_err()
+        );
+        let rows = store.notices(true, 10).await?;
+        assert_eq!(rows.len(), 3);
+        assert!(
+            rows.iter()
+                .all(|n| n.dedupe_key.as_deref() == Some("build"))
+        );
+        let read = store
+            .acknowledge_notice(&latest.id, Some(latest.updated_at))
+            .await?;
+        assert!(read.acknowledged);
+        assert_eq!(read.updated_at, latest.updated_at);
+        assert_eq!(read.dedupe_key, two.dedupe_key);
+        assert_eq!(store.notices(true, 10).await?.len(), 2);
+        Ok(())
+    }
 
     #[test]
     fn hmac_sha256_matches_rfc4231_vector() {

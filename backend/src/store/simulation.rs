@@ -187,6 +187,7 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
     // Create 3 distinct responsibilities: interval, http_probe, webhook.
     let r_interval = store
         .create_responsibility(NewResponsibility {
+            local_delivery: None,
             request_id: format!("sim-int-{seed}"),
             project_id: None,
             plan: WorkPlan {
@@ -206,6 +207,7 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
         .await?;
     let r_probe = store
         .create_responsibility(NewResponsibility {
+            local_delivery: None,
             request_id: format!("sim-probe-{seed}"),
             project_id: None,
             plan: WorkPlan {
@@ -228,6 +230,7 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
         .await?;
     let r_webhook = store
         .create_responsibility(NewResponsibility {
+            local_delivery: None,
             request_id: format!("sim-wh-{seed}"),
             project_id: None,
             plan: WorkPlan {
@@ -278,6 +281,7 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
                     .update_responsibility(
                         &r_interval.id,
                         UpdateResponsibility {
+                            local_delivery: None,
                             revision: view.responsibility.revision,
                             plan: None,
                             paused: Some(!view.responsibility.paused),

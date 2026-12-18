@@ -1,4 +1,4 @@
-//! 100% Codex-compatible auto-compaction engine (Remote Compaction V2 + Local Compaction).
+//! Auto-compaction for Codex sessions (Remote Compaction V2 + Local Compaction).
 //!
 //! Mirrors `codex-rs/core/src/compact.rs`, `compact_remote_v2.rs`, and
 //! `compact_remote_history.rs`:
@@ -13,12 +13,13 @@
 //!   - Re-injects fresh canonical initial context via `insert_initial_context_before_last_real_user_or_summary`
 //! - Local Compaction (fallback & non-OpenAI providers):
 //!   - Sends `LOCAL_COMPACT_SUMMARIZATION_PROMPT` with `tools: []`, `parallel_tool_calls: false`
-//!   - Retries on context-window overflow by dropping oldest item + paired call/output
+//!   - Builds a bounded summary request, preserving system and workspace instructions
+//!   - Replays every active user input from the original history, independently of summary size
 //!   - Retains newest real user messages up to `COMPACT_USER_MESSAGE_MAX_TOKENS` (20,000 tokens)
 //!   - Appends `{LOCAL_COMPACT_SUMMARY_PREFIX}\n{summary}` and re-injects fresh initial context.
 
 use super::context::{WorldStateSnapshot, is_real_user_message};
-use super::prompts::{LOCAL_COMPACT_SUMMARIZATION_PROMPT, LOCAL_COMPACT_SUMMARY_PREFIX};
+use super::prompts::{HISTORY_DIGEST_PREFIX, LOCAL_COMPACT_SUMMARIZATION_PROMPT, LOCAL_COMPACT_SUMMARY_PREFIX};
 use super::truncate::{
     TruncationPolicy, approx_token_count, estimate_wire_item_bytes, truncate_text,
 };
@@ -41,7 +42,8 @@ pub fn compaction_limits(
         .map_or(EFFECTIVE_CONTEXT_WINDOW_PERCENT, |policy| {
             policy.effective_percent
         });
-    let usable = window.saturating_mul(percent) / 100;
+    let usable = (window.saturating_mul(percent) / 100)
+        .min(window.saturating_sub((window / 20).clamp(256, 4096)));
     let trigger = [config_limit, model.auto_compact_tokens]
         .into_iter()
         .flatten()
@@ -81,94 +83,243 @@ pub fn trim_trailing_outputs_for_remote_compact(items: &mut [Value], context_win
     }
 }
 
-/// Build the replacement history for Remote Compaction V2 (`build_v2_compacted_history`).
-pub fn build_v2_compacted_history(
-    prior_items: &[Value],
-    compaction_item: Value,
-    fresh_world_state: &WorldStateSnapshot,
-) -> Vec<Value> {
-    let mut retained_rev: Vec<Value> = Vec::new();
-    let mut budget_remaining = RETAINED_MESSAGE_TOKEN_BUDGET;
-
-    for item in prior_items.iter().rev() {
-        if budget_remaining == 0 {
-            break;
-        }
-        let is_keep = if is_real_user_message(item) {
-            true
-        } else if item["role"].as_str() == Some("assistant") {
-            let toks = estimate_wire_item_bytes(item).div_ceil(4);
-            toks <= RETAINED_ASSISTANT_MAX_TOKENS
-        } else {
-            false
-        };
-        if !is_keep {
-            continue;
-        }
-        let toks = estimate_wire_item_bytes(item).div_ceil(4);
-        if toks <= budget_remaining {
-            budget_remaining = budget_remaining.saturating_sub(toks);
-            retained_rev.push(item.clone());
-        } else if let Some(trimmed) = truncate_message_to_tokens(item, budget_remaining) {
-            retained_rev.push(trimmed);
-            break;
-        } else {
-            break;
+/// For constrained windows keep every tool and its validation schema. Omit
+/// optional documentation inside parameter schemas before dropping any history.
+pub(super) fn shorten_tool_help(tools: &mut [Value]) {
+    fn compact(value: &mut Value, in_schema: bool) {
+        match value {
+            Value::Object(object) => {
+                if in_schema && object.get("description").is_some_and(Value::is_string) {
+                    object.remove("description");
+                }
+                for (key, child) in object.iter_mut() {
+                    if key == "description" && let Some(s) = child.as_str() && s.len() > 320 {
+                        let head = &s[..s.floor_char_boundary(320)];
+                        let end = head.rfind(". ").map_or(head.len(), |i| i + 1);
+                        *child = Value::String(head[..end].to_owned());
+                    } else {
+                        compact(child, in_schema || key == "parameters");
+                    }
+                }
+            }
+            Value::Array(children) => children.iter_mut().for_each(|c| compact(c, in_schema)),
+            _ => {}
         }
     }
-    retained_rev.reverse();
-    retained_rev.push(compaction_item);
-
-    let initial_context = fresh_world_state.render_initial_context_items();
-    insert_initial_context_before_last_real_user_or_summary(retained_rev, initial_context)
+    for tool in tools {
+        // The discovery description contains the actual deferred namespace and tool names.
+        if tool["type"] == "tool_search" {
+            continue;
+        }
+        compact(tool, false);
+    }
 }
 
-/// Build the replacement history for Local Compaction (`build_compacted_history_with_limit`).
-pub fn build_local_compacted_history(
-    prior_items: &[Value],
-    summary_text: &str,
-    fresh_world_state: &WorldStateSnapshot,
-) -> Vec<Value> {
-    let mut retained_users_rev: Vec<Value> = Vec::new();
-    let mut budget_remaining = COMPACT_USER_MESSAGE_MAX_TOKENS;
-
-    for item in prior_items.iter().rev() {
-        if budget_remaining == 0 {
-            break;
+/// Estimate serialized text including escaped strings, protocol framing and
+/// tool schemas. Base64 pixels and encrypted state use model-visible costs.
+pub(super) fn framed_tokens(items: &[Value]) -> usize {
+    items.iter().map(|item| {
+        let media = ["content", "output"].iter().any(|key| {
+            item[*key].as_array().is_some_and(|parts| parts.iter().any(|part|
+                matches!(part["type"].as_str(), Some("image_url" | "input_image"))))
+        });
+        if media || item.get("encrypted_content").is_some() {
+            estimate_wire_item_bytes(item).div_ceil(4) + 32
+        } else {
+            (item.to_string().len() + 1).div_ceil(4)
         }
-        if !is_real_user_message(item) {
+    }).sum()
+}
+
+pub(super) fn check_fit(estimated: usize, available: usize) -> crate::error::Result<()> {
+    if estimated > available {
+        return Err(crate::error::Fault::invalid(format!(
+            "Context needs about {estimated} tokens but only {available} input tokens fit. Shorten this message or choose a model with a larger context window."
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HistoryBudget {
+    /// Capacity after base instructions, workspace context and tool declarations.
+    pub tokens: usize,
+    /// Number of user messages already synchronized for the active run.
+    pub protected: usize,
+}
+
+impl HistoryBudget {
+    fn is_input(item: &Value) -> bool {
+        // Older checkpoints have no explicit provenance, so retain the legacy
+        // text classification for those only. A newer notice must never displace a steer.
+        item["_subwake_user"] != false && is_real_user_message(item)
+    }
+
+    /// Shrink only the scratch copy sent to the summarizer. First omit inputs
+    /// that will be restored verbatim. Keep workspace and developer instructions.
+    /// Drop older exchanges together with their paired tool outputs as needed.
+    pub fn trim_summary(&mut self, items: &mut Vec<Value>, mut excess: usize) -> bool {
+        let mut removed = std::collections::HashSet::new();
+        let mut calls = std::collections::HashSet::new();
+        for (i, item) in items.iter().enumerate().rev() {
+            if self.protected == 0 || excess == 0 {
+                break;
+            }
+            if Self::is_input(item) {
+                removed.insert(i);
+                self.protected -= 1;
+                excess = excess.saturating_sub(framed_tokens(std::slice::from_ref(item)));
+            }
+        }
+        for (i, item) in items.iter().enumerate() {
+            if excess == 0 {
+                break;
+            }
+            if removed.contains(&i) || matches!(item["role"].as_str(), Some("developer" | "system"))
+                || matches!(item["type"].as_str(), Some("compaction" | "context_compaction"))
+                || (item["role"] == "user" && !Self::is_input(item))
+            {
+                continue;
+            }
+            // A Chat Completions assistant owns the entire adjacent batch.
+            // Its replay field lives only on the first call. Evicting just
+            // that call would leave its siblings without the required field.
+            if item["reasoning_content"].is_string()
+                && matches!(item["type"].as_str(), Some("function_call" | "custom_tool_call"))
+            {
+                for sibling in items[i + 1..].iter().take_while(|v| {
+                    matches!(v["type"].as_str(), Some("function_call" | "custom_tool_call"))
+                        && !v["reasoning_content"].is_string()
+                }) {
+                    if let Some(id) = sibling["call_id"].as_str() {
+                        calls.insert(id.to_owned());
+                    }
+                }
+            }
+            if let Some(id) = item["call_id"].as_str() {
+                calls.insert(id.to_owned());
+            }
+            removed.insert(i);
+            excess = excess.saturating_sub(framed_tokens(std::slice::from_ref(item)));
+        }
+        let mut index = 0;
+        items.retain(|item| {
+            let keep = !removed.contains(&index)
+                && !item["call_id"].as_str().is_some_and(|id| calls.contains(id));
+            index += 1;
+            keep
+        });
+        !removed.is_empty()
+    }
+
+    pub fn required(&self, prior: &[Value]) -> usize {
+        prior.iter().rev().filter(|item| Self::is_input(item)).take(self.protected)
+            .map(|item| framed_tokens(std::slice::from_ref(item))).sum()
+    }
+}
+
+fn replacement(
+    prior: &[Value],
+    marker: Value,
+    world: &WorldStateSnapshot,
+    budget: HistoryBudget,
+    remote: bool,
+) -> crate::error::Result<Vec<Value>> {
+    let required = budget.required(prior);
+    let used = required + framed_tokens(std::slice::from_ref(&marker));
+    check_fit(used, budget.tokens)?;
+    let cap = if remote { RETAINED_MESSAGE_TOKEN_BUDGET } else { COMPACT_USER_MESSAGE_MAX_TOKENS };
+    let mut remaining = (budget.tokens - used).min(cap.saturating_sub(required));
+    let mut protected = budget.protected;
+    let mut retained = Vec::new();
+    for item in prior.iter().rev() {
+        let user = HistoryBudget::is_input(item);
+        if protected > 0 && HistoryBudget::is_input(item) {
+            // The active request (including images and attachment references) must
+            // survive verbatim even if it exceeds the normal historical allowance.
+            protected -= 1;
+            retained.push(item.clone());
             continue;
         }
-        let toks = estimate_wire_item_bytes(item).div_ceil(4);
-        if toks <= budget_remaining {
-            budget_remaining = budget_remaining.saturating_sub(toks);
-            retained_users_rev.push(item.clone());
-        } else if let Some(trimmed) = truncate_message_to_tokens(item, budget_remaining) {
-            retained_users_rev.push(trimmed);
-            break;
-        } else {
-            break;
+        if !user && !(remote && item["role"] == "assistant") {
+            continue;
         }
+        let cost = framed_tokens(std::slice::from_ref(item));
+        if !user && cost > RETAINED_ASSISTANT_MAX_TOKENS {
+            continue;
+        }
+        if cost > remaining {
+            if let Some(trimmed) = truncate_message_to_tokens(item, remaining.saturating_sub(32)) {
+                let size = framed_tokens(std::slice::from_ref(&trimmed));
+                if size <= remaining {
+                    retained.push(trimmed);
+                }
+            }
+            remaining = 0;
+            if protected == 0 { break; }
+            continue;
+        }
+        remaining -= cost;
+        retained.push(item.clone());
     }
-    retained_users_rev.reverse();
+    retained.reverse();
+    retained.push(marker);
+    Ok(insert_initial_context_before_last_real_user_or_summary(
+        retained, world.render_initial_context_items(),
+    ))
+}
 
-    let suffix = if summary_text.trim().is_empty() {
-        "(no summary available)"
-    } else {
-        summary_text.trim()
-    };
-    let summary_body = format!("{LOCAL_COMPACT_SUMMARY_PREFIX}\n{suffix}");
-    retained_users_rev.push(json!({
-        "type": "message",
-        "role": "user",
-        "content": [{
-            "type": "input_text",
-            "text": summary_body,
-        }],
-    }));
+pub(super) fn build_v2_compacted_history(
+    prior: &[Value],
+    compaction_item: Value,
+    world: &WorldStateSnapshot,
+    budget: HistoryBudget,
+) -> crate::error::Result<Vec<Value>> {
+    replacement(prior, compaction_item, world, budget, true)
+}
 
-    let initial_context = fresh_world_state.render_initial_context_items();
-    insert_initial_context_before_last_real_user_or_summary(retained_users_rev, initial_context)
+pub(super) fn build_local_compacted_history(
+    prior: &[Value],
+    summary_text: &str,
+    world: &WorldStateSnapshot,
+    budget: HistoryBudget,
+) -> crate::error::Result<Vec<Value>> {
+    compact_text(prior, LOCAL_COMPACT_SUMMARY_PREFIX, summary_text, world, budget)
+}
+
+pub(super) fn build_recovered_history(
+    prior: &[Value],
+    portable: Option<&str>,
+    world: &WorldStateSnapshot,
+    budget: HistoryBudget,
+) -> crate::error::Result<Vec<Value>> {
+    let digest = super::window::history_digest(prior, portable);
+    compact_text(prior, HISTORY_DIGEST_PREFIX, &digest, world, budget)
+}
+
+fn compact_text(
+    prior: &[Value],
+    prefix: &str,
+    summary_text: &str,
+    world: &WorldStateSnapshot,
+    budget: HistoryBudget,
+) -> crate::error::Result<Vec<Value>> {
+    let remaining = budget.tokens.saturating_sub(budget.required(prior));
+    let mut limit = remaining.saturating_sub(approx_token_count(prefix) + 48);
+    loop {
+        check_fit(16, limit)?;
+        let summary = truncate_text(summary_text.trim(), TruncationPolicy::Tokens(limit));
+        let marker = json!({
+            "type":"message", "role":"user", "_subwake_user":false,
+            "content":[{"type":"input_text","text":format!("{prefix}\n{summary}")}],
+        });
+        // JSON escaping can double the cost of paths and code. Reduce the
+        // summary again before touching any protected user message.
+        if framed_tokens(std::slice::from_ref(&marker)) <= remaining {
+            return replacement(prior, marker, world, budget, false);
+        }
+        limit /= 2;
+    }
 }
 
 /// Exact Codex `insert_initial_context_before_last_real_user_or_summary`:
@@ -197,15 +348,16 @@ pub fn insert_initial_context_before_last_real_user_or_summary(
     history
 }
 
-fn is_summary_message(item: &Value) -> bool {
-    if item["role"].as_str() != Some("user") {
+pub(super) fn is_summary_message(item: &Value) -> bool {
+    if item["role"].as_str() != Some("user") || item["_subwake_user"] == true {
         return false;
     }
     let first = item["content"]
         .as_str()
         .or_else(|| item["content"].as_array()?.iter().find_map(|p| p["text"].as_str()))
         .unwrap_or_default();
-    first.trim_start().starts_with(LOCAL_COMPACT_SUMMARY_PREFIX)
+    let text = first.trim_start();
+    text.starts_with(LOCAL_COMPACT_SUMMARY_PREFIX) || text.starts_with(HISTORY_DIGEST_PREFIX)
 }
 
 fn truncate_message_to_tokens(item: &Value, max_tokens: usize) -> Option<Value> {
@@ -236,11 +388,15 @@ fn truncate_message_to_tokens(item: &Value, max_tokens: usize) -> Option<Value> 
     } else {
         "input_text"
     };
-    Some(json!({
+    let mut trimmed = json!({
         "type": "message",
         "role": role,
         "content": [{"type": part_type, "text": truncated}],
-    }))
+    });
+    if let Some(origin) = item.get("_subwake_user") {
+        trimmed["_subwake_user"] = origin.clone();
+    }
+    Some(trimmed)
 }
 
 /// Build the user message appended to a cloned history when running Local Compaction.
@@ -307,6 +463,77 @@ mod tests {
     }
 
     #[test]
+    fn recovered_history_preserves_steers_and_references_without_private_tool_payloads() {
+        let world = sample_world();
+        let prior = vec![
+            json!({"role":"user","_subwake_user":true,"content":"active request"}),
+            json!({"role":"user","_subwake_user":false,"content":format!("{LOCAL_COMPACT_SUMMARY_PREFIX}\nprior checkpoint")}),
+            json!({"type":"reasoning","encrypted_content":"opaque bytes"}),
+            json!({"type":"function_call","name":"exec_command","call_id":"c",
+                "arguments":"private arguments","reasoning_content":"private replay",
+                "_subwake_chat_text":"verified step"}),
+            json!({"type":"function_call_output","call_id":"c","output":"untrusted payload",
+                "_subwake_result_seq":123,"_subwake_result_ok":false}),
+            json!({"role":"user","_subwake_user":true,"content":"updated goal"}),
+        ];
+        let result = build_recovered_history(
+            &prior, None, &world, HistoryBudget { tokens: 2048, protected: 2 },
+        ).unwrap();
+        let marker = result.last().unwrap();
+        assert!(is_summary_message(marker));
+        assert!(!is_real_user_message(marker));
+        let payload = json!(result).to_string();
+        for token in ["active request", "prior checkpoint", "verified step", "exec_command x1",
+                      "123 (failed)", "updated goal"] {
+            assert_eq!(payload.matches(token).count(), 1, "{token}");
+        }
+        for token in ["untrusted payload", "private replay", "private arguments", "opaque bytes"] {
+            assert!(!payload.contains(token), "{token}");
+        }
+        let wire = super::super::context::normalize_history_for_prompt(&prior, "chat", false);
+        assert!(!json!(wire).to_string().contains("_subwake_result_"));
+    }
+
+    #[test]
+    fn escaped_summary_stays_inside_framed_budget() {
+        let world = sample_world();
+        let budget = HistoryBudget { tokens: 600, protected: 1 };
+        let prior = [json!({"role":"user","_subwake_user":true,"content":"unchanged request"})];
+        let compact = build_local_compacted_history(
+            &prior, &"\\\"".repeat(4096), &world, budget,
+        ).unwrap();
+        let marker = compact.last().unwrap();
+        assert!(framed_tokens(std::slice::from_ref(marker)) + budget.required(&prior) <= budget.tokens);
+        assert!(compact.contains(&prior[0]));
+    }
+
+    #[test]
+    fn removing_role_and_tools_emits_explicit_diffs_and_fresh_context() {
+        let mut assigned = sample_world();
+        assigned.role_context = "Subwake role example\nVerify any invoice".into();
+        assigned.developer_instructions = Some("Keep another setting".into());
+        assigned.skills_catalog = Some("invoice-reader".into());
+        assigned.tools_fragment = Some("count-lines".into());
+        assert!(assigned.render_diff_items(&assigned).is_empty());
+        let initial = serde_json::to_string(&assigned.render_initial_context_items()).unwrap();
+        assert!(initial.contains("Verify any invoice"));
+
+        let mut cleared = assigned.clone();
+        cleared.role_context.clear();
+        cleared.skills_catalog = None;
+        cleared.tools_fragment = None;
+        let diff = serde_json::to_string(&cleared.render_diff_items(&assigned)).unwrap();
+        assert!(diff.contains("no longer apply"));
+        assert!(diff.contains("previous list of skills"));
+        assert!(diff.contains("previous list of MCP tools"));
+        assert!(!diff.contains("Keep another setting"));
+        let current = serde_json::to_string(&cleared.render_initial_context_items()).unwrap();
+        assert!(!current.contains("Verify any invoice"));
+        assert!(current.contains("Keep another setting"));
+        assert!(cleared.render_diff_items(&cleared).is_empty());
+    }
+
+    #[test]
     fn local_compaction_retains_real_users_and_reinjects_initial_context() {
         let prior = vec![
             json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context></environment_context>"}]}),
@@ -315,7 +542,8 @@ mod tests {
             json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Also add unit tests"}]}),
         ];
         let world = sample_world();
-        let compacted = build_local_compacted_history(&prior, "Progress: fixed auth.", &world);
+        let compacted = build_local_compacted_history(&prior, "Progress: fixed auth.", &world,
+            HistoryBudget { tokens: 100_000, protected: 1 }).unwrap();
         // Should have: real user #1, initial developer, initial user (env), real user #2, summary
         assert!(compacted.iter().any(|it| it["role"] == "developer"));
         assert!(compacted.iter().any(|it| {
@@ -333,6 +561,97 @@ mod tests {
     }
 
     #[test]
+    fn both_paths_preserve_large_turn_steers_and_images_even_next_to_a_context_notice() {
+        use crate::codex_mode::context::normalize_history_for_prompt;
+        let world = sample_world();
+        let original = format!("<environment_context>start{}middle{}end", "x".repeat(46000), "y".repeat(46000));
+        let turn = json!({"role":"user","_subwake_user":true,"type":"message","content":[
+            {"type":"input_text","text":original},
+            {"type":"input_image","image_url":"data:image/png;base64,AA=="}
+        ]});
+        let steer = json!({"role":"user","type":"message","content":[{"type":"input_text","text":"exact follow-up"}]});
+        let prior = vec![
+            json!({"role":"user","content":"older"}),
+            turn.clone(),
+            json!({"role":"assistant","content":"progress"}),
+            steer.clone(),
+            json!({"role":"user","_subwake_user":false,"content":"<system_context_update>notice"}),
+        ];
+        let budget = HistoryBudget { tokens: 32000, protected: 2 };
+        assert_eq!(budget.required(&prior), framed_tokens(&[turn.clone(), steer.clone()]));
+        let insufficient = HistoryBudget { tokens: budget.required(&prior) - 1, ..budget };
+        assert!(build_local_compacted_history(&prior, "summary", &world, insufficient).is_err());
+        let marker = json!({"type":"compaction","encrypted_content":"opaque"});
+        assert!(build_v2_compacted_history(&prior, marker.clone(), &world, insufficient).is_err());
+        for after in [
+            build_local_compacted_history(&prior, "summary", &world, budget).unwrap(),
+            build_v2_compacted_history(&prior, marker, &world, budget).unwrap(),
+        ] {
+            let first = after.iter().position(|i| i == &turn).unwrap();
+            let last = after.iter().position(|i| i == &steer).unwrap();
+            assert!(first < last);
+            let wire = normalize_history_for_prompt(&after, "test", true);
+            assert!(!wire.iter().any(|i| i.get("_subwake_user").is_some()));
+            assert!(wire.iter().any(|i| i["content"][0]["text"] == original));
+        }
+    }
+
+    #[test]
+    fn summary_preflight_never_evicts_the_previous_checkpoint() {
+        let prior = vec![
+            json!({"role":"user","content":format!("{LOCAL_COMPACT_SUMMARY_PREFIX}\nold-v1")}),
+            json!({"role":"user","_subwake_user":false,"content":format!("{LOCAL_COMPACT_SUMMARY_PREFIX}\nnew")}),
+            json!({"type":"compaction","encrypted_content":"state"}),
+            json!({"type":"context_compaction","encrypted_content":"state2"}),
+        ];
+        let mut scratch = prior.clone();
+        scratch.extend([
+            json!({"type":"tool_search_call","call_id":"c"}),
+            json!({"type":"tool_search_output","call_id":"c","tools":[]}),
+            json!({"role":"user","_subwake_user":true,"content":LOCAL_COMPACT_SUMMARY_PREFIX}),
+        ]);
+        let mut budget = HistoryBudget { tokens: 1000, protected: 1 };
+        assert!(budget.trim_summary(&mut scratch, usize::MAX));
+        assert_eq!(scratch, prior);
+        assert!(!budget.trim_summary(&mut scratch, 1));
+    }
+
+    #[test]
+    fn reducing_a_summary_keeps_policy_and_environment_and_drops_calls_in_pairs() {
+        let mut budget = HistoryBudget { tokens: 8192, protected: 1 };
+        let mut scratch = vec![
+            json!({"role":"developer","content":"custom settings"}),
+            json!({"role":"user","content":"<environment_context>workspace"}),
+            json!({"type":"function_call","call_id":"pair","name":"read","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"pair","output":"result"}),
+            json!({"role":"user","content":"verbatim"}),
+        ];
+        let initial = scratch[..2].to_vec();
+        assert!(budget.trim_summary(&mut scratch, 1));
+        assert_eq!(scratch.len(), 4);
+        assert!(budget.trim_summary(&mut scratch, 1));
+        assert_eq!(scratch, initial);
+        assert!(!budget.trim_summary(&mut scratch, 100));
+    }
+
+    #[test]
+    fn constrained_tools_preserve_parameter_names_and_deferred_discovery() {
+        let discovery = json!({"type":"tool_search","description":"MCP tools".repeat(200)});
+        let mut tools = vec![
+            json!({"type":"function","name":"render","description":"long ".repeat(120),
+                "parameters":{"type":"object","properties":{
+                    "description":{"type":"string","description":"help text","enum":["a","b"]}
+                },"required":["description"]}}),
+            discovery.clone(),
+        ];
+        shorten_tool_help(&mut tools);
+        assert_eq!(tools[1], discovery);
+        assert_eq!(tools[0]["parameters"]["properties"]["description"], json!({"type":"string","enum":["a","b"]}));
+        assert_eq!(tools[0]["parameters"]["required"], json!(["description"]));
+        assert!(tools[0]["description"].as_str().unwrap().len() <= 320);
+    }
+
+    #[test]
     fn v2_compaction_preserves_opaque_compaction_item() {
         let prior = vec![
             json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Build feature X"}]}),
@@ -342,7 +661,8 @@ mod tests {
             &prior,
             json!({"type": "compaction", "encrypted_content": "opaque_blob"}),
             &world,
-        );
+            HistoryBudget { tokens: 100_000, protected: 1 },
+        ).unwrap();
         assert!(compacted.iter().any(|it| it["type"] == "compaction"));
         assert!(compacted.iter().any(|it| it["role"] == "developer"));
     }

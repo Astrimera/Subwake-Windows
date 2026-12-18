@@ -18,10 +18,19 @@ pub struct ResponseEvents {
     completed: Option<Value>,
     response_id: Option<String>,
     interrupted_continue: bool,
+    started_output: bool,
 }
 
 impl ResponseEvents {
     pub fn push_event(&mut self, value: Value) -> Result<StreamEvent> {
+        if value["type"].as_str().is_some_and(|kind| {
+            kind.starts_with("response.output_")
+                || kind.starts_with("response.reasoning")
+                || kind.starts_with("response.function_call")
+                || kind.starts_with("response.custom_tool_call")
+        }) {
+            self.started_output = true;
+        }
         match value["type"].as_str() {
             Some("response.created") => {
                 if let Some(id) = value["response"]["id"].as_str().filter(|s| !s.is_empty()) {
@@ -98,11 +107,16 @@ impl ResponseEvents {
                 let err_obj = value
                     .get("error")
                     .filter(|v| !v.is_null())
-                    .or_else(|| value.pointer("/response/error").filter(|v| !v.is_null()));
-                return Err(classify_stream_error(
+                    .or_else(|| value.pointer("/response/error").filter(|v| !v.is_null()))
+                    .or_else(|| value.get("message").map(|_| &value));
+                let mut fault = classify_stream_error(
                     err_obj,
                     "Responses request did not complete",
-                ));
+                );
+                if self.started_output {
+                    fault.effort_fallback = None;
+                }
+                return Err(fault);
             }
             _ => {}
         }
@@ -216,6 +230,7 @@ pub(super) fn classify_stream_error(err_obj: Option<&Value>, fallback_message: &
                 | "content_policy_violation"
                 | "invalid_prompt"
                 | "invalid_request_error"
+                | "invalid_enum_value"
                 | "invalid_value"
                 | "invalid_api_key"
                 | "authentication_error"
@@ -246,8 +261,13 @@ pub(super) fn classify_stream_error(err_obj: Option<&Value>, fallback_message: &
         || msg_lower.contains("no tool call found for function call output")
         || msg_lower.contains("invalid 'input[");
 
-    if is_terminal_code || is_terminal_msg {
-        return Fault::upstream(message);
+    let fallback = super::effort_fallback(err, &message);
+    if is_terminal_code || is_terminal_msg || fallback.is_some() {
+        let mut fault = Fault::upstream(message);
+        if fallback.is_some() && parse_inband_retry_after_ms(err, &fault.message).is_none() {
+            fault.effort_fallback = fallback;
+        }
+        return fault;
     }
 
     // Rate-limit errors carry optional server retry advice and can trigger ChatGPT failover.

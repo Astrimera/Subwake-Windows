@@ -90,6 +90,7 @@ pub(crate) async fn change_state(
         .execute(&mut *db)
         .await?;
     }
+    super::commitments::recurring::on_state(db, run, state, error).await?;
     run_event(
         db,
         run,
@@ -131,7 +132,7 @@ async fn bridge_responsibility_outcome_to_top(
     let Some((is_responsibility, chat_title)) = chat else {
         return Ok(());
     };
-    if !is_responsibility {
+    if !is_responsibility || crate::im_channels::local_delivery_in(db, &run.id).await? {
         return Ok(());
     }
 
@@ -228,6 +229,20 @@ async fn bridge_responsibility_outcome_to_top(
 impl Store {
     pub async fn run(&self, id: &str) -> Result<Run> {
         require_run(&mut *self.pool.acquire().await?, id).await
+    }
+
+    // The global snapshot also drives stop, approval and recovery controls.
+    // A long-running agent must survive the recent-history cutoff.
+    pub(crate) async fn snapshot_runs(&self, recent: i64) -> Result<Vec<Run>> {
+        Ok(sqlx::query_as(
+            "SELECT * FROM runs WHERE seq IN (
+                 SELECT seq FROM (SELECT seq FROM runs ORDER BY seq DESC LIMIT ?)
+                 UNION SELECT seq FROM runs WHERE state NOT IN ('succeeded','failed','cancelled')
+             ) ORDER BY seq DESC",
+        )
+        .bind(recent.clamp(1, 300))
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     pub async fn runs(
@@ -361,7 +376,7 @@ impl Store {
                 "run stopped while the model was responding",
             ));
         }
-        let silent_note = if calls.is_empty()
+        let silent_note = if !needs_follow_up && calls.is_empty()
             && super::responsibilities::is_scheduled_wakeup_cause(current.wakeup_cause.as_deref())
             && let Item::Assistant { text, .. } = item
             && super::responsibilities::is_silent_reply(text)
@@ -498,7 +513,21 @@ impl Store {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub async fn fail_run(&self, id: &str, message: &str) -> Result<()> {
+        self.fail_run_inner(id, message, false).await
+    }
+
+    pub(crate) async fn fail_run_from_error(&self, id: &str, error: &Fault) -> Result<()> {
+        self.fail_run_inner(
+            id,
+            &error.message,
+            error.code == "provider_error" || error.is_rate_limited(),
+        )
+        .await
+    }
+
+    async fn fail_run_inner(&self, id: &str, message: &str, provider_failure: bool) -> Result<()> {
         let mut tx = self.write().await?;
         let run = require_run(&mut tx, id).await?;
         if run.state != "running" {
@@ -519,6 +548,7 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
             let transition = change_state(&mut tx, &run, "needs_recovery", Some(message)).await?;
+            super::commitments::guard::interrupted(&mut tx, &run).await?;
             report(
                 &mut tx,
                 &run,
@@ -536,6 +566,12 @@ impl Store {
                 .await?;
             preserve_notices(&mut tx, &run).await?;
             change_state(&mut tx, &run, "failed", Some(message)).await?;
+            // An optional retry receipt must never keep the failed run active.
+            if provider_failure
+                && let Err(error) = super::model_retry::mark_failure(&mut tx, &run).await
+            {
+                tracing::warn!(%error, "could not record model retry eligibility");
+            }
             super::task_review::settle_task(&mut tx, &run, "failed").await?;
             bridge_responsibility_outcome_to_top(&mut tx, &run, Some(message)).await?;
         }

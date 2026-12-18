@@ -203,7 +203,10 @@ impl Service {
             biased;
             _ = self.shutdown.cancelled() => Ok(()),
             _ = cancel.cancelled() => self.store.cancel_live(&id).await,
-            response = AssertUnwindSafe(self.turn(run, preempt)).catch_unwind() => match response {
+            // A turn holds the selected engine, model stream and tool future.
+            // Keep it off the scheduler's cancellation/select stack. Dropping
+            // this future still cancels work synchronously on either signal.
+            response = AssertUnwindSafe(Box::pin(self.turn(run, preempt))).catch_unwind() => match response {
                 Ok(result) => result,
                 Err(_) => Err(Fault::internal("run worker panicked")),
             },
@@ -212,10 +215,10 @@ impl Service {
         if let Err(error) = outcome
             && !self.shutdown.is_cancelled()
         {
-            reported = self.store.fail_run(&id, &error.message).await;
+            reported = self.store.fail_run_from_error(&id, &error).await;
             if reported.is_err() {
                 tokio::time::sleep(Duration::from_millis(200)).await;
-                reported = self.store.fail_run(&id, &error.message).await;
+                reported = self.store.fail_run_from_error(&id, &error).await;
             }
         }
         self.active.lock().await.remove(&id);
@@ -224,12 +227,16 @@ impl Service {
 
     pub async fn cancel(&self, id: &str) -> Result<Run> {
         let run = self.store.request_cancel(id).await?;
+        self.interrupt_cancelled_run(id).await;
+        Ok(run)
+    }
+
+    pub(crate) async fn interrupt_cancelled_run(&self, id: &str) {
         self.store.terminal_grants.revoke_run(id);
         self.suspended_tools.lock().await.remove(id);
         if let Some(active) = self.active.lock().await.get(id) {
             active.cancel.cancel();
         }
-        Ok(run)
     }
 
     /// Wake and preempt an in-flight model stream when the user steers with `interrupt=true`.

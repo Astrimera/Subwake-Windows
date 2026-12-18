@@ -210,6 +210,12 @@ mod tests {
         let policy = Privacy::new()?;
         let (file, _) = policy.open(&root)?;
         assert!(policy.is_private(&file)?);
+        assert!(!root.join(MARK).exists());
+        prepare(&root)?;
+        prepare(&root)?;
+        let (marker, dir) = policy.open(&root.join(MARK))?;
+        assert!(!dir && policy.is_private(&marker)?);
+        drop(marker);
         let parent = root.parent().unwrap();
         let other = temp.path().join("renamed");
         assert!(std::fs::rename(parent, &other).is_err());
@@ -334,7 +340,10 @@ pub(crate) fn prepare(root: &Path) -> Result<()> {
     }
 
     let marker = root.join(MARK);
+    // A freshly pinned directory is private before it has a marker. Opening
+    // an absent marker as a required file would log a spurious startup error.
     let migrated = private
+        && entries.iter().any(|entry| entry.file_name() == MARK)
         && security
             .open(&marker)
             .ok()

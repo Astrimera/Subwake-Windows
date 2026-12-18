@@ -12,6 +12,7 @@ import "./styles/pages.css";
 import "./styles/codex-page.css";
 import "./styles/ecosystem.css";
 import "./styles/settings.css";
+import "./styles/desktop-workers.css";
 import "./styles/coordinator-work.css";
 import "./styles/delegation.css";
 import "./styles/chat-unified.css";

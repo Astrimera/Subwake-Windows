@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from "react";
-import type { SessionSummary, V1PromptSummaryView } from "../types/protocol";
+import type { NativeModel, SessionSummary, V1PromptSummaryView } from "../types/protocol";
 import { useI18n } from "../i18n";
 import { hasDesktopBridge } from "../lib/ipc";
 import { v1Api } from "../lib/v1Client";
@@ -15,6 +15,7 @@ import {
 
 export interface SummaryModalProps {
   session: SessionSummary | null;
+  models?: NativeModel[];
   chatId?: string | null;
   variant?: "modal" | "embedded";
   summaryRefreshNonce?: number;
@@ -29,7 +30,14 @@ function errorMessage(error: unknown): string {
   return String(error || "Unknown error");
 }
 
-export function SummaryModal({
+export function SummaryModal(props: SummaryModalProps) {
+  // A refresh may still be in flight when the inspector moves to a different
+  // chat. Keep both fetched text and busy state scoped to their chat.
+  return <SummaryContent key={props.chatId || props.session?.id || ""} {...props} />;
+}
+
+function SummaryContent({
+  models,
   session,
   chatId = null,
   variant = "modal",
@@ -43,6 +51,7 @@ export function SummaryModal({
   const { t } = useI18n();
   const titleId = useId();
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
 
   // Rust v1 prompt summary state
   const [v1View, setV1View] = useState<V1PromptSummaryView | null>(null);
@@ -150,7 +159,10 @@ export function SummaryModal({
 
   const summaryText =
     v1Summary?.text?.trim() || legacySummary?.text?.trim() || "";
-  const summaryModel = v1Summary?.model_id || legacySummary?.model || "";
+  const source = models?.find((model) => model.id === v1Summary?.model_id);
+  const summaryModel = source
+    ? [source.displayName || source.model, source.auth === "chatgpt" ? t("models.sourceChatgpt") : source.providerName].filter(Boolean).join(" · ")
+    : v1Summary?.model_id ? t("v1.summaryRemoved") : legacySummary?.model || "";
   const displayError =
     v1Error ||
     v1Summary?.error ||
@@ -159,24 +171,26 @@ export function SummaryModal({
       ? legacySummary.error || t("status.error")
       : "");
 
-  const hasProgress = Boolean(v1View);
-  const throughSeq = v1Summary?.through_seq || 0;
-  const targetSeq = v1View?.target_seq || 0;
+  // Sequence numbers are global cursors. Older servers only expose whether
+  // the summary is current, not a per-chat count or percentage.
+  const through = v1View?.covered_prompts ?? 0;
+  const total = v1View?.total_prompts ?? 0;
   const isPartial = Boolean(v1View?.partial);
-  const progressPct =
-    targetSeq > 0
-      ? Math.max(0, Math.min(100, Math.round((throughSeq / targetSeq) * 100)))
-      : throughSeq > 0
-        ? 100
-        : 0;
+  const noPrompts = v1View?.target_seq === 0;
+  const progressPct = total > 0 ? Math.min(100, Math.floor(100 * through / total)) : 0;
+  const refreshLabel = displayError ? t("app.retry")
+    : !summaryText && hasV1Bridge ? t("v1.summaryGenerate")
+      : isPartial ? t("v1.summaryContinue") : t("agentsPage.refresh");
 
   const handleCopy = async () => {
     if (!summaryText) return;
     try {
       await navigator.clipboard.writeText(summaryText);
+      setCopyFailed(false);
       setCopied(true);
     } catch {
-      // Clipboard write may be unavailable in restricted contexts
+      setCopied(false);
+      setCopyFailed(true);
     }
   };
 
@@ -187,7 +201,7 @@ export function SummaryModal({
           {summaryModel && (
             <span className="cy-pill cy-summary-model-pill" data-tone="done">
               <IconSparkles size={11} />
-              <span>{t("sidebar.summaryModel", { model: summaryModel })}</span>
+              <span title={summaryModel} className="cy-truncate">{t("sidebar.summaryModel", { model: summaryModel })}</span>
             </span>
           )}
           {isUpdating && (
@@ -203,28 +217,21 @@ export function SummaryModal({
         </div>
       )}
 
-      {hasProgress && (
+      {v1View && !noPrompts && (
         <div className="cy-summary-progress-strip">
           <div className="cy-summary-progress-head">
             <span className="cy-summary-progress-label cy-tabular">
-              {t("v1.summaryProgress", {
-                through: throughSeq,
-                target: targetSeq,
-              })}
+              {total > 0
+                ? t("v1.summaryCoverage", { through, target: total })
+                : t(isPartial ? "v1.summaryProgressPartial" : "v1.summaryProgressCurrent")}
             </span>
-            {targetSeq > 0 && (
-              <span className="cy-summary-progress-pct cy-mono cy-tabular">
-                {`${progressPct}%`}
-              </span>
-            )}
+            {total > 0 && <span className="cy-summary-progress-pct cy-mono cy-tabular">{progressPct}%</span>}
           </div>
-          <div className="cy-summary-progress-track" aria-hidden="true">
-            <div
-              className="cy-summary-progress-fill"
-              data-partial={isPartial ? "true" : "false"}
-              style={{ width: `${progressPct}%` }}
-            />
-          </div>
+          {total > 0 && (
+            <div className="cy-summary-progress-track" aria-hidden="true">
+              <div className="cy-summary-progress-fill" data-partial={isPartial} style={{ width: progressPct + "%" }} />
+            </div>
+          )}
         </div>
       )}
 
@@ -255,6 +262,13 @@ export function SummaryModal({
         </div>
       )}
 
+      {summaryText && copyFailed && (
+        <div className="cy-alert" role="alert">
+          <IconAlert size={15} />
+          <span>{t("chat.attachmentCopyFailed")}</span>
+        </div>
+      )}
+
       {summaryText && (
         <div className="cy-summary-content-card">
           <div className="cy-summary-text">{summaryText}</div>
@@ -266,7 +280,9 @@ export function SummaryModal({
           <span className="cy-summary-empty-icon" aria-hidden="true">
             <IconSummary size={20} />
           </span>
-          <p className="cy-summary-empty-text">{t("sidebar.summaryEmpty")}</p>
+          <p className="cy-summary-empty-text">
+            {t(!hasV1Bridge ? "sidebar.summaryEmpty" : noPrompts ? "v1.summaryBefore" : "v1.summaryReady")}
+          </p>
         </div>
       )}
     </>
@@ -279,17 +295,11 @@ export function SummaryModal({
           <button
             type="button"
             className="cy-btn cy-btn-sm"
-            disabled={isUpdating}
+            disabled={isUpdating || noPrompts}
             onClick={() => void handleRefresh()}
           >
             <IconRefresh size={12.5} className={isUpdating ? "cy-spin" : undefined} />
-            <span>
-              {isPartial
-                ? t("v1.summaryContinue")
-                : displayError
-                  ? t("app.retry")
-                  : t("agentsPage.refresh")}
-            </span>
+            <span>{refreshLabel}</span>
           </button>
           {summaryText && (
             <button
@@ -368,17 +378,11 @@ export function SummaryModal({
             <button
               type="button"
               className="cy-btn"
-              disabled={isUpdating}
+              disabled={isUpdating || noPrompts}
               onClick={() => void handleRefresh()}
             >
               <IconRefresh size={13} className={isUpdating ? "cy-spin" : undefined} />
-              <span>
-                {isPartial
-                  ? t("v1.summaryContinue")
-                  : displayError
-                    ? t("app.retry")
-                    : t("agentsPage.refresh")}
-              </span>
+              <span>{refreshLabel}</span>
             </button>
             <button type="button" className="cy-btn cy-btn-primary" onClick={onClose}>
               {t("app.close")}

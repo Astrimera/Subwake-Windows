@@ -238,6 +238,26 @@ impl Store {
         })
     }
 
+    /// Keep active assignments reachable even if more than a page of other
+    /// tasks finished since their last update. The cursor is still the end of
+    /// the regular first page so older history can be loaded without gaps.
+    pub(crate) async fn monitor_tasks(&self, limit: i64) -> Result<Page<Task>> {
+        let mut page = self.tasks(None, None, None, limit).await?;
+        if page.next_cursor.is_some() {
+            let active: Vec<Task> = sqlx::query_as(
+                "SELECT * FROM task_records WHERE active_run_id IN (
+                     SELECT id FROM runs WHERE task_id IS NOT NULL
+                       AND state NOT IN ('succeeded','failed','cancelled')
+                 ) ORDER BY updated_at DESC,id",
+            )
+            .fetch_all(&self.pool)
+            .await?;
+            let known: HashSet<_> = page.rows.iter().map(|t| t.id.clone()).collect();
+            page.rows.extend(active.into_iter().filter(|t| !known.contains(&t.id)));
+        }
+        Ok(page)
+    }
+
     pub async fn task_runs(&self, task: &str, before: Option<i64>, limit: i64) -> Result<Vec<Run>> {
         self.task(task).await?;
         Ok(
@@ -256,8 +276,21 @@ impl Store {
         &self,
         source: &str,
         actor: Option<&Run>,
-        mut spec: TaskSpec,
+        spec: TaskSpec,
     ) -> Result<Task> {
+        self.delegate_bound(source, actor, spec, None).await
+    }
+
+    pub(crate) async fn delegate_bound(
+        &self,
+        source: &str,
+        actor: Option<&Run>,
+        mut spec: TaskSpec,
+        binding: Option<&super::commitments::dispatch::Binding>,
+    ) -> Result<Task> {
+        if binding.is_some() && (spec.acp_worker_id.is_some() || spec.cli.is_some()) {
+            return Err(Fault::invalid("use a local worker for tracked dispatches"));
+        }
         // Resolve shorthand `cli` (e.g. "claude", "gemini", "opencode", "aider") or non-UUID
         // worker reference before acquiring the SQLite write lock (may auto-register detected CLI).
         let requested_cli = spec
@@ -295,7 +328,10 @@ impl Store {
             .iter()
             .map(|path| crate::files::paths::relative(path))
             .collect::<Result<Vec<_>>>()?;
-        let hash = digest(&serde_json::to_vec(&spec)?);
+        let hash = match binding {
+            None => digest(&serde_json::to_vec(&spec)?),
+            Some(link) => digest(&serde_json::to_vec(&(&spec, link))?),
+        };
         let parent = require_chat(&mut tx, source).await?;
         let old: Option<(String, String)> = sqlx::query_as(
             "SELECT id,request_hash FROM tasks WHERE source_chat_id=? AND request_key=?",
@@ -668,6 +704,18 @@ impl Store {
         let parent_hop = actor.map_or(0, |a| a.hop_count);
         let child_hop = if actor.is_some() { parent_hop + 1 } else { 0 };
         if child_hop > super::responsibilities::MAX_WAKEUP_HOPS {
+            // Return the failure to the owning local follow-up. Do not publish
+            // it as a global notice or commit the partially prepared task.
+            let local_only = match actor {
+                Some(parent) => crate::im_channels::local_delivery_in(&mut tx, &parent.id).await?,
+                None => false,
+            };
+            if binding.is_some() || local_only {
+                return Err(Fault::conflict(format!(
+                    "delegation hop limit exceeded ({child_hop} > {})",
+                    super::responsibilities::MAX_WAKEUP_HOPS
+                )));
+            }
             let notice_text = format!(
                 "任务委派「{}」触发自激熔断：当前连续唤醒跳数达到 {}（上限 {}），已阻止继续嵌套委派。",
                 spec.title,
@@ -705,6 +753,7 @@ impl Store {
                 input: Input {
                     text: description,
                     files: vec![],
+                    injected_prefix: None,
                 },
                 model_id: chosen_model_id,
                 effort,
@@ -733,6 +782,16 @@ impl Store {
             .bind(&identifier)
             .execute(&mut *tx)
             .await?;
+        if let Some(binding) = binding {
+            let actor = actor.ok_or_else(|| Fault::invalid("a coordinator run is required"))?;
+            let call_id = spec.request_id.strip_prefix("tool:")
+                .ok_or_else(|| Fault::invalid("missing internal dispatch call"))?;
+            let receiver = super::commitments::dispatch::Recipient {
+                run: &run, task_id: &identifier, request_key: &format!("task:{identifier}"),
+                forwarded_verbatim: false,
+            };
+            binding.bind(&mut tx, actor, call_id, receiver).await?;
+        }
         let isolated = spec.isolation.as_deref() == Some("worktree");
         if isolated {
             let project_id = target.project_id.as_deref().filter(|_| target.kind == "agent")
@@ -927,6 +986,7 @@ mod worker_mode_tests {
             parent_id: None,
             depth: 0,
             read_seq: 0,
+            history_revision: 0,
             archived: false,
             pinned: false,
             is_responsibility: false,

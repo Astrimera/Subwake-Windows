@@ -78,8 +78,12 @@ impl Store {
         })
     }
 
+    pub(crate) fn attachment_path(&self, file: &File) -> PathBuf {
+        self.blob_path(&file.id).join(&file.name)
+    }
+
     pub async fn file_bytes(&self, file: &File) -> Result<Vec<u8>> {
-        let path = self.blob_path(&file.id).join(&file.name);
+        let path = self.attachment_path(file);
         let root = self.root.clone();
         let data = tokio::task::spawn_blocking(move || read_scoped(&root, &path, FILE_LIMIT))
             .await

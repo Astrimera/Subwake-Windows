@@ -7,6 +7,7 @@ import http from "node:http";
 import { EventEmitter, once } from "node:events";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { buildSync } from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(__dirname, "..");
@@ -145,6 +146,7 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/state"],
       ["GET", "/permissions"],
       ["PATCH", "/permissions"],
+      ["GET", "/permissions/reviews"],
       ["GET", "/agent-architecture"],
       ["PUT", "/agent-architecture"],
       ["GET", "/coordinator-profile"],
@@ -162,6 +164,9 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/chats/top"],
       ["PATCH", "/chats/chat_1"],
       ["GET", "/chats/chat_1/messages?before=10&limit=50"],
+      ["POST", "/chats/chat_1/messages/delete"],
+      ["GET", "/chats/chat_1/messages/undo"],
+      ["POST", "/chats/chat_1/messages/undo"],
       ["GET", "/chats/chat_1/inputs?limit=50"],
       ["GET", "/chats/chat_1/runs"],
       ["POST", "/chats/chat_1/runs"],
@@ -183,6 +188,7 @@ describe("v1 route allowlist validation", () => {
       ["POST", "/tasks/task_1/follow-up"],
       ["POST", "/tasks/task_1/review"],
       ["GET", "/tasks/task_1/findings"],
+      ["GET", "/tasks/task_1/reports?limit=50&before=91"],
       ["GET", "/approvals?pending_only=true"],
       ["POST", "/approvals/app_1/resolve"],
       ["GET", "/models"],
@@ -200,6 +206,13 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/model-services/svc_1/discover"],
       ["POST", "/model-services/svc_1/models"],
       ["GET", "/responsibilities"],
+      ["GET", "/commitments?filter=active&limit=50&offset=0"],
+      ["POST", "/commitments"],
+      ["GET", "/commitments/c1"],
+      ["POST", "/commitments/c1/actions"],
+      ["GET", "/commitment-deliveries?after=0&limit=100&unread_only=true"],
+      ["POST", "/commitment-deliveries/c1/2/ack"],
+      ["POST", "/commitment-deliveries/c1/2/claim-popup"],
       ["GET", "/responsibilities/keep-alive"],
       ["POST", "/responsibilities"],
       ["PUT", "/responsibilities/resp1"],
@@ -300,7 +313,15 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/api/v1/health"],
       ["DELETE", "/health"],
       ["POST", "/model-preferences"],
+      ["DELETE", "/commitments/c1"],
+      ["GET", "/commitments/c1/actions"],
+      ["POST", "/commitment-deliveries"],
+      ["POST", "/commitment-deliveries/c1/ack"],
+      ["POST", "/commitment-deliveries/c1/-1/ack"],
+      ["GET", "/commitment-deliveries/c1/2/claim-popup"],
       ["GET", "/admin/shutdown"],
+      ["GET", "/chats/chat_1/messages/delete"],
+      ["DELETE", "/chats/chat_1/messages/undo"],
       ["DELETE", "/extensions/unknown_kind/id1"],
       ["GET", "/chats/../health"],
       ["GET", "/chats/%2e%2e/health"],
@@ -317,6 +338,99 @@ describe("v1 route allowlist validation", () => {
         `Expected ${method} ${routePath} to be rejected`
       );
     }
+  });
+});
+
+describe("local reminder transport", () => {
+  const { outputFiles } = buildSync({
+    stdin: {
+      contents: `
+        export { v1Api, v1Call } from "./v1Client";
+        export { buildV1ConversationMessages, readCommitmentCard } from "./v1Adapters";
+      `,
+      resolveDir: path.join(appRoot, "src", "lib"),
+    },
+    bundle: true, write: false, format: "esm", platform: "node", target: "node20",
+  });
+  const renderer = import("data:text/javascript;base64," + Buffer.from(outputFiles[0].contents).toString("base64"));
+  const ref = { cid: "c1", bound_rev: 2, change_seq: 4 };
+
+  it("preserves the viewed card on submit and steer, and surfaces a stale write across IPC", async () => {
+    const { v1Api, v1Call } = await renderer;
+    const received = [];
+    const srv = await startLoopbackServer(async (req, res) => {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      received.push({ url: req.url, body: JSON.parse(raw) });
+      if (req.url === "/api/v1/commitments/c1/actions") {
+        res.writeHead(409, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { code: "conflict", message: "Reminder changed" } }));
+      } else {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ id: "run1" }));
+      }
+    });
+    const previousWindow = globalThis.window;
+    const endpoint = { basePath: "/api/v1", port: srv.port, token: "fixture" };
+    globalThis.window = { subwake: {
+      v1Request: (method, url, body) => client.v1Request(method, url, body, { endpoint }),
+    } };
+    try {
+      const input = { text: "晚一点", files: [], commitment_ref: ref };
+      await v1Api.submitRun("top", { request_id: "one", input });
+      await v1Api.steerRun("run1", "two", input);
+      assert.deepEqual(received.map((r) => r.url), ["/api/v1/chats/top/runs", "/api/v1/runs/run1/steer"]);
+      assert.deepEqual(received.map((r) => r.body.input), [input, input]);
+      await assert.rejects(() => v1Call("POST", "/commitments/c1/actions", {
+        request_id: "change", expected_rev: 1, expected_change_seq: 1, action: "stop",
+      }), { message: /HTTP 409/, statusCode: 409, code: "conflict" });
+      assert.equal(received.length, 3);
+    } finally {
+      if (previousWindow === undefined) delete globalThis.window;
+      else globalThis.window = previousWindow;
+      await srv.close();
+    }
+  });
+
+  it("renders only confirmed reminder mutations on the coordinator timeline", async () => {
+    const { buildV1ConversationMessages, readCommitmentCard } = await renderer;
+    const card = {
+      id: "c1", kind: "reminder", title: "看差异", state: "waiting",
+      rev: 2, change_seq: 4, due_at: 1800000000000, muted: false,
+    };
+    const edit = { ok: true, action: "reschedule", commitment: card };
+    assert.deepEqual(readCommitmentCard(edit), card);
+    assert.equal(readCommitmentCard({ ...edit, commitment: { ...card, rev: null } }), null);
+    assert.equal(readCommitmentCard({ ...edit, commitment: { ...card, due_at: NaN } }), null);
+    const rows = [edit, { ...edit, ok: false }, { ...edit, action: "list" }, { ...edit, action: "get" }];
+    const messages = rows.map((output, i) => ({
+      seq: i + 1, chat_id: "top", run_id: "r", created_at: i,
+      item: { type: "tool", name: "manage_commitment", call_id: "c" + i, output },
+    }));
+    const params = { chatId: "top", messages, filesById: new Map(), inputs: [], supervisor: true };
+    const result = buildV1ConversationMessages(params);
+    assert.equal(result.length, 1);
+    assert.equal(result[0].role, "assistant");
+    assert.equal(result[0].text, card.title);
+    assert.equal(result[0].tool_name, "manage_commitment");
+    assert.deepEqual(result[0].tool_output, edit);
+    assert.equal(buildV1ConversationMessages({ ...params, chatId: "another" }).length, 0);
+  });
+
+  it("elevates work changes without elevating lookups, verification calls or unrecognized kinds", async () => {
+    const { readCommitmentCard } = await renderer;
+    const commitment = {
+      id: "w1", kind: "work", title: "核对产物", state: "active",
+      rev: 2, change_seq: 4, due_at: 0, muted: false, criteria_mode: "verified",
+    };
+    const edit = { ok: true, action: "revise", commitment };
+    assert.deepEqual(readCommitmentCard(edit), commitment);
+    for (const action of ["list", "get", "verify", "snooze", "accept"]) {
+      assert.equal(readCommitmentCard({ ...edit, action }), null);
+    }
+    assert.equal(readCommitmentCard({ ...edit, commitment: { ...commitment, kind: "other" } }), null);
+    assert.equal(readCommitmentCard({ ...edit, commitment: { ...commitment, state: "posted" } }), null);
+    assert.equal(readCommitmentCard({ ...edit, ok: false }), null);
   });
 });
 
@@ -715,7 +829,7 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
     }
 
     assert.match(mainSource, /stopEventStream\(\)/);
-    assert.match(mainSource, /label: "Quit",[\s\S]{0,90}quitFromTray = true;[\s\S]{0,70}app\.quit\(\)/);
+    assert.match(mainSource, /"退出并停止后台任务" : "Quit and stop background tasks",[\s\S]{0,110}quitFromTray = true;[\s\S]{0,70}app\.quit\(\)/);
     assert.match(mainSource, /quitFromTray \? \{ cancelAgents: true \} : \{ preserveResponsibilities: true \}/);
     assert.match(mainSource, /shutdownBackend\(options\)/);
   });

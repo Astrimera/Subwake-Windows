@@ -5,6 +5,9 @@
 
 use serde::Serialize;
 
+const MAX_INDEXED_LINES: usize = 100_000;
+const MAX_DIFF_BYTES: usize = 256 * 1024;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FileDiff {
     pub path: String,
@@ -44,8 +47,37 @@ pub fn unified_file_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>
         };
     }
 
-    let old_lines: Vec<&str> = old_text.unwrap_or("").lines().collect();
-    let new_lines: Vec<&str> = new_text.unwrap_or("").lines().collect();
+    let old = old_text.unwrap_or("");
+    let new = new_text.unwrap_or("");
+    // A file of tiny lines can require many times its own size in slices
+    // and LCS operations. Count the changed region without indexing it.
+    if old.len().saturating_add(new.len()) > MAX_INDEXED_LINES {
+        let m = old.lines().count();
+        let n = new.lines().count();
+        if m + n > MAX_INDEXED_LINES {
+            let prefix = old
+                .lines()
+                .zip(new.lines())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let suffix = old
+                .lines()
+                .rev()
+                .zip(new.lines().rev())
+                .take(m.min(n) - prefix)
+                .take_while(|(a, b)| a == b)
+                .count();
+            return FileDiff {
+                path: path.into(),
+                status: status.into(),
+                lines_added: n - prefix - suffix,
+                lines_removed: m - prefix - suffix,
+                unified_diff: format!("... {path} (large file, diff truncated)\n"),
+            };
+        }
+    }
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
 
     if old_lines == new_lines {
         return FileDiff {
@@ -53,7 +85,13 @@ pub fn unified_file_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>
             status: status.to_owned(),
             lines_added: 0,
             lines_removed: 0,
-            unified_diff: String::new(),
+            unified_diff: if before == after {
+                String::new()
+            } else if before.is_none() || after.is_none() {
+                format!("Empty file {status}: {path}\n")
+            } else {
+                format!("Line endings changed: {path}\n")
+            },
         };
     }
 
@@ -152,23 +190,19 @@ pub fn unified_file_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>
         if new_count == 0 { 0 } else { new_start },
         new_count
     ));
-    for line in &old_lines[ctx_before_start..prefix] {
-        out.push(' ');
-        out.push_str(line);
-        out.push('\n');
-    }
     const MAX_DIFF_LINES: usize = 600;
-    for (idx, (kind, line)) in ops.iter().enumerate() {
-        if idx >= MAX_DIFF_LINES {
-            out.push_str(&format!("... ({} more diff lines truncated)\n", ops.len() - idx));
+    let leading = old_lines[ctx_before_start..prefix]
+        .iter()
+        .map(|line| (' ', *line));
+    let trailing = old_lines[old_lines.len() - suffix..ctx_after_end]
+        .iter()
+        .map(|line| (' ', *line));
+    for (idx, (kind, line)) in leading.chain(ops).chain(trailing).enumerate() {
+        if idx >= MAX_DIFF_LINES || out.len() + line.len() + 2 > MAX_DIFF_BYTES - 32 {
+            out.push_str("... (diff truncated)\n");
             break;
         }
-        out.push(*kind);
-        out.push_str(line);
-        out.push('\n');
-    }
-    for line in &old_lines[old_lines.len() - suffix..ctx_after_end] {
-        out.push(' ');
+        out.push(kind);
         out.push_str(line);
         out.push('\n');
     }
@@ -185,6 +219,27 @@ pub fn unified_file_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_bounds_long_lines_and_many_tiny_lines_without_losing_counts() {
+        let text = "行".repeat(MAX_DIFF_BYTES);
+        let diff = unified_file_diff("long", None, Some(text.as_bytes()));
+        assert_eq!(diff.lines_added, 1);
+        assert!(
+            diff.unified_diff.contains("truncated") && diff.unified_diff.len() <= MAX_DIFF_BYTES
+        );
+        let prefix = "\n".repeat(MAX_INDEXED_LINES);
+        let old = format!("{prefix}old\nend");
+        let new = format!("{prefix}new\nmore\nend");
+        let diff = unified_file_diff("many", Some(old.as_bytes()), Some(new.as_bytes()));
+        assert_eq!((diff.lines_added, diff.lines_removed), (2, 1));
+        assert!(diff.unified_diff.contains("truncated"));
+        assert!(
+            !unified_file_diff("lf", Some(b"data\r\n"), Some(b"data\n"))
+                .unified_diff
+                .is_empty()
+        );
+    }
 
     #[test]
     fn computes_unified_diff_with_line_counts() {

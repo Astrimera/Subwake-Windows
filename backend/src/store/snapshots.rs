@@ -9,10 +9,10 @@ mod rewind_files;
 pub(super) use legacy_forks::repair_legacy_forks;
 
 use crate::files::diff::{FileDiff, TurnDiffSummary, unified_file_diff};
-use crate::types::{Chat, Message, Run, digest, now};
+use crate::types::{Chat, Item, Message, Run, digest, now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +53,15 @@ pub struct RewindRequest {
     pub target_message_seq: i64,
     #[serde(default = "default_rewind_mode")]
     pub mode: RewindMode,
+    /// Ordered, immutable snapshot IDs from a file-only recovery preview.
+    /// Older API clients that do not send a preview retain their behavior.
+    pub expected_snapshot_seqs: Option<Vec<i64>>,
+}
+
+impl RewindRequest {
+    pub(crate) fn rewinds_conversation(&self) -> bool {
+        matches!(self.mode, RewindMode::Conversation | RewindMode::Both)
+    }
 }
 
 fn default_rewind_mode() -> RewindMode {
@@ -64,6 +73,8 @@ fn default_rewind_mode() -> RewindMode {
 pub struct ForkRequest {
     pub at_message_seq: Option<i64>,
     pub title: Option<String>,
+    pub as_quick: bool,
+    pub expected_history_revision: Option<i64>,
 }
 
 impl Store {
@@ -192,6 +203,17 @@ impl Store {
                 .bind(run_id)
                 .fetch_all(&self.pool)
                 .await?;
+        // Reading and hashing the blobs and computing the LCS are blocking.
+        // Keep them off the async workers serving the stream and approvals.
+        let store = self.clone();
+        let id = run_id.to_owned();
+        tokio::task::spawn_blocking(move || store.build_turn_diff(&id, rows))
+            .await
+            .map_err(Fault::internal)?
+    }
+
+    fn build_turn_diff(&self, run_id: &str, rows: Vec<FileSnapshotRow>) -> Result<TurnDiffSummary> {
+        const PREVIEW_BUDGET: usize = 2 * 1024 * 1024;
         let mut by_path: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
         for row in rows {
             by_path
@@ -215,7 +237,10 @@ impl Store {
                 .as_deref()
                 .map(|s| self.read_snapshot_blob(s))
                 .transpose()?;
-            let diff = unified_file_diff(&path, before_bytes.as_deref(), after_bytes.as_deref());
+            let mut diff = unified_file_diff(&path, before_bytes.as_deref(), after_bytes.as_deref());
+            if combined.len() + diff.unified_diff.len() > PREVIEW_BUDGET {
+                diff.unified_diff = "... (turn diff truncated)\n".into();
+            }
             total_added += diff.lines_added;
             total_removed += diff.lines_removed;
             if !diff.unified_diff.is_empty() {
@@ -244,6 +269,9 @@ impl Store {
 
     /// Rewind workspace file edits and/or conversation history back to `target_message_seq`.
     pub async fn rewind_chat(&self, chat_id: &str, req: RewindRequest) -> Result<Value> {
+        if req.expected_snapshot_seqs.is_some() && req.mode != RewindMode::Files {
+            return Err(Fault::invalid("a file preview cannot be used to rewind chat history"));
+        }
         let chat = self.chat(chat_id).await?;
         let rewinds_files = matches!(req.mode, RewindMode::Files | RewindMode::Both);
         let scope = if rewinds_files && chat.project_id.is_some() {
@@ -283,6 +311,16 @@ impl Store {
             .fetch_all(&mut *tx)
             .await?;
 
+            // Hold the writer across the preview check and disk restore. New
+            // checkpoints must not widen the user's selection after review.
+            if let Some(expected) = &req.expected_snapshot_seqs
+                && (expected.is_empty()
+                    || expected.len() > 200
+                    || !snapshots.iter().map(|row| row.seq).eq(expected.iter().copied()))
+            {
+                return Err(Fault::conflict("checkpoints changed; retry rewind"));
+            }
+
             if !snapshots.is_empty() {
                 if let Some(project) = &chat.project_id {
                     self.project_root(project).await?;
@@ -303,10 +341,10 @@ impl Store {
         }
 
         let mut deleted_messages = 0u64;
-        if matches!(req.mode, RewindMode::Conversation | RewindMode::Both) {
+        if req.rewinds_conversation() {
             // Clear inputs/tasks pointers referencing deleted messages first so FKs stay valid.
             sqlx::query(
-                "UPDATE inputs SET message_seq=NULL WHERE message_seq IN (SELECT seq FROM messages WHERE chat_id=? AND seq>?)",
+                "UPDATE inputs SET message_seq=NULL,rewound=1 WHERE message_seq IN (SELECT seq FROM messages WHERE chat_id=? AND seq>?)",
             )
             .bind(chat_id)
             .bind(req.target_message_seq)
@@ -329,7 +367,57 @@ impl Store {
                 .bind(chat_id)
                 .execute(&mut *tx)
                 .await?;
-            sqlx::query("UPDATE chats SET read_seq=MIN(read_seq, ?), updated_at=? WHERE id=?")
+            if deleted_messages > 0 {
+                super::work_memory::invalidate_missing_sources(&mut tx).await?;
+                if chat.kind != "top" {
+                    super::commitments::evidence::invalidate_missing(&mut tx).await?;
+                }
+            }
+            if chat.kind == "top" {
+                if deleted_messages > 0 {
+                    super::plans::invalidate_rewound_plan(&mut tx, chat_id).await?;
+                    super::commitments::invalidate_missing_sources(&mut tx).await?;
+                }
+                // A merged episode may start before the cut and end after it.
+                // The v19 trigger removes its FTS entry in this transaction.
+                let removed = sqlx::query(
+                    "DELETE FROM personal_episodes WHERE chat_id=?1 AND seq_end>?2
+                     AND (json_array_length(source_seqs)=0 OR EXISTS(
+                        SELECT 1 FROM json_each(source_seqs) WHERE value>?2))",
+                )
+                .bind(chat_id)
+                .bind(req.target_message_seq)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                // A prior range edit can have saved a cross-cut episode while
+                // deleting only pre-cut messages. Keep that undo available,
+                // but never restore the episode's now-invalid suffix.
+                sqlx::query(
+                    "DELETE FROM deleted_history_links WHERE kind='episode'
+                       AND batch IN (SELECT id FROM chat_deletions WHERE chat_id=?)
+                       AND json_extract(data,'$.seq_end')>?",
+                )
+                .bind(chat_id)
+                .bind(req.target_message_seq)
+                .execute(&mut *tx)
+                .await?;
+                if removed > 0 {
+                    super::emit(
+                        &mut tx,
+                        "work.memory_changed",
+                        json!({"episodes_removed": removed}),
+                    )
+                    .await?;
+                }
+            }
+            // A conversation rewind is a separate destructive operation. Don't
+            // let older undo entries reintroduce messages beyond its cut.
+            sqlx::query("DELETE FROM chat_deletions WHERE chat_id=? AND id IN (
+                    SELECT batch FROM deleted_messages WHERE seq>?)")
+                .bind(chat_id).bind(req.target_message_seq).execute(&mut *tx).await?;
+            super::history::reset_cli_history(&mut tx, chat_id).await?;
+            sqlx::query("UPDATE chats SET read_seq=MIN(read_seq, ?), history_revision=history_revision+1, updated_at=? WHERE id=?")
                 .bind(req.target_message_seq)
                 .bind(now())
                 .bind(chat_id)
@@ -378,6 +466,27 @@ impl Store {
     ) -> Result<Chat> {
         let mut tx = self.write().await?;
         let source = require_chat(&mut tx, source_chat_id).await?;
+        if req
+            .expected_history_revision
+            .is_some_and(|revision| revision != source.history_revision)
+        {
+            return Err(Fault::conflict("branch source history changed"));
+        }
+        if req.as_quick {
+            if source.kind == "agent"
+                || source.is_responsibility
+                || source.settings.acp_worker_id.is_some()
+            {
+                return Err(Fault::invalid(
+                    "cannot branch an externally managed conversation",
+                ));
+            }
+            if req.at_message_seq.is_none() || req.expected_history_revision.is_none() {
+                return Err(Fault::invalid(
+                    "branch requires a message and history revision",
+                ));
+            }
+        }
         let cutoff = req.at_message_seq.unwrap_or(i64::MAX);
         let title = req
             .title
@@ -387,7 +496,7 @@ impl Store {
             .map(str::to_owned)
             .unwrap_or_else(|| format!("{} (Fork)", source.title));
         let (worker_settings, submission) = worker.unzip();
-        let new_mode = if worker_settings.is_some() || source.mode == "quick" {
+        let new_mode = if req.as_quick || worker_settings.is_some() || source.mode == "quick" {
             super::ChatMode::Quick
         } else {
             super::ChatMode::Workspace
@@ -418,21 +527,58 @@ impl Store {
             return Ok(forked);
         }
 
-        let messages: Vec<Message> = sqlx::query_as(
-            "SELECT m.* FROM messages m LEFT JOIN runs r ON r.id=m.run_id
-             WHERE m.chat_id=? AND m.seq<=? AND COALESCE(r.silent,0)=0 ORDER BY m.seq",
-        )
-        .bind(source_chat_id)
-        .bind(cutoff)
-        .fetch_all(&mut *tx)
-        .await?;
         let mut files = fork_files::ForkFiles::default();
-        for mut msg in messages {
-            files
-                .copy_for_message(self, &mut tx, source_chat_id, &forked.id, &mut msg.item)
-                .await?;
-            super::events::insert_message(&mut tx, &forked.id, None, &msg.item, msg.created_at)
-                .await?;
+        // Bound the in-memory copy even for a long transcript. The source remains
+        // in one write transaction so a concurrent range edit cannot mix versions.
+        let mut cursor = 0;
+        let mut pending = HashSet::new();
+        loop {
+            let messages: Vec<Message> = sqlx::query_as(
+                "SELECT m.* FROM messages m LEFT JOIN runs r ON r.id=m.run_id
+                 WHERE m.chat_id=? AND m.seq>? AND m.seq<=? AND COALESCE(r.silent,0)=0
+                 ORDER BY m.seq LIMIT 64",
+            )
+            .bind(source_chat_id)
+            .bind(cursor)
+            .bind(cutoff)
+            .fetch_all(&mut *tx)
+            .await?;
+            let last_page = messages.len() < 64;
+            for mut msg in messages {
+                cursor = msg.seq;
+                if req.as_quick {
+                    match &msg.item {
+                        Item::Assistant { calls, .. } => {
+                            pending.extend(
+                                calls
+                                    .iter()
+                                    .map(|call| (msg.run_id.clone(), call.id.clone())),
+                            );
+                        }
+                        Item::Tool { call_id, .. } => {
+                            pending.remove(&(msg.run_id.clone(), call_id.clone()));
+                        }
+                        _ => {}
+                    }
+                    if cursor == cutoff
+                        && (!pending.is_empty()
+                            || !matches!(msg.item, Item::User { .. } | Item::Assistant { .. }))
+                    {
+                        return Err(Fault::conflict("branch would split a tool exchange"));
+                    }
+                }
+                files
+                    .copy_for_message(self, &mut tx, source_chat_id, &forked.id, &mut msg.item)
+                    .await?;
+                super::events::insert_message(&mut tx, &forked.id, None, &msg.item, msg.created_at)
+                    .await?;
+            }
+            if last_page || cursor == cutoff {
+                break;
+            }
+        }
+        if req.as_quick && (cursor != cutoff || cursor <= 0) {
+            return Err(Fault::conflict("branch source history changed"));
         }
         event(
             &mut tx,

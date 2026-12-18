@@ -58,9 +58,10 @@ impl Store {
         // A new backend is running. Complete the old backend's restart call
         // before classifying interrupted external effects.
         self.complete_app_restart(db, run).await?;
+        super::commitments::dispatch::recover_chat_dispatches(db, run).await?;
         // These operations are safe to retry after an interruption.
         sqlx::query(
-            "UPDATE calls SET state='pending' WHERE run_id=? AND state='running'
+            "UPDATE calls SET state='pending' WHERE run_id=? AND state='running' AND work_link IS NULL
              AND json_extract(call,'$.name') IN
                ('delegate_task','spawn_agent','start_manager','follow_up_task','report_to_parent','review_task',
                 'find_project_folders','create_project')",
@@ -80,6 +81,7 @@ impl Store {
             .then_some("backend stopped during a tool call; confirm its effects before retrying");
         let transition = change_state(db, run, state, reason).await?;
         if unclear {
+            super::commitments::guard::interrupted(db, run).await?;
             report(
                 db,
                 run,
@@ -100,18 +102,7 @@ impl Store {
     pub async fn request_cancel(&self, id: &str) -> Result<Run> {
         let mut tx = self.write().await?;
         let run = require_run(&mut tx, id).await?;
-        if run.terminal() || run.cancel_requested {
-            return Ok(run);
-        }
-        sqlx::query("UPDATE runs SET cancel_requested=1,updated_at=? WHERE id=?")
-            .bind(now())
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-        run_event(&mut tx, &run, "run.cancel_requested", json!({})).await?;
-        if run.state != "running" {
-            cancel_records(&mut tx, &run).await?;
-        }
+        request_cancel_in(&mut tx, &run).await?;
         self.commit(tx).await?;
         self.run(id).await
     }
@@ -153,6 +144,10 @@ impl Store {
         .ok_or_else(|| Fault::missing("uncertain call"))?;
         match action {
             "retry" => {
+                super::commitments::guard::retry(
+                    &mut tx, &run, call_id, &serde_json::from_str(&call)?,
+                )
+                .await?;
                 sqlx::query("UPDATE calls SET state='pending',approved=0 WHERE id=?")
                     .bind(call_id)
                     .execute(&mut *tx)
@@ -180,6 +175,24 @@ impl Store {
         self.commit(tx).await?;
         self.run(id).await
     }
+}
+
+pub(super) async fn request_cancel_in(db: &mut sqlx::SqliteConnection, run: &Run) -> Result<()> {
+    if run.terminal() {
+        return Ok(());
+    }
+    if !run.cancel_requested {
+        sqlx::query("UPDATE runs SET cancel_requested=1,updated_at=? WHERE id=?")
+            .bind(now())
+            .bind(&run.id)
+            .execute(&mut *db)
+            .await?;
+        run_event(db, run, "run.cancel_requested", json!({})).await?;
+    }
+    if run.state != "running" {
+        cancel_records(db, run).await?;
+    }
+    Ok(())
 }
 
 pub(super) async fn finalize_cancel(

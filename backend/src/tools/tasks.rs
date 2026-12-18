@@ -1,7 +1,19 @@
 use crate::error::{Fault, Result};
-use crate::store::{Store, Submission, Task};
+use crate::store::{Store, Submission, Task, commitments::dispatch::Binding};
 use crate::types::{Chat, Input, Run};
 use serde_json::{Value, json};
+
+fn dispatch_binding(actor: &Run, value: &Value) -> Result<Option<Binding>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if actor.chat_id != "top" || actor.task_id.is_some() {
+        return Err(Fault::invalid("only the top coordinator can bind a work dispatch"));
+    }
+    serde_json::from_value(value.clone())
+        .map(Some)
+        .map_err(|e| Fault::invalid(format!("invalid work dispatch binding: {e}")))
+}
 
 pub async fn allowed_task(store: &Store, chat: &Chat, id: &str) -> Result<Task> {
     let task = store.task(id).await?;
@@ -35,9 +47,11 @@ pub async fn delegate(
     tool: &str,
     mut args: Value,
 ) -> Result<Value> {
+    let binding = dispatch_binding(run, &args["commitment"])?;
     let object = args
         .as_object_mut()
         .ok_or_else(|| Fault::invalid("expected task arguments"))?;
+    object.remove("commitment");
     object.insert("request_id".into(), json!(format!("tool:{call_id}")));
     if matches!(tool, "spawn_agent" | "start_manager") {
         object.remove("target_chat_id");
@@ -55,8 +69,11 @@ pub async fn delegate(
     if adjusted {
         spec.effort = None;
     }
-    let task = store.delegate(&run.chat_id, Some(run), spec).await?;
+    let task = store.delegate_bound(&run.chat_id, Some(run), spec, binding.as_ref()).await?;
     let mut output = json!({"ok":true,"task":task});
+    if let Some(binding) = binding {
+        output["commitment"] = binding.receipt(store, call_id).await?;
+    }
     if adjusted {
         output["effort_note"] =
             json!("This model route uses its default effort; the requested effort was omitted.");
@@ -77,11 +94,13 @@ pub async fn list(store: &Store, chat: &Chat, args: &Value) -> Result<Value> {
 }
 
 pub async fn follow_up(store: &Store, actor: &Run, call_id: &str, args: &Value) -> Result<Value> {
+    let binding = dispatch_binding(actor, &args["commitment"])?;
     let mut request = Submission {
         request_id: format!("agent-followup:{call_id}"),
         input: Input {
             text: super::required(args, "text")?.into(),
             files: vec![],
+            injected_prefix: None,
         },
         model_id: args["model_id"].as_str().map(str::to_owned),
         effort: args["effort"].as_str().map(str::to_owned),
@@ -99,14 +118,18 @@ pub async fn follow_up(store: &Store, actor: &Run, call_id: &str, args: &Value) 
     }
     let allow_extra_review_round = args["allow_extra_review_round"].as_bool().unwrap_or(false);
     let run = store
-        .follow_up_task_with_options(
+        .follow_up_task_bound(
             Some(actor),
             super::required(args, "task_id")?,
             request,
             allow_extra_review_round,
+            binding.as_ref(),
         )
         .await?;
     let mut output = json!({"ok":true,"run":run});
+    if let Some(binding) = binding {
+        output["commitment"] = binding.receipt(store, call_id).await?;
+    }
     if adjusted {
         output["effort_note"] =
             json!("This model route uses its default effort; the requested effort was omitted.");
@@ -118,8 +141,12 @@ pub async fn follow_up_chat(
     store: &Store,
     actor: &Run,
     call_id: &str,
-    args: Value,
+    mut args: Value,
 ) -> Result<Value> {
+    let binding = dispatch_binding(actor, &args["commitment"])?;
+    if let Some(object) = args.as_object_mut() {
+        object.remove("commitment");
+    }
     let mut request: crate::store::ChatFollowUp = serde_json::from_value(args)
         .map_err(|e| Fault::invalid(format!("invalid follow_up_chat arguments: {e}")))?;
     let adjusted =
@@ -127,7 +154,13 @@ pub async fn follow_up_chat(
     if adjusted {
         request.effort = None;
     }
-    let mut output = store.follow_up_chat(actor, call_id, request).await?;
+    let mut output = match &binding {
+        Some(link) => store.follow_up_chat_bound(actor, call_id, request, Some(link)).await?,
+        None => store.follow_up_chat(actor, call_id, request).await?,
+    };
+    if let Some(binding) = binding {
+        output["commitment"] = binding.receipt(store, call_id).await?;
+    }
     if adjusted {
         output["effort_note"] =
             json!("This model route uses its default effort; the requested effort was omitted.");

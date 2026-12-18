@@ -25,7 +25,11 @@ async fn status(
     State(service): State<Arc<Service>>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>> {
-    Ok(Json(service.store.oauth_status(&id).await?))
+    let mut status = service.store.oauth_status(&id).await?;
+    if let Some(until) = service.oauth.pending_until(&id).await {
+        status["pending_until"] = json!(until);
+    }
+    Ok(Json(status))
 }
 
 async fn start(State(service): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
@@ -37,17 +41,38 @@ async fn start(State(service): State<Arc<Service>>, Path(id): Path<String>) -> R
     )))
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DisconnectQuery {
+    pending_until: Option<i64>,
+}
+
 async fn disconnect(
     State(service): State<Arc<Service>>,
     Path(id): Path<String>,
+    Query(query): Query<DisconnectQuery>,
 ) -> Result<Json<Value>> {
+    if let Some(until) = query.pending_until {
+        service.oauth.cancel_pending(&service.store, &id, until).await?;
+        return status(State(service), Path(id)).await;
+    }
     let status = service.oauth.disconnect(&service.store, &id).await?;
     service.reconcile_tool_sessions().await?;
     Ok(Json(status))
 }
 
-async fn probe(State(service): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    Ok(Json(service.store.probe_mcp(&id, &service.client).await?))
+#[derive(serde::Deserialize)]
+struct ProbeQuery {
+    #[serde(default)]
+    details: bool,
+}
+
+async fn probe(
+    State(service): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(query): Query<ProbeQuery>,
+) -> Result<Json<Value>> {
+    Ok(Json(service.store.probe_mcp(&id, &service.client, query.details).await?))
 }
 
 pub async fn callback(

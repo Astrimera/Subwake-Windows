@@ -97,8 +97,12 @@ pub fn request(
             Item::User {
                 text,
                 files: attachments,
+                injected_prefix,
             } => {
-                let mut text = text.clone();
+                let mut text = crate::store::prompt_injection::combine_user_prompt(
+                    injected_prefix.as_deref(),
+                    text,
+                );
                 let mut images = Vec::new();
                 for id in attachments {
                     if let Some(file) = files.get(id) {
@@ -212,11 +216,7 @@ pub fn request(
                             .collect::<Vec<_>>()
                     );
                 }
-                if let Some(value) = provider_items
-                    .iter()
-                    .find(|v| v["wire"] == "chat_completions" && v["binding"] == binding)
-                    .and_then(|v| v["reasoning_content"].as_str())
-                {
+                if let Some(value) = super::chat_reasoning(provider_items, binding) {
                     message["reasoning_content"] = json!(value);
                 }
                 input.push(message);
@@ -271,6 +271,8 @@ fn is_developer_system_notice(text: &str) -> bool {
     }
     const SYSTEM_SECTIONS: &[&str] = &[
         "[project_instructions]",
+        "[manual_developer_instructions]",
+        "[manual_agents_md]",
         "[nested_project_instructions]",
         "[collaboration_mode]",
         "[communication_style]",

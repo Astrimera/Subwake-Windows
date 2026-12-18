@@ -295,6 +295,13 @@ async fn webhook_coalescing_untrusted_fence_trial_replay_and_http_probe_outage()
         )
         .await?;
     let secret = rotated["secret"].as_str().unwrap().to_owned();
+    let stale = format!("?expected_updated_at={}", wh_work["updated_at"]);
+    for rejected in [
+        backend.post(&format!("/responsibilities/{wh_id}/webhook-secret{stale}"), json!({})).await,
+        backend.delete(&format!("/responsibilities/{wh_id}{stale}")).await,
+    ] {
+        assert!(rejected.unwrap_err().to_string().contains("responsibility changed"));
+    }
     let base_origin = backend.url.trim_end_matches("/api/v1");
     let wh_url = format!("{base_origin}/webhooks/responsibilities/{wh_id}");
 
@@ -647,6 +654,35 @@ async fn rate_limit_auto_suspend_and_review_finding_ledger_gate() -> Result<()> 
         )
         .await?;
     assert_eq!(accepted["state"], "completed");
+
+    // The branch being reviewed must advance, regardless of work elsewhere.
+    let manager = backend
+        .post("/chats", json!({"title":"Review coordinator","project_id":id(&project)}))
+        .await?;
+    let isolated = backend.post(&format!("/chats/{}/tasks", id(&manager)), json!({
+        "request_id":"review-isolated", "title":"审查登录权限模块",
+        "brief":"审查登录权限模块", "project_id":id(&project), "model_id":model,
+        "isolation":"worktree", "task_kind":"code_review", "review_round":1
+    })).await?;
+    let path = format!("/tasks/{}", id(&isolated));
+    backend.poll(&path, |data| data["task"]["state"] == "review").await?;
+    let isolated_review = json!({
+        "expected_run_id":isolated["active_run_id"], "note":"Resolution: F-01 resolved documented in review.md"
+    });
+    std::fs::write(repo_dir.join("unrelated.md"), "Different work")?;
+    run_git(&["add", "unrelated.md"])?;
+    run_git(&["commit", "-m", "unrelated main change"])?;
+    let refusal = backend.post(&format!("{path}/review"), isolated_review.clone()).await;
+    assert!(refusal.unwrap_err().to_string().contains("without a new Git commit"));
+    let worktree = backend.get(&format!("{path}/worktree")).await?;
+    let checkout = std::path::Path::new(worktree["worktree"]["worktree"]["worktree_path"].as_str().unwrap());
+    std::fs::write(checkout.join("review.md"), "Documented task-specific change")?;
+    for args in [vec!["add", "review.md"], vec!["commit", "-m", "document review evidence"]] {
+        anyhow::ensure!(std::process::Command::new("git").current_dir(checkout).args(args).status()?.success());
+    }
+    let task_commit = backend.get(&format!("{path}/worktree")).await?["worktree"]["git"]["head"].clone();
+    backend.post(&format!("{path}/review"), isolated_review).await?;
+    assert_eq!(backend.get(&path).await?["evidence"]["verified_commit"], task_commit);
 
     // 2. Test HTTP 429 Retry-After auto-suspension (`limited_until`)
     let scheduled_work = backend
@@ -1271,7 +1307,21 @@ async fn im_channel_masks_the_destination_and_honors_remote_receipts() -> Result
         json!({"name":"Renamed","kind":"wecom","endpoint_url":format!("{}/accepted",sink.url)}),
     )
     .await?;
-    assert_eq!(back.post(&check_path, json!({})).await?["ok"], true);
+    let version = format!("?expected_updated_at={}", channel["updated_at"]);
+    for rejected in [
+        back.post(&format!("{check_path}{version}"), json!({})).await,
+        back.put(&path, json!({
+            "kind":"wecom","name":"Overwritten","expected_updated_at":channel["updated_at"],
+        })).await,
+        back.delete(&format!("{path}{version}")).await,
+    ] {
+        assert!(rejected.unwrap_err().to_string().contains("notification channel changed"));
+    }
+    let current = back.get("/im-channels").await?["items"][0].clone();
+    assert_eq!(current["name"], "Renamed");
+    let current_version = format!("?expected_updated_at={}", current["updated_at"]);
+    assert_eq!(back.post(&format!("{check_path}{current_version}"), json!({})).await?["ok"], true);
+    back.delete(&format!("{path}{current_version}")).await?;
     db.close().await;
     back.stop().await
 }

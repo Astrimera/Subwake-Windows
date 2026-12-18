@@ -2,6 +2,8 @@ import React from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 import type { V1Permissions } from "../types/protocol";
+import { CommandSupervision } from "./CommandSupervision";
+import type { CustomSelectOption } from "./CustomSelect";
 
 const rows = [
   { key: "write", label: "v1.permWrite" },
@@ -21,12 +23,20 @@ export function PermissionMatrix({
   disabled,
   fullAccess,
   onFullAccessChange,
+  supervisorModelId,
+  supervisorOptions,
+  onSupervisorChange,
+  inComposer,
 }: {
   permissions: V1Permissions;
   onChange: (patch: Partial<V1Permissions>) => void;
   disabled?: boolean;
   fullAccess?: boolean;
   onFullAccessChange?: (enabled: boolean) => void;
+  supervisorModelId?: string | null;
+  supervisorOptions?: CustomSelectOption[];
+  onSupervisorChange?: (id: string) => void;
+  inComposer?: boolean;
 }) {
   const { t } = useI18n();
   const descriptionId = React.useId();
@@ -54,12 +64,24 @@ export function PermissionMatrix({
           </button>
         </div>
       )}
+      {supervisorModelId !== undefined && onSupervisorChange && (
+        <CommandSupervision
+          modelId={supervisorModelId}
+          options={supervisorOptions || []}
+          onChange={onSupervisorChange}
+          disabled={disabled}
+          blocked={permissions.shell === "deny"}
+          inComposer={inComposer}
+        />
+      )}
       {!fullAccess && rows.map(({ key, label }) => (
         <div key={key} className="cy-v1-perm-row">
           <span className="cy-v1-perm-row-label">{t(label)}</span>
           <div className="cy-perm-seg-group cy-v1-perm-pills" role="radiogroup" aria-label={t(label)}>
             {decisions.map(({ value, label: decisionLabel }) => {
-              const active = permissions[key] === value;
+              const supervised = key === "shell" && !!supervisorModelId;
+              if (supervised && value === "allow") return null;
+              const active = permissions[key] === value || (supervised && value === "ask" && permissions.shell === "allow");
               return (
                 <button
                   key={value}
@@ -75,7 +97,7 @@ export function PermissionMatrix({
                   )}
                   onClick={() => onChange({ [key]: value })}
                 >
-                  <span>{t(decisionLabel)}</span>
+                  <span>{t(supervised && value === "ask" ? "v1.supervision" : decisionLabel)}</span>
                 </button>
               );
             })}

@@ -85,7 +85,7 @@ describe("electron/main.cjs — closeToTray default & Accounts IPC contract", ()
     // Initial state defaults to true
     assert.match(
       mainSource,
-      /let desktopPreferences\s*=\s*\{\s*closeToTray:\s*true,\s*notificationsEnabled:\s*true,?\s*\};/
+      /let desktopPreferences\s*=\s*\{\s*closeToTray:\s*true,\s*notificationsEnabled:\s*true,\s*notificationPreviews:\s*true,?\s*\};/
     );
 
     // loadDesktopPreferences treats missing/unset closeToTray as true, explicit false as false

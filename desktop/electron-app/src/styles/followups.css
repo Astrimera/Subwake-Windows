@@ -1,0 +1,272 @@
+.cy-followups {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  container: followups / inline-size;
+  gap: 12px;
+  margin-bottom: 18px;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.cy-followup-plans,
+.cy-followups > header,
+.cy-followups h2,
+.cy-followup-filter,
+.cy-followup-filter > div,
+.cy-followup-card > header,
+.cy-followup-meta,
+.cy-followup-note,
+.cy-followup-confirm label {
+  display: flex;
+  gap: 6px 9px;
+  align-items: center;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.cy-followup-plans,
+.cy-followups h2 {
+  margin-inline-end: auto;
+  font-size: 15px;
+}
+.cy-followup-plans svg,
+.cy-followups h2 svg {
+  color: var(--tone-active);
+}
+.cy-followup-filter {
+  justify-content: space-between;
+  gap: 10px;
+}
+.cy-followup-filter > div {
+  gap: 4px;
+}
+.cy-followup-filter > div > button {
+  padding: 5px 10px;
+  min-height: 30px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg-secondary);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  transition: background-color var(--dur-fast), color var(--dur-fast);
+  cursor: pointer;
+}
+.cy-followup-filter > div > button:hover {
+  background: var(--bg-surface-hover);
+}
+.cy-followup-filter > div > button[aria-pressed=true] {
+  background: var(--bg-surface-active);
+  color: var(--fg-primary);
+  font-weight: 600;
+}
+.cy-followup-filter > div > button span {
+  margin-inline-start: 2px;
+  font-variant-numeric: tabular-nums;
+}
+.cy-followup-filter label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(100%, 240px);
+  height: 32px;
+  padding-inline: 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-surface);
+  color: var(--fg-secondary);
+}
+.cy-followup-filter input {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 12.5px;
+  background: transparent;
+  border: none;
+  color: var(--fg-primary);
+  outline: none;
+}
+.cy-followup-filter input::placeholder {
+  color: var(--fg-secondary);
+}
+.cy-followups button:focus-visible, .cy-followup-card button:focus-visible,
+.cy-followup-filter label:focus-within {
+  outline: 2px solid var(--tone-active);
+  outline-offset: 2px;
+}
+.cy-followup-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(365px, 100%), 1fr));
+  align-items: start;
+  gap: 12px;
+}
+.cy-followup-export {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+  min-width: 0;
+  margin: 0;
+  padding: 14px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  color: var(--fg-primary);
+  font-size: 13px;
+}
+.cy-followup-export legend { font-weight: 600; }
+.cy-followup-export label { display: flex; align-items: center; gap: 6px; }
+.cy-followup-export input { accent-color: var(--brand-mint); }
+.cy-followup-export p { width: 100%; color: var(--fg-secondary); }
+.cy-followup-list:empty, .cy-followup-meta:empty {
+  display: none;
+}
+.cy-followup-card {
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--fg-primary);
+  text-align: start;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.cy-followup-card.is-inline {
+  width: min(100%, 580px);
+  margin: 6px 0;
+}
+.cy-followup-card.is-unread {
+  border-color: var(--brand-mint-border);
+}
+.cy-followup-card h3 {
+  margin: 0;
+  color: var(--fg-primary);
+  font-size: 15px;
+  line-height: 1.45;
+  font-weight: 620;
+}
+.cy-followup-card p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.cy-followup-card > header, .cy-followup-meta {
+  color: var(--fg-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.cy-followup-card > header strong {
+  color: var(--tone-active);
+  font-weight: 600;
+}
+.cy-followup-state {
+  margin-inline-start: auto;
+  font-weight: 600;
+}
+.cy-followup-card[data-state=needs_user] .cy-followup-state {
+  color: color-mix(in srgb, var(--tone-warn), var(--fg-primary) 38%);
+}
+.cy-followup-card[data-state=done] .cy-followup-state,
+.cy-followup-evidence [data-verdict=verified] .cy-followup-verdict {
+  color: color-mix(in srgb, var(--tone-done), var(--fg-primary) 38%);
+}
+.cy-followup-evidence :is([data-verdict=failed], [data-verdict=mismatch], [data-verdict=uncertain]) .cy-followup-verdict {
+  color: var(--tone-error);
+}
+.cy-followup-card .cy-work-actions {
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.cy-followup-card .cy-work-actions .cy-btn {
+  font-size: 12.5px;
+  min-height: 29px;
+  padding-inline: 9px;
+}
+.cy-followup-meta span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.cy-followup-meta strong {
+  font-size: 13px;
+  color: var(--fg-primary);
+  font-weight: 600;
+}
+.cy-followup-meta code {
+  max-width: 100%;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.cy-followup-evidence {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  color: var(--fg-secondary);
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 10px;
+}
+.cy-followup-evidence ul {
+  padding: 0;
+  list-style: none;
+  margin: 0;
+}
+.cy-followup-evidence li {
+  display: grid;
+  gap: 3px;
+  padding-block: 9px;
+  border-block-end: 1px solid var(--border-hairline);
+}
+.cy-followup-evidence > button {
+  justify-self: start;
+}
+.cy-followup-verdict {
+  font-weight: 550;
+}
+.cy-followup-confirm, .cy-followup-note, .cy-followup-diff {
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--bg-surface-active);
+  font-size: 13px;
+}
+.cy-followup-confirm {
+  display: grid;
+  gap: 10px;
+}
+.cy-followup-confirm label {
+  flex-wrap: nowrap;
+  cursor: pointer;
+}
+.cy-followup-confirm input {
+  accent-color: var(--brand-mint);
+  flex-shrink: 0;
+}
+.cy-followup-note {
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+  background: var(--tone-active-soft);
+}
+.cy-followup-diff {
+  font-size: 12.5px;
+  color: var(--fg-secondary);
+}
+.cy-followup-diff strong {
+  color: var(--fg-primary);
+}
+@container followups (max-width: 590px) {
+  .cy-followup-filter label {
+    width: 100%;
+  }
+  .cy-followup-card {
+    padding: 12px;
+  }
+  .cy-followups > header {
+    gap: 6px;
+  }
+  .cy-followup-filter > div > button {
+    padding-inline: 8px;
+  }
+}

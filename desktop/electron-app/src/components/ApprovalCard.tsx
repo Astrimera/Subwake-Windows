@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
+import { approvalShell } from "../lib/approvalReply";
+import { ReviewReason } from "./CommandSupervision";
 import type { PendingRequest, RequestQuestion, V1ApprovalDetail } from "../types/protocol";
 import {
   IconAlert,
@@ -110,15 +112,27 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
   const isV1 = Boolean(v1Detail);
   const isV1Question = Boolean(v1Detail && v1Detail.kind === "question");
 
-  const legacyQuestions: RequestQuestionWithSecret[] = useMemo(
-    () =>
-      !isV1 && Array.isArray(request.params?.questions)
-        ? (request.params.questions as RequestQuestionWithSecret[])
-        : [],
-    [isV1, request.params?.questions]
-  );
-  const isLegacyQuestionMode = !isV1 && legacyQuestions.length > 0;
-  const isQuestionMode = isV1Question || isLegacyQuestionMode;
+  const questions: RequestQuestionWithSecret[] = useMemo(() => {
+    if (!isV1) return Array.isArray(request.params?.questions) ? request.params.questions : [];
+    const ids = v1Detail?.codex_question_ids;
+    if (!isV1Question || !Array.isArray(ids) || ids.length < 2) return [];
+    // Old pending cards have just the combined prompt and ids. Do not mix their options.
+    const prompts = v1Detail?.question?.split("\n") ?? [];
+    return ids.map((id, i) => {
+      const row = v1Detail?.codex_questions?.find((q) => q.id === id);
+      return {
+        id,
+        header: typeof row?.header === "string" ? row.header : id,
+        question: row?.question || prompts[i] || id,
+        options: Array.isArray(row?.options) ? row.options.flatMap((opt) =>
+          typeof opt?.label === "string" && opt.label.trim()
+            ? [{ label: opt.label, description: typeof opt.description === "string" ? opt.description : "" }]
+            : []) : [],
+      };
+    });
+  }, [isV1, isV1Question, v1Detail, request.params?.questions]);
+  const hasSeparateQuestions = questions.length > 0;
+  const isQuestionMode = isV1Question || hasSeparateQuestions;
 
   const [v1Answer, setV1Answer] = useState("");
   const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -136,11 +150,15 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
 
   const isDisabled = busy || submitting;
   const approvalId = request.approval_id || request.id;
+  const shell = isV1 && !isV1Question && v1Detail ? approvalShell(v1Detail) : null;
+  const [rememberFor, setRememberFor] = useState("");
+  const prefixKey = shell?.prefix ? JSON.stringify([approvalId, shell.prefix, shell.command]) : "";
+  const remember = Boolean(prefixKey && rememberFor === prefixKey);
 
-  const allLegacyAnswered = useMemo(() => {
-    if (!isLegacyQuestionMode) return false;
-    return legacyQuestions.every((q) => (answers[q.id] || "").trim().length > 0);
-  }, [answers, isLegacyQuestionMode, legacyQuestions]);
+  const allAnswered = useMemo(() => {
+    if (!hasSeparateQuestions) return false;
+    return questions.every((q) => typeof answers[q.id] === "string" && answers[q.id].trim().length > 0);
+  }, [answers, hasSeparateQuestions, questions]);
 
   const handleV1Decision = async (decision: "approve" | "deny") => {
     if (isDisabled) return;
@@ -150,6 +168,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
       await onReply({
         approval_id: approvalId,
         decision,
+        ...(decision === "approve" && remember ? { remember_prefix: true } : {}),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -193,20 +212,19 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
     }
   };
 
-  const handleLegacySubmitAnswers = async (event?: React.FormEvent) => {
+  const handleSubmitAnswers = async (event?: React.FormEvent) => {
     event?.preventDefault();
-    if (isDisabled || !allLegacyAnswered) return;
+    if (isDisabled || !allAnswered) return;
     setSubmitting(true);
     setError("");
     try {
-      const cleaned: Record<string, string> = {};
-      for (const q of legacyQuestions) {
+      const cleaned: Record<string, string> = Object.create(null);
+      for (const q of questions) {
         cleaned[q.id] = (answers[q.id] || "").trim();
       }
-      await onReply({
-        request_id: request.id,
-        answers: cleaned,
-      });
+      await onReply(isV1Question
+        ? { approval_id: approvalId, decision: "answer", answer: JSON.stringify(cleaned) }
+        : { request_id: request.id, answers: cleaned });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -221,16 +239,16 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
 
   const legacyDetail = useMemo(
     () =>
-      !isV1 && !isLegacyQuestionMode
+      !isV1 && !hasSeparateQuestions
         ? buildLegacyApprovalDetail(request.params || {})
         : { reason: "", command: "" },
-    [isLegacyQuestionMode, isV1, request.params]
+    [hasSeparateQuestions, isV1, request.params]
   );
 
   const v1QuestionTitle = useMemo(() => {
-    if (!isV1Question || !v1Detail) return "";
+    if (hasSeparateQuestions || !isV1Question || !v1Detail) return "";
     return typeof v1Detail.title === "string" ? v1Detail.title.trim() : "";
-  }, [isV1Question, v1Detail]);
+  }, [hasSeparateQuestions, isV1Question, v1Detail]);
 
   const v1QuestionAbout = useMemo(() => {
     if (!isV1Question || !v1Detail) return "";
@@ -292,6 +310,12 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
 
       {isV1 && v1Perm ? (
         <div className="cy-approval-body">
+          {v1Detail?.supervision && (
+            <p className="cy-approval-reason">
+              <strong>{t("v1.supervision")} · {v1Detail.supervision.model_name || t("v1.reviewerAsk")}</strong>{" "}
+              <ReviewReason review={v1Detail.supervision} />
+            </p>
+          )}
           {v1Detail?.review_override && (
             <p className="cy-approval-reason">
               {t("approval.extraReview", { round: v1Detail.review_override.round })}
@@ -307,7 +331,27 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               {v1Perm.path}
             </div>
           ) : null}
-          {v1Perm.command ? (
+          {shell ? (
+            <div className="cy-approval-shell">
+              {shell.escalated && <strong className="cy-approval-elevated">{t("approval.elevated")}</strong>}
+              {shell.reason && <p className="cy-approval-reason">{shell.reason}</p>}
+              {shell.directory && <span className="cy-approval-directory">{t("approval.inDirectory")} <bdi className="cy-mono">{shell.directory}</bdi></span>}
+              <pre className="cy-approval-code cy-mono" dir="ltr">{shell.command}</pre>
+              <details key={approvalId} open={shell.extra}>
+                <summary>{t("approval.showArguments")}</summary>
+                <pre className="cy-approval-code cy-mono">{v1Perm.argsText}</pre>
+              </details>
+              {shell.prefix && (
+                <label className="cy-approval-remember">
+                  <input type="checkbox" checked={remember} disabled={isDisabled}
+                    onChange={event => setRememberFor(event.target.checked ? prefixKey : "")} />
+                  <span>{t("approval.prefixGlobal")} <code className="cy-mono">{shell.prefix}</code>
+                    <small>{t("approval.prefixScope")}</small>
+                  </span>
+                </label>
+              )}
+            </div>
+          ) : v1Perm.command ? (
             <pre className="cy-approval-code cy-mono">{v1Perm.command}</pre>
           ) : v1Perm.argsText ? (
             <pre className="cy-approval-code cy-mono">{v1Perm.argsText}</pre>
@@ -325,7 +369,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               onClick={() => void handleV1Decision("approve")}
             >
               <IconCheck size={14} />
-              <span>{t("approval.accept")}</span>
+              <span>{t(remember ? "approval.acceptRemember" : "approval.accept")}</span>
             </button>
             <button
               type="button"
@@ -338,7 +382,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
             </button>
           </div>
         </div>
-      ) : isV1Question ? (
+      ) : isV1Question && !hasSeparateQuestions ? (
         <form
           className="cy-approval-body"
           onSubmit={(e) => {
@@ -423,7 +467,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
             </button>
           </div>
         </form>
-      ) : !isLegacyQuestionMode ? (
+      ) : !hasSeparateQuestions ? (
         <div className="cy-approval-body">
           {legacyDetail.reason ? (
             <p className="cy-approval-reason">{legacyDetail.reason}</p>
@@ -461,12 +505,12 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
         <form
           className="cy-approval-body"
           onSubmit={(e) => {
-            void handleLegacySubmitAnswers(e);
+            void handleSubmitAnswers(e);
           }}
         >
           <div className="cy-approval-questions">
-            {legacyQuestions.map((q) => {
-              const currentValue = answers[q.id] ?? "";
+            {questions.map((q) => {
+              const currentValue = typeof answers[q.id] === "string" ? answers[q.id] : "";
               const isSecret = Boolean(q.isSecret || q.is_secret);
               const isRevealed = Boolean(revealedSecrets[q.id]);
               return (
@@ -542,6 +586,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
                             type="button"
                             className={cn("cy-approval-chip", selected && "is-selected")}
                             disabled={isDisabled}
+                            aria-pressed={selected}
                             title={opt.description || opt.label}
                             onClick={() =>
                               setAnswers((prev) => ({
@@ -572,7 +617,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
             <button
               type="submit"
               className="cy-btn cy-btn-primary"
-              disabled={isDisabled || !allLegacyAnswered}
+              disabled={isDisabled || !allAnswered}
             >
               <IconCheck size={14} />
               <span>{t("approval.submitAnswers")}</span>

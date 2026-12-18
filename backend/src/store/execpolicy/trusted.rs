@@ -6,6 +6,8 @@ enum Program {
     File(PathBuf),
     #[cfg(windows)]
     Cmdlet(&'static str),
+    #[cfg(windows)]
+    BundledRipgrep,
 }
 
 fn system_executable(name: &str, roots: &[PathBuf], search: &[PathBuf]) -> Option<PathBuf> {
@@ -76,6 +78,9 @@ fn resolve(raw: &str) -> Option<Program> {
     let name = super::plain_program(raw)?;
     #[cfg(windows)]
     {
+        if name == "rg" && crate::process::ripgrep::bundled().is_some() {
+            return Some(Program::BundledRipgrep);
+        }
         if !raw.to_ascii_lowercase().ends_with(".exe") {
             let cmdlet = match name.as_str() {
                 "ls" | "dir" | "get-childitem" => {
@@ -134,6 +139,9 @@ pub(super) fn bind(tokens: &[String]) -> Option<String> {
         }
         #[cfg(windows)]
         Program::Cmdlet(name) => (*name).to_owned(),
+        // The restricted launcher sets this to a verified, read-only copy.
+        #[cfg(windows)]
+        Program::BundledRipgrep => "& $env:SUBWAKE_RG".to_owned(),
     };
     for arg in &tokens[1..] {
         script.push(' ');

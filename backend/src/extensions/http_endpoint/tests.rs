@@ -61,7 +61,7 @@ async fn credentialed_plaintext_is_rejected_at_registration_import_and_connect()
         json!({"mcpServers":{"fixture":{"url":url,"bearer_token_env_var":"MCP_TEST_KEY"}}})
             .to_string(),
     )?;
-    let (_, components) = mcp_config::inspect(&file, mcp_config::McpFormat::McpJson)?;
+    let (_, components, _) = mcp_config::inspect(&file, mcp_config::McpFormat::McpJson)?;
     assert!(components.servers.is_empty());
     assert!(serde_json::to_string(&components.report)?.contains("require HTTPS"));
 

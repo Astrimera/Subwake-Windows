@@ -1,10 +1,13 @@
-import React, { useCallback, useEffect, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { copyChatText } from "../lib/copyChatText";
 import DOMPurify from "dompurify";
 import { Marked, Renderer, type Tokens } from "marked";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 import { highlightCode } from "../lib/highlight";
 import { desktopBridge } from "../lib/ipc";
+import { markdownFilePath } from "../lib/chatFiles";
+import { IconX } from "./Icons";
 
 export interface MarkdownContentProps {
   content: string;
@@ -82,7 +85,7 @@ function isSafeExternalHref(href: string): boolean {
 
 function isAllowedHref(href: string): boolean {
   const trimmed = href.trim();
-  return /^(?:https?:\/\/|mailto:|#)/i.test(trimmed);
+  return /^(?:https?:\/\/|#)/i.test(trimmed);
 }
 
 function extractLocalFilePath(rawText: string): string | null {
@@ -253,6 +256,8 @@ const PURIFY_CONFIG = {
     "target",
     "rel",
     "title",
+    "tabindex",
+    "role",
     "colspan",
     "rowspan",
     "data-copy-code",
@@ -266,6 +271,7 @@ const PURIFY_CONFIG = {
     "disabled",
   ],
   ADD_URI_SAFE_ATTR: [
+    "tabindex",
     "target",
     "rel",
     "colspan",
@@ -286,6 +292,7 @@ const PURIFY_CONFIG = {
 };
 
 interface MarkdownRenderLabels {
+  workspacePath?: string;
   copyLabel: string;
   expandLabel: string;
   openLocalPathHint: string;
@@ -361,8 +368,12 @@ function renderMarkdownToSafeHtml(
 
       codespan({ text }: Tokens.Codespan): string {
         const rawPath = extractLocalFilePath(text);
-        if (rawPath) {
-          return `<code class="cy-local-path-code" data-local-path="${escapeAttr(rawPath)}" title="${safeOpenHint}">${escapeAttr(text)}</code>`;
+        const explicit = /[\\/]/.test(text) && !/^[a-zA-Z]+:\/\//.test(text)
+          ? markdownFilePath(text, labels.workspacePath) : null;
+        const path = explicit || (rawPath && (labels.workspacePath || /^(?:[a-z]:[\\/]|\/)/i.test(rawPath))
+          ? resolveLocalPath(rawPath, labels.workspacePath) : null);
+        if (path) {
+          return `<code class="cy-local-path-code" role="button" tabindex="0" data-local-path="${escapeAttr(path)}" title="${safeOpenHint}">${escapeAttr(text)}</code>`;
         }
         return `<code>${escapeAttr(text)}</code>`;
       },
@@ -370,6 +381,11 @@ function renderMarkdownToSafeHtml(
       link(this: Renderer, token: Tokens.Link): string {
         const label = this.parser.parseInline(token.tokens);
         const href = (token.href || "").trim();
+        const local = markdownFilePath(href, labels.workspacePath);
+        if (local) {
+          const path = escapeAttr(local);
+          return `<button type="button" class="cy-md-file-link" data-local-path="${path}" title="${path} · ${safeOpenHint}">${label}</button>`;
+        }
         if (!isAllowedHref(href)) {
           return label;
         }
@@ -396,31 +412,6 @@ function renderMarkdownToSafeHtml(
   return DOMPurify.sanitize(rawHtml, PURIFY_CONFIG);
 }
 
-async function copyTextToClipboard(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to execCommand fallback
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "true");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    area.style.pointerEvents = "none";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 export const MarkdownContent = React.memo(function MarkdownContent({
   content,
@@ -433,6 +424,7 @@ export const MarkdownContent = React.memo(function MarkdownContent({
   const expandLabel = t("chat.codeExpand");
   const collapseLabel = t("chat.codeCollapse");
   const openLocalPathHint = t("chat.openLocalPathHint");
+  const [issue, setIssue] = useState("");
   const timersRef = useRef<Map<HTMLElement, number>>(new Map());
 
   const safeHtml = useMemo(
@@ -441,9 +433,10 @@ export const MarkdownContent = React.memo(function MarkdownContent({
         copyLabel,
         expandLabel,
         openLocalPathHint,
+        workspacePath,
         formatLineCount: (count) => t("chat.codeLines", { count }),
       }),
-    [content, copyLabel, expandLabel, openLocalPathHint, t]
+    [content, copyLabel, expandLabel, openLocalPathHint, workspacePath, t]
   );
 
   useEffect(() => {
@@ -455,6 +448,27 @@ export const MarkdownContent = React.memo(function MarkdownContent({
       timers.clear();
     };
   }, []);
+
+  const handleLocalFile = useCallback(async (element: HTMLElement, reveal: boolean) => {
+    const path = resolveLocalPath(element.dataset.localPath ?? "", workspacePath);
+    if (!path) return;
+    setIssue("");
+    try {
+      await desktopBridge.openPathSafe(path, reveal);
+    } catch (error) {
+      const missing = /does not exist|not found|ENOENT/i.test(String(error));
+      setIssue(t(missing ? "chat.pathNotFound" : "chat.pathOpenFailed", { path }));
+    }
+  }, [t, workspacePath]);
+
+  const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || (event.key !== "Enter" && event.key !== " ")) return;
+    const element = event.target as HTMLElement;
+    if (!element.matches("code[data-local-path]") || element.closest("a,button")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) void handleLocalFile(element, event.shiftKey);
+  }, [handleLocalFile]);
 
   const handleClick = useCallback(
     (event: React.MouseEvent<HTMLDivElement>) => {
@@ -494,7 +508,8 @@ export const MarkdownContent = React.memo(function MarkdownContent({
         const codeEl = block?.querySelector("pre > code");
         const codeText = codeEl?.textContent ?? "";
 
-        void copyTextToClipboard(codeText).then((copied) => {
+        void copyChatText(codeText).then((copied) => {
+          setIssue(copied ? "" : t("chat.attachmentCopyFailed"));
           if (!copied) return;
           const prevTimer = timersRef.current.get(copyBtn);
           if (prevTimer !== undefined) {
@@ -521,39 +536,50 @@ export const MarkdownContent = React.memo(function MarkdownContent({
         return;
       }
 
-      const localPathEl = target.closest("code[data-local-path]") as HTMLElement | null;
-      if (localPathEl) {
-        const selected = window.getSelection?.()?.toString();
-        if (selected && selected.length > 0) return;
-        const rawPath = (localPathEl.getAttribute("data-local-path") || "").trim();
-        if (rawPath) {
-          event.preventDefault();
-          event.stopPropagation();
-          const resolved = resolveLocalPath(rawPath, workspacePath);
-          if (resolved) {
-            void desktopBridge.openPathSafe(resolved, event.shiftKey).catch(() => {});
-          }
+      const link = target.closest<HTMLAnchorElement>("a[href]");
+      if (link) {
+        const href = (link.getAttribute("href") || "").trim();
+        event.preventDefault();
+        event.stopPropagation();
+        setIssue("");
+        if (isSafeExternalHref(href)) {
+          void desktopBridge.openExternal(href).catch(() => setIssue(t("chat.externalOpenFailed")));
+        } else if (href.startsWith("#")) {
+          const slug = (value: string) => value.trim().toLowerCase().replace(/\s+/g, "-");
+          let hash = href.slice(1);
+          try { hash = decodeURIComponent(hash); } catch { /* use literal fragment */ }
+          const headers = event.currentTarget.querySelectorAll("h1,h2,h3,h4,h5,h6");
+          const section = Array.from(headers).find(h => slug(h.textContent || "") === slug(hash));
+          if (section) section.scrollIntoView({ block: "center" });
+          else setIssue(t("chat.headingNotFound"));
         }
         return;
       }
 
-      const link = target.closest("a[href]") as HTMLAnchorElement | null;
-      if (link) {
-        const href = (link.getAttribute("href") || "").trim();
+      const local = target.closest<HTMLElement>("button[data-local-path], code[data-local-path]");
+      if (local) {
+        if (window.getSelection()?.toString()) return;
         event.preventDefault();
-        if (isSafeExternalHref(href)) {
-          void desktopBridge.openExternal(href).catch(() => {});
-        }
+        event.stopPropagation();
+        void handleLocalFile(local, event.shiftKey);
       }
     },
-    [collapseLabel, copiedLabel, copyLabel, expandLabel, workspacePath]
+    [collapseLabel, copiedLabel, copyLabel, expandLabel, handleLocalFile, t]
   );
 
   return (
-    <div
-      className={cn("cy-md", className)}
-      onClick={handleClick}
-      dangerouslySetInnerHTML={{ __html: safeHtml }}
-    />
+    <>
+      <div
+        className={cn("cy-md", className)}
+        onClick={handleClick}
+        onKeyDown={handleKeyDown}
+        dangerouslySetInnerHTML={{ __html: safeHtml }}
+      />
+      {issue && <div role="alert" className="cy-md-link-error">
+        <span>{issue}</span>
+        <button type="button" className="cy-icon-btn" onClick={() => setIssue("")}
+          aria-label={t("app.close")}><IconX size={12}/></button>
+      </div>}
+    </>
   );
 });

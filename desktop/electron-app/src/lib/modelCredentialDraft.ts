@@ -4,6 +4,17 @@ export interface ModelCredentialDraft {
   clear_secret: boolean;
 }
 
+// Match the origin check in provider/registry.rs. Editing a route on the
+// same service does not rebind the stored key to a different provider.
+export function modelOriginChanged(original: string, draft: string): boolean {
+  try {
+    return new URL(original).origin !== new URL(draft).origin;
+  } catch {
+    // Let URL validation handle incomplete input while the user is typing.
+    return false;
+  }
+}
+
 export function editModelCredential(
   current: ModelCredentialDraft,
   field: "api_key" | "api_key_env",

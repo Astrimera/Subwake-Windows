@@ -38,11 +38,12 @@ export interface HarnessImportModalProps {
   onClose: () => void;
   onImportedChats?: (chatIds: string[]) => void;
   onOpenImportedChat?: (chatId: string) => void;
-  onExtensionsImported?: () => void;
+  onExtensionsImported?: (skillId?: string) => void;
   onOpenMcpPage?: () => void;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
+const TRANSCRIPTS_PER_BATCH = 16;
 const DEFAULT_CHAT_FORMATS: V1ChatImportFormat[] = [
   "codex_jsonl",
   "claude_jsonl",
@@ -62,6 +63,12 @@ function errMsg(err: unknown): string {
   return err instanceof Error ? err.message : String(err || "");
 }
 
+function importCounts(entries: { status?: string }[]) {
+  const added = entries.filter(e => e.status === "imported").length;
+  const existing = entries.filter(e => e.status === "already_imported").length;
+  return { added, existing, skipped: entries.length - added - existing };
+}
+
 function importStatusTone(status: string | undefined): StatusTone {
   switch (status) {
     case "imported":
@@ -71,6 +78,7 @@ function importStatusTone(status: string | undefined): StatusTone {
     case "already_imported":
       return "active";
     case "authorization_required":
+    case "changed":
       return "warn";
     case "requires_configuration":
     case "requires_adapter":
@@ -95,6 +103,7 @@ export function HarnessImportModal({
   const [tab, setTab] = useState<HarnessImportTab>(initialTab);
 
   // Chat import state
+  const [pendingFiles, setPendingFiles] = useState<string[]>([]);
   const [chatFiles, setChatFiles] = useState<string[]>([]);
   const [chatFormat, setChatFormat] = useState<V1ChatImportFormat | "">("");
   const [chatProjectId, setChatProjectId] = useState<string>("");
@@ -167,6 +176,8 @@ export function HarnessImportModal({
           return t("v1.harnessStatusAlreadyImported");
         case "available":
           return t("v1.harnessStatusAvailable");
+        case "changed":
+          return t("v1.harnessChanged");
         case "authorization_required":
           return t("v1.harnessStatusAuthRequired");
         case "requires_configuration":
@@ -216,7 +227,51 @@ export function HarnessImportModal({
   );
 
   /* ---- Chat Import Actions ---- */
-  const handlePickChatFiles = useCallback(async (append: boolean) => {
+  const handleRunChatImport = useCallback(
+    async (preview: boolean, files = chatFiles) => {
+      if (!files.length || !supportsChatImport) return;
+      setChatError("");
+      setChatBusy(preview ? "preview" : "commit");
+      try {
+        const reviewed = chatResult?.entries.flatMap(entry => entry.source_digest ? [entry.source_digest] : []);
+        const res = await v1Api.importChats({
+          files,
+          expected_digests: !preview && reviewed?.length ? reviewed : undefined,
+          format: chatFormat || undefined,
+          project_id: chatProjectId || undefined,
+          preview,
+        });
+        setChatResult(res);
+        if (!preview) {
+          const entries = res.entries || [];
+          const ids = entries.filter(e => e.status === "imported")
+            .map(e => e.chat_id).filter((id): id is string => !!id);
+          const counts = importCounts(entries);
+          if (ids.length) onImportedChats?.(ids);
+          onNotify?.(t("v1.importChatCounts", counts), counts.skipped ? "info" : "success");
+        }
+      } catch (err) {
+        const msg = errMsg(err);
+        setChatError(msg);
+        onNotify?.(msg, "error");
+      } finally {
+        setChatBusy(null);
+      }
+    },
+    [chatFiles, chatFormat, chatProjectId, chatResult, onImportedChats, onNotify, supportsChatImport, t]
+  );
+
+  // Keep the remaining selections in memory. Every batch needs a fresh
+  // preview before its digests may be submitted to the backend.
+  const previewBatch = async (paths: string[]) => {
+    const batch = paths.slice(0, TRANSCRIPTS_PER_BATCH);
+    setChatFiles(batch);
+    setPendingFiles(paths.slice(TRANSCRIPTS_PER_BATCH));
+    setChatResult(null);
+    await handleRunChatImport(true, batch);
+  };
+
+  const handlePickChatFiles = async (append: boolean) => {
     if (!hasDesktopBridge()) return;
     setChatError("");
     try {
@@ -229,67 +284,11 @@ export function HarnessImportModal({
       });
       if (picked.canceled || !picked.files || picked.files.length === 0) return;
       const incoming = picked.files.map((f) => f.path).filter(Boolean);
-      const next = append
-        ? Array.from(new Set([...chatFiles, ...incoming])).slice(0, 16)
-        : Array.from(new Set(incoming)).slice(0, 16);
-      setChatFiles(next);
-      setChatResult(null);
-      if (next.length > 0 && supportsChatImport) {
-        setChatBusy("preview");
-        try {
-          const previewRes = await v1Api.importChats({
-            files: next,
-            format: chatFormat || undefined,
-            project_id: chatProjectId || undefined,
-            preview: true,
-          });
-          setChatResult(previewRes);
-        } catch (err) {
-          setChatError(errMsg(err));
-        } finally {
-          setChatBusy(null);
-        }
-      }
+      await previewBatch([...new Set(append ? [...chatFiles, ...pendingFiles, ...incoming] : incoming)]);
     } catch (err) {
       setChatError(errMsg(err));
     }
-  }, [chatFiles, chatFormat, chatProjectId, supportsChatImport, t]);
-
-  const handleRunChatImport = useCallback(
-    async (preview: boolean) => {
-      if (chatFiles.length === 0) return;
-      setChatError("");
-      setChatBusy(preview ? "preview" : "commit");
-      try {
-        const res = await v1Api.importChats({
-          files: chatFiles.slice(0, 16),
-          format: chatFormat || undefined,
-          project_id: chatProjectId || undefined,
-          preview,
-        });
-        setChatResult(res);
-        if (!preview) {
-          const ids = (res.entries || [])
-            .map((e) => e.chat_id)
-            .filter((id): id is string => typeof id === "string" && id.length > 0);
-          if (ids.length > 0) {
-            onImportedChats?.(ids);
-            onNotify?.(
-              `${t("v1.harnessStatusImported")}: ${ids.length}`,
-              "success"
-            );
-          }
-        }
-      } catch (err) {
-        const msg = errMsg(err);
-        setChatError(msg);
-        onNotify?.(msg, "error");
-      } finally {
-        setChatBusy(null);
-      }
-    },
-    [chatFiles, chatFormat, chatProjectId, onImportedChats, onNotify, t]
-  );
+  };
 
   /* ---- Skill Import Actions ---- */
   const runSkillImport = useCallback(
@@ -298,17 +297,17 @@ export function HarnessImportModal({
       setSkillError("");
       setSkillBusy(preview ? "preview" : "commit");
       try {
-        const res = await v1Api.importSkills(targetPath, preview);
+        const reviewed = !preview && skillResult?.checks_ids
+          ? skillResult.entries.flatMap(entry => entry.id ? [entry.id] : []) : undefined;
+        const res = await v1Api.importSkills(targetPath, preview, reviewed);
         setSkillResult(res);
         if (!preview) {
-          onExtensionsImported?.();
-          const importedCount = (res.entries || []).filter(
-            (e) => e.status === "imported" || e.status === "already_imported"
-          ).length;
-          onNotify?.(
-            `${t("v1.harnessStatusImported")}: ${importedCount}`,
-            "success"
-          );
+          const entries = res.entries || [];
+          const target = entries.find((entry) => entry.status === "imported" && entry.id)
+            ?? entries.find((entry) => entry.status === "already_imported" && entry.id);
+          onExtensionsImported?.(target?.id ?? undefined);
+          const counts = importCounts(entries);
+          onNotify?.(t("v1.importSkillCounts", counts), counts.skipped ? "info" : "success");
         }
       } catch (err) {
         const msg = errMsg(err);
@@ -318,7 +317,7 @@ export function HarnessImportModal({
         setSkillBusy(null);
       }
     },
-    [onExtensionsImported, onNotify, t]
+    [skillResult, onExtensionsImported, onNotify, t]
   );
 
   const handlePickSkillFolder = useCallback(async () => {
@@ -366,9 +365,11 @@ export function HarnessImportModal({
       setMcpError("");
       setMcpBusy(preview ? "preview" : "commit");
       try {
-        const res = await v1Api.importMcpServers(filePath, preview, format || undefined);
+        const res = await v1Api.importMcpServers(filePath, preview, format || undefined, mcpResult?.preview_digest);
         setMcpResult(res);
-        if (!preview) {
+        if (!preview && res.preview) {
+          setMcpError(t("v1.configImportChanged"));
+        } else if (!preview) {
           onExtensionsImported?.();
           onNotify?.(
             `${t("v1.harnessStatusImported")}: ${res.mcp_servers?.length ?? 0}`,
@@ -383,7 +384,7 @@ export function HarnessImportModal({
         setMcpBusy(null);
       }
     },
-    [onExtensionsImported, onNotify, t]
+    [mcpResult?.preview_digest, onExtensionsImported, onNotify, t]
   );
 
   const handlePickMcpFile = useCallback(async () => {
@@ -414,9 +415,14 @@ export function HarnessImportModal({
     supportsChatImport &&
     chatFiles.length > 0 &&
     chatResult?.preview === true &&
-    (chatResult.entries || []).some(
-      (e) => e.status === "ready" || e.status === "already_imported"
-    );
+    (chatResult.entries || []).some(e => e.status === "ready");
+  const existingChats = chatResult?.preview && !canCommitChats
+    ? new Set(chatResult.entries.flatMap(e => e.status === "already_imported" && e.chat_id ? [e.chat_id] : []))
+    : null;
+  const existingChat = existingChats?.size === 1 ? [...existingChats][0] : undefined;
+  const countsLabel = chatResult && (!chatResult.preview || !canCommitChats)
+    ? t("v1.importChatCounts", importCounts(chatResult.entries || []))
+    : null;
 
   const canCommitSkills =
     supportsSkillImport &&
@@ -509,6 +515,7 @@ export function HarnessImportModal({
                     className="cy-hi-select"
                     ariaLabel={t("v1.harnessFormatLabel")}
                     value={chatFormat}
+                    disabled={chatBusy !== null}
                     options={[
                       { value: "", label: t("v1.harnessFormatAuto") },
                       ...supportedChatFormats.map((fmt) => ({
@@ -529,6 +536,7 @@ export function HarnessImportModal({
                     className="cy-hi-select"
                     ariaLabel={t("v1.harnessTargetProject")}
                     value={chatProjectId}
+                    disabled={chatBusy !== null}
                     options={[
                       { value: "", label: t("v1.harnessTargetStandalone") },
                       ...projects.map((p) => ({
@@ -554,7 +562,7 @@ export function HarnessImportModal({
                   <IconFile size={13} />
                   <span>{t("v1.harnessPickChatFiles")}</span>
                 </button>
-                {chatFiles.length > 0 && chatFiles.length < 16 ? (
+                {chatFiles.length > 0 && chatFiles.length < TRANSCRIPTS_PER_BATCH ? (
                   <button
                     type="button"
                     className="cy-btn cy-btn-sm"
@@ -564,13 +572,14 @@ export function HarnessImportModal({
                     <span>{t("v1.harnessAddMoreFiles")}</span>
                   </button>
                 ) : null}
-                {chatFiles.length > 0 ? (
+                {chatFiles.length > 0 || pendingFiles.length > 0 ? (
                   <button
                     type="button"
                     className="cy-btn cy-btn-sm"
                     disabled={chatBusy !== null}
                     onClick={() => {
                       setChatFiles([]);
+                      setPendingFiles([]);
                       setChatResult(null);
                       setChatError("");
                     }}
@@ -580,11 +589,18 @@ export function HarnessImportModal({
                   </button>
                 ) : null}
                 <span className="cy-pill cy-tabular" data-tone="idle">
-                  {chatFiles.length} / 16
+                  {chatFiles.length} / {TRANSCRIPTS_PER_BATCH}
                 </span>
               </div>
 
-              <p className="cy-hi-hint">{t("v1.harnessFileLimitHint")}</p>
+              {pendingFiles.length ? (
+                <div className="cy-hi-picker-row">
+                  <span className="cy-hi-hint" role="status">{t("v1.harnessPendingFiles", { count: pendingFiles.length })}</span>
+                  {(!chatFiles.length || (chatResult && !canCommitChats)) && (
+                    <NextBatchButton disabled={chatBusy !== null} onNext={() => void previewBatch(pendingFiles)} />
+                  )}
+                </div>
+              ) : <p className="cy-hi-hint">{t("v1.harnessFileLimitHint")}</p>}
 
               {chatFiles.length > 0 ? (
                 <div className="cy-hi-selected-box">
@@ -600,6 +616,7 @@ export function HarnessImportModal({
                         aria-label={t("common.delete")}
                         onClick={() => {
                           setChatFiles((prev) => prev.filter((p) => p !== filePath));
+                          setChatError("");
                           setChatResult(null);
                         }}
                       >
@@ -617,6 +634,7 @@ export function HarnessImportModal({
                 </div>
               ) : null}
 
+              {countsLabel && <p className="cy-hi-hint" role="status">{countsLabel}</p>}
               {chatResult?.entries?.length ? (
                 <div className="cy-hi-results">
                   {chatResult.entries.map((entry, idx) => {
@@ -801,6 +819,7 @@ export function HarnessImportModal({
                     className="cy-hi-select"
                     ariaLabel={t("v1.harnessFormatLabel")}
                     value={mcpFormat}
+                    disabled={mcpBusy !== null}
                     options={[
                       { value: "", label: t("v1.harnessMcpFormatAuto") },
                       ...supportedMcpFormats.map((fmt) => ({
@@ -956,19 +975,25 @@ export function HarnessImportModal({
                     ? t("v1.harnessPreviewing")
                     : t("v1.harnessPreviewBtn")}
                 </button>
-                <button
-                  type="button"
-                  className="cy-btn cy-btn-primary cy-btn-sm"
-                  disabled={!canCommitChats || chatBusy !== null}
-                  onClick={() => void handleRunChatImport(false)}
-                >
-                  <IconDownload size={13} />
-                  <span>
-                    {chatBusy === "commit"
-                      ? t("v1.harnessCommitting")
-                      : t("v1.harnessCommitBtn")}
-                  </span>
-                </button>
+                {existingChat && onOpenImportedChat ? (
+                  <button type="button" className="cy-btn cy-btn-primary cy-btn-sm"
+                    disabled={chatBusy !== null}
+                    onClick={() => {
+                      onOpenImportedChat(existingChat);
+                      onClose();
+                      if (countsLabel) onNotify?.(countsLabel, "info");
+                    }}>
+                    <IconCheck size={13} />
+                    {t("v1.harnessOpenExisting")}
+                  </button>
+                ) : (
+                  <button type="button" className="cy-btn cy-btn-primary cy-btn-sm"
+                    disabled={!canCommitChats || chatBusy !== null}
+                    onClick={() => void handleRunChatImport(false)}>
+                    <IconDownload size={13} />
+                    {chatBusy === "commit" ? t("v1.harnessCommitting") : t("v1.harnessCommitBtn")}
+                  </button>
+                )}
               </>
             ) : null}
 
@@ -1031,5 +1056,14 @@ export function HarnessImportModal({
         </div>
       </div>
     </div>
+  );
+}
+
+function NextBatchButton({ disabled, onNext }: { disabled: boolean; onNext: () => void }) {
+  const { t } = useI18n();
+  return (
+    <button type="button" className="cy-btn cy-btn-sm" onClick={onNext} disabled={disabled}>
+      {t("v1.harnessPreviewNext")}
+    </button>
   );
 }

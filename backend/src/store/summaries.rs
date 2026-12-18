@@ -108,7 +108,7 @@ impl Store {
              )
              ON CONFLICT(chat_id,kind) DO UPDATE SET
                through_seq=excluded.through_seq,attempted_seq=excluded.attempted_seq,
-               text=excluded.text,model_id=excluded.model_id,updated_at=excluded.updated_at",
+               text=excluded.text,model_id=excluded.model_id,error=NULL,updated_at=excluded.updated_at",
         )
         .bind(&run.chat_id).bind(key).bind(through).bind(through).bind(encoded)
         .bind(&run.model_id).bind(now()).bind(&run.id).bind(&run.chat_id).bind(&run.model_id)
@@ -118,13 +118,32 @@ impl Store {
                 "run changed during compaction",
             ));
         }
+        // A temporary recovery note never displaces a successful provider
+        // checkpoint. Retire that note only after catching up to its cursor.
+        if !key.ends_with(":recovery") {
+            sqlx::query("DELETE FROM summaries WHERE chat_id=? AND kind=? AND through_seq<=?")
+                .bind(&run.chat_id)
+                .bind(format!("{key}:recovery"))
+                .bind(through)
+                .execute(&mut *tx)
+                .await?;
+        }
         super::events::run_event(&mut tx, run, "context.compacted", data).await?;
         self.commit(tx).await
     }
 
-    pub async fn prompt_watermark(&self, chat: &str) -> Result<i64> {
-        Ok(sqlx::query_scalar("SELECT COALESCE(MAX(i.seq),0) FROM inputs i JOIN runs r ON r.id=i.run_id WHERE r.chat_id=? AND i.user_authored=1")
-            .bind(chat).fetch_one(&self.pool).await?)
+    // Input sequence numbers are shared across chats and can have gaps after
+    // history edits. Count only eligible prompts from this conversation.
+    pub(crate) async fn prompt_progress(&self, chat: &str, through: i64) -> Result<(i64, i64, i64)> {
+        Ok(sqlx::query_as(
+            "SELECT COALESCE(MAX(i.seq),0), COUNT(*), COUNT(CASE WHEN i.seq<=? THEN 1 END)
+             FROM inputs i JOIN runs r ON r.id=i.run_id
+             WHERE r.chat_id=? AND i.rewound=0 AND i.user_authored=1",
+        )
+        .bind(through)
+        .bind(chat)
+        .fetch_one(&self.pool)
+        .await?)
     }
 
     pub(crate) async fn summary_due(&self) -> Result<Vec<String>> {
@@ -132,7 +151,7 @@ impl Store {
             "SELECT c.id FROM chats c
             LEFT JOIN summaries s ON s.chat_id=c.id AND s.kind='prompt'
             WHERE EXISTS(SELECT 1 FROM models) AND EXISTS(SELECT 1 FROM inputs i JOIN runs r ON r.id=i.run_id
-            WHERE r.chat_id=c.id AND i.user_authored=1
+            WHERE r.chat_id=c.id AND i.rewound=0 AND i.user_authored=1
             AND i.seq>COALESCE(s.through_seq,0)
             AND (s.error IS NULL OR s.updated_at < ?))
             ORDER BY COALESCE(s.updated_at,0), c.updated_at, c.id LIMIT 8",
@@ -147,9 +166,10 @@ impl Store {
         &self,
         summary: Summary,
         previous_version: Option<i64>,
+        history_revision: i64,
     ) -> Result<Option<Summary>> {
         let data = json!({"chat_id":summary.chat_id,"kind":summary.kind});
-        self.persist_summary(summary, previous_version, ("summary.updated", data), None)
+        self.persist_summary(summary, previous_version, history_revision, ("summary.updated", data), None)
             .await
     }
 
@@ -157,6 +177,7 @@ impl Store {
         &self,
         summary: Summary,
         previous_version: Option<i64>,
+        history_revision: i64,
         settings: AgentArchitectureSettings,
         usage: Value,
     ) -> Result<Option<Summary>> {
@@ -167,6 +188,7 @@ impl Store {
         self.persist_summary(
             summary,
             previous_version,
+            history_revision,
             ("context.checkpoint_updated", data),
             Some(settings),
         )
@@ -177,6 +199,7 @@ impl Store {
         &self,
         summary: Summary,
         previous_version: Option<i64>,
+        history_revision: i64,
         event: (&str, Value),
         settings: Option<AgentArchitectureSettings>,
     ) -> Result<Option<Summary>> {
@@ -184,6 +207,15 @@ impl Store {
         if let Some(expected) = settings
             && read_settings(&mut *tx).await? != expected
         {
+            return Ok(None);
+        }
+        // A summary may have started before the first summary row existed.
+        // Comparing only its timestamp cannot detect deletion in that case.
+        let current_revision: i64 = sqlx::query_scalar("SELECT history_revision FROM chats WHERE id=?")
+            .bind(&summary.chat_id)
+            .fetch_one(&mut *tx)
+            .await?;
+        if current_revision != history_revision {
             return Ok(None);
         }
         let current: Option<Summary> =

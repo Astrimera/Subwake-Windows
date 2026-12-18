@@ -110,6 +110,11 @@ pub(super) async fn report(
             "child_message_seq":update.message_seq,"approval_id":update.approval_id}),
     )
     .await?;
+    // The local work ledger owns delivery for tracked child runs. Never
+    // enqueue the same report into the ordinary supervisor conversation.
+    if super::commitments::dispatch::route_report(db, seq).await? {
+        return Ok(Some(seq));
+    }
     let source = super::require_chat(db, &task.source_chat_id).await?;
     let can_receive = Tier::of(&source).supervises() || source.kind == "project";
     if !can_receive && task.supervisor_run_id.is_none() {
@@ -293,10 +298,12 @@ pub(super) async fn maybe_report_midrun_progress_with_thresholds(
         .fetch_one(&mut *db)
         .await?
     };
+    // Apply the minimum length before pagination. Otherwise a single page of
+    // short updates can hide every future milestone behind an unchanged cursor.
     let rows: Vec<(i64, String)> = sqlx::query_as(
         "SELECT seq, substr(json_extract(item,'$.text'),1,2000) FROM messages
          WHERE run_id=? AND seq>? AND json_extract(item,'$.type')='assistant'
-           AND trim(COALESCE(json_extract(item,'$.text'),''))!=''
+           AND length(trim(substr(json_extract(item,'$.text'),1,2000),char(9,10,11,12,13,32,160,12288)))>=12
          ORDER BY seq ASC LIMIT 16",
     )
     .bind(&run.id)
@@ -383,7 +390,59 @@ pub(super) async fn suspend_if_pending(
     Ok(SuspendDecision::Suspended)
 }
 
+#[derive(serde::Serialize, sqlx::FromRow)]
+pub(crate) struct TaskReport {
+    pub seq: i64,
+    pub detail: String,
+    pub created_at: i64,
+    pub pending: bool,
+}
+
 impl Store {
+    /// Page the notices visible to the supervisor, independently of the size
+    /// of its transcript. The ledger also keeps private work-card reports and
+    /// deleted notices, so a ledger row alone is never permission to show it.
+    pub(crate) async fn task_reports(
+        &self,
+        task: &str,
+        before: Option<i64>,
+        limit: i64,
+    ) -> Result<(Vec<TaskReport>, Option<i64>)> {
+        let task = self.task(task).await?;
+        let limit = limit.clamp(1, 100);
+        let mut rows: Vec<TaskReport> = sqlx::query_as(
+            "SELECT d.seq,d.detail,d.created_at,
+                    (i.seq IS NOT NULL AND i.message_seq IS NULL
+                     AND r.state NOT IN ('succeeded','failed','cancelled')) AS pending
+             FROM delegation_reports d
+             LEFT JOIN runs r ON r.id=d.wake_run_id AND r.chat_id=?1
+             LEFT JOIN inputs i ON i.run_id=r.id AND i.rewound=0 AND i.user_authored=0
+                 AND i.request_key GLOB 'delegation-report:'||d.seq||':*'
+             WHERE d.task_id=?2 AND d.seq<?3 AND d.delivered_at IS NOT NULL AND (
+                 (i.seq IS NOT NULL AND json_extract(i.item,'$.type')='notice'
+                     AND json_extract(i.item,'$.text')=d.detail)
+                 OR (d.wake_run_id IS NULL AND EXISTS (
+                     SELECT 1 FROM messages m WHERE m.chat_id=?1 AND m.run_id IS NULL
+                         AND m.created_at>=d.created_at AND json_extract(m.item,'$.type')='notice'
+                         AND json_extract(m.item,'$.text')=d.detail
+                 ))
+             ) ORDER BY d.seq DESC LIMIT ?4",
+        )
+        .bind(&task.source_chat_id)
+        .bind(&task.id)
+        .bind(before.unwrap_or(i64::MAX))
+        .bind(limit + 1)
+        .fetch_all(&self.pool)
+        .await?;
+        let next = if rows.len() > limit as usize {
+            rows.pop();
+            rows.last().map(|row| row.seq)
+        } else {
+            None
+        };
+        Ok((rows, next))
+    }
+
     pub async fn report_to_parent(
         &self,
         run: &Run,
@@ -429,6 +488,9 @@ pub(super) async fn deliver_without_waking(db: &mut SqliteConnection) -> Result<
     .fetch_all(&mut *db)
     .await?;
     for (seq, chat, text) in reports {
+        if super::commitments::dispatch::route_report(db, seq).await? {
+            continue;
+        }
         delivery::show_only(db, &chat, seq, text).await?;
     }
     Ok(())

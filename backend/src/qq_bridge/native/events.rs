@@ -173,6 +173,7 @@ mod tests {
             config::ChatBindingUpsert {
                 qq_user: "3640403372".into(),
                 chat_id: pm_chat.id.clone(),
+                expected_chat_id: None,
                 label: Some("zxq".into()),
                 forward_approvals: None,
                 sync_all_replies: None,

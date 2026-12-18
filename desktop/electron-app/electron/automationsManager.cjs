@@ -688,13 +688,30 @@ class AutomationsManager {
     return cloneAutomation(nextItem);
   }
 
+  // Pausing an existing schedule must work even when its old workspace is gone.
+  // Never recreate an item from a stale renderer snapshot or replace an active run.
+  async setEnabled(id, enabled) {
+    await this._ensureLoaded();
+    const item = this._items.find((it) => it.id === id);
+    if (!item || typeof enabled !== "boolean") throw new Error("Invalid automation");
+    if (item.enabled === enabled) return cloneAutomation(item);
+    if (enabled && this._validateCwd) this._validateCwd(item.cwd);
+    const now = this._nowFn();
+    item.enabled = enabled;
+    item.nextRunAt = enabled ? computeNextRunAt(item.schedule, now) : null;
+    item.updatedAt = now;
+    await this._persist();
+    this._emitUpdate();
+    return cloneAutomation(item);
+  }
+
   async remove(id) {
     await this._ensureLoaded();
     if (typeof id !== "string" || id.trim().length === 0) {
       return { ok: false };
     }
     const idx = this._items.findIndex((it) => it.id === id);
-    if (idx === -1) {
+    if (idx === -1 || this._items[idx].lastStatus === "running") {
       return { ok: false };
     }
 

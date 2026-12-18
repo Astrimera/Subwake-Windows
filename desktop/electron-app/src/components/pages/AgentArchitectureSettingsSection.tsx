@@ -3,8 +3,9 @@ import { useI18n } from "../../i18n";
 import { v1Api } from "../../lib/v1Client";
 import type { V1AgentArchitectureSettings } from "../../types/protocol";
 import { CustomSelect } from "../CustomSelect";
+import { useSectionDraft, type DraftListener } from "./settingsDraft";
 
-export function AgentArchitectureSettingsSection() {
+export function AgentArchitectureSettingsSection({ onDraft }: { onDraft?: DraftListener }) {
   const { t } = useI18n();
   const [saved, setSaved] = useState<V1AgentArchitectureSettings | null>(null);
   const [draft, setDraft] = useState<V1AgentArchitectureSettings | null>(null);
@@ -52,6 +53,11 @@ export function AgentArchitectureSettingsSection() {
           ? "settings.architecture.checkpointHint"
           : "settings.architecture.rollingHint";
   const maxRetained = Math.floor((draft?.compact_after_tokens ?? 0) / 2);
+  const inRange = (value: number, min: number, max: number) =>
+    Number.isInteger(value) && value >= min && value <= max;
+  const invalidThreshold = usesThresholds && draft && !inRange(draft.compact_after_tokens, 4096, 160000);
+  const invalidTail = usesThresholds && draft && !invalidThreshold && !inRange(draft.retain_recent_tokens, 512, maxRetained);
+  useSectionDraft("architecture", dirty, onDraft);
 
   const edit = (patch: Partial<V1AgentArchitectureSettings>) => {
     setDraft((current) => current && { ...current, ...patch });
@@ -97,7 +103,7 @@ export function AgentArchitectureSettingsSection() {
       ) : (
         <form className="cy-page-card" onSubmit={(event) => {
           event.preventDefault();
-          if (!dirty || saving) return;
+          if (!dirty || saving || invalidThreshold || invalidTail) return;
           // A switch keeps the last saved threshold parameters available.
           const settings = usesThresholds || !saved ? draft : { ...saved, architecture: draft.architecture };
           void apply(settings);
@@ -129,11 +135,15 @@ export function AgentArchitectureSettingsSection() {
                 <label className="cy-setting-info" htmlFor="agent-compact-threshold">
                   <span className="cy-setting-label">{t("settings.architecture.trigger")}</span>
                   <span className="cy-setting-desc">{t("settings.architecture.triggerHint")}</span>
+                  {invalidThreshold && <span className="cy-settings-validation" role="alert">
+                    {t("settings.invalidRange", { min: 4096, max: 160000 })}
+                  </span>}
                 </label>
                 <div className="cy-setting-control">
                   <input
                     className="cy-input cy-tabular"
                     id="agent-compact-threshold"
+                    aria-invalid={Boolean(invalidThreshold)}
                     type="number"
                     required
                     min={4096}
@@ -148,11 +158,15 @@ export function AgentArchitectureSettingsSection() {
                 <label className="cy-setting-info" htmlFor="agent-compact-tail">
                   <span className="cy-setting-label">{t("settings.architecture.retain")}</span>
                   <span className="cy-setting-desc">{t("settings.architecture.retainHint")}</span>
+                  {invalidTail && <span className="cy-settings-validation" role="alert">
+                    {t("settings.invalidRange", { min: 512, max: maxRetained })}
+                  </span>}
                 </label>
                 <div className="cy-setting-control">
                   <input
                     className="cy-input cy-tabular"
                     id="agent-compact-tail"
+                    aria-invalid={Boolean(invalidTail)}
                     type="number"
                     required
                     min={512}
@@ -167,7 +181,14 @@ export function AgentArchitectureSettingsSection() {
           )}
           <div className="cy-models-card-footer">
             {applied && <span className="cy-pill" data-tone="done" role="status">{t("settings.architecture.saved")}</span>}
-            <button type="submit" className="cy-btn cy-btn-primary cy-btn-sm" disabled={!dirty || saving}>
+            {dirty && saved && (
+              <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm"
+                disabled={saving} onClick={() => edit(saved)}>
+                {t("settings.resetEdits")}
+              </button>
+            )}
+            <button type="submit" className="cy-btn cy-btn-primary cy-btn-sm"
+              disabled={!dirty || saving || Boolean(invalidThreshold || invalidTail)}>
               {t("settings.architecture.save")}
             </button>
           </div>

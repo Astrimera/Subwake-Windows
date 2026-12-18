@@ -1,1 +1,6 @@
 /target/
+
+# This Rust module shares a name with the repository's private-files folder.
+!/src/engine/context/personal/
+/src/engine/context/personal/*
+!/src/engine/context/personal/*.rs

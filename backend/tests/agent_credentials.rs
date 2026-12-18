@@ -6,6 +6,57 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use support::{Answer, Backend, Server, array, call, chat_sse, id, last_chat_tool};
 
+#[tokio::test]
+async fn credential_forms_do_not_replace_duplicates_or_stale_records() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let back = Backend::start(&tmp.path().join("data"), &tmp.path().join("unused")).await?;
+    let first = back
+        .post(
+            "/credentials",
+            json!({"key": "Demo", "label": "original", "create_only": true}),
+        )
+        .await?;
+    let url = format!("/credentials/{}", first["id"].as_str().unwrap());
+    let ts = first["updated_at"].as_i64().unwrap();
+    let duplicate = back
+        .post(
+            "/credentials",
+            json!({"key": " demo ", "label": "replacement", "create_only": true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(duplicate.to_string().contains("already uses that key"));
+    assert_eq!(back.get("/credentials").await?["items"][0], first);
+
+    let current = back
+        .put(&url, json!({"label": "new", "expected_updated_at": ts}))
+        .await?;
+    assert!(current["updated_at"].as_i64().unwrap() > ts);
+    let stale = back
+        .put(&url, json!({"label": "old", "expected_updated_at": ts}))
+        .await
+        .unwrap_err();
+    assert!(stale.to_string().contains("credential changed"));
+    assert!(
+        back.delete(&format!("{url}?expected_updated_at={ts}"))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("credential changed")
+    );
+    assert_eq!(back.get("/credentials").await?["items"][0], current);
+    let latest = back
+        .post("/credentials", json!({"key":"demo","label":"legacy"}))
+        .await?;
+    assert_eq!(latest["id"], first["id"]);
+    assert!(latest["updated_at"].as_i64().unwrap() > current["updated_at"].as_i64().unwrap());
+    back.delete(&format!("{url}?expected_updated_at={}", latest["updated_at"]))
+        .await?;
+    assert_eq!(back.get("/credentials").await?["items"], json!([]));
+    back.stop().await?;
+    Ok(())
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn agent_credentials_encrypts_at_rest_binds_responsibilities_and_redacts_history()

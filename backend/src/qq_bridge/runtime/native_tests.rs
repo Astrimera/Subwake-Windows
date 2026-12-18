@@ -1,6 +1,215 @@
 use super::*;
 
 #[tokio::test]
+async fn auto_port_survives_settings_updates_and_recovers_when_taken() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(directory.path().to_owned()).await?;
+    let service = Arc::new(Service::new(
+        store.clone(), 1, CancellationToken::new(), "http://127.0.0.1:0",
+    )?);
+    let bridge = &service.qq_bridge;
+    bridge.inner.client.native.use_legacy().await;
+    apply_patch(&store, QqBridgeConfigPatch {
+        enabled: Some(true),
+        listen_port: Some(0),
+        allowed_users: Some(vec!["100000011".to_string()]),
+        ..Default::default()
+    }).await?;
+    bridge.start_listener(service.clone()).await?;
+    let port = bridge.inner.state.lock().await.bound_port.unwrap();
+    let mut resolved = load_config(&store).await?;
+    bridge.resolve_event_port(&mut resolved).await;
+    assert_eq!(resolved.listen_port, port);
+    assert_ne!(port, 0);
+    bridge.start_listener(service.clone()).await?;
+    assert_eq!(bridge.inner.state.lock().await.bound_port, Some(port));
+    bridge.stop_listener(&store).await?;
+    bridge.start_listener(service.clone()).await?;
+    assert_eq!(bridge.inner.state.lock().await.bound_port, Some(port));
+    bridge.stop_listener(&store).await?;
+    let occupied = TcpListener::bind(("127.0.0.1", port)).await?;
+    bridge.start_listener(service.clone()).await?;
+    assert_ne!(bridge.inner.state.lock().await.bound_port.unwrap(), port);
+    assert_eq!(load_config(&store).await?.listen_port, 0);
+    bridge.stop_listener(&store).await?;
+    drop(occupied);
+    Ok(())
+}
+
+#[tokio::test]
+async fn napcat_write_requires_the_reviewed_target_and_a_successful_backup() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("local");
+    std::fs::create_dir(&path)?;
+    let store = Store::open(root.path().to_owned()).await?;
+    let service = Arc::new(Service::new(
+        store.clone(), 1, CancellationToken::new(), "http://127.0.0.1:0",
+    )?);
+    let cfg = apply_patch(&store, QqBridgeConfigPatch {
+        napcat_dir: Some(path.to_string_lossy().to_string()),
+        qq_account: Some("100000001".into()),
+        ..Default::default()
+    }).await?;
+    let bridge = &service.qq_bridge;
+    let expected = json!({
+        "qq_account": cfg.qq_account, "napcat_dir": cfg.napcat_dir, "updated_at": cfg.updated_at
+    });
+    let target = path.join("napcat/config/onebot11_100000001.json");
+    std::fs::create_dir_all(target.parent().unwrap())?;
+    std::fs::write(&target, b"preserve")?;
+    let backup = target.with_extension("json.bak");
+    std::fs::create_dir(&backup)?;
+    assert!(write_napcat_onebot_config(&cfg, true).is_err());
+    assert_eq!(std::fs::read(&target)?, b"preserve");
+    std::fs::remove_dir(&backup)?;
+    for (field, value) in [
+        ("napcat_dir", json!("old-folder")),
+        ("qq_account", json!("100000002")),
+        ("updated_at", json!(cfg.updated_at - 1)),
+    ] {
+        let mut stale = expected.clone();
+        stale[field] = value;
+        let command = serde_json::from_value(json!({
+            "action": "generate_napcat_config", "overwrite": true,
+            "expected_napcat_target": stale
+        }))?;
+        assert!(bridge.control(service.clone(), command).await.is_err());
+        assert_eq!(std::fs::read(&target)?, b"preserve");
+        assert!(!backup.exists());
+    }
+    let command = serde_json::from_value(json!({
+        "action": "generate_napcat_config", "overwrite": true, "expected_napcat_target": expected
+    }))?;
+    bridge.control(service.clone(), command).await?;
+    assert_eq!(std::fs::read(&backup)?, b"preserve");
+    let generated: Value = serde_json::from_slice(&std::fs::read(&target)?)?;
+    assert_eq!(generated["network"]["httpClients"][0]["url"],
+        format!("http://127.0.0.1:{}/events", cfg.listen_port));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_commitments_never_enter_notice_approval_or_qq_queues() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let store = Store::open(directory.path().into()).await?;
+    let bridge = QqBridge::new()?;
+    let owner = "100001";
+    let guest = "200002";
+    let project = store
+        .create_chat(crate::store::NewChat {
+            title: Some("Bound project".into()),
+            ..Default::default()
+        })
+        .await?;
+    apply_patch(
+        &store,
+        QqBridgeConfigPatch {
+            enabled: Some(true),
+            sync_all_replies: Some(true),
+            forward_approvals: Some(true),
+            allowed_users: Some(vec![owner.into()]),
+            ..Default::default()
+        },
+    )
+    .await?;
+    state_set(&store, "top_watermark_seq", "0").await?;
+    upsert_chat_binding(
+        &store,
+        ChatBindingUpsert {
+            qq_user: guest.into(),
+            chat_id: project.id.clone(),
+            expected_chat_id: None,
+            label: None,
+            forward_approvals: Some(true),
+            sync_all_replies: Some(true),
+        },
+    )
+    .await?;
+    let cfg = load_config(&store).await?;
+
+    // Both routes mirror all replies. The collector must advance past local
+    // messages even while a scheduled run is waiting for desktop approval.
+    for (id, chat, wakeup) in [
+        (
+            "local",
+            "top",
+            json!({"trigger_rule":"followup","local_cid":"fixture"}),
+        ),
+        (
+            "child",
+            project.id.as_str(),
+            json!({"parent_run_id":"local"}),
+        ),
+        ("work", project.id.as_str(), json!({})),
+        ("ordinary", "top", json!({})),
+    ] {
+        sqlx::query("INSERT INTO runs(id,chat_id,request_key,request_hash,state,model_id,max_steps,created_at,updated_at,wakeup_cause)
+                     VALUES(?1,?2,?1,'hash','waiting_approval','model',0,1,1,?3)")
+            .bind(id).bind(chat).bind(wakeup.to_string()).execute(&store.pool).await?;
+        let item = Item::Assistant {
+            text: id.into(),
+            calls: vec![],
+            provider_items: vec![],
+        };
+        sqlx::query("INSERT INTO messages(chat_id,run_id,item,created_at) VALUES(?,?,?,1)")
+            .bind(chat)
+            .bind(id)
+            .bind(serde_json::to_string(&item)?)
+            .execute(&store.pool)
+            .await?;
+    }
+    // An obsolete dispatch remains local even after its owner has closed.
+    sqlx::query("INSERT INTO commitments(id,kind,origin_input_seq,origin_message_seq,part_key,title,state,created_at,updated_at)
+                 VALUES('task','work',1,1,'part','Delivery','closed',1,1)")
+        .execute(&store.pool).await?;
+    sqlx::query("INSERT INTO commitment_links(cid,bound_rev,change_seq,role,request_id,target_run_id,current,created_at)
+                 VALUES('task',1,1,'dispatch','delivery','work',0,1)")
+        .execute(&store.pool).await?;
+    sqlx::query("INSERT INTO calls(id,run_id,call,state) VALUES('call','child','{}','approval')")
+        .execute(&store.pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO approvals(id,call_id,run_id,detail,state,created_at)
+                 VALUES('pending','call','child',?,'pending',1)",
+    )
+    .bind(json!({"kind":"question","question":"Local only"}).to_string())
+    .execute(&store.pool)
+    .await?;
+    let notice = |run: &str| crate::im_channels::NewNotice {
+        dedupe_key: Some("same".into()),
+        kind: "notice".into(),
+        title: "Test".into(),
+        text: run.into(),
+        about: None,
+        chat_id: None,
+        run_id: Some(run.into()),
+        responsibility_id: None,
+    };
+    let (initial, _) = store.upsert_notice(notice("ordinary")).await?.unwrap();
+    store.acknowledge_notice(&initial.id, None).await?;
+    for id in ["local", "child", "work"] {
+        assert!(store.upsert_notice(notice(id)).await?.is_none());
+    }
+    assert!(store.notices(true, 10).await?.is_empty());
+    assert_eq!(store.notices(false, 10).await?[0].text, "ordinary");
+    // Even an existing notice from an older writer must not be forwarded.
+    sqlx::query("UPDATE agent_notices SET run_id='local',acknowledged=0 WHERE id=?")
+        .bind(initial.id)
+        .execute(&store.pool)
+        .await?;
+    for _ in 0..2 {
+        bridge.collect_top_replies(&store, &cfg).await?;
+        bridge.collect_bound_chat_replies(&store, &cfg).await?;
+        bridge.collect_pending_approvals(&store, &cfg).await?;
+        bridge.collect_agent_notices(&store, &cfg).await?;
+    }
+    let queued = recent_outgoing(&store, 10).await?;
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].text_content.as_deref(), Some("ordinary"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn cancelled_connection_cannot_apply_a_delayed_login_result() {
     let directory = tempfile::tempdir().unwrap();
     let store = Store::open(directory.path().to_owned()).await.unwrap();

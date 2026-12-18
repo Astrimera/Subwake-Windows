@@ -1,3 +1,5 @@
+import type { LightboxImage } from "../types/protocol";
+import { copyChatText } from "../lib/copyChatText";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { cn, formatTimeDivider, formatTimeShort, messageDisplayText } from "../lib/format";
@@ -11,37 +13,15 @@ import {
   IconChevronRight,
   IconClock,
   IconCopy,
+  IconGitBranch,
   IconQuote,
+  IconSparkles,
+  IconTrash,
 } from "./Icons";
 import { MarkdownContent } from "./MarkdownContent";
 import { MediaAttachments } from "./MediaAttachments";
 import { AutoMentionedFilesStrip, ChatFileShowcase } from "./ChatFileShowcase";
 
-async function copyMessageText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to execCommand fallback
-  }
-  try {
-    const area = document.createElement("textarea");
-    area.value = text;
-    area.setAttribute("readonly", "true");
-    area.style.position = "fixed";
-    area.style.opacity = "0";
-    area.style.pointerEvents = "none";
-    document.body.appendChild(area);
-    area.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(area);
-    return ok;
-  } catch {
-    return false;
-  }
-}
 
 export interface TimeDividerProps {
   timestamp: number;
@@ -66,10 +46,12 @@ export interface MessageItemProps {
   enterAnimation?: "send" | "receive" | null;
   workspacePath?: string;
   onQuote?: (text: string) => void;
+  onBranch?: (message: CoordinatorMessage) => void;
+  onSelectRange?: (message: CoordinatorMessage) => void;
   searchHighlight?: boolean;
   searchActive?: boolean;
   onOpenSvg: (doc: SvgDocumentRef) => void;
-  onOpenImageLightbox: (img: { src: string; name: string; path?: string }) => void;
+  onOpenImageLightbox: (img: LightboxImage) => void;
   onPreviewArtifact?: (preview: MediaPreview) => void;
   excludeAutoPaths?: ReadonlySet<string>;
   onError?: (msg: string) => void;
@@ -98,11 +80,17 @@ function DeliveryStatus({ status }: { status: string }) {
 
 function MessageActionBar({
   text,
+  onError,
   onQuote,
+  branch,
+  selectRange,
   className,
 }: {
   text: string;
+  onError?: (message: string) => void;
   onQuote?: (text: string) => void;
+  branch?: () => void;
+  selectRange?: () => void;
   className?: string;
 }) {
   const { t } = useI18n();
@@ -118,8 +106,12 @@ function MessageActionBar({
   }, []);
 
   const handleCopy = useCallback(() => {
-    void copyMessageText(text).then((ok) => {
-      if (!ok) return;
+    void copyChatText(text).then((ok) => {
+      if (!ok) {
+        setCopied(false);
+        onError?.(t("chat.attachmentCopyFailed"));
+        return;
+      }
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
       }
@@ -129,7 +121,7 @@ function MessageActionBar({
         timerRef.current = null;
       }, 1800);
     });
-  }, [text]);
+  }, [text, onError, t]);
 
   const copyTitle = copied ? t("app.copied") : t("chat.copyMessage");
 
@@ -137,28 +129,44 @@ function MessageActionBar({
     <div
       className={cn("cy-msg-actions", copied && "is-copied", className)}
       role="toolbar"
-      aria-label={t("chat.copyMessage")}
+      aria-label={t("chat.messageActions")}
     >
-      <button
-        type="button"
-        className={cn("cy-msg-action-btn", copied && "is-copied")}
-        onClick={handleCopy}
-        title={copyTitle}
-        aria-label={copyTitle}
-      >
-        {copied ? <IconCheck size={12} className="cy-icon-pop" /> : <IconCopy size={12} />}
-      </button>
-      {onQuote ? (
-        <button
-          type="button"
-          className="cy-msg-action-btn"
-          onClick={() => onQuote(text)}
-          title={t("chat.quoteMessage")}
-          aria-label={t("chat.quoteMessage")}
-        >
-          <IconQuote size={12} />
+      {text && (
+        <>
+          <button
+            type="button"
+            className={cn("cy-msg-action-btn", copied && "is-copied")}
+            onClick={handleCopy}
+            title={copyTitle}
+            aria-label={copyTitle}
+          >
+            {copied ? <IconCheck size={12} className="cy-icon-pop" /> : <IconCopy size={12} />}
+          </button>
+          {onQuote ? (
+            <button
+              type="button"
+              className="cy-msg-action-btn"
+              onClick={() => onQuote(text)}
+              title={t("chat.quoteMessage")}
+              aria-label={t("chat.quoteMessage")}
+            >
+              <IconQuote size={12} />
+            </button>
+          ) : null}
+        </>
+      )}
+      {branch && (
+        <button type="button" className="cy-msg-action-btn cy-msg-branch" onClick={branch}
+          title={t("chat.branchFromHere")} aria-label={t("chat.branchFromHere")}>
+          <IconGitBranch size={13} />
         </button>
-      ) : null}
+      )}
+      {selectRange && (
+        <button type="button" className="cy-msg-action-btn cy-msg-select-range" onClick={selectRange}
+          title={t("historyRange.from")} aria-label={t("historyRange.from")}>
+          <IconTrash size={12} />
+        </button>
+      )}
     </div>
   );
 }
@@ -171,6 +179,8 @@ export const MessageItem = React.memo(function MessageItem({
   enterAnimation = null,
   workspacePath,
   onQuote,
+  onBranch,
+  onSelectRange,
   searchHighlight = false,
   searchActive = false,
   onOpenSvg,
@@ -181,7 +191,11 @@ export const MessageItem = React.memo(function MessageItem({
 }: MessageItemProps) {
   const { locale, t } = useI18n();
   const displayText = messageDisplayText(message.text || "");
+  const injectedPrefix = message.injected_prefix?.trim() || "";
+  const [prefixOpen, setPrefixOpen] = useState(false);
   const hasAttachments = Boolean(message.attachments && message.attachments.length > 0);
+  const branch = onBranch && message.branchable && message.seq && !isStreaming
+    ? () => onBranch(message) : undefined;
   const exactTime = formatTimeShort(message.created, locale);
 
   // One-shot entrance animation: remove the animation class (and its will-change layer)
@@ -230,12 +244,17 @@ export const MessageItem = React.memo(function MessageItem({
         onAnimationEnd={activeEnterAnim ? handleEnterAnimEnd : undefined}
       >
         <div className="cy-msg-user-col">
-          {displayText ? (
-            <MessageActionBar
-              text={displayText}
-              onQuote={onQuote}
-              className="cy-msg-actions-user"
-            />
+          {displayText || (hasAttachments && (branch || onSelectRange)) ? (
+            <div className="cy-msg-user-actions-track">
+              <MessageActionBar
+                text={displayText}
+                onError={onError}
+                onQuote={onQuote}
+                branch={branch}
+                selectRange={onSelectRange && (message.seq || message.input_state === "closed") ? () => onSelectRange(message) : undefined}
+                className="cy-msg-actions-user"
+              />
+            </div>
           ) : null}
           {displayText || hasAttachments ? (
             <div className="cy-msg-user-content" title={exactTime || undefined}>
@@ -245,6 +264,7 @@ export const MessageItem = React.memo(function MessageItem({
                     sessionId={sessionId}
                     messageId={message.id}
                     attachments={message.attachments!}
+                    onPreviewArtifact={onPreviewArtifact}
                     workspacePath={workspacePath}
                     onOpenSvg={onOpenSvg}
                     onOpenImageLightbox={onOpenImageLightbox}
@@ -252,6 +272,28 @@ export const MessageItem = React.memo(function MessageItem({
                   />
                 </div>
               ) : null}
+              {injectedPrefix ? (
+                <div className="cy-msg-prefix-wrap">
+                  <button
+                    type="button"
+                    className={cn("cy-msg-prefix-chip", prefixOpen && "is-open")}
+                    aria-expanded={prefixOpen}
+                    onClick={() => setPrefixOpen((prev) => !prev)}
+                  >
+                    <IconSparkles size={11} />
+                    <span>{t("promptInjection.messagePrefixBadge")}</span>
+                    <IconChevronRight size={11} className="cy-msg-prefix-caret" />
+                  </button>
+                  {prefixOpen ? (
+                    <pre className="cy-msg-prefix-body cy-mono">{injectedPrefix}</pre>
+                  ) : null}
+                </div>
+              ) : null}
+              {message.commitment_ref && (
+                <span className="cy-reminder-reference">
+                  <IconClock size={12} />{locale === "zh-CN" ? "回复跟进卡片" : "Reply to follow-up"}
+                </span>
+              )}
               {displayText ? <div className="cy-msg-user-bubble">{displayText}</div> : null}
             </div>
           ) : null}
@@ -291,6 +333,7 @@ export const MessageItem = React.memo(function MessageItem({
           <div className="cy-msg-assistant-bubble">
             <ChatFileShowcase
               items={presentedFiles.items}
+              sessionId={sessionId}
               title={presentedFiles.title}
               workspacePath={workspacePath}
               onOpenSvg={onOpenSvg}
@@ -313,6 +356,7 @@ export const MessageItem = React.memo(function MessageItem({
                 sessionId={sessionId}
                 messageId={message.id}
                 attachments={message.attachments!}
+                onPreviewArtifact={onPreviewArtifact}
                 workspacePath={workspacePath}
                 onOpenSvg={onOpenSvg}
                 onOpenImageLightbox={onOpenImageLightbox}
@@ -322,6 +366,7 @@ export const MessageItem = React.memo(function MessageItem({
             {(message.text || displayText) ? (
               <AutoMentionedFilesStrip
                 markdownText={message.text || displayText}
+                sessionId={sessionId}
                 isStreaming={streamingActive}
                 excludePaths={excludeAutoPaths}
                 workspacePath={workspacePath}
@@ -347,7 +392,10 @@ export const MessageItem = React.memo(function MessageItem({
       {!presentedFiles && displayText && !streamingActive ? (
         <MessageActionBar
           text={displayText}
+          onError={onError}
           onQuote={onQuote}
+          branch={branch}
+          selectRange={onSelectRange && message.seq ? () => onSelectRange(message) : undefined}
           className="cy-msg-actions-assistant"
         />
       ) : null}
@@ -357,6 +405,7 @@ export const MessageItem = React.memo(function MessageItem({
 
 export interface ProcessGroupItemProps {
   summary: string | null;
+  onPreviewArtifact?: (preview: MediaPreview) => void;
   messages: CoordinatorMessage[];
   sessionId: string;
   blockId?: string;
@@ -366,12 +415,13 @@ export interface ProcessGroupItemProps {
   searchHighlight?: boolean;
   searchActive?: boolean;
   onOpenSvg: (doc: SvgDocumentRef) => void;
-  onOpenImageLightbox: (img: { src: string; name: string; path?: string }) => void;
+  onOpenImageLightbox: (img: LightboxImage) => void;
   onError?: (msg: string) => void;
 }
 
 export const ProcessGroupItem = React.memo(function ProcessGroupItem({
   summary,
+  onPreviewArtifact,
   messages,
   sessionId,
   blockId,
@@ -489,6 +539,8 @@ export const ProcessGroupItem = React.memo(function ProcessGroupItem({
                             sessionId={sessionId}
                             messageId={item.id}
                             attachments={item.attachments!}
+                            workspacePath={workspacePath}
+                            onPreviewArtifact={onPreviewArtifact}
                             onOpenSvg={onOpenSvg}
                             onOpenImageLightbox={onOpenImageLightbox}
                             onError={onError}

@@ -1,5 +1,19 @@
-import { RemoveProjectDialog, type ProjectRemovalTarget } from "./components/RemoveProjectDialog";
-import { removeLocalProject } from "./lib/localProjects";
+import { createChatRefreshQueue, createReadReceiptQueue, createRefreshGuard, streamCursorAfterSnapshot } from "./lib/chatRefresh";
+import { appendTaskHistory, refreshTaskHistory, type TaskHistory } from "./lib/v1TaskPages";
+import {
+  adoptProjectDraft, draftLocations, focusDraft, getComposerDraft, newDraftKey, observeDrafts, titleFromDraft,
+  clearPendingPrefixes, unsentDraftKeys, type DraftLocation,
+} from "./lib/composerDraft";
+import { extensionDraftKeys, restoreExtensionChoices } from "./lib/chatExtensions";
+import { checkAttachmentsBeforeSend } from "./lib/droppedFiles";
+import { trackWindowMotion } from "./lib/windowMotion";
+import { chatModelDefault, inheritedModelEffort, withModelProviders } from "./lib/modelSelection";
+import { recordContextEvent, resetContextActivity } from "./lib/contextActivity";
+import { useStreamRecovery } from "./lib/useStreamRecovery";
+import { usePaneResize } from "./lib/usePaneResize";
+import {
+  awaitingSends, forgetSend, prepareCreation, prepareSend, receiptFor, savedSend, visibleInput, withSendReceipt,
+} from "./lib/sendReceipts";
 import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppPageId,
@@ -7,8 +21,10 @@ import type {
   ChatDensity,
   ChatMessageJump,
   ComposerAttachment,
+  CoordinatorMessage,
   CoordinatorState,
   LocalProject,
+  OpenWorkspace,
   MediaPreview,
   ModelIntensity,
   V1Skill,
@@ -24,6 +40,7 @@ import type {
   ThemePreference,
   UiScale,
   V1AcpWorker,
+  AutomationItem,
   V1Approval,
   V1Capabilities,
   V1ChatgptAuthStatus,
@@ -44,13 +61,12 @@ import type {
   V1OrchestrationSettings,
   V1Permissions,
   V1Project,
+  V1PromptInjectionSettings,
   V1Role,
   V1Run,
   V1RunState,
   V1StreamStatusPayload,
   V1SummarySettings,
-  V1Task,
-  V1UncertainCall,
   WindowStateInfo,
 } from "./types/protocol";
 import { useI18n } from "./i18n";
@@ -60,6 +76,7 @@ import {
   makeRequestId,
 } from "./lib/ipc";
 import { hasV1Feature, v1Api } from "./lib/v1Client";
+import { approvalReply } from "./lib/approvalReply";
 import {
   normalizeModelIntensity,
   normalizeTaskPrecision,
@@ -67,6 +84,7 @@ import {
   resolveChatIntensityPair,
 } from "./lib/intensity";
 import { normalizeOrchestrationSettings } from "./lib/orchestration";
+import { normalizePromptInjectionSettings } from "./lib/promptInjection";
 import {
   buildV1ConversationMessages,
   canSteerV1Run,
@@ -79,6 +97,7 @@ import {
   filterModelEffortsByCapabilities,
   intensityToMaxSteps,
   isV1RunActive,
+  mergeV1RunUpdates,
   legacyPermissionsToV1,
   mapV1ApprovalToPendingRequest,
   mapV1ChatToSessionSummary,
@@ -103,20 +122,31 @@ import {
 import { delegationRole } from "./lib/v1Delegation";
 import { basename, cn, isSvgPath, normalizePath } from "./lib/format";
 import { TitleBar } from "./components/TitleBar";
-import { NavRail } from "./components/NavRail";
+import { NavRail, navRailPageForKey } from "./components/NavRail";
+import { DesktopConnectionPrompt } from "./components/DesktopConnectionPrompt";
+import type { DesktopPromptTarget } from "./lib/desktopWorkers";
 import { Sidebar, type ProjectSidebarActivity } from "./components/Sidebar";
 import { QuickChatSidebar } from "./components/QuickChatSidebar";
 import { ChatWorkspace } from "./components/ChatWorkspace";
-import { WorkPanel, type WorkPanelTab } from "./components/pages/WorkPanel";
+import { createWorkDrafts, WorkPanel, type WorkPanelTab } from "./components/pages/WorkPanel";
 import { useResponsibilities } from "./components/useResponsibilities";
+import { useReminders } from "./components/useReminders";
+import { useAgentWorkspace } from "./components/useAgentWorkspace";
+import { ReminderReply, ReminderShortcut, type ReminderControls } from "./components/ReminderCards";
+import { type ReminderQuote, loadReminderDraft, saveReminderDraft, usesLocalDelivery } from "./lib/commitments";
 import { WorkProposalCard } from "./components/WorkProposalCard";
 import { workApi, type WorkProposal } from "./lib/responsibilities";
 import type { StartCliChatOptions } from "./components/pages/CliWorkersPanel";
 import { RightInspector } from "./components/RightInspector";
 import { SummaryModal } from "./components/SummaryModal";
 import { RenameModal } from "./components/RenameModal";
+import { ExtensionUsageDialog, useExtensionReferences } from "./components/ExtensionUsageDialog";
+import { RemoveProjectDialog } from "./components/RemoveProjectDialog";
+import { BranchChatDialog, type BranchSource } from "./components/BranchChatDialog";
 import { CommandPalette } from "./components/CommandPalette";
+import type { SettingsTarget } from "./lib/settingsSearch";
 import { HistoryModal } from "./components/HistoryModal";
+import { updateHistoryActivity } from "./lib/historyRange";
 import { ModelsModal } from "./components/ModelsModal";
 import {
   HarnessImportModal,
@@ -125,6 +155,7 @@ import {
 import { ArtifactPreviewModal } from "./components/ArtifactPreviewModal";
 import { SvgEditorModal } from "./components/svg/SvgEditorModal";
 import { BrowserPanel } from "./components/BrowserPanel";
+import { ChristmasSnow } from "./components/ChristmasSnow";
 import {
   DEFAULT_BROWSER_VIEWPORT,
   loadStoredBrowserViewport,
@@ -152,7 +183,7 @@ import {
   saveUi3dMode,
 } from "./lib/appearanceSettings";
 import { ErrorBoundary, ToastStack, type ToastItem, type ToastTone } from "./components/ErrorBoundary";
-import { SubwakeMarkLarge, IconAlert, IconRefresh } from "./components/Icons";
+import { SubwakeMarkLarge, IconAlert, IconEdit, IconRefresh } from "./components/Icons";
 
 const SkillsPage = React.lazy(() =>
   import("./components/pages/SkillsPage").then((m) => ({ default: m.SkillsPage }))
@@ -177,6 +208,7 @@ type AsideMode = "collapsed" | "normal" | "expanded";
 
 const LS_SESSION = "subwake-dot-session";
 const LS_QUICK_SESSION = "subwake-quick-session";
+const LS_QUICK_TARGET = "subwake-quick-target";
 const LS_TARGET = "subwake-dot-target";
 const LS_ASIDE = "subwake-aside-mode";
 const LS_QUICK_ASIDE = "subwake-quick-aside-mode";
@@ -206,18 +238,6 @@ const VALID_PAGES = new Set<AppPageId>([
   "settings",
 ]);
 
-const NUMBER_SHORTCUT_PAGES: AppPageId[] = [
-  "subwake",
-  "quick",
-  "skills",
-  "plugins",
-  "mcp",
-  "agents",
-  "automations",
-  "monitor",
-  "browser",
-];
-
 function readStorage<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
@@ -225,6 +245,37 @@ function readStorage<T>(key: string, fallback: T): T {
     return JSON.parse(raw) as T;
   } catch {
     return fallback;
+  }
+}
+
+const draftPreferences = [
+  "model_id", "effort", "service_tier", "task_intensity", "model_intensity",
+  "task_precision", "agent_mode", "acp_worker_id", "collaboration_mode",
+] as const;
+
+function draftSettingsKey(quick: boolean, target: NewChatTarget | null) {
+  return "subwake-draft-settings:" + newDraftKey(quick, target);
+}
+
+function restoreDraftSettings(quick: boolean, target: NewChatTarget | null) {
+  const settings = defaultV1ChatSettings();
+  adoptProjectDraft(target);
+  const saved = readStorage<Partial<V1ChatSettings>>(draftSettingsKey(quick, target), {});
+  Object.assign(settings, restoreExtensionChoices(saved));
+  for (const key of draftPreferences) {
+    const value = saved?.[key];
+    if (value === null || typeof value === "string") Object.assign(settings, { [key]: value });
+  }
+  return settings;
+}
+
+function persistDraftSettings(quick: boolean, target: NewChatTarget | null, settings: V1ChatSettings | null) {
+  try {
+    const key = draftSettingsKey(quick, target);
+    if (!settings) localStorage.removeItem(key);
+    else localStorage.setItem(key, JSON.stringify(settings, [...draftPreferences, ...extensionDraftKeys]));
+  } catch {
+    // The in-memory draft remains usable when local storage is full.
   }
 }
 
@@ -265,6 +316,9 @@ function formatEventText(ev: V1Event): string {
 }
 
 export function App() {
+  const { t, locale } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const [desktopUpdate, setDesktopUpdate] = useState<DesktopUpdateStatus | null>(null);
   const [builtinBrowserStatus, setBuiltinBrowserStatus] = useState<BuiltinBrowserStatus | null>(null);
   const browserProjectRef = useRef<string | null | undefined>(undefined);
@@ -334,7 +388,7 @@ export function App() {
         browserDockDismissedRef.current = false;
       }
       if (req.reason === "human_verification") {
-        pushToastRef.current?.("检测到网页需要人工验证，已为你打开内置浏览器，请手动完成验证", "info");
+        pushToastRef.current?.(tRef.current("chat.humanVerification"), "info");
       }
       setActivePage((curr) => {
         if (curr === "browser") return curr;
@@ -370,7 +424,6 @@ export function App() {
       unsubscribeBrowserReveal();
     };
   }, []);
-  const { t } = useI18n();
   const bridgeAvailable = hasDesktopBridge();
 
   // Theme, font scale & message density state (auto-migrates legacy "prism-light" into unified "prism" + light tone)
@@ -396,6 +449,30 @@ export function App() {
   );
   const [accentColor, setAccentColor] = useState<string>(() => loadAccentColor());
   const [ui3dMode, setUi3dMode] = useState<boolean>(() => loadUi3dMode());
+  const [christmasMode, setChristmasMode] = useState(() => readStringStorage("subwake-christmas", "0") === "1");
+  const [snowPlayEnabled, setSnowPlayEnabled] = useState(() => readStringStorage("subwake-snow-play", "1") === "1");
+  const [snowDensity, setSnowDensity] = useState(() => {
+    const saved = readStringStorage("subwake-snow-intensity", "1");
+    return saved === "0" ? 0 : saved === "2" ? 2 : 1;
+  });
+  const [snowClearCount, setSnowClearCount] = useState(0);
+  const onToggleChristmasMode = useCallback((enabled: boolean) => {
+    setChristmasMode(enabled);
+    try { localStorage.setItem("subwake-christmas", enabled ? "1" : "0"); } catch { /* session only */ }
+  }, []);
+  useEffect(() => {
+    if (!christmasMode) return;
+    try {
+      localStorage.setItem("subwake-snow-play", snowPlayEnabled ? "1" : "0");
+      localStorage.setItem("subwake-snow-intensity", String(snowDensity));
+    } catch { /* session only */ }
+  }, [christmasMode, snowDensity, snowPlayEnabled]);
+  const onToggleSnowPlay = useCallback(() => setSnowPlayEnabled(enabled => !enabled), []);
+  const snowControls = {
+    christmasMode, snowPlayEnabled, onToggleChristmasMode, onToggleSnowPlay,
+    snowDensity, onChangeSnowDensity: setSnowDensity,
+    onClearSnow: () => setSnowClearCount(count => count + 1),
+  };
   const [roomFocus, setRoomFocus] = useState<AppPageId | null>(null);
   const [settledStation, setSettledStation] = useState<AppPageId | null>(null);
   const [roomNavOpen, setRoomNavOpen] = useState(false);
@@ -414,18 +491,8 @@ export function App() {
     const stored = readStringStorage(LS_CHAT_DENSITY, "default");
     return stored === "compact" || stored === "relaxed" ? stored : "default";
   });
-  const [settingsSectionRequest, setSettingsSectionRequest] = useState<{
-    section:
-      | "account"
-      | "models"
-      | "cli"
-      | "intensity"
-      | "orchestration"
-      | "architecture"
-      | "general"
-      | "permissions"
-      | "projects"
-      | "memory";
+  const [settingsSectionRequest, setSettingsSectionRequest] = useState<SettingsTarget & {
+    desktop?: DesktopPromptTarget;
     nonce: number;
   } | null>(null);
 
@@ -490,6 +557,11 @@ export function App() {
     setActivePage("settings");
   }, []);
 
+  const handleOpenPromptInjectionSettings = useCallback(() => {
+    setSettingsSectionRequest({ section: "prompts", nonce: Date.now() });
+    setActivePage("settings");
+  }, []);
+
   const handleOpenCliSettings = useCallback(() => {
     setSettingsSectionRequest({ section: "cli", nonce: Date.now() });
     setActivePage("settings");
@@ -501,7 +573,9 @@ export function App() {
     const migrated = (raw === "codex" ? "quick" : raw) as AppPageId;
     return VALID_PAGES.has(migrated) ? migrated : "subwake";
   });
+  const navigationVersion = useRef(0);
   const setActivePage = useCallback((next: React.SetStateAction<AppPageId>) => {
+    navigationVersion.current++;
     if (roomEnabled.current && typeof next === "string") {
       setRoomFocus(next);
       setRoomNavOpen(false);
@@ -523,17 +597,17 @@ export function App() {
     const n = Number(readStringStorage(LS_SIDEBAR_W, String(DEFAULT_SIDEBAR_W)));
     return Number.isFinite(n) && n >= 210 && n <= 420 ? n : DEFAULT_SIDEBAR_W;
   });
-  const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
+  const [inspectorWidth] = useState<number>(() => {
     const n = Number(readStringStorage(LS_INSPECTOR_W, String(DEFAULT_INSPECTOR_W)));
     return Number.isFinite(n) && n >= 280 && n <= 620 ? n : DEFAULT_INSPECTOR_W;
   });
-  const [draggingHandle, setDraggingHandle] = useState<"sidebar" | "inspector" | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() =>
     readStorage<boolean>(LS_SIDEBAR, true)
   );
   const [asideMode, setAsideMode] = useState<AsideMode>(() => {
-    const stored = readStringStorage(LS_ASIDE, "normal");
-    return stored === "collapsed" || stored === "expanded" ? stored : "normal";
+    // The inspector is a floating menu. Avoid covering the first conversation on a fresh install.
+    const stored = readStringStorage(LS_ASIDE, "collapsed");
+    return stored === "normal" || stored === "expanded" ? stored : "collapsed";
   });
   const [quickAsideMode, setQuickAsideMode] = useState<AsideMode>(() => {
     const stored = readStringStorage(LS_QUICK_ASIDE, "collapsed");
@@ -543,8 +617,10 @@ export function App() {
     maximized: false,
     platform: "win32",
   });
+  useEffect(() => trackWindowMotion(Boolean(windowState.hidden)), [windowState.hidden]);
 
-  const [runningAutomationsCount, setRunningAutomationsCount] = useState<number>(0);
+  const [legacyAutomations, setLegacyAutomations] = useState<AutomationItem[]>([]);
+  const runningAutomationsCount = legacyAutomations.filter((item) => item.lastStatus === "running").length;
   const [subwakePrefill, setSubwakePrefill] = useState<{ text: string; nonce: number } | null>(null);
   const [quickPrefill, setQuickPrefill] = useState<{ text: string; nonce: number } | null>(null);
 
@@ -557,9 +633,11 @@ export function App() {
     const raw = readStringStorage(LS_QUICK_SESSION, "");
     return !raw || raw === "new";
   });
-  const [quickNewTarget, setQuickNewTarget] = useState<NewChatTarget | null>({ kind: "loose" });
+  const [quickNewTarget, setQuickNewTarget] = useState<NewChatTarget | null>(() =>
+    readStorage<NewChatTarget | null>(LS_QUICK_TARGET, { kind: "loose" })
+  );
   const [quickDraftSettings, setQuickDraftSettings] =
-    useState<V1ChatSettings>(defaultV1ChatSettings);
+    useState<V1ChatSettings>(() => restoreDraftSettings(true, quickNewTarget));
   const [quickSearchQuery, setQuickSearchQuery] = useState<string>("");
   const [quickProjectFilter, setQuickProjectFilter] = useState<string>("");
   const [quickShowArchived, setQuickShowArchived] = useState<boolean>(false);
@@ -582,7 +660,15 @@ export function App() {
   const [sseStatus, setSseStatus] = useState<V1StreamStatusPayload>({ state: "disconnected" });
   const [v1Capabilities, setV1Capabilities] = useState<V1Capabilities | null>(null);
   const quickSupported = hasV1Feature(v1Capabilities, "quick_chat");
+  const canEditHistory = hasV1Feature(v1Capabilities, "chat_message_deletion");
   const responsibilitiesSupported = hasV1Feature(v1Capabilities, "responsibilities");
+  const remindersSupported = hasV1Feature(v1Capabilities, "commitments");
+  const workCommitments = hasV1Feature(v1Capabilities, "work_commitments");
+  const recurringSupported = hasV1Feature(v1Capabilities, "recurring_commitments");
+  const followupsReadonly = hasV1Feature(v1Capabilities, "followups_readonly");
+  const memoryRevisions = hasV1Feature(v1Capabilities, "memory_revisions");
+  const [quotedReminder, setQuotedReminder] = useState<ReminderQuote | null>(loadReminderDraft);
+  useEffect(() => { saveReminderDraft(quotedReminder); }, [quotedReminder]);
   const longTermMemorySupported = hasV1Feature(v1Capabilities, "agent_long_term_memory");
   const credentialsSupported = hasV1Feature(v1Capabilities, "agent_credentials");
   const proposalsSupported = hasV1Feature(v1Capabilities, "responsibility_proposals");
@@ -591,12 +677,28 @@ export function App() {
   const unlimitedRunSteps = hasV1Feature(v1Capabilities, "unlimited_run_steps");
   const [workPanel, setWorkPanel] = useState<{ tab: WorkPanelTab; proposal?: WorkProposal } | null>(null);
   const [automationsWorkTab, setAutomationsWorkTab] = useState<WorkPanelTab>("work");
+  const [deliveryJump, setDeliveryJump] = useState<number | null>(null);
+  const [workJump, setWorkJump] = useState<{ id: string } | null>(null);
+  const openWorkItem = useCallback((id?: string) => {
+    setDeliveryJump(null);
+    setAutomationsWorkTab("work");
+    setWorkJump(id ? { id } : null);
+    setActivePage("automations");
+  }, [setActivePage]);
+  const clearWorkJump = useCallback((target: { id: string }) => {
+    setWorkJump(current => current === target ? null : current);
+  }, []);
+  const [deliveryRevision, setDeliveryRevision] = useState(0);
+  const clearDeliveryJump = useCallback((seq: number) => {
+    setDeliveryJump(current => current === seq ? null : current);
+  }, []);
   const workPanelOpener = useRef<HTMLElement | null>(null);
   const [coordinatorAsideMode, setCoordinatorAsideMode] = useState<AsideMode>("collapsed");
   const [topChatId, setTopChatId] = useState<string>("top");
   const [v1Projects, setV1Projects] = useState<V1Project[]>([]);
   const [projectsLoaded, setProjectsLoaded] = useState(false);
-  const [removingProject, setRemovingProject] = useState<ProjectRemovalTarget | null>(null);
+  const [removingProject, setRemovingProject] = useState<LocalProject | null>(null);
+  const [revealProject, setRevealProject] = useState<{ id: string }>();
   const projectsById = useMemo(() => new Map(v1Projects.map((p) => [p.id, p])), [v1Projects]);
   // A response started before a removal must not put the project back.
   const projectRevision = useRef(0);
@@ -610,15 +712,28 @@ export function App() {
   const forgetProject = useCallback((id: string) => {
     projectRevision.current++;
     setV1Projects((prev) => prev.filter((project) => project.id !== id));
+    setRemovingProject((prev) => prev?.id === id ? null : prev);
   }, []);
-  const [localProjects, setLocalProjects] = useState<LocalProject[]>([]);
   const [savedChats, setV1Chats] = useState<V1ChatListRow[]>([]);
-  // Cached pages and late chat events can outlive a project registration.
-  const v1Chats = useMemo(() => savedChats.filter((chat) =>
-    !chat.project_id || projectsById.has(chat.project_id)
-  ), [savedChats, projectsById]);
+  // Keep the latest edit visible while older events and PATCH responses arrive.
+  const settingsSaves = useRef(new Map<string, Promise<string | null>>());
+  const [pendingSettings, setPendingSettings] = useState<Record<string, {
+    settings: V1ChatSettings;
+    switchingModel: boolean;
+  }>>({});
+  // Timeline pages merge into the cache. An old cached chat must never
+  // recreate a removed project group, including pinned and quick chats.
+  const v1Chats = useMemo(() => savedChats
+    .filter((chat) => !chat.project_id || projectsById.has(chat.project_id))
+    .map(chat => pendingSettings[chat.id]
+      ? { ...chat, settings: pendingSettings[chat.id].settings }
+      : chat), [pendingSettings, savedChats, projectsById]);
   const [v1Runs, setV1Runs] = useState<V1Run[]>([]);
-  const [v1Tasks, setV1Tasks] = useState<V1Task[]>([]);
+  const [taskHistory, setTaskHistory] = useState<TaskHistory>({ tasks: [], next_cursor: null, expanded: false });
+  const v1Tasks = taskHistory.tasks;
+  const taskRevision = useRef(0);
+  const taskPageLoading = useRef(false);
+  const [loadingMoreTasks, setLoadingMoreTasks] = useState(false);
   const [v1Approvals, setV1Approvals] = useState<V1Approval[]>([]);
   const [v1GlobalPermissions, setV1GlobalPermissions] = useState<V1GlobalPermissions | null>(null);
   const applyGlobalPermissions = useCallback((policy: V1GlobalPermissions) => {
@@ -635,6 +750,16 @@ export function App() {
     useState<V1OrchestrationSettings | null>(null);
   const applyOrchestrationSettings = useCallback((next: V1OrchestrationSettings) => {
     setV1OrchestrationSettings((current) =>
+      !current || next.revision >= current.revision ? next : current
+    );
+  }, []);
+  const [v1PromptInjectionSettings, setV1PromptInjectionSettings] =
+    useState<V1PromptInjectionSettings | null>(null);
+  useEffect(() => {
+    if (v1PromptInjectionSettings?.developer_mode === false) clearPendingPrefixes();
+  }, [v1PromptInjectionSettings?.developer_mode]);
+  const applyPromptInjectionSettings = useCallback((next: V1PromptInjectionSettings) => {
+    setV1PromptInjectionSettings((current) =>
       !current || next.revision >= current.revision ? next : current
     );
   }, []);
@@ -656,14 +781,35 @@ export function App() {
     if (profileName) return profileName;
     const topChat = v1Chats.find((c) => c.id === topChatId || c.kind === "top");
     const topTitle = topChat?.title?.trim();
-    if (topTitle && topTitle !== "Your Subwake") {
-      return topTitle;
-    }
-    return null;
+    if (topTitle === "顶层 Subwake" || topTitle === "Your Subwake") return null;
+    return topTitle || null;
   }, [topChatId, v1Chats, v1CoordinatorProfile?.name]);
   const coordinatorNameRef = useRef<string | null>(null);
   coordinatorNameRef.current = coordinatorName;
-  const [v1Models, setV1Models] = useState<V1Model[]>([]);
+  const notificationChats = useRef(v1Chats);
+  notificationChats.current = v1Chats;
+  const [registeredModels, setV1Models] = useState<V1Model[]>([]);
+  const [serviceNames, setServiceNames] = useState<ReadonlyMap<string, string>>(new Map());
+  const supportsServices = !v1Capabilities || hasV1Feature(v1Capabilities, "model_services");
+  useEffect(() => {
+    if (!supportsServices || !registeredModels.some((m) => m.service_id)) {
+      setServiceNames((prev) => prev.size ? new Map() : prev);
+      return;
+    }
+    // Both snapshots and model.service_changed replace the catalog. Ignore
+    // stale responses when a service is renamed or rebound during a refresh.
+    let stale = false;
+    void v1Api.listModelServices().then(({ services }) => {
+      if (!stale) setServiceNames(new Map(services.map((service) => [service.id, service.name])));
+    }).catch(() => {
+      if (!stale) setServiceNames(new Map());
+    });
+    return () => { stale = true; };
+  }, [supportsServices, registeredModels]);
+  const v1Models = useMemo(
+    () => withModelProviders(registeredModels, serviceNames),
+    [registeredModels, serviceNames]
+  );
   const [v1ModelPreferences, setV1ModelPreferences] = useState<(string | null)[]>([]);
   const [v1ChatgptAuth, setV1ChatgptAuth] = useState<V1ChatgptAuthStatus | null>(null);
   const [v1CapabilitiesByModel, setV1CapabilitiesByModel] = useState<
@@ -673,6 +819,7 @@ export function App() {
   const [v1Extensions, setV1Extensions] = useState<V1ExtensionsCatalog | null>(null);
   const [v1Roles, setV1Roles] = useState<V1Role[]>([]);
   const [v1CliWorkers, setV1CliWorkers] = useState<V1AcpWorker[]>([]);
+  const [desktopRevision, setDesktopRevision] = useState(0);
   const [liveCliTurns, setLiveCliTurns] = useState<Record<string, V1CliStatusSnapshot>>({});
 
   const refreshCliWorkersState = useCallback(async () => {
@@ -704,13 +851,15 @@ export function App() {
     void refreshCliWorkersState();
   }, [backendReady, refreshCliWorkersState]);
 
-  // Per-chat caches (messages, input receipts, optimistic sends, files, streaming deltas, recovery calls, recent events)
+  // Per-chat caches (messages, input receipts, optimistic sends, files, streaming deltas, recent events)
   const [messagesByChat, setMessagesByChat] = useState<Record<string, V1Message[]>>({});
   const messagesByChatRef = useRef<Record<string, V1Message[]>>({});
   messagesByChatRef.current = messagesByChat;
   const [hasOlderMessagesByChat, setHasOlderMessagesByChat] = useState<Record<string, boolean>>({});
   const [loadingOlderChatId, setLoadingOlderChatId] = useState<string | null>(null);
   const [inputsByChat, setInputsByChat] = useState<Record<string, V1InputReceipt[]>>({});
+  const inputsByChatRef = useRef(inputsByChat);
+  inputsByChatRef.current = inputsByChat;
   const [optimisticMessagesByChat, setOptimisticMessagesByChat] = useState<
     Record<string, OptimisticUserMessage[]>
   >({});
@@ -722,7 +871,10 @@ export function App() {
   const messageJumpNonce = useRef(0);
   const [modelStartedByRun, setModelStartedByRun] = useState<Record<string, number>>({});
   const [modelRetryingByRun, setModelRetryingByRun] = useState<
-    Record<string, { attempt: number; maxAttempts?: number; waitMs?: number; reason?: string }>
+    Record<string, {
+      attempt: number; maxAttempts?: number; waitMs?: number; reason?: string;
+      stage?: "restoring" | "compacting";
+    }>
   >({});
   const [filesById, setFilesById] = useState<Record<string, V1File>>({});
   const [streamingDeltasByRun, setStreamingDeltasByRun] = useState<StreamingDeltaMap>({});
@@ -749,13 +901,11 @@ export function App() {
       if (oldest !== undefined) chatMap.delete(oldest);
     }
   }, []);
-  const [recoveryCallsByRun, setRecoveryCallsByRun] = useState<Record<string, V1UncertainCall[]>>(
-    {}
-  );
   const [recentEvents, setRecentEvents] = useState<SessionEvent[]>([]);
 
   // Refresh nonces driven by SSE events
   const [summaryRefreshNonce, setSummaryRefreshNonce] = useState<number>(0);
+  const [importedSkillId, setImportedSkillId] = useState<string | null>(null);
   const [extensionsRefreshNonce, setExtensionsRefreshNonce] = useState<number>(0);
   const [qqBridgeRefreshNonce, setQqBridgeRefreshNonce] = useState<number>(0);
   const [focusPluginRequest, setFocusPluginRequest] = useState<{
@@ -763,6 +913,8 @@ export function App() {
     nonce: number;
   } | null>(null);
   const [rolesRefreshNonce, setRolesRefreshNonce] = useState<number>(0);
+  const [focusRoleRequest, setFocusRoleRequest] = useState<{ id: string; nonce: number } | null>(null);
+  const { usage, showReferences, closeUsage } = useExtensionReferences();
   const [v1OAuthEvent, setV1OAuthEvent] = useState<{
     serverId: string;
     status: string;
@@ -782,18 +934,23 @@ export function App() {
   const [newTarget, setNewTarget] = useState<NewChatTarget | null>(() =>
     readStorage<NewChatTarget | null>(LS_TARGET, { kind: "loose" })
   );
-  const [draftSettings, setDraftSettings] = useState<V1ChatSettings>(defaultV1ChatSettings);
+  const [draftSettings, setDraftSettings] = useState<V1ChatSettings>(() => restoreDraftSettings(false, newTarget));
   const [pollError, setPollError] = useState<string>("");
   const [operationError, setOperationError] = useState<string>("");
 
   // Modals & overlays
   const [commandOpen, setCommandOpen] = useState<boolean>(false);
+  const [draftsOnly, setDraftsOnly] = useState(false);
+  const draftKeys = React.useSyncExternalStore(observeDrafts, unsentDraftKeys);
+  useEffect(() => { if (!commandOpen) setDraftsOnly(false); }, [commandOpen]);
   const [historyOpen, setHistoryOpen] = useState<boolean>(false);
+  const [historySearch, setHistorySearch] = useState<{ query: string } | null>(null);
   const [modelsOpen, setModelsOpen] = useState<boolean>(false);
   const [modelsInitialAdding, setModelsInitialAdding] = useState<boolean>(false);
   const [modelsEditId, setModelsEditId] = useState<string | null>(null);
   const [summarySessionId, setSummarySessionId] = useState<string | null>(null);
   const [renameSession, setRenameSession] = useState<SessionSummary | null>(null);
+  const [branchSource, setBranchSource] = useState<BranchSource | null>(null);
   const [renameSaving, setRenameSaving] = useState<boolean>(false);
   const [renameError, setRenameError] = useState<string>("");
   const [artifactPreview, setArtifactPreview] = useState<(MediaPreview & { file_id?: string }) | null>(
@@ -805,13 +962,18 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
-  const pushToast = useCallback((message: string, tone: ToastTone = "info") => {
-    const id = makeRequestId();
-    setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
+  const pushToast = useCallback((message: string, tone: ToastTone = "info",
+    options?: { id: string; actionLabel?: string; onAction?: () => void }) => {
+    // Repeated confirmations extend one toast. Keep distinct messages and
+    // actions such as undo on independent timers.
+    const id = options?.id ?? (tone === "done" ? "done:" + message : makeRequestId());
+    const previous = toastTimers.current.get(id);
+    if (previous) clearTimeout(previous);
+    setToasts((prev) => [...prev.filter((item) => item.id !== id).slice(-3), { ...options, id, message, tone }]);
     const timer = setTimeout(() => {
       setToasts((prev) => prev.filter((item) => item.id !== id));
       toastTimers.current.delete(id);
-    }, 3600);
+    }, options?.onAction ? 9000 : 3600);
     toastTimers.current.set(id, timer);
   }, []);
   pushToastRef.current = pushToast;
@@ -829,7 +991,10 @@ export function App() {
 
   const handlePageNotify = useCallback(
     (msg: string, tone: "info" | "success" | "error" = "info") => {
-      pushToast(msg, tone === "success" ? "done" : tone);
+      // Frequent save acknowledgements share one slot. Keep actionable
+      // notifications (e.g. undo) and errors independent.
+      pushToast(msg, tone === "success" ? "done" : tone,
+        tone === "success" ? { id: "page-success" } : undefined);
     },
     [pushToast]
   );
@@ -914,62 +1079,109 @@ export function App() {
     }
   }, [chatDensity]);
 
-  // Resizable split-pane drag controller
-  const startPaneResize = useCallback(
-    (which: "sidebar" | "inspector", event: React.PointerEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      const startX = event.clientX;
-      const initialW = which === "sidebar" ? sidebarWidth : inspectorWidth;
-      setDraggingHandle(which);
-      document.body.classList.add("cy-is-resizing");
+  const resizeSidebar = useCallback((next: number) => {
+    setSidebarWidth(next);
+    try { localStorage.setItem(LS_SIDEBAR_W, String(next)); } catch { /* Session only. */ }
+  }, []);
 
-      const onMove = (moveEvent: PointerEvent) => {
-        const dx = moveEvent.clientX - startX;
-        if (which === "sidebar") {
-          const next = Math.max(210, Math.min(420, Math.round(initialW + dx)));
-          setSidebarWidth(next);
-          try {
-            localStorage.setItem(LS_SIDEBAR_W, String(next));
-          } catch {
-            // ignore
-          }
-        } else {
-          const next = Math.max(280, Math.min(620, Math.round(initialW - dx)));
-          setInspectorWidth(next);
-          try {
-            localStorage.setItem(LS_INSPECTOR_W, String(next));
-          } catch {
-            // ignore
-          }
-        }
-      };
-
-      const onUp = () => {
-        setDraggingHandle(null);
-        document.body.classList.remove("cy-is-resizing");
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onUp);
-        window.removeEventListener("pointercancel", onUp);
-      };
-
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onUp);
-      window.addEventListener("pointercancel", onUp);
-    },
-    [sidebarWidth, inspectorWidth]
+  const [quickSidebarOpen, setQuickSidebarOpen] = useState(() =>
+    readStorage<boolean>("subwake-quick-sidebar-open", true)
   );
-
+  // Keep the preferred dock and sidebar widths. Window resizing only changes
+  // the displayed layout, so widening the window restores the user's settings.
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const revealSidebarOnReturn = useRef(false);
+  const [detailVisible, setDetailVisible] = useState(false);
+  const [quickDetailVisible, setQuickDetailVisible] = useState(false);
+  useEffect(() => {
+    const resize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener("resize", resize);
+    return () => window.removeEventListener("resize", resize);
+  }, []);
+  const splitChat = browserDockOpen && (activePage === "quick" || activePage === "subwake");
+  const sideWidth = activePage === "quick" ? Math.min(340, Math.max(240, sidebarWidth)) : sidebarWidth + 2;
+  const preferredSidebar = activePage === "quick" ? quickSidebarOpen : sidebarOpen;
+  const availableWidth = windowWidth - 64; // Navigation rail and split handles
+  const minChatWidth = 428;
+  const detailOpen = activePage === "quick" ? quickDetailVisible : activePage === "subwake" && detailVisible;
+  // Keep the user's sidebar preference. When a panel needs space, temporarily
+  // offer the conversation list from the title-bar button as a drawer.
+  const compactSplit = splitChat
+    ? availableWidth - sideWidth < minChatWidth + 400
+    : (activePage === "quick" || activePage === "subwake") &&
+      availableWidth - sideWidth < (detailOpen ? 800 : minChatWidth);
+  const visibleSidebar = compactSplit ? drawerOpen : preferredSidebar;
+  const sidebarMax = Math.min(420, Math.max(210,
+    availableWidth - 2 - (splitChat ? minChatWidth + 400 : detailOpen ? 800 : minChatWidth)));
+  const sidebarResize = usePaneResize({
+    enabled: activePage === "subwake" && sidebarOpen && !compactSplit && !ui3dMode,
+    side: "left", width: sidebarWidth, min: 210, max: sidebarMax,
+    reset: DEFAULT_SIDEBAR_W, onResize: resizeSidebar,
+  });
+  useEffect(() => {
+    if (!sidebarResize.dragging) return;
+    document.body.classList.add("cy-is-resizing");
+    return () => document.body.classList.remove("cy-is-resizing");
+  }, [sidebarResize.dragging]);
+  const maxDockWidth = availableWidth - (splitChat && visibleSidebar && !compactSplit ? sideWidth : 0) - minChatWidth;
+  const renderedDockWidth = Math.min(browserDockWidth, Math.max(360, maxDockWidth));
+  useEffect(() => {
+    const reveal = revealSidebarOnReturn.current && activePage === "subwake";
+    revealSidebarOnReturn.current = false;
+    setDrawerOpen(reveal && compactSplit);
+    if (reveal && !compactSplit) {
+      setSidebarOpen(true);
+      try { localStorage.setItem(LS_SIDEBAR, "true"); } catch { /* session only */ }
+    }
+  }, [compactSplit, activePage, selectedSessionId, selectedQuickChatId, isNewDraft, isNewQuickDraft]);
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const dismiss = (event: PointerEvent) => {
+      if (!(event.target as Element)?.closest(".cy-sidebar, .cy-quick-sb, .cy-tb-icon-btn")) setDrawerOpen(false);
+    };
+    const close = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDrawerOpen(false);
+    };
+    document.addEventListener("pointerdown", dismiss, true);
+    document.addEventListener("keydown", close);
+    return () => {
+      document.removeEventListener("pointerdown", dismiss, true);
+      document.removeEventListener("keydown", close);
+    };
+  }, [drawerOpen]);
   const handleToggleSidebar = useCallback(() => {
-    setSidebarOpen((prev) => {
+    if (activePage !== "quick" && activePage !== "subwake") {
+      revealSidebarOnReturn.current = true;
+      setActivePage("subwake");
+      return;
+    }
+    if (compactSplit) {
+      setDrawerOpen(open => !open);
+      return;
+    }
+    const quick = activePage === "quick";
+    const toggle = quick ? setQuickSidebarOpen : setSidebarOpen;
+    toggle((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem(LS_SIDEBAR, JSON.stringify(next));
+        localStorage.setItem(quick ? "subwake-quick-sidebar-open" : LS_SIDEBAR, JSON.stringify(next));
       } catch {
         // ignore
       }
       return next;
     });
-  }, []);
+  }, [activePage, compactSplit, setActivePage]);
+
+  const openStandalone = useCallback(() => {
+    setActivePage("subwake");
+    setOperationError("");
+    setIsNewDraft(true);
+    setSelectedSessionId(null);
+    setNewTarget({ kind: "loose" });
+    setDraftSettings(restoreDraftSettings(false, null));
+    focusDraft(newDraftKey(false));
+  }, [setActivePage]);
 
   const handleChangeAsideMode = useCallback((mode: AsideMode) => {
     setAsideMode(mode);
@@ -1007,25 +1219,27 @@ export function App() {
     }
   }, [newTarget]);
 
-  // Automations running badge subscription
+  useEffect(() => {
+    try {
+      localStorage.setItem(LS_QUICK_TARGET, JSON.stringify(quickNewTarget));
+    } catch { /* local storage unavailable */ }
+  }, [quickNewTarget]);
+
+  // Older desktop schedules remain managed by one scheduler. Surface the same
+  // snapshot in both the work panel and the running badge.
   useEffect(() => {
     if (!bridgeAvailable) return;
     let active = true;
-    const countRunning = (list: Array<{ lastStatus?: string }>) =>
-      list.filter((item) => item.lastStatus === "running").length;
-    void desktopBridge
-      .listAutomations()
-      .then((list) => {
-        if (active && Array.isArray(list)) {
-          setRunningAutomationsCount(countRunning(list));
-        }
-      })
-      .catch(() => {});
+    let updated = false;
     const offAuto = desktopBridge.onAutomationsUpdated((list) => {
-      if (Array.isArray(list)) {
-        setRunningAutomationsCount(countRunning(list));
+      if (active && Array.isArray(list)) {
+        updated = true;
+        setLegacyAutomations(list);
       }
     });
+    void desktopBridge.listAutomations().then((list) => {
+      if (active && !updated && Array.isArray(list)) setLegacyAutomations(list);
+    }).catch(() => {});
     return () => {
       active = false;
       offAuto();
@@ -1042,6 +1256,12 @@ export function App() {
       } else if (payload.page) {
         const target = ((payload.page as string) === "codex" ? "quick" : payload.page) as AppPageId;
         if (VALID_PAGES.has(target)) {
+          if (target === "automations") {
+            setAutomationsWorkTab("work");
+            setWorkJump(null);
+            setDeliveryJump(payload.deliverySeq ?? null);
+            if (payload.deliverySeq) setDeliveryRevision(n => n + 1);
+          }
           setActivePage(target);
         }
       }
@@ -1050,8 +1270,7 @@ export function App() {
 
   // Window state & native Electron menu subscriptions
   const createProjectRef = useRef<(() => Promise<void>) | null>(null);
-  const activePageRef = useRef<AppPageId>(activePage);
-  activePageRef.current = activePage;
+  const toggleInspectorRef = useRef<(() => void) | null>(null);
   useEffect(() => {
     if (!bridgeAvailable) return;
     let active = true;
@@ -1069,7 +1288,7 @@ export function App() {
       else if (cmd === "open-plugins") setActivePage("plugins");
       else if (cmd === "open-mcp") setActivePage("mcp");
       else if (cmd === "open-agents") setActivePage("agents");
-      else if (cmd === "open-automations") setActivePage("automations");
+      else if (cmd === "open-automations") openWorkItem();
       else if (cmd === "open-settings") setActivePage("settings");
       else if (cmd === "open-models") {
         setModelsInitialAdding(false);
@@ -1078,50 +1297,30 @@ export function App() {
       } else if (cmd === "open-history") setHistoryOpen(true);
       else if (cmd === "command-palette") setCommandOpen((v) => !v);
       else if (cmd === "toggle-sidebar") handleToggleSidebar();
-      else if (cmd === "toggle-workspace") {
-        if (activePageRef.current === "quick") {
-          setQuickAsideMode((prev) => {
-            const next: AsideMode = prev === "collapsed" ? "normal" : "collapsed";
-            try {
-              localStorage.setItem(LS_QUICK_ASIDE, next);
-            } catch {
-              // ignore
-            }
-            return next;
-          });
-        } else {
-          setAsideMode((prev) => {
-            const next: AsideMode = prev === "collapsed" ? "normal" : "collapsed";
-            try {
-              localStorage.setItem(LS_ASIDE, next);
-            } catch {
-              // ignore
-            }
-            return next;
-          });
-        }
-      } else if (cmd === "new-project") {
+      else if (cmd === "toggle-workspace") toggleInspectorRef.current?.();
+      else if (cmd === "new-project") {
         setActivePage("subwake");
         void createProjectRef.current?.();
-      } else if (cmd === "new-chat") {
-        setActivePage("subwake");
-        setIsNewDraft(true);
-        setSelectedSessionId(null);
-        setNewTarget({ kind: "loose" });
-      }
+      } else if (cmd === "new-chat") openStandalone();
     });
     return () => {
       active = false;
       offWindow();
       offMenu();
     };
-  }, [bridgeAvailable, handleToggleSidebar]);
+  }, [bridgeAvailable, handleToggleSidebar, openStandalone, openWorkItem]);
 
   /* ============================================================================
    * Rust v1 Backend Bootstrap, Snapshot Sync & SSE Event Engine
    * ========================================================================== */
 
   const lastSeqRef = useRef<number>(0);
+  const streamStarted = useRef(false);
+  const streamRequested = useRef(false);
+  const refreshGuard = useMemo(() => createRefreshGuard(), []);
+  const refreshApprovals = useCallback(() => {
+    void refreshGuard.load("approvals", v1Api.listApprovals, (r) => setV1Approvals(r.approvals || []));
+  }, [refreshGuard]);
   const modelPreferenceSeqRef = useRef(0);
   const activeChatIdRef = useRef<string | null>(null);
   const v1CapabilitiesRef = useRef<V1Capabilities | null>(null);
@@ -1129,6 +1328,7 @@ export function App() {
 
   const loadModelCapabilities = useCallback(
     async (models: V1Model[], caps: V1Capabilities | null) => {
+      const current = refreshGuard.begin("modelCapabilities");
       if (!models.length) {
         setV1CapabilitiesByModel({});
         return;
@@ -1150,22 +1350,28 @@ export function App() {
       for (const entry of entries) {
         if (entry) next[entry[0]] = entry[1];
       }
-      setV1CapabilitiesByModel(next);
+      if (current()) setV1CapabilitiesByModel(next);
     },
-    []
+    [refreshGuard]
   );
 
   const refreshModelCatalog = useCallback(async () => {
+    const current = refreshGuard.begin("models");
     const { models = [] } = await v1Api.listModels();
-    setV1Models(models);
-    void loadModelCapabilities(models, v1CapabilitiesRef.current);
+    if (current()) {
+      setV1Models(models);
+      void loadModelCapabilities(models, v1CapabilitiesRef.current);
+    }
     return models;
-  }, [loadModelCapabilities]);
+  }, [loadModelCapabilities, refreshGuard]);
 
   const mergeV1ChatRows = useCallback((incoming: V1ChatListRow[]) => {
     setV1Chats((prev) => {
       const map = new Map(prev.map((c) => [c.id, c]));
-      for (const row of incoming) map.set(row.id, row);
+      for (const row of incoming) {
+        const prior = map.get(row.id);
+        if (!prior || row.updated_at >= prior.updated_at) map.set(row.id, row);
+      }
       return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
     });
   }, []);
@@ -1217,33 +1423,112 @@ export function App() {
     [updateStreamingDeltas]
   );
 
-  const syncChatTimeline = useCallback(
-    async (chatId: string) => {
-      if (!chatId) return;
-      const gen = (chatTimelineGenRef.current.get(chatId) || 0) + 1;
-      chatTimelineGenRef.current.set(chatId, gen);
+  const refreshQueue = useMemo(() => createChatRefreshQueue(80, (err) =>
+    setPollError(err instanceof Error ? err.message : String(err))
+  ), []);
+  const refreshTasks = useCallback(() => {
+    const revision = ++taskRevision.current;
+    refreshQueue.add("tasks", async () => {
       try {
-        const [msgRes, inpRes] = await Promise.all([
-          v1Api.getChatMessages(chatId, { limit: 200 }),
-          v1Api.getChatInputs(chatId, { limit: 200 }),
-        ]);
-        const incomingMessages = msgRes.messages || [];
-        const incomingInputs = inpRes.inputs || [];
-        setMessagesByChat((prev) => ({
-          ...prev,
-          [chatId]: mergeV1MessagesMonotonic(prev[chatId], incomingMessages),
-        }));
-        setInputsByChat((prev) => ({
-          ...prev,
-          [chatId]: mergeV1InputsMonotonic(prev[chatId], incomingInputs),
-        }));
-        pruneConfirmedOptimistic(chatId, incomingMessages, incomingInputs);
-        pruneSettledStreamingDeltas(chatId, incomingMessages);
+        const head = await v1Api.listTasks({ limit: 200, include_active: true });
+        if (revision === taskRevision.current) setTaskHistory(prev => refreshTaskHistory(prev, head));
       } catch {
-        // Ignore transient background refresh failures; next event or retry will resync
+        // Keep the last known list during a disconnect. Resync reloads it.
       }
+    });
+  }, [refreshQueue]);
+
+  const loadMoreTasks = useCallback(async () => {
+    const cursor = taskHistory.next_cursor;
+    if (!cursor || taskPageLoading.current) return;
+    taskPageLoading.current = true;
+    setLoadingMoreTasks(true);
+    try {
+      const page = await v1Api.listTasks({ cursor, limit: 200 });
+      setTaskHistory(prev => appendTaskHistory(prev, cursor, page));
+    } catch (error) {
+      pushToast(error instanceof Error ? error.message : String(error), "error");
+    } finally {
+      taskPageLoading.current = false;
+      setLoadingMoreTasks(false);
+    }
+  }, [taskHistory.next_cursor, pushToast]);
+  const readReceipts = useMemo(() => createReadReceiptQueue(
+    (id, through) => v1Api.patchChat(id, { read_through: through }),
+    (id, updated) => setV1Chats(prev => prev.map(c =>
+      c.id === id && updated.read_seq >= c.read_seq && updated.updated_at >= c.updated_at
+        ? { ...c, read_seq: updated.read_seq, unread: 0 }
+        : c
+    )),
+  ), []);
+  useEffect(() => () => {
+    refreshQueue.clear();
+    readReceipts.clear();
+  }, [refreshQueue, readReceipts]);
+  const loadingDetails = useRef(new Set<string>());
+  const dirtyDetails = useRef(new Set<string>());
+
+  const refreshChatRow = useCallback((chatId?: string | null) => {
+    if (!chatId) return;
+    refreshQueue.add("row:" + chatId, async () => {
+      const result = await v1Api.listChats({ chat_id: chatId, archived: true, limit: 1 }).catch(() => null);
+      if (result?.chats?.length) mergeV1ChatRows(result.chats);
+    });
+  }, [refreshQueue, mergeV1ChatRows]);
+
+  const syncChatTimeline = useCallback(
+    (chatId: string) => {
+      if (!chatId) return;
+      refreshQueue.add("timeline:" + chatId, async () => {
+        if (loadingDetails.current.has(chatId)) {
+          dirtyDetails.current.add(chatId);
+          return;
+        }
+        const gen = chatTimelineGenRef.current.get(chatId);
+        const limit = 200;
+        const messages = messagesByChatRef.current[chatId] ?? [];
+        const inputs = inputsByChatRef.current[chatId] ?? [];
+        // Pending receipts can change in place after a steer. Re-read from the
+        // earliest pending input, even when there are no new input sequences.
+        const firstPending = inputs.find(i => i.state === "pending");
+        let inputCursor = firstPending ? firstPending.seq - 1 : inputs.at(-1)?.seq;
+        let messageCursor = messages.at(-1)?.seq;
+        try {
+          const [msgRes, inpRes] = await Promise.all([
+            v1Api.getChatMessages(chatId, { after: messageCursor, limit }),
+            v1Api.getChatInputs(chatId, { after: inputCursor, limit }),
+          ]);
+          if (chatTimelineGenRef.current.get(chatId) !== gen) return;
+          const incomingMessages = msgRes.messages || [];
+          const incomingInputs = inpRes.inputs || [];
+          let batch = incomingMessages;
+          while (messageCursor != null && batch.length === limit && batch[0].seq > messageCursor) {
+            messageCursor = batch[batch.length - 1].seq;
+            batch = (await v1Api.getChatMessages(chatId, { after: messageCursor, limit })).messages;
+            if (chatTimelineGenRef.current.get(chatId) !== gen) return;
+            incomingMessages.push(...batch);
+          }
+          let receipts = incomingInputs;
+          while (inputCursor != null && receipts.length === limit && receipts[0].seq > inputCursor) {
+            inputCursor = receipts[receipts.length - 1].seq;
+            receipts = (await v1Api.getChatInputs(chatId, { after: inputCursor, limit })).inputs;
+            if (chatTimelineGenRef.current.get(chatId) !== gen) return;
+            incomingInputs.push(...receipts);
+          }
+          if (incomingMessages.length) setMessagesByChat((prev) => ({
+            ...prev, [chatId]: mergeV1MessagesMonotonic(prev[chatId], incomingMessages),
+          }));
+          if (incomingInputs.length) setInputsByChat((prev) => ({
+            ...prev, [chatId]: mergeV1InputsMonotonic(prev[chatId], incomingInputs),
+          }));
+          pruneConfirmedOptimistic(chatId, incomingMessages, incomingInputs);
+          pruneSettledStreamingDeltas(chatId, incomingMessages);
+        } catch {
+          // A later stream event or reconnect will reconcile a transient error.
+        }
+      });
     },
-    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas]
+    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas, refreshQueue]
   );
 
   const loadChatDetails = useCallback(
@@ -1251,6 +1536,7 @@ export function App() {
       if (!chatId) return;
       const gen = (chatTimelineGenRef.current.get(chatId) || 0) + 1;
       chatTimelineGenRef.current.set(chatId, gen);
+      loadingDetails.current.add(chatId);
       const PAGE_SIZE = 300;
       const countVisible = (list: V1Message[]) =>
         list.reduce((acc, m) => {
@@ -1289,6 +1575,7 @@ export function App() {
           visibleCount = countVisible(collected);
           pagesFetched += 1;
         }
+        if (chatTimelineGenRef.current.get(chatId) !== gen) return;
         const incomingMessages = collected;
         const incomingInputs = inpRes.inputs || [];
         const prevOldest = messagesByChatRef.current[chatId]?.[0]?.seq;
@@ -1296,7 +1583,9 @@ export function App() {
         const hasMore = lastBatch.length >= PAGE_SIZE;
         setMessagesByChat((prev) => ({
           ...prev,
-          [chatId]: mergeV1MessagesMonotonic(prev[chatId], incomingMessages),
+          [chatId]: hasMore && newOldest != null
+            ? [...(prev[chatId] || []).filter(m => m.seq < newOldest), ...incomingMessages]
+            : incomingMessages,
         }));
         setHasOlderMessagesByChat((prev) => {
           if (prev[chatId] === false && typeof prevOldest === "number" && (typeof newOldest !== "number" || newOldest >= prevOldest)) {
@@ -1306,7 +1595,7 @@ export function App() {
         });
         setInputsByChat((prev) => ({
           ...prev,
-          [chatId]: mergeV1InputsMonotonic(prev[chatId], incomingInputs),
+          [chatId]: incomingInputs,
         }));
         pruneConfirmedOptimistic(chatId, incomingMessages, incomingInputs);
         pruneSettledStreamingDeltas(chatId, incomingMessages);
@@ -1318,20 +1607,7 @@ export function App() {
           });
         }
         if (runRes.runs?.length) {
-          setV1Runs((prev) => {
-            const map = new Map(prev.map((r) => [r.id, r]));
-            for (const r of runRes.runs) map.set(r.id, r);
-            return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
-          });
-          const needsRec = runRes.runs.find((r) => r.state === "needs_recovery");
-          if (needsRec) {
-            void v1Api
-              .getRunRecovery(needsRec.id)
-              .then((rec) =>
-                setRecoveryCallsByRun((prev) => ({ ...prev, [needsRec.id]: rec.calls || [] }))
-              )
-              .catch(() => {});
-          }
+          setV1Runs((prev) => mergeV1RunUpdates(prev, runRes.runs));
         }
         setPollError("");
       } catch (err) {
@@ -1343,9 +1619,14 @@ export function App() {
           return;
         }
         setPollError(message);
+      } finally {
+        if (chatTimelineGenRef.current.get(chatId) === gen) {
+          loadingDetails.current.delete(chatId);
+          if (dirtyDetails.current.delete(chatId)) syncChatTimeline(chatId);
+        }
       }
     },
-    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas, topChatId]
+    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas, topChatId, syncChatTimeline]
   );
 
   const handleLoadOlderMessages = useCallback(async (chatId: string) => {
@@ -1356,6 +1637,7 @@ export function App() {
       setHasOlderMessagesByChat((prev) => ({ ...prev, [chatId]: false }));
       return;
     }
+    const gen = chatTimelineGenRef.current.get(chatId);
     setLoadingOlderChatId(chatId);
     const PAGE_SIZE = 300;
     try {
@@ -1364,6 +1646,7 @@ export function App() {
       let hasMore = false;
       for (let page = 0; page < 3; page += 1) {
         const res = await v1Api.getChatMessages(chatId, { before: cursor, limit: PAGE_SIZE });
+        if (chatTimelineGenRef.current.get(chatId) !== gen) return;
         const batch = res.messages || [];
         hasMore = batch.length >= PAGE_SIZE;
         if (batch.length === 0) {
@@ -1401,14 +1684,22 @@ export function App() {
   const refreshV1Snapshot = useCallback(
     async (options?: { startStream?: boolean }) => {
       if (!bridgeAvailable) return;
+      const projectVersion = projectRevision.current;
+      const taskVersion = taskRevision.current;
+      if (options?.startStream) streamRequested.current = true;
+      const current = refreshGuard.begin("snapshot");
+      const modelsCurrent = refreshGuard.begin("models");
+      const approvalsCurrent = refreshGuard.begin("approvals");
+      const summaryCurrent = refreshGuard.begin("summary");
+      // Loading extensions may scan the filesystem. Chat and SSE do not depend on it.
+      void refreshGuard.load("extensions", v1Api.getExtensions, setV1Extensions);
+      void refreshGuard.load("roles", v1Api.listRoles, (r) => setV1Roles(r.roles || []));
       try {
-        const revision = projectRevision.current;
-        const [capsRes, snapRes, extRes, rolesRes] = await Promise.allSettled([
+        const [capsRes, snapRes] = await Promise.allSettled([
           v1Api.capabilities(),
           v1Api.state(),
-          v1Api.getExtensions(),
-          v1Api.listRoles(),
         ]);
+        if (!current()) return;
 
         let resolvedCaps = v1CapabilitiesRef.current;
         if (capsRes.status === "fulfilled") {
@@ -1416,15 +1707,10 @@ export function App() {
           setV1Capabilities(capsRes.value);
         }
 
-        if (extRes.status === "fulfilled") {
-          setV1Extensions(extRes.value);
-        }
-        if (rolesRes.status === "fulfilled") {
-          setV1Roles(rolesRes.value.roles || []);
-        }
         if (hasV1Feature(resolvedCaps, "chatgpt_auth")) {
-          void v1Api.getChatgptAuth().then(setV1ChatgptAuth).catch(() => {});
+          void refreshGuard.load("auth", v1Api.getChatgptAuth, setV1ChatgptAuth);
         } else {
+          refreshGuard.begin("auth");
           setV1ChatgptAuth(null);
         }
 
@@ -1432,16 +1718,21 @@ export function App() {
           const snap = snapRes.value;
           const prevSeq = lastSeqRef.current;
           const snapCursor = snap.cursor || 0;
-          lastSeqRef.current = Math.max(prevSeq, snapCursor);
+          lastSeqRef.current = streamCursorAfterSnapshot(streamStarted.current, prevSeq, snapCursor);
           setTopChatId(snap.top_chat_id || "top");
-          if (revision === projectRevision.current) {
+          if (projectVersion === projectRevision.current) {
             setV1Projects(snap.projects || []);
             setProjectsLoaded(true);
           }
           mergeV1ChatRows(snap.chats || []);
-          setV1Tasks(snap.tasks || []);
-          setV1Runs(snap.runs || []);
-          setV1Approvals(snap.approvals || []);
+          if (taskVersion === taskRevision.current) {
+            setTaskHistory(prev => refreshTaskHistory(prev, {
+              tasks: snap.tasks || [], next_cursor: snap.tasks_next_cursor ?? null,
+            }));
+          }
+          // A run can finish or an approval can be resolved while /state is in flight.
+          if (snapCursor >= prevSeq) setV1Runs(snap.runs || []);
+          if (approvalsCurrent()) setV1Approvals(snap.approvals || []);
           if (snap.global_permissions) {
             applyGlobalPermissions(snap.global_permissions);
           }
@@ -1453,6 +1744,11 @@ export function App() {
               normalizeOrchestrationSettings(snap.orchestration_settings)
             );
           }
+          if (snap.prompt_injection_settings) {
+            applyPromptInjectionSettings(
+              normalizePromptInjectionSettings(snap.prompt_injection_settings)
+            );
+          }
           if (snap.coordinator_profile && typeof snap.coordinator_profile.name === "string") {
             applyCoordinatorProfile(snap.coordinator_profile);
           } else if (typeof snap.coordinator_name === "string" && snap.coordinator_name.trim()) {
@@ -1462,8 +1758,11 @@ export function App() {
               revision: 0,
             });
           }
-          setV1Models(snap.models || []);
-          setV1SummarySettings(snap.summary_settings || null);
+          if (modelsCurrent()) {
+            setV1Models(snap.models || []);
+            void loadModelCapabilities(snap.models || [], resolvedCaps);
+          }
+          if (summaryCurrent()) setV1SummarySettings(snap.summary_settings || null);
           if (snap.cursor >= modelPreferenceSeqRef.current) {
             modelPreferenceSeqRef.current = snap.cursor;
             setV1ModelPreferences(snap.model_preferences ?? []);
@@ -1471,27 +1770,24 @@ export function App() {
           setSidebarError("");
           setPollError("");
 
-          void loadModelCapabilities(snap.models || [], resolvedCaps);
-
           setSelectedSessionId((prev) => prev || snap.top_chat_id || null);
-          // If snapshot advanced past our SSE cursor, reconcile active chat so skipped SSE events never drop messages
+          // Show the latest timeline immediately, even while the stream catches up.
           if (snapCursor > prevSeq && activeChatIdRef.current) {
             void syncChatTimeline(activeChatIdRef.current);
           }
-          // Load recovery calls for any run currently in needs_recovery
-          for (const run of snap.runs || []) {
-            if (run.state === "needs_recovery") {
-              void v1Api
-                .getRunRecovery(run.id)
-                .then((rec) =>
-                  setRecoveryCallsByRun((prev) => ({ ...prev, [run.id]: rec.calls || [] }))
-                )
-                .catch(() => {});
-            }
-          }
 
-          if (options?.startStream) {
-            void desktopBridge.v1StreamStart(snap.cursor || 0).catch(() => {});
+          if (streamRequested.current) {
+            streamRequested.current = false;
+            streamStarted.current = true;
+            try {
+              const stream = await desktopBridge.v1StreamStart(lastSeqRef.current);
+              if (!stream.ok) throw new Error(tRef.current("app.syncUnavailable"));
+            } catch {
+              if (prevSseStateRef.current === "disconnected") {
+                streamRequested.current = true;
+                setPollError(tRef.current("app.syncUnavailable"));
+              }
+            }
           }
         } else {
           const msg =
@@ -1506,7 +1802,7 @@ export function App() {
         setSidebarError(msg);
       }
     },
-    [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows, syncChatTimeline]
+    [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, applyPromptInjectionSettings, bridgeAvailable, loadModelCapabilities, mergeV1ChatRows, refreshGuard, syncChatTimeline]
   );
 
   const bootstrapBackend = useCallback(async () => {
@@ -1539,6 +1835,8 @@ export function App() {
     void bootstrapBackend();
   }, [bootstrapBackend]);
 
+  const streamRecovery = useStreamRecovery(backendReady && !backendBooting, sseStatus.state, refreshV1Snapshot);
+
   // Fetch Quick Chat list via GET /chats?mode=quick
   const fetchQuickChats = useCallback(
     async (opts?: { cursor?: string | null; append?: boolean }) => {
@@ -1553,6 +1851,7 @@ export function App() {
             quickProjectFilter && quickProjectFilter !== "__standalone__"
               ? quickProjectFilter
               : undefined,
+          unassigned: quickProjectFilter === "__standalone__" || undefined,
           search: quickSearchQuery.trim() || undefined,
           archived: quickShowArchived ? true : undefined,
           cursor: opts?.cursor || undefined,
@@ -1634,6 +1933,14 @@ export function App() {
     ? (isNewQuickDraft ? quickNewTarget : null)
     : (isNewDraft ? newTarget : null);
   const activeDraftSettings = isQuickView ? quickDraftSettings : draftSettings;
+  const defaultFor = useCallback(
+    (settings: V1ChatSettings, top: boolean) => chatModelDefault(settings, top, v1Roles, v1OrchestrationSettings),
+    [v1Roles, v1OrchestrationSettings]
+  );
+  const modelDefault = useMemo(
+    () => defaultFor(activeChat?.settings ?? activeDraftSettings, activeChat?.kind === "top"),
+    [activeChat, activeDraftSettings, defaultFor]
+  );
 
   activeChatIdRef.current = activeChat?.id || null;
 
@@ -1643,13 +1950,13 @@ export function App() {
       target?.kind === "project" && target.projectId && !projectsById.has(target.projectId);
     if (removed(newTarget)) {
       setNewTarget({ kind: "loose" });
-      setDraftSettings(defaultV1ChatSettings(v1IntensitySettings));
+      setDraftSettings(restoreDraftSettings(false, null));
       setIsNewDraft(false);
       if (isNewDraft) setSelectedSessionId(topChatId);
     }
     if (removed(quickNewTarget)) {
       setQuickNewTarget({ kind: "loose" });
-      setQuickDraftSettings(defaultV1ChatSettings(v1IntensitySettings));
+      setQuickDraftSettings(restoreDraftSettings(true, null));
     }
     if (quickProjectFilter && quickProjectFilter !== "__standalone__" && !projectsById.has(quickProjectFilter)) {
       setQuickProjectFilter("");
@@ -1687,6 +1994,51 @@ export function App() {
     return () => { current = false; };
   }, [backendReady, v1Capabilities, projectsLoaded, projectsById, restoredSelection, activeChat?.id, isQuickView, topChatId, mergeV1ChatRows]);
 
+  // A range edit can remove old, already paged-in rows or insert them below the
+  // incremental cursor. Replace the timeline and reject every pre-edit response.
+  // HTTP and SSE may arrive in either order. Apply each revision only once.
+  const historyRevisions = useRef(new Map<string, number>());
+  const quickHistoryRefresh = useRef<() => void>(() => {});
+  quickHistoryRefresh.current = () => {
+    if (quickPageVisible && quickSearchQuery.trim()) void fetchQuickChats();
+  };
+  const handleHistoryChange = useCallback((id: string, revision?: number, activity?: unknown) => {
+    if (revision !== undefined) {
+      if ((historyRevisions.current.get(id) ?? 0) >= revision) return;
+      historyRevisions.current.set(id, revision);
+      setV1Chats(prev => prev.map(chat => chat.id === id && (chat.history_revision ?? 0) < revision
+        ? { ...chat, history_revision: revision } : chat));
+    }
+    readReceipts.cancel(id);
+    chatTimelineGenRef.current.set(id, (chatTimelineGenRef.current.get(id) ?? 0) + 1);
+    loadingDetails.current.delete(id);
+    dirtyDetails.current.delete(id);
+    settledStreamKeysByChatRef.current.delete(id);
+    updateStreamingDeltas(prev => Object.fromEntries(
+      Object.entries(prev).filter(([, delta]) => delta.chatId !== id)
+    ));
+    setMessagesByChat(prev => ({ ...prev, [id]: [] }));
+    setInputsByChat(prev => ({ ...prev, [id]: [] }));
+    setOptimisticMessagesByChat(prev => ({ ...prev, [id]: [] }));
+    setHasOlderMessagesByChat(prev => ({ ...prev, [id]: false }));
+    setMessageJump(prev => prev?.chatId === id ? null : prev);
+    if (id === topChatId) setQuotedReminder(null);
+    setRecentEvents(prev => updateHistoryActivity(prev, id, activity));
+    setSummaryRefreshNonce(n => n + 1);
+    // Result excerpts reference messages. Drop the old excerpt immediately
+    // and reload the task whether the result was deleted or restored.
+    setTaskHistory(prev => ({
+      expanded: false,
+      next_cursor: null,
+      tasks: prev.tasks.map(task => task.target_chat_id === id && task.result_excerpt
+        ? { ...task, result_excerpt: null } : task),
+    }));
+    refreshTasks();
+    refreshChatRow(id);
+    quickHistoryRefresh.current();
+    if (id === activeChatIdRef.current) void loadChatDetails(id);
+  }, [loadChatDetails, readReceipts, refreshChatRow, refreshTasks, topChatId, updateStreamingDeltas]);
+
   // Load messages/inputs/files whenever selected chat changes
   useEffect(() => {
     if (!backendReady || !activeChat?.id) return;
@@ -1695,12 +2047,13 @@ export function App() {
 
   // SSE Real-Time Event Loop (all documented v1 event kinds + resync)
   useEffect(() => {
-    if (!bridgeAvailable || !backendReady) return;
+    if (!bridgeAvailable) return;
 
     const offStatus = desktopBridge.onV1StreamStatus((status) => {
       const prevState = prevSseStateRef.current;
       prevSseStateRef.current = status.state;
       setSseStatus(status);
+      if (status.state !== "connected") resetContextActivity();
       if (status.state === "resync") {
         // Clear stale streaming buffers and recover from fresh snapshot
         updateStreamingDeltas(() => ({}));
@@ -1716,7 +2069,7 @@ export function App() {
         prevState === "reconnecting" &&
         activeChatIdRef.current
       ) {
-        void syncChatTimeline(activeChatIdRef.current);
+        void loadChatDetails(activeChatIdRef.current);
       }
     });
 
@@ -1728,6 +2081,7 @@ export function App() {
         lastSeqRef.current = ev.seq;
       }
 
+      recordContextEvent(ev);
       // Track recent timeline events (skip high-frequency ephemeral streaming chunks)
       const isEphemeral =
         (ev as unknown as { ephemeral?: boolean }).ephemeral === true ||
@@ -1744,8 +2098,9 @@ export function App() {
             seq: ev.seq,
             session_id: ev.chat_id || topChatId,
             kind: ev.kind,
-            text: ev.kind === "delegation.reported"
-              ? t("delegation.reported")
+            text: ev.kind === "chat.messages_deleted" ? t("historyRange.deleted")
+              : ev.kind === "chat.messages_restored" ? t("historyRange.restored")
+              : ev.kind === "delegation.reported" ? t("delegation.reported")
               : ev.kind === "delegation.delivered"
                 ? t(ev.data.wake_run_id ? "delegation.queued" : "delegation.recorded")
                 : formatEventText(ev),
@@ -1757,6 +2112,15 @@ export function App() {
       const activeId = activeChatIdRef.current;
 
       switch (ev.kind) {
+        case "context.compacted": {
+          if (ev.chat_id === activeId && ev.data?.mode === "codex_recovery") {
+            pushToast(t("v1.localContextRecovery"), "info");
+          }
+          break;
+        }
+
+        case "context.restoring":
+        case "context.compacting":
         case "model.retrying": {
           const runId = ev.run_id;
           if (runId) {
@@ -1767,7 +2131,11 @@ export function App() {
             const reason = typeof ev.data?.reason === "string" ? ev.data.reason : undefined;
             setModelRetryingByRun((prev) => ({
               ...prev,
-              [runId]: { attempt, maxAttempts, waitMs, reason },
+              [runId]: {
+                attempt, maxAttempts, waitMs, reason,
+                stage: ev.kind === "context.restoring"
+                  ? "restoring" : ev.kind === "context.compacting" ? "compacting" : undefined,
+              },
             }));
           }
           break;
@@ -1910,10 +2278,7 @@ export function App() {
           if (ev.chat_id && ev.chat_id === activeId) {
             void syncChatTimeline(ev.chat_id);
           }
-          void v1Api
-            .listChats({ limit: 200 })
-            .then((r) => mergeV1ChatRows(r.chats || []))
-            .catch(() => {});
+          refreshChatRow(ev.chat_id);
           break;
         }
 
@@ -1921,10 +2286,7 @@ export function App() {
           if (ev.chat_id && ev.chat_id === activeId) {
             void syncChatTimeline(ev.chat_id);
           }
-          void v1Api
-            .listChats({ limit: 200 })
-            .then((r) => mergeV1ChatRows(r.chats || []))
-            .catch(() => {});
+          refreshChatRow(ev.chat_id);
           break;
         }
 
@@ -1944,6 +2306,12 @@ export function App() {
         case "run.recovery_resolved":
         case "tool.started":
         case "tool.completed": {
+          if (
+            ev.kind === "run.model_selected" && ev.chat_id === activeId &&
+            typeof ev.data?.fallback_from === "string" && typeof ev.data?.effort === "string"
+          ) {
+            pushToast(t("v1.reasoningFallback", { from: ev.data.fallback_from, to: ev.data.effort }), "info");
+          }
           if (
             (ev.kind === "tool.started" || ev.kind === "tool.completed") &&
             ev.run_id
@@ -1965,7 +2333,7 @@ export function App() {
                 const next = prev.map((r) => {
                   if (r.id === targetRunId && r.state !== eventState) {
                     changed = true;
-                    return { ...r, state: eventState };
+                    return { ...r, state: eventState, error: isV1RunActive(eventState) ? null : r.error };
                   }
                   return r;
                 });
@@ -1989,14 +2357,11 @@ export function App() {
             }
           }
           if (ev.run_id) {
-            void v1Api
-              .getRun(ev.run_id)
+            const runId = ev.run_id;
+            refreshQueue.add("run:" + runId, () => v1Api
+              .getRun(runId)
               .then((run) => {
-                setV1Runs((prev) => {
-                  const map = new Map(prev.map((r) => [r.id, r]));
-                  if ((map.get(run.id)?.updated_at ?? 0) <= run.updated_at) map.set(run.id, run);
-                  return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
-                });
+                setV1Runs((prev) => mergeV1RunUpdates(prev, [run]));
                 if (run.state === "failed" || run.state === "cancelled") {
                   updateStreamingDeltas((prev) => clearAllStreamingDeltasForRun(prev, run.id));
                 } else if (run.state !== "running") {
@@ -2006,27 +2371,18 @@ export function App() {
                   }
                 }
                 if (!isV1RunActive(run.state)) {
-                  setRecoveryCallsByRun((prev) => {
-                    if (!prev[run.id]) return prev;
-                    const next = { ...prev };
-                    delete next[run.id];
-                    return next;
-                  });
-                  // Background desktop notifications on completion or failure
-                  if (!document.hasFocus() || document.hidden) {
+                  // A bound recurring run has its own durable delivery, including failures.
+                  if ((!document.hasFocus() || document.hidden) && ev.data.local_delivery !== true && !usesLocalDelivery(run.wakeup_cause)) {
                     const coordDisplay = coordinatorNameRef.current;
-                    if (run.state === "failed" && run.error) {
+                    if (run.state === "failed" && run.error && ev.kind === "run.state" && ev.data.state === "failed") {
                       void desktopBridge
                         .sendNotification({
                           title: coordDisplay
                             ? t("notifications.errorTitleNamed", { name: coordDisplay })
                             : t("notifications.errorTitle"),
                           body: t("notifications.errorBody", {
-                            title:
-                              run.chat_id === topChatId && coordDisplay
-                                ? coordDisplay
-                                : run.chat_id,
-                            error: run.error,
+                            title: run.chat_id === topChatId ? coordDisplay || "Subwake"
+                              : notificationChats.current.find(chat => chat.id === run.chat_id)?.title || t("chat.defaultTitle"),
                           }),
                           sessionId: run.chat_id,
                           page: "subwake",
@@ -2060,22 +2416,9 @@ export function App() {
                         .catch(() => {});
                     }
                   }
-                } else if (run.state === "needs_recovery") {
-                  void v1Api
-                    .getRunRecovery(run.id)
-                    .then((rec) =>
-                      setRecoveryCallsByRun((prev) => ({ ...prev, [run.id]: rec.calls || [] }))
-                    )
-                    .catch(() => {});
-                } else if (ev.kind === "run.recovery_resolved") {
-                  setRecoveryCallsByRun((prev) => {
-                    const next = { ...prev };
-                    delete next[run.id];
-                    return next;
-                  });
                 }
               })
-              .catch(() => {});
+              .catch(() => {}));
           }
           if (
             ev.chat_id &&
@@ -2084,17 +2427,16 @@ export function App() {
           ) {
             void syncChatTimeline(ev.chat_id);
           }
-          void v1Api
-            .listChats({ limit: 200 })
-            .then((r) => mergeV1ChatRows(r.chats || []))
-            .catch(() => {});
+          refreshChatRow(ev.chat_id);
           break;
         }
 
         case "permissions.changed": {
-          const { permissions, revision, full_access } = ev.data;
+          const { permissions, revision, full_access, supervisor_model_id } = ev.data;
           if (permissions && typeof revision === "number") {
             applyGlobalPermissions({ permissions: permissions as V1Permissions, revision,
+              supervisor_model_id: typeof supervisor_model_id === "string" || supervisor_model_id === null
+                ? supervisor_model_id : undefined,
               full_access: typeof full_access === "boolean" ? full_access : undefined });
           }
           break;
@@ -2102,11 +2444,8 @@ export function App() {
 
         case "approval.requested":
         case "approval.resolved": {
-          void v1Api
-            .listApprovals(true)
-            .then((res) => setV1Approvals(res.approvals || []))
-            .catch(() => {});
-          if (ev.kind === "approval.requested" && (!document.hasFocus() || document.hidden)) {
+          refreshApprovals();
+          if (ev.kind === "approval.requested" && ev.data.local_delivery !== true && (!document.hasFocus() || document.hidden)) {
             const coordDisplay = coordinatorNameRef.current;
             void desktopBridge
               .sendNotification({
@@ -2114,11 +2453,8 @@ export function App() {
                   ? t("notifications.approvalTitleNamed", { name: coordDisplay })
                   : t("notifications.approvalTitle"),
                 body: t("notifications.approvalBody", {
-                  title:
-                    (ev.chat_id === topChatId && coordDisplay) ||
-                    ev.chat_id ||
-                    coordDisplay ||
-                    "Subwake",
+                  title: ev.chat_id === topChatId ? coordDisplay || "Subwake"
+                    : notificationChats.current.find(chat => chat.id === ev.chat_id)?.title || t("chat.defaultTitle"),
                 }),
                 sessionId: ev.chat_id || undefined,
                 page: "subwake",
@@ -2133,7 +2469,6 @@ export function App() {
           if (typeof ev.data?.project_id === "string") forgetProject(ev.data.project_id);
           break;
         }
-
         case "project.saved": {
           if (ev.data?.restored) {
             projectRevision.current++;
@@ -2146,24 +2481,17 @@ export function App() {
 
         case "chat.created":
         case "chat.updated": {
-          const id = ev.chat_id;
-          if (id) {
-            void v1Api.getChat(id).then((chat) => {
-              setV1Chats(prev => {
-                const prior = prev.find(c => c.id === id);
-                const row = { unread: prior?.unread ?? 0, run_state: prior?.run_state ?? null, ...chat };
-                return [...prev.filter(c => c.id !== id), row].sort((a, b) => b.updated_at - a.updated_at);
-              });
-              if (ev.kind === "chat.created" && chat.kind === "project" && chat.project_id) {
-                setV1Projects((prev) =>
-                  prev.map((p) =>
-                    p.id === chat.project_id && !p.manager_chat_id
-                      ? { ...p, manager_chat_id: chat.id }
-                      : p
-                  )
-                );
-              }
-            }).catch(() => {});
+          // A list row includes authoritative unread/run state after a read receipt.
+          // Only project.saved carries the manager assignment.
+          refreshChatRow(ev.chat_id);
+          break;
+        }
+
+        case "chat.messages_deleted":
+        case "chat.messages_restored":
+        case "chat.rewound": {
+          if (ev.chat_id && ev.data?.mode !== "files") {
+            handleHistoryChange(ev.chat_id, typeof ev.data?.history_revision === "number" ? ev.data.history_revision : undefined, ev.data?.activity);
           }
           break;
         }
@@ -2195,10 +2523,7 @@ export function App() {
             const max = typeof ev.data?.max_rounds === "number" ? ev.data.max_rounds : 2;
             pushToast(t("orchestration.reviewCapReachedToast", { max, title }), "info");
           }
-          void v1Api
-            .listTasks({ limit: 200 })
-            .then((r) => setV1Tasks(r.tasks || []))
-            .catch(() => {});
+          refreshTasks();
           if (ev.chat_id && ev.chat_id === activeId) {
             void syncChatTimeline(ev.chat_id);
           }
@@ -2284,6 +2609,19 @@ export function App() {
           break;
         }
 
+        case "prompt_injection.changed": {
+          const data = ev.data as Partial<V1PromptInjectionSettings> | undefined;
+          if (data && typeof data.revision === "number") {
+            applyPromptInjectionSettings(normalizePromptInjectionSettings(data));
+          } else {
+            void v1Api
+              .getPromptInjection()
+              .then((res) => applyPromptInjectionSettings(normalizePromptInjectionSettings(res.settings)))
+              .catch(() => {});
+          }
+          break;
+        }
+
         case "coordinator.profile_changed": {
           const data = ev.data as Partial<V1CoordinatorProfile> | undefined;
           if (
@@ -2347,24 +2685,19 @@ export function App() {
         }
 
         case "acp_workers.changed": {
+          setDesktopRevision((n) => n + 1);
           setRolesRefreshNonce((n) => n + 1);
           void refreshCliWorkersState();
           break;
         }
 
         case "summary.settings": {
-          void v1Api
-            .getSummarySettings()
-            .then((s) => setV1SummarySettings(s))
-            .catch(() => {});
+          void refreshGuard.load("summary", v1Api.getSummarySettings, setV1SummarySettings);
           break;
         }
 
         case "auth.chatgpt_changed": {
-          void v1Api
-            .getChatgptAuth()
-            .then((auth) => setV1ChatgptAuth(auth))
-            .catch(() => {});
+          void refreshGuard.load("auth", v1Api.getChatgptAuth, setV1ChatgptAuth);
           const quotaOnly =
             ev.data?.quota_updated_at != null &&
             ev.data?.model_count == null &&
@@ -2402,10 +2735,7 @@ export function App() {
         }
 
         case "extensions.changed": {
-          void v1Api
-            .getExtensions()
-            .then((ext) => setV1Extensions(ext))
-            .catch(() => {});
+          void refreshGuard.load("extensions", v1Api.getExtensions, setV1Extensions);
           setExtensionsRefreshNonce((n) => n + 1);
           break;
         }
@@ -2423,10 +2753,7 @@ export function App() {
         }
 
         case "roles.changed": {
-          void v1Api
-            .listRoles()
-            .then((r) => setV1Roles(r.roles || []))
-            .catch(() => {});
+          void refreshGuard.load("roles", v1Api.listRoles, (r) => setV1Roles(r.roles || []));
           setRolesRefreshNonce((n) => n + 1);
           break;
         }
@@ -2452,7 +2779,7 @@ export function App() {
       offStatus();
       offEvent();
     };
-  }, [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, bridgeAvailable, backendReady, forgetProject, reloadProjects, loadChatDetails, mergeV1ChatRows, pushToast, recordSettledStreamKey, refreshModelCatalog, refreshV1Snapshot, syncChatTimeline, t, topChatId, updateStreamingDeltas]);
+  }, [applyCoordinatorProfile, applyGlobalPermissions, applyIntensitySettings, applyOrchestrationSettings, applyPromptInjectionSettings, bridgeAvailable, forgetProject, reloadProjects, handleHistoryChange, loadChatDetails, mergeV1ChatRows, pushToast, recordSettledStreamKey, refreshApprovals, refreshChatRow, refreshGuard, refreshQueue, readReceipts, refreshModelCatalog, refreshV1Snapshot, refreshTasks, syncChatTimeline, t, topChatId, updateStreamingDeltas]);
 
   /* ============================================================================
    * Derived View Models (Projects, Sessions, Connections, Active CoordState)
@@ -2498,17 +2825,49 @@ export function App() {
   const allSessions = useMemo<SessionSummary[]>(
     () =>
       v1Chats.map((c) =>
-        mapV1ChatToSessionSummary(c, projectsById, runsByChatId, v1Tasks, v1IntensitySettings)
+        mapV1ChatToSessionSummary(c.kind === "top" && !coordinatorName ? { ...c, title: "Subwake" } : c,
+          projectsById, runsByChatId, v1Tasks, v1IntensitySettings, {
+          defaultModelId: defaultFor(c.settings, c.kind === "top").id || v1Models[0]?.id,
+          switchingModel: pendingSettings[c.id]?.switchingModel,
+        })
       ),
-    [v1Chats, projectsById, runsByChatId, v1Tasks, v1IntensitySettings]
+    [v1Chats, projectsById, runsByChatId, v1Tasks, v1IntensitySettings, v1Models, pendingSettings, defaultFor, coordinatorName]
   );
+
+  const drafts = useMemo(() => draftLocations(draftKeys, projects, allSessions), [draftKeys, projects, allSessions]);
+
+  // Look up uncached owners once per visit. Never send draft text to the
+  // backend. The normal list route preserves unread counts and project scope.
+  const lookedUpDrafts = useRef(new Set<string>());
+  const missingOwners = commandOpen && draftsOnly && backendReady
+    ? [...draftKeys].filter(key => /^[0-9a-f]{32}$/i.test(key) && !chatsById.has(key)).join(",")
+    : "";
+  useEffect(() => {
+    if (!commandOpen || !draftsOnly) lookedUpDrafts.current.clear();
+    if (!missingOwners) return;
+    const missing = missingOwners.split(",").filter(key => !lookedUpDrafts.current.has(key));
+    let active = true;
+    const resolve = async () => {
+      const fetched: V1ChatListRow[] = [];
+      while (active && missing.length) {
+        await Promise.all(missing.splice(0, 3).map(async key => {
+          const rows = await v1Api.listChats({ chat_id: key, limit: 1 }).catch(() => null);
+          if (rows?.chats[0]?.id === key) fetched.push(rows.chats[0]);
+        }));
+      }
+      if (!active) return;
+      for (const key of missingOwners.split(",")) lookedUpDrafts.current.add(key);
+      if (fetched.length) mergeV1ChatRows(fetched);
+    };
+    void resolve();
+    return () => { active = false; };
+  }, [commandOpen, draftsOnly, missingOwners, mergeV1ChatRows]);
 
   // Workspace chats (mode="workspace" or omitted on 0.2.x backends)
   const sessions = useMemo<SessionSummary[]>(
     () =>
       allSessions.filter((s) =>
         (s.mode || "workspace") !== "quick" && !s.archived &&
-        (!s.project_id || projectsById.has(s.project_id)) &&
         chatsById.get(s.id)?.kind !== "agent" &&
         !chatsById.get(s.id)?.is_responsibility &&
         !s.is_responsibility &&
@@ -2529,15 +2888,20 @@ export function App() {
     [allSessions]
   );
 
+  const projectRoot = activeChat?.project_id ? projectsById.get(activeChat.project_id)?.root || "" : "";
+  const workerWorkspace = useAgentWorkspace(activeChat, projectRoot, activePage === "subwake" || isQuickView);
   const activeSession = useMemo(() => {
     if (!activeChat) return null;
     if (isQuickView && isNewQuickDraft) return null;
     if (!isQuickView && isNewDraft) return null;
-    return allSessions.find((s) => s.id === activeChat.id) || null;
-  }, [isQuickView, isNewQuickDraft, isNewDraft, activeChat, allSessions]);
+    const session = allSessions.find((s) => s.id === activeChat.id) || null;
+    return session && workerWorkspace !== null ? { ...session, cwd: workerWorkspace.path } : session;
+  }, [isQuickView, isNewQuickDraft, isNewDraft, activeChat, allSessions, workerWorkspace?.path]);
 
-  const globalChatActive = activePage === "subwake" && activeSession?.id === topChatId;
-  const isCoordinatorChat = responsibilitiesSupported && globalChatActive;
+  const inspectorWorkDrafts = useMemo(() => createWorkDrafts(), [activeSession?.id]);
+  const coordinatorSelected = !isQuickView && activeSession?.id === topChatId;
+  const globalChatActive = activePage === "subwake" && coordinatorSelected;
+  const isCoordinatorChat = (responsibilitiesSupported || remindersSupported) && globalChatActive;
   const managerMemory = (longTermMemorySupported || credentialsSupported) && activePage === "subwake" && !globalChatActive &&
     activeSession && activeChat && activeChat.mode !== "quick" && activeChat.kind !== "agent"
     ? activeChat : null;
@@ -2555,7 +2919,13 @@ export function App() {
       }).length,
     [workOverview.items]
   );
-  const activeAsideMode = globalChatActive ? coordinatorAsideMode : asideMode;
+  const activeAsideMode = coordinatorSelected ? coordinatorAsideMode : asideMode;
+  const reminderOverview = useReminders(
+    backendReady && remindersSupported,
+    (activePage === "automations" && automationsWorkTab === "work") ||
+    (openWorkPanel?.tab === "work" && activeAsideMode !== "collapsed"),
+    workCommitments, recurringSupported, deliveryRevision
+  );
 
   useEffect(() => {
     setWorkPanel(null);
@@ -2566,12 +2936,22 @@ export function App() {
     if (mode === "collapsed") {
       setWorkPanel(null);
     }
-    if (globalChatActive) {
+    if (coordinatorSelected) {
       setCoordinatorAsideMode(mode);
     } else {
       handleChangeAsideMode(mode);
     }
-  }, [globalChatActive, handleChangeAsideMode]);
+  }, [coordinatorSelected, handleChangeAsideMode]);
+
+  const toggleInspector = useCallback(() => {
+    if (isQuickView) {
+      handleChangeQuickAsideMode(quickAsideMode === "collapsed" ? "normal" : "collapsed");
+      return;
+    }
+    if (activePage !== "subwake") setActivePage("subwake");
+    changeActiveAside(activePage !== "subwake" || activeAsideMode === "collapsed" ? "normal" : "collapsed");
+  }, [activePage, activeAsideMode, changeActiveAside, handleChangeQuickAsideMode, isQuickView, quickAsideMode, setActivePage]);
+  toggleInspectorRef.current = toggleInspector;
 
   function showWorkPanel(tab: WorkPanelTab, proposal?: WorkProposal) {
     if (!proposal && openWorkPanel?.tab === tab && activeAsideMode !== "collapsed") {
@@ -2592,6 +2972,7 @@ export function App() {
 
   function planWorkInChat() {
     setWorkPanel(null);
+    setQuotedReminder(null);
     setSubwakePrefill({ text: t("workChat.beginPrompt"), nonce: Date.now() });
   }
 
@@ -2600,10 +2981,6 @@ export function App() {
     return selectV1ChatRun(runsByChatId.get(activeChat.id) || []);
   }, [activeChat, runsByChatId]);
 
-  const activeRecoveryCalls = useMemo<V1UncertainCall[]>(() => {
-    if (!activeChatRun || activeChatRun.state !== "needs_recovery") return [];
-    return recoveryCallsByRun[activeChatRun.id] || [];
-  }, [activeChatRun, recoveryCallsByRun]);
 
   const connections = useMemo(
     () =>
@@ -2629,16 +3006,16 @@ export function App() {
     const cid = activeChat?.id || null;
     const activeDeltas = selectActiveStreamingDeltas(streamingDeltasByRun, activeChatRun, cid);
     const settledKeys = cid ? settledStreamKeysByChatRef.current.get(cid) ?? null : null;
-    const role = delegationRole(activeChat);
+    const role = delegationRole(activeChat, activeChat?.project_id
+      ? projectsById.get(activeChat.project_id)?.manager_chat_id
+      : null);
     const supervisor = delegationSupported && (role === "coordinator" || role === "manager");
     const history = cid ? messagesByChat[cid] || [] : [];
-    const targetMessage = messageJump?.chatId === cid ? messageJump.message : undefined;
 
     const messages = cid
       ? buildV1ConversationMessages({
           chatId: cid,
-          messages: targetMessage && !history.some((message) => message.seq === targetMessage.seq)
-            ? [targetMessage, ...history] : history,
+          messages: history,
           inputs: inputsByChat[cid] || [],
           optimisticMessages: optimisticMessagesByChat[cid],
           filesById: filesMap,
@@ -2738,7 +3115,7 @@ export function App() {
       : [];
 
     const scopedEvents = cid
-      ? recentEvents.filter((e) => visibleChatIds.has(e.session_id))
+      ? recentEvents.filter((e) => !e.hidden_by_history && visibleChatIds.has(e.session_id))
       : [];
 
     return {
@@ -2761,7 +3138,8 @@ export function App() {
               id: activeChatRun.id,
               status: activeChatRun.state,
               activity: activeChatRun.state,
-              retrying: Boolean(modelRetryingByRun[activeChatRun.id]),
+              context_stage: modelRetryingByRun[activeChatRun.id]?.stage,
+              retrying: Boolean(modelRetryingByRun[activeChatRun.id] && !modelRetryingByRun[activeChatRun.id].stage),
               retries: modelRetryingByRun[activeChatRun.id]?.attempt,
               retry_max_attempts: modelRetryingByRun[activeChatRun.id]?.maxAttempts,
               retry_wait_ms: modelRetryingByRun[activeChatRun.id]?.waitMs,
@@ -2789,7 +3167,6 @@ export function App() {
     isQuickView,
     delegationSupported,
     singleProjectManager,
-    messageJump,
     modelStartedByRun,
     modelRetryingByRun,
     streamingDeltasByRun,
@@ -2812,12 +3189,10 @@ export function App() {
   ]);
 
   const effectiveWorkspacePath = useMemo(() => {
-    if (activeChat?.project_id) {
-      return projectsById.get(activeChat.project_id)?.root || "";
-    }
+    if (activeChat?.project_id) return workerWorkspace?.path ?? projectRoot;
     if (activeNewTarget?.kind === "project") return activeNewTarget.cwd;
     return "";
-  }, [activeChat, projectsById, activeNewTarget]);
+  }, [activeChat, projectRoot, activeNewTarget, workerWorkspace?.path]);
 
   const installedPluginsForComposer = useMemo(
     () =>
@@ -2829,139 +3204,80 @@ export function App() {
     [v1Extensions]
   );
 
-  // Visibility-aware read receipt tracking (`PATCH /chats/{id} { read_through }`)
-  const readAckRef = useRef<{ chatId: string; seq: number; pending: boolean }>({
-    chatId: "",
-    seq: 0,
-    pending: false,
-  });
+  const readOwner = activeChat?.id;
+  const readThrough = activeChat?.read_seq ?? 0;
+  const timeline = readOwner && messagesByChat[readOwner];
+  const pendingRead = useMemo(() => {
+    if (!readOwner || !timeline || drawerOpen || !backendReady) return;
+    const through = timeline.reduce((max, message) => Math.max(max, message.seq ?? 0), 0);
+    if (through > readThrough) return { chatId: readOwner, through, add: readReceipts.add };
+  }, [readOwner, readThrough, timeline, drawerOpen, backendReady, readReceipts]);
 
-  useEffect(() => {
-    const hasBlockingModal =
-      commandOpen ||
-      historyOpen ||
-      modelsOpen ||
-      harnessImportOpen ||
-      Boolean(summarySessionId) ||
-      Boolean(renameSession) ||
-      Boolean(artifactPreview) ||
-      Boolean(svgDocument);
-
-    if (
-      !backendReady ||
-      (activePage !== "subwake" && activePage !== "quick") ||
-      !activeChat ||
-      hasBlockingModal
-    ) {
-      return;
-    }
-
-    const chatMsgs = messagesByChat[activeChat.id] || [];
-    const maxMsgSeq = chatMsgs.reduce((max, m) => (m.seq > max ? m.seq : max), 0);
-    if (maxMsgSeq <= activeChat.read_seq) return;
-
-    const cid = activeChat.id;
-    let cancelled = false;
-    const tryAck = async () => {
-      if (cancelled || document.visibilityState !== "visible" || !document.hasFocus()) return;
-      if (
-        readAckRef.current.pending ||
-        (readAckRef.current.chatId === cid && readAckRef.current.seq >= maxMsgSeq)
-      ) {
-        return;
-      }
-      readAckRef.current = { chatId: cid, seq: maxMsgSeq, pending: true };
-      try {
-        const updated = await v1Api.patchChat(cid, { read_through: maxMsgSeq });
-        readAckRef.current.pending = false;
-        setV1Chats((prev) =>
-          prev.map((c) =>
-            c.id === cid ? { ...c, read_seq: updated.read_seq, unread: 0 } : c
-          )
-        );
-      } catch {
-        readAckRef.current.pending = false;
-      }
-    };
-
-    void tryAck();
-    const onVisible = () => void tryAck();
-    document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("focus", onVisible);
-    return () => {
-      cancelled = true;
-      document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("focus", onVisible);
-    };
-  }, [
-    backendReady,
-    activePage,
-    activeChat,
-    messagesByChat,
-    commandOpen,
-    historyOpen,
-    modelsOpen,
-    harnessImportOpen,
-    summarySessionId,
-    renameSession,
-    artifactPreview,
-    svgDocument,
-  ]);
+  const selectRailPage = useCallback((page: AppPageId) => {
+    if (page === "quick" && !quickSupported) return;
+    if (page === "browser") browserDockDismissedRef.current = false;
+    setActivePage(page);
+  }, [quickSupported, setActivePage]);
 
   // Global keyboard shortcuts
   useEffect(() => {
     const hasOpenModal =
+      harnessImportOpen ||
+      titlebarPopoverOpen ||
       historyOpen ||
       modelsOpen ||
       Boolean(summarySessionId) ||
       Boolean(renameSession) ||
+      Boolean(branchSource || removingProject) ||
       Boolean(artifactPreview) ||
       Boolean(svgDocument);
 
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.ctrlKey || e.metaKey;
-      if (!mod || hasOpenModal) return;
+      if (!mod || e.altKey || e.defaultPrevented || hasOpenModal || e.isComposing || e.keyCode === 229) return;
       const key = e.key.toLowerCase();
+      if (commandOpen && key !== "k") return;
+      const railPage = !e.shiftKey && !e.altKey ? navRailPageForKey(key) : undefined;
       if (key === "k") {
         e.preventDefault();
+        if (e.shiftKey && !commandOpen) setDraftsOnly(true);
         setCommandOpen((prev) => !prev);
       } else if (key === ",") {
         e.preventDefault();
         setActivePage("settings");
-      } else if (!e.shiftKey && !e.altKey && key >= "1" && key <= "8") {
-        const target = NUMBER_SHORTCUT_PAGES[Number(key) - 1];
-        if (target) {
-          e.preventDefault();
-          setActivePage(target);
-        }
+      } else if (railPage) {
+        e.preventDefault();
+        selectRailPage(railPage);
       } else if (key === "b") {
         e.preventDefault();
         handleToggleSidebar();
       } else if (key === "n" && !e.shiftKey) {
-        const tag = (document.activeElement as HTMLElement | null)?.tagName;
-        if (tag !== "INPUT" && tag !== "TEXTAREA") {
+        const editor = document.activeElement;
+        if (!editor?.matches("input,textarea,[contenteditable=true]") || editor.matches(".cy-composer-textarea")) {
           e.preventDefault();
-          setActivePage("subwake");
-          setIsNewDraft(true);
-          setSelectedSessionId(null);
-          setNewTarget({ kind: "loose" });
+          if (!e.repeat) openStandalone();
         }
       } else if (key === "j" || (key === "e" && e.shiftKey)) {
         e.preventDefault();
-        changeActiveAside(activeAsideMode === "collapsed" ? "normal" : "collapsed");
+        if (!e.repeat) toggleInspector();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
-    activeAsideMode,
-    changeActiveAside,
+    toggleInspector,
     handleToggleSidebar,
+    openStandalone,
+    selectRailPage,
+    commandOpen,
+    titlebarPopoverOpen,
     historyOpen,
     modelsOpen,
     harnessImportOpen,
     summarySessionId,
     renameSession,
+    branchSource,
+    removingProject,
     artifactPreview,
     svgDocument,
   ]);
@@ -2972,6 +3288,7 @@ export function App() {
 
   const handleSelectSession = useCallback(
     (id: string) => {
+      const version = ++navigationVersion.current;
       setOperationError("");
       setMessageJump(null);
       const cached = chatsById.get(id);
@@ -2991,6 +3308,7 @@ export function App() {
       void v1Api
         .getChat(id)
         .then((chat) => {
+          if (version !== navigationVersion.current) return;
           mergeV1ChatRows([{ ...chat, unread: 0, run_state: null }]);
           if (chat.mode === "quick") {
             setIsNewQuickDraft(false);
@@ -3003,29 +3321,70 @@ export function App() {
           }
           void loadChatDetails(chat.id);
         })
-        .catch(() => {
-          setIsNewDraft(false);
-          setSelectedSessionId(id);
-          setActivePage("subwake");
+        .catch((error: unknown) => {
+          if (version !== navigationVersion.current) return;
+          setMessageJump(null);
+          pushToast(error instanceof Error ? error.message : String(error), "error");
         });
     },
-    [chatsById, loadChatDetails, mergeV1ChatRows]
+    [chatsById, loadChatDetails, mergeV1ChatRows, pushToast, setActivePage]
   );
 
   selectSessionRef.current = handleSelectSession;
+
+  const openBranch = useCallback((message: CoordinatorMessage) => {
+    const source = chatsById.get(message.session_id);
+    if (!source || !message.seq || !message.branchable) return;
+    setBranchSource({
+      id: source.id,
+      revision: source.history_revision || 0,
+      seq: message.seq,
+      title: source.title,
+      preview: message.text.trim().slice(0, 500) || message.attachments?.map(a => a.name).join(", ") || "",
+      sharedFolder: Boolean(source.project_id),
+    });
+  }, [chatsById]);
+  const canBranch = quickSupported && hasV1Feature(v1Capabilities, "quick_chat_branch") && activeChat &&
+    !activeChat.is_responsibility && !activeChat.settings.acp_worker_id && activeChat.kind !== "agent";
 
   const handleOpenChatMessage = useCallback((chatId: string, seq?: number) => {
     handleSelectSession(chatId);
     if (seq == null) return;
     const nonce = ++messageJumpNonce.current;
     setMessageJump({ chatId, seq, nonce });
-    void v1Api.getChatMessages(chatId, { before: seq + 1, limit: 1 })
-      .then(({ messages }) => {
-        const message = messages.find((entry) => entry.seq === seq);
-        setMessageJump((current) => current?.nonce === nonce ? { ...current, message } : current);
-      })
-      .catch(() => {});
   }, [handleSelectSession]);
+
+  const openSource = (chatId: string, seq?: number) => {
+    setWorkPanel(null);
+    handleOpenChatMessage(chatId, seq);
+  };
+  const reminders: ReminderControls | undefined = remindersSupported ? {
+    overview: reminderOverview,
+    workCommitments, recurringSupported, followupsReadonly,
+    onInspect: openSource,
+    onPreview: fileId => void handleOpenV1File(fileId, undefined, true),
+    projectName: id => projectsById.get(id)?.title ?? id,
+    responsibility: id => workOverview.items.find(entry => entry.id === id),
+    onSubscriptionChange: workOverview.refresh,
+    onCreateWork: () => {
+      setWorkPanel(null);
+      setQuotedReminder(null);
+      handleSelectSession(topChatId);
+      setSubwakePrefill({ text: locale === "zh-CN" ? "请帮我持续跟进" : "Please follow up on ", nonce: Date.now() });
+    },
+    onCreate: () => {
+      setWorkPanel(null);
+      setQuotedReminder(null);
+      handleSelectSession(topChatId);
+      setSubwakePrefill({ text: locale === "zh-CN" ? "在这台电脑上提醒我，" : "On this computer, remind me to ", nonce: Date.now() });
+    },
+    onSource: seq => openSource(topChatId, seq),
+    onReply: quote => {
+      setWorkPanel(null);
+      handleSelectSession(topChatId);
+      setQuotedReminder(quote);
+    },
+  } : undefined;
 
   const handleStartNewChat = useCallback((target: NewChatTarget) => {
     setOperationError("");
@@ -3042,6 +3401,7 @@ export function App() {
     setIsNewDraft(true);
     setSelectedSessionId(null);
     setNewTarget(target);
+    setDraftSettings(restoreDraftSettings(false, target));
   }, [chatsById, projectsById, v1Projects, handleSelectSession]);
 
   const handleStartNewQuickChat = useCallback((target?: NewChatTarget) => {
@@ -3049,60 +3409,184 @@ export function App() {
     setIsNewQuickDraft(true);
     setSelectedQuickChatId(null);
     setQuickNewTarget(target || { kind: "loose" });
+    setQuickDraftSettings(restoreDraftSettings(true, target ?? null));
     setActivePage("quick");
   }, []);
+
+  const resumeDraft = (draft: DraftLocation) => {
+    setDrawerOpen(false);
+    if (draft.session) {
+      handleSelectSession(draft.session.id);
+    } else if (draft.target) {
+      if (draft.quick) handleStartNewQuickChat(draft.target);
+      else {
+        setActivePage("subwake");
+        setOperationError("");
+        setIsNewDraft(true);
+        setSelectedSessionId(null);
+        setNewTarget(draft.target);
+        setDraftSettings(restoreDraftSettings(false, draft.target));
+      }
+    }
+    focusDraft(draft.key);
+  };
+  const draftButton = draftKeys.size > 0 && (
+    <button type="button" className="cy-icon-btn cy-open-drafts"
+      title={t("command.openDrafts") + " · Ctrl+Shift+K"} aria-label={t("command.openDrafts")}
+      onClick={() => { setDraftsOnly(true); setCommandOpen(true); }}>
+      <IconEdit size={16} />
+      {drafts.length > 0 && <span className="cy-tabular">{drafts.length > 99 ? "99+" : drafts.length}</span>}
+    </button>
+  );
 
   const handleOpenHarnessImport = useCallback((initialTab: HarnessImportTab = "chats") => {
     setHarnessImportTab(initialTab);
     setHarnessImportOpen(true);
   }, []);
 
-  const handleCreateProject = useCallback(async (mode: "workspace" | "quick" | "work" = "workspace") => {
+  const handleCreateProject = useCallback(async (
+    mode: "workspace" | "quick" | "work" | "settings" = "workspace",
+    restore?: LocalProject,
+  ) => {
     if (!bridgeAvailable) return;
     try {
-      const picked = await desktopBridge.pickFolder();
-      if (picked.canceled || !picked.path) return;
-      const cwd = picked.path;
-      const label = picked.label || basename(cwd);
-      const saved = await v1Api.createProject(label, cwd);
+      let saved: V1Project;
+      if (restore) {
+        saved = await v1Api.restoreProject(restore.id, restore.cwd);
+      } else {
+        const picked = await desktopBridge.pickFolder();
+        if (picked.canceled || !picked.path) return;
+        const title = hasV1Feature(v1CapabilitiesRef.current, "project_folder_picker")
+          ? undefined : picked.label || basename(picked.path);
+        saved = await v1Api.createProject(title, picked.path);
+      }
       projectRevision.current++;
       setV1Projects((prev) => {
         const exists = prev.some((p) => p.id === saved.id);
         return exists ? prev.map((p) => (p.id === saved.id ? saved : p)) : [...prev, saved];
       });
       const target: NewChatTarget = { kind: "project", projectId: saved.id, cwd: saved.root, label: saved.title };
+      setRevealProject({ id: saved.id });
+      if (restore || saved.manager_chat_id) {
+        pushToast(t(restore ? "sidebar.projectRestored" : "sidebar.projectOpened", { name: saved.title }),
+          "done", { id: `project:${saved.id}` });
+      } else {
+        dismissToast(`project:${saved.id}`);
+      }
+      if (mode === "settings") {
+        void refreshV1Snapshot({ startStream: false });
+        return saved;
+      }
       if (mode === "work") return saved;
       if (mode === "quick") handleStartNewQuickChat(target);
       else {
         setActivePage("subwake");
-        handleStartNewChat(target);
+        // The project map still reflects the pre-picker render on restore.
+        const manager = saved.manager_chat_id;
+        if (manager && !chatsById.get(manager)?.archived) handleSelectSession(manager);
+        else handleStartNewChat(target);
       }
     } catch (error) {
-      pushToast(error instanceof Error ? error.message : String(error), "error");
+      const message = error instanceof Error ? error.message : String(error);
+      pushToast(restore ? t("sidebar.projectRestoreFailed", { name: restore.label }) : message, "error");
     }
-  }, [bridgeAvailable, handleStartNewChat, handleStartNewQuickChat, pushToast]);
+  }, [bridgeAvailable, chatsById, dismissToast, handleSelectSession, handleStartNewChat, handleStartNewQuickChat, pushToast, refreshV1Snapshot, t]);
+
+  const handleRemoveProject = async (project: LocalProject) => {
+    if (!hasV1Feature(v1Capabilities, "project_removal")) {
+      throw new Error(t("sidebar.projectRemoveUnsupported"));
+    }
+    await v1Api.removeProject(project.id, project.cwd);
+    forgetProject(project.id);
+    const id = `project:${project.id}`;
+    pushToast(t("sidebar.projectRemoved", { name: project.label }), "done", {
+      id,
+      ...(hasV1Feature(v1Capabilities, "project_restore") ? {
+        actionLabel: t("sidebar.projectRestore"),
+        onAction: () => {
+          dismissToast(id);
+          void handleCreateProject(activePage === "settings" ? "settings" : "workspace", project);
+        },
+      } : {}),
+    });
+  };
+
+  const handleRelocateProject = useCallback(async (project: LocalProject) => {
+    if (!bridgeAvailable) return;
+    try {
+      const picked = await desktopBridge.pickFolder();
+      if (picked.canceled || !picked.path || normalizePath(picked.path) === normalizePath(project.cwd)) return;
+      if (!window.confirm(t("sidebar.projectRelocateConfirm", {
+        name: project.label, from: project.cwd, to: picked.path,
+      }))) return;
+      const saved = await v1Api.relocateProject(project.id, project.cwd, picked.path);
+      adoptProjectDraft({ kind: "project", projectId: project.id, cwd: project.cwd, label: project.label });
+      setV1Projects((prev) => prev.map((p) => p.id === saved.id ? saved : p));
+      const update = (target: NewChatTarget | null): NewChatTarget | null => {
+        if (target?.kind !== "project") return target;
+        if (target.projectId ? target.projectId !== saved.id : normalizePath(target.cwd) !== normalizePath(project.cwd)) return target;
+        return { ...target, projectId: saved.id, cwd: saved.root, label: saved.title };
+      };
+      setNewTarget(update);
+      setQuickNewTarget(update);
+      pushToast(t("sidebar.projectRelocated", { name: saved.title }));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      pushToast(message.includes("folder belongs to another project") ? t("sidebar.projectTaken")
+        : message.includes("finish active project work") ? t("sidebar.projectBusy")
+        : message.includes("project folder changed") ? t("sidebar.projectChanged") : message, "error");
+    }
+  }, [bridgeAvailable, pushToast, t]);
+
+  const openingWorkspaces = useRef(new Set<string>());
+  const handleOpenWorkspace = useCallback<OpenWorkspace>(async (cwd, action) => {
+    if (!cwd) return;
+    const id = "workspace:" + action + ":" + cwd;
+    const copyPath = async () => {
+      try {
+        await navigator.clipboard.writeText(cwd);
+        pushToast(t("chat.cardCopied"), "done", { id });
+      } catch {
+        pushToast(t("sidebar.copyPathFailed"), "error", { id });
+      }
+    };
+    if (action === "copy") return copyPath();
+    if (openingWorkspaces.current.has(id)) return;
+    openingWorkspaces.current.add(id);
+    try {
+      const result = hasDesktopBridge() ? await desktopBridge.openInApp(cwd, action).catch(() => undefined) : undefined;
+      if (result?.ok) {
+        if (toastTimers.current.has(id)) dismissToast(id);
+        return;
+      }
+      const project = result?.reason === "missing"
+        ? projects.find(entry => normalizePath(entry.cwd) === normalizePath(cwd)) : undefined;
+      const message = result?.reason === "missing" ? t("sidebar.folderUnavailable")
+        : result?.reason === "denied" ? t("sidebar.folderDenied")
+        : result?.reason === "not_installed" ? t("sidebar.editorNotFound")
+        : action === "explorer" ? t("sidebar.folderOpenFailed")
+        : action === "terminal" ? t("sidebar.terminalOpenFailed") : t("sidebar.editorOpenFailed");
+      pushToast(message, "error", {
+        id,
+        actionLabel: project ? t("sidebar.projectRelocate") : t("chat.cardCopyPath"),
+        onAction: project ? () => { dismissToast(id); void handleRelocateProject(project); } : copyPath,
+      });
+    } finally {
+      openingWorkspaces.current.delete(id);
+    }
+  }, [dismissToast, handleRelocateProject, projects, pushToast, t]);
 
   createProjectRef.current = async () => { await handleCreateProject(); };
 
-  const handleRemoveProject = async (project: ProjectRemovalTarget) => {
-    if (project.id) {
-      if (!hasV1Feature(v1Capabilities, "project_removal")) {
-        throw new Error(t("sidebar.projectRemoveUnsupported"));
-      }
-      // A rejected removal must leave both the server and local list intact.
-      await v1Api.removeProject(project.id, project.cwd);
-      forgetProject(project.id);
-    }
-    setLocalProjects(await removeLocalProject(project.cwd));
-    setRemovingProject(null);
-    pushToast(t("sidebar.projectRemoved", { name: project.label }), "done");
-  };
-
   const handleReviewGitChanges = useCallback((prompt: string) => {
-    setWorkPanel(null);
-    setSubwakePrefill({ text: prompt, nonce: Date.now() });
-    setActivePage("subwake");
-  }, []);
+    // The paths in the review prompt are relative to the initiating chat.
+    const prefill = { text: prompt, nonce: Date.now() };
+    if (isQuickView) setQuickPrefill(prefill);
+    else {
+      setWorkPanel(null);
+      setSubwakePrefill(prefill);
+    }
+  }, [isQuickView]);
 
   const handleQuickPin = useCallback(
     async (chatId: string, pinned: boolean) => {
@@ -3144,16 +3628,12 @@ export function App() {
 
   const handleQuickRename = useCallback(
     async (chatId: string, title: string) => {
-      try {
-        const updated = await v1Api.patchChat(chatId, { title });
-        setV1Chats((prev) =>
-          prev.map((c) => (c.id === chatId ? { ...c, title: updated.title } : c))
-        );
-      } catch (error) {
-        pushToast(error instanceof Error ? error.message : String(error), "error");
-      }
+      const updated = await v1Api.patchChat(chatId, { title });
+      setV1Chats((prev) =>
+        prev.map((c) => (c.id === chatId ? { ...c, title: updated.title } : c))
+      );
     },
-    [pushToast]
+    []
   );
 
   const handleOpenGlobal = useCallback(() => {
@@ -3184,7 +3664,7 @@ export function App() {
     async (runId: string) => {
       try {
         const updated = await v1Api.cancelRun(runId);
-        setV1Runs((prev) => prev.map((r) => (r.id === updated.id ? updated : r)));
+        setV1Runs((prev) => mergeV1RunUpdates(prev, [updated]));
         pushToast(t("v1.cancellingRun"), "info");
       } catch (error) {
         pushToast(error instanceof Error ? error.message : String(error), "error");
@@ -3222,42 +3702,14 @@ export function App() {
     async (body: Record<string, unknown>) => {
       setOperationError("");
       try {
-        const approvalId =
-          typeof body.approval_id === "string"
-            ? body.approval_id
-            : typeof body.id === "string"
-              ? body.id
-              : "";
-        if (!approvalId) {
-          throw new Error("Missing approval ID");
-        }
-        const decision = body.decision;
-        let payload:
-          | { decision: "approve" }
-          | { decision: "deny" }
-          | { decision: "answer"; answer: string };
-        if (decision === "answer" || typeof body.answer === "string") {
-          payload = { decision: "answer", answer: String(body.answer || "") };
-        } else if (decision === "deny") {
-          payload = { decision: "deny" };
-        } else if (decision === "approve") {
-          payload = { decision: "approve" };
-        } else if (body.answers && typeof body.answers === "object") {
-          const vals = Object.values(body.answers as Record<string, unknown>)
-            .map((v) => String(v || "").trim())
-            .filter(Boolean);
-          payload = { decision: "answer", answer: vals.join("\n") };
-        } else {
-          payload = { decision: "approve" };
-        }
-
-        const run = await v1Api.resolveApproval(approvalId, payload);
-        setV1Approvals((prev) => prev.filter((a) => a.id !== approvalId));
-        setV1Runs((prev) => {
-          const map = new Map(prev.map((r) => [r.id, r]));
-          map.set(run.id, run);
-          return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
-        });
+        const reply = approvalReply(body);
+        if (!reply) throw new Error(t("approval.invalidReply"));
+        const run = await v1Api.resolveApproval(reply.id, reply.payload);
+        setV1Approvals((prev) => prev.filter((a) => a.id !== reply.id));
+        // A second prompt can be pending before the first POST returns. A
+        // fresh read supersedes old results without losing that new prompt.
+        refreshApprovals();
+        setV1Runs((prev) => mergeV1RunUpdates(prev, [run]));
       } catch (error) {
         const msg = error instanceof Error ? error.message : String(error);
         setOperationError(msg);
@@ -3265,22 +3717,12 @@ export function App() {
         throw error;
       }
     },
-    [pushToast]
+    [pushToast, refreshApprovals, t]
   );
 
-  const handleResolveRecovery = useCallback(
-    async (runId: string, callId: string, action: "skip" | "retry") => {
-      try {
-        const run = await v1Api.resolveRunRecovery(runId, callId, action);
-        setV1Runs((prev) => prev.map((r) => (r.id === run.id ? run : r)));
-        const remaining = await v1Api.getRunRecovery(runId).catch(() => ({ calls: [] }));
-        setRecoveryCallsByRun((prev) => ({ ...prev, [runId]: remaining.calls || [] }));
-      } catch (error) {
-        pushToast(error instanceof Error ? error.message : String(error), "error");
-      }
-    },
-    [pushToast]
-  );
+  const handleRecoveredRun = useCallback((run: V1Run) => {
+    setV1Runs(prev => mergeV1RunUpdates(prev, [run]));
+  }, []);
 
   const handleInterruptAgent = useCallback(
     async (_threadId: string, turnId: string) => {
@@ -3292,15 +3734,16 @@ export function App() {
   );
 
   const handleOpenV1File = useCallback(
-    async (fileId: string, fallbackName?: string) => {
+    async (fileId: string, fallbackName?: string, previewOnly = false) => {
       try {
         let meta = filesById[fileId];
         if (!meta) {
           meta = await v1Api.getFileMeta(fileId);
           setFilesById((prev) => ({ ...prev, [meta.id]: meta }));
         }
+        const workspaceRoot = !previewOnly && meta.chat_id === activeSession?.id ? effectiveWorkspacePath : undefined;
         const kind = classifyFileKind(meta);
-        if (kind === "svg") {
+        if (kind === "svg" && !previewOnly) {
           setSvgDocument({
             file_id: meta.id,
             session_id: meta.chat_id,
@@ -3309,10 +3752,11 @@ export function App() {
           });
           return;
         }
-        const content = await v1Api.readFileContent(meta.id);
+        const content = await v1Api.readFileContent(meta.id, true);
         if (content.dataUrl || content.text !== undefined) {
           setArtifactPreview({
             file_id: meta.id,
+            workspaceRoot,
             name: meta.name || fallbackName || meta.id,
             path: meta.workspace_path || undefined,
             mime: meta.media_type,
@@ -3323,12 +3767,17 @@ export function App() {
           });
           return;
         }
-        await v1Api.openFile(meta.id, false, effectiveWorkspacePath || null);
+        if (previewOnly) {
+          pushToast(locale === "zh-CN" ? "此附件无法在应用内预览。请从原始对话查看。" :
+            "This file cannot be previewed here. Open it from the original chat.", "error");
+          return;
+        }
+        await v1Api.openFile(meta.id, false, workspaceRoot || null);
       } catch (error) {
         pushToast(error instanceof Error ? error.message : String(error), "error");
       }
     },
-    [effectiveWorkspacePath, filesById, pushToast]
+    [activeSession?.id, effectiveWorkspacePath, filesById, pushToast, locale]
   );
 
   const handleOpenArtifact = useCallback(
@@ -3349,16 +3798,12 @@ export function App() {
   );
 
   const handleFollowUpTask = useCallback(
-    async (taskId: string, text: string) => {
+    async (taskId: string, text: string, requestId: string) => {
       const run = await v1Api.followUpTask(taskId, {
-        request_id: makeRequestId(),
+        request_id: requestId,
         input: { text, files: [] },
       });
-      setV1Runs((prev) => {
-        const map = new Map(prev.map((r) => [r.id, r]));
-        map.set(run.id, run);
-        return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
-      });
+      setV1Runs((prev) => mergeV1RunUpdates(prev, [run]));
       pushToast(t("v1.taskFollowUpSend"), "done");
     },
     [pushToast, t]
@@ -3367,7 +3812,8 @@ export function App() {
   const handleReviewTask = useCallback(
     async (taskId: string, expectedRunId: string, note: string) => {
       const updated = await v1Api.reviewTask(taskId, expectedRunId, note);
-      setV1Tasks((prev) => prev.map((tk) => (tk.id === updated.id ? updated : tk)));
+      taskRevision.current++;
+      setTaskHistory(prev => ({ ...prev, tasks: prev.tasks.map(tk => tk.id === updated.id ? updated : tk) }));
       pushToast(t("v1.taskReviewComplete"), "done");
     },
     [pushToast, t]
@@ -3397,9 +3843,20 @@ export function App() {
     []
   );
 
+  const sendView = useMemo(() => ({}), [
+    activePage, isNewDraft, isNewQuickDraft, selectedSessionId, selectedQuickChatId, newTarget, quickNewTarget,
+  ]);
+  const currentSendView = useRef(sendView);
+  currentSendView.current = sendView;
+
   const handleStartCliChat = useCallback(
     async (opts: StartCliChatOptions) => {
       setOperationError("");
+      const promptTrimmed = opts.prompt?.trim() || "";
+      const suppliedTitle = opts.title?.trim();
+      const encoder = new TextEncoder();
+      if (encoder.encode(promptTrimmed).length > 128 * 1024) throw new Error(t("chat.inputTooLong"));
+      if (suppliedTitle && encoder.encode(suppliedTitle).length > 256) throw new Error(t("chat.titleTooLong"));
       let projectId: string | null = opts.projectId ?? null;
       if (!projectId && opts.projectRoot) {
         const matched = v1Projects.find(
@@ -3418,19 +3875,15 @@ export function App() {
       }
 
       const worker = v1CliWorkers.find((w) => w.id === opts.workerId);
-      const workerLabel = opts.workerName || worker?.name || "外部 CLI";
+      const workerLabel = opts.workerName || worker?.name || t("cli.external");
       const projLabel =
         opts.projectLabel ||
         (projectId ? projectsById.get(projectId)?.title : null) ||
         null;
-      const promptTrimmed = opts.prompt?.trim() || "";
-      const defaultTitle =
-        opts.title?.trim() ||
-        (promptTrimmed
-          ? `${workerLabel} · ${promptTrimmed.slice(0, 36)}`
-          : projLabel
-            ? `${workerLabel} · ${projLabel}`
-            : `${workerLabel} 对话`);
+      const subject = promptTrimmed || projLabel;
+      const defaultTitle = suppliedTitle || titleFromDraft(
+        subject ? `${workerLabel} · ${subject}` : t("cli.workerChat", { name: workerLabel })
+      );
 
       const initialSettings: V1ChatSettings = {
         ...defaultV1ChatSettings(v1IntensitySettings),
@@ -3440,6 +3893,7 @@ export function App() {
       };
       const settings = prepareV1SettingsForWire(initialSettings);
       const savedChat = await v1Api.createChat({
+        request_id: opts.requestId,
         title: defaultTitle,
         project_id: projectId,
         settings,
@@ -3453,12 +3907,8 @@ export function App() {
           run_state: null,
         },
       ]);
-      setIsNewDraft(false);
-      setSelectedSessionId(savedChat.id);
-      setActivePage("subwake");
-
       if (promptTrimmed) {
-        const reqId = makeRequestId();
+        const reqId = opts.requestId || makeRequestId();
         const optimisticEntry: OptimisticUserMessage = {
           request_id: reqId,
           chat_id: savedChat.id,
@@ -3474,11 +3924,7 @@ export function App() {
             request_id: reqId,
             input: { text: promptTrimmed, files: [] },
           });
-          setV1Runs((prev) => {
-            const map = new Map(prev.map((r) => [r.id, r]));
-            map.set(run.id, run);
-            return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
-          });
+          setV1Runs((prev) => mergeV1RunUpdates(prev, [run]));
         } catch (err) {
           setOptimisticMessagesByChat((prev) => {
             const list = prev[savedChat.id];
@@ -3489,12 +3935,20 @@ export function App() {
             else next[savedChat.id] = nextList;
             return next;
           });
-          throw err;
+          // A lost IPC response does not imply the external task failed.
+          // Read its receipt without launching the same command a second time.
+          const receipts = await v1Api.getChatInputs(savedChat.id, { limit: 20 }).catch(() => undefined);
+          if (!receipts?.inputs.some((entry) => entry.request_id === reqId)) throw err;
         }
+      }
+      if (currentSendView.current === sendView) {
+        setIsNewDraft(false);
+        setSelectedSessionId(savedChat.id);
+        setActivePage("subwake");
       }
       void loadChatDetails(savedChat.id);
       pushToast(
-        promptTrimmed ? `已通过 ${workerLabel} 启动任务` : `已打开 ${workerLabel} 对话`,
+        t(promptTrimmed ? "cli.startedTask" : "cli.openedWorker", { name: workerLabel }),
         "done"
       );
     },
@@ -3504,6 +3958,8 @@ export function App() {
       prepareV1SettingsForWire,
       projectsById,
       pushToast,
+      sendView,
+      t,
       v1CliWorkers,
       v1IntensitySettings,
       v1Projects,
@@ -3512,21 +3968,18 @@ export function App() {
 
   // Persist complete V1ChatSettings object (always preserving role_id!)
   const handleChangeV1Settings = useCallback(
-    async (nextSettings: V1ChatSettings) => {
-      const resolvedPair = resolveChatIntensityPair(nextSettings, v1IntensitySettings);
-      const normalizedSettings: V1ChatSettings = {
-        ...nextSettings,
-        model_id:
-          resolveV1ModelReference(v1Models, nextSettings.model_id)?.id ?? nextSettings.model_id,
-        service_tier: normalizeChatgptServiceTier(nextSettings.service_tier ?? null),
-        task_intensity: normalizeTaskIntensity(
-          nextSettings.task_intensity ??
-            pairToLegacyIntensity(resolvedPair.modelIntensity, resolvedPair.taskPrecision)
-        ),
-        model_intensity: resolvedPair.modelIntensity,
-        task_precision: resolvedPair.taskPrecision,
-      };
+    async (nextSettings: V1ChatSettings, selectingModel = false) => {
+      // Null intensity fields mean "inherit". A change to another setting must
+      // not freeze the global defaults into a conversation or its local cache.
+      const normalizedSettings: V1ChatSettings = { ...nextSettings };
+      if (nextSettings.model_id) {
+        normalizedSettings.model_id = resolveV1ModelReference(v1Models, nextSettings.model_id)?.id ?? nextSettings.model_id;
+      }
+      if (nextSettings.service_tier != null) {
+        normalizedSettings.service_tier = normalizeChatgptServiceTier(nextSettings.service_tier);
+      }
       if (!activeChat) {
+        persistDraftSettings(isQuickView, activeNewTarget, normalizedSettings);
         if (isQuickView) {
           setQuickDraftSettings(normalizedSettings);
         } else {
@@ -3534,79 +3987,83 @@ export function App() {
         }
         return;
       }
-      saveLocalChatExtras(activeChat.id, {
-        service_tier: normalizedSettings.service_tier ?? null,
-        task_intensity: normalizedSettings.task_intensity ?? "standard",
-        model_intensity: normalizedSettings.model_intensity ?? resolvedPair.modelIntensity,
-        task_precision: normalizedSettings.task_precision ?? resolvedPair.taskPrecision,
-      });
+      const id = activeChat.id;
       const prevSettings = activeChat.settings;
-      setV1Chats((prev) =>
-        prev.map((c) =>
-          c.id === activeChat.id ? { ...c, settings: normalizedSettings } : c
-        )
-      );
-      try {
+      setPendingSettings((prev) => ({
+        ...prev,
+        [id]: {
+          settings: normalizedSettings,
+          switchingModel: selectingModel || Boolean(prev[id]?.switchingModel),
+        },
+      }));
+      // Serialize per conversation, including live model changes. Other chats remain independent.
+      const previous = settingsSaves.current.get(id) ?? Promise.resolve(null);
+      const saving = previous.then(async () => {
         const wireSettings = prepareV1SettingsForWire(normalizedSettings);
         const updated = await v1Api.patchChat(activeChat.id, { settings: wireSettings });
-        const mergedPair = resolveChatIntensityPair(
-          {
-            model_intensity:
-              updated.settings.model_intensity ?? normalizedSettings.model_intensity ?? null,
-            task_precision:
-              updated.settings.task_precision ?? normalizedSettings.task_precision ?? null,
-            task_intensity:
-              updated.settings.task_intensity ?? normalizedSettings.task_intensity ?? null,
-          },
-          v1IntensitySettings
-        );
-        const mergedSettings: V1ChatSettings = {
-          ...updated.settings,
-          service_tier:
-            updated.settings.service_tier !== undefined
-              ? normalizeChatgptServiceTier(updated.settings.service_tier)
-              : normalizedSettings.service_tier ?? null,
-          task_intensity: normalizeTaskIntensity(
-            updated.settings.task_intensity ??
-              normalizedSettings.task_intensity ??
-              pairToLegacyIntensity(mergedPair.modelIntensity, mergedPair.taskPrecision)
-          ),
-          model_intensity: mergedPair.modelIntensity,
-          task_precision: mergedPair.taskPrecision,
-        };
+        const mergedSettings: V1ChatSettings = { ...normalizedSettings, ...updated.settings };
+        saveLocalChatExtras(activeChat.id, {
+          service_tier: mergedSettings.service_tier,
+          task_intensity: mergedSettings.task_intensity,
+          model_intensity: mergedSettings.model_intensity,
+          task_precision: mergedSettings.task_precision,
+        });
         setV1Chats((prev) =>
-          prev.map((c) => (c.id === activeChat.id ? { ...c, settings: mergedSettings } : c))
+          prev.map((c) => (c.id === activeChat.id ? { ...c, updated_at: Math.max(c.updated_at, updated.updated_at), settings: mergedSettings } : c))
         );
-        // If a run is active and model/effort changed, live-switch the run too!
+        // A live run can differ from the saved preference. Re-selecting that
+        // preference (including Default) must switch the run as well.
         if (
+          !normalizedSettings.acp_worker_id && !prevSettings.acp_worker_id &&
           canSteerV1Run(activeChatRun) &&
-          normalizedSettings.model_id &&
-          (normalizedSettings.model_id !== prevSettings.model_id ||
+          (selectingModel || normalizedSettings.model_id !== prevSettings.model_id ||
             normalizedSettings.effort !== prevSettings.effort)
         ) {
+          const effortOnly = !selectingModel && normalizedSettings.model_id === prevSettings.model_id;
+          // A second click may adjust effort while the previous switch is
+          // still pending. Follow the visible model, not an older run snapshot.
+          const inherited = defaultFor(normalizedSettings, activeChat.kind === "top");
+          const liveModelId = (effortOnly && activeSession ? activeSession.model : normalizedSettings.model_id)
+            || inherited.id || (!inherited.unresolved ? v1Models[0]?.id : null);
+          if (!liveModelId) throw new Error(t("chat.noConfiguredModelError"));
+          const liveModel = v1Models.find((item) => item.id === liveModelId);
+          const supported = liveModel
+            ? filterModelEffortsByCapabilities(liveModel, v1CapabilitiesByModel[liveModelId]) : [];
           const updatedRun = await v1Api.setRunModel(
             activeChatRun.id,
-            normalizedSettings.model_id,
-            normalizedSettings.effort
+            liveModelId,
+            normalizedSettings.effort ?? inheritedModelEffort(inherited, liveModelId, supported)
           );
-          setV1Runs((prev) => prev.map((r) => (r.id === updatedRun.id ? updatedRun : r)));
+          setV1Runs((prev) => mergeV1RunUpdates(prev, [updatedRun]));
         }
-      } catch (error) {
-        setV1Chats((prev) =>
-          prev.map((c) => (c.id === activeChat.id ? { ...c, settings: prevSettings } : c))
-        );
-        const msg = error instanceof Error ? error.message : String(error);
-        setOperationError(msg);
-        pushToast(msg, "error");
+        return null;
+      }).catch((error: unknown) => error instanceof Error ? error.message : String(error));
+      settingsSaves.current.set(id, saving);
+      const error = await saving;
+      if (settingsSaves.current.get(id) !== saving) return;
+      settingsSaves.current.delete(id);
+      setPendingSettings((prev) => {
+        if (prev[id]?.settings !== normalizedSettings) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      if (error) {
+        setOperationError(error);
+        pushToast(error, "error");
       }
     },
     [
       activeChat,
       activeChatRun,
+      activeSession,
+      activeNewTarget,
+      defaultFor,
       isQuickView,
       prepareV1SettingsForWire,
       pushToast,
-      v1IntensitySettings,
+      t,
+      v1CapabilitiesByModel,
       v1Models,
     ]
   );
@@ -3619,25 +4076,27 @@ export function App() {
       const next: V1ChatSettings = {
         ...base,
         role_id: base.role_id ?? null,
-        service_tier: normalizeChatgptServiceTier(base.service_tier ?? null),
-        task_intensity: normalizeTaskIntensity(base.task_intensity ?? "standard"),
-        model_intensity: basePair.modelIntensity,
-        task_precision: basePair.taskPrecision,
         permissions: { ...base.permissions },
         skills: [...(base.skills || [])],
         mcp_servers: [...(base.mcp_servers || [])],
         plugins: [...(base.plugins || [])],
       };
       if (typeof patch.model === "string") {
+        // Changing the destination is one write, including the default model.
+        next.acp_worker_id = null;
         next.model_id = patch.model || null;
-        const targetModel =
-          (next.model_id ? resolveV1ModelReference(v1Models, next.model_id) : v1Models[0]) || null;
+        const targetId = next.model_id || modelDefault.id;
+        const targetModel = targetId ? resolveV1ModelReference(v1Models, targetId) : v1Models[0];
         if (!targetModel || targetModel.spec.auth !== "chatgpt") {
           next.service_tier = null;
         }
       }
       if ("effort" in patch) {
         next.effort = typeof patch.effort === "string" && patch.effort ? patch.effort : null;
+      }
+      if (typeof patch.model_intensity === "string" || typeof patch.task_precision === "string") {
+        next.model_intensity = basePair.modelIntensity;
+        next.task_precision = basePair.taskPrecision;
       }
       if (typeof patch.model_intensity === "string") {
         next.model_intensity = normalizeModelIntensity(patch.model_intensity);
@@ -3675,13 +4134,16 @@ export function App() {
           approvalPolicy,
         });
       }
-      await handleChangeV1Settings(next);
+      await handleChangeV1Settings(next, typeof patch.model === "string");
     },
-    [activeChat, activeDraftSettings, handleChangeV1Settings, v1IntensitySettings, v1Models]
+    [activeChat, activeDraftSettings, handleChangeV1Settings, modelDefault, v1IntensitySettings, v1Models]
   );
 
   const useSkillInChat = useCallback(async (mode: "workspace" | "quick", skill: V1Skill, project?: V1Project) => {
-    const prompt = { text: `Use skill "${skill.name}": `, nonce: Date.now() };
+    // Codex loads the document for explicit $skill mentions, while plain
+    // names remain useful for skills outside its mention grammar.
+    const name = /^[A-Za-z0-9_:-]+$/.test(skill.name) ? `$${skill.name}` : skill.name;
+    const prompt = { text: t("skills.usePrompt", { name }), nonce: Date.now() };
     const target: NewChatTarget = project
       ? { kind: "project", projectId: project.id, cwd: project.root, label: project.title }
       : { kind: "loose" };
@@ -3690,12 +4152,15 @@ export function App() {
     };
     if (mode === "quick") {
       handleStartNewQuickChat(target);
-      setQuickDraftSettings(withSkill(defaultV1ChatSettings(v1IntensitySettings)));
+      if (!project) {
+        const next = withSkill(restoreDraftSettings(true, target));
+        persistDraftSettings(true, target, next);
+        setQuickDraftSettings(next);
+      }
       setQuickPrefill(prompt);
     } else {
       if (project && activeChat?.project_id !== project.id) {
         handleStartNewChat(target);
-        setDraftSettings(defaultV1ChatSettings(v1IntensitySettings));
       } else if (!project) {
         await handleChangeV1Settings(withSkill(activeChat?.settings || draftSettings));
       }
@@ -3703,42 +4168,110 @@ export function App() {
       setSubwakePrefill(prompt);
       setActivePage("subwake");
     }
-  }, [activeChat, draftSettings, handleChangeV1Settings, handleStartNewChat, handleStartNewQuickChat, v1IntensitySettings]);
+  }, [activeChat, draftSettings, handleChangeV1Settings, handleStartNewChat, handleStartNewQuickChat, t]);
 
   const resolveSendModel = useCallback(
     async (reference: string | null | undefined) => {
-      const selected = reference === "subwake-unconfigured" ? null : reference;
+      const explicit = reference === "subwake-unconfigured" ? null : reference;
+      if (!explicit && modelDefault.unresolved) throw new Error(t("chat.roleModelUnmapped"));
+      const selected = explicit || modelDefault.id;
       // Check the current catalog before translating an older slug or rejecting a missing ID.
       const catalog =
         !v1Models.length || (selected && !v1Models.some((model) => model.id === selected))
           ? await refreshModelCatalog()
           : v1Models;
-      const model = selected ? resolveV1ModelReference(catalog, selected) : catalog[0];
+      const model = explicit ? resolveV1ModelReference(catalog, explicit)
+        : selected ? catalog.find((entry) => entry.id === selected) : catalog[0];
       if (!model) {
         throw new Error(t(selected ? "chat.modelReselectError" : "chat.noConfiguredModelError"));
       }
       return model;
     },
-    [refreshModelCatalog, t, v1Models]
+    [modelDefault, refreshModelCatalog, t, v1Models]
   );
 
+  const handleRetryModel = useCallback(
+    async (run: V1Run, failureSeq: number, modelId: string, effort: string) => {
+      const inFlight = settingsSaves.current.get(run.chat_id);
+      if (inFlight) {
+        const error = await inFlight;
+        if (error) throw new Error(error);
+        if (settingsSaves.current.has(run.chat_id)) throw new Error(t("chat.settingsChangedDuringSend"));
+      }
+      const model = await resolveSendModel(modelId);
+      const supported = filterModelEffortsByCapabilities(model, v1CapabilitiesByModel[model.id]);
+      const updated = await v1Api.retryModelStep(run.id, failureSeq, model.id, supported.includes(effort) ? effort : null);
+      // A retry can reopen this specific failed attempt. Never replace a newer
+      // terminal notification that arrived before the POST returned.
+      setV1Runs((prev) => mergeV1RunUpdates(prev.filter((row) => row !== run), [updated]));
+      void syncChatTimeline(run.chat_id);
+    },
+    [resolveSendModel, syncChatTimeline, t, v1CapabilitiesByModel]
+  );
+  const retryModel = hasV1Feature(v1Capabilities, "model_step_retry") ? handleRetryModel : undefined;
+
   // Idempotent message submission (upload files -> steer active run OR submit new run)
-  const pendingDraft = useRef<{ key: string; chatId: string } | null>(null);
+  const pendingDrafts = useRef(new Map<string, string>());
+  const pendingCreations = useRef(new Map<string, { key: string; requestId: string }>());
   const pendingMessages = useRef(new Map<string, {
     identity: string;
+    selectedModel: string;
+    selectedEffort: string;
     requestId: string;
     targetRun: string | null;
-    uploads: Map<string, string>;
+    uploads: Map<string, V1File>;
     model: string | null;
     effort: string | null;
     maxSteps?: number;
     modelRejected?: boolean;
   }>());
+  const confirmDelivery = useCallback((draft: string, chatId: string, requestId: string) => {
+    if (pendingMessages.current.get(chatId)?.requestId === requestId) pendingMessages.current.delete(chatId);
+    if (pendingDrafts.current.get(draft) === chatId) pendingDrafts.current.delete(draft);
+    pendingCreations.current.delete(draft);
+    void syncChatTimeline(chatId);
+    pushToast(tRef.current("chat.recoveredSend"), "done", {
+      id: "received:" + chatId, actionLabel: tRef.current("chat.openReceived"),
+      onAction: () => selectSessionRef.current?.(chatId),
+    });
+  }, [pushToast, syncChatTimeline]);
+
+  useEffect(() => {
+    if (!backendReady || sseStatus.state !== "connected") return;
+    let cancelled = false;
+    // At startup and after reconnect, reconcile only the exact, still-unchanged
+    // draft. No background resend, and never clear edits made while looking up.
+    void (async () => {
+      for (const record of awaitingSends()) {
+        if (cancelled) return;
+        if (!record.chatId) continue;
+        const draft = getComposerDraft(record.draft);
+        const snapshot = draft.snapshot();
+        if (snapshot.sending || snapshot.reading) continue;
+        const { text, attachments } = snapshot.content;
+        if (!text && !attachments.length) {
+          forgetSend(record);
+          continue;
+        }
+        try {
+          const check = await prepareSend(record.draft, visibleInput(text, attachments));
+          if (record.requestId !== check.requestId || !await receiptFor(record)) continue;
+          if (cancelled || snapshot !== draft.snapshot() || savedSend(record.draft)?.requestId !== record.requestId) continue;
+          draft.finishSend(snapshot.content, true);
+          forgetSend(record);
+          confirmDelivery(record.draft, record.chatId, record.requestId);
+        } catch { /* Retry on reconnect or the next explicit send. */ }
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [backendReady, sseStatus.state, confirmDelivery]);
+
   const handleSendMessage = useCallback(
     async (payload: {
       text: string;
       attachments: ComposerAttachment[];
       input: Array<Record<string, unknown>>;
+      injectedPrefix?: string;
       model: string;
       effort: string;
       taskIntensity: TaskIntensity;
@@ -3748,24 +4281,62 @@ export function App() {
     }) => {
       setOperationError("");
       if (restoredSelection && !activeChat) throw new Error(t("app.loading"));
+      if (new TextEncoder().encode(payload.text).length > 128 * 1024) throw new Error(t("chat.inputTooLong"));
       let chatId = activeChat?.id || null;
+      if (chatId) {
+        const inFlight = settingsSaves.current.get(chatId);
+        if (inFlight) {
+          const error = await inFlight;
+          if (error) throw new Error(error);
+          if (settingsSaves.current.has(chatId)) throw new Error(t("chat.settingsChangedDuringSend"));
+        }
+      }
       const targetForDraft = isQuickView ? quickNewTarget : newTarget;
       const settingsForDraft = isQuickView ? quickDraftSettings : draftSettings;
-      const identity = JSON.stringify([payload.text, payload.attachments.map((a) => a.id)]);
-      const draftKey = activeChat ? null : JSON.stringify([isQuickView, targetForDraft, identity]);
-      if (!chatId && draftKey && pendingDraft.current?.key === draftKey) {
-        chatId = pendingDraft.current.chatId;
+      const quote = globalChatActive && remindersSupported && chatId === topChatId ? quotedReminder : null;
+      const identity = JSON.stringify([
+        payload.text,
+        payload.attachments.map((a) => a.id),
+        payload.injectedPrefix || "",
+        quote?.ref,
+      ]);
+      const draftKey = activeChat ? null : newDraftKey(isQuickView, targetForDraft);
+      const owner = activeChat?.id ?? draftKey!;
+      const ticket = await prepareSend(owner, visibleInput(payload.text, payload.attachments));
+      if (ticket.chatId && (!activeChat || ticket.chatId === activeChat.id)) {
+        const accepted = await receiptFor(ticket).catch(() => { throw new Error(t("chat.receiptPending")); });
+        if (accepted) {
+          forgetSend(ticket);
+          confirmDelivery(owner, ticket.chatId, ticket.requestId);
+          if (quote) setQuotedReminder(current => current === quote ? null : current);
+          if (draftKey) {
+            persistDraftSettings(isQuickView, targetForDraft, null);
+            if (currentSendView.current === sendView) selectSessionRef.current?.(ticket.chatId);
+          }
+          return;
+        }
       }
+      if (!chatId && draftKey) chatId = pendingDrafts.current.get(draftKey) ?? null;
 
       let pending = chatId ? pendingMessages.current.get(chatId) : undefined;
+      const previousUploads = pending?.uploads;
+      if (payload.attachments.length) await checkAttachmentsBeforeSend(payload.attachments, previousUploads, t);
       if (pending?.identity !== identity) pending = undefined;
       const retrying = !!pending && !pending.modelRejected;
-      const targetRun = activeChat && canSteerV1Run(activeChatRun)
-        ? activeChatRun.id
-        : null;
+      const changedSelection = retrying && pending && !pending.targetRun &&
+        (pending.selectedModel !== payload.model || pending.selectedEffort !== payload.effort);
+      // After a restart a pending steer stays attached to its original run.
+      // Never use a persisted target before checking its current owner.
+      let targetRun = activeChat && canSteerV1Run(activeChatRun) ? activeChatRun.id : null;
+      if (ticket.chatId && ticket.chatId === chatId && ticket.targetRun !== undefined) {
+        if (ticket.targetRun && (await v1Api.getRun(ticket.targetRun)).chat_id !== chatId) {
+          throw new Error(t("chat.receiptPending"));
+        }
+        targetRun = ticket.targetRun;
+      }
       const boundCliWorkerId =
-        activeChat?.settings?.acp_worker_id || settingsForDraft.acp_worker_id || null;
-      const resolvedModel = retrying || targetRun
+        (activeChat?.settings ?? settingsForDraft).acp_worker_id || null;
+      const resolvedModel = !changedSelection && (retrying || targetRun)
         ? undefined
         : boundCliWorkerId
           ? await resolveSendModel(payload.model).catch(() => undefined)
@@ -3787,7 +4358,7 @@ export function App() {
         throw new Error(t("chat.modelReselectError"));
       };
 
-      if (!chatId || (!activeChat && pending?.modelRejected)) {
+      if (!chatId || (!activeChat && (!retrying || changedSelection))) {
         // Resolve project_id if drafting inside a project
         let projectId: string | null = null;
         if (!chatId && targetForDraft?.kind === "project") {
@@ -3797,6 +4368,7 @@ export function App() {
           const byRoot = v1Projects.find(
             (p) => normalizePath(p.root) === normalizePath(targetForDraft.cwd)
           );
+          if (targetForDraft.projectId && !byId) throw new Error(t("chat.draftProjectMissing"));
           if (byId) {
             projectId = byId.id;
           } else if (byRoot) {
@@ -3816,85 +4388,83 @@ export function App() {
                 payload.permissions.serviceTier ?? settingsForDraft.service_tier ?? null
               )
             : null;
-        const resolvedModelIntensity = normalizeModelIntensity(payload.modelIntensity);
-        const resolvedTaskPrecision = normalizeTaskPrecision(payload.taskPrecision);
+        // The displayed tiers include global defaults. Only store tiers the
+        // user selected in this draft, so a new chat can keep inheriting.
         const initialSettings: V1ChatSettings = {
           ...settingsForDraft,
-          model_id: resolvedModel?.id ?? null,
+          model_id: payload.model && payload.model !== "subwake-unconfigured" ? resolvedModel?.id ?? null : null,
           effort: resolvedEffort,
           service_tier: resolvedTier,
-          task_intensity: normalizeTaskIntensity(
-            payload.taskIntensity ??
-              pairToLegacyIntensity(resolvedModelIntensity, resolvedTaskPrecision)
-          ),
-          model_intensity: resolvedModelIntensity,
-          task_precision: resolvedTaskPrecision,
         };
         const settings = prepareV1SettingsForWire(initialSettings);
+        const creationKey = JSON.stringify([projectId, settings, titleFromDraft(payload.text), isQuickView]);
+        let creation = draftKey ? pendingCreations.current.get(draftKey) : undefined;
+        if (!chatId && draftKey && creation?.key !== creationKey) {
+          creation = { key: creationKey, requestId: await prepareCreation(ticket, creationKey) };
+          pendingCreations.current.set(draftKey, creation);
+        }
         const savedChat = await (chatId
           ? v1Api.patchChat(chatId, { settings })
           : v1Api.createChat({
-              title: payload.text.trim().slice(0, 60) || undefined,
+              request_id: creation?.requestId,
+              title: titleFromDraft(payload.text),
               project_id: projectId,
               settings,
               mode: isQuickView ? "quick" : "workspace",
             })
         ).catch(handleModelRejection);
         chatId = savedChat.id;
-        saveLocalChatExtras(chatId, {
+        const extras = {
           service_tier: resolvedTier,
-          task_intensity: normalizeTaskIntensity(payload.taskIntensity),
-          model_intensity: resolvedModelIntensity,
-          task_precision: resolvedTaskPrecision,
-        });
+          task_intensity: initialSettings.task_intensity,
+          model_intensity: initialSettings.model_intensity,
+          task_precision: initialSettings.task_precision,
+        };
+        saveLocalChatExtras(chatId, extras);
         mergeV1ChatRows([
           {
             ...savedChat,
-            settings: {
-              ...savedChat.settings,
-              service_tier: savedChat.settings.service_tier ?? resolvedTier,
-              task_intensity:
-                savedChat.settings.task_intensity ??
-                normalizeTaskIntensity(payload.taskIntensity),
-              model_intensity:
-                savedChat.settings.model_intensity ?? resolvedModelIntensity,
-              task_precision:
-                savedChat.settings.task_precision ?? resolvedTaskPrecision,
-            },
+            settings: { ...extras, ...savedChat.settings },
             unread: 0,
             run_state: null,
           },
         ]);
         if (projectId && !isQuickView && savedChat.kind === "project") {
-          setV1Projects((prev) =>
-            prev.map((p) =>
-              p.id === projectId && !p.manager_chat_id
-                ? { ...p, manager_chat_id: savedChat.id }
-                : p
-            )
-          );
+          void reloadProjects().catch(() => {});
         }
-        if (draftKey) pendingDraft.current = { key: draftKey, chatId };
+        if (draftKey) {
+          pendingCreations.current.delete(draftKey);
+          pendingDrafts.current.set(draftKey, chatId);
+        }
       }
 
-      if (!pending || pending.modelRejected) {
+      if (!pending || pending.modelRejected || changedSelection) {
         pending = {
           identity,
-          requestId: makeRequestId(),
-          uploads: pending?.uploads ?? new Map(),
+          selectedModel: payload.model,
+          selectedEffort: payload.effort,
+          // Retain the idempotency key after an uncertain submission. If
+          // already accepted, the backend rejects a changed request safely.
+          requestId: changedSelection && pending ? pending.requestId : ticket.requestId,
+          uploads: previousUploads ?? new Map(),
           model: resolvedModel?.id ?? null,
           effort: resolvedEffort,
           maxSteps: unlimitedRunSteps ? undefined : intensityToMaxSteps(payload.taskIntensity),
-          targetRun,
+          targetRun: changedSelection ? null : targetRun,
         };
         pendingMessages.current.set(chatId, pending);
       }
 
       const targetChatId = chatId;
+      ticket.chatId = targetChatId;
+      ticket.requestId = pending.requestId;
+      ticket.targetRun = pending.targetRun;
       const optimisticEntry: OptimisticUserMessage = {
         request_id: pending.requestId,
         chat_id: targetChatId,
         text: payload.text,
+        injected_prefix: payload.injectedPrefix || null,
+        ...(quote && { commitment_ref: quote.ref }),
         attachments:
           payload.attachments.length > 0
             ? payload.attachments.map((att, idx) => ({
@@ -3903,6 +4473,7 @@ export function App() {
                 kind: classifyFileKind({ name: att.name, media_type: att.kind === "image" ? "image/*" : undefined }),
                 bytes: att.size,
                 workspace_path: att.path ?? null,
+                pending_upload: true,
               }))
             : undefined,
         created_at: Date.now(),
@@ -3926,11 +4497,11 @@ export function App() {
         });
       };
 
-      let run: V1Run;
+      let run: V1Run | undefined;
       try {
         const fileIds: string[] = [];
         for (const attachment of payload.attachments) {
-          let fileId = pending.uploads.get(attachment.id);
+          let fileId = pending.uploads.get(attachment.id)?.id;
           if (!fileId) {
             const uploaded = attachment.path
               ? await v1Api.uploadLocalFile(targetChatId, attachment.path)
@@ -3939,43 +4510,83 @@ export function App() {
                 : null;
             if (!uploaded) throw new Error("Attachment contents are unavailable");
             fileId = uploaded.id;
-            pending.uploads.set(attachment.id, fileId);
+            pending.uploads.set(attachment.id, uploaded);
             setFilesById((prev) => ({ ...prev, [uploaded.id]: uploaded }));
           }
           fileIds.push(fileId);
+          const index = fileIds.length - 1;
+          setOptimisticMessagesByChat((prev) => {
+            const list = prev[targetChatId];
+            if (!list?.some((entry) => entry.request_id === optimisticEntry.request_id)) return prev;
+            return { ...prev, [targetChatId]: list.map((entry) =>
+              entry.request_id === optimisticEntry.request_id ? {
+                ...entry,
+                attachments: entry.attachments?.map((file) => file.index === index
+                  ? { ...file, file_id: fileId, pending_upload: false } : file),
+              } : entry
+            ) };
+          });
         }
-        const input = { text: payload.text, files: fileIds };
-        run = pending.targetRun
-          ? await v1Api.steerRun(pending.targetRun, pending.requestId, input)
-          : await v1Api.submitRun(targetChatId, {
-              request_id: pending.requestId,
-              input,
-              model_id: pending.model,
-              effort: pending.effort,
-              max_steps: pending.maxSteps,
-            }).catch(handleModelRejection);
+        const input = {
+          text: payload.text,
+          files: fileIds,
+          ...(payload.injectedPrefix ? { injected_prefix: payload.injectedPrefix } : {}),
+          ...(quote && { commitment_ref: quote.ref }),
+        };
+        const submission = pending;
+        const submitNewTurn = () => {
+          ticket.targetRun = null;
+          return withSendReceipt(ticket, () => v1Api.submitRun(targetChatId, {
+            request_id: submission.requestId, input, model_id: submission.model,
+            effort: submission.effort, max_steps: submission.maxSteps,
+          }).catch(handleModelRejection));
+        };
+        if (pending.targetRun) {
+          try {
+            const id = pending.targetRun;
+            run = await withSendReceipt(ticket, () => v1Api.steerRun(id, submission.requestId, input));
+          } catch (error) {
+            // This conflict is returned only after checking for an accepted request ID.
+            // Transport errors must retry the original steer, never create a second turn.
+            if (!(error instanceof Error) || !error.message.endsWith("submit a new turn for a finished run")) throw error;
+            const model = boundCliWorkerId
+              ? await resolveSendModel(payload.model).catch(() => undefined)
+              : await resolveSendModel(payload.model);
+            pending.model = model?.id ?? null;
+            pending.effort = model && filterModelEffortsByCapabilities(
+              model, v1CapabilitiesByModel[model.id]
+            ).includes(payload.effort) ? payload.effort : null;
+            pending.targetRun = null;
+            run = await submitNewTurn();
+          }
+        } else {
+          run = await submitNewTurn();
+        }
       } catch (err) {
         removeOptimistic();
         throw err;
       }
 
+      forgetSend(ticket);
       if (pendingMessages.current.get(targetChatId) === pending) pendingMessages.current.delete(targetChatId);
-      if (draftKey && pendingDraft.current?.key === draftKey) {
-        pendingDraft.current = null;
-        if (isQuickView) {
+      if (quote) setQuotedReminder(current => current === quote ? null : current);
+      if (draftKey && pendingDrafts.current.get(draftKey) === targetChatId) {
+        pendingDrafts.current.delete(draftKey);
+        persistDraftSettings(isQuickView, targetForDraft, null);
+        if (currentSendView.current === sendView && isQuickView) {
           setIsNewQuickDraft(false);
           setSelectedQuickChatId(targetChatId);
-        } else {
+        } else if (currentSendView.current === sendView) {
           setIsNewDraft(false);
           setSelectedSessionId(targetChatId);
         }
       }
-      setV1Runs((prev) => {
-        const map = new Map(prev.map((r) => [r.id, r]));
-        map.set(run.id, run);
-        return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
-      });
-      void loadChatDetails(targetChatId);
+      if (run) setV1Runs((prev) => mergeV1RunUpdates(prev, [run]));
+      else {
+        confirmDelivery(owner, targetChatId, ticket.requestId);
+        void loadChatDetails(targetChatId);
+      }
+      void syncChatTimeline(targetChatId);
       // Safety reconciliation if initial sync or SSE lagged behind input acceptance
       const sentRequestId = optimisticEntry.request_id;
       window.setTimeout(() => {
@@ -3996,8 +4607,15 @@ export function App() {
       quickDraftSettings,
       quickNewTarget,
       refreshModelCatalog,
+      reloadProjects,
       resolveSendModel,
       restoredSelection,
+      confirmDelivery,
+      sendView,
+      globalChatActive,
+      remindersSupported,
+      quotedReminder,
+      topChatId,
       syncChatTimeline,
       t,
       unlimitedRunSteps,
@@ -4006,58 +4624,9 @@ export function App() {
     ]
   );
 
-  const handleSendSvgAnnotation = useCallback(
-    async (text: string) => {
-      const chatId = activeChat?.id || topChatId;
-      const runs = runsByChatId.get(chatId) || [];
-      const running = selectV1ChatRun(runs);
-      const reqId = makeRequestId();
-      const optimisticEntry: OptimisticUserMessage = {
-        request_id: reqId,
-        chat_id: chatId,
-        text,
-        created_at: Date.now(),
-      };
-      setOptimisticMessagesByChat((prev) => ({
-        ...prev,
-        [chatId]: [...(prev[chatId] || []), optimisticEntry],
-      }));
-      try {
-        if (canSteerV1Run(running)) {
-          await v1Api.steerRun(running.id, reqId, { text, files: [] });
-        } else {
-          const boundCliWorkerId = activeChat?.settings?.acp_worker_id || null;
-          const model = boundCliWorkerId
-            ? await resolveSendModel(activeChat?.settings?.model_id).catch(() => undefined)
-            : await resolveSendModel(activeChat?.settings?.model_id);
-          await v1Api.submitRun(chatId, {
-            request_id: reqId,
-            input: { text, files: [] },
-            ...(model ? { model_id: model.id } : {}),
-            effort: activeChat?.settings?.effort || null,
-          });
-        }
-      } catch (err) {
-        setOptimisticMessagesByChat((prev) => {
-          const list = prev[chatId];
-          if (!list) return prev;
-          const nextList = list.filter((item) => item.request_id !== reqId);
-          const next = { ...prev };
-          if (nextList.length === 0) delete next[chatId];
-          else next[chatId] = nextList;
-          return next;
-        });
-        throw err;
-      }
-      void loadChatDetails(chatId);
-      window.setTimeout(() => {
-        if (optimisticMessagesRef.current[chatId]?.some((item) => item.request_id === reqId)) {
-          void syncChatTimeline(chatId);
-        }
-      }, 450);
-    },
-    [activeChat, loadChatDetails, resolveSendModel, runsByChatId, syncChatTimeline, topChatId]
-  );
+  const handleSvgAnnotationSent = useCallback((chatId: string) => {
+    void loadChatDetails(chatId);
+  }, [loadChatDetails]);
 
   const handleWindowAction = useCallback(
     (action: "minimize" | "maximize" | "close") => {
@@ -4089,11 +4658,17 @@ export function App() {
     () => v1Approvals.filter((a) => a.state === "pending").length,
     [v1Approvals]
   );
+  const scheduledCount = useMemo(
+    () => workOverview.items.filter(item => !item.paused && item.next_at != null).length,
+    [workOverview.items]
+  );
 
   useEffect(() => {
     if (!bridgeAvailable) return;
     void desktopBridge
       .setTrayStatus({
+        locale,
+        scheduled: scheduledCount,
         running: activeAgentsCount + runningAutomationsCount,
         unread: unreadSubwakeCount + unreadQuickCount,
         approvals: totalPendingApprovals,
@@ -4106,6 +4681,8 @@ export function App() {
     unreadSubwakeCount,
     unreadQuickCount,
     totalPendingApprovals,
+    scheduledCount,
+    locale,
   ]);
 
   const projectActivityById = useMemo<Record<string, ProjectSidebarActivity>>(() => {
@@ -4150,7 +4727,9 @@ export function App() {
   const activeHierarchyNav = useMemo(() => {
     if ((isQuickView ? isNewQuickDraft : isNewDraft) || !activeChat) return null;
     if (isQuickView && activeChat.kind !== "agent") return null;
-    const role = delegationRole(activeChat);
+    const role = delegationRole(activeChat, activeChat?.project_id
+      ? projectsById.get(activeChat.project_id)?.manager_chat_id
+      : null);
     if (!role) return null;
     const projectLabel = activeChat.project_id
       ? projectsById.get(activeChat.project_id)?.title || null
@@ -4218,9 +4797,8 @@ export function App() {
     ? backendBooting
       ? "starting"
       : "offline"
-    : sseStatus.state === "reconnecting"
-      ? "recovering"
-      : "running";
+    : sseStatus.state === "connected" ? "running"
+      : backendBooting ? "starting" : "recovering";
 
   const isPrismTheme = resolvedTheme === "prism" || resolvedTheme === "prism-light";
 
@@ -4232,12 +4810,28 @@ export function App() {
     harnessImportOpen ||
     Boolean(summarySessionId) ||
     Boolean(renameSession) ||
+    Boolean(branchSource || removingProject) ||
     Boolean(svgDocument) ||
     Boolean(artifactPreview) ||
     titlebarPopoverOpen ||
     (ui3dMode && (!roomFocus || settledStation !== roomFocus || roomNavOpen));
 
   const browserPaneMounted = backendReady && (activePage === "browser" || browserDockOpen);
+  useEffect(() => {
+    if (!deliveryJump) return;
+    if (activePage !== "automations" || automationsWorkTab !== "work") {
+      setDeliveryJump(null);
+      return;
+    }
+    if (reminderOverview.revision !== deliveryRevision) return;
+    const delivery = reminderOverview.deliveries.find(card => card.seq === deliveryJump);
+    const item = delivery && reminderOverview.items.get(delivery.cid);
+    if (!item || item.source_removed) {
+      setDeliveryJump(null);
+      pushToast(t("notifications.deliveryUnavailable"), "info");
+    }
+  }, [activePage, automationsWorkTab, deliveryJump, deliveryRevision, reminderOverview.revision,
+    reminderOverview.deliveries, reminderOverview.items, pushToast, t]);
   useEffect(() => {
     if (!bridgeAvailable) return;
     if (!browserPaneMounted) {
@@ -4255,15 +4849,9 @@ export function App() {
         />
       ) : null}
       <TitleBar
-        sidebarOpen={activePage === "subwake" ? sidebarOpen : false}
-        onToggleSidebar={() => {
-          if (activePage !== "subwake") {
-            setActivePage("subwake");
-            if (!sidebarOpen) handleToggleSidebar();
-          } else {
-            handleToggleSidebar();
-          }
-        }}
+        {...snowControls}
+        sidebarOpen={(isQuickView || activePage === "subwake") && visibleSidebar}
+        onToggleSidebar={handleToggleSidebar}
         onOpenCommandPalette={() => setCommandOpen(true)}
         onToggleBrowserDock={() => {
           if (activePage === "browser") {
@@ -4302,6 +4890,16 @@ export function App() {
         windowState={windowState}
         onWindowAction={handleWindowAction}
         backendStatus={backendStatus}
+        syncRetry={streamRecovery.showRetry ? streamRecovery : undefined}
+      />
+
+      <DesktopConnectionPrompt
+        active={backendReady && (activePage === "subwake" || activePage === "quick" || (ui3dMode && !roomFocus))}
+        revision={desktopRevision}
+        onChoose={(desktop) => {
+          setSettingsSectionRequest({ section: "cli", nonce: Date.now(), desktop });
+          setActivePage("settings");
+        }}
       />
 
       <div className="cy-spatial-viewport">
@@ -4345,7 +4943,7 @@ export function App() {
         </main>
       ) : (
         <div
-          className="cy-workspace-shell"
+          className={cn("cy-workspace-shell", splitChat && "is-chat-split", compactSplit && "is-compact-split")}
           data-room-open={ui3dMode || undefined}
           data-room-nav={ui3dMode && roomNavOpen || undefined}
           style={
@@ -4360,12 +4958,7 @@ export function App() {
             quickSupported={quickSupported}
             coordinatorName={coordinatorName}
             activePage={activePage}
-            onSelectPage={(page) => {
-              if (page === "browser") {
-                browserDockDismissedRef.current = false;
-              }
-              setActivePage(page);
-            }}
+            onSelectPage={selectRailPage}
             nativeStatus={{
               state: backendReady
                 ? "ready"
@@ -4393,7 +4986,8 @@ export function App() {
           <RoomStation page="subwake" selected={activePage === "subwake"}>
             <ErrorBoundary label="Sidebar">
               <Sidebar
-                open={sidebarOpen}
+                draftButton={draftButton}
+                open={activePage === "subwake" ? visibleSidebar : sidebarOpen}
                 sessions={sessions}
                 projects={projects}
                 looseRoots={[]}
@@ -4409,6 +5003,9 @@ export function App() {
                 onSelectSession={handleSelectSession}
                 onStartNewChat={handleStartNewChat}
                 onCreateProject={() => void handleCreateProject()}
+                revealProject={revealProject}
+                onRelocateProject={(project) => void handleRelocateProject(project)}
+                onOpenInApp={handleOpenWorkspace}
                 onRemoveProject={setRemovingProject}
                 onOpenGlobal={handleOpenGlobal}
                 onOpenHistory={() => setHistoryOpen(true)}
@@ -4430,37 +5027,39 @@ export function App() {
               />
             </ErrorBoundary>
 
-            {sidebarOpen ? (
+            {sidebarOpen && !compactSplit ? (
               <div
                 role="separator"
                 aria-orientation="vertical"
-                aria-label={t("titlebar.toggleSidebar")}
-                className={cn(
-                  "cy-resize-handle",
-                  draggingHandle === "sidebar" && "is-dragging"
-                )}
-                onPointerDown={(e) => startPaneResize("sidebar", e)}
-                onDoubleClick={() => {
-                  setSidebarWidth(DEFAULT_SIDEBAR_W);
-                  try {
-                    localStorage.setItem(LS_SIDEBAR_W, String(DEFAULT_SIDEBAR_W));
-                  } catch {
-                    // ignore
-                  }
-                }}
+                aria-label={t("titlebar.resizeSidebar")}
+                title={t("titlebar.resizeSidebar")}
+                tabIndex={0}
+                aria-valuemin={210}
+                aria-valuemax={sidebarMax}
+                aria-valuenow={sidebarWidth}
+                className={cn("cy-resize-handle", sidebarResize.dragging && "is-dragging")}
+                onPointerDown={sidebarResize.start}
+                onKeyDown={sidebarResize.keyDown}
+                onDoubleClick={() => resizeSidebar(Math.min(sidebarMax, DEFAULT_SIDEBAR_W))}
               />
             ) : null}
 
             <div className="cy-thread-stage">
               <ErrorBoundary label="ChatWorkspace">
                 <ChatWorkspace
-                  state={coordState}
+                  historyRevision={activeChat?.history_revision ?? 0}
+                  onBranch={canBranch && !isQuickView ? openBranch : undefined}
+                  onHistoryChange={canEditHistory ? handleHistoryChange : undefined}
+                  onRetryModel={retryModel}
+                  shortcutsEnabled={activePage === "subwake" && !browserOccluded}
+                  pendingRead={pendingRead}
+                  state={isQuickView ? null : coordState}
                   coordinatorName={coordinatorName}
                   showTaskIntensity={true}
                   hierarchyNav={activeHierarchyNav}
                   onOpenChat={handleOpenChatMessage}
-                  session={activeSession}
-                  selectedSessionId={isNewDraft ? null : activeSession?.id || null}
+                  session={isQuickView ? null : activeSession}
+                  selectedSessionId={isNewDraft || isQuickView ? null : activeSession?.id || null}
                   newTarget={isNewDraft ? newTarget : null}
                   projects={projects}
                   workspacePath={effectiveWorkspacePath}
@@ -4472,25 +5071,26 @@ export function App() {
                   prefill={subwakePrefill}
                   activeRun={activeChatRun}
                   messageJump={messageJump}
-                  recoveryCalls={activeRecoveryCalls}
+                  settledStreamKeys={!isQuickView && activeChat ? settledStreamKeysByChatRef.current.get(activeChat.id) : undefined}
                   v1ChatSettings={activeChat?.settings || draftSettings}
                   globalPermissions={v1GlobalPermissions}
                   onChangeGlobalPermissions={handleChangeGlobalPermissions}
                   globalIntensitySettings={v1IntensitySettings}
                   onOpenIntensitySettings={handleOpenIntensitySettings}
+                  promptInjectionSettings={v1PromptInjectionSettings}
+                  onOpenPromptInjectionSettings={handleOpenPromptInjectionSettings}
                   v1Roles={v1Roles}
+                  modelDefault={modelDefault}
                   v1Extensions={v1Extensions}
-                  v1CapabilitiesByModel={v1CapabilitiesByModel}
+                  supportsProjectHooks={hasV1Feature(v1Capabilities, "project_hook_permissions")}
                   onCancelRun={handleCancelRun}
-                  onResolveRecovery={handleResolveRecovery}
+                  onRecoveredRun={handleRecoveredRun}
                   onChangeV1Settings={handleChangeV1Settings}
                   onConsumePrefill={() => setSubwakePrefill(null)}
                   onToast={pushToast}
                   onClearError={() => setOperationError("")}
                   onShowAside={() => changeActiveAside("normal")}
-                  onToggleAside={() =>
-                    changeActiveAside(activeAsideMode === "collapsed" ? "normal" : "collapsed")
-                  }
+                  onToggleAside={toggleInspector}
                   onOpenSummary={handleOpenSummary}
                   onChangeNewChatTarget={handleStartNewChat}
                   onPickNewChatProject={() => void handleCreateProject()}
@@ -4521,14 +5121,26 @@ export function App() {
                   onReplyRequest={handleReplyRequest}
                   onChangeSettings={handleChangeSettings}
                   workConversation={isCoordinatorChat ? {
+                    reminders,
+                    actions: reminders && <ReminderShortcut count={reminderOverview.unread.length}
+                      includeWork={workCommitments || recurringSupported}
+                      open={() => showWorkPanel("work")} />,
+                    replyBanner: reminders && quotedReminder &&
+                      <ReminderReply quote={quotedReminder} current={reminderOverview.items.get(quotedReminder.ref.cid)}
+                        clear={() => setQuotedReminder(null)} />,
                     onPlanInChat: proposalsSupported ? planWorkInChat : undefined,
-                    renderProposal: (proposal) => {
-                      const created = workOverview.items.find((item) => item.request_id === proposal.request_id);
+                    renderProposal: (proposal, messageTimeMs) => {
+                      const created = workOverview.items.find((item) => proposal.receipt
+                        ? item.id === proposal.receipt.id
+                        : item.request_id === proposal.request_id);
                       const projectId = created ? created.project_id : proposal.project_id;
                       const project = projectId ? projectsById.get(projectId) : undefined;
                       return (
                         <WorkProposalCard proposal={proposal} project={project} created={created}
+                          listedAfterReceipt={messageTimeMs > 0 && workOverview.listedAt > messageTimeMs}
+                          recurringSupported={recurringSupported && !followupsReadonly}
                           onReview={(draft) => showWorkPanel("work", draft)}
+                          onManage={() => openWorkItem(created?.id)}
                           onCreated={workOverview.created} onOpenChat={handleSelectSession} />
                       );
                     },
@@ -4540,6 +5152,8 @@ export function App() {
               <ErrorBoundary label="RightInspector">
                 <RightInspector
                   mode={activeAsideMode}
+                  onDetailVisible={setDetailVisible}
+                  workerWorkspace={workerWorkspace}
                   onChangeMode={changeActiveAside}
                   state={coordState}
                   session={activeSession}
@@ -4548,7 +5162,7 @@ export function App() {
                   delegationEnabled={delegationSupported}
                   summaryRefreshNonce={summaryRefreshNonce}
                   workDrawer={{
-                    showWork: responsibilitiesSupported,
+                    showWork: responsibilitiesSupported || remindersSupported,
                     showMemory: longTermMemorySupported,
                     showCredentials: credentialsSupported,
                     workCount: workOverview.items.length,
@@ -4577,11 +5191,17 @@ export function App() {
                             `${activeSession?.id || "global"}-${tab}`
                           }
                           variant="embedded"
+                          reminders={reminders}
+                          recurringSupported={recurringSupported}
+                          memoryRevisions={memoryRevisions} onOpenMemorySource={openSource}
                           tab={tab}
                           coordinatorName={coordinatorName}
                           memoryChat={managerMemory || undefined}
+                          drafts={openWorkPanel?.tab === tab && openWorkPanel.proposal ? undefined : inspectorWorkDrafts}
+                          active={activePage === "subwake" && activeAsideMode !== "collapsed" && !browserOccluded}
                           proposal={openWorkPanel?.tab === tab ? openWorkPanel.proposal : undefined}
                           items={workOverview.items}
+                          legacyAutomations={legacyAutomations}
                           workLoading={workOverview.loading}
                           workError={workOverview.error}
                           projects={v1Projects}
@@ -4589,10 +5209,7 @@ export function App() {
                           approvals={v1Approvals}
                           chats={v1Chats}
                           onPickProject={async () => (await handleCreateProject("work"))?.id}
-                          onOpenChat={(id) => {
-                            setWorkPanel(null);
-                            handleSelectSession(id);
-                          }}
+                          onOpenChat={openSource}
                           onClose={closeWorkPanel}
                           onPlanInChat={proposalsSupported ? planWorkInChat : undefined}
                           onCreated={workOverview.created}
@@ -4603,6 +5220,7 @@ export function App() {
                   }}
                   onInterruptAgent={handleInterruptAgent}
                   onOpenSvg={setSvgDocument}
+                  onOpenInApp={handleOpenWorkspace}
                   onOpenArtifact={handleOpenArtifact}
                   onOpenChat={handleOpenChatMessage}
                   onOpenV1File={(fileId, name) => void handleOpenV1File(fileId, name)}
@@ -4621,9 +5239,10 @@ export function App() {
             </RoomStation>
           )}
           {(ui3dMode || mountedPages.has("quick")) && quickSupported ? (
-            <RoomStation page="quick" selected={activePage === "quick"} className="cy-quick-shell">
+            <RoomStation page="quick" selected={activePage === "quick"} className={cn("cy-quick-shell", !(isQuickView ? visibleSidebar : quickSidebarOpen) && "is-sidebar-closed")}>
               <ErrorBoundary label="QuickChatSidebar">
                 <QuickChatSidebar
+                  draftButton={draftButton}
                   sessions={quickSearchQuery.trim()
                     ? (quickMatches.key === quickQueryKey
                       ? quickMatches.rows
@@ -4658,7 +5277,6 @@ export function App() {
                   }}
                   onSelectSession={handleSelectSession}
                   onNewQuickChat={() => {
-                    setQuickDraftSettings(defaultV1ChatSettings(v1IntensitySettings));
                     handleStartNewQuickChat({ kind: "loose" });
                   }}
                   onOpenImportChats={() => handleOpenHarnessImport("chats")}
@@ -4671,11 +5289,18 @@ export function App() {
               <div className="cy-quick-stage">
                 <ErrorBoundary label="QuickChatWorkspace">
                   <ChatWorkspace
+                    historyRevision={activeChat?.history_revision ?? 0}
+                    onBranch={canBranch && isQuickView ? openBranch : undefined}
+                    onHistoryChange={canEditHistory ? handleHistoryChange : undefined}
+                    onRetryModel={retryModel}
                     chatMode="quick"
                     showTaskIntensity={true}
                     hierarchyNav={isQuickView ? activeHierarchyNav : null}
                     onOpenChat={handleOpenChatMessage}
-                    state={coordState}
+                    shortcutsEnabled={isQuickView && !browserOccluded}
+                    pendingRead={pendingRead}
+                    state={isQuickView ? coordState : null}
+                    onUnarchive={id => handleQuickArchive(id, false)}
                     session={isQuickView ? activeSession : null}
                     selectedSessionId={
                       isQuickView && !isNewQuickDraft ? activeSession?.id || null : null
@@ -4690,7 +5315,8 @@ export function App() {
                     operationError={operationError}
                     prefill={quickPrefill}
                     activeRun={isQuickView ? activeChatRun : null}
-                    recoveryCalls={isQuickView ? activeRecoveryCalls : []}
+                    messageJump={isQuickView ? messageJump : null}
+                    settledStreamKeys={isQuickView && activeChat ? settledStreamKeysByChatRef.current.get(activeChat.id) : undefined}
                     v1ChatSettings={
                       (isQuickView ? activeChat?.settings : null) || quickDraftSettings
                     }
@@ -4698,21 +5324,20 @@ export function App() {
                     onChangeGlobalPermissions={handleChangeGlobalPermissions}
                     globalIntensitySettings={v1IntensitySettings}
                     onOpenIntensitySettings={handleOpenIntensitySettings}
+                    promptInjectionSettings={v1PromptInjectionSettings}
+                    onOpenPromptInjectionSettings={handleOpenPromptInjectionSettings}
                     v1Roles={v1Roles}
+                    modelDefault={modelDefault}
                     v1Extensions={v1Extensions}
-                    v1CapabilitiesByModel={v1CapabilitiesByModel}
+                    supportsProjectHooks={hasV1Feature(v1Capabilities, "project_hook_permissions")}
                     onCancelRun={handleCancelRun}
-                    onResolveRecovery={handleResolveRecovery}
+                    onRecoveredRun={handleRecoveredRun}
                     onChangeV1Settings={handleChangeV1Settings}
                     onConsumePrefill={() => setQuickPrefill(null)}
                     onToast={pushToast}
                     onClearError={() => setOperationError("")}
                     onShowAside={() => handleChangeQuickAsideMode("normal")}
-                    onToggleAside={() =>
-                      handleChangeQuickAsideMode(
-                        quickAsideMode === "collapsed" ? "normal" : "collapsed"
-                      )
-                    }
+                    onToggleAside={toggleInspector}
                     onOpenSummary={handleOpenSummary}
                     onOpenImportChats={() => handleOpenHarnessImport("chats")}
                     onChangeNewChatTarget={(target) => handleStartNewQuickChat(target)}
@@ -4752,6 +5377,8 @@ export function App() {
                 <ErrorBoundary label="QuickRightInspector">
                   <RightInspector
                     mode={quickAsideMode}
+                    onDetailVisible={setQuickDetailVisible}
+                    workerWorkspace={isQuickView ? workerWorkspace : null}
                     onChangeMode={handleChangeQuickAsideMode}
                     state={isQuickView ? coordState : null}
                     session={isQuickView ? activeSession : null}
@@ -4762,6 +5389,7 @@ export function App() {
                     preferAgentsTab={true}
                     onInterruptAgent={handleInterruptAgent}
                     onOpenSvg={setSvgDocument}
+                    onOpenInApp={handleOpenWorkspace}
                     onOpenArtifact={handleOpenArtifact}
                     onOpenChat={handleOpenChatMessage}
                     onOpenV1File={(fileId, name) => void handleOpenV1File(fileId, name)}
@@ -4794,10 +5422,13 @@ export function App() {
               <RoomStation page="skills" selected={activePage === "skills"} className="cy-page-stage">
                 <ErrorBoundary label="SkillsPage">
                   <SkillsPage
+                    onShowReferences={showReferences}
                     projects={projects}
                     activeWorkspace={effectiveWorkspacePath}
                     v1Capabilities={v1Capabilities}
                     v1RefreshNonce={extensionsRefreshNonce}
+                    importedSkillId={importedSkillId}
+                    onSkillLocated={() => setImportedSkillId(null)}
                     onUseSkillInSubwake={(skill, project) => void useSkillInChat("workspace", skill, project)}
                     onUseSkillInQuick={(skill, project) => void useSkillInChat("quick", skill, project)}
                     onOpenSkillImport={() => handleOpenHarnessImport("skills")}
@@ -4811,6 +5442,8 @@ export function App() {
               <RoomStation page="plugins" selected={activePage === "plugins"} className="cy-page-stage">
                 <ErrorBoundary label="PluginsPage">
                   <PluginsPage
+                    onShowReferences={showReferences}
+                    active={activePage === "plugins"}
                     projects={projects}
                     activeWorkspace={effectiveWorkspacePath}
                     v1RefreshNonce={extensionsRefreshNonce}
@@ -4825,6 +5458,7 @@ export function App() {
               <RoomStation page="mcp" selected={activePage === "mcp"} className="cy-page-stage">
                 <ErrorBoundary label="McpPage">
                   <McpPage
+                    onShowReferences={showReferences}
                     v1Capabilities={v1Capabilities}
                     v1RefreshNonce={extensionsRefreshNonce}
                     v1OAuthEvent={v1OAuthEvent}
@@ -4838,6 +5472,8 @@ export function App() {
               <RoomStation page="agents" selected={activePage === "agents"} className="cy-page-stage">
                 <ErrorBoundary label="AgentsHooksPage">
                   <AgentsHooksPage
+                    onShowReferences={showReferences}
+                    focusRoleRequest={focusRoleRequest}
                     projects={projects}
                     activeWorkspace={effectiveWorkspacePath}
                     v1Models={v1Models}
@@ -4858,9 +5494,18 @@ export function App() {
                   <WorkPanel
                     variant="page"
                     tab={automationsWorkTab}
+                    focusItem={workJump}
+                    onFocused={clearWorkJump}
+                    active={activePage === "automations" && !browserOccluded}
+                    reminders={reminders && activePage === "automations" && !browserOccluded && deliveryJump &&
+                      reminderOverview.revision === deliveryRevision
+                      ? { ...reminders, deliveryJump, onDeliveryFocused: clearDeliveryJump } : reminders}
+                    recurringSupported={recurringSupported}
+                    memoryRevisions={memoryRevisions} onOpenMemorySource={openSource}
                     onSelectTab={setAutomationsWorkTab}
                     coordinatorName={coordinatorName}
                     items={workOverview.items}
+                    legacyAutomations={legacyAutomations}
                     workLoading={workOverview.loading}
                     workError={workOverview.error}
                     projects={v1Projects}
@@ -4868,10 +5513,7 @@ export function App() {
                     approvals={v1Approvals}
                     chats={v1Chats}
                     onPickProject={async () => (await handleCreateProject("work"))?.id}
-                    onOpenChat={(id) => {
-                      handleSelectSession(id);
-                      setActivePage("subwake");
-                    }}
+                    onOpenChat={openSource}
                     onClose={() => setActivePage("subwake")}
                     onPlanInChat={
                       proposalsSupported
@@ -4893,14 +5535,23 @@ export function App() {
               <RoomStation page="monitor" selected={activePage === "monitor"} className="cy-page-stage">
                 <ErrorBoundary label="MonitorPage">
                   <MonitorPage
+                    visible={activePage === "monitor"}
                     sessions={allSessions}
                     connections={connections}
                     v1Runs={v1Runs}
                     v1Tasks={v1Tasks}
+                    onLoadMoreTasks={taskHistory.next_cursor ? loadMoreTasks : undefined}
+                    loadingMoreTasks={loadingMoreTasks}
                     v1Chats={v1Chats}
                     v1Models={v1Models}
+                    capabilitiesByModel={v1CapabilitiesByModel}
                     onSelectSession={handleSelectSession}
-                    onOpenChat={handleSelectSession}
+                    onOpenChat={handleOpenChatMessage}
+                    onOpenModels={() => {
+                      setModelsInitialAdding(false);
+                      setModelsEditId(null);
+                      setModelsOpen(true);
+                    }}
                     onV1Refresh={() => refreshV1Snapshot({ startStream: false })}
                     onNotify={handlePageNotify}
                   />
@@ -4912,10 +5563,7 @@ export function App() {
               <RoomStation page="settings" selected={activePage === "settings"} className="cy-page-stage">
                 <ErrorBoundary label="SettingsPage">
                   <SettingsPage
-                    v1Projects={v1Projects}
-                    projects={localProjects}
-                    onProjectsUpdated={setLocalProjects}
-                    onRemoveProject={setRemovingProject}
+                    {...snowControls}
                     desktopUpdate={desktopUpdate}
                     themePref={themePref}
                     onChangeTheme={setThemePref}
@@ -4927,17 +5575,22 @@ export function App() {
                     onUpdatePrismSettings={handleUpdatePrismSettings}
                     onResetPrismSettings={handleResetPrismSettings}
                     requestedSection={settingsSectionRequest}
+                    onDesktopTargetHandled={() => setSettingsSectionRequest(null)}
                     uiScale={uiScale}
                     onChangeUiScale={setUiScale}
                     chatDensity={chatDensity}
                     onChangeChatDensity={setChatDensity}
                     connections={connections}
                     onConnectionsUpdated={() => void refreshV1Snapshot({ startStream: false })}
+                    projects={projects}
+                    onAddProject={() => handleCreateProject("settings")}
+                    onRemoveProject={setRemovingProject}
                     backendReady={backendReady}
                     backendError={backendError}
                     onReconnectBackend={() => void refreshV1Snapshot({ startStream: true })}
                     v1Capabilities={v1Capabilities}
                     v1Models={v1Models}
+                    capabilitiesByModel={v1CapabilitiesByModel}
                     v1ChatgptAuth={v1ChatgptAuth}
                     summarySettings={v1SummarySettings}
                     globalPermissions={v1GlobalPermissions}
@@ -4948,6 +5601,8 @@ export function App() {
                     onCoordinatorProfileSaved={applyCoordinatorProfile}
                     v1OrchestrationSettings={v1OrchestrationSettings}
                     onOrchestrationSettingsSaved={applyOrchestrationSettings}
+                    v1PromptInjectionSettings={v1PromptInjectionSettings}
+                    onPromptInjectionSettingsSaved={applyPromptInjectionSettings}
                     onModelPreferencesSaved={setV1ModelPreferences}
                     onV1Refresh={() => refreshV1Snapshot({ startStream: false })}
                     onOpenHarnessImport={(tab) => handleOpenHarnessImport(tab || "chats")}
@@ -4999,7 +5654,8 @@ export function App() {
                 projectId={browserProjectId}
                 projects={projectsById}
                 coordinatorName={coordinatorName}
-                dockWidth={browserDockWidth}
+                dockWidth={renderedDockWidth}
+                maxDockWidth={Math.max(360, maxDockWidth)}
                 onChangeDockWidth={handleChangeBrowserDockWidth}
                 status={builtinBrowserStatus}
                 onStatusChange={setBuiltinBrowserStatus}
@@ -5016,8 +5672,19 @@ export function App() {
       )}
       </div>
 
+      {christmasMode && (
+        <ChristmasSnow
+          interactive={snowPlayEnabled}
+          density={snowDensity}
+          clearCount={snowClearCount}
+          light={resolvedTheme === "light" || resolvedTheme === "prism-light"}
+          blocked={browserOccluded}
+        />
+      )}
+
       {/* Modals */}
       <SummaryModal
+        models={nativeModelsList}
         session={summarySession}
         chatId={summarySessionId}
         summaryRefreshNonce={summaryRefreshNonce}
@@ -5027,12 +5694,49 @@ export function App() {
         onClose={() => setSummarySessionId(null)}
       />
 
+      {branchSource && (
+        <BranchChatDialog source={branchSource} onClose={() => setBranchSource(null)}
+          onCreated={chat => {
+            const original = branchSource.id;
+            setBranchSource(null);
+            mergeV1ChatRows([{ ...chat, unread: 0, run_state: null }]);
+            setQuickSearchQuery("");
+            setQuickProjectFilter("");
+            setQuickShowArchived(false);
+            setOperationError("");
+            setMessageJump(null);
+            setIsNewQuickDraft(false);
+            setSelectedQuickChatId(chat.id);
+            setActivePage("quick");
+            const id = `branch:${chat.id}`;
+            pushToast(t("chat.branchCreated"), "done", {
+              id, actionLabel: t("chat.branchReturn"), onAction: () => {
+                dismissToast(id);
+                handleSelectSession(original);
+              },
+            });
+          }} />
+      )}
       {removingProject && (
         <RemoveProjectDialog
           project={removingProject}
           onRemove={handleRemoveProject}
           onCancel={() => setRemovingProject(null)}
         />
+      )}
+      {usage && (
+        <ExtensionUsageDialog usage={usage} onClose={closeUsage} onOpen={({ kind, id }) => {
+          if (kind === "chat") {
+            setWorkPanel(null);
+            handleSelectSession(id);
+          } else if (kind === "role") {
+            setFocusRoleRequest({ id, nonce: Date.now() });
+            setActivePage("agents");
+          } else {
+            setFocusPluginRequest({ id, nonce: Date.now() });
+            setActivePage("plugins");
+          }
+        }} />
       )}
 
       <RenameModal
@@ -5048,15 +5752,28 @@ export function App() {
 
       <CommandPalette
         open={commandOpen}
+        drafts={drafts}
+        draftsOnly={draftsOnly}
+        onChangeDraftsOnly={setDraftsOnly}
+        onResumeDraft={resumeDraft}
+        plans={workOverview.items}
+        projects={projectsById}
+        onOpenPlan={openWorkItem}
         sessions={allSessions.filter((s) => !s.archived)}
         coordinatorName={coordinatorName}
         onClose={() => setCommandOpen(false)}
         onSelectSession={handleSelectSession}
-        onNavigatePage={setActivePage}
-        onNewChat={() => {
-          setActivePage("subwake");
-          handleStartNewChat({ kind: "loose" });
+        onNavigatePage={selectRailPage}
+        developerMode={v1PromptInjectionSettings?.developer_mode}
+        onOpenSetting={(target) => {
+          setSettingsSectionRequest({ ...target, nonce: Date.now() });
+          setActivePage("settings");
         }}
+        onSearchHistory={(query) => {
+          setHistorySearch({ query });
+          setHistoryOpen(true);
+        }}
+        onNewChat={openStandalone}
         onNewProject={() => void handleCreateProject()}
         onOpenGlobal={handleOpenGlobal}
         onOpenHistory={() => setHistoryOpen(true)}
@@ -5069,13 +5786,7 @@ export function App() {
         onOpenMonitor={() => setActivePage("monitor")}
         onOpenHarnessImport={() => handleOpenHarnessImport("chats")}
         onToggleSidebar={handleToggleSidebar}
-        onToggleInspector={() => {
-          if (isQuickView) {
-            handleChangeQuickAsideMode(quickAsideMode === "collapsed" ? "normal" : "collapsed");
-          } else {
-            changeActiveAside(activeAsideMode === "collapsed" ? "normal" : "collapsed");
-          }
-        }}
+        onToggleInspector={toggleInspector}
         onChangeTheme={setThemePref}
       />
 
@@ -5105,11 +5816,9 @@ export function App() {
             setActivePage("quick");
             void loadChatDetails(chatId);
           }}
-          onExtensionsImported={() => {
-            void v1Api
-              .getExtensions()
-              .then((ext) => setV1Extensions(ext))
-              .catch(() => {});
+          onExtensionsImported={(skillId) => {
+            if (skillId) setImportedSkillId(skillId);
+            void refreshGuard.load("extensions", v1Api.getExtensions, setV1Extensions);
             setExtensionsRefreshNonce((n) => n + 1);
           }}
           onOpenMcpPage={() => setActivePage("mcp")}
@@ -5120,14 +5829,17 @@ export function App() {
       <ErrorBoundary label="HistoryModal" onReset={() => setHistoryOpen(false)}>
         <HistoryModal
           open={historyOpen}
+          covered={Boolean(svgDocument || artifactPreview)}
+          defaultFor={defaultFor}
+          searchRequest={historySearch}
           onOpenSvg={setSvgDocument}
           onOpenPreview={setArtifactPreview}
           onClose={() => setHistoryOpen(false)}
           models={nativeModelsList}
           connections={connections}
-          onOpenChat={(chatId) => {
+          onOpenChat={(chatId, seq) => {
             setHistoryOpen(false);
-            handleSelectSession(chatId);
+            handleOpenChatMessage(chatId, seq);
           }}
           onToast={pushToast}
         />
@@ -5162,7 +5874,7 @@ export function App() {
       <ErrorBoundary label="SvgEditorModal" onReset={() => setSvgDocument(null)}>
         <SvgEditorModal
           document={svgDocument}
-          onSendAnnotation={handleSendSvgAnnotation}
+          onAnnotationSent={handleSvgAnnotationSent}
           onClose={() => setSvgDocument(null)}
           onToast={pushToast}
         />
@@ -5170,11 +5882,14 @@ export function App() {
 
       <ArtifactPreviewModal
         preview={artifactPreview}
-        workspacePath={effectiveWorkspacePath}
         onClose={() => setArtifactPreview(null)}
       />
 
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <ToastStack
+        toasts={toasts}
+        onDismiss={dismissToast}
+        className={activePage === "quick" ? "in-quick" : activePage === "subwake" ? "in-thread" : undefined}
+      />
     </div>
   );
 }

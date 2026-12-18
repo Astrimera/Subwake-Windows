@@ -1,3 +1,4 @@
+import type { I18nContextValue } from "../i18n";
 import type {
   AgentTask,
   CoordinatorAgent,
@@ -10,6 +11,25 @@ import type {
   SessionSummary,
   StatusTone,
 } from "../types/protocol";
+
+// Translate only known Subwake messages. Preserve upstream and custom provider details verbatim.
+export function formatRunError(t: I18nContextValue["t"], error: string): string {
+  const exhausted = /^Model did not produce a final answer after (\d+) continuations\. Partial progress was saved\. Retry to continue\.$/.exec(error);
+  if (exhausted) return t("chat.exhaustedContinuations", { count: exhausted[1] });
+  const budget = /^Context needs about (\d+) tokens but only (\d+) input tokens fit\. Shorten this message or choose a model with a larger context window\.$/.exec(error);
+  if (budget) return t("chat.inputBudgetExceeded", { needed: budget[1], available: budget[2] });
+  return error;
+}
+
+export function formatCliElapsed(t: I18nContextValue["t"], seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return t("cli.minutesSeconds", { m, s: rem.toString().padStart(2, "0") });
+  const h = Math.floor(m / 60);
+  return t("cli.hoursMinutes", { h, m: m % 60 });
+}
 
 export function cn(...parts: Array<string | false | null | undefined>): string {
   return parts.filter(Boolean).join(" ");
@@ -83,13 +103,26 @@ export function modelEfforts(model: NativeModel | undefined | null): string[] {
     .filter(Boolean);
 }
 
+// A registered ID can also be another provider's slug. Only older, unambiguous
+// references may fall back to the upstream model code. Never use a display name.
+export function resolveModelReference<T extends { id: string; model?: string; spec?: { model: string } }>(
+  models: readonly T[],
+  reference: string | null | undefined
+): T | undefined {
+  if (!reference) return undefined;
+  const exact = models.find((model) => model.id === reference);
+  if (exact) return exact;
+  const matches = models.filter((model) => (model.spec?.model ?? model.model) === reference);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
 export function resolveModelDisplayName(
   models: NativeModel[],
   id: string | undefined | null
 ): string {
   if (!id) return "";
-  const match = models.find((m) => m.id === id || m.model === id);
-  return match?.displayName || id;
+  const match = resolveModelReference(models, id);
+  return [match?.displayName || match?.model || id, match?.providerName].filter(Boolean).join(" · ");
 }
 
 export function parseSessionOptions(raw: string | undefined | null): Record<string, unknown> {
@@ -151,7 +184,10 @@ export function groupSessions(
   for (const s of filtered) {
     if (s.pinned) {
       pinned.push(s);
-    } else if (looseKeys.has(normalizePath(s.cwd))) {
+    } else if ((!s.project_id && (s.chat_kind === "standalone" || !s.cwd?.trim())) ||
+      looseKeys.has(normalizePath(s.cwd))) {
+      // V1 standalone chats have no project root. A shared empty "dir:" group
+      // would show only its first chat in the single-manager sidebar.
       loose.push(s);
     } else {
       nonPinnedProjectChats.push(s);
@@ -402,6 +438,30 @@ export function sessionActivityKey(session: SessionSummary): string {
   return `status.${session.status || "idle"}`;
 }
 
+export function modelProgressText(
+  activity: CoordinatorState["activity"] | undefined,
+  t: (key: string, params?: Record<string, string | number | undefined>) => string
+): string | null {
+  if (activity?.context_stage === "restoring") return t("activity.restoring");
+  if (activity?.context_stage === "compacting") {
+    return t("activity.compacting", { count: activity.retries || 1 });
+  }
+  if (!activity?.retrying) return null;
+  const count = activity.retries || 0;
+  const max = activity.retry_max_attempts || 0;
+  const reason = activity.retry_error || "";
+  if (count > 0 && max > 0) {
+    if (/timed out waiting for (HTTP response headers|the first response)/i.test(reason)) {
+      return t("activity.headersTimeout", { count, max });
+    }
+    if (/stream (ended|closed|interrupted|disconnected)|streaming response (ended|closed)|stream idle timeout/i.test(reason)) {
+      return t("activity.streamInterrupted", { count, max });
+    }
+    return t("activity.retryingCountOf", { count, max });
+  }
+  return count > 0 ? t("activity.retryingCount", { count }) : t("activity.retrying");
+}
+
 export function computeReplyActivity(
   state: CoordinatorState | null,
   session: SessionSummary | null,
@@ -422,16 +482,8 @@ export function computeReplyActivity(
   if (state.inbox.some((item) => item.status === "uncertain")) {
     return t("activity.checkingDelivery");
   }
-  if (state.activity?.retrying) {
-    const count = state.activity.retries || 0;
-    const max = state.activity.retry_max_attempts || 0;
-    if (count > 0 && max > 0) {
-      return t("activity.retryingCountOf", { count, max });
-    }
-    return count > 0
-      ? t("activity.retryingCount", { count })
-      : t("activity.retrying");
-  }
+  const progress = modelProgressText(state.activity, t);
+  if (progress) return progress;
   if (state.activity?.stalled) {
     const baseSilent = state.activity.silent_seconds || 60;
     return t("activity.stalled", { seconds: baseSilent });

@@ -16,10 +16,12 @@ import {
   formatBytes,
   isSvgPath,
   resolveModelDisplayName,
+  resolveModelReference,
   statusTone,
 } from "../lib/format";
 import type { TaskPlanNode } from "../lib/format";
-import { hasDesktopBridge, makeRequestId } from "../lib/ipc";
+import { hasDesktopBridge } from "../lib/ipc";
+import { useTaskActions } from "./TaskActions";
 import { isV1RunActive } from "../lib/v1Adapters";
 import { taskKindI18nKey } from "../lib/orchestration";
 import { v1Api } from "../lib/v1Client";
@@ -28,13 +30,11 @@ import { TaskReports } from "./TaskReports";
 import {
   IconAlert,
   IconBot,
-  IconCheck,
   IconChevronDown,
   IconExternalLink,
   IconFile,
   IconLayers,
   IconRefresh,
-  IconSend,
   IconSvgFile,
   IconTerminal,
 } from "./Icons";
@@ -51,7 +51,7 @@ export interface TaskArchitectureProps {
   onOpenArtifact: (sessionId: string, path: string) => Promise<void>;
   onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
   onOpenV1File?: (fileId: string, name?: string) => void;
-  onFollowUpTask?: (taskId: string, text: string) => Promise<void>;
+  onFollowUpTask?: (taskId: string, text: string, requestId: string) => Promise<void>;
   onReviewTask?: (taskId: string, expectedRunId: string, note: string) => Promise<void>;
 }
 
@@ -122,11 +122,6 @@ export function TaskArchitecture({
   const [detailsByTaskId, setDetailsByTaskId] = useState<Record<string, V1TaskDetail>>({});
   const [detailLoadingIds, setDetailLoadingIds] = useState<Record<string, boolean>>({});
   const [detailErrors, setDetailErrors] = useState<Record<string, string>>({});
-  const [followUpDrafts, setFollowUpDrafts] = useState<Record<string, string>>({});
-  const [followUpBusyIds, setFollowUpBusyIds] = useState<Record<string, boolean>>({});
-  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
-  const [reviewBusyIds, setReviewBusyIds] = useState<Record<string, boolean>>({});
-  const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
   const detailRequestIds = useRef(new Map<string, number>());
 
   useEffect(() => {
@@ -220,76 +215,11 @@ export function TaskArchitecture({
     }
   };
 
-  const handleSendFollowUp = useCallback(
-    async (task: AgentTask) => {
-      const text = (followUpDrafts[task.id] || "").trim();
-      if (!text || followUpBusyIds[task.id]) return;
-      setFollowUpBusyIds((prev) => ({ ...prev, [task.id]: true }));
-      setActionErrors((prev) => {
-        const next = { ...prev };
-        delete next[task.id];
-        return next;
-      });
-      try {
-        if (onFollowUpTask) {
-          await onFollowUpTask(task.id, text);
-        } else {
-          await v1Api.followUpTask(task.id, {
-            request_id: makeRequestId(),
-            input: { text, files: [] },
-          });
-        }
-        setFollowUpDrafts((prev) => ({ ...prev, [task.id]: "" }));
-        void fetchTaskDetail(task.id);
-      } catch (err) {
-        setActionErrors((prev) => ({
-          ...prev,
-          [task.id]: err instanceof Error ? err.message : String(err),
-        }));
-      } finally {
-        setFollowUpBusyIds((prev) => {
-          const next = { ...prev };
-          delete next[task.id];
-          return next;
-        });
-      }
-    },
-    [fetchTaskDetail, followUpBusyIds, followUpDrafts, onFollowUpTask]
-  );
-
-  const handleCompleteReview = useCallback(
-    async (task: AgentTask, expectedRunId: string) => {
-      if (!expectedRunId || reviewBusyIds[task.id]) return;
-      const note = (reviewNotes[task.id] || "").trim();
-      setReviewBusyIds((prev) => ({ ...prev, [task.id]: true }));
-      setActionErrors((prev) => {
-        const next = { ...prev };
-        delete next[task.id];
-        return next;
-      });
-      try {
-        if (onReviewTask) {
-          await onReviewTask(task.id, expectedRunId, note);
-        } else {
-          await v1Api.reviewTask(task.id, expectedRunId, note);
-        }
-        setReviewNotes((prev) => ({ ...prev, [task.id]: "" }));
-        void fetchTaskDetail(task.id);
-      } catch (err) {
-        setActionErrors((prev) => ({
-          ...prev,
-          [task.id]: err instanceof Error ? err.message : String(err),
-        }));
-      } finally {
-        setReviewBusyIds((prev) => {
-          const next = { ...prev };
-          delete next[task.id];
-          return next;
-        });
-      }
-    },
-    [fetchTaskDetail, onReviewTask, reviewBusyIds, reviewNotes]
-  );
+  const renderTaskActions = useTaskActions({
+    onFollowUpTask,
+    onReviewTask,
+    onSaved: (id) => void fetchTaskDetail(id),
+  });
 
   const renderTaskCard = (node: TaskPlanNode, planId: string) => {
     const { task, subagent, dependencyTitles } = node;
@@ -322,9 +252,7 @@ export function TaskArchitecture({
 
     const effectiveModelId =
       detail?.task.run_model_id || task.run_model_id || subagent?.model || "";
-    const matchedModel = effectiveModelId
-      ? models.find((m) => m.id === effectiveModelId || m.model === effectiveModelId)
-      : undefined;
+    const matchedModel = resolveModelReference(models, effectiveModelId);
     const modelLabel = effectiveModelId
       ? resolveModelDisplayName(models, effectiveModelId) || effectiveModelId
       : "";
@@ -344,9 +272,7 @@ export function TaskArchitecture({
     const acceptedWorkers = evidence?.accepted_worker_tasks ?? [];
     const detailLoading = Boolean(detailLoadingIds[task.id]);
     const detailError = detailErrors[task.id];
-    const actionError = actionErrors[task.id];
     const isV1 = isV1TaskLike(task);
-    const canReview = effectiveState === "review" && Boolean(effectiveRunId);
     const canQuickOpenChat = Boolean(
       onOpenChat && effectiveTargetChat && effectiveTargetChat !== rootThreadId
     );
@@ -780,14 +706,6 @@ export function TaskArchitecture({
               {/* V1 Task Action Bar: Open Chat, Follow-Up, Review */}
               {isV1 && (
                 <div className="cy-task-v1-actions">
-                  {actionError && (
-                    <div className="cy-alert" role="alert">
-                      <span className="cy-alert-inline">
-                        <IconAlert size={13} />
-                        <span>{actionError}</span>
-                      </span>
-                    </div>
-                  )}
 
                   {onOpenChat && effectiveTargetChat && (
                     <div className="cy-task-action-row">
@@ -822,78 +740,12 @@ export function TaskArchitecture({
                     </div>
                   )}
 
-                  {/* Inline Follow-Up */}
-                  <form
-                    className="cy-task-inline-form"
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void handleSendFollowUp(task);
-                    }}
-                  >
-                    <input
-                      type="text"
-                      className="cy-input cy-task-inline-input"
-                      tabIndex={isOpen ? 0 : -1}
-                      value={followUpDrafts[task.id] || ""}
-                      disabled={Boolean(followUpBusyIds[task.id])}
-                      placeholder={t("v1.taskFollowUpPlaceholder")}
-                      aria-label={t("v1.taskFollowUp")}
-                      onChange={(e) =>
-                        setFollowUpDrafts((prev) => ({
-                          ...prev,
-                          [task.id]: e.target.value,
-                        }))
-                      }
-                    />
-                    <button
-                      type="submit"
-                      className="cy-btn cy-btn-sm"
-                      tabIndex={isOpen ? 0 : -1}
-                      disabled={
-                        Boolean(followUpBusyIds[task.id]) ||
-                        !(followUpDrafts[task.id] || "").trim()
-                      }
-                    >
-                      <IconSend size={12} />
-                      <span>{t("v1.taskFollowUpSend")}</span>
-                    </button>
-                  </form>
-
-                  {/* Review Acceptance Bar (only when task is in review state) */}
-                  {canReview && effectiveRunId && (
-                    <form
-                      className="cy-task-inline-form cy-task-review-form"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void handleCompleteReview(task, effectiveRunId);
-                      }}
-                    >
-                      <input
-                        type="text"
-                        className="cy-input cy-task-inline-input"
-                        tabIndex={isOpen ? 0 : -1}
-                        value={reviewNotes[task.id] || ""}
-                        disabled={Boolean(reviewBusyIds[task.id])}
-                        placeholder={t("v1.taskReviewNotePlaceholder")}
-                        aria-label={t("v1.taskReviewTitle")}
-                        onChange={(e) =>
-                          setReviewNotes((prev) => ({
-                            ...prev,
-                            [task.id]: e.target.value,
-                          }))
-                        }
-                      />
-                      <button
-                        type="submit"
-                        className="cy-btn cy-btn-primary cy-btn-sm"
-                        tabIndex={isOpen ? 0 : -1}
-                        disabled={Boolean(reviewBusyIds[task.id])}
-                      >
-                        <IconCheck size={12} />
-                        <span>{t("v1.taskReviewComplete")}</span>
-                      </button>
-                    </form>
-                  )}
+                  {renderTaskActions({
+                    id: task.id, state: effectiveState, runId: effectiveRunId,
+                    findings: evidence?.findings,
+                    lightweight: detail?.task.spec.lightweight ?? task.lightweight,
+                    compact: true, open: isOpen,
+                  })}
                 </div>
               )}
             </div>
