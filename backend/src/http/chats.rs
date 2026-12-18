@@ -57,9 +57,18 @@ struct RemoveProject {
 async fn remove_project(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
-    Body(body): Body<RemoveProject>,
+    body: axum::body::Bytes,
 ) -> Result<Json<Value>> {
-    s.store.remove_project(&id, &body.previous_root).await?;
+    // Older clients sent an empty DELETE. A nonempty body must still include
+    // the exact folder selected by the user, even when retrying.
+    let previous_root = if body.is_empty() {
+        None
+    } else {
+        let request: RemoveProject = serde_json::from_slice(&body)
+            .map_err(|_| crate::error::Fault::invalid("expected previous_root"))?;
+        Some(request.previous_root)
+    };
+    s.store.remove_project(&id, previous_root.as_deref()).await?;
     Ok(Json(json!({"ok":true})))
 }
 

@@ -84,9 +84,9 @@ async fn project_removal_persists_without_deleting_files_chats_or_the_manager() 
     let manager = store.create_chat(create("workspace")?).await?;
     let quick = store.create_chat(create("quick")?).await?;
     let visible = || super::ChatFilter { project: Some(project.id.as_str()), ..Default::default() };
-    assert!(store.remove_project(&project.id, "stale").await.is_err());
+    assert!(store.remove_project(&project.id, Some("stale")).await.is_err());
     assert_eq!(store.find_chats(visible()).await?.rows.len(), 2);
-    store.remove_project(&project.id, &project.root).await?;
+    store.remove_project(&project.id, Some(&project.root)).await?;
     assert_eq!(std::fs::read_to_string(&sentinel)?, "preserve");
     store.pool.close().await;
     let store = Store::open(dunce::canonicalize(data.path())?).await?;
@@ -115,7 +115,8 @@ async fn project_removal_persists_without_deleting_files_chats_or_the_manager() 
     assert_eq!(store.find_chats(visible()).await?.rows.len(), 2);
     assert_eq!(store.workspace(&quick).await?, dunce::canonicalize(dir.path())?);
     store.submit(&quick.id, prompt("busy", "test")).await?;
-    assert!(store.remove_project(&project.id, &project.root).await.is_err());
+    assert!(store.remove_project(&project.id, Some(&project.root)).await.is_err());
+    assert!(store.remove_project(&project.id, None).await.is_err());
     assert_eq!(store.projects().await?.len(), 1);
     Ok(())
 }
@@ -126,7 +127,7 @@ async fn project_removal_works_when_the_directory_is_already_missing() -> Result
     let dir = tempfile::tempdir()?;
     let project = store.create_project("old".into(), dir.path().display().to_string()).await?;
     dir.close()?;
-    store.remove_project(&project.id, &project.root).await?;
+    store.remove_project(&project.id, Some(&project.root)).await?;
     assert!(store.projects().await?.is_empty());
     Ok(())
 }

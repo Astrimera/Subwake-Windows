@@ -57,12 +57,15 @@ pub(super) async fn project_manager(
 // Keep the project as the owner of its chats and history. Only explicit
 // registration of the same root can bring it back into the live catalog.
 pub(super) async fn require_registered(db: &mut SqliteConnection, id: &str) -> Result<Project> {
-    sqlx::query_as("SELECT p.* FROM projects p WHERE p.id=? AND NOT EXISTS
+    find_registered(db, id).await?.ok_or_else(|| Fault::missing("registered project"))
+}
+
+async fn find_registered(db: &mut SqliteConnection, id: &str) -> Result<Option<Project>> {
+    Ok(sqlx::query_as("SELECT p.* FROM projects p WHERE p.id=? AND NOT EXISTS
         (SELECT 1 FROM preferences WHERE key='project_removed:'||p.id)")
         .bind(id)
         .fetch_optional(db)
-        .await?
-        .ok_or_else(|| Fault::missing("registered project"))
+        .await?)
 }
 
 async fn registered(db: &mut SqliteConnection) -> Result<Vec<Project>> {
@@ -343,12 +346,15 @@ impl Store {
         Ok((project, existing.is_none()))
     }
 
-    pub(crate) async fn remove_project(&self, key: &str, previous_root: &str) -> Result<()> {
+    pub(crate) async fn remove_project(&self, key: &str, previous_root: Option<&str>) -> Result<()> {
         let mut tx = self.write().await?;
+        // A client may retry a successful removal after losing its response.
+        let Some(project) = find_registered(&mut tx, key).await? else {
+            return Ok(());
+        };
         // The folder may already be gone. Compare the stored path without
         // touching the filesystem or requiring the old directory to exist.
-        let project = require_registered(&mut tx, key).await?;
-        if project.root != previous_root {
+        if previous_root.is_some_and(|root| root != project.root) {
             return Err(Fault::conflict("project folder changed since selection"));
         }
         ensure_idle(&mut tx, key).await?;

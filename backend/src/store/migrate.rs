@@ -3,6 +3,42 @@ use sqlx::SqliteConnection;
 
 pub const VERSION: i64 = 25;
 
+// Two Windows releases assigned v21 to different changes on top of v20.
+// Normalize them inside the store's migration transaction before v22 reads
+// inputs.rewound. Keep the project IDs and their chats, including removed ones.
+async fn reconcile_v21(db: &mut SqliteConnection) -> Result<()> {
+    let (removed, rewound, catalog): (bool, bool, bool) = sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('projects') WHERE name='removed'),
+                EXISTS(SELECT 1 FROM pragma_table_info('inputs') WHERE name='rewound'),
+                EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table'
+                       AND name='unavailable_subscription_models')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if rewound != catalog || (!removed && !rewound) {
+        return Err(Fault::conflict("unrecognized Subwake v21 database schema"));
+    }
+    if !rewound {
+        sqlx::raw_sql(include_str!("schema_v21.sql"))
+            .execute(&mut *db)
+            .await?;
+    }
+    if removed {
+        // Consume the old marker exactly once. Reopening a restored project
+        // must never hide it again on a subsequent startup.
+        sqlx::raw_sql(
+            "INSERT INTO preferences(key,value)
+                 SELECT 'project_removed:' || id, '1' FROM projects WHERE removed=1
+                 ON CONFLICT(key) DO NOTHING;
+             UPDATE projects SET workspace_trusted=0 WHERE removed=1;
+             ALTER TABLE projects DROP COLUMN removed;",
+        )
+        .execute(db)
+        .await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -> Result<()> {
     let mut version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&mut *db)
@@ -200,6 +236,7 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
         version = 21;
     }
     if version == 21 {
+        reconcile_v21(db).await?;
         sqlx::raw_sql(include_str!("schema_v22.sql"))
             .execute(&mut *db)
             .await?;

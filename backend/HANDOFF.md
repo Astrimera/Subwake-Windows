@@ -51,6 +51,10 @@ cargo test --locked
 
 运行时入口在 `backend/Cargo.toml`。其构建、会话和模型请求均由独立 Rust 进程完成。
 
+## 旧版数据库升级
+
+两条 Windows 发布线都曾使用 SQLite 版本 21。项目移除版用 `projects.removed` 保存移除状态，输入回退版包含 `inputs.rewound` 和 `unavailable_subscription_models`。启动时后端先检查实际结构，将移除状态迁移到 `project_removed:<id>`，并仅在缺少输入回退迁移时补齐。之后在同一事务内继续升级到版本 25。结构无法识别或后续步骤失败时保留原库。升级前请在后端关闭时备份数据目录，勿手动修改 `user_version`。
+
 ## v1 协议
 
 下文路径相对于连接描述中的 `base_url`（例如 `http://127.0.0.1:47123/api/v1`）。JSON 请求用 `Content-Type: application/json`。对象 ID 是不透明字符串。时间字段使用 Unix 毫秒。业务错误结构为 `{"error":{"code":"conflict","message":"..."}}`，已知 HTTP 状态包括 400、401、404、409、502。文件响应返回内容字节，需要在主进程读取再交给渲染层。
@@ -67,7 +71,7 @@ cargo test --locked
 | `POST /admin/quit` | 持久化用户的退出请求并返回 `{ok:true}`。进程退出时取消所有未结束轮次和待审批调用，将待回报写入历史。退出被打断时，下次启动先完成取消，再恢复调度 |
 | `GET /projects` | `{projects}`，项目的 `manager_chat_id` 是固定负责人会话 ID，首次启动前为空 |
 | `POST /projects` | `{title,root}`，根目录为已存在、绝对、可解析的项目目录。同一路径更新标题，重新添加已移除的目录会恢复原项目、负责人和历史对话 |
-| `DELETE /projects/{id}` | 需要 `project_removal`。提交 `{previous_root}`，使用上次读取的原始路径。移除项目和对话的列表项，保留文件和历史，撤销项目钩子与 MCP 授权。目录已不存在时仍可移除。路径已变、有活动任务或未暂停的项目长期事项时返回 409 |
+| `DELETE /projects/{id}` | 需要 `project_removal`。提交 `{previous_root}`，使用上次读取的原始路径。兼容旧客户端的空请求体，非空请求体必须提供路径。重复移除返回成功。保留文件和对话历史，撤销项目钩子与 MCP 授权。目录已不存在时仍可移除。所传路径已变、有活动任务或未暂停的项目长期事项时返回 409 |
 | `GET /chats` | `{chats,next_cursor}`。可用 `mode=quick` 或 `mode=workspace` 筛选。查询 `project` 接受项目 ID、名称或登记路径，`search` 匹配标题和历史文本。`archived=true` 包含归档。续页使用同样的筛选条件和 `cursor` |
 | `POST /chats` | `{title?,project_id?,settings?,mode?}`，返回 `Chat`。`mode` 接受 `quick` 或 `workspace`，默认 `workspace` |
 | `GET /chats/{id}` | 单个 `Chat` |
