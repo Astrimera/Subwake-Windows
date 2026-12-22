@@ -1263,7 +1263,7 @@ export const enUS: DeepString<I18nSchema> = {
     formContextWindow: "Context Window (tokens)",
     formInputPrice: "Input Price (USD / 1M tokens, optional)",
     formOutputPrice: "Output Price (USD / 1M tokens, optional)",
-    formEfforts: "Supported Reasoning Efforts (optional)",
+    formEfforts: "Supported Reasoning Efforts (all enabled by default)",
     formVision: "Supports image input (vision)",
     formSubmitAdd: "Connect & Save",
     formSubmitAdding: "Verifying…",

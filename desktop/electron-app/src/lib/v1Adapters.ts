@@ -122,7 +122,7 @@ export interface LocalChatExtras {
   service_tier?: string | null;
 }
 
-const VALID_V1_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const VALID_V1_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const VALID_TASK_INTENSITIES = new Set<TaskIntensity>([
   "light",
   "basic",

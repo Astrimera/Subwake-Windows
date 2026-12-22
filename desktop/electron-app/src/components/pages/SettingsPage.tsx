@@ -48,6 +48,7 @@ import { ModelCredentialFields } from "../ModelCredentialFields";
 import type { ModelCredentialDraft } from "../../lib/modelCredentialDraft";
 import { useI18n } from "../../i18n";
 import { apiProviderName, modelLabel } from "../../lib/modelSelection";
+import { normalizeImportedReasoningEfforts } from "../../lib/reasoningEfforts";
 import { useModelFilter } from "../ModelFilter";
 import { ModelProbeStatus } from "../ModelProbeStatus";
 import { UpdateSettings } from "./UpdateSettings";
@@ -2169,7 +2170,7 @@ export function SettingsPage({
             url: svc.url,
             wire: svcDiscoverWire,
             context_tokens: 64000,
-            efforts: efforts ?? [],
+            efforts: normalizeImportedReasoningEfforts(efforts),
             image_input: false,
             stream: true,
           },

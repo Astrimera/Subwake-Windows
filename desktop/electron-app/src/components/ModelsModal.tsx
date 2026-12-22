@@ -18,6 +18,7 @@ import { ModelCredentialFields } from "./ModelCredentialFields";
 import { modelOriginChanged, type ModelCredentialDraft } from "../lib/modelCredentialDraft";
 import { useI18n } from "../i18n";
 import { apiProviderName, modelLabel } from "../lib/modelSelection";
+import { DEFAULT_REASONING_EFFORTS, normalizeImportedReasoningEfforts } from "../lib/reasoningEfforts";
 import { useModelFilter } from "./ModelFilter";
 import { ModelProbeStatus } from "./ModelProbeStatus";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
@@ -100,7 +101,7 @@ const BLANK_MODEL_DRAFT: ModelDraft = {
   context_tokens: "128000",
   input_price: "",
   output_price: "",
-  efforts: [],
+  efforts: [...DEFAULT_REASONING_EFFORTS],
   image_input: false,
 };
 
@@ -975,7 +976,7 @@ export function ModelsModal({
             url: service.url,
             wire: discoverWire,
             context_tokens: 64000,
-            efforts: efforts ?? [],
+            efforts: normalizeImportedReasoningEfforts(efforts),
             image_input: false,
             stream: true,
           },
@@ -2195,6 +2196,7 @@ export function ModelsModal({
                                   <div className="cy-discover-list">
                                     {filteredDiscovered.map((dm) => {
                                       const regKey = `${svc.id}::${dm.id}`;
+                                      const normalizedEfforts = normalizeImportedReasoningEfforts(dm.efforts);
                                       const isRegistering = registeringUpstreamKey === regKey;
                                       const registered = modelFilter.registered(svc.id, dm.id, discoverWire);
                                       const isRegistered = Boolean(registered);
@@ -2204,9 +2206,9 @@ export function ModelsModal({
                                             <span className="cy-mono" title={dm.id}>
                                               {dm.id}
                                             </span>
-                                            {dm.efforts?.length ? (
-                                              <span className="cy-mono" title={dm.efforts.join(", ")}>
-                                                {dm.efforts.join(", ")}
+                                            {normalizedEfforts?.length ? (
+                                              <span className="cy-mono" title={normalizedEfforts.join(", ")}>
+                                                {normalizedEfforts.join(", ")}
                                               </span>
                                             ) : null}
                                             {isRegistered && (
@@ -2222,7 +2224,7 @@ export function ModelsModal({
                                             disabled={Boolean(registeringUpstreamKey) || busy}
                                             onClick={() =>
                                               registered ? modelFilter.showLinked(svc, registered)
-                                                : void handleRegisterDiscoveredModel(svc, dm.id, dm.efforts)
+                                                : void handleRegisterDiscoveredModel(svc, dm.id, normalizedEfforts)
                                             }
                                           >
                                             {isRegistering ? (

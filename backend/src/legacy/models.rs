@@ -1,10 +1,61 @@
 use super::{Entry, source_key, track};
 use crate::error::{Fault, Result};
-use crate::provider::registry::import_model;
+use crate::provider::registry::{default_reasoning_efforts, import_model};
 use crate::store::emit;
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 use std::path::Path;
+
+const REASONING_EFFORT_ORDER: [&str; 8] = [
+    "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+fn normalize_effort(raw: &str) -> String {
+    let value = raw.trim();
+    let key = value.to_ascii_lowercase();
+    match key.as_str() {
+        "off" | "disabled" | "no-reasoning" | "no_reasoning" => "none".into(),
+        "very_low" | "very-low" | "min" => "minimal".into(),
+        "normal" | "standard" | "balanced" => "medium".into(),
+        "very_high" | "very-high" | "extra_high" | "extra-high" => "xhigh".into(),
+        "maximum" => "max".into(),
+        "extreme" => "ultra".into(),
+        _ => value.to_owned(),
+    }
+}
+
+fn imported_efforts(item: &Value) -> Vec<String> {
+    let values = item["efforts"]
+        .as_array()
+        .map(|values| values.as_slice())
+        .unwrap_or(&[]);
+    let mut unique = Vec::new();
+    for value in values {
+        let Some(value) = value.as_str().map(normalize_effort).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        if !unique.contains(&value) {
+            unique.push(value);
+        }
+    }
+    if unique.is_empty() {
+        return default_reasoning_efforts();
+    }
+
+    let mut ordered = Vec::with_capacity(unique.len());
+    for level in REASONING_EFFORT_ORDER {
+        if unique.iter().any(|value| value == level) {
+            ordered.push(level.into());
+        }
+    }
+    for value in unique {
+        if !ordered.contains(&value) {
+            ordered.push(value);
+        }
+    }
+    ordered
+}
+
 
 pub(super) async fn apply(
     db: &mut SqliteConnection,
@@ -54,7 +105,7 @@ pub(super) async fn apply(
     };
     let spec = json!({"name":name,"model":model,"url":url,"wire":wire,
         "context_tokens":item["context_window"].as_u64().unwrap_or(32_768),
-        "efforts":item["efforts"].as_array().cloned().unwrap_or_default(),
+        "efforts":imported_efforts(item),
         "image_input":item["vision"]==true,"input_price":item["input_price"],"output_price":item["output_price"],
         "stream":item["stream"].as_bool().unwrap_or(true),
     });
