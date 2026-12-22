@@ -13,7 +13,7 @@ const bundle = buildSync({
   bundle: true, write: false, format: "esm", platform: "node",
 });
 const { desktopBinding, desktopSuggestions, desktopTextValid, desktopPeers, requiresReadOnly, isDesktopWorker,
-  harnessBinding, harnessTarget, isHarnessWorker } =
+  harnessBinding, harnessTarget, isHarnessWorker, isHarnessApp, desktopLibrary } =
   await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 const apps = ["chatgpt-desktop", "claude-desktop", "antigravity-desktop"].map((kind) => ({
   kind, default_protocol: "desktop",
@@ -106,6 +106,44 @@ it("binds only the chosen native entry and keeps card and engine addresses separ
   }
 });
 
+it("keeps app registration distinct from a single conversation and card discovery", () => {
+  for (const app of apps) {
+    const w = { kind: app.kind, protocol: "desktop", command: "harness:" + app.kind + ":app" };
+    assert.ok(isHarnessApp(w) && isHarnessWorker(w));
+    assert.equal(harnessTarget(w.kind, w.command), false);
+    assert.equal(isHarnessApp({ ...w, protocol: "cli" }), false);
+    assert.equal(isHarnessApp({ ...w, kind: "custom" }), false);
+    assert.deepEqual(desktopSuggestions([app], [w], new Set()), []);
+  }
+});
+
+it("groups desktop projects by id, then directory, without merging same-title conversations", () => {
+  const { groups, rows } = desktopLibrary([
+    { id: "p", name: "One", roots: ["C:\\Folder"] },
+    { id: "q", name: "Two", roots: [] },
+    { id: "r", name: "Empty", roots: [] },
+  ], [
+    { title: "Test", cwd: "c:/folder/" },
+    { title: "Test", project_id: "q", cwd: "C:\\Folder" },
+    { title: "Test", cwd: "\\\\?\\C:\\Folder" },
+    { title: "Test", cwd: "D:\\Other" },
+    { title: "Test" },
+  ]);
+  assert.equal(groups.get("project:p").count, 2);
+  assert.equal(groups.get("project:q").count, 1);
+  assert.equal(groups.get("project:r").count, 0);
+  assert.equal(rows[3].group.name, "Other");
+  assert.equal(rows[4].key, "other");
+});
+
+it("only permits POST for explicit desktop history and chat actions", () => {
+  const { validateV1Route } = createRequire(import.meta.url)("../electron/coordinatorClient.cjs");
+  for (const route of ["/acp-workers/worker/desktop-history", "/acp-workers/worker/desktop-chat"]) {
+    assert.equal(validateV1Route("POST", route).pathname, route);
+    for (const method of ["GET", "PUT", "DELETE"]) assert.throws(() => validateV1Route(method, route));
+  }
+});
+
 it("permits only GET for desktop status, session discovery and message preview in the Electron bridge", () => {
   const { validateV1Route } = createRequire(import.meta.url)("../electron/coordinatorClient.cjs");
   for (const route of ["/acp-workers/desktop-status", "/acp-workers/worker/desktop-messages",
@@ -154,11 +192,13 @@ it("configures, binds, launches and releases MCP App peers through the rendered 
   assert.equal(run.status, 0, result.failure || run.stderr);
   assert.deepEqual(result.errors, []);
   const writes = result.calls.filter(c => c.method === "PUT" || c.path === "/acp-workers" && c.method === "POST");
-  assert.deepEqual(writes.map(c => c.method), ["POST", "POST", "PUT", "PUT", "PUT"]);
+  assert.deepEqual(writes.map(c => c.method), ["POST", "POST", "POST", "POST", "PUT", "PUT", "PUT"]);
   assert.deepEqual(writes.map(c => c.body), [
+    { name: "Claude Desktop", kind: "claude-desktop", command: "harness:claude-desktop:app", protocol: "desktop", args: [], env: {}, enabled: true },
+    writes[0].body, // reconnect with a failing library read
     { name: "ChatGPT Desktop · ChatGPT chat 2", kind: "chatgpt-desktop", command: "peer:0-2", protocol: "desktop", args: [], env: {}, enabled: true },
-    writes[0].body,
-    writes[0].body,
+    writes[2].body,
+    writes[2].body,
     { enabled: false },
     { enabled: true },
   ]);

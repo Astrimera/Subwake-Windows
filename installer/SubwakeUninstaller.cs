@@ -163,7 +163,9 @@ internal static class SubwakeUninstallerProgram
             throw new InvalidOperationException(SubwakeI18n.F("UninstInvalidDirFmt", installDir));
         StopProcessesInDir(installDir, dataDir);
         SubwakeUninstallFiles.RemovePayload(installDir, dataDir, manifest);
-        RemoveShortcutsAndRegistry(installDir);
+        RemoveShortcutsAndRegistry(installDir, Registry.CurrentUser,
+            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            Environment.GetFolderPath(Environment.SpecialFolder.Programs));
         if (removeData)
         {
             SubwakeUninstallFiles.RemoveData(dataDir, installDir);
@@ -252,34 +254,25 @@ internal static class SubwakeUninstallerProgram
     private static void DeleteOwnedShortcut(string path, string launcher, string uninstaller)
     {
         if (!File.Exists(path) || SubwakeUninstallFiles.HasLink(path)) return;
-        object shell = null;
-        object link = null;
         try
         {
-            Type shellType = Type.GetTypeFromProgID("WScript.Shell", true);
-            shell = Activator.CreateInstance(shellType);
-            link = shellType.InvokeMember("CreateShortcut", BindingFlags.InvokeMethod, null, shell, new object[] { path });
-            string target = link.GetType().InvokeMember("TargetPath", BindingFlags.GetProperty, null, link, null) as string;
+            string target = SubwakeShortcut.ReadTarget(path);
             if (string.Equals(target, launcher, StringComparison.OrdinalIgnoreCase)
                 || string.Equals(target, uninstaller, StringComparison.OrdinalIgnoreCase)) File.Delete(path);
         }
-        finally
-        {
-            if (link != null) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(link);
-            if (shell != null) System.Runtime.InteropServices.Marshal.FinalReleaseComObject(shell);
-        }
+        catch (System.Runtime.InteropServices.COMException) { } // Leave unreadable links alone.
     }
 
-    private static void RemoveShortcutsAndRegistry(string installDir)
+    private static void RemoveShortcutsAndRegistry(string installDir, RegistryKey user, string desktop, string programs)
     {
         string launcher = System.IO.Path.Combine(installDir, "Subwake.exe");
         string uninstaller = System.IO.Path.Combine(installDir, "Uninstall-Subwake.exe");
         try
         {
-            DeleteOwnedShortcut(System.IO.Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Subwake.lnk"), launcher, uninstaller);
-            string start = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Subwake");
-            if (Directory.Exists(start) && !SubwakeUninstallFiles.HasLink(start))
+            if (System.IO.Path.IsPathRooted(desktop))
+                DeleteOwnedShortcut(System.IO.Path.Combine(desktop, "Subwake.lnk"), launcher, uninstaller);
+            string start = System.IO.Path.Combine(programs, "Subwake");
+            if (System.IO.Path.IsPathRooted(start) && Directory.Exists(start) && !SubwakeUninstallFiles.HasLink(start))
             {
                 foreach (string path in Directory.GetFiles(start, "*.lnk")) DeleteOwnedShortcut(path, launcher, uninstaller);
                 SubwakeUninstallFiles.RemoveEmpty(start);
@@ -287,16 +280,16 @@ internal static class SubwakeUninstallerProgram
         }
         catch { }
 
-        using (RegistryKey run = Registry.CurrentUser.OpenSubKey(RunRegKey, true))
+        using (RegistryKey run = user.OpenSubKey(RunRegKey, true))
         {
             if (run != null && string.Equals(run.GetValue("Subwake") as string, "\"" + launcher + "\"", StringComparison.OrdinalIgnoreCase))
                 run.DeleteValue("Subwake", false);
         }
         string location;
-        using (RegistryKey key = Registry.CurrentUser.OpenSubKey(UninstallRegKey))
+        using (RegistryKey key = user.OpenSubKey(UninstallRegKey))
             location = key == null ? null : key.GetValue("InstallLocation") as string;
         if (string.Equals(location, installDir, StringComparison.OrdinalIgnoreCase))
-            Registry.CurrentUser.DeleteSubKeyTree(UninstallRegKey, false);
+            user.DeleteSubKeyTree(UninstallRegKey, false);
     }
 
     private static void ScheduleSelfDelete(string selfExe)

@@ -9,11 +9,19 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 impl Service {
+    pub(super) async fn role_identity(&self, tier: Tier) -> Result<String> {
+        let coordinator_name = self.store.coordinator_name().await?;
+        Ok(crate::coordinator_profile::format_identity_prompt(tier, coordinator_name.as_deref()))
+    }
+
     pub(super) async fn turn(
         self: &Arc<Self>,
         claimed: Run,
         preempt: Arc<tokio::sync::Notify>,
     ) -> Result<()> {
+        if claimed.project_goal_decision() {
+            return Box::pin(self.project_goal_turn(&claimed)).await;
+        }
         if let Ok(chat) = self.store.chat(&claimed.chat_id).await
             && !self.has_cli_worker_binding(&claimed, &chat).await
             && self.is_codex_mode(&chat).await?
@@ -28,7 +36,7 @@ impl Service {
         let mut consecutive_continuations = 0usize;
         loop {
             let run = self.store.run(&id).await?;
-            if run.cancel_requested {
+            if run.cancel_requested || self.store.revoked_goal_worker(&run).await? {
                 return self.store.cancel_live(&id).await;
             }
             if run.state != "running" {
@@ -189,6 +197,9 @@ impl Service {
                 parameters: json!({}),
             });
         }
+        if self.store.is_goal_worker(run).await? {
+            owned_tools_for_model.retain(|d| crate::store::project_goals::worker_tool(&d.name));
+        }
         let tools_for_model: &[provider::Definition] = &owned_tools_for_model;
         let role_context = &tools.role_context;
         let project = if let Some(project) = &chat.project_id {
@@ -312,9 +323,7 @@ impl Service {
             .store
             .render_orchestration_prompt(tier, task_kind)
             .await?;
-        let coordinator_name = self.store.coordinator_name().await?;
-        let coordinator_identity =
-            crate::coordinator_profile::format_identity_prompt(tier, coordinator_name.as_deref());
+        let coordinator_identity = self.role_identity(tier).await?;
         let context_stamp = self.coordinator_stamp(chat, run).await?;
         let memory = self.store.active_work_memory(chat, Some(run)).await?;
         let credentials = self.store.active_credentials_prompt(chat, run).await?;

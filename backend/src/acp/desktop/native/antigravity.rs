@@ -151,6 +151,10 @@ fn idle(t: &Value) -> bool {
     t["status"] == "CASCADE_RUN_STATUS_IDLE"
 }
 fn count(t: &Value) -> Result<usize> {
+    // The protobuf JSON encoding omits a zero step count.
+    if t.get("stepCount").is_none() {
+        return Ok(0);
+    }
     t["stepCount"]
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
@@ -305,10 +309,69 @@ impl Hub {
             if !query.matches(&name, id) {
                 continue;
             }
-            list.push(json!({"command":key(AG,id),"title":name,"updated":t["lastModifiedTime"].as_str(),"busy":!idle(t)}));
+            let cwd = t["trajectoryMetadata"]["workspaceUris"][0]
+                .as_str()
+                .and_then(local_path);
+            list.push(json!({"command":key(AG,id),"title":name,"updated":t["lastModifiedTime"].as_str(),"busy":!idle(t),"cwd":cwd,
+                "project_id":t["trajectoryMetadata"]["projectId"].as_str()}));
         }
         list.sort_by(|a, b| b["updated"].as_str().cmp(&a["updated"].as_str()));
-        page(list, query)
+        let mut result = page(list, query)?;
+        if query.cursor.is_none() {
+            result["projects"] = json!(self.projects().await.unwrap_or_default());
+        }
+        Ok(result)
+    }
+
+    async fn projects(&self) -> Result<Vec<Value>> {
+        let index = self.call("ListProjects", json!({})).await?;
+        let Some(ids) = index["projectIds"].as_array().filter(|v| !v.is_empty()) else {
+            return Ok(vec![]);
+        };
+        let data = self.call("ReadProjects", json!({"ids":ids})).await?;
+        Ok(data["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| {
+                let id = p["id"].as_str()?;
+                let roots = p["projectResources"]["resources"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| local_path(r["folderUri"].as_str()?))
+                    .collect::<Vec<_>>();
+                Some(json!({"id":id,"name":p["name"].as_str(),"roots":roots}))
+            })
+            .collect())
+    }
+
+    async fn default_model(&self) -> Result<String> {
+        let configs = self.call("GetCascadeModelConfigData", json!({})).await?;
+        let model = configs["defaultOverrideModelConfig"]["modelOrAlias"]["model"]
+            .as_str()
+            .filter(|s| s.starts_with("MODEL_"))
+            .ok_or_else(unsupported)?;
+        Ok(model.to_owned())
+    }
+
+    pub async fn start(self, cwd: &Path) -> Result<(String, Turn)> {
+        let uri = reqwest::Url::from_directory_path(cwd).map_err(|_| unsupported())?;
+        let model = self.default_model().await?;
+        let result = self.call("StartCascade", start_request(&uri)).await?;
+        let id = result["cascadeId"]
+            .as_str()
+            .filter(|s| valid_id(s))
+            .ok_or_else(unsupported)?;
+        Ok((
+            id.into(),
+            Turn {
+                hub: self,
+                id: id.into(),
+                offset: 0,
+                model,
+            },
+        ))
     }
 
     pub async fn lookup(&self, id: &str) -> Result<Value> {
@@ -379,6 +442,15 @@ impl Hub {
             return Err(busy());
         }
         let offset = count(&t)?;
+        if offset == 0 {
+            let model = self.default_model().await?;
+            return Ok(Turn {
+                hub: self,
+                id: id.into(),
+                offset,
+                model,
+            });
+        }
         let user_index = t["lastUserInputStepIndex"]
             .as_u64()
             .and_then(|i| usize::try_from(i).ok())
@@ -397,6 +469,22 @@ impl Hub {
             model: model.to_owned(),
         })
     }
+}
+
+fn local_path(value: &str) -> Option<std::path::PathBuf> {
+    let url = reqwest::Url::parse(value).ok()?;
+    if url.scheme() != "file" || url.host().is_some() {
+        return None;
+    }
+    url.to_file_path().ok()
+}
+
+fn start_request(uri: &reqwest::Url) -> Value {
+    json!({
+        "workspaceUris":[uri.as_str()],
+        "source":"CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT",
+        "trajectoryType":"CORTEX_TRAJECTORY_TYPE_CASCADE"
+    })
 }
 
 impl Turn {
@@ -454,6 +542,23 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_cascade_sets_client_source_and_uses_local_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = reqwest::Url::from_directory_path(dir.path()).unwrap();
+        let req = start_request(&uri);
+        assert_eq!(req["source"], "CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT");
+        assert!(super::super::same_root(
+            dir.path(),
+            &local_path(req["workspaceUris"][0].as_str().unwrap())
+                .unwrap()
+                .to_string_lossy()
+        ));
+        assert!(local_path("file://remote/share").is_none());
+        assert!(local_path("https://example.com").is_none());
+        assert_eq!(count(&json!({})).unwrap(), 0);
+    }
+
     #[test]
     fn matches_the_submitted_message_and_execution_only() {
         let steps = vec![

@@ -13,6 +13,7 @@ import type {
 } from "../types/protocol";
 import { useI18n } from "../i18n";
 import { hasDesktopBridge } from "../lib/ipc";
+import { useSmoothPresence } from "../lib/useRoomDisclosure";
 import { forgetSend, prepareSend, receiptFor, visibleInput, withSendReceipt } from "../lib/sendReceipts";
 import { cn, resolveModelReference } from "../lib/format";
 import type { ChatModelDefault, ComposerModel } from "../lib/modelSelection";
@@ -235,7 +236,8 @@ export function HistoryModal({
     };
   }, [open]);
 
-  // Abort everything cleanly when modal closes
+  const { shown, closingProps } = useSmoothPresence(open || null);
+  // Stop requests immediately. Keep the current detail painted during its exit.
   useEffect(() => {
     if (open) return;
     searchVersionRef.current += 1;
@@ -243,6 +245,9 @@ export function HistoryModal({
     detailAbortRef.current = null;
     olderAbortRef.current?.abort();
     olderAbortRef.current = null;
+  }, [open]);
+  useEffect(() => {
+    if (shown) return;
     setTarget(null);
     setMessages([]);
     setDetailFiles(new Map());
@@ -256,7 +261,7 @@ export function HistoryModal({
     setSending(false);
     setLoadingMore(false);
     setLoadingOlder(false);
-  }, [open]);
+  }, [shown]);
 
   const { param: resolvedProjectParam, choices: projectChoices } = useMemo(
     () => historyProjectFilter(project, projects),
@@ -676,7 +681,7 @@ export function HistoryModal({
     setSentOk(false);
   }, []);
 
-  if (!open) return null;
+  if (!shown) return null;
 
   const activeProject = target?.project_id ? projectsById.get(target.project_id) : undefined;
   const threadTitle = target?.title || target?.id || "";
@@ -687,6 +692,7 @@ export function HistoryModal({
   return (
     <div
       className="cy-modal-backdrop"
+      {...closingProps}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}

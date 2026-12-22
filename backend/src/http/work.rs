@@ -5,7 +5,7 @@ use crate::store::{Submission, TaskSpec};
 use super::chats::ChatInput;
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     routing::{get, patch, post},
 };
 use serde::Deserialize;
@@ -15,7 +15,7 @@ use std::sync::Arc;
 pub fn routes() -> Router<Arc<Service>> {
     Router::new()
         .route("/runs/{id}", get(run))
-        .route("/runs/{id}/steer", post(steer))
+        .route("/runs/{id}/steer", post(steer).layer(DefaultBodyLimit::disable()))
         .route("/runs/{id}/model", patch(set_model))
         .route("/runs/{id}/cancel", post(cancel))
         .route("/runs/{id}/recovery", get(recovery).post(resolve))

@@ -9,7 +9,6 @@ use sqlx::SqliteConnection;
 use std::collections::BTreeMap;
 
 const PREF_KEY: &str = "intensity_settings";
-const MAX_OVERRIDE_LEN: usize = 4_000;
 const CATALOG_PROMPT_LIMIT: usize = 24;
 const MODEL_ROUTING_REFERENCE: &str = include_str!("model_routing_reference.tsv");
 
@@ -344,11 +343,7 @@ fn sanitize_overrides(
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.len() > MAX_OVERRIDE_LEN || trimmed.contains('\0') {
-            return Err(Fault::invalid(format!(
-                "custom prompt for {norm} exceeds {MAX_OVERRIDE_LEN} bytes or contains NUL"
-            )));
-        }
+        crate::store::prompt_injection::validate_prompt_text(&format!("custom prompt for {norm}"), trimmed)?;
         clean.insert(norm, trimmed.to_owned());
     }
     Ok(clean)

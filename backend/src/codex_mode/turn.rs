@@ -135,7 +135,7 @@ impl Service {
 
         loop {
             let run = self.store.run(&run_id).await?;
-            if run.cancel_requested {
+            if run.cancel_requested || self.store.revoked_goal_worker(&run).await? {
                 return self.store.cancel_live(&run_id).await;
             }
             if run.state != "running" {
@@ -407,12 +407,18 @@ impl Service {
                 );
             }
             project_chat_tools.extend([
-                definitions::search_chats(), definitions::read_chat(),
-                definitions::project_follow_up(), definitions::project_recheck(),
+                definitions::search_chats(), definitions::read_chat(), definitions::cli_progress(),
+                definitions::project_follow_up(), definitions::project_recheck(), definitions::manager_goals(),
             ].into_iter().filter(|tool| scopes.allows(&tool.name, None, None)));
             if !project_chat_tools.is_empty() {
                 subwake_dev_parts.push(crate::tools::chat::MANAGER_HINT.to_owned());
             }
+        } else if run.task_id.is_none() && crate::store::project_goals::can_handoff(chat)
+            && scopes.allows("manage_project_goal", None, None) {
+            project_chat_tools.push(crate::tools::definitions::project_handoff());
+        }
+        if project_chat_tools.iter().any(|tool| tool.name=="manage_project_goal") {
+            subwake_dev_parts.push(crate::tools::definitions::GOAL_HINT.to_owned());
         }
         super::directives::append(
             &mut subwake_dev_parts,
@@ -778,9 +784,9 @@ impl Service {
                     .filter_map(|(name,_)| prep.cfg.mcp_binding(name)).collect();
                 ToolAccess::Mcp(json!({"server_id": selected.map(server_id), "server_ids": servers, "bindings":bindings}))
             }
-            "search_chats" | "read_chat" | "follow_up_chat" | "schedule_followup" => {
+            "search_chats" | "read_chat" | "cli_progress" | "follow_up_chat" | "schedule_followup" | "manage_project_goal" => {
                 if !prep.project_chat_tools.iter().any(|tool| tool.name == name)
-                    || !self.store.is_project_manager(&run.chat_id).await?
+                    || (name != "manage_project_goal" && !self.store.is_project_manager(&run.chat_id).await?)
                 {
                     return Ok(GateOutcome::Immediate(CodexToolOutcome::wire_text(
                         call, "project management tool unavailable for this conversation".into(), false,
@@ -875,7 +881,7 @@ impl Service {
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
 
         match name {
-            "search_chats" | "read_chat" | "follow_up_chat" | "schedule_followup" => {
+            "search_chats" | "read_chat" | "cli_progress" | "follow_up_chat" | "schedule_followup" | "manage_project_goal" => {
                 use crate::tools::chat::{ChatAccess, project_follow_up, project_recheck};
                 if matches!(name, "follow_up_chat" | "schedule_followup")
                     && let Some(previous) = self.store.prior_dispatch_output(run, call, &args).await?
@@ -884,7 +890,9 @@ impl Service {
                 }
                 let result = match name {
                     "search_chats" => ChatAccess::ManagedProject.search(&self.store, chat, &args).await?,
+                    "manage_project_goal" => self.store.change_goal(Some(run), Some(&call.id), args).await?,
                     "read_chat" => ChatAccess::ManagedProject.read_chat(&self.store, chat, &args).await?,
+                    "cli_progress" => crate::tools::cli_progress::query(&self.store, chat, ChatAccess::ManagedProject, &args).await?,
                     "follow_up_chat" => project_follow_up(&self.store, run, &call.id, args).await?,
                     _ => project_recheck(&self.store, run, &call.id, args).await?,
                 };
@@ -1235,6 +1243,7 @@ impl Service {
         let model = &prep.selected.model.spec;
         let (trigger, usable) = compaction_limits(model, prep.cfg.model_auto_compact_token_limit);
         let mut world = prep.world_state.clone();
+        let goal_worker = self.store.is_goal_worker(run).await?;
         let (mut cursor, tools) = {
             let mut sess = session.lock().await;
             world.tools_fragment = sess.mcp.render_tools_world_state_fragment();
@@ -1265,7 +1274,7 @@ impl Service {
                 chat.kind == "project" || chat.parent_id.is_none(),
                 prep.qq_bridge_enabled,
                 &prep.project_chat_tools,
-                |name| prep.allows_builtin(chat, name),
+                |name| prep.allows_builtin(chat, name) && (!goal_worker || crate::store::project_goals::worker_tool(name)),
             );
             if model.context_tokens <= 32_768 {
                 super::compact::shorten_tool_help(&mut tools);

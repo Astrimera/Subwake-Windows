@@ -5,7 +5,6 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -42,24 +41,15 @@ internal sealed class InstallOptions
 internal static class SubwakeSetupProgram
 {
     internal const string AppName = "Subwake";
-    internal static readonly string AppVersion = ReadReleaseVersion();
-    internal const string PayloadMagic = "SUBWAKEP";
+    internal static readonly string AppVersion =
+        ((AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(
+            typeof(SubwakeSetupProgram).Assembly, typeof(AssemblyInformationalVersionAttribute))).InformationalVersion;
     internal const string UninstallRegKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Subwake";
     internal const string RunRegKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
 
-    internal static string ExecutablePath
-    {
-        get { return Assembly.GetExecutingAssembly().Location; }
-    }
-
-    private static string ReadReleaseVersion()
-    {
-        using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("Subwake.ReleaseVersion"))
-        {
-            if (stream == null) return "0.4.0";
-            using (var reader = new StreamReader(stream)) return reader.ReadToEnd().Trim();
-        }
-    }
+    internal static readonly string Publisher =
+        ((AssemblyCompanyAttribute)Attribute.GetCustomAttribute(
+            typeof(SubwakeSetupProgram).Assembly, typeof(AssemblyCompanyAttribute))).Company;
 
     [STAThread]
     private static int Main(string[] args)
@@ -585,104 +575,38 @@ internal static class InstallEngine
         if (newData) SubwakeStorage.WriteText(Path.Combine(dataDir, ".subwake-owned-data"), SubwakeUninstallFiles.Normalize(dataDir));
         StopProcessesInInstallDir(installDir, dataDir, progress);
 
-        string tempZipPath = null;
-        bool deleteTempZip = false;
-        try
+        long totalExtractedBytes;
+        progress(8, SubwakeI18n.T("StageReadPayload"));
+        using (Stream zip = string.IsNullOrEmpty(opts.ExternalPayloadPath)
+            ? OpenEmbeddedPayload() : File.OpenRead(opts.ExternalPayloadPath))
         {
-            if (!string.IsNullOrEmpty(opts.ExternalPayloadPath) && File.Exists(opts.ExternalPayloadPath))
-            {
-                tempZipPath = opts.ExternalPayloadPath;
-                progress(12, SubwakeI18n.T("StageReadPayload"));
-            }
-            else
-            {
-                progress(8, SubwakeI18n.T("StageVerifyPayload"));
-                tempZipPath = ExtractEmbeddedPayloadToTemp(SubwakeSetupProgram.ExecutablePath, progress);
-                deleteTempZip = true;
-            }
-
-            long totalExtractedBytes = ExtractZipSafely(tempZipPath, installDir, progress);
-
-            progress(90, SubwakeI18n.F("StageWriteConfigFmt", cleanedName));
-            long configuredAt = SubwakeSetupProgram.CurrentUnixMilliseconds();
-            WriteInstallAndCoordinatorConfigs(installDir, dataDir, cleanedName, opts.Language, configuredAt);
-            TrySyncRunningBackendProfile(dataDir, cleanedName);
-
-            progress(96, SubwakeI18n.T("StageCreateShortcuts"));
-            CreateShortcuts(opts, installDir, cleanedName);
-            ApplyStartupPreference(opts, installDir);
-            RegisterWindowsUninstaller(installDir, cleanedName, totalExtractedBytes);
-
-            progress(100, SubwakeI18n.T("StageComplete"));
+            totalExtractedBytes = ExtractZipSafely(zip, installDir, progress);
         }
-        finally
-        {
-            if (deleteTempZip && !string.IsNullOrEmpty(tempZipPath))
-            {
-                try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
-            }
-        }
+
+        progress(90, SubwakeI18n.F("StageWriteConfigFmt", cleanedName));
+        long configuredAt = SubwakeSetupProgram.CurrentUnixMilliseconds();
+        WriteInstallAndCoordinatorConfigs(installDir, dataDir, cleanedName, opts.Language, configuredAt);
+        TrySyncRunningBackendProfile(dataDir, cleanedName);
+
+        progress(96, SubwakeI18n.T("StageCreateShortcuts"));
+        CreateShortcuts(opts, installDir, cleanedName,
+            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
+            Environment.GetFolderPath(Environment.SpecialFolder.Programs));
+        ApplyStartupPreference(opts, installDir);
+        RegisterWindowsUninstaller(Registry.CurrentUser, installDir, cleanedName, totalExtractedBytes);
+        progress(100, SubwakeI18n.T("StageComplete"));
     }
 
-    internal static string ExtractEmbeddedPayloadToTemp(string exePath, Action<int, string> progress)
+    // The certificate table is outside CLR resources. Signing or timestamping the
+    // finished installer cannot shift the payload, and we need no temporary ZIP.
+    internal static Stream OpenEmbeddedPayload()
     {
-        using (FileStream fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-        {
-            if (fs.Length < 16)
-            {
-                throw new InvalidDataException(SubwakeI18n.T("ErrPayloadTruncated"));
-            }
-            fs.Seek(-16, SeekOrigin.End);
-            byte[] trailer = new byte[16];
-            ReadExact(fs, trailer, 0, 16);
-            string magic = Encoding.ASCII.GetString(trailer, 8, 8);
-            if (magic != SubwakeSetupProgram.PayloadMagic)
-            {
-                throw new InvalidDataException(SubwakeI18n.T("ErrPayloadInvalidMagic"));
-            }
-            long payloadLength = BitConverter.ToInt64(trailer, 0);
-            if (payloadLength <= 0 || payloadLength > fs.Length - 16)
-            {
-                throw new InvalidDataException(SubwakeI18n.T("ErrPayloadInvalidLength"));
-            }
-
-            long payloadStart = fs.Length - 16 - payloadLength;
-            fs.Seek(payloadStart, SeekOrigin.Begin);
-
-            string tempZip = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "subwake-setup-" + Guid.NewGuid().ToString("N") + ".zip");
-            using (FileStream outStream = new FileStream(tempZip, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                byte[] buffer = new byte[1024 * 1024];
-                long remaining = payloadLength;
-                long copied = 0;
-                while (remaining > 0)
-                {
-                    int toRead = (int)Math.Min(buffer.Length, remaining);
-                    int n = fs.Read(buffer, 0, toRead);
-                    if (n <= 0) throw new EndOfStreamException(SubwakeI18n.T("ErrPayloadEof"));
-                    outStream.Write(buffer, 0, n);
-                    remaining -= n;
-                    copied += n;
-                    int pct = 8 + (int)((copied * 12) / Math.Max(1, payloadLength));
-                    progress(Math.Min(20, pct), SubwakeI18n.T("StagePrepareComponents"));
-                }
-            }
-            return tempZip;
-        }
+        Stream zip = typeof(InstallEngine).Assembly.GetManifestResourceStream("Subwake.Payload.zip");
+        if (zip == null) throw new InvalidDataException(SubwakeI18n.T("ErrPayloadTruncated"));
+        return zip;
     }
 
-    private static void ReadExact(Stream stream, byte[] buffer, int offset, int count)
-    {
-        int total = 0;
-        while (total < count)
-        {
-            int n = stream.Read(buffer, offset + total, count - total);
-            if (n <= 0) throw new EndOfStreamException(SubwakeI18n.T("ErrPayloadTrailerEof"));
-            total += n;
-        }
-    }
-
-    internal static long ExtractZipSafely(string zipPath, string installDir, Action<int, string> progress)
+    internal static long ExtractZipSafely(Stream zip, string installDir, Action<int, string> progress)
     {
         using (SubwakePinnedPath root = SubwakePinnedPath.Open(installDir, false))
         {
@@ -696,7 +620,7 @@ internal static class InstallEngine
             {
                 Directory.CreateDirectory(incoming);
                 Directory.CreateDirectory(previous);
-                long bytes = ExpandZip(zipPath, incoming, progress);
+                long bytes = ExpandZip(zip, incoming, progress);
                 var files = new List<string>();
                 foreach (string file in Directory.EnumerateFiles(incoming, "*", SearchOption.AllDirectories))
                 {
@@ -747,7 +671,7 @@ internal static class InstallEngine
         }
     }
 
-    private static long ExpandZip(string zipPath, string installDir, Action<int, string> progress)
+    private static long ExpandZip(Stream zip, string installDir, Action<int, string> progress)
     {
         string normalizedRoot = System.IO.Path.GetFullPath(installDir);
         if (!normalizedRoot.EndsWith(System.IO.Path.DirectorySeparatorChar.ToString()))
@@ -757,7 +681,7 @@ internal static class InstallEngine
 
         SubwakeStorage.CheckPath(installDir);
         long totalBytes = 0;
-        using (ZipArchive archive = ZipFile.OpenRead(zipPath))
+        using (ZipArchive archive = new ZipArchive(zip, ZipArchiveMode.Read, true))
         {
             int totalEntries = Math.Max(1, archive.Entries.Count);
             int index = 0;
@@ -953,75 +877,42 @@ internal static class InstallEngine
         }
     }
 
-    private static void CreateShortcuts(InstallOptions opts, string installDir, string coordinatorName)
+    private static void CreateShortcuts(InstallOptions opts, string installDir, string coordinatorName,
+        string desktop, string startMenu)
     {
         string launcherExe = System.IO.Path.Combine(installDir, "Subwake.exe");
         string uninstallerExe = System.IO.Path.Combine(installDir, "Uninstall-Subwake.exe");
         string desc = SubwakeI18n.F("ShortcutDescFmt", coordinatorName);
 
-        if (opts.CreateDesktopShortcut)
+        if (opts.CreateDesktopShortcut && Path.IsPathRooted(desktop))
         {
-            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            CreateShortcutFile(
+            SubwakeShortcut.Create(
                 System.IO.Path.Combine(desktop, "Subwake.lnk"),
                 launcherExe,
                 installDir,
-                launcherExe + ",0",
+                SubwakeShortcut.AppId,
                 desc);
         }
 
-        if (opts.CreateStartMenuShortcut)
+        if (opts.CreateStartMenuShortcut && Path.IsPathRooted(startMenu))
         {
-            string startMenu = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
             string folder = System.IO.Path.Combine(startMenu, "Subwake");
             Directory.CreateDirectory(folder);
-            CreateShortcutFile(
+            SubwakeShortcut.Create(
                 System.IO.Path.Combine(folder, "Subwake.lnk"),
                 launcherExe,
                 installDir,
-                launcherExe + ",0",
+                SubwakeShortcut.AppId,
                 desc);
             if (File.Exists(uninstallerExe))
             {
-                CreateShortcutFile(
+                SubwakeShortcut.Create(
                     System.IO.Path.Combine(folder, SubwakeI18n.T("UninstallShortcutName")),
                     uninstallerExe,
                     installDir,
-                    uninstallerExe + ",0",
+                    null,
                     SubwakeI18n.T("UninstallShortcutDesc"));
             }
-        }
-    }
-
-    private static void CreateShortcutFile(
-        string shortcutPath,
-        string targetPath,
-        string workingDirectory,
-        string iconLocation,
-        string description)
-    {
-        Type shellType = Type.GetTypeFromProgID("WScript.Shell");
-        if (shellType == null) return;
-        object shellObj = Activator.CreateInstance(shellType);
-        try
-        {
-            object shortcut = shellType.InvokeMember(
-                "CreateShortcut",
-                BindingFlags.InvokeMethod,
-                null,
-                shellObj,
-                new object[] { shortcutPath });
-            Type scType = shortcut.GetType();
-            scType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, shortcut, new object[] { targetPath });
-            scType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, shortcut, new object[] { workingDirectory });
-            scType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, shortcut, new object[] { iconLocation });
-            scType.InvokeMember("Description", BindingFlags.SetProperty, null, shortcut, new object[] { description });
-            scType.InvokeMember("Save", BindingFlags.InvokeMethod, null, shortcut, null);
-            Marshal.FinalReleaseComObject(shortcut);
-        }
-        finally
-        {
-            Marshal.FinalReleaseComObject(shellObj);
         }
     }
 
@@ -1041,16 +932,16 @@ internal static class InstallEngine
         }
     }
 
-    private static void RegisterWindowsUninstaller(string installDir, string coordinatorName, long extractedBytes)
+    private static void RegisterWindowsUninstaller(RegistryKey user, string installDir, string coordinatorName, long extractedBytes)
     {
         string launcherExe = System.IO.Path.Combine(installDir, "Subwake.exe");
         string uninstallerExe = System.IO.Path.Combine(installDir, "Uninstall-Subwake.exe");
-        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(SubwakeSetupProgram.UninstallRegKey))
+        using (RegistryKey key = user.CreateSubKey(SubwakeSetupProgram.UninstallRegKey))
         {
             if (key == null) return;
             key.SetValue("DisplayName", SubwakeSetupProgram.AppName, RegistryValueKind.String);
             key.SetValue("DisplayVersion", SubwakeSetupProgram.AppVersion, RegistryValueKind.String);
-            key.SetValue("Publisher", "Subwake", RegistryValueKind.String);
+            key.SetValue("Publisher", SubwakeSetupProgram.Publisher, RegistryValueKind.String);
             key.SetValue("InstallLocation", installDir, RegistryValueKind.String);
             key.SetValue("DisplayIcon", launcherExe + ",0", RegistryValueKind.String);
             key.SetValue("UninstallString", "\"" + uninstallerExe + "\"", RegistryValueKind.String);
@@ -1672,6 +1563,7 @@ internal sealed class SetupWizardWindow
         ShowScreen(2);
 
         Thread worker = new Thread(RunInstallWorker);
+        worker.SetApartmentState(ApartmentState.STA);
         worker.IsBackground = true;
         worker.Start();
     }

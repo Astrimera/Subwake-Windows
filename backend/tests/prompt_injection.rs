@@ -17,7 +17,8 @@ async fn finish(backend: &Backend, run: &Value) -> Result<()> {
 }
 
 #[tokio::test]
-async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_modes() -> Result<()> {
+async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_modes() -> Result<()>
+{
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let provider = Server::start(Router::new().route(
         "/v1/responses",
@@ -38,9 +39,18 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
     let data = temp.path().join("data");
     let unused = temp.path().join("unused");
     let backend = Backend::start(&data, &unused).await?;
-    let model = backend
-        .add_model(&provider.url, "gpt-5.4-fixture", "responses")
+    // The test sends four long layers together. Use a provider window that
+    // fits all of them so the independent model budget check stays enabled.
+    let fixture = backend
+        .post(
+            "/models",
+            json!({"spec":{
+                "name":"Long context fixture","model":"gpt-5.4-fixture",
+                "url":format!("{}/v1",provider.url),"wire":"responses","context_tokens":256000
+            }}),
+        )
         .await?;
+    let model = id(&fixture);
     backend
         .put("/summary-settings", json!({"automatic": false}))
         .await?;
@@ -53,6 +63,15 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
     let state = backend.get("/state").await?;
     assert!(state["prompt_injection_settings"].is_object());
 
+    // Exceed the former 64 KiB limit in each layer. Verify the complete
+    // strings on the provider wire, not just their presence in settings.
+    let large = "context ".repeat(8200);
+    let global_dev = format!("GLOBAL_DEV_DIRECTIVE_ALPHA {large}开发者末尾");
+    let global_agents = format!("GLOBAL_AGENTS_CONTEXT_BETA {large}预设末尾");
+    let chat_dev = format!("CHAT_DEV_OVERRIDE_DELTA {large}会话末尾");
+    let one_shot = format!("ONESHOT_PREFIX_EPSILON {large}单次末尾");
+    let native_agents = format!("NATIVE_ISOLATED_AGENTS_ZETA {large}原生末尾");
+
     // 2. Save global rules with developer_mode=false first and verify NOTHING is injected
     let updated = backend
         .put(
@@ -61,14 +80,14 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
                 "developer_mode": false,
                 "enabled": true,
                 "layer": "developer",
-                "content": "GLOBAL_DEV_DIRECTIVE_ALPHA",
+                "content": global_dev,
                 "presets": [
                     {
                         "id": "preset_agents",
                         "name": "Global Agents Context",
                         "description": "Always active context",
                         "layer": "agents_md",
-                        "content": "GLOBAL_AGENTS_CONTEXT_BETA",
+                        "content": global_agents,
                         "enabled_globally": true
                     },
                     {
@@ -100,7 +119,7 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
                         "inherit_global": true,
                         "enabled": true,
                         "layer": "developer",
-                        "content": "CHAT_DEV_OVERRIDE_DELTA",
+                        "content": chat_dev,
                         "active_preset_ids": ["preset_prefix"],
                         "disabled_global_preset_ids": []
                     }
@@ -156,7 +175,7 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
                         "inherit_global": true,
                         "enabled": true,
                         "layer": "developer",
-                        "content": "CHAT_DEV_OVERRIDE_DELTA",
+                        "content": chat_dev,
                         "active_preset_ids": ["preset_prefix"],
                         "disabled_global_preset_ids": []
                     }
@@ -173,7 +192,7 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
                 "input": {
                     "text": "ACTUAL_USER_MESSAGE",
                     "files": [],
-                    "injected_prefix": "ONESHOT_PREFIX_EPSILON"
+                    "injected_prefix": one_shot
                 }
             }),
         )
@@ -193,7 +212,7 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
     assert_eq!(user_msg["item"]["text"], "ACTUAL_USER_MESSAGE");
     assert_eq!(
         user_msg["item"]["injected_prefix"],
-        "PRESET_USER_PREFIX_GAMMA\n\nONESHOT_PREFIX_EPSILON"
+        format!("PRESET_USER_PREFIX_GAMMA\n\n{one_shot}")
     );
 
     // Inspect Codex wire request: developer, AGENTS.md, and user prefix all landed in right layers
@@ -208,9 +227,8 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            dev_blob.contains("GLOBAL_DEV_DIRECTIVE_ALPHA")
-                && dev_blob.contains("CHAT_DEV_OVERRIDE_DELTA"),
-            "developer layer missing in Codex input: {dev_blob}"
+            dev_blob.contains(&global_dev) && dev_blob.contains(&chat_dev),
+            "incomplete developer layer in Codex input"
         );
         let user_msgs: Vec<String> = input_items
             .iter()
@@ -219,15 +237,14 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
             .collect();
         let all_user = user_msgs.join("\n");
         assert!(
-            all_user.contains("# AGENTS.md instructions")
-                && all_user.contains("GLOBAL_AGENTS_CONTEXT_BETA"),
-            "agents_md layer missing in Codex input: {all_user}"
+            all_user.contains("# AGENTS.md instructions") && all_user.contains(&global_agents),
+            "incomplete agents_md layer in Codex input"
         );
         assert!(
             all_user.contains("PRESET_USER_PREFIX_GAMMA")
-                && all_user.contains("ONESHOT_PREFIX_EPSILON")
+                && all_user.contains(&one_shot)
                 && all_user.contains("ACTUAL_USER_MESSAGE"),
-            "user_prefix + one-shot prefix missing in Codex input: {all_user}"
+            "incomplete user_prefix + one-shot prefix in Codex input"
         );
     }
 
@@ -245,7 +262,7 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
                         "inherit_global": false,
                         "enabled": true,
                         "layer": "agents_md",
-                        "content": "NATIVE_ISOLATED_AGENTS_ZETA",
+                        "content": native_agents,
                         "active_preset_ids": [],
                         "disabled_global_preset_ids": []
                     }
@@ -281,10 +298,56 @@ async fn manual_prompt_injection_delivers_all_three_layers_in_codex_and_native_m
             "inherit_global=false leaked global agents_md preset"
         );
         assert!(
-            instructions.contains("NATIVE_ISOLATED_AGENTS_ZETA"),
+            instructions.contains(&native_agents),
             "native chat custom agents_md missing from instructions"
         );
     }
 
-    Ok(())
+    backend.stop().await
+}
+
+#[tokio::test]
+async fn long_prompt_settings_round_trip_above_default_json_limit() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let backend = Backend::start(&temp.path().join("data"), &temp.path().join("home")).await?;
+    let text = format!("{}完整末尾", "文".repeat(710_000));
+    let saved = backend
+        .put(
+            "/prompt-injection",
+            json!({
+                "developer_mode": true, "enabled": true, "layer": "developer", "content": text,
+            }),
+        )
+        .await?;
+    assert!(saved["settings"]["content"] == text);
+    let chat = backend
+        .patch(
+            "/chats/top",
+            json!({
+                "settings":{"prompt_injection":{"enabled":true,"content":text}}
+            }),
+        )
+        .await?;
+    assert!(chat["settings"]["prompt_injection"]["content"] == text);
+    let rule = "规则".repeat(2000);
+    let intensity = backend
+        .put(
+            "/intensity-settings",
+            json!({
+                "precision_prompt_overrides":{"obsessive":rule}
+            }),
+        )
+        .await?;
+    assert!(intensity["settings"]["precision_prompt_overrides"]["obsessive"] == rule);
+    let policy = backend
+        .put(
+            "/orchestration-settings",
+            json!({
+                "global_rules":rule,"role_rules":{"lead":rule}
+            }),
+        )
+        .await?;
+    assert!(policy["global_rules"] == rule && policy["role_rules"]["lead"] == rule);
+    assert!(backend.get("/state").await?["prompt_injection_settings"]["content"] == text);
+    backend.stop().await
 }

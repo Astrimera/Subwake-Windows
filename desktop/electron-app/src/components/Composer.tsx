@@ -1,4 +1,4 @@
-import { useRoomDisclosure } from "../lib/useRoomDisclosure";
+import { useRoomDisclosure, useSmoothPresence } from "../lib/useRoomDisclosure";
 import { useDictation } from "../lib/useDictation";
 import React, {
   useCallback,
@@ -41,15 +41,15 @@ import { composerModelCatalog, inheritedModelEffort, type ChatModelDefault, type
 import { workApi } from "../lib/responsibilities";
 import { v1Api } from "../lib/v1Client";
 import { detectMentionAtCursor, insertFileMention, matchedPathIndices, type MentionTrigger } from "../lib/projectMentions";
-import { desktopPeers, desktopTextValid, isDesktopWorker, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
-import { DesktopHistoryButton } from "./DesktopMessages";
+import { desktopPeers, desktopTextValid, isDesktopWorker, isHarnessApp, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
+import { DesktopHistoryButton } from "./DesktopHarnessBrowser";
 import { CustomSelect } from "./CustomSelect";
 import { ComposerPromptInjectionPopover } from "./ComposerPromptInjectionPopover";
 import { ChatExtensions } from "./ChatExtensions";
 import { ProjectHookPermission } from "./pages/ProjectHookPermission";
 import { IntensitySliders } from "./IntensitySliders";
 import { PermissionMatrix } from "./PermissionMatrix";
-import { MAX_PROMPT_INJECTION_BYTES, summarizeActivePromptInjection } from "../lib/promptInjection";
+import { summarizeActivePromptInjection } from "../lib/promptInjection";
 import type {
   ComposerAttachment,
   MediaPreview,
@@ -443,15 +443,17 @@ function DraftComposer({
   const { shown: paintedMenu, closingProps } = useRoomDisclosure(openMenu);
   const isDot = variant === "dot";
   const [dotToolsOpen, setDotToolsOpen] = useState(false);
+  const dotTools = useSmoothPresence(isDot && dotToolsOpen ? true : null);
   const [targetSearch, setTargetSearch] = useState("");
   const [focused, setFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [dropHint, setDropHint] = useState("");
-  const [sendLaunching, setSendLaunching] = useState(false);
   const devModeEnabled = Boolean(promptInjectionSettings?.developer_mode);
-  const prefixTooLarge = useMemo(() => devModeEnabled && oneShotPrefix.length > 0 &&
-    new TextEncoder().encode(oneShotPrefix).length > MAX_PROMPT_INJECTION_BYTES,
-    [devModeEnabled, oneShotPrefix]);
+  const prefixPreview = useMemo(() => {
+    if (!devModeEnabled) return "";
+    const text = oneShotPrefix.trim();
+    return text.length > 240 ? text.slice(0, 240) + "…" : text;
+  }, [devModeEnabled, oneShotPrefix]);
 
   const injectionSummary = useMemo(
     () =>
@@ -499,7 +501,6 @@ function DraftComposer({
   const lastPrefillNonceRef = useRef<number | null>(null);
   const prefillRafRef = useRef<number | null>(null);
   const dropHintTimerRef = useRef<number | null>(null);
-  const sendLaunchTimerRef = useRef<number | null>(null);
 
   const effectiveWorkspaceRoot = useMemo(() => {
     const direct = workspaceRoot?.trim();
@@ -543,9 +544,6 @@ function DraftComposer({
     return () => {
       if (dropHintTimerRef.current !== null) {
         window.clearTimeout(dropHintTimerRef.current);
-      }
-      if (sendLaunchTimerRef.current !== null) {
-        window.clearTimeout(sendLaunchTimerRef.current);
       }
       if (prefillRafRef.current !== null) {
         window.cancelAnimationFrame(prefillRafRef.current);
@@ -1234,7 +1232,7 @@ function DraftComposer({
   const isUnconfigured = mode === "coordinator" && !v1ChatSettings?.acp_worker_id && Boolean(connections &&
     (connections.probeCounts ? connections.probeCounts.configured === 0 : !connections.ready));
   const canSend =
-    !disabled && !isListening && !prefixTooLarge &&
+    !disabled && !isListening &&
     !isBusy &&
     !isUnconfigured &&
     !reading &&
@@ -1441,14 +1439,6 @@ function DraftComposer({
     setMentionMatches([]);
     setMentionHasResult(false);
     if (!store.beginSend(content)) return;
-    setSendLaunching(true);
-    if (sendLaunchTimerRef.current !== null) {
-      window.clearTimeout(sendLaunchTimerRef.current);
-    }
-    sendLaunchTimerRef.current = window.setTimeout(() => {
-      setSendLaunching(false);
-      sendLaunchTimerRef.current = null;
-    }, 460);
     try {
       await onSubmit({
         text: effectiveText,
@@ -1550,11 +1540,17 @@ function DraftComposer({
   );
 
   const resolvedPlaceholder = useMemo(() => {
+    if (isRunning && queuedBehindDecision) return t("v1.steerPending");
     if (placeholderOverride) return placeholderOverride;
     if (mode === "history") return t("chat.historyComposerPlaceholder");
     if (mode === "codex") return t("codex.placeholder");
     return t("chat.composerPlaceholder");
-  }, [mode, placeholderOverride, t]);
+  }, [isRunning, queuedBehindDecision, mode, placeholderOverride, t]);
+
+  const sendLabel = isBusy ? t("chat.sending") : t("chat.sendButton");
+  const sendHint = !isRunning || isBusy ? undefined : queuedBehindDecision
+    ? t("v1.steerPending")
+    : mode === "coordinator" ? t("v1.steerHint") : t("codex.steerHint");
 
   return (
     <div
@@ -1567,8 +1563,7 @@ function DraftComposer({
         dragging && "is-dragging",
         disabled && "is-disabled",
         mode === "history" && "is-history",
-        isRunning && "is-running",
-        sendLaunching && "is-sent-pulse"
+        isRunning && "is-running"
       )}
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
@@ -1662,20 +1657,20 @@ function DraftComposer({
         </div>
       ) : null}
 
-      {devModeEnabled && (prefixTooLarge || oneShotPrefix.trim().length > 0) ? (
+      {prefixPreview ? (
         <div className="cy-composer-pi-armed-bar" role="status">
           <button
             type="button"
             className="cy-composer-pi-armed-main"
             onClick={() => setOpenMenu("promptInjection")}
-            title={prefixTooLarge ? t("promptInjection.contentTooLarge") : oneShotPrefix.trim()}
+            title={prefixPreview}
           >
             <IconSparkles size={12} />
             <span className="cy-composer-pi-armed-label">
               {t("promptInjection.armedPrefixLabel")}
             </span>
-            <span className="cy-composer-pi-armed-snippet" role={prefixTooLarge ? "alert" : undefined}>
-              {prefixTooLarge ? t("promptInjection.contentTooLarge") : oneShotPrefix.trim()}
+            <span className="cy-composer-pi-armed-snippet">
+              {prefixPreview}
             </span>
           </button>
           <button
@@ -1941,16 +1936,6 @@ function DraftComposer({
         )
       ) : null}
 
-      {isRunning ? (
-        <div className="cy-composer-steer-bar" role="status">
-          <span className="cy-status-dot" data-tone={queuedBehindDecision ? "warn" : "active"} aria-hidden="true" />
-          <span className="cy-composer-steer-text">
-            {queuedBehindDecision ? t("v1.steerPending") :
-              mode === "coordinator" ? t("v1.steerHint") : t("codex.steerHint")}
-          </span>
-        </div>
-      ) : null}
-
       {dragging ? (
         <div className="cy-composer-drop-cue" role="status">
           <IconPaperclip size={13} />
@@ -2166,13 +2151,13 @@ function DraftComposer({
               type="button"
               className={cn(
                 "cy-composer-send cy-composer-dot-send",
-                canSend && "is-ready",
-                sendLaunching && "is-launching"
+                canSend && "is-ready"
               )}
               disabled={!canSend}
               onClick={() => void doSubmit()}
-              title={isBusy ? t("chat.sending") : t("chat.sendButton")}
-              aria-label={isBusy ? t("chat.sending") : t("chat.sendButton")}
+              title={sendHint ?? sendLabel}
+              aria-label={sendLabel}
+              aria-description={sendHint}
             >
               {isBusy ? (
                 <IconRefresh size={15} className="cy-spin" />
@@ -2206,8 +2191,8 @@ function DraftComposer({
         </div>
       ) : null}
 
-      {!isDot || dotToolsOpen ? (
-      <div className={cn("cy-composer-toolbar", isDot && "is-dot-tray")}>
+      {!isDot || dotTools.shown ? (
+      <div className={cn("cy-composer-toolbar", isDot && "is-dot-tray")} {...(isDot ? dotTools.closingProps : {})}>
         <div className="cy-composer-tools-left">
           {!isDot ? (
             <>
@@ -2465,7 +2450,7 @@ function DraftComposer({
                           const owner = peerOwners.get(worker.id);
                           const blocked = !desktop ? "" : requiresReadOnly(v1ChatSettings)
                             ? t("cli.desktopReadOnly") : !direct && !desktopTargets.has(worker.command)
-                              ? t("cli.peerMissing") : owner && owner !== `chat:${contextChatId}` && !isSelected
+                              ? t("cli.peerMissing") : !isHarnessApp(worker) && owner && owner !== `chat:${contextChatId}` && !isSelected
                                 ? t("cli.peerInUse") : "";
                           const protoTag = (worker.protocol || "cli").toUpperCase();
                           const descParts = [worker.kind, protoTag];
@@ -2479,7 +2464,7 @@ function DraftComposer({
                               role="option"
                               aria-selected={isSelected}
                               disabled={Boolean(blocked)}
-                              title={desktop ? blocked || t(direct ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
+                              title={desktop ? blocked || t(isHarnessApp(worker) ? "cli.appLaunch" : direct ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
                               className={cn("cy-popover-item", isSelected && "is-selected")}
                               onClick={() => {
                                 emitV1Settings((prev) => {
@@ -2497,7 +2482,7 @@ function DraftComposer({
                                   <span>{worker.name}</span>
                                 </span>
                                 <span className="cy-popover-item-desc">
-                                  {desktop ? blocked || (direct
+                                  {desktop ? blocked || (isHarnessApp(worker) ? t("cli.appConnected") : direct
                                     ? t("cli.directBound", { id: worker.command.split(":")[2].slice(-6) })
                                     : desktopTargets.get(worker.command)) : descParts.join(" · ")}
                                 </span>
@@ -3260,13 +3245,13 @@ function DraftComposer({
               type="button"
               className={cn(
                 "cy-composer-send",
-                canSend && "is-ready",
-                sendLaunching && "is-launching"
+                canSend && "is-ready"
               )}
               disabled={!canSend}
               onClick={() => void doSubmit()}
-              title={isBusy ? t("chat.sending") : t("chat.sendButton")}
-              aria-label={isBusy ? t("chat.sending") : t("chat.sendButton")}
+              title={sendHint ?? sendLabel}
+              aria-label={sendLabel}
+              aria-description={sendHint}
             >
               {isBusy ? (
                 <IconRefresh size={15} className="cy-spin" />

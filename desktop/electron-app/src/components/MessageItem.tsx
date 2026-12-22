@@ -224,12 +224,14 @@ export const MessageItem = React.memo(function MessageItem({
   }, []);
 
   if (message.role === "user") {
-    const showStatus =
+    // The optimistic receipt already occupies the line below the user bubble.
+    const showStatus = !message.input_state && (
       message.status === "queued" ||
       message.status === "dispatching" ||
       message.status === "uncertain" ||
       message.status === "failed" ||
-      message.status === "error";
+      message.status === "error"
+    );
 
     return (
       <article
@@ -376,7 +378,9 @@ export const MessageItem = React.memo(function MessageItem({
                 onError={onError}
               />
             ) : null}
-            {streamingActive ? (
+            {streamingActive && displayText ? (
+              <span className="cy-sr-only" role="status">{t("activity.streamingLabel")}</span>
+            ) : streamingActive ? (
               <div className="cy-msg-streaming" role="status" aria-live="polite">
                 <span className="cy-waiting-dots" aria-hidden="true">
                   <span />

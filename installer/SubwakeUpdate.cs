@@ -21,7 +21,7 @@ internal static class SubwakeUpdate
         bool desktopStopped = false;
         string root = null;
         string stage = null;
-        string zip = null;
+        long installedBytes = 0;
         string ready = null;
         string cancel = null;
         FileStream updateLock = null;
@@ -62,8 +62,8 @@ internal static class SubwakeUpdate
                 string backup = Path.Combine(stage, "previous");
                 Directory.CreateDirectory(incoming);
                 Directory.CreateDirectory(backup);
-                zip = InstallEngine.ExtractEmbeddedPayloadToTemp(SubwakeSetupProgram.ExecutablePath, progress);
-                InstallEngine.ExtractZipSafely(zip, incoming, progress);
+                using (Stream zip = InstallEngine.OpenEmbeddedPayload())
+                    installedBytes = InstallEngine.ExtractZipSafely(zip, incoming, progress);
                 VerifyPayload(incoming);
                 if (File.Exists(cancel)) return 0;
 
@@ -86,7 +86,10 @@ internal static class SubwakeUpdate
                 ReplaceComponents(root, incoming, backup, ref preserveBackup);
             }
 
-            UpdateRegistryVersion(root);
+            UpdateRegistryVersion(root, installedBytes);
+            string launcher = Path.Combine(root, "Subwake.exe");
+            SubwakeShortcut.UpgradeExisting(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), launcher);
+            SubwakeShortcut.UpgradeExisting(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Subwake"), launcher);
             progress(100, SubwakeI18n.T("UpdComplete"));
             if (options.LaunchAfterInstall) InstallEngine.LaunchInstalledApp(root);
             return 0;
@@ -107,7 +110,6 @@ internal static class SubwakeUpdate
         finally
         {
             if (updateLock != null) updateLock.Dispose();
-            DeleteFile(zip);
             DeleteFile(ready);
             DeleteFile(cancel);
             if (stage != null && !preserveBackup)
@@ -230,7 +232,7 @@ internal static class SubwakeUpdate
         else File.Move(source, destination);
     }
 
-    private static void UpdateRegistryVersion(string root)
+    private static void UpdateRegistryVersion(string root, long installedBytes)
     {
         try
         {
@@ -238,7 +240,11 @@ internal static class SubwakeUpdate
             {
                 string location = key == null ? null : key.GetValue("InstallLocation") as string;
                 if (!string.IsNullOrWhiteSpace(location) && SamePath(location, root))
+                {
                     key.SetValue("DisplayVersion", SubwakeSetupProgram.AppVersion, RegistryValueKind.String);
+                    key.SetValue("Publisher", SubwakeSetupProgram.Publisher, RegistryValueKind.String);
+                    key.SetValue("EstimatedSize", (int)Math.Max(1024, installedBytes / 1024), RegistryValueKind.DWord);
+                }
             }
         }
         catch { }

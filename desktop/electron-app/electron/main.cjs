@@ -71,7 +71,7 @@ const {
 const { AutomationsManager } = require("./automationsManager.cjs");
 const { AccountsManager } = require("./accountsManager.cjs");
 const { createBuiltinBrowserManager } = require("./builtinBrowser.cjs");
-const { APP_ID, APP_NAME, configureInstalledWindow } = require("./windowsAppIdentity.cjs");
+const { APP_ID, APP_NAME, registerWindowsIdentity, updateTaskbarProgress } = require("./windowsAppIdentity.cjs");
 
 const DEV_ORIGIN = "http://127.0.0.1:5178";
 const DIST_DIR = path.resolve(__dirname, "..", "dist");
@@ -424,7 +424,7 @@ function resolveAppIcon() {
 }
 
 function resolveTrayIcon() {
-  const preferred = nativeTheme.shouldUseDarkColors
+  const preferred = (nativeTheme.shouldUseDarkColorsForSystemIntegratedUI ?? nativeTheme.shouldUseDarkColors)
     ? ["subwake-tray-dark.ico", "subwake-tray-light.ico", "subwake.ico", "subwake.png"]
     : ["subwake-tray-light.ico", "subwake-tray-dark.ico", "subwake.ico", "subwake.png"];
   for (const fileName of preferred) {
@@ -1834,7 +1834,18 @@ function emitMenuCommand(command) {
   mainWindow.webContents.send("subwake:menu-command", command);
 }
 
+let desktopReady = false;
+let menuReady = false;
+let pendingNewChat = process.argv.includes("--new-chat");
+
+function flushNewChat() {
+  if (!menuReady || !pendingNewChat) return;
+  pendingNewChat = false;
+  emitMenuCommand("new-chat");
+}
+
 function showMainWindow() {
+  if (!desktopReady) return;
   if (!mainWindow || mainWindow.isDestroyed()) {
     createMainWindow();
     return;
@@ -2067,6 +2078,11 @@ function installApplicationMenu() {
 }
 
 function registerIpcHandlers() {
+  ipcMain.on("subwake:menu-ready", (event) => {
+    try { assertTrustedSender(event); } catch { return; }
+    menuReady = true;
+    flushNewChat();
+  });
   if (ipcRegistered) return;
   ipcRegistered = true;
 
@@ -3086,6 +3102,7 @@ async function handlePickSingleFile(options) {
 }
 
 function createMainWindow() {
+  if (!desktopReady || (mainWindow && !mainWindow.isDestroyed())) return;
   const initialState = loadWindowState(app, screen);
   const iconPath = resolveAppIcon();
 
@@ -3113,15 +3130,10 @@ function createMainWindow() {
     },
   });
 
-  if (process.platform === "win32") {
-    void configureInstalledWindow(mainWindow, {
-      shell, app,
-      execPath: process.execPath,
-      iconPath,
-    }).catch(() => {
-      appendUiLogLine("[WARN] Windows taskbar identity unavailable");
-    });
-  }
+  if (process.platform === "win32") updateTaskbarProgress(mainWindow, desktopUpdater?.status());
+  mainWindow.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
+    if (isMainFrame && !isSameDocument) menuReady = false;
+  });
   trackWindowState(mainWindow, app, initialState);
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -3297,6 +3309,7 @@ function createMainWindow() {
   });
 
   mainWindow.on("closed", () => {
+    menuReady = false;
     clearTimeout(showFallback);
     mainWindow = null;
   });
@@ -3324,12 +3337,20 @@ app.setName(APP_NAME);
   }
 }
 
-const gotSingleInstanceLock = app.requestSingleInstanceLock();
+const gotSingleInstanceLock = app.requestSingleInstanceLock({ newChat: pendingNewChat });
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
-  app.on("second-instance", () => {
+  if (process.platform === "win32") {
+    registerWindowsIdentity({
+      app, shell, execPath: process.execPath, sourceDir: app.getAppPath(),
+      iconPath: resolveAppIcon(), warn: (message) => appendUiLogLine(`[WARN] ${message}`),
+    });
+  }
+  app.on("second-instance", (_event, _argv, _cwd, data) => {
+    if (data?.newChat === true) pendingNewChat = true;
     showMainWindow();
+    flushNewChat();
   });
 
   app.on("web-contents-created", (_event, contents) => {
@@ -3441,6 +3462,7 @@ if (!gotSingleInstanceLock) {
       ...installationInfo(process.execPath, app.getAppPath()),
       fetch: (url, options) => net.fetch(url, options),
       onChange: (state) => {
+        if (process.platform === "win32") updateTaskbarProgress(mainWindow, state);
         const contents = mainWindow?.webContents;
         if (contents && !contents.isDestroyed()) contents.send("subwake:update-status", state);
       },
@@ -3459,6 +3481,7 @@ if (!gotSingleInstanceLock) {
     getAutomationsManager().start();
     await getAccountsManager().init().catch(() => {});
     getAccountsManager().startAutoMonitor();
+    desktopReady = true;
     createMainWindow();
   });
 }

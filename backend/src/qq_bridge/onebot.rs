@@ -49,6 +49,11 @@ impl OneBotClient {
         }
         let endpoint = format!("{}/{}", base_url.trim_end_matches('/'), action);
         let mut req = self.local.post(&endpoint).json(&params);
+        if matches!(action, "upload_private_file" | "get_file" | "get_image")
+            || (action == "send_private_msg" && params["message"][0]["type"] == "image")
+        {
+            req = req.timeout(Duration::from_secs(1800));
+        }
         if !token.trim().is_empty() {
             req = req.header("Authorization", format!("Bearer {}", token.trim()));
         }
@@ -218,6 +223,26 @@ impl OneBotClient {
         Ok((local, url, name))
     }
 
+    pub(super) async fn send_group_text(
+        &self,
+        cfg: &super::config::QqBridgeConfig,
+        group: &str,
+        seq: i64,
+        text: &str,
+        native: bool,
+    ) -> Result<Option<String>> {
+        let data = if native {
+            self.native.send_group_text(&cfg.qq_account, group, seq, text).await?
+        } else {
+            // Use a single text segment. A model-generated CQ code must
+            // never turn into a mention, file upload or another action.
+            let group_id: i64 = group.parse().map_err(|_| Fault::invalid("invalid QQ group"))?;
+            self.call_action(&cfg.onebot_url, &cfg.onebot_token, "send_group_msg",
+                json!({"group_id":group_id,"message":[{"type":"text","data":{"text":text}}]})).await?
+        };
+        Ok(extract_message_id(&data).filter(|id| !id.is_empty() && id != "0"))
+    }
+
     pub(crate) async fn send_private_text(
         &self,
         base_url: &str,
@@ -299,11 +324,11 @@ impl OneBotClient {
         Ok(extract_message_id(&data))
     }
 
-    pub(crate) async fn download_media_bounded(
+    pub(crate) async fn download_media_to(
         &self,
         raw_url: &str,
-        max_bytes: usize,
-    ) -> Result<Vec<u8>> {
+        destination: &mut tokio::fs::File,
+    ) -> Result<()> {
         let url = Url::parse(raw_url)
             .map_err(|_| Fault::invalid("QQ 附件下载链接格式无效"))?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -313,7 +338,7 @@ impl OneBotClient {
         let mut redirects = 0;
         let resp = loop {
             let (client, addresses) = crate::tools::web::public_destination(&target).await?;
-            let resp = client.get(target.clone()).send().await
+            let resp = client.get(target.clone()).timeout(Duration::from_secs(1800)).send().await
                 .map_err(|e| Fault::upstream(format!("QQ attachment download failed: {}", e.without_url())))?;
             if !resp.remote_addr().is_some_and(|peer| addresses.contains(&peer)) {
                 return Err(Fault::invalid("QQ attachment destination changed"));
@@ -331,22 +356,48 @@ impl OneBotClient {
                 resp.status().as_u16()
             )));
         }
-        if let Some(len) = resp.content_length()
-            && len > max_bytes as u64
-        {
-            return Err(Fault::invalid("QQ 附件体积超过上限"));
-        }
-        let mut out = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| Fault::upstream(format!("读取 QQ 附件流失败: {e}")))?;
-            if out.len() + chunk.len() > max_bytes {
-                return Err(Fault::invalid("QQ 附件体积超过上限"));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
+        write_response(resp, destination).await
     }
+}
+
+async fn write_response(resp: reqwest::Response, destination: &mut tokio::fs::File) -> Result<()> {
+    use tokio::io::{AsyncWriteExt, BufWriter};
+    let expected = resp.content_length();
+    let mut written = 0u64;
+    let mut out = BufWriter::with_capacity(256 * 1024, destination);
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = tokio::time::timeout(Duration::from_secs(60), stream.next())
+        .await.map_err(|_| Fault::upstream("读取 QQ 附件流超时"))?
+    {
+        let chunk = chunk.map_err(|e| Fault::upstream(format!("读取 QQ 附件流失败: {}", e.without_url())))?;
+        out.write_all(&chunk).await.map_err(Fault::internal)?;
+        written += chunk.len() as u64;
+    }
+    out.flush().await.map_err(Fault::internal)?;
+    if expected.is_some_and(|len| len != written) {
+        return Err(Fault::upstream("QQ 附件下载不完整"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn media_stream_handles_unknown_length_and_propagates_read_errors() -> anyhow::Result<()> {
+    use axum::body::Bytes;
+    use futures::stream;
+    use std::io;
+
+    let response = |stream| {
+        reqwest::Response::from(axum::http::Response::new(reqwest::Body::wrap_stream(stream)))
+    };
+    let chunk = Bytes::from(vec![42; 1024 * 1024]);
+    let chunks: Vec<io::Result<Bytes>> = (0..201).map(|_| Ok(chunk.clone())).collect();
+    let mut file = tokio::fs::File::from_std(tempfile::tempfile()?);
+    write_response(response(stream::iter(chunks)), &mut file).await?;
+    assert_eq!(file.metadata().await?.len(), 201 * 1024 * 1024);
+
+    let interrupted = vec![Ok(chunk), Err(io::Error::other("interrupted"))];
+    assert!(write_response(response(stream::iter(interrupted)), &mut file).await.is_err());
+    Ok(())
 }
 
 pub(crate) async fn is_onebot_port_listening(onebot_url: &str) -> bool {

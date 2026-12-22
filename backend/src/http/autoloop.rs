@@ -49,6 +49,8 @@ pub fn routes() -> Router<Arc<Service>> {
         )
         .route("/acp-workers/{id}/probe", post(probe_acp_worker))
         .route("/acp-workers/{id}/desktop-messages", get(desktop_messages))
+        .route("/acp-workers/{id}/desktop-history", post(desktop_history))
+        .route("/acp-workers/{id}/desktop-chat", post(open_desktop_chat))
         .route("/acp-workers/{id}/run", post(run_acp_worker))
         .route("/tasks/{id}/findings", get(task_findings))
 }
@@ -165,6 +167,30 @@ async fn desktop_messages(
     Query(query): Query<crate::acp::desktop::native::Query>,
 ) -> Result<Json<Value>> {
     Ok(Json(s.store.desktop_messages(&id, query).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DesktopHistory {
+    command: String,
+    cursor: Option<String>,
+}
+
+async fn desktop_history(State(s): State<Arc<Service>>, Path(id): Path<String>,
+    Json(body): Json<DesktopHistory>) -> Result<Json<Value>> {
+    Ok(Json(s.store.desktop_history(&id, &body.command, body.cursor).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenDesktopChat {
+    command: String,
+    title: String,
+}
+
+async fn open_desktop_chat(State(s): State<Arc<Service>>, Path(id): Path<String>,
+    Json(body): Json<OpenDesktopChat>) -> Result<Json<crate::types::Chat>> {
+    Ok(Json(s.store.open_desktop_chat(&id, &body.command, &body.title).await?))
 }
 
 async fn desktop_status(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
@@ -304,7 +330,8 @@ async fn run_acp_worker(
     Body(input): Body<AcpRunRequest>,
 ) -> Result<Json<Value>> {
     crate::types::nonempty(&input.prompt, 64 * 1024, "prompt")?;
-    let desktop = s.store.enabled_acp_worker(&id).await?.protocol == "desktop";
+    let worker = s.store.enabled_acp_worker(&id).await?;
+    let desktop = worker.protocol == "desktop";
     let (project_id, root) = match input.project_id {
         Some(project) => {
             let root = s.store.project_root(&project).await?;
@@ -314,7 +341,9 @@ async fn run_acp_worker(
         None => return Err(Fault::invalid("project_id is required for CLI/ACP workers")),
     };
     let task_id = input.task_id.unwrap_or_else(|| {
-        if desktop { format!("desktop:{id}") } else { crate::types::id() }
+        if desktop && !crate::acp::desktop::native::is_app(&worker.kind, &worker.command) {
+            format!("desktop:{id}")
+        } else { crate::types::id() }
     });
     let max_secs = input.timeout_seconds.unwrap_or(1800).clamp(5, 3600);
     let idle_secs = input

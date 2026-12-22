@@ -362,6 +362,7 @@ impl Store {
                 return Err(Fault::invalid("the run belongs to a different supervisor"));
             }
             super::effects::assert_active(&mut tx, run).await?;
+            super::project_goals::reserve_dispatch(&mut tx, run, &spec).await?;
         }
         if let Some(worker_id) = &spec.acp_worker_id {
             let enabled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM acp_workers WHERE id=? AND enabled=1)")
@@ -374,7 +375,10 @@ impl Store {
             spec.project_id = Some(super::projects::resolve_project_id(&mut tx, reference).await?);
         }
         let requested = match &spec.target_chat_id {
-            Some(id) => Some(require_chat(&mut tx, id).await?),
+            Some(id) => {
+                super::project_goals::check_worker_chat(&mut tx, id).await?;
+                Some(require_chat(&mut tx, id).await?)
+            },
             None => None,
         };
         if let (Some(project), Some(target)) = (&spec.project_id, &requested)
@@ -466,6 +470,13 @@ impl Store {
             let mut settings =
                 child_settings(&mut tx, &parent, spec.role_id.as_deref(), ceiling).await?;
             apply_worker_runtime_mode(&mut settings, &parent, project.as_deref(), &spec);
+            if actor.is_some_and(Run::project_goal_decision) {
+                settings.acp_worker_id = None;
+                // The evidence collector consumes run_command and publish_artifact.
+                if !spec.checks.is_empty() || !spec.artifacts.is_empty() {
+                    settings.agent_mode = Some("subwake".into());
+                }
+            }
             insert_chat(
                 &mut tx,
                 NewChat {
@@ -758,7 +769,7 @@ impl Store {
                 model_id: chosen_model_id,
                 effort,
                 max_steps: None,
-                step_budget: None,
+                step_budget: actor.is_some_and(Run::project_goal_decision).then_some(64),
             },
         )
         .await?;
@@ -809,6 +820,9 @@ impl Store {
                 .bind(&identifier).bind(root.to_string_lossy().as_ref())
                 .bind(path.to_string_lossy().as_ref()).bind(branch)
                 .bind(now()).bind(now()).execute(&mut *tx).await?;
+        }
+        if let Some(parent) = actor {
+            super::project_goals::bind_worker(&mut tx, parent, &identifier, &run, child_hop).await?;
         }
         super::supervision::report_failed_dependencies(&mut tx, &identifier).await?;
         event(

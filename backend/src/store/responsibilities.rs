@@ -1599,7 +1599,8 @@ impl Store {
 
         let pending_count: i64 = sqlx::query_scalar(
             "SELECT (SELECT COUNT(*) FROM responsibility_followups WHERE status='pending')
-                  + (SELECT COUNT(*) FROM commitment_links WHERE role='recheck' AND current=1)",
+                  + (SELECT COUNT(*) FROM commitment_links WHERE role='recheck' AND current=1)
+                  + (SELECT COUNT(*) FROM project_goal_slots)",
         )
         .fetch_one(&mut *tx)
         .await?;

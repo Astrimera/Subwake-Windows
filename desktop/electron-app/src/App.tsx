@@ -7,6 +7,10 @@ import {
 import { extensionDraftKeys, restoreExtensionChoices } from "./lib/chatExtensions";
 import { checkAttachmentsBeforeSend } from "./lib/droppedFiles";
 import { trackWindowMotion } from "./lib/windowMotion";
+import {
+  applyThemeChange, canSmoothMotion, enableSmoothMotion, EXIT_HOLD_MS,
+  finishOlderPages, followChatCenter, SMOOTH_MOTION_KEY,
+} from "./lib/smoothMotion";
 import { chatModelDefault, inheritedModelEffort, withModelProviders } from "./lib/modelSelection";
 import { recordContextEvent, resetContextActivity } from "./lib/contextActivity";
 import { useStreamRecovery } from "./lib/useStreamRecovery";
@@ -125,6 +129,7 @@ import { TitleBar } from "./components/TitleBar";
 import { NavRail, navRailPageForKey } from "./components/NavRail";
 import { DesktopConnectionPrompt } from "./components/DesktopConnectionPrompt";
 import type { DesktopPromptTarget } from "./lib/desktopWorkers";
+import { GoalReceipt, ProjectGoalsDialog, useProjectGoals } from "./components/ProjectGoals";
 import { Sidebar, type ProjectSidebarActivity } from "./components/Sidebar";
 import { QuickChatSidebar } from "./components/QuickChatSidebar";
 import { ChatWorkspace } from "./components/ChatWorkspace";
@@ -136,6 +141,7 @@ import { ReminderReply, ReminderShortcut, type ReminderControls } from "./compon
 import { type ReminderQuote, loadReminderDraft, saveReminderDraft, usesLocalDelivery } from "./lib/commitments";
 import { WorkProposalCard } from "./components/WorkProposalCard";
 import { workApi, type WorkProposal } from "./lib/responsibilities";
+import { DesktopLaunchContext } from "./components/DesktopHarnessBrowser";
 import type { StartCliChatOptions } from "./components/pages/CliWorkersPanel";
 import { RightInspector } from "./components/RightInspector";
 import { SummaryModal } from "./components/SummaryModal";
@@ -449,6 +455,14 @@ export function App() {
   );
   const [accentColor, setAccentColor] = useState<string>(() => loadAccentColor());
   const [ui3dMode, setUi3dMode] = useState<boolean>(() => loadUi3dMode());
+  const [superSmooth, setSuperSmooth] = useState(() => readStringStorage(SMOOTH_MOTION_KEY, "0") === "1");
+  const onToggleSuperSmooth = useCallback((enabled: boolean) => {
+    setSuperSmooth(enabled);
+    try { localStorage.setItem(SMOOTH_MOTION_KEY, enabled ? "1" : "0"); } catch { /* Session only. */ }
+  }, []);
+  React.useLayoutEffect(() => {
+    if (superSmooth) return enableSmoothMotion();
+  }, [superSmooth]);
   const [christmasMode, setChristmasMode] = useState(() => readStringStorage("subwake-christmas", "0") === "1");
   const [snowPlayEnabled, setSnowPlayEnabled] = useState(() => readStringStorage("subwake-snow-play", "1") === "1");
   const [snowDensity, setSnowDensity] = useState(() => {
@@ -587,6 +601,8 @@ export function App() {
     if (roomEnabled.current && previousRoomPage.current !== activePage) {
       setRoomFocus(activePage);
       setRoomNavOpen(false);
+    } else if (previousRoomPage.current !== activePage) {
+      finishOlderPages(previousRoomPage.current);
     }
     previousRoomPage.current = activePage;
   }, [activePage]);
@@ -673,6 +689,14 @@ export function App() {
   const credentialsSupported = hasV1Feature(v1Capabilities, "agent_credentials");
   const proposalsSupported = hasV1Feature(v1Capabilities, "responsibility_proposals");
   const delegationSupported = hasV1Feature(v1Capabilities, "three_tier_delegation");
+  const [goalRevision, setGoalRevision] = useState(0);
+  const goalsSupported = hasV1Feature(v1Capabilities, "project_goals") && backendReady;
+  const goalFeed = useProjectGoals(goalsSupported, goalRevision);
+  const [goalPanel, setGoalPanel] = useState<{ project: string; goal?: string } | null>(null);
+  const openGoals = useCallback((project: string, goal?: string) => {
+    setGoalPanel({project, goal});
+    setGoalRevision(n => n + 1);
+  }, []);
   const singleProjectManager = hasV1Feature(v1Capabilities, "project_manager_chat");
   const unlimitedRunSteps = hasV1Feature(v1Capabilities, "unlimited_run_steps");
   const [workPanel, setWorkPanel] = useState<{ tab: WorkPanelTab; proposal?: WorkProposal } | null>(null);
@@ -879,13 +903,27 @@ export function App() {
   const [filesById, setFilesById] = useState<Record<string, V1File>>({});
   const [streamingDeltasByRun, setStreamingDeltasByRun] = useState<StreamingDeltaMap>({});
   const streamingDeltasRef = useRef<StreamingDeltaMap>({});
+  const deltaFrameRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (deltaFrameRef.current !== null) window.cancelAnimationFrame(deltaFrameRef.current);
+    deltaFrameRef.current = null;
+  }, []);
   const settledStreamKeysByChatRef = useRef<Map<string, Map<number, string>>>(new Map());
   const updateStreamingDeltas = useCallback(
-    (updater: (prev: StreamingDeltaMap) => StreamingDeltaMap) => {
+    (updater: (prev: StreamingDeltaMap) => StreamingDeltaMap, batch = false) => {
       const next = updater(streamingDeltasRef.current);
       if (next === streamingDeltasRef.current) return;
       streamingDeltasRef.current = next;
-      setStreamingDeltasByRun(next);
+      // Accumulate every chunk synchronously. Only render the newest snapshot
+      // each frame. A reset or completion can supersede an unpublished chunk.
+      if (!batch) {
+        setStreamingDeltasByRun(next);
+      } else if (deltaFrameRef.current === null) {
+        deltaFrameRef.current = window.requestAnimationFrame(() => {
+          deltaFrameRef.current = null;
+          setStreamingDeltasByRun(streamingDeltasRef.current);
+        });
+      }
     },
     []
   );
@@ -961,6 +999,16 @@ export function App() {
   // Toasts
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const dismissToast = useCallback((id: string) => {
+    clearTimeout(toastTimers.current.get(id));
+    const remove = () => {
+      setToasts((prev) => prev.filter((item) => item.id !== id));
+      toastTimers.current.delete(id);
+    };
+    if (!canSmoothMotion()) return remove();
+    setToasts(prev => prev.map(item => item.id === id ? { ...item, closing: true } : item));
+    toastTimers.current.set(id, setTimeout(remove, EXIT_HOLD_MS));
+  }, []);
 
   const pushToast = useCallback((message: string, tone: ToastTone = "info",
     options?: { id: string; actionLabel?: string; onAction?: () => void }) => {
@@ -970,12 +1018,9 @@ export function App() {
     const previous = toastTimers.current.get(id);
     if (previous) clearTimeout(previous);
     setToasts((prev) => [...prev.filter((item) => item.id !== id).slice(-3), { ...options, id, message, tone }]);
-    const timer = setTimeout(() => {
-      setToasts((prev) => prev.filter((item) => item.id !== id));
-      toastTimers.current.delete(id);
-    }, options?.onAction ? 9000 : 3600);
+    const timer = setTimeout(() => dismissToast(id), options?.onAction ? 9000 : 3600);
     toastTimers.current.set(id, timer);
-  }, []);
+  }, [dismissToast]);
   pushToastRef.current = pushToast;
 
   const permissionWrites = useRef(Promise.resolve());
@@ -998,15 +1043,6 @@ export function App() {
     },
     [pushToast]
   );
-
-  const dismissToast = useCallback((id: string) => {
-    const timer = toastTimers.current.get(id);
-    if (timer) {
-      clearTimeout(timer);
-      toastTimers.current.delete(id);
-    }
-    setToasts((prev) => prev.filter((item) => item.id !== id));
-  }, []);
 
   useEffect(() => {
     return () => {
@@ -1032,10 +1068,14 @@ export function App() {
 
   // Apply theme, UI scale & chat density
   useEffect(() => {
+    let cancel: (() => void) | undefined;
     const apply = () => {
+      cancel?.();
       const next = resolveTheme(themePref, prismSettings.tone);
-      setResolvedTheme(next);
-      document.documentElement.dataset.theme = next;
+      cancel = applyThemeChange(next, () => {
+        setResolvedTheme(next);
+        document.documentElement.dataset.theme = next;
+      });
     };
     apply();
     try {
@@ -1043,10 +1083,12 @@ export function App() {
     } catch {
       // ignore
     }
-    if (themePref !== "system" || !window.matchMedia) return;
-    const mq = window.matchMedia("(prefers-color-scheme: light)");
-    mq.addEventListener("change", apply);
-    return () => mq.removeEventListener("change", apply);
+    const mq = themePref === "system" ? window.matchMedia?.("(prefers-color-scheme: light)") : undefined;
+    mq?.addEventListener("change", apply);
+    return () => {
+      cancel?.();
+      mq?.removeEventListener("change", apply);
+    };
   }, [themePref, prismSettings.tone]);
 
   useEffect(() => {
@@ -1705,6 +1747,7 @@ export function App() {
         if (capsRes.status === "fulfilled") {
           resolvedCaps = capsRes.value;
           setV1Capabilities(capsRes.value);
+          setGoalRevision(n => n + 1);
         }
 
         if (hasV1Feature(resolvedCaps, "chatgpt_auth")) {
@@ -2165,7 +2208,7 @@ export function App() {
                 step,
                 text: summaryText,
                 updatedAt: ev.created_at || Date.now(),
-              })
+              }), true
             );
           }
           break;
@@ -2199,7 +2242,7 @@ export function App() {
                 step,
                 text: deltaText,
                 updatedAt: ev.created_at || Date.now(),
-              })
+              }), true
             );
           }
           break;
@@ -2465,6 +2508,22 @@ export function App() {
           break;
         }
 
+        case "project_goal.changed": {
+          setGoalRevision(n => n + 1);
+          const id = ev.data?.goal_id;
+          const state = ev.data?.state;
+          if (typeof id !== "string" || !ev.data?.notify) break;
+          const zh = locale === "zh-CN";
+          const prefix = state === "done" ? (zh ? "跟进已完成" : "Goal completed")
+            : state === "needs_review" ? (zh ? "等待验收" : "Ready for review")
+            : (zh ? "跟进需要处理" : "Goal needs attention");
+          pushToast(prefix + " · " + String(ev.data.title ?? ""), state === "done" ? "done" : "info", {
+            id: "goal-" + id,
+            actionLabel: zh ? "查看详情" : "Details",
+            onAction: () => openGoals("", id),
+          });
+          break;
+        }
         case "project.removed": {
           if (typeof ev.data?.project_id === "string") forgetProject(ev.data.project_id);
           break;
@@ -3404,6 +3463,56 @@ export function App() {
     setDraftSettings(restoreDraftSettings(false, target));
   }, [chatsById, projectsById, v1Projects, handleSelectSession]);
 
+  // Keep the handoff in the chosen chat, even if its metadata is still loading.
+  const [goalDraft, setGoalDraft] = useState<{ chatId?: string; projectId?: string } | null>(null);
+  const goalPrompt = locale === "zh-CN"
+    ? "请让项目负责人持续跟进"
+    : "Please ask the project manager to follow up on ";
+  const beginGoalChat = (projectId: string) => {
+    const p = projects.find(p => p.id === projectId);
+    setGoalPanel(null);
+    setQuotedReminder(null);
+    setActivePage("subwake");
+    if (p) {
+      const manager = projectsById.get(p.id)?.manager_chat_id;
+      setGoalDraft(manager && !chatsById.get(manager)?.archived ? {chatId: manager} : {projectId:p.id});
+      handleStartNewChat({kind:"project",projectId:p.id,cwd:p.cwd,label:p.label});
+    } else {
+      setGoalDraft({chatId:topChatId});
+      handleSelectSession(topChatId);
+    }
+  };
+  useEffect(() => {
+    if (!goalDraft || activePage !== "subwake") return;
+    if (goalDraft.chatId ? activeChat?.id !== goalDraft.chatId
+        : !isNewDraft || newTarget?.kind !== "project" || newTarget.projectId !== goalDraft.projectId) return;
+    setSubwakePrefill({text:goalPrompt,nonce:Date.now()});
+    setGoalDraft(null);
+  },[goalDraft,activeChat?.id,activePage,isNewDraft,newTarget,goalPrompt]);
+  const goalsByMessage = useMemo(() => {
+    const map = new Map<number, typeof goalFeed.goals>();
+    for (const goal of goalFeed.goals) {
+      if (!goal.origin_message || goal.origin_chat !== activeChat?.id) continue;
+      const group = map.get(goal.origin_message) ?? [];
+      group.push(goal);
+      map.set(goal.origin_message,group);
+    }
+    return map;
+  }, [goalFeed.goals,activeChat?.id]);
+  const renderGoalReceipt = (seq:number) => goalsByMessage.get(seq)?.map(goal =>
+    <GoalReceipt key={goal.id} goal={goal} project={projectsById.get(goal.project_id)?.title ?? goal.title}
+      onOpen={()=>openGoals(goal.project_id, goal.id)} />
+  );
+  const goalChatAction = goalsSupported && goalFeed.enabled && activeChat?.project_id &&
+    activeChat.kind !== "agent" && !activeChat.archived && !activeChat.is_responsibility &&
+    !activeChat.settings.acp_worker_id ? (
+      <button type="button" className="cy-btn cy-btn-sm cy-goal-chat-action"
+        title={locale === "zh-CN" ? "在当前对话中交给项目负责人跟进" : "Ask the project manager to follow this work"}
+        onClick={() => (isQuickView ? setQuickPrefill : setSubwakePrefill)({text:goalPrompt,nonce:Date.now()})}>
+        {locale === "zh-CN" ? "让负责人跟进" : "Assign in chat"}
+      </button>
+    ) : null;
+
   const handleStartNewQuickChat = useCallback((target?: NewChatTarget) => {
     setOperationError("");
     setIsNewQuickDraft(true);
@@ -3856,7 +3965,7 @@ export function App() {
       const suppliedTitle = opts.title?.trim();
       const encoder = new TextEncoder();
       if (encoder.encode(promptTrimmed).length > 128 * 1024) throw new Error(t("chat.inputTooLong"));
-      if (suppliedTitle && encoder.encode(suppliedTitle).length > 256) throw new Error(t("chat.titleTooLong"));
+      if (!opts.desktopCommand && suppliedTitle && encoder.encode(suppliedTitle).length > 256) throw new Error(t("chat.titleTooLong"));
       let projectId: string | null = opts.projectId ?? null;
       if (!projectId && opts.projectRoot) {
         const matched = v1Projects.find(
@@ -3892,7 +4001,9 @@ export function App() {
         ...(opts.readOnly ? { collaboration_mode: "plan" as const } : {}),
       };
       const settings = prepareV1SettingsForWire(initialSettings);
-      const savedChat = await v1Api.createChat({
+      const savedChat = opts.desktopCommand
+        ? await workApi.openDesktopChat(opts.workerId, opts.desktopCommand, defaultTitle || workerLabel)
+        : await v1Api.createChat({
         request_id: opts.requestId,
         title: defaultTitle,
         project_id: projectId,
@@ -4817,6 +4928,11 @@ export function App() {
     (ui3dMode && (!roomFocus || settledStation !== roomFocus || roomNavOpen));
 
   const browserPaneMounted = backendReady && (activePage === "browser" || browserDockOpen);
+  React.useLayoutEffect(() => {
+    if (!superSmooth || ui3dMode || !backendReady || (activePage !== "quick" && activePage !== "subwake")) return;
+    const pane = document.querySelector<HTMLElement>(`[data-room-screen="${activePage}"] .cy-chat-workspace`);
+    if (pane) return followChatCenter(pane);
+  }, [superSmooth, ui3dMode, backendReady, activePage, quickSupported, mountedPages]);
   useEffect(() => {
     if (!deliveryJump) return;
     if (activePage !== "automations" || automationsWorkTab !== "work") {
@@ -4840,6 +4956,7 @@ export function App() {
   }, [bridgeAvailable, browserPaneMounted]);
 
   return (
+    <DesktopLaunchContext.Provider value={handleStartCliChat}>
     <div className="cy-app-root">
       {isPrismTheme && !ui3dMode ? (
         <PrismAtmosphere
@@ -5000,6 +5117,9 @@ export function App() {
                 activeParentProjectId={activeParentProjectId}
                 activeParentSessionId={activeParentSessionId}
                 projectActivityById={projectActivityById}
+                goals={goalFeed.goals}
+                onOpenGoals={goalsSupported ? openGoals : undefined}
+                onGoalChat={goalsSupported && goalFeed.enabled ? beginGoalChat : undefined}
                 onSelectSession={handleSelectSession}
                 onStartNewChat={handleStartNewChat}
                 onCreateProject={() => void handleCreateProject()}
@@ -5069,6 +5189,8 @@ export function App() {
                   pollError={pollError}
                   operationError={operationError}
                   prefill={subwakePrefill}
+                  renderGoalReceipt={!isQuickView ? renderGoalReceipt : undefined}
+                  headerActions={!isQuickView ? goalChatAction : null}
                   activeRun={activeChatRun}
                   messageJump={messageJump}
                   settledStreamKeys={!isQuickView && activeChat ? settledStreamKeysByChatRef.current.get(activeChat.id) : undefined}
@@ -5314,6 +5436,8 @@ export function App() {
                     pollError={pollError}
                     operationError={operationError}
                     prefill={quickPrefill}
+                    renderGoalReceipt={isQuickView ? renderGoalReceipt : undefined}
+                    headerActions={isQuickView ? goalChatAction : null}
                     activeRun={isQuickView ? activeChatRun : null}
                     messageJump={isQuickView ? messageJump : null}
                     settledStreamKeys={isQuickView && activeChat ? settledStreamKeysByChatRef.current.get(activeChat.id) : undefined}
@@ -5444,6 +5568,7 @@ export function App() {
                   <PluginsPage
                     onShowReferences={showReferences}
                     active={activePage === "plugins"}
+                    developerMode={v1PromptInjectionSettings?.developer_mode === true}
                     projects={projects}
                     activeWorkspace={effectiveWorkspacePath}
                     v1RefreshNonce={extensionsRefreshNonce}
@@ -5564,6 +5689,8 @@ export function App() {
                 <ErrorBoundary label="SettingsPage">
                   <SettingsPage
                     {...snowControls}
+                    superSmooth={superSmooth}
+                    onToggleSuperSmooth={onToggleSuperSmooth}
                     desktopUpdate={desktopUpdate}
                     themePref={themePref}
                     onChangeTheme={setThemePref}
@@ -5885,12 +6012,25 @@ export function App() {
         onClose={() => setArtifactPreview(null)}
       />
 
+      {goalPanel && <ProjectGoalsDialog
+        key={goalPanel.goal ?? goalPanel.project}
+        feed={goalFeed}
+        projects={projects}
+        sessions={allSessions.filter(s => !s.archived && s.chat_kind !== "agent" && !s.is_responsibility)}
+        selectedSessionId={activeSession?.id ?? null}
+        initial={goalPanel.project}
+        initialGoal={goalPanel.goal}
+        beginChat={beginGoalChat}
+        close={() => setGoalPanel(null)}
+        openChat={handleSelectSession}
+      />}
       <ToastStack
         toasts={toasts}
         onDismiss={dismissToast}
         className={activePage === "quick" ? "in-quick" : activePage === "subwake" ? "in-thread" : undefined}
       />
     </div>
+    </DesktopLaunchContext.Provider>
   );
 }
 

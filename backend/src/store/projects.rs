@@ -358,6 +358,7 @@ impl Store {
             return Err(Fault::conflict("project folder changed since selection"));
         }
         ensure_idle(&mut tx, key).await?;
+        super::project_goals::stop_project(&mut tx, key).await?;
         let scheduled: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM responsibilities WHERE project_id=? AND paused=0)",
         )
@@ -418,6 +419,7 @@ impl Store {
             return Err(Fault::conflict("folder belongs to another project"));
         }
         ensure_idle(&mut tx, key).await?;
+        super::project_goals::stop_project(&mut tx, key).await?;
         sqlx::query("DELETE FROM project_mcp_consents WHERE project_id=?")
             .bind(key)
             .execute(&mut *tx)

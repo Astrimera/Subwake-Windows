@@ -17,6 +17,7 @@ import type {
   V1CliStatusSnapshot,
 } from "../types/protocol";
 import { useI18n } from "../i18n";
+import { goalCounts, type Goal } from "./ProjectGoals";
 import { isDesktopWorker, desktopProduct } from "../lib/desktopWorkers";
 import {
   ACTIVE_AGENT_STATUSES,
@@ -29,6 +30,7 @@ import {
 } from "../lib/format";
 import type { OpenWorkspace } from "../types/protocol";
 import {
+  IconActivity,
   IconAlert,
   IconChat,
   IconChevronRight,
@@ -60,6 +62,9 @@ export interface ProjectSidebarActivity {
 }
 
 export interface SidebarProps {
+  goals?: Goal[];
+  onOpenGoals?: (projectId: string) => void;
+  onGoalChat?: (projectId: string) => void;
   open: boolean;
   sessions: SessionSummary[];
   projects: LocalProject[];
@@ -383,6 +388,8 @@ function SessionContextMenu({
 }
 
 interface ProjectContextMenuProps {
+  onOpenGoals?: (projectId: string) => void;
+  onGoalChat?: (projectId: string) => void;
   group: ProjectGroup;
   project: LocalProject | null;
   managerSession?: SessionSummary | null;
@@ -404,6 +411,8 @@ interface ProjectContextMenuProps {
 }
 
 function ProjectContextMenu({
+  onOpenGoals,
+  onGoalChat,
   group,
   project,
   managerSession,
@@ -423,7 +432,7 @@ function ProjectContextMenu({
   onOpenSummary,
   onCancelSessionRun,
 }: ProjectContextMenuProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const menuRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{ left: number; top: number; ready: boolean }>({
     left: x,
@@ -580,6 +589,18 @@ function ProjectContextMenu({
     danger?: boolean;
   }> = [
     ...managerActions,
+    ...(project && onGoalChat ? [{
+      id: "project-goal-chat",
+      icon: <IconChat size={14} />,
+      label: locale === "zh-CN" ? "让负责人跟进" : "Assign in chat",
+      run: () => onGoalChat(project.id),
+    }] : []),
+    ...(project && onOpenGoals ? [{
+      id: "project-goals",
+      icon: <IconActivity size={14} />,
+      label: locale === "zh-CN" ? "项目跟进" : "Project goals",
+      run: () => onOpenGoals(project.id),
+    }] : []),
     ...(group.cwd
       ? [
           {
@@ -699,8 +720,13 @@ export function Sidebar({
   cliWorkers,
   liveCliTurns,
   onOpenCliWorkers,
+  goals = [],
+  onOpenGoals,
+  onGoalChat,
 }: SidebarProps) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
+  const counts = goalCounts(goals);
+  const goalLabel = locale === "zh-CN" ? "项目跟进" : "Project goals";
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
@@ -1461,6 +1487,7 @@ export function Sidebar({
           {/* Projects Section (always shown unless filtering yielded nothing) */}
           {(!isFiltering || groups.projects.length > 0) && (
             <section className="cy-sb-section">
+              <div className="cy-sb-section-header-row">
               <button
                 type="button"
                 className="cy-sb-section-header"
@@ -1478,6 +1505,13 @@ export function Sidebar({
                   </span>
                 )}
               </button>
+              {onOpenGoals && projects.length > 0 && (
+                <button type="button" className="cy-goal-launch" data-attention={counts.pending > 0}
+                  aria-label={goalLabel} title={goalLabel} onClick={() => onOpenGoals("")}>
+                  {locale === "zh-CN" ? "跟进" : "Goals"} {counts.pending ? (locale === "zh-CN" ? counts.pending + " 待处理" : counts.pending + " pending") : counts.open || ""}
+                </button>
+              )}
+              </div>
 
               <div className="cy-accordion-body" data-open={projectsOpen}>
                 <div className="cy-accordion-inner">
@@ -1498,6 +1532,7 @@ export function Sidebar({
                           projectMenuState?.group.id === group.id;
 
                         if (singleProjectManager) {
+                          const count = goalCounts(goals, group.projectId ?? undefined);
                           const managerSession = resolveProjectManagerSession(group);
                           const managerStatus = managerSession
                             ? getSessionStatusDisplay(managerSession)
@@ -1666,6 +1701,11 @@ export function Sidebar({
                                 ) : null}
                               </button>
 
+                              {group.projectId && onOpenGoals && count.open > 0 && (
+                                <button type="button" className="cy-goal-launch cy-goal-count" data-attention={count.pending > 0}
+                                  aria-label={group.label + " · " + goalLabel} title={goalLabel}
+                                  onClick={() => onOpenGoals(group.projectId || "")}>{count.open}</button>
+                              )}
                               <button
                                 type="button"
                                 className="cy-sb-row-more cy-sb-project-card-more"
@@ -2024,6 +2064,8 @@ export function Sidebar({
 
       {activeProjectMenu && (
         <ProjectContextMenu
+          onOpenGoals={onOpenGoals}
+          onGoalChat={onGoalChat}
           group={activeProjectMenu.group}
           project={activeProjectMenu.project}
           managerSession={activeProjectMenu.managerSession}

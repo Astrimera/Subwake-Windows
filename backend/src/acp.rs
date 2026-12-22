@@ -239,6 +239,11 @@ pub struct CliActiveTurn {
     pub step_count: u64,
     pub output_chars: usize,
     pub recent_steps: Vec<String>,
+    pub background_tasks: Option<u32>,
+    // Only the scoped progress tool may read streamed public reply text.
+    // Never include it in worker listings, heartbeats or diagnostic snapshots.
+    #[serde(skip)]
+    pub(crate) reply_tail: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -294,13 +299,21 @@ impl CliRuntimeTracker {
         task_id: &str,
         activity: Option<&str>,
         session_id: Option<&str>,
-        added_output_chars: usize,
+        reply_delta: &str,
     ) -> Option<CliActiveTurn> {
         let mut guard = self.state.lock().ok()?;
         let turn = guard.active_turns.get_mut(task_id)?;
         turn.last_activity_at = now();
-        if added_output_chars > 0 {
-            turn.output_chars = turn.output_chars.saturating_add(added_output_chars);
+        if !reply_delta.is_empty() {
+            turn.output_chars = turn.output_chars.saturating_add(reply_delta.chars().count());
+            const MAX_BYTES: usize = 2048;
+            let start = reply_delta.ceil_char_boundary(reply_delta.len().saturating_sub(MAX_BYTES));
+            let delta = &reply_delta[start..];
+            let drop = turn.reply_tail.ceil_char_boundary(
+                (turn.reply_tail.len() + delta.len()).saturating_sub(MAX_BYTES),
+            );
+            turn.reply_tail.drain(..drop);
+            turn.reply_tail.push_str(delta);
         }
         if let Some(sid) = session_id
             && !sid.trim().is_empty()
@@ -323,6 +336,15 @@ impl CliRuntimeTracker {
             }
         }
         Some(turn.clone())
+    }
+
+    fn set_background_wait(&self, task_id: &str, pending: Option<u32>, idle_secs: u64) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(turn) = state.active_turns.get_mut(task_id)
+        {
+            turn.background_tasks = pending;
+            turn.idle_timeout_secs = if pending.is_some() { 0 } else { idle_secs };
+        }
     }
 
     pub(crate) fn snapshot_turn(&self, task_id: &str) -> Option<CliActiveTurn> {
@@ -549,6 +571,10 @@ impl Store {
 
         // 3. Canonical CLI kind / alias match
         if let Some(kind) = normalize_kind(raw) {
+            if let Some(app) = workers.iter().find(|w| w.enabled && w.kind == kind
+                && desktop::native::is_app(kind, &w.command)) {
+                return Ok(app.clone());
+            }
             let mut matching = workers.iter().filter(|w| w.kind == kind && w.enabled);
             if let Some(found) = matching.next() {
                 if desktop::is_kind(kind) && matching.next().is_some() {
@@ -563,7 +589,7 @@ impl Store {
             }
             if desktop::is_kind(kind) {
                 return Err(Fault::missing(
-                    "desktop worker (select an online conversation channel in Subwake first)",
+                    "desktop worker (connect this application in Subwake first)",
                 ));
             }
             // Auto-register if installed locally on disk (e.g. in F:\ai-clis\bin or PATH)
@@ -704,6 +730,10 @@ impl Store {
         patch: AcpWorkerUpdate,
     ) -> Result<AcpWorker> {
         let (existing, _guard) = self.worker_for_change(worker_id).await?;
+        let _lifetime = if desktop::is_kind(&existing.kind) {
+            Some(self.cli_runtime.worker_lifetime(worker_id)?
+                .try_write_owned().map_err(|_| Fault::conflict("代理仍在执行任务，暂时无法修改。"))?)
+        } else { None };
         if patch.expected_updated_at.is_some_and(|stamp| stamp != existing.updated_at) {
             return Err(Fault::conflict("worker configuration changed; reload before saving"));
         }
@@ -1127,6 +1157,22 @@ mod desktop_worker_tests {
             assert!(check_worker_protocol(kind, "desktop", &[], None, Some("x")).is_err());
         }
         assert!(check_worker_protocol("claude", "desktop", &[], None, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn desktop_kind_dispatch_prefers_app_and_preserves_legacy_worker_ids() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(tmp.path().to_owned()).await?;
+        sqlx::query(
+            "INSERT INTO acp_workers (id, name, kind, command, protocol, updated_at) VALUES
+             ('fixed', 'Old chat', 'claude-desktop', 'peer:first', 'desktop', 2),
+             ('app', 'Application', 'claude-desktop', 'harness:claude-desktop:app', 'desktop', 1)"
+        ).execute(&store.pool).await?;
+        assert_eq!(store.resolve_cli_worker_ref("claude-desktop").await?.id, "app");
+        assert_eq!(store.resolve_cli_worker_ref("fixed").await?.id, "fixed");
+        assert!(store.desktop_history("fixed", "harness:claude-desktop:app", None).await.is_err());
+        assert!(store.open_desktop_chat("app", "harness:claude-desktop:app", "test").await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

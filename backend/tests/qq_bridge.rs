@@ -148,6 +148,9 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
     let outbox_txt = outbox_dir.join("summary.txt");
     std::fs::write(&outbox_png, minimal_png_bytes())?;
     std::fs::write(&outbox_txt, b"Subwake QQ report content")?;
+    // Regression: the tool used to reject this file before OneBot saw it.
+    const REPORT_SIZE: u64 = 74_088_627;
+    std::fs::OpenOptions::new().write(true).open(&outbox_txt)?.set_len(REPORT_SIZE)?;
 
     // Mock OneBot 11 server
     let recorded_calls = Arc::new(Mutex::new(Vec::<RecordedOneBotCall>::new()));
@@ -250,6 +253,8 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
                     move |headers: HeaderMap, Json(body): Json<Value>| {
                         let calls = calls.clone();
                         async move {
+                            let uploaded = std::fs::metadata(body["file"].as_str().unwrap()).unwrap();
+                            assert_eq!(uploaded.len(), REPORT_SIZE);
                             calls.lock().unwrap().push(RecordedOneBotCall {
                                 action: "upload_private_file".into(),
                                 auth: headers
@@ -497,11 +502,13 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
             json!({
                 "enabled": true,
                 "onebot_url": onebot.url,
+                "max_attachment_mb": 50,
                 "listen_port": 0
             }),
         )
         .await?;
     assert_eq!(imported["running"], true);
+    assert_eq!(imported["config"]["max_attachment_mb"], 0);
 
     let bound_port = imported["bound_port"].as_u64().unwrap();
     let event_url = format!("http://127.0.0.1:{bound_port}/events");

@@ -7,7 +7,7 @@ use crate::store::{
 use crate::types::Input;
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -17,15 +17,19 @@ use std::sync::Arc;
 pub fn routes() -> Router<Arc<Service>> {
     Router::new()
         .route("/projects", get(projects).post(create_project))
+        .route("/project-goals", get(project_goals).post(change_goal))
+        .route("/project-goals/{id}", get(project_goal))
         .route("/projects/{id}", axum::routing::delete(remove_project))
         .route("/projects/{id}/root", axum::routing::put(relocate_project))
-        .route("/chats", get(chats).post(create_chat))
-        .route("/chats/{id}", get(chat).patch(change_chat))
+        // Chat settings and one-shot prefixes may contain a full prompt.
+        // Ordinary message text and attachments remain subject to Input::validate.
+        .route("/chats", get(chats).post(create_chat).layer(DefaultBodyLimit::disable()))
+        .route("/chats/{id}", get(chat).patch(change_chat).layer(DefaultBodyLimit::disable()))
         .route("/chats/{id}/messages", get(messages))
         .route("/chats/{id}/messages/delete", post(delete_messages))
         .route("/chats/{id}/messages/undo", get(undo_status).post(undo_delete))
         .route("/chats/{id}/inputs", get(inputs))
-        .route("/chats/{id}/runs", get(runs).post(submit))
+        .route("/chats/{id}/runs", get(runs).post(submit).layer(DefaultBodyLimit::disable()))
         .route("/chats/{id}/summary", get(summary).post(refresh_summary))
         .route("/chats/{id}/checkpoints", get(checkpoints))
         .route("/chats/{id}/rewind", post(rewind))
@@ -101,6 +105,24 @@ struct Page {
     after: Option<i64>,
     before: Option<i64>,
     limit: Option<i64>,
+}
+
+async fn project_goals(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
+    Ok(Json(s.store.project_goals(None).await?))
+}
+
+async fn project_goal(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(s.store.goal_detail(&id).await?))
+}
+
+async fn change_goal(State(s): State<Arc<Service>>, Json(input): Json<Value>) -> Result<Json<Value>> {
+    let result = s.store.change_goal(None, None, input).await?;
+    if let Some(key) = result["goal"]["id"].as_str() {
+        for run in s.store.cancelled_goal_runs(key).await? {
+            s.interrupt_cancelled_run(&run.id).await;
+        }
+    }
+    Ok(Json(result))
 }
 
 async fn projects(State(s): State<Arc<Service>>) -> Result<Json<Value>> {

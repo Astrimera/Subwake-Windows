@@ -185,7 +185,7 @@ pub(super) const GROUPS: &[(&str, &str, &[Action])] = &[
                 "extension.qq_config",
                 "PUT",
                 "extensions/qq-bridge/config",
-                "Update QQ Bridge settings. Body {enabled?, auto_start?, auto_launch_napcat?, forward_approvals?, sync_all_replies?, qq_account?, allowed_users?, onebot_url?, listen_port?, napcat_dir?, send_roots?, onebot_token?, event_secret?, regenerate_secrets?, max_attachments?, max_attachment_mb?}."
+                "Update QQ Bridge settings. Body {enabled?, auto_start?, auto_launch_napcat?, forward_approvals?, sync_all_replies?, qq_account?, allowed_users?, onebot_url?, listen_port?, napcat_dir?, send_roots?, onebot_token?, event_secret?, regenerate_secrets?, max_attachments?}. The legacy max_attachment_mb value of 0 means no Subwake file size limit."
             ),
             a!(
                 "extension.qq_control",

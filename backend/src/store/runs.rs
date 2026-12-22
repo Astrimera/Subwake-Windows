@@ -290,7 +290,7 @@ impl Store {
                     ))))
              AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks t ON t.id=d.prerequisite
                  WHERE d.task_id=r.task_id AND t.state<>'completed')
-             ORDER BY r.seq LIMIT 1",
+             ORDER BY EXISTS(SELECT 1 FROM project_goal_turns d WHERE d.run_id=r.id AND r.started_at IS NULL),r.seq LIMIT 1",
         )
         .bind(serde_json::to_string(lanes)?)
         .bind(serde_json::to_string(&busy)?)
@@ -386,6 +386,9 @@ impl Store {
             None
         };
         let stored_usage = compact_usage_for_storage(&usage);
+        super::project_goals::account_worker_reply(
+            &mut tx, run, &stored_usage, !calls.is_empty() || needs_follow_up,
+        ).await?;
         if let Some(summary) = silent_note {
             let waiting_children = has_active_children(&mut tx, &run.id).await?;
             let final_silent = !waiting_children;
@@ -456,15 +459,15 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        run_event(
-            &mut tx,
-            run,
-            "model.completed",
-            json!({"message_seq":seq,"step":run.steps+1,
-            "model_id":run.model_id,"effort":run.effort,"usage":stored_usage}),
-        )
-        .await?;
-        if !calls.is_empty() && current.task_id.is_some() {
+        let window = super::usage_guard::account(&mut tx, &current, &stored_usage, calls).await?;
+        let mut completed = json!({"message_seq":seq,"step":run.steps+1,
+            "model_id":run.model_id,"effort":run.effort,"usage":stored_usage});
+        if let Some(window) = &window {
+            completed["visual_usage"] = json!(window);
+        }
+        run_event(&mut tx, run, "model.completed", completed).await?;
+        let paused = super::usage_guard::pause_if_needed(&mut tx, &current, window.as_ref()).await?;
+        if !paused && !calls.is_empty() && current.task_id.is_some() {
             maybe_report_midrun_progress(&mut tx, &current).await?;
         }
         self.commit(tx).await?;

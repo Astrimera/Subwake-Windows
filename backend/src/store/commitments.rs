@@ -354,6 +354,7 @@ impl Store {
         nonempty(&part, 96, "part_key")?;
         let mut tx = self.write().await?;
         let (input, message) = source(&mut tx, actor, req.origin_input_seq).await?;
+        super::project_goals::check_card_source(&mut tx, input, &part).await?;
         let hash = digest(&serde_json::to_vec(&(
             "create",
             input,

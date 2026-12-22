@@ -251,7 +251,8 @@ impl Store {
             "SELECT (SELECT COUNT(*) FROM commitment_links
                 WHERE role='recheck' AND cid=?1 AND bound_rev=?2),
               (SELECT COUNT(*) FROM commitment_links WHERE role='recheck' AND current=1)
-                + (SELECT COUNT(*) FROM responsibility_followups WHERE status='pending'),
+                + (SELECT COUNT(*) FROM responsibility_followups WHERE status='pending')
+                + (SELECT COUNT(*) FROM project_goal_slots),
               EXISTS(SELECT 1 FROM commitment_links WHERE cid=?1 AND bound_rev=?2
                 AND role='recheck' AND current=1 AND json_extract(result,'$.commitment.dispatch_id')=?3)",
         )

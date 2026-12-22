@@ -45,6 +45,7 @@ impl Store {
         if task.state != "review" {
             return Err(Fault::conflict("task is not ready for review"));
         }
+        super::project_goals::review_guard(&mut tx, id, expected_run).await?;
         super::commitments::dispatch::review_authorized(&mut tx, id, expected_run, reviewer).await?;
         let workspace_head = task_workspace_git_head(&mut tx, &task).await?;
         super::findings::apply_resolutions_in_tx(&mut tx, id, note, workspace_head.as_deref())
@@ -110,6 +111,7 @@ impl Store {
         .await?;
         // A supervisor's text and a task state alone cannot verify work.
         // Pass the checked artifacts and commands of this exact run.
+        super::project_goals::on_review(&mut tx, id, &evidence).await?;
         super::commitments::evidence::accept_review(
             &mut tx, id, expected_run, workspace_head.as_deref(), &evidence,
         )

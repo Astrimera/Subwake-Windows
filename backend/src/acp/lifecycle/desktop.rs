@@ -12,26 +12,48 @@ impl Store {
         worker: &AcpWorker,
         existing: Option<&AcpSessionRecord>,
         project_id: &str,
+        root: &std::path::Path,
         task_id: &str,
         prompt: &str,
         prompt_hash: &str,
         idle: Duration,
     ) -> Result<AcpTurnOutcome> {
-        let _lease = self.desktop_channel_lease(&worker.command).await?;
-        let sid = worker.command.clone();
-        if existing.is_some_and(|s| s.external_session_id != sid) {
+        let app = desktop::native::is_app(&worker.kind, &worker.command);
+        let (sid, fresh) = if app {
+            if let Some(session) = existing {
+                (session.external_session_id.clone(), None)
+            } else {
+                let mut cwd = root.to_path_buf();
+                if project_id == "__global__" || root.as_os_str().is_empty() {
+                    cwd = self.root.join("desktop-workspaces").join(&worker.kind);
+                    tokio::fs::create_dir_all(&cwd)
+                        .await
+                        .map_err(Fault::internal)?;
+                }
+                let (sid, ready) = desktop::native::Ready::start(&worker.kind, &cwd).await?;
+                (sid, Some(ready))
+            }
+        } else {
+            (worker.command.clone(), None)
+        };
+        if (app && !desktop::native::is_target(&sid))
+            || existing.is_some_and(|s| s.external_session_id != sid)
+        {
             return Err(Fault::conflict("桌面会话已变更，请重新绑定。"));
         }
-        let status = |activity: &str, chars| {
+        let _lease = self.desktop_channel_lease(&sid).await?;
+        let status = |activity: &str, reply: &str| {
             if let Some(snap) =
                 self.cli_runtime
-                    .update_turn(task_id, Some(activity), Some(&sid), chars)
+                    .update_turn(task_id, Some(activity), Some(&sid), reply)
             {
                 emit_cli_status_event(self, run, &snap, "running", None);
             }
         };
-        let direct = if desktop::native::is_target(&sid) {
-            status("正在连接桌面后端并核对会话…", 0);
+        let direct = if let Some(ready) = fresh {
+            Some(ready)
+        } else if desktop::native::is_target(&sid) {
+            status("正在连接桌面后端并核对会话…", "");
             Some(desktop::native::Ready::open(&worker.kind, &sid).await?)
         } else {
             desktop::validate(&worker.kind, &sid).await?;
@@ -42,7 +64,7 @@ impl Store {
             .await?;
         let outcome = tokio::time::timeout(idle, async {
             if let Some(target) = direct {
-                status("已连接桌面后端，等待原会话回复…", 0);
+                status("已连接桌面后端，等待原会话回复…", "");
                 target.send(prompt).await
             } else {
                 let delivery = desktop::enqueue(worker, prompt).map_err(|error| {
@@ -52,7 +74,7 @@ impl Store {
                         error.message,
                     )
                 })?;
-                status("已提交会话通道，等待宿主确认与助手回传…", 0);
+                status("已提交会话通道，等待宿主确认与助手回传…", "");
                 delivery.wait().await
             }
         })
@@ -71,7 +93,7 @@ impl Store {
         }
         let output_text = outcome?;
         self.finish_acp_session(task_id, &sid, &output_text).await?;
-        status("已收到桌面助手回传", output_text.chars().count());
+        status("已收到桌面助手回传", &output_text);
         Ok(AcpTurnOutcome {
             external_session_id: sid,
             resumed_existing_session: existing.is_some(),

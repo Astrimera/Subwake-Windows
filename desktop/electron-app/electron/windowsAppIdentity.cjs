@@ -6,9 +6,23 @@ const path = require("node:path");
 const APP_ID = "Subwake.Desktop";
 const APP_NAME = "Subwake";
 
-async function configureInstalledWindow(win, { shell, app, execPath, iconPath }) {
-  const launcher = path.resolve(path.dirname(execPath), "..", "Subwake.exe");
-  if (path.basename(execPath).toLowerCase() !== "subwakeapp.exe" || !fs.existsSync(launcher)) return;
+function resolveLauncher(execPath, sourceDir) {
+  const installed = path.basename(execPath).toLowerCase() === "subwakeapp.exe";
+  if (!installed && (!sourceDir || path.basename(sourceDir) !== "electron-app" ||
+      path.basename(path.dirname(sourceDir)) !== "desktop")) return null;
+  const launcher = installed
+    ? path.resolve(path.dirname(execPath), "..", "Subwake.exe")
+    : path.resolve(sourceDir, "../..", "Subwake.exe");
+  try {
+    return fs.statSync(launcher).isFile() ? launcher : null;
+  } catch { return null; }
+}
+
+async function configureInstalledWindow(win, {
+  shell, app, execPath, iconPath, sourceDir, repair = true,
+}) {
+  const launcher = resolveLauncher(execPath, sourceDir);
+  if (!launcher) return;
 
   win.setAppDetails({
     appId: APP_ID,
@@ -17,7 +31,9 @@ async function configureInstalledWindow(win, { shell, app, execPath, iconPath })
     relaunchDisplayName: APP_NAME,
   });
 
-  // Keep the installed shortcuts and the running window in the same taskbar group.
+  // Only repair older installations, once per launch. Development windows
+  // share the taskbar identity but must never edit installed shortcuts.
+  if (!repair || path.basename(execPath).toLowerCase() !== "subwakeapp.exe") return;
   // Windows may not resolve a redirected Desktop or roaming profile. Look
   // them up independently, after the window can continue loading.
   await new Promise((resolve) => setImmediate(resolve));
@@ -40,4 +56,31 @@ async function configureInstalledWindow(win, { shell, app, execPath, iconPath })
   }));
 }
 
-module.exports = { APP_ID, APP_NAME, configureInstalledWindow };
+function registerWindowsIdentity({ app, shell, execPath, sourceDir, iconPath, warn }) {
+  let repair = true;
+  app.on("browser-window-created", (_event, win) => {
+    void configureInstalledWindow(win, { app, shell, execPath, sourceDir, iconPath, repair })
+      .catch(() => warn("Windows taskbar identity unavailable"));
+    repair = false;
+  });
+  app.once("ready", () => {
+    if (path.basename(execPath).toLowerCase() !== "subwakeapp.exe") return;
+    try {
+      const launcher = resolveLauncher(execPath);
+      if (!launcher) return;
+      const title = app.getLocale().startsWith("zh") ? "新建会话" : "New chat";
+      if (!app.setUserTasks([{
+        program: launcher, arguments: "--new-chat", title, description: title,
+        iconPath: launcher, iconIndex: 0,
+      }])) warn("Windows Jump List unavailable");
+    } catch { warn("Windows Jump List unavailable"); }
+  });
+}
+
+function updateTaskbarProgress(win, state) {
+  if (!win || win.isDestroyed()) return;
+  const downloading = state?.phase === "downloading";
+  win.setProgressBar(downloading ? Math.max(0, Math.min(1, (state.progress || 0) / 100)) : -1);
+}
+
+module.exports = { APP_ID, APP_NAME, configureInstalledWindow, registerWindowsIdentity, updateTaskbarProgress };

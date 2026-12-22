@@ -5,11 +5,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::{Executor, Sqlite};
 use std::collections::HashSet;
-use std::io::Read;
 use std::path::PathBuf;
 
 const KEY: &str = "prompt_injection_settings";
-pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const MAX_PRESETS: usize = 32;
 pub const MAX_CHAT_PRESET_IDS: usize = 32;
 pub const MAX_PRESET_NAME_CHARS: usize = 80;
@@ -136,12 +134,6 @@ pub struct CodexAgentsMdImport {
 pub fn validate_prompt_text(field: &str, text: &str) -> Result<()> {
     if text.contains('\0') {
         return Err(Fault::invalid(format!("{field} cannot contain NUL bytes")));
-    }
-    if text.len() > MAX_PROMPT_BYTES {
-        return Err(Fault::invalid(format!(
-            "{field} exceeds maximum length of {} KiB",
-            MAX_PROMPT_BYTES / 1024
-        )));
     }
     Ok(())
 }
@@ -415,38 +407,20 @@ pub fn probe_codex_agents_md() -> CodexAgentsMdStatus {
 pub fn read_codex_agents_md() -> Result<CodexAgentsMdImport> {
     let path = find_codex_agents_md_path()
         .ok_or_else(|| Fault::missing("~/.codex/AGENTS.md file not found"))?;
-    let file = std::fs::File::open(&path)
-        .map_err(|err| Fault::invalid(format!("failed to open {}: {err}", path.display())))?;
-    let (content, truncated) = import_prompt_prefix(file)
+    let raw = std::fs::read(&path)
         .map_err(|err| Fault::invalid(format!("failed to read {}: {err}", path.display())))?;
     Ok(CodexAgentsMdImport {
         path: path.display().to_string(),
-        content,
-        truncated,
+        content: import_prompt(raw),
+        truncated: false, // Retain the v1 response field for older clients.
     })
 }
 
-fn import_prompt_prefix(reader: impl Read) -> std::io::Result<(String, bool)> {
-    // Probe one byte past the limit. A large file should never be loaded in
-    // full just to offer a 64 KiB preview.
-    let mut raw = Vec::new();
-    reader
-        .take(MAX_PROMPT_BYTES as u64 + 1)
-        .read_to_end(&mut raw)?;
-    let shortened = raw.len() > MAX_PROMPT_BYTES;
-    if shortened {
-        raw.truncate(MAX_PROMPT_BYTES);
-        if let Err(error) = std::str::from_utf8(&raw)
-            && error.error_len().is_none()
-        {
-            raw.truncate(error.valid_up_to());
-        }
-    }
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let mut content = text.replace('\0', "");
-    let truncated = shortened || content.len() > MAX_PROMPT_BYTES;
-    content.truncate(content.floor_char_boundary(MAX_PROMPT_BYTES));
-    Ok((content, truncated))
+fn import_prompt(raw: Vec<u8>) -> String {
+    let mut content = String::from_utf8(raw)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+    content.retain(|c| c != '\0');
+    content
 }
 
 impl Store {
@@ -485,6 +459,9 @@ impl Store {
         .bind(serde_json::to_string(&next)?)
         .execute(&mut *tx)
         .await?;
+        if !next.developer_mode {
+            crate::qq_bridge::groups::cancel(&mut tx, None).await?;
+        }
         emit(&mut tx, "prompt_injection.changed", json!(next)).await?;
         self.commit(tx).await?;
         let codex_agents_md = tokio::task::spawn_blocking(probe_codex_agents_md)
@@ -509,6 +486,9 @@ impl Store {
         .bind(serde_json::to_string(&current)?)
         .execute(&mut *tx)
         .await?;
+        if !enabled {
+            crate::qq_bridge::groups::cancel(&mut tx, None).await?;
+        }
         emit(&mut tx, "prompt_injection.changed", json!(current)).await?;
         self.commit(tx).await?;
         let codex_agents_md = tokio::task::spawn_blocking(probe_codex_agents_md)
@@ -545,22 +525,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preview_reads_only_a_bounded_utf8_prefix() {
-        let large = "文".repeat(MAX_PROMPT_BYTES);
-        let mut reader = std::io::Cursor::new(large);
-        let (content, truncated) = import_prompt_prefix(&mut reader).unwrap();
-        assert!(truncated);
-        assert_eq!(reader.position(), MAX_PROMPT_BYTES as u64 + 1);
-        assert_eq!(content, "文".repeat(MAX_PROMPT_BYTES / 3));
-        let exact = "a".repeat(MAX_PROMPT_BYTES);
-        assert_eq!(
-            import_prompt_prefix(exact.as_bytes()).unwrap(),
-            (exact, false)
-        );
-        assert_eq!(
-            import_prompt_prefix(&b"ab\0c"[..]).unwrap(),
-            ("abc".into(), false)
-        );
+    fn import_keeps_full_multibyte_prompt_and_sanitizes_invalid_bytes() {
+        let large = format!("{}尾部🙂", "文".repeat(80_000));
+        assert_eq!(import_prompt(large.as_bytes().to_vec()), large);
+        assert!(validate_prompt_text("test", &large).is_ok());
+        assert!(validate_prompt_text("test", "ab\0c").is_err());
+        assert_eq!(import_prompt(b"ab\0c\xff".to_vec()), "abc�");
     }
 
     #[test]

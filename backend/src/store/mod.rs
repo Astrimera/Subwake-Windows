@@ -21,10 +21,11 @@ pub(crate) mod model_retry;
 pub(crate) mod private_windows;
 pub(crate) mod paging;
 mod permissions;
-mod plans;
+pub(crate) mod plans;
 pub(crate) mod probe_approval;
 pub mod prompt_injection;
 mod projects;
+pub(crate) mod project_goals;
 mod recovery;
 mod restart;
 #[cfg(test)]
@@ -44,6 +45,7 @@ mod review_override;
 mod task_followup;
 mod task_review;
 mod tasks;
+mod usage_guard;
 pub(crate) mod work_memory;
 
 use crate::error::{Fault, Result};

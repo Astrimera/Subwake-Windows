@@ -176,7 +176,7 @@ pub(super) async fn rpc_call_streaming_tracked(
                                         tid,
                                         Some("正在生成回复…"),
                                         session,
-                                        chunk.len(),
+                                        chunk,
                                     ) {
                                         super::lifecycle::emit_cli_status_event(
                                             st, run, &snap, "running", None,
@@ -202,7 +202,7 @@ pub(super) async fn rpc_call_streaming_tracked(
                                         tid,
                                         Some("正在深度思考…"),
                                         session,
-                                        0,
+                                        "",
                                     ) {
                                         super::lifecycle::emit_cli_status_event(
                                             st, run, &snap, "running", None,
@@ -233,7 +233,7 @@ pub(super) async fn rpc_call_streaming_tracked(
                             if let Some(st) = store {
                                 if let Some(tid) = task_id {
                                     if let Some(snap) =
-                                        st.cli_runtime.update_turn(tid, Some(&act), session, 0)
+                                        st.cli_runtime.update_turn(tid, Some(&act), session, "")
                                     {
                                         super::lifecycle::emit_cli_status_event(
                                             st, run, &snap, "running", None,

@@ -110,6 +110,9 @@ pub(super) async fn report(
             "child_message_seq":update.message_seq,"approval_id":update.approval_id}),
     )
     .await?;
+    if super::project_goals::on_report(db, run, seq, update.kind.key(), update.text).await? {
+        return Ok(Some(seq));
+    }
     // The local work ledger owns delivery for tracked child runs. Never
     // enqueue the same report into the ordinary supervisor conversation.
     if super::commitments::dispatch::route_report(db, seq).await? {

@@ -1,0 +1,227 @@
+/* Also loaded for portalled menus. The room camera, native browser, resize
+   gestures and decorative clocks keep their own timing. */
+.cy-settings-selection { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  :root[data-super-smooth] .cy-sidebar.is-collapsed { transition-delay: 0s; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .cy-smooth-reduced { display: none; }
+
+  :root[data-super-smooth="on"] {
+    --dur-base: 200ms;
+    --dur-slow: 250ms;
+    --ease-spring: var(--ease-out);
+    --ease-spring-soft: var(--ease-out);
+    --ease-out-expo: var(--ease-out);
+    --ease-smooth: ease;
+    --smooth-menu: 180ms;
+    --smooth-exit: 140ms;
+  }
+  :root[data-super-smooth]::view-transition { pointer-events: none; }
+  :root[data-super-smooth]::view-transition-old(root),
+  :root[data-super-smooth]::view-transition-new(root) {
+    animation-duration: var(--dur-base);
+    animation-timing-function: ease;
+  }
+
+  /* Keep both panes in one cell for the crossfade. The departing pane is
+     inert immediately. Chromium removes it from layout at the end. */
+  :root[data-super-smooth] .cy-room-bay:not([data-studio]) {
+    display: grid;
+    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+    min-width: 0;
+    min-height: 0;
+    flex: 1;
+  }
+  :root[data-super-smooth] .cy-room-bay:not([data-studio]) :is(.cy-keepalive-pane, .cy-room-world > .cy-page-stage) {
+    grid-area: 1 / 1;
+    animation-duration: 0s;
+    transition: opacity var(--smooth-menu) var(--ease-out), display var(--smooth-menu) allow-discrete;
+  }
+  :root[data-super-smooth] .cy-keepalive-pane.is-hidden {
+    pointer-events: none;
+    opacity: 0;
+    transition-duration: var(--smooth-exit);
+  }
+  @starting-style {
+    :root[data-super-smooth] .cy-room-bay:not([data-studio]) .cy-keepalive-pane:not(.is-hidden) {
+      opacity: 0;
+    }
+  }
+  /* A single reveal, rather than a second lift on the inner page. */
+  :root[data-super-smooth] :is(.cy-page, .cy-settings-container),
+  :root[data-super-smooth] .cy-inspector[data-mode="normal"][data-menu-entering="true"] .cy-inspector-option {
+    animation-duration: 0s;
+    animation-delay: 0s;
+  }
+  :root[data-super-smooth] .cy-navrail-active-bar {
+    transform: none;
+    transition: none;
+    opacity: 0;
+  }
+  :root[data-super-smooth] .cy-navrail-btn.is-active .cy-navrail-active-bar {
+    opacity: 1;
+    transform: none;
+  }
+  :root[data-super-smooth] .cy-settings-nav-group {
+    --row-height: 38px;
+    position: relative;
+  }
+  :root[data-super-smooth] .cy-settings-nav-item { height: var(--row-height); }
+  :root[data-super-smooth] .cy-settings-selection {
+    position: absolute;
+    inset: 4px 4px auto;
+    display: block;
+    height: var(--row-height);
+    border-radius: 10px;
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 .5px var(--accent-border);
+    transition: transform 220ms var(--ease-drawer);
+    pointer-events: none;
+  }
+  :root[data-super-smooth] .cy-settings-nav-item.is-active {
+    background: transparent;
+    box-shadow: none;
+  }
+
+  /* Keep both drawers at full width. Only the end-state layout changes,
+     so opening a sidebar doesn't rewrap every message on every frame. */
+  :root[data-super-smooth] .cy-room-bay:not([data-studio]) .cy-keepalive-pane {
+    position: relative;
+  }
+  :root[data-super-smooth] .cy-room-bay:not([data-studio]) :is(.cy-sidebar, .cy-quick-sb) {
+    display: flex;
+    width: var(--sidebar-w);
+    height: 100%;
+    z-index: 20;
+    transition: transform 250ms var(--ease-drawer), opacity var(--dur-base) var(--ease-out),
+      visibility 250ms linear;
+  }
+  :root[data-super-smooth] .is-compact-split .cy-keepalive-pane > :is(.cy-sidebar, .cy-quick-sb) {
+    /* A drawer overlays readable text. Give the translucent gradient a solid base. */
+    background-color: var(--bg-main);
+    backdrop-filter: none;
+  }
+  :root[data-super-smooth] .cy-room-bay:not([data-studio]) :is(.cy-sidebar.is-collapsed, .cy-quick-shell.is-sidebar-closed .cy-quick-sb) {
+    position: absolute;
+    inset: 0 auto 0 0;
+    opacity: 0;
+    transform: translateX(-100%);
+    visibility: hidden;
+    interactivity: inert;
+    pointer-events: none;
+  }
+  :root[data-super-smooth] .cy-inspector {
+    transition: opacity var(--dur-base) var(--ease-out), transform 250ms var(--ease-drawer),
+      visibility var(--dur-base) linear;
+  }
+  :root[data-super-smooth] .cy-inspector[data-mode="collapsed"] {
+    transform: translateY(-4px) scale(.97);
+  }
+  :root[data-super-smooth] :is(.cy-chat-stream.is-switching, .cy-msg-enter-send, .cy-msg-enter-receive, .cy-waiting-bubble.is-entering) {
+    animation-duration: var(--dur-base);
+    animation-timing-function: var(--ease-out);
+  }
+
+  /* Preserve the portal's placement. Both entry and exit can reverse
+     mid-transition without restarting from a hard-coded first frame. */
+  :root[data-super-smooth] :is(.cy-select-menu[data-placement], .cy-popover-menu, .cy-target-popover,
+    .cy-tb-popover, .cy-chat-more-menu, .cy-qq-chat-popover, .cy-composer-toolbar.is-dot-tray, .cy-mention-popover) {
+    animation: none;
+    transform-origin: var(--popup-origin, left) bottom;
+    transition: opacity var(--smooth-menu) var(--ease-out), transform var(--smooth-menu) var(--ease-out);
+  }
+  :root[data-super-smooth] .cy-select-menu[data-placement="down"] { transform-origin: left top; }
+  :root[data-super-smooth] :is(.cy-tb-popover, .cy-chat-more-menu, .cy-qq-chat-popover) { transform-origin: right top; }
+  :root[data-super-smooth] .cy-composer-toolbar.is-dot-tray { transform-origin: right bottom; }
+  @starting-style {
+    :root[data-super-smooth] :is(.cy-select-menu[data-placement], .cy-popover-menu, .cy-target-popover,
+      .cy-tb-popover, .cy-chat-more-menu, .cy-qq-chat-popover, .cy-composer-toolbar.is-dot-tray, .cy-mention-popover) {
+      opacity: 0;
+      transform: scale(.97);
+    }
+  }
+  :root[data-super-smooth] [data-room-closing="true"]:not(.cy-modal-backdrop) {
+    pointer-events: none;
+    opacity: 0;
+    transform: scale(.97);
+    transition-duration: var(--smooth-exit);
+  }
+  :root[data-super-smooth] :is(.cy-ctx-menu, .cy-context-menu) {
+    transition: opacity var(--dur-fast) var(--ease-out), transform var(--smooth-menu) var(--ease-out);
+  }
+
+  :root[data-super-smooth] :is(.cy-modal-backdrop:not(.cy-cmd-backdrop), .cy-lightbox-backdrop) {
+    animation: none;
+    transition: opacity var(--dur-base) var(--ease-out);
+  }
+  :root[data-super-smooth] :is(.cy-modal-backdrop > .cy-modal, .cy-lightbox-dialog, dialog.cy-usage-dialog[open]) {
+    animation: none;
+    transform-origin: center;
+    transition: transform 250ms var(--ease-out), opacity var(--dur-base) var(--ease-out);
+  }
+  :root[data-super-smooth] .cy-toast {
+    animation: none;
+    transition: opacity var(--dur-base) var(--ease-out), transform var(--dur-base) var(--ease-out);
+  }
+  :root[data-super-smooth] .cy-toast[inert] {
+    opacity: 0;
+    transform: translateY(8px);
+    transition-duration: var(--smooth-exit);
+  }
+  @starting-style {
+    :root[data-super-smooth] :is(.cy-modal-backdrop:not(.cy-cmd-backdrop), .cy-lightbox-backdrop) {
+      opacity: 0;
+    }
+    :root[data-super-smooth] :is(.cy-modal-backdrop > .cy-modal, .cy-lightbox-dialog, dialog.cy-usage-dialog[open]) {
+      opacity: 0;
+      transform: translateY(6px) scale(.97);
+    }
+    :root[data-super-smooth] .cy-toast {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+  }
+  :root[data-super-smooth] .cy-modal-backdrop[data-room-closing="true"] {
+    opacity: 0;
+    pointer-events: none;
+    transition-duration: var(--smooth-exit);
+  }
+  :root[data-super-smooth] .cy-modal-backdrop[data-room-closing="true"] > .cy-modal {
+    transform: translateY(6px) scale(.97);
+    transition-duration: var(--smooth-exit);
+  }
+
+  /* Fast tactile feedback, shared across every workspace and settings page. */
+  :root[data-super-smooth] :is(.cy-btn, .cy-icon-btn, .cy-select-trigger, .cy-sb-action-btn,
+    .cy-navrail-btn, .cy-settings-nav-item, .cy-composer-trigger, .cy-chat-hdr-btn,
+    .cy-browser-tab, .cy-filter-pill, .cy-page-tab, .cy-monitor-tab, .cy-tb-icon-btn) {
+    transition: transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) ease,
+      background-color var(--dur-fast) ease, border-color var(--dur-fast) ease, color var(--dur-fast) ease,
+      box-shadow var(--dur-fast) ease;
+  }
+  :root[data-super-smooth] :is(.cy-btn, .cy-icon-btn, .cy-select-trigger, .cy-sb-action-btn,
+    .cy-settings-nav-item, .cy-composer-trigger, .cy-chat-hdr-btn, .cy-filter-pill, .cy-tb-icon-btn):enabled:active {
+    transform: scale(.97);
+  }
+  :root[data-super-smooth] .cy-navrail-btn:enabled:active .cy-navrail-icon { transform: scale(.97); }
+  :root[data-super-smooth] .cy-switch-thumb { transition: transform var(--dur-base) var(--ease-out); }
+  :root[data-super-smooth] :is(.cy-monitor-tab-indicator, .cy-select-trigger-caret) {
+    transition: transform var(--dur-base) var(--ease-out);
+  }
+  :root[data-super-smooth] :is(.cy-sb-row, .cy-quick-item, .cy-select-option, .cy-popover-item, .cy-tb-popover-item,
+    .cy-chat-more-item, .cy-ctx-item, .cy-inspector-option) {
+    transition: background-color var(--dur-fast) ease, color var(--dur-fast) ease,
+      opacity var(--dur-fast) ease;
+  }
+
+  /* Never delay shortcuts, auto-completion, or direct manipulation. */
+  :root[data-super-smooth] :is(.cy-cmd-backdrop, .cy-cmd-dialog) { animation: none; }
+  :root[data-super-smooth][data-smooth-keyboard] :is(.cy-keepalive-pane, .cy-sidebar, .cy-quick-sb,
+    .cy-inspector, .cy-select-menu, .cy-tb-popover, .cy-popover-menu, .cy-target-popover, .cy-chat-more-menu,
+    .cy-modal-backdrop, .cy-modal, .cy-lightbox-backdrop, .cy-lightbox-dialog, .cy-usage-dialog,
+    .cy-settings-selection, .cy-switch-thumb, .cy-mention-popover, .cy-composer-toolbar.is-dot-tray),
+  :root[data-super-smooth] body.cy-is-resizing :is(.cy-sidebar, .cy-quick-sb, .cy-inspector) {
+    transition-duration: 0s !important;
+  }
+}

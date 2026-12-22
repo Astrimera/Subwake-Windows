@@ -1,3 +1,4 @@
+import { useSmoothPresence } from "../lib/useRoomDisclosure";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ModelConnections,
@@ -1209,7 +1210,8 @@ export function ModelsModal({
     }
   }, [fetchCatalog, legacyBusy, legacyPreview, onToast, t]);
 
-  if (!open) return null;
+  const { shown, closingProps } = useSmoothPresence(open || null);
+  if (!shown) return null;
 
   const isEditing = Boolean(editingId);
   const editingSpec = models.find((m) => m.id === editingId)?.spec;
@@ -1715,6 +1717,7 @@ export function ModelsModal({
   return (
     <div
       className="cy-modal-backdrop"
+      {...closingProps}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose();
       }}

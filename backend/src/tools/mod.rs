@@ -1,5 +1,6 @@
 pub(crate) mod attachments;
 pub(crate) mod chat;
+pub(crate) mod cli_progress;
 mod commitments;
 pub(crate) mod definitions;
 mod mcp_result;
@@ -86,7 +87,7 @@ impl Tools {
             .collect();
         if !enabled_clis.is_empty() {
             instructions.push_str(&format!(
-                "\n- External workers for explicit dispatch (`cli=...` on spawn_agent/delegate_task/follow_up_chat): {}. Use a *-desktop worker only when the user requests that desktop app. It sends text to the user's bound open conversation, using that app's permissions.",
+                "\n- External workers for explicit dispatch (`cli=...` on spawn_agent/delegate_task/follow_up_chat): {}. Use a *-desktop worker only when the user requests that desktop app. An app connection starts a separate thread per task and resumes it on follow-up. Legacy channels address their original conversation. Desktop permissions apply.",
                 enabled_clis.join(", ")
             ));
         }
@@ -120,6 +121,19 @@ impl Tools {
         }
         definitions.push(definitions::agent_credentials());
         definitions.push(crate::browser::definition());
+        if !assigned && (tier == Tier::Coordinator || chat_access == chat::ChatAccess::ManagedProject) {
+            definitions.push(if tier == Tier::Coordinator {
+                definitions::project_goals()
+            } else {
+                definitions::manager_goals()
+            });
+            instructions.push('\n');
+            instructions.push_str(definitions::GOAL_HINT);
+        } else if !assigned && crate::store::project_goals::can_handoff(chat) {
+            definitions.push(definitions::project_handoff());
+            instructions.push('\n');
+            instructions.push_str(definitions::GOAL_HINT);
+        }
         // The global full-access setting does not widen reminder ownership.
         if tier == Tier::Coordinator && chat.id == "top" && !assigned {
             definitions.push(definitions::manage_commitment());
@@ -198,6 +212,9 @@ impl Tools {
             )
         });
         definitions.sort_by(|a, b| a.name.cmp(&b.name));
+        if definitions.iter().any(|d| d.name == "cli_progress") {
+            instructions.push_str("\n- For a CLI progress check, use cli_progress() to find active turns, then supply task_id or chat_id for recent steps, partial public output and explicit background waits. Silence alone does not prove a hang. Verify results with task_status, read_task_artifact or read_chat. Do not poll in a loop or resend a prompt to check progress.");
+        }
         let unavailable = std::mem::take(&mut mcp.unavailable);
         Ok(Self {
             full_access: roles.full_access,
@@ -241,12 +258,52 @@ impl Tools {
                 | "task_status"
                 | "list_models"
                 | "list_cli_workers"
+                | "cli_progress"
                 | "read_skill"
                 | "read_attachment"
                 | "read_task_artifact"
                 | "present_files"
                 | "mcp_search_tools"
         )
+    }
+
+    async fn task_status(&self, store: &Store, chat: &Chat, args: &Value) -> Result<Value> {
+        let task = tasks::allowed_task(store, chat, required(args, "task_id")?).await?;
+        let progress = if task.blocked_dependencies > 0 {
+            "blocked"
+        } else {
+            &task.state
+        };
+        let mut evidence = store.task_evidence(&task.id).await?;
+        let include_raw = args["include_evidence"].as_bool() == Some(true);
+        if !include_raw && let Some(obj) = evidence.as_object_mut() {
+            if let Some(cmds) = obj.remove("command_results") {
+                let count = cmds.as_array().map_or(0, Vec::len);
+                obj.insert("command_count".into(), json!(count));
+            }
+        }
+        let visible_replies = match task.active_run_id.as_deref() {
+            Some(run_id) => store.run_visible_replies_text(run_id).await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut result = json!({
+            "ok": true,
+            "task": task,
+            "progress": progress,
+            "visible_replies": visible_replies,
+            "evidence": evidence,
+        });
+        if self.definitions.iter().any(|d| d.name == "cli_progress")
+            && (task.spec.acp_worker_id.is_some() || store.cli_runtime.is_active(&task.id))
+        {
+            let mut observed = cli_progress::query(
+                store, chat, self.chat_access, &json!({"task_id":task.id}),
+            ).await?;
+            if let Some(first) = observed["turns"].get_mut(0) {
+                result["cli_progress"] = first.take();
+            }
+        }
+        Ok(result)
     }
 
     /// Execute a side-effect-free, read-only built-in tool concurrently using `&self`.
@@ -261,6 +318,7 @@ impl Tools {
         match name {
             "list_models" => store.model_choices(&args).await,
             "list_cli_workers" => list_cli_workers_output(store).await,
+            "cli_progress" => cli_progress::query(store, chat, self.chat_access, &args).await,
             "read_project_instructions" => {
                 let root = self.workspace_root(store, chat, &args).await?;
                 let directory = args["directory"].as_str().map(str::to_owned);
@@ -283,33 +341,7 @@ impl Tools {
             "search_chats" => self.chat_access.search(store, chat, &args).await,
             "read_chat" => self.chat_access.read_chat(store, chat, &args).await,
             "list_tasks" => tasks::list(store, chat, &args).await,
-            "task_status" => {
-                let task = tasks::allowed_task(store, chat, required(&args, "task_id")?).await?;
-                let progress = if task.blocked_dependencies > 0 {
-                    "blocked"
-                } else {
-                    &task.state
-                };
-                let mut evidence = store.task_evidence(&task.id).await?;
-                let include_raw = args["include_evidence"].as_bool() == Some(true);
-                if !include_raw && let Some(obj) = evidence.as_object_mut() {
-                    if let Some(cmds) = obj.remove("command_results") {
-                        let count = cmds.as_array().map_or(0, Vec::len);
-                        obj.insert("command_count".into(), json!(count));
-                    }
-                }
-                let visible_replies = match task.active_run_id.as_deref() {
-                    Some(run_id) => store.run_visible_replies_text(run_id).await.unwrap_or_default(),
-                    None => Vec::new(),
-                };
-                Ok(json!({
-                    "ok": true,
-                    "task": task,
-                    "progress": progress,
-                    "visible_replies": visible_replies,
-                    "evidence": evidence,
-                }))
-            }
+            "task_status" => self.task_status(store, chat, &args).await,
             "read_attachment" | "read_task_artifact" => {
                 attachments::read(store, chat, name, &args).await
             }
@@ -364,6 +396,7 @@ impl Tools {
         match name {
             "update_plan" => store.execute_update_plan(run, &args).await,
             "long_term_memory" => store.agent_memory(run, args).await,
+            "manage_project_goal" => store.change_goal(Some(run), Some(&call.id), args).await,
             "manage_preference" => store.manage_preference(run, args).await,
             "manage_commitment" => commitments::execute(store, chat, run, &call.id, args).await,
             "schedule_followup" if args.get("commitment").is_some() => {
@@ -380,6 +413,7 @@ impl Tools {
             "agent_credentials" => store.agent_credentials(run, &call.id, args).await,
             "list_models" => store.model_choices(&args).await,
             "list_cli_workers" => list_cli_workers_output(store).await,
+            "cli_progress" => cli_progress::query(store, chat, self.chat_access, &args).await,
             "read_project_instructions" => {
                 let root = self.workspace_root(store, chat, &args).await?;
                 let directory = args["directory"].as_str().map(str::to_owned);
@@ -457,33 +491,7 @@ impl Tools {
                     .await
             }
             "list_tasks" => tasks::list(store, chat, &args).await,
-            "task_status" | "wait_for_task" => {
-                let task = tasks::allowed_task(store, chat, required(&args, "task_id")?).await?;
-                let progress = if task.blocked_dependencies > 0 {
-                    "blocked"
-                } else {
-                    &task.state
-                };
-                let mut evidence = store.task_evidence(&task.id).await?;
-                let include_raw = args["include_evidence"].as_bool() == Some(true);
-                if !include_raw && let Some(obj) = evidence.as_object_mut() {
-                    if let Some(cmds) = obj.remove("command_results") {
-                        let count = cmds.as_array().map_or(0, Vec::len);
-                        obj.insert("command_count".into(), json!(count));
-                    }
-                }
-                let visible_replies = match task.active_run_id.as_deref() {
-                    Some(run_id) => store.run_visible_replies_text(run_id).await.unwrap_or_default(),
-                    None => Vec::new(),
-                };
-                Ok(json!({
-                    "ok": true,
-                    "task": task,
-                    "progress": progress,
-                    "visible_replies": visible_replies,
-                    "evidence": evidence,
-                }))
-            }
+            "task_status" | "wait_for_task" => self.task_status(store, chat, &args).await,
             "review_task" => {
                 let task = store
                     .review_task_in_context(

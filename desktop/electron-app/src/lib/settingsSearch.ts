@@ -27,6 +27,7 @@ export function settingsShortcuts(t: ReturnType<typeof useI18n>["t"], developerM
     item("models", t("models.preferencesTitle"), "模型偏好 优先级 排序 preferred model ranking priority", "preference"),
     item("models", t("models.sourceChatgpt"), "chatgpt 订阅 登录 账号 账户 导入 配额 用量 auth.json sign in account quota usage", "subscription"),
     item("cli", t("settings.navCli"), "cli desktop 桌面 应用 外部 连接 chatgpt claude antigravity acp codex"),
+    item("general", t("settings.superSmoothLabel"), "超级丝滑 动效 动画 过渡 流畅 super smooth motion animations transitions", "smooth"),
     item("general", t("settings.christmasModeLabel"), "圣诞 下雪 雪花 积雪 christmas snow", "snow"),
     item("general", t("settings.shortcutsTitle"), "键盘 快捷键 快捷方式 keyboard hotkeys shortcuts", "shortcuts"),
     item("general", t("settings.coordinatorNameTitle"), "总控名称 改名 重命名 coordinator name rename", "coordinator"),

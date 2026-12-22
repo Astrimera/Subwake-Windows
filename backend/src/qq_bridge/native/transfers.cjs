@@ -23,6 +23,15 @@ class Transfers {
       onRecvMsg: (records) => {
         for (const record of Array.isArray(records) ? records : [records]) {
           if (!Array.isArray(record?.elements)) continue;
+          if (Number(record.chatType) === 2) {
+            const group = String(record.peerUin && String(record.peerUin) !== "0" ? record.peerUin : record.peerUid);
+            if (!kernel.groups?.has(group)) continue;
+            const elements = record.elements.filter((e) => e?.textElement).map(({ textElement }) => ({ textElement }));
+            if (elements.length) kernel.emit({ type: "message", self_uin: kernel.self.uin, self_uid: kernel.self.uid,
+              record: { chatType: 2, peerUin: group, peerUid: record.peerUid, senderUin: record.senderUin,
+                msgId: record.msgId, sendNickName: record.sendNickName, sendMemberName: record.sendMemberName, elements } });
+            continue;
+          }
           if (/^\d{5,16}$/.test(String(record.senderUin)) && /^u_[A-Za-z0-9_-]+$/.test(record.senderUid)) {
             kernel.contacts.set(String(record.senderUin), record.senderUid);
           }
@@ -44,11 +53,11 @@ class Transfers {
     kernel.listeners.push(listener);
     this.service.addKernelMsgListener(listener);
   }
-  wait(map, key) {
+  wait(map, key, timeoutMs = 120000) {
     if (map.has(key)) throw failure("native_operation_already_pending");
     let timer;
     const promise = new Promise((resolve, reject) => {
-      timer = setTimeout(() => reject(failure("native_transfer_timeout")), 120000);
+      timer = setTimeout(() => reject(failure("native_transfer_timeout")), timeoutMs);
       map.set(key, { resolve, reject });
     });
     // Requests can fail before the native event arrives. Cleanup still observes
@@ -56,12 +65,13 @@ class Transfers {
     promise.catch(() => {});
     return { promise, close() { clearTimeout(timer); map.delete(key); } };
   }
-  async send(uin, element) {
-    const peerUid = await this.kernel.resolveUin(uin);
-    const peer = { chatType: 1, peerUid, guildId: "" };
+  async send(uin, element, group = false, timeoutMs) {
+    if (group && !/^[1-9]\d{4,15}$/.test(uin)) throw failure("invalid_group");
+    const peerUid = group ? uin : await this.kernel.resolveUin(uin);
+    const peer = { chatType: group ? 2 : 1, peerUid, guildId: "" };
     const msgId = String(await this.service.generateMsgUniqueId(peer.chatType, this.kernel.session.getMSFService().getServerTime()));
     if (!/^\d+$/.test(msgId) || msgId === "0") throw failure("native_message_id_unavailable");
-    const pending = this.wait(this.sends, msgId);
+    const pending = this.wait(this.sends, msgId, timeoutMs);
     try {
       const result = await this.service.sendMsg(msgId, peer, [element], new Map());
       if (String(result?.result) !== "0") throw failure("native_send_rejected");
@@ -69,17 +79,17 @@ class Transfers {
       return { message_id: msgId };
     } finally { pending.close(); }
   }
-  sendText(params) {
+  sendText(params, group = false) {
     if (typeof params.text !== "string" || !params.text.length || params.text.length > 16000) throw failure("invalid_text");
-    return this.send(params.uin, { elementType: 1, elementId: "", textElement: {
+    return this.send(group ? params.group_id : params.uin, { elementType: 1, elementId: "", textElement: {
       content: params.text, atType: 0, atUid: "", atTinyId: "", atNtUid: "", atChannelId: "", atRoleId: "",
-    } });
+    } }, group);
   }
   async sendFile(params) {
     if (typeof params.path !== "string" || !path.isAbsolute(params.path)) throw failure("invalid_file_path");
     const source = await fsp.realpath(params.path);
     const stat = await fsp.stat(source);
-    if (!stat.isFile() || stat.size < 1 || stat.size > Math.min(Number(params.max_bytes) || 52428800, 209715200)) throw failure("file_size_not_allowed");
+    if (!stat.isFile() || stat.size < 1) throw failure("file_size_not_allowed");
     const fileName = path.basename(String(params.name || path.basename(source))).replace(/[\x00-\x1f<>:"/\\|?*]/g, "_");
     const digest = crypto.createHash("md5");
     for await (const chunk of fs.createReadStream(source)) digest.update(chunk);
@@ -91,13 +101,13 @@ class Transfers {
     await fsp.copyFile(source, cache);
     return this.send(params.uin, { elementType: 3, elementId: "", fileElement: {
       fileName, folderId: "", filePath: cache, fileSize: String(stat.size),
-    } });
+    } }, false, params.timeout_ms);
   }
   async sendImage(params) {
     if (typeof params.path !== "string" || !path.isAbsolute(params.path)) throw failure("invalid_image_path");
     const source = await fsp.realpath(params.path);
     const stat = await fsp.stat(source);
-    if (!stat.isFile() || stat.size < 10 || stat.size > Math.min(Number(params.max_bytes) || 52428800, 209715200)) throw failure("image_size_not_allowed");
+    if (!stat.isFile() || stat.size < 10) throw failure("image_size_not_allowed");
     const handle = await fsp.open(source, "r");
     let header;
     try { header = Buffer.alloc(Math.min(stat.size, 256 * 1024)); await handle.read(header, 0, header.length, 0); }
@@ -135,13 +145,13 @@ class Transfers {
       md5HexStr, fileSize: String(stat.size), picWidth: width, picHeight: height,
       fileName, sourcePath: cache, original: true, picType: type, picSubType: 0,
       fileUuid: "", fileSubId: "", thumbFileSize: 0, summary: "",
-    } });
+    } }, false, params.timeout_ms);
   }
   async download(params) {
     const destination = path.resolve(params.path || "");
     if (!inside(path.join(this.kernel.profile, "downloads"), destination)) throw failure("invalid_download_path");
     if (!/^\d+$/.test(String(params.msg_id)) || !/^\d+$/.test(String(params.element_id)) || !/^u_[A-Za-z0-9_-]+$/.test(params.peer_uid)) throw failure("invalid_download_reference");
-    const pending = this.wait(this.downloads, String(params.msg_id) + ":" + String(params.element_id));
+    const pending = this.wait(this.downloads, String(params.msg_id) + ":" + String(params.element_id), params.timeout_ms);
     try {
       if (params.online === true) {
         await this.service.getRichMediaElement({ msgId: String(params.msg_id), chatType: 1,
@@ -158,11 +168,11 @@ class Transfers {
         const downloaded = await fsp.realpath(value?.filePath || "");
         if (!inside(this.kernel.profile, downloaded)) throw failure("download_path_mismatch");
         const downloadedStat = await fsp.stat(downloaded);
-        if (!downloadedStat.isFile() || downloadedStat.size > Math.min(Number(params.max_bytes) || 52428800, 209715200)) throw failure("download_size_not_allowed");
+        if (!downloadedStat.isFile()) throw failure("download_not_a_file");
         if (downloaded !== destination) await fsp.copyFile(downloaded, destination);
       } else if (path.resolve(value?.filePath || "") !== destination) throw failure("download_path_mismatch");
       const stat = await fsp.stat(destination);
-      if (!stat.isFile() || stat.size > Math.min(Number(params.max_bytes) || 52428800, 209715200)) throw failure("download_size_not_allowed");
+      if (!stat.isFile()) throw failure("download_not_a_file");
       const expected = Number(params.expected_bytes);
       if (Number.isSafeInteger(expected) && expected > 0 && stat.size !== expected) throw failure("download_incomplete");
       const digest = crypto.createHash("sha256");

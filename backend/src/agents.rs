@@ -57,7 +57,7 @@ impl Tier {
                 matches!(self, Self::Coordinator | Self::Responsibility)
             }
             "delegate_task" | "review_task" | "search_projects" | "long_term_memory"
-            | "schedule_followup" | "follow_up_chat" => self.supervises(),
+            | "schedule_followup" | "follow_up_chat" | "cli_progress" => self.supervises(),
             "spawn_agent" | "follow_up_task" | "wait_for_task" => {
                 self.supervises() || self == Self::Quick
             }

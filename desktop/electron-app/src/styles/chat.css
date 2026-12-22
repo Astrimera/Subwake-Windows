@@ -1110,16 +1110,17 @@
     box-shadow var(--dur-base) var(--ease-smooth);
 }
 
-.cy-msg-row.cy-msg-enter-send {
-  transform-origin: bottom right;
-  animation: cy-msg-send-in 340ms var(--ease-out-expo) both;
-  will-change: transform, opacity;
+.cy-msg-row.cy-msg-enter-send,
+.cy-msg-row.cy-msg-enter-receive {
+  animation: cy-msg-in 180ms var(--ease-out);
 }
 
-.cy-msg-row.cy-msg-enter-receive {
-  transform-origin: bottom left;
-  animation: cy-msg-receive-in 360ms var(--ease-out-expo) both;
-  will-change: transform, opacity;
+@media (prefers-reduced-motion: reduce) {
+  .cy-msg-row.cy-msg-enter-send,
+  .cy-msg-row.cy-msg-enter-receive {
+    animation: cy-receipt-in var(--dur-fast) ease;
+    animation-duration: var(--dur-fast) !important;
+  }
 }
 
 .cy-icon-pop {
@@ -4536,10 +4537,6 @@
   animation-play-state: var(--prism-flow-play, running);
 }
 
-.cy-composer-shell.is-sent-pulse {
-  animation: cy-composer-send-wave 460ms var(--ease-out-expo);
-}
-
 .cy-composer-shell.is-dragging,
 [data-theme="light"] .cy-composer-shell.is-dot.is-dragging,
 [data-theme="prism-light"] .cy-composer-shell.is-dot.is-dragging {
@@ -5454,22 +5451,11 @@
   box-shadow: 0 2px 10px -2px rgba(var(--accent-rgb), 0.45);
 }
 
-.cy-composer-send.is-ready:hover:not(:disabled) {
-  background: var(--accent-bubble-hover);
-  transform: translateY(-1px);
-  box-shadow: 0 4px 14px -2px rgba(var(--accent-rgb), 0.55);
-}
-
 [data-theme="light"] .cy-composer-send.is-ready {
   background: var(--bg-user-bubble);
   color: var(--fg-user-bubble);
   border: 1px solid var(--bg-user-bubble-border, transparent);
   box-shadow: 0 2px 10px -2px rgba(var(--accent-rgb), 0.42);
-}
-
-[data-theme="light"] .cy-composer-send.is-ready:hover:not(:disabled) {
-  background: var(--accent-bubble-hover);
-  box-shadow: 0 4px 14px -2px rgba(var(--accent-rgb), 0.52);
 }
 
 [data-theme="prism"] .cy-composer-send.is-ready,
@@ -5488,23 +5474,24 @@
     0 6px 18px -4px rgba(var(--accent-rgb), 0.48);
 }
 
-[data-theme="prism"] .cy-composer-send.is-ready:hover:not(:disabled),
-[data-theme="prism-light"] .cy-composer-send.is-ready:hover:not(:disabled) {
-  filter: brightness(1.08);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42),
-    0 8px 22px -4px rgba(139, 92, 246, 0.6);
+@media (hover: hover) and (pointer: fine) {
+  :root:not([data-theme^="prism"]) .cy-composer-send.is-ready:hover:not(:disabled) {
+    background: var(--accent-bubble-hover);
+    box-shadow: 0 4px 14px -2px rgba(var(--accent-rgb), 0.55);
+  }
+
+  [data-theme="prism"] .cy-composer-send.is-ready:hover:not(:disabled),
+  [data-theme="prism-light"] .cy-composer-send.is-ready:hover:not(:disabled) {
+    filter: brightness(1.08);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42),
+      0 8px 22px -4px rgba(139, 92, 246, 0.6);
+  }
 }
 
-.cy-composer-send.is-ready:active:not(:disabled) {
-  transform: scale(0.92);
-}
-
-.cy-composer-send.is-launching {
-  transform: scale(1.06);
-}
-
-.cy-composer-send.is-launching svg {
-  animation: cy-send-arrow-launch 420ms var(--ease-out-expo);
+@media (prefers-reduced-motion: no-preference) {
+  .cy-composer-send.is-ready:active:not(:disabled) {
+    transform: scale(0.96);
+  }
 }
 
 /* ==========================================================================
@@ -5788,13 +5775,8 @@
 }
 
 .cy-composer-shell.is-dot .cy-composer-banner,
-.cy-composer-shell.is-dot .cy-composer-banner-trigger,
-.cy-composer-shell.is-dot .cy-composer-steer-bar {
+.cy-composer-shell.is-dot .cy-composer-banner-trigger {
   border-radius: 25px 25px 0 0;
-}
-
-.cy-composer-shell.is-dot .cy-composer-banner + .cy-composer-steer-bar {
-  border-radius: 0;
 }
 
 .cy-composer-shell.is-dot .cy-composer-voice-bar {
@@ -6781,33 +6763,7 @@
   color: var(--fg-muted);
 }
 
-/* Codex Running Steer Bar & Interrupt Button */
-.cy-composer-steer-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 14px;
-  border-bottom: 1px solid var(--border-hairline);
-  background: linear-gradient(
-    90deg,
-    var(--tone-active-soft) 0%,
-    var(--bg-surface) 48%
-  );
-  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
-  font-size: 11.5px;
-  color: var(--fg-secondary);
-}
-
-.cy-composer-banner + .cy-composer-steer-bar {
-  border-radius: 0;
-}
-
-.cy-composer-steer-text {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
+/* Interrupt a running turn without changing the composer height. */
 .cy-composer-interrupt-btn {
   display: inline-flex;
   align-items: center;
@@ -7352,7 +7308,7 @@
 }
 
 .cy-msg-receipt-pill.is-entering {
-  animation: cy-receipt-in 240ms var(--ease-out-expo) both;
+  animation: cy-receipt-in var(--dur-fast) var(--ease-out);
 }
 
 .cy-msg-receipt-pill.is-pending {

@@ -1,7 +1,9 @@
 pub(crate) mod context;
 mod context_summary;
 pub(crate) mod dream;
+pub(crate) mod group;
 mod prompt_summary;
+mod project_goals;
 mod responsibilities;
 pub(crate) mod restart;
 mod summary;

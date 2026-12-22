@@ -208,7 +208,8 @@ impl QqBridge {
         let cfg = load_config(store).await?;
         let chat_bindings = list_chat_binding_views(store, None).await?;
         let bindable_chats = list_bindable_chats(store).await?;
-        let ready = (!cfg.allowed_users.is_empty() || chat_bindings.iter().any(|binding| !binding.archived))
+        let ready = (!cfg.allowed_users.is_empty() || chat_bindings.iter().any(|binding| !binding.archived)
+            || super::groups::has_active(store, &cfg.qq_account).await?)
             && !cfg.event_secret.is_empty();
         let incoming = recent_incoming(store, 20).await?;
         let outgoing = recent_outgoing(store, 20).await?;
@@ -517,7 +518,7 @@ impl QqBridge {
                 let mut cfg = load_config(&service.store).await?;
                 if !has_any_recipients(&service.store, &cfg).await? {
                     return Err(Fault::invalid(
-                        "启动前请至少配置一个总控白名单 QQ 号或项目经理 QQ 链接",
+                        "启动前请先配置至少一个 QQ 接收对象",
                     ));
                 }
                 if !cfg.enabled {
@@ -694,6 +695,7 @@ impl QqBridge {
     pub(crate) async fn run_loop(self, service: Arc<Service>) {
         tokio::join!(
             self.clone().run_bridge_loop(service.clone()),
+            super::groups::run(service.clone(), self.inner.client.clone()),
             run_inbox(service)
         );
     }
@@ -816,11 +818,15 @@ impl QqBridge {
         }
     }
 
+    pub(super) async fn listening(&self) -> bool {
+        self.inner.state.lock().await.running
+    }
+
     pub(crate) async fn start_listener(&self, service: Arc<Service>) -> Result<()> {
         let cfg = load_config(&service.store).await?;
         if !has_any_recipients(&service.store, &cfg).await? {
             return Err(Fault::invalid(
-                "启动前请至少配置一个总控白名单 QQ 号或项目经理 QQ 链接",
+                "启动前请先配置至少一个 QQ 接收对象",
             ));
         }
         if !self.inner.client.native.selected() && cfg.event_secret.trim().is_empty() {
@@ -1695,17 +1701,10 @@ impl QqBridge {
             allowed_send_roots_for_chat(store, &cfg, chat_id).await?
         };
         let spool_dir = Self::spool_dir(store);
-        let max_bytes = (cfg.max_attachment_mb.clamp(1, 200) as u64) * 1024 * 1024;
         let path_buf = PathBuf::from(raw_path.trim());
         let kind_owned = kind.to_owned();
         let spooled = tokio::task::spawn_blocking(move || {
-            freeze_outbound_file(
-                &path_buf,
-                &kind_owned,
-                &allowed_roots,
-                &spool_dir,
-                max_bytes,
-            )
+            freeze_outbound_file(&path_buf, &kind_owned, &allowed_roots, &spool_dir)
         })
         .await
         .map_err(Fault::internal)??;
@@ -2154,10 +2153,16 @@ impl QqBridge {
                 } else {
                     String::new()
                 };
-                format!(
-                    "【Subwake 审批请求】\n{}工具：{}\n详情：{}\n\n编号：{}\n回复「同意」或「/approve {}」批准；回复「拒绝」或「/deny {}」拒绝。",
-                    chat_line, tool, summary, short_id, short_id, short_id
-                )
+                if kind == "usage_pause" {
+                    format!(
+                        "【Subwake 用量保护】\n{chat_line}{summary}\n\n回复「/approve {short_id}」继续任务，回复「/deny {short_id}」停止任务。"
+                    )
+                } else {
+                    format!(
+                        "【Subwake 审批请求】\n{}工具：{}\n详情：{}\n\n编号：{}\n回复「同意」或「/approve {}」批准；回复「拒绝」或「/deny {}」拒绝。",
+                        chat_line, tool, summary, short_id, short_id, short_id
+                    )
+                }
             };
 
             enqueue_outgoing(
@@ -2456,7 +2461,9 @@ pub(super) async fn native_state_changed(service: &Arc<Service>, state: &Value, 
             return;
         }
         if let Some(uin) = state["uin"].as_str() {
-            if let Ok(cfg) = load_config(&service.store).await {
+            if let Ok(mut cfg) = load_config(&service.store).await {
+                // Group subscriptions are specific to the freshly signed-in bot.
+                cfg.qq_account = uin.to_owned();
                 let has_recipients = has_any_recipients(&service.store, &cfg)
                     .await
                     .unwrap_or(!cfg.allowed_users.is_empty());
@@ -2508,6 +2515,9 @@ pub(super) async fn ingest_onebot_event(
         .get("message_type")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if post_type == "message" && message_type == "group" {
+        return super::groups::ingest(&service.store, cfg, &event).await;
+    }
     if post_type != "message" || message_type != "private" {
         return Ok(());
     }
@@ -2661,7 +2671,6 @@ async fn process_incoming_message(
     let mut disk_only_paths: Vec<String> = Vec::new();
     let mut media_notes: Vec<String> = Vec::new();
 
-    let max_bytes = (cfg.max_attachment_mb.clamp(1, 200) as usize) * 1024 * 1024;
     let inbox_dir = QqBridge::inbox_dir(store, qq_user);
     let dedup_prefix = &digest(dedup_key.as_bytes())[..10];
 
@@ -2671,35 +2680,17 @@ async fn process_incoming_message(
         .take(cfg.max_attachments as usize)
         .enumerate()
     {
-        match fetch_incoming_media(store, &service.qq_bridge.inner.client, cfg, item, max_bytes)
-            .await
-        {
-            Ok((bytes, raw_name)) => {
-                let mut name = safe_filename(
-                    &raw_name,
-                    if item.kind == "image" {
-                        "qq_image.png"
-                    } else {
-                        "qq_file.bin"
-                    },
-                );
-                if item.kind == "image"
-                    && let Some(ext) = detect_image_ext(&bytes)
-                    && !name.to_ascii_lowercase().ends_with(&format!(".{ext}"))
-                {
-                    let stem = Path::new(&name)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("qq_image");
-                    name = format!("{stem}.{ext}");
-                }
-                let _ = std::fs::create_dir_all(&inbox_dir);
-                let disk_path = inbox_dir.join(format!("{dedup_prefix}_{idx}_{name}"));
-                let _ = std::fs::write(&disk_path, &bytes);
-
-                if attached_file_ids.len() < MAX_ATTACH_FILES_IN_RUN
-                    && attached_bytes + bytes.len() <= ATTACH_STORE_BUDGET
-                {
+        let inline_budget = if attached_file_ids.len() < MAX_ATTACH_FILES_IN_RUN {
+            ATTACH_STORE_BUDGET.saturating_sub(attached_bytes)
+        } else {
+            0
+        };
+        match receive_attachment(
+            store, &service.qq_bridge.inner.client, cfg, item,
+            &inbox_dir, &format!("{dedup_prefix}_{idx}"), inline_budget,
+        ).await {
+            Ok(InboxAttachment { name, disk_path, inline }) => {
+                if let Some(bytes) = inline {
                     match store
                         .store_file(target_chat_id, None, name.clone(), None, bytes)
                         .await
@@ -2943,13 +2934,72 @@ async fn try_handle_command_or_approval(
     .await
 }
 
+struct InboxAttachment {
+    name: String,
+    disk_path: PathBuf,
+    inline: Option<Vec<u8>>,
+}
+
+// Keep partial downloads private, and never advertise a path until the
+// entire file is on disk. Only the model-facing copy has a byte budget.
+async fn receive_attachment(
+    store: &Store,
+    client: &OneBotClient,
+    cfg: &QqBridgeConfig,
+    item: &super::media::IncomingSegmentMedia,
+    inbox: &Path,
+    prefix: &str,
+    inline_budget: usize,
+) -> Result<InboxAttachment> {
+    tokio::fs::create_dir_all(inbox).await.map_err(Fault::internal)?;
+    let staging = tempfile::NamedTempFile::new_in(inbox).map_err(Fault::internal)?;
+    let (handle, temporary) = staging.into_parts();
+    let mut destination = tokio::fs::File::from_std(handle);
+    let raw_name = fetch_incoming_media(store, client, cfg, item, &mut destination).await?;
+    let file = destination.into_std().await;
+    let is_image = item.kind == "image";
+    let prefix = prefix.to_owned();
+    tokio::task::spawn_blocking(move || {
+        finish_attachment(tempfile::NamedTempFile::from_parts(file, temporary),
+            &prefix, &raw_name, is_image, inline_budget)
+    }).await.map_err(Fault::internal)?
+}
+
+fn finish_attachment(
+    mut staging: tempfile::NamedTempFile,
+    prefix: &str,
+    raw_name: &str,
+    image: bool,
+    inline_budget: usize,
+) -> Result<InboxAttachment> {
+    use std::io::{Read, Seek};
+    let size = staging.as_file().metadata().map_err(Fault::internal)?.len();
+    let inline = size > 0 && size <= inline_budget as u64;
+    let read = if inline { size } else if image { size.min(16) } else { 0 };
+    let mut bytes = vec![0; read as usize];
+    if read > 0 {
+        staging.rewind().map_err(Fault::internal)?;
+        staging.read_exact(&mut bytes).map_err(Fault::internal)?;
+    }
+    let mut name = safe_filename(raw_name, if image { "qq_image.png" } else { "qq_file.bin" });
+    if image && let Some(ext) = detect_image_ext(&bytes)
+        && !name.to_ascii_lowercase().ends_with(&format!(".{ext}"))
+    {
+        let stem = Path::new(&name).file_stem().and_then(|s| s.to_str()).unwrap_or("qq_image");
+        name = format!("{stem}.{ext}");
+    }
+    let disk_path = staging.path().with_file_name(format!("{prefix}_{name}"));
+    staging.persist(&disk_path).map_err(|e| Fault::internal(e.error))?;
+    Ok(InboxAttachment { name, disk_path, inline: inline.then_some(bytes) })
+}
+
 async fn fetch_incoming_media(
     store: &Store,
     client: &OneBotClient,
     cfg: &QqBridgeConfig,
     item: &super::media::IncomingSegmentMedia,
-    max_bytes: usize,
-) -> Result<(Vec<u8>, String)> {
+    destination: &mut tokio::fs::File,
+) -> Result<String> {
     let mut local_path: Option<String> = None;
     let mut fallback_url: Option<String> = item.url.clone();
     let mut resolved_name = item
@@ -3000,27 +3050,36 @@ async fn fetch_incoming_media(
             }
         }
         for root in roots {
-            let Ok(bytes) = read_incoming_local_file(&root, path, max_bytes) else {
+            let Ok(source) = open_incoming_local_file(&root, path) else {
                 continue;
             };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+            let expected = source.metadata().map_err(Fault::internal)?.len();
+            let source = tokio::fs::File::from_std(source);
+            let mut reader = BufReader::with_capacity(256 * 1024, source.take(expected));
+            let copied = tokio::io::copy_buf(&mut reader, destination).await.map_err(Fault::internal)?;
+            destination.flush().await.map_err(Fault::internal)?;
+            if copied != expected {
+                return Err(Fault::upstream("QQ 本地附件复制不完整"));
+            }
             if resolved_name.is_empty()
                 && let Some(n) = path.file_name().and_then(|s| s.to_str())
             {
                 resolved_name = n.to_owned();
             }
-            return Ok((bytes, resolved_name));
+            return Ok(resolved_name);
         }
     }
 
     if let Some(url) = fallback_url {
-        let bytes = client.download_media_bounded(&url, max_bytes).await?;
-        return Ok((bytes, resolved_name));
+        client.download_media_to(&url, destination).await?;
+        return Ok(resolved_name);
     }
 
     Err(Fault::missing("OneBot 未返回可用本地路径或下载链接"))
 }
 
-fn read_incoming_local_file(root: &Path, path: &Path, limit: usize) -> Result<Vec<u8>> {
+fn open_incoming_local_file(root: &Path, path: &Path) -> Result<std::fs::File> {
     #[cfg(windows)]
     {
         use std::path::Component;
@@ -3059,11 +3118,11 @@ fn read_incoming_local_file(root: &Path, path: &Path, limit: usize) -> Result<Ve
             };
             selected.push(name);
         }
-        crate::files::workspace::read_scoped(&root, &selected, limit)
+        crate::files::workspace::open_scoped(&root, &selected)
     }
     #[cfg(not(windows))]
     {
-        crate::files::workspace::read_scoped(root, path, limit)
+        crate::files::workspace::open_scoped(root, path)
     }
 }
 
@@ -3106,17 +3165,15 @@ mod local_media_tests {
         std::fs::write(long.join("capture.png"), b"fixture")?;
         for registered in [&long, &short] {
             for returned in [&long, &short, &downloads] {
-                assert_eq!(
-                    read_incoming_local_file(registered, &returned.join("capture.png"), 64)?,
-                    b"fixture",
-                );
+                let file = open_incoming_local_file(registered, &returned.join("capture.png"))?;
+                assert_eq!(std::io::read_to_string(file)?, "fixture");
             }
         }
         Ok(())
     }
 
     #[test]
-    fn local_media_rejects_outside_paths_directories_traversal_and_oversized_files()
+    fn local_media_rejects_outside_paths_directories_and_traversal()
     -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
         let base = dunce::canonicalize(temp.path())?;
@@ -3126,18 +3183,16 @@ mod local_media_tests {
         std::fs::create_dir(&neighbor)?;
         std::fs::write(root.join("capture.png"), b"fixture")?;
         std::fs::write(neighbor.join("capture.png"), b"outside")?;
-        assert!(read_incoming_local_file(&root, &neighbor.join("capture.png"), 64).is_err());
+        assert!(open_incoming_local_file(&root, &neighbor.join("capture.png")).is_err());
         assert!(
-            read_incoming_local_file(&root, &root.join("../downloads-neighbor/capture.png"), 64)
+            open_incoming_local_file(&root, &root.join("../downloads-neighbor/capture.png"))
                 .is_err()
         );
-        assert!(read_incoming_local_file(&root, &root.join("capture.png"), 3).is_err());
-        assert!(read_incoming_local_file(&root, &root, 64).is_err());
+        assert!(open_incoming_local_file(&root, &root).is_err());
         assert!(
-            read_incoming_local_file(
+            open_incoming_local_file(
                 &root,
                 Path::new(r"\\unapproved.invalid\share\capture.png"),
-                64
             )
             .is_err()
         );
@@ -3162,19 +3217,19 @@ mod local_media_tests {
             return Ok(());
         }
         assert!(
-            read_incoming_local_file(&linked_root, &linked_root.join("capture.png"), 64).is_err()
+            open_incoming_local_file(&linked_root, &linked_root.join("capture.png")).is_err()
         );
         symlink_dir(&outside, root.join("linked-child"))?;
         assert!(
-            read_incoming_local_file(&root, &root.join("linked-child/capture.png"), 64).is_err()
+            open_incoming_local_file(&root, &root.join("linked-child/capture.png")).is_err()
         );
         symlink_file(outside.join("capture.png"), root.join("linked.png"))?;
-        assert!(read_incoming_local_file(&root, &root.join("linked.png"), 64).is_err());
+        assert!(open_incoming_local_file(&root, &root.join("linked.png")).is_err());
         Ok(())
     }
 }
 
-fn json_id(val: Option<&Value>) -> Option<String> {
+pub(super) fn json_id(val: Option<&Value>) -> Option<String> {
     match val? {
         Value::String(s) => Some(s.trim().to_owned()).filter(|s| !s.is_empty()),
         Value::Number(n) => Some(n.to_string()),

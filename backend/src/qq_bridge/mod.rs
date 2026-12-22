@@ -1,6 +1,7 @@
 mod approval_cards;
 pub(crate) mod config;
 pub(crate) mod crypto;
+pub(crate) mod groups;
 mod inbox;
 pub(crate) mod media;
 mod native;

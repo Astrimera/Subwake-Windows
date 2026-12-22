@@ -1859,6 +1859,9 @@ export interface V1TaskDetail {
 }
 
 export interface V1ApprovalDetail {
+  usage?: { steps: number; input: number; cached: number; output: number; missing: number };
+  trigger?: "missing" | "fresh" | "total";
+  limit?: number;
   shell_argument?: "cmd" | "command";
   remember_prefix?: string[];
   supervision?: CommandReview;
@@ -1974,7 +1977,15 @@ export interface V1AcpWorker {
 }
 
 /** A user-visible thread from a specific desktop engine. */
+export interface DesktopHarnessProject {
+  id: string;
+  name?: string | null;
+  roots: string[];
+}
+
 export interface DesktopHarnessSession {
+  cwd?: string | null;
+  project_id?: string | null;
   command: string;
   title: string;
   updated?: string | number | null;

@@ -5,7 +5,7 @@ import type {
   V1OrchestrationRole,
   V1OrchestrationSettings,
 } from "../../types/protocol";
-import { isSettingsConflict, ruleBytes, ruleLimit, useSectionDraft, type DraftListener } from "./settingsDraft";
+import { isSettingsConflict, ruleBytes, useSectionDraft, type DraftListener } from "./settingsDraft";
 import { useI18n } from "../../i18n";
 import { modelLabel } from "../../lib/modelSelection";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
@@ -181,10 +181,6 @@ export function OrchestrationSettingsSection({
   const invalidPatterns = invalidList(effectiveDraft.review_gate.high_risk_patterns);
   const invalidBlocking = invalidList(effectiveDraft.review_gate.blocking_categories);
   const invalidAsk = invalidList(effectiveDraft.ask_first_checklist);
-  const globalBytes = ruleBytes(draft.global_rules || "");
-  const invalidRoles = ORCHESTRATION_ROLES.filter((role) =>
-    ruleBytes(draft.role_rules?.[role.id] || "") > ruleLimit
-  );
   const invalidEfforts = ORCHESTRATION_ROLES.filter(({ id }) => {
     const binding = draft.roles[id];
     return binding?.model_id && binding.effort && !modelsById.get(binding.model_id)?.spec.efforts.includes(binding.effort);
@@ -196,12 +192,6 @@ export function OrchestrationSettingsSection({
     invalidPatterns && t("settings.invalidRuleList", { label: t("orchestration.reviewHighRiskPatternsLabel") }),
     invalidBlocking && t("settings.invalidRuleList", { label: t("orchestration.reviewBlockingLabel") }),
     invalidAsk && t("settings.invalidRuleList", { label: t("orchestration.askFirstLabel") }),
-    globalBytes > ruleLimit && t("settings.invalidRule", {
-      label: t("orchestration.globalRulesLabel"), count: globalBytes, limit: ruleLimit,
-    }),
-    ...invalidRoles.map((role) => t("settings.invalidRule", {
-      label: t(role.labelKey), count: ruleBytes(draft.role_rules?.[role.id] || ""), limit: ruleLimit,
-    })),
   ].filter(Boolean);
 
   const previewText = useMemo(
@@ -583,7 +573,6 @@ export function OrchestrationSettingsSection({
             disabled={!supported || busy || !draft.enabled}
             placeholder={t("orchestration.globalRulesPlaceholder")}
             aria-label={t("orchestration.globalRulesLabel")}
-            aria-invalid={globalBytes > ruleLimit}
             value={draft.global_rules || ""}
             onChange={(e) => {
               setDraft((prev) => ({ ...prev, global_rules: e.target.value }));
@@ -604,7 +593,6 @@ export function OrchestrationSettingsSection({
                   type="button"
                   className={cn("cy-intensity-tier-chip", selected && "is-selected")}
                   aria-pressed={selected}
-                  aria-invalid={invalidRoles.includes(role)}
                   onClick={() => setActiveRuleRole(role.id)}
                 >
                   <span>{t(role.labelKey)}</span>
@@ -619,7 +607,6 @@ export function OrchestrationSettingsSection({
             disabled={!supported || busy || !draft.enabled}
             placeholder={t("orchestration.roleRulesPlaceholder")}
             aria-label={t("orchestration.roleRulesLabel")}
-            aria-invalid={invalidRoles.some((role) => role.id === activeRuleRole)}
             value={activeRoleRuleValue}
             onChange={(e) => handleRoleRuleChange(activeRuleRole, e.target.value)}
           />

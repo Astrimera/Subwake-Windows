@@ -9,10 +9,37 @@ param(
     [string]$FrontendDist,
     [string]$RipgrepArchive,
     [string]$QqNodeRoot,
-    [string]$QqSdkRoot
+    [string]$QqSdkRoot,
+    [string]$CompanyName = 'Subwake',
+    [string]$SigningThumbprint,
+    [string]$SignToolPath,
+    [string]$TimestampUrl = 'http://timestamp.digicert.com',
+    [switch]$MachineCertificate,
+    [switch]$RequireSigning
 )
 
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'assembly-info.ps1')
+. (Join-Path $PSScriptRoot 'authenticode.ps1')
+$signing = $null
+if ($SigningThumbprint) {
+    $SigningThumbprint = $SigningThumbprint -replace '\s', ''
+    if ($SigningThumbprint -notmatch '\A[0-9a-f]{40}\z' -or
+        $TimestampUrl -notmatch '^https?://' -or ![Uri]::IsWellFormedUriString($TimestampUrl, [UriKind]::Absolute)) {
+        throw 'Supply a certificate thumbprint and an HTTP(S) RFC 3161 timestamp URL.'
+    }
+    $store = if ($MachineCertificate) { 'LocalMachine' } else { 'CurrentUser' }
+    $cert = Get-Item -LiteralPath "Cert:\$store\My\$SigningThumbprint" -ErrorAction Stop
+    if (!$cert.HasPrivateKey -or $cert.NotBefore -gt (Get-Date) -or $cert.NotAfter -le (Get-Date)) {
+        throw 'The signing certificate must be current and have a private key.'
+    }
+    $signing = @{ Tool = Get-SubwakeSignTool $SignToolPath; Thumbprint = $SigningThumbprint
+                  Timestamp = $TimestampUrl; Machine = $MachineCertificate }
+} elseif ($RequireSigning -or $MachineCertificate -or $SignToolPath -or $PSBoundParameters.ContainsKey('TimestampUrl')) {
+    throw 'Authenticode signing requires -SigningThumbprint.'
+} else {
+    Write-Warning 'Unsigned Windows build. For public releases use -RequireSigning and -SigningThumbprint.'
+}
 if ($QqSdkRoot -and -not $QqNodeRoot) {
     throw 'Pass -QqNodeRoot with -QqSdkRoot to build an installer with the native QQ runtime.'
 }
@@ -119,7 +146,7 @@ $buildWork = Join-Path $OutputDir ('_subwake-build-' + [Guid]::NewGuid().ToStrin
 [void](New-Item -ItemType Directory -Path $buildWork)
 $stagingRoot = Join-Path $buildWork 'payload'
 [void](New-Item -ItemType Directory -Path $stagingRoot)
-& (Join-Path $repoRoot 'desktop\build-launcher.ps1') -OutputRoot $buildWork
+& (Join-Path $repoRoot 'desktop\build-launcher.ps1') -OutputRoot $buildWork -Version $Version -CompanyName $CompanyName
 if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed.' }
 
 $launcherExe = Join-Path $buildWork 'Subwake.exe'
@@ -139,12 +166,20 @@ Copy-Item -Path $electronDist -Destination $stagedAppDir -Recurse -Force
 
 # Rename electron.exe -> SubwakeApp.exe and remove stock default_app.asar
 Rename-Item -Path (Join-Path $stagedAppDir 'electron.exe') -NewName 'SubwakeApp.exe'
-$iconEditor = Join-Path $buildWork 'ExecutableIcon.exe'
+$iconEditor = Join-Path $buildWork 'SubwakeApp.exe'
+$info = Join-Path $buildWork 'AssemblyInfo.cs'
+Write-SubwakeAssemblyInfo $info $Version $CompanyName 'Subwake'
 $iconEditorSource = Join-Path $PSScriptRoot 'ExecutableIcon.cs'
-& $csc /nologo /target:exe /optimize+ "/out:$iconEditor" $iconEditorSource
+& $csc /nologo /target:exe /optimize+ "/out:$iconEditor" $iconEditorSource $info
 if ($LASTEXITCODE -ne 0) { throw 'Application icon editor compilation failed.' }
 & $iconEditor (Join-Path $stagedAppDir 'SubwakeApp.exe') $iconPath
-if ($LASTEXITCODE -ne 0) { throw 'Failed to embed the Subwake icon in the Electron executable.' }
+if ($LASTEXITCODE -ne 0) { throw 'Failed to embed the Subwake icon and version in the Electron executable.' }
+$appInfo = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $stagedAppDir 'SubwakeApp.exe'))
+if ($appInfo.ProductName -cne 'Subwake' -or $appInfo.FileDescription -cne 'Subwake' -or
+    $appInfo.CompanyName -cne $CompanyName -or $appInfo.OriginalFilename -cne 'SubwakeApp.exe' -or
+    $appInfo.FileVersion -cne $Version -or $appInfo.ProductVersion -cne $Version) {
+    throw 'The packaged Electron executable does not have the requested Windows identity.'
+}
 $defaultAsar = Join-Path $stagedAppDir 'resources\default_app.asar'
 if (Test-Path $defaultAsar) {
     Remove-Item -Path $defaultAsar -Force
@@ -153,7 +188,10 @@ if (Test-Path $defaultAsar) {
 # Populate app/resources/app with package.json, electron/*.cjs, dist/*, and assets/*
 $resourcesAppDir = Join-Path $stagedAppDir 'resources\app'
 [void](New-Item -ItemType Directory -Path $resourcesAppDir -Force)
-Copy-Item -Path (Join-Path $electronAppDir 'package.json') -Destination $resourcesAppDir -Force
+$package = Get-Content -LiteralPath (Join-Path $electronAppDir 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$package.version = $Version
+$package | Add-Member -NotePropertyName productName -NotePropertyValue 'Subwake' -Force
+[IO.File]::WriteAllText((Join-Path $resourcesAppDir 'package.json'), ($package | ConvertTo-Json -Depth 20))
 Copy-Item -Path (Join-Path $electronAppDir 'electron') -Destination (Join-Path $resourcesAppDir 'electron') -Recurse -Force
 Copy-Item -LiteralPath $distDir -Destination (Join-Path $resourcesAppDir 'dist') -Recurse -Force
 $feedConfig = @{ repository = $UpdateRepository; publicKeyPem = $updatePublicKeyPem } | ConvertTo-Json -Compress
@@ -191,6 +229,8 @@ $ownedPaths = @(Get-ChildItem -LiteralPath $stagingRoot -Recurse -Force -File | 
 $uninstallFilesSrc = Join-Path $PSScriptRoot 'SubwakeUninstallFiles.cs'
 $uninstallerSrc = Join-Path $PSScriptRoot 'SubwakeUninstaller.cs'
 $uninstallerExe = Join-Path $stagingRoot 'Uninstall-Subwake.exe'
+$shortcutSrc = Join-Path $PSScriptRoot 'SubwakeShortcut.cs'
+Write-SubwakeAssemblyInfo $info $Version $CompanyName 'Uninstall Subwake'
 & $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ `
     "/reference:$refPresFramework" `
     "/reference:$refPresCore" `
@@ -200,8 +240,12 @@ $uninstallerExe = Join-Path $stagingRoot 'Uninstall-Subwake.exe'
     "/win32icon:$iconPath" `
     "/resource:$ownedFiles,Subwake.InstalledFiles" `
     "/out:$uninstallerExe" `
-    $uninstallerSrc $uninstallFilesSrc $i18nSrc
+    $uninstallerSrc $uninstallFilesSrc $i18nSrc $info $shortcutSrc
 if ($LASTEXITCODE -ne 0) { throw 'Uninstaller compilation failed.' }
+
+foreach ($file in 'Subwake.exe', 'app\SubwakeApp.exe', 'backend\subwake-backend.exe', 'Uninstall-Subwake.exe') {
+    Invoke-SubwakeSign (Join-Path $stagingRoot $file) $signing
+}
 
 Write-Host '[5/6] Compressing installer payload...' -ForegroundColor Cyan
 $payloadZip = Join-Path $buildWork 'payload.zip'
@@ -217,9 +261,7 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 Write-Host '[6/6] Compiling Subwake-Setup.exe and embedding payload...' -ForegroundColor Cyan
 $setupSrc = Join-Path $PSScriptRoot 'SubwakeSetup.cs'
 $updateSrc = Join-Path $PSScriptRoot 'SubwakeUpdate.cs'
-$setupStub = Join-Path $buildWork 'Subwake-Setup-stub.exe'
-$versionFile = Join-Path $buildWork 'release-version.txt'
-[IO.File]::WriteAllText($versionFile, $Version)
+Write-SubwakeAssemblyInfo $info $Version $CompanyName 'Subwake Setup'
 $stagedSetup = Join-Path $buildWork 'Subwake-Setup.exe'
 $finalSetup = Join-Path $OutputDir 'Subwake-Setup.exe'
 
@@ -234,39 +276,33 @@ $finalSetup = Join-Path $OutputDir 'Subwake-Setup.exe'
     /reference:System.IO.Compression.dll `
     /reference:System.IO.Compression.FileSystem.dll `
     "/win32icon:$iconPath" `
-    "/resource:$versionFile,Subwake.ReleaseVersion" `
-    "/out:$setupStub" `
-    $setupSrc $updateSrc $uninstallFilesSrc $i18nSrc (Join-Path $PSScriptRoot 'SubwakeStorage.cs') (Join-Path $PSScriptRoot 'SubwakePinnedPath.cs')
+    "/resource:$payloadZip,Subwake.Payload.zip" `
+    "/out:$stagedSetup" `
+    $setupSrc $updateSrc $uninstallFilesSrc $i18nSrc $info $shortcutSrc (Join-Path $PSScriptRoot 'SubwakeStorage.cs') (Join-Path $PSScriptRoot 'SubwakePinnedPath.cs')
 if ($LASTEXITCODE -ne 0) { throw 'SubwakeSetup.cs compilation failed.' }
 
-$outStream = [System.IO.File]::Open($stagedSetup, [IO.FileMode]::CreateNew)
-try {
-    $stubStream = [System.IO.File]::OpenRead($setupStub)
-    try { $stubStream.CopyTo($outStream) } finally { $stubStream.Dispose() }
-
-    $payloadInfo = Get-Item $payloadZip
-    [int64]$payloadLen = $payloadInfo.Length
-    $zipStream = [System.IO.File]::OpenRead($payloadZip)
-    try { $zipStream.CopyTo($outStream) } finally { $zipStream.Dispose() }
-
-    $lenBytes = [System.BitConverter]::GetBytes($payloadLen)
-    $magicBytes = [System.Text.Encoding]::ASCII.GetBytes('SUBWAKEP')
-    $outStream.Write($lenBytes, 0, $lenBytes.Length)
-    $outStream.Write($magicBytes, 0, $magicBytes.Length)
-} finally {
-    $outStream.Dispose()
-}
+Invoke-SubwakeSign $stagedSetup $signing
 
 if (Test-Path -LiteralPath $finalSetup) {
     [IO.File]::Replace($stagedSetup, $finalSetup, (Join-Path $buildWork 'previous-setup.exe'))
 } else {
     [IO.File]::Move($stagedSetup, $finalSetup)
 }
-$resolvedWork = Get-Item -LiteralPath $buildWork
-if ($resolvedWork.Parent.FullName -ne $OutputDir -or ($resolvedWork.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    throw 'Unexpected installer build directory.'
+# A scanner or Explorer can hold a staged executable briefly after the build.
+for ($attempt = 0; $attempt -lt 6; $attempt++) {
+    if (!(Test-Path -LiteralPath $buildWork)) { break }
+    $resolvedWork = Get-Item -LiteralPath $buildWork
+    if ($resolvedWork.Parent.FullName -ne $OutputDir -or ($resolvedWork.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Unexpected installer build directory.'
+    }
+    try {
+        Remove-Item -LiteralPath $resolvedWork.FullName -Recurse -Force -ErrorAction Stop
+        break
+    } catch {
+        if ($attempt -eq 5) { throw }
+        Start-Sleep -Milliseconds 500
+    }
 }
-Remove-Item -LiteralPath $resolvedWork.FullName -Recurse -Force
 
 $finalInfo = Get-Item $finalSetup
 $sizeMb = [Math]::Round($finalInfo.Length / 1MB, 2)

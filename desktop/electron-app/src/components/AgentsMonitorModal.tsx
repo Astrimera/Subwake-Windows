@@ -1,3 +1,4 @@
+import { useSmoothPresence } from "../lib/useRoomDisclosure";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentTask,
@@ -575,7 +576,8 @@ export function AgentsMonitorModal({
     }
   };
 
-  if (!open) return null;
+  const { shown, closingProps } = useSmoothPresence(open || null);
+  if (!shown) return null;
 
   const healthTone: StatusTone = pollError
     ? "error"
@@ -878,6 +880,7 @@ export function AgentsMonitorModal({
   return (
     <div
       className="cy-modal-backdrop"
+      {...closingProps}
       role="presentation"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {

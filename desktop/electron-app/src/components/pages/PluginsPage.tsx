@@ -36,6 +36,7 @@ import {
 import "../../styles/ecosystem.css";
 
 export interface PluginsPageProps {
+  developerMode?: boolean;
   active?: boolean;
   projects: LocalProject[];
   activeWorkspace: string;
@@ -203,6 +204,7 @@ function renderMcpTransportDetails(
 }
 
 export function PluginsPage({
+  developerMode = false,
   active = true,
   onShowReferences,
   onNotify,
@@ -934,7 +936,7 @@ export function PluginsPage({
               {selectedPlugin.id === "computer-use-ultra" ? (
                 <ComputerUseSession active={active} />
               ) : selectedPlugin.id === "qq-bridge" ? (
-                <QqBridgePanel active={active} onNotify={onNotify} />
+                <QqBridgePanel active={active} developerMode={developerMode} onNotify={onNotify} />
               ) : <>
               {selectedPlugin.description ? (
                 <p className="cy-plugin-detail-desc">{selectedPlugin.description}</p>

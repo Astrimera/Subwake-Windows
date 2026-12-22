@@ -278,6 +278,12 @@ pub struct Run {
 }
 
 impl Run {
+    pub(crate) fn project_goal_decision(&self) -> bool {
+        self.wakeup_cause.as_deref()
+            .and_then(|v| serde_json::from_str::<serde_json::Value>(v).ok())
+            .is_some_and(|v| v["trigger_rule"] == "project_goal")
+    }
+
     pub fn terminal(&self) -> bool {
         matches!(self.state.as_str(), "succeeded" | "failed" | "cancelled")
     }

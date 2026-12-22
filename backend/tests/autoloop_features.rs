@@ -1129,6 +1129,37 @@ if (prompt.includes("STREAM_ACTIVE")) {
     console.log(JSON.stringify({ event: "result", result: { conversation_id: "real-conv-1", status: "SUCCESS", response: "STREAM_OK" } }));
     process.exit(0);
   }, 6200);
+} else if (prompt.startsWith("BACKGROUND_")) {
+  const notice = "root agent idle; waiting for 1 background task(s) to finish";
+  console.log(JSON.stringify({ event: "init", conversation_id: "background-conv" }));
+  if (prompt === "BACKGROUND_QUERY") {
+    console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "thinking", delta: "private-fragment" } }));
+    console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "public-fragment" } }));
+    awaitBackgroundQuery();
+    return;
+  }
+  console.error(notice);
+  function awaitBackgroundQuery() {
+    // Let the parent consume stdout before announcing the wait on stderr.
+    setTimeout(() => console.error(notice), 350);
+    const timer = setInterval(() => {
+      if (!require("fs").existsSync("progress-observed")) return;
+      clearInterval(timer);
+      console.log(JSON.stringify({ event:"result",result:{status:"SUCCESS",response:"AFTER_QUERY"} }));
+    }, 100);
+  }
+  if (prompt === "BACKGROUND_DONE") {
+    setTimeout(() => {
+      console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "BACKGROUND_OK" } }));
+    }, 6400);
+  } else if (prompt === "BACKGROUND_RESUMED") {
+    setTimeout(() => {
+      console.log(JSON.stringify({ event: "step_update", step_update: { step_type: "thinking" } }));
+    }, 250);
+    setTimeout(() => process.exit(1), 30000);
+  } else if (prompt === "BACKGROUND_STUCK") {
+    setTimeout(() => process.exit(1), 30000);
+  }
 } else if (prompt.includes("HANG_SILENT")) {
   console.log(JSON.stringify({ event: "init", conversation_id: "real-conv-1" }));
   // Stay silent beyond idle timeout
@@ -1235,6 +1266,78 @@ if (prompt.includes("STREAM_ACTIVE")) {
     assert_eq!(healed["outcome"]["external_session_id"], "fresh-conv-2");
     assert_eq!(healed["outcome"]["resumed_existing_session"], false);
     assert_eq!(healed["outcome"]["output_text"], "RECOVERED(fresh-conv-2): TRIGGER_STALE");
+
+    // agy may emit nothing between its background notice and the final reply.
+    // The total deadline and ordinary silent-hang protection must still work.
+    let background = |prompt: &str, max_seconds: u64| {
+        long_http
+            .post(format!("{}/acp-workers/{worker_id}/run", backend.url))
+            .bearer_auth(&backend.token)
+            .json(&json!({
+                "project_id": id(&project), "task_id": prompt, "prompt": prompt,
+                "idle_timeout_seconds": 5, "timeout_seconds": max_seconds
+            }))
+            .send()
+    };
+    let (done, stuck, resumed, missing) = tokio::try_join!(
+        background("BACKGROUND_DONE", 20),
+        background("BACKGROUND_STUCK", 9),
+        background("BACKGROUND_RESUMED", 20),
+        background("BACKGROUND_EMPTY", 20),
+    )?;
+    let done: Value = done.error_for_status()?.json().await?;
+    assert_eq!(done["outcome"]["output_text"], "BACKGROUND_OK");
+    assert_eq!(done["outcome"]["external_session_id"], "background-conv");
+    assert!(!stuck.status().is_success());
+    assert!(stuck.text().await?.contains("等待后台任务时达到总时限"));
+    assert!(!resumed.status().is_success());
+    assert!(resumed.text().await?.contains("无任何输出已超时"));
+    assert!(!missing.status().is_success());
+    assert!(missing.text().await?.contains("后台任务尚未回传结果"));
+
+    // A real coordinator roundtrip must see live progress without sending
+    // another turn to the worker or extending the worker's time limits.
+    let captured = Arc::new(Mutex::new(Value::Null));
+    let observed = captured.clone();
+    let provider = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let observed = observed.clone();
+            async move {
+                if let Some((_, output)) = last_chat_tool(&body) {
+                    *observed.lock().unwrap() = output;
+                    return chat_sse(Answer::Text("Progress observed"));
+                }
+                assert!(array(&body["tools"]).iter().any(|t| t["function"]["name"] == "cli_progress"));
+                chat_sse(call("progress", "cli_progress", json!({"task_id":"BACKGROUND_QUERY"})))
+            }
+        }),
+    )).await?;
+    let model = backend.add_model(&provider.url, "supervisor", "chat_completions").await?;
+    backend.patch("/chats/top", json!({"settings":{"model_id":model}})).await?;
+    let inspect = async {
+        backend.poll("/acp-workers", |snapshot| {
+            array(&snapshot["active_turns"]).iter().any(|t| {
+                t["task_id"] == "BACKGROUND_QUERY" && t["background_tasks"] == 1
+            })
+        }).await?;
+        let run = backend.post("/chats/top/runs", json!({
+            "request_id":"progress-test","input":{"text":"Check the external CLI task"}
+        })).await?;
+        backend.poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "succeeded").await?;
+        std::fs::write(project_dir.join("progress-observed"), "")?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (answer, checked) = tokio::join!(background("BACKGROUND_QUERY", 24), inspect);
+    checked?;
+    let outcome: Value = answer?.error_for_status()?.json().await?;
+    assert_eq!(outcome["outcome"]["output_text"], "AFTER_QUERY");
+    let observation = captured.lock().unwrap().clone();
+    let row = &observation["turns"][0];
+    assert_eq!(row["state"], "waiting_background");
+    assert_eq!(row["background_tasks"], 1);
+    assert_eq!(row["partial_reply_tail"], "public-fragment");
+    assert!(!observation.to_string().contains("private-fragment"));
 
     backend.stop().await
 }

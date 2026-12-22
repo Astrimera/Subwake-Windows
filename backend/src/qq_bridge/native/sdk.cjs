@@ -162,6 +162,15 @@ class Kernel {
       return { code: String(result?.result), accepted: String(result?.result) === "0" };
     }
     if (this.phase !== "logged_in") fail("account_not_online");
+    if (method === "set_groups") {
+      if (params.account !== this.self.uin || !Array.isArray(params.groups)) fail("group_account_mismatch");
+      this.groups = new Set(params.groups);
+      return { count: this.groups.size };
+    }
+    if (method === "send_group_text") {
+      if (params.account !== this.self.uin || !this.groups?.has(params.group_id)) fail("group_disabled");
+      return this.transfers.sendText(params, true);
+    }
     if (method === "send_text") return this.transfers.sendText(params);
     if (method === "send_file") return this.transfers.sendFile(params);
     if (method === "send_image") return this.transfers.sendImage(params);

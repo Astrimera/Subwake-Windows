@@ -34,6 +34,9 @@ impl Service {
     async fn poll_responsibilities(&self) -> Result<()> {
         let ts = now();
 
+        if let Err(err) = self.store.poll_project_goals(ts).await {
+            tracing::warn!(%err, "could not process project goals");
+        }
         // Expiry is independent of model availability. A missed read never
         // authorizes an operation beyond its deadline.
         if let Err(err) = self.store.expire_work(ts).await {

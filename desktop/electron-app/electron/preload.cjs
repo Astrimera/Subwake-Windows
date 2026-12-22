@@ -151,6 +151,7 @@ const subwakeBridge = Object.freeze({
       }
     };
     ipcRenderer.on("subwake:menu-command", handler);
+    ipcRenderer.send("subwake:menu-ready");
     return () => {
       ipcRenderer.removeListener("subwake:menu-command", handler);
     };

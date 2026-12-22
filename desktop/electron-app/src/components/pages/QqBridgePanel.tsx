@@ -3,6 +3,7 @@ import { useI18n } from "../../i18n";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Call } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
+import { QqGroupAgents } from "./QqGroupAgents";
 import { WorkActionDialog, type WorkDecision } from "./WorkActionDialog";
 import {
   deleteQqChatBinding,
@@ -199,15 +200,20 @@ function formatMb(bytes: number): string {
 }
 
 export interface QqBridgePanelProps {
+  developerMode?: boolean;
   active?: boolean;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
 }
 
-export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
+export function QqBridgePanel({ active = true, developerMode = false, onNotify }: QqBridgePanelProps) {
   const { locale } = useI18n();
   const zh = locale === "zh-CN";
 
-  const [tab, setTab] = useState<"general" | "advanced">("general");
+  const [tab, setTab] = useState<"general" | "groups" | "advanced">("general");
+  const [groupsVersion, setGroupsVersion] = useState(0);
+  useEffect(() => {
+    if (!developerMode && tab === "groups") setTab("general");
+  }, [developerMode, tab]);
   const [status, setStatus] = useState<QqBridgeStatus | null>(null);
   const [edits, setEdits] = useState<Partial<DraftForm>>({});
   const [decision, setDecision] = useState<WorkDecision | null>(null);
@@ -279,7 +285,7 @@ export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
       controller.abort();
       clearTimeout(timer);
     };
-  }, [active, busyAction, applyStatus]);
+  }, [active, busyAction, applyStatus, groupsVersion]);
 
   function updateField<K extends keyof DraftForm>(key: K, value: DraftForm[K]) {
     setOverwriteTarget("");
@@ -659,7 +665,7 @@ export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
     setNotice("");
     try {
       if ((action === "start" || action === "send_test") && (generalDirty || (tab === "advanced" && advancedDirty))) {
-        await saveDraft({ scope: tab === "general" ? "general" : "all", silentToast: true });
+        await saveDraft({ scope: tab === "advanced" ? "all" : "general", silentToast: true });
       }
       const next = await v1Call<QqBridgeStatus>(
         "POST",
@@ -675,9 +681,9 @@ export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
       setOverwriteTarget("");
 
       if (action === "start") {
-        showToast(zh ? "QQ 总控连接已开启" : "QQ bridge started", "success");
+        showToast(zh ? "QQ 桥接已开启" : "QQ bridge started", "success");
       } else if (action === "stop") {
-        showToast(zh ? "QQ 总控连接已暂停" : "QQ bridge paused", "info");
+        showToast(zh ? "QQ 桥接已暂停" : "QQ bridge paused", "info");
       } else if (action === "check") {
         if (next.probe?.reachable && next.probe?.online) {
           const who = next.probe.login_nickname
@@ -831,12 +837,12 @@ export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
       chatTitleById.set(c.chat_id, formatBindableChatOption(c, zh));
     }
   }
-  const canStart = Boolean(
-    status?.ready ||
-      chatBindings.some((binding) => !binding.archived) ||
-      (form && form.allowed_users.length > 0) ||
-      whitelistInput.trim().length >= 5
+  const canTestPrivate = Boolean(
+    chatBindings.some((binding) => !binding.archived) ||
+    (form && form.allowed_users.length > 0) ||
+    whitelistInput.trim().length >= 5
   );
+  const canStart = status?.ready || canTestPrivate;
 
   return (
     <div className="cy-cu-console">
@@ -857,9 +863,10 @@ export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
                 {zh ? "QQ 桥接" : "QQ Bridge"}
               </h3>
               <span className="cy-cu-session-sub">
-                {zh
-                  ? "通过 QQ 私聊连接总控，或将联系人链接到指定对话"
-                  : "Connect QQ private chats to the Coordinator or link contacts to individual chats"}
+                {developerMode
+                  ? (zh ? "私聊连接总控，群聊使用独立分身" : "Private chats and independent group agents")
+                  : (zh ? "通过 QQ 私聊连接总控，或将联系人链接到指定对话"
+                    : "Connect QQ private chats to the Coordinator or link contacts to individual chats")}
               </span>
             </div>
           </div>
@@ -892,15 +899,17 @@ export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
             </button>
           )}
 
-          <button
-            type="button"
-            className="cy-btn cy-btn-sm"
-            disabled={busy || !canStart}
-            onClick={() => void runControl("send_test")}
-          >
-            <IconSend size={12} />
-            <span>{zh ? "发测试消息" : "Send Test"}</span>
-          </button>
+          {tab !== "groups" && (
+            <button
+              type="button"
+              className="cy-btn cy-btn-sm"
+              disabled={busy || !canTestPrivate}
+              onClick={() => void runControl("send_test")}
+            >
+              <IconSend size={12} />
+              <span>{zh ? "发测试消息" : "Send Test"}</span>
+            </button>
+          )}
         </div>
 
         {uncertainItems.length > 0 && tab === "general" ? (
@@ -940,8 +949,7 @@ export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
         ) : null}
       </section>
 
-      {/* General / Advanced Segmented Tabs */}
-      <div className="cy-qq-tabs" role="tablist" aria-label={zh ? "设置分组" : "Settings Mode"}>
+      <div className="cy-qq-tabs" data-groups={developerMode} role="tablist" aria-label={zh ? "设置分组" : "Settings Mode"}>
         <button
           type="button"
           role="tab"
@@ -951,6 +959,17 @@ export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
         >
           <span>{zh ? "一般设置" : "General"}</span>
         </button>
+        {developerMode && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "groups"}
+            className={cn("cy-qq-tab", tab === "groups" && "is-active")}
+            onClick={() => setTab("groups")}
+          >
+            {zh ? "群聊分身" : "Group agents"}
+          </button>
+        )}
         <button
           type="button"
           role="tab"
@@ -965,6 +984,17 @@ export function QqBridgePanel({ active = true, onNotify }: QqBridgePanelProps) {
           ) : null}
         </button>
       </div>
+
+      {developerMode && tab === "groups" && status && (
+        <QqGroupAgents
+          key={status.config.qq_account}
+          active={active}
+          account={status.config.qq_account}
+          connected={running && status.config.enabled && qqOnline && probe?.login_user_id === status.config.qq_account}
+          onLogin={() => setTab("general")}
+          onRefresh={() => setGroupsVersion((n) => n + 1)}
+        />
+      )}
 
       {/* ================= GENERAL SETTINGS ================= */}
       {tab === "general" && form ? (

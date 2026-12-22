@@ -94,7 +94,9 @@ impl Store {
         let (run_id, state, call_id, call_json, detail): (String, String, String, String, String) =
             sqlx::query_as("SELECT a.run_id,a.state,a.call_id,c.call,a.detail FROM approvals a JOIN calls c ON c.id=a.call_id WHERE a.id=?")
                 .bind(approval).fetch_optional(&mut *db).await?.ok_or_else(|| Fault::missing("approval"))?;
-        if serde_json::from_str::<Value>(&detail)?["kind"] != "permission" {
+        let detail = serde_json::from_str::<Value>(&detail)?;
+        let usage_pause = detail["kind"] == super::usage_guard::KIND;
+        if !usage_pause && detail["kind"] != "permission" {
             return Err(Fault::invalid(
                 "answer the question instead of approving a command",
             ));
@@ -106,6 +108,10 @@ impl Store {
         }
         if state != "pending" || run.state != "waiting_approval" || run.cancel_requested {
             return Err(Fault::conflict("approval has already been resolved"));
+        }
+        if usage_pause {
+            super::usage_guard::resolve(db, &run, approval, &call_id, allow).await?;
+            return require_run(db, &run_id).await;
         }
         resolve_permission(
             db,

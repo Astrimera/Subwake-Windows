@@ -174,6 +174,11 @@ async fn resolve(
     intent: Intent<'_>,
 ) -> Result<Option<Reply>> {
     let (run, result) = match (card.kind.as_str(), intent) {
+        ("usage_pause", Intent::Permission(resume) | Intent::Natural(_, Some(resume))) => {
+            let run = Store::decide_in(db, &card.id, resume).await?;
+            let text = if resume { "已继续任务，工具权限仍单独检查。" } else { "已停止本次任务。" };
+            (run, ("approval".into(), Some(text.into())))
+        }
         ("permission", Intent::Permission(allow) | Intent::Natural(_, Some(allow))) => {
             let run = Store::decide_in(db, &card.id, allow).await?;
             let verb = if allow { "已批准" } else { "已拒绝" };
@@ -196,7 +201,7 @@ async fn resolve(
                 .then(|| format!("已提交对询问 {} 的回答。", card.id));
             (run, ("question".into(), note))
         }
-        ("permission", Intent::Natural(_, None)) => return Ok(None),
+        ("permission" | "usage_pause", Intent::Natural(_, None)) => return Ok(None),
         _ => {
             return Ok(Some((
                 "approval".into(),

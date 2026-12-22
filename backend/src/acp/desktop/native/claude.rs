@@ -28,6 +28,7 @@ pub(super) struct Entry {
 pub(crate) struct Turn {
     pipe: Pipe,
     id: String,
+    new_listing: Option<(PathBuf, PathBuf, String)>,
 }
 
 fn profile() -> Result<Profile> {
@@ -151,7 +152,12 @@ impl Profile {
     fn entries(&self, which: Option<&str>) -> Vec<Entry> {
         let mut out = Vec::new();
         let base = self.desktop.join("claude-code-sessions");
-        for org in children(&base).flat_map(|account| children(&account)) {
+        for org in children(&base)
+            .flat_map(|account| children(&account))
+            .chain(std::iter::once(
+                self.config.join("subwake-desktop-sessions"),
+            ))
+        {
             if let Some(id) = which {
                 let Some((row, _)) = id.split_once(':') else {
                     continue;
@@ -211,6 +217,7 @@ async fn blocking<T: Send + 'static>(
 pub(super) async fn list(query: Query) -> Result<Value> {
     let offset = query.offset()?;
     blocking(move |profile| {
+        profile.engine()?;
         let folders = children(&profile.config.join("projects")).collect::<Vec<_>>();
         let mut seen = BTreeSet::new();
         let mut matches = profile
@@ -230,6 +237,7 @@ pub(super) async fn list(query: Query) -> Result<Value> {
             rows.push(json!({
                 "title": compact_title(t.title.as_deref().unwrap_or_default()),
                 "command": key(CLAUDE, &t.id()),
+                "cwd": t.cwd,
                 "updated": t.last_activity_at,
                 "model": t.model,
                 "missing_transcript": files == 0,
@@ -351,6 +359,46 @@ pub(super) async fn prepare(id: &str) -> Result<Turn> {
         Ok((p.engine()?, t))
     })
     .await?;
+    launch(
+        exe,
+        &row.cwd,
+        row.cli_session_id,
+        row.model.as_deref(),
+        None,
+    )
+    .await
+}
+
+// Keep our listing separate from Claude's account-specific metadata. Only
+// the bundled Code engine creates and writes the actual transcript.
+pub(super) async fn start(cwd: &Path) -> Result<(String, Turn)> {
+    let (exe, dir) = blocking(|p| {
+        let dir = p.config.join("subwake-desktop-sessions");
+        fs::create_dir_all(&dir).map_err(Fault::internal)?;
+        Ok((p.engine()?, dir))
+    })
+    .await?;
+    let listing = uuid::Uuid::new_v4().to_string();
+    let id = uuid::Uuid::new_v4().to_string();
+    let key = format!("{listing}:{id}");
+    let turn = launch(
+        exe,
+        cwd,
+        id,
+        None,
+        Some((dir, cwd.to_owned(), format!("local_{listing}"))),
+    )
+    .await?;
+    Ok((key, turn))
+}
+
+async fn launch(
+    exe: PathBuf,
+    cwd: &Path,
+    id: String,
+    model: Option<&str>,
+    new_listing: Option<(PathBuf, PathBuf, String)>,
+) -> Result<Turn> {
     let mut args = vec![
         "--input-format",
         "stream-json",
@@ -361,10 +409,14 @@ pub(super) async fn prepare(id: &str) -> Result<Turn> {
         "stdio",
         "--setting-sources",
         "user",
-        "--resume",
-        &row.cli_session_id,
+        if new_listing.is_some() {
+            "--session-id"
+        } else {
+            "--resume"
+        },
+        &id,
     ];
-    if let Some(model) = row.model.as_deref().filter(|s| {
+    if let Some(model) = model.filter(|s| {
         !s.is_empty()
             && !s.starts_with('-')
             && s.len() < 180
@@ -373,7 +425,7 @@ pub(super) async fn prepare(id: &str) -> Result<Turn> {
     }) {
         args.extend(["--model", model]);
     }
-    let mut pipe = Pipe::spawn(&exe, &row.cwd, &args)?;
+    let mut pipe = Pipe::spawn(&exe, cwd, &args)?;
     let rid = uuid::Uuid::new_v4().to_string();
     pipe.write(json!({"type":"control_request","request_id":rid,"request":{"subtype":"initialize","hooks":{}}})).await?;
     loop {
@@ -392,12 +444,24 @@ pub(super) async fn prepare(id: &str) -> Result<Turn> {
     }
     Ok(Turn {
         pipe,
-        id: row.cli_session_id,
+        id,
+        new_listing,
     })
 }
 
 impl Turn {
     pub async fn send(mut self, text: &str) -> Result<String> {
+        if let Some((dir, cwd, listing)) = self.new_listing.take() {
+            use tokio::io::AsyncWriteExt;
+            let entry = json!({"sessionId":listing,"cliSessionId":self.id,"cwd":cwd,
+                "lastActivityAt":crate::types::now(),"title": compact_title(text)});
+            let mut file = tokio::fs::File::create_new(dir.join(format!("{listing}.json")))
+                .await
+                .map_err(|_| not_sent("无法创建本机 Claude Code 会话索引。"))?;
+            file.write_all(entry.to_string().as_bytes())
+                .await
+                .map_err(|_| not_sent("无法写入本机 Claude Code 会话索引。"))?;
+        }
         self.pipe
             .write(
                 json!({"type":"user","session_id":self.id,"parent_tool_use_id":null,

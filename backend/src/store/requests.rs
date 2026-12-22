@@ -189,6 +189,17 @@ pub(super) async fn insert_report_submission(
     insert_run(db, chat, task_id, false, true, request, None).await
 }
 
+impl Store {
+    /// Public coordinator sessions inherit routing but no private transcript,
+    /// project, credentials, developer prompts, or local tool permissions.
+    pub(crate) async fn coordinator_model(&self) -> Result<(Model, Option<String>, Option<String>)> {
+        let mut db = self.pool.acquire().await?;
+        let top = require_chat(&mut db, "top").await?;
+        let (model, effort) = choose_run_model(&mut db, &top, None, None, None).await?;
+        Ok((model, effort, top.settings.service_tier))
+    }
+}
+
 pub(super) async fn choose_run_model(
     db: &mut SqliteConnection,
     chat: &Chat,
@@ -403,6 +414,25 @@ impl Store {
     ) -> Result<Run> {
         let mut tx = self.write().await?;
         let run = super::runs::require_run(&mut tx, run_id).await?;
+        // A user's message belongs in a separate foreground turn. Steering
+        // an assigned worker also hands the target back to the user on enqueue.
+        let goal_worker = run.task_id.is_some() && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM project_goal_turns WHERE worker_run=?)",
+        ).bind(run_id).fetch_one(&mut *tx).await?;
+        if run.project_goal_decision() || goal_worker {
+            let chat = require_chat(&mut tx, &run.chat_id).await?;
+            let request = Submission {
+                request_id: request_id.to_owned(),
+                input,
+                model_id: None,
+                effort: None,
+                max_steps: None,
+                step_budget: None,
+            };
+            let next = insert_run(&mut tx, &chat, None, true, false, request, reference.as_ref()).await?;
+            self.commit(tx).await?;
+            return Ok(next);
+        }
         steer_inner(&mut tx, &run, request_id, input, true, reference.as_ref()).await?;
         self.commit(tx).await?;
         self.run(run_id).await
@@ -498,6 +528,9 @@ async fn steer_inner(
     user_authored: bool,
     reference: Option<&CommitmentRef>,
 ) -> Result<()> {
+    if run.project_goal_decision() {
+        return Err(Fault::conflict("请单独发起一轮对话，不能向负责人的后台检查插入指令"));
+    }
     nonempty(request_id, 160, "request_id")?;
     let item = if user_authored {
         let chat = require_chat(&mut *db, &run.chat_id).await?;

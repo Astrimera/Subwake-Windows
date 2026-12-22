@@ -17,6 +17,8 @@ def require_runtime_version(version: str | None) -> None:
     """Reject unknown or unsupported versions, including prereleases at the minimum."""
     # CLI alpha hotfixes use 0.154.0-alpha.1.2; PEP 440 spells that a1.post2.
     normalized = re.sub(r"-alpha\.(\d+)\.(\d+)$", r"a\1.post\2", version or "")
+    # The CodeY workspace adds a distribution revision to its upstream CLI version.
+    normalized = re.sub(r"^(\d+\.\d+\.\d+)-codey\.(\d+)$", r"\1+codey.\2", normalized)
     try:
         if Version(normalized) >= Version(MINIMUM_RUNTIME_VERSION):
             return

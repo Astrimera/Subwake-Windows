@@ -42,11 +42,16 @@ fn open_regular_for(path: &Path, write: bool) -> std::io::Result<File> {
 }
 
 pub fn read_scoped(root: &Path, path: &Path, limit: usize) -> Result<Vec<u8>> {
+    read_limited(open_scoped(root, path)?, limit)
+}
+
+/// Open the verified file handle so callers can stream without reopening a path.
+pub(crate) fn open_scoped(root: &Path, path: &Path) -> Result<File> {
     let name = path
         .file_name()
         .ok_or_else(|| Fault::invalid("expected a file path"))?;
     let directory = Directory::pin(root, path.parent().unwrap_or(root), false)?;
-    read_limited(directory.open_file(name)?, limit)
+    directory.open_file(name)
 }
 
 fn read_limited(file: File, limit: usize) -> Result<Vec<u8>> {

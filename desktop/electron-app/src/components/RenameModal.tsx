@@ -1,6 +1,7 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import type { SessionSummary } from "../types/protocol";
 import { measureChatTitle } from "../lib/composerDraft";
+import { useSmoothPresence } from "../lib/useRoomDisclosure";
 import { useI18n } from "../i18n";
 import { IconAlert, IconEdit, IconX } from "./Icons";
 
@@ -51,9 +52,10 @@ export function RenameModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [session, saving, onClose]);
 
-  if (!session) return null;
+  const { shown, closingProps } = useSmoothPresence(session);
+  if (!shown) return null;
 
-  const coordinator = session.chat_kind === "top";
+  const coordinator = shown.chat_kind === "top";
   const { title: trimmed, valid, used, limit, tooLong, invalid } = measureChatTitle(title, coordinator);
   const canSubmit = valid && !saving;
   const warning = invalid ? t("sidebar.renameInvalid")
@@ -63,13 +65,14 @@ export function RenameModal({
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!canSubmit) return;
+    if (!canSubmit || !session) return;
     await onSave(session.id, trimmed);
   };
 
   return (
     <div
       className="cy-modal-backdrop"
+      {...closingProps}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !saving) onClose();
       }}

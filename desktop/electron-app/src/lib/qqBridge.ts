@@ -129,3 +129,70 @@ export function qqBindingError(failure: unknown, zh: boolean): string {
     ? (zh ? "绑定已变更，请核对最新对话后重试。" : "This binding changed. Check the current chat and try again.")
     : message;
 }
+
+export interface QqGroupAgent {
+  id: string;
+  revision: number;
+  account: string;
+  group_id: string;
+  label: string;
+  instructions?: string;
+  enabled: boolean;
+  trigger_mode: "mention" | "all";
+  members: string[];
+}
+
+export type QqGroupEdit = Omit<QqGroupAgent, "id" | "revision"> & Partial<Pick<QqGroupAgent, "id" | "revision">>;
+
+export type QqGroupDraft = Omit<QqGroupEdit, "members"> & { members: { all: boolean; text: string } };
+
+export function qqGroupDraft(account: string, agent?: QqGroupAgent): QqGroupDraft {
+  return agent
+    ? { ...agent, members: { all: agent.members.length === 0, text: agent.members.join(", ") } }
+    : {
+        account,
+        group_id: "",
+        label: "",
+        enabled: true,
+        trigger_mode: "mention",
+        members: { all: true, text: "" },
+      };
+}
+
+// [] grants access to the whole group. Never turn an invalid restricted draft into [].
+export function qqGroupMemberList({ members, account }: QqGroupDraft): string[] | null {
+  if (members.all) return [];
+  const ids = [...new Set(members.text.split(/[\s,，、;；]+/).filter(Boolean))];
+  if (ids.length === 0 || ids.length > 100) return null;
+  return ids.every((id) => /^[1-9]\d{4,15}$/.test(id) && id !== account) ? ids : null;
+}
+
+export interface QqGroupDetail {
+  agent: QqGroupAgent;
+  plan: Array<{ step: string; status: "pending" | "in_progress" | "completed" }>;
+  memory: string;
+  turns: Array<{
+    seq: number;
+    sender: string;
+    nickname: string;
+    text: string;
+    reply?: string;
+    state: "queued" | "running" | "sending" | "cancelled" | "failed" | "uncertain" | "sent";
+    created_at: number;
+    error?: string;
+  }>;
+}
+
+const QQ_GROUPS = "/extensions/qq-bridge/groups";
+type GroupList = {
+  groups: QqGroupAgent[];
+  coordinator: { model: string; effort?: string | null } | null;
+};
+
+export const qqGroups = {
+  list: (signal: AbortSignal) => v1Call<GroupList>("GET", QQ_GROUPS, undefined, { signal }),
+  detail: (key: string, signal: AbortSignal) =>
+    v1Call<QqGroupDetail>("GET", QQ_GROUPS + "/" + encodeURIComponent(key), undefined, { signal }),
+  save: (input: QqGroupEdit) => v1Call<GroupList>("PUT", QQ_GROUPS, input),
+  remove: (key: string) => v1Call<GroupList>("DELETE", QQ_GROUPS + "/" + encodeURIComponent(key)),
+};

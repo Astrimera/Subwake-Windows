@@ -40,10 +40,12 @@ openssl pkey -in C:\keys\publisher-private.pem -pubout -out C:\keys\publisher-pu
 Build with a publicly readable release repository and the trusted public key. A build without the key disables automatic updates. Use the same semantic version for the installer and release tag.
 
 ```powershell
-.\installer\build-installer.ps1 -Version 0.5.0 -UpdateRepository OWNER/REPO -UpdatePublicKeyFile C:\keys\publisher-public.pem
+.\installer\build-installer.ps1 -Version 0.5.0 -UpdateRepository OWNER/REPO `
+    -UpdatePublicKeyFile C:\keys\publisher-public.pem -CompanyName "Subwake" `
+    -RequireSigning -SigningThumbprint $env:SUBWAKE_SIGNING_THUMBPRINT
 ```
 
-Transfer the completed installer to the signing machine, verify the build, and sign it there. Publish both `Subwake-Setup.exe` and `Subwake-Setup.exe.sig` on the matching GitHub release.
+The [Windows packaging checklist](installer/WINDOWS.md) covers certificate selection, timestamps, isolated tests and clean-machine verification. The build signs the packaged executables with Authenticode and then signs the finished installer. Transfer that exact installer to the Ed25519 signing machine, verify the build, and create its update signature there. Publish both `Subwake-Setup.exe` and `Subwake-Setup.exe.sig` on the matching GitHub release.
 
 ```powershell
 node installer/sign-update.cjs dist-installer/Subwake-Setup.exe OWNER/REPO v0.5.0 C:\keys\publisher-private.pem

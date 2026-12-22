@@ -6,7 +6,7 @@ use crate::store::prompt_injection::{
 };
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -20,7 +20,7 @@ struct DeveloperModeUpdate {
 
 pub(super) fn routes() -> Router<Arc<Service>> {
     Router::new()
-        .route("/prompt-injection", get(read).put(update))
+        .route("/prompt-injection", get(read).put(update).layer(DefaultBodyLimit::disable()))
         .route("/prompt-injection/import-codex-agents", post(import_codex))
         .route("/developer-mode", get(read_developer_mode).put(update_developer_mode))
 }

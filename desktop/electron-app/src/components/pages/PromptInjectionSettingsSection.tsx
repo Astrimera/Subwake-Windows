@@ -4,7 +4,6 @@ import { useI18n } from "../../i18n";
 import { cn } from "../../lib/format";
 import {
   DEFAULT_PROMPT_INJECTION_SETTINGS,
-  MAX_PROMPT_INJECTION_BYTES,
   MAX_PROMPT_INJECTION_PRESETS,
   PROMPT_INJECTION_LAYERS,
   estimatePromptMetrics,
@@ -175,15 +174,12 @@ export function PromptInjectionSettingsSection({
   }, [dirty, saving, loading, promptInjectionSettings, stale]);
 
   const globalMetrics = useMemo(() => estimatePromptMetrics(draft.content), [draft.content]);
-  const globalTooLarge = globalMetrics.bytes > MAX_PROMPT_INJECTION_BYTES;
-  const appended = preview ? [draft.content, preview.content].filter(Boolean).join("\n\n") : "";
-  const cannotAppend = !!preview && estimatePromptMetrics(appended).bytes > MAX_PROMPT_INJECTION_BYTES;
 
   const applyPreview = (append: boolean) => {
-    if (!preview || saving || (append && cannotAppend)) return;
+    if (!preview || saving) return;
     const { enabled, content, layer } = draft;
     setUndoImport({ enabled, content, layer });
-    setDraft(append ? { ...draft, content: appended }
+    setDraft(append ? { ...draft, content: [content, preview.content].filter(Boolean).join("\n\n") }
       : { ...draft, enabled: true, layer: "agents_md", content: preview.content });
     setPreview(null);
     onNotify?.(t("promptInjection.importedGlobalNotice"), "info");
@@ -228,7 +224,7 @@ export function PromptInjectionSettingsSection({
   );
 
   const handleSaveGlobal = useCallback(async () => {
-    if (saving || globalTooLarge) return;
+    if (saving) return;
     await persistSettings(
       {
         ...saved,
@@ -239,7 +235,7 @@ export function PromptInjectionSettingsSection({
       t("promptInjection.savedToast"),
       true
     );
-  }, [draft.content, draft.enabled, draft.layer, globalTooLarge, persistSettings, saved, saving, t]);
+  }, [draft.content, draft.enabled, draft.layer, persistSettings, saved, saving, t]);
 
   const handleResetGlobal = useCallback(() => {
     setUndoImport(null);
@@ -328,11 +324,6 @@ export function PromptInjectionSettingsSection({
     const trimmedName = editingPreset.name.trim();
     if (!trimmedName) {
       setPresetError(t("promptInjection.presetNameRequired"));
-      return;
-    }
-    const metrics = estimatePromptMetrics(editingPreset.content);
-    if (metrics.bytes > MAX_PROMPT_INJECTION_BYTES) {
-      setPresetError(t("promptInjection.contentTooLarge"));
       return;
     }
     setPresetError("");
@@ -458,7 +449,7 @@ export function PromptInjectionSettingsSection({
               <label className="cy-pi-label" htmlFor="cy-pi-global-textarea">
                 {t("promptInjection.contentLabel")}
               </label>
-              <span className={cn("cy-pi-metrics cy-tabular", globalTooLarge && "is-error")}>
+              <span className="cy-pi-metrics cy-tabular">
                 {t("promptInjection.metrics", {
                   chars: globalMetrics.chars,
                   tokens: globalMetrics.approxTokens,
@@ -474,11 +465,6 @@ export function PromptInjectionSettingsSection({
               value={draft.content}
               onChange={(e) => { setUndoImport(null); setDraft({ ...draft, content: e.currentTarget.value }); }}
             />
-            {globalTooLarge ? (
-              <p className="cy-pi-field-error" role="alert">
-                {t("promptInjection.contentTooLarge")}
-              </p>
-            ) : null}
           </div>
 
           {/* Codex AGENTS.md quick import bar */}
@@ -488,10 +474,10 @@ export function PromptInjectionSettingsSection({
               <div className="cy-mono">{preview.path}</div>
               <pre className="cy-mono" tabIndex={0}>{preview.content}</pre>
               {preview.truncated && <span role="alert">{t("promptInjection.importedTruncated")}</span>}
-              {draft.content && <span role="status">{t(cannotAppend ? "promptInjection.appendTooLarge" : "promptInjection.appendHint")}</span>}
+              {draft.content && <span role="status">{t("promptInjection.appendHint")}</span>}
               <div className="cy-pi-import-actions">
                 {draft.content && <button type="button" className="cy-btn cy-btn-primary cy-btn-sm"
-                  disabled={busy || cannotAppend} onClick={() => applyPreview(true)}>{t("promptInjection.appendImport")}</button>}
+                  disabled={busy} onClick={() => applyPreview(true)}>{t("promptInjection.appendImport")}</button>}
                 <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
                   onClick={() => applyPreview(false)}>{t(draft.content ? "promptInjection.replaceImport" : "promptInjection.useImport")}</button>
                 <button type="button" className="cy-btn cy-btn-ghost cy-btn-sm"
@@ -566,7 +552,7 @@ export function PromptInjectionSettingsSection({
               <button
                 type="button"
                 className="cy-btn cy-btn-primary cy-btn-sm"
-                disabled={!globalDirty || busy || stale || globalTooLarge}
+                disabled={!globalDirty || busy || stale}
                 onClick={() => void handleSaveGlobal()}
               >
                 <IconSave size={13} />
@@ -703,12 +689,7 @@ export function PromptInjectionSettingsSection({
                     {t("promptInjection.contentLabel")}
                   </label>
                   {presetMetrics ? (
-                    <span
-                      className={cn(
-                        "cy-pi-metrics cy-tabular",
-                        presetMetrics.bytes > MAX_PROMPT_INJECTION_BYTES && "is-error"
-                      )}
-                    >
+                    <span className="cy-pi-metrics cy-tabular">
                       {t("promptInjection.metrics", {
                         chars: presetMetrics.chars,
                         tokens: presetMetrics.approxTokens,

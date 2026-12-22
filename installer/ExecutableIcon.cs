@@ -10,6 +10,34 @@ internal static class ExecutableIcon
     private const int ElectronIcon = 1;
     private const ushort English = 1033;
     private const int ImageIdBase = 2000;
+    private const int VersionInfo = 16;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr FindResource(IntPtr module, IntPtr name, IntPtr type);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint SizeofResource(IntPtr module, IntPtr resource);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr LoadResource(IntPtr module, IntPtr resource);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LockResource(IntPtr data);
+
+    // The editor is built with the staged application's filename and AssemblyInfo.
+    // Reuse the compiler's complete VS_VERSION_INFO, including fixed numeric fields.
+    private static byte[] ApplicationVersion()
+    {
+        IntPtr module = Marshal.GetHINSTANCE(typeof(ExecutableIcon).Module);
+        IntPtr resource = FindResource(module, (IntPtr)1, (IntPtr)VersionInfo);
+        if (resource == IntPtr.Zero) throw new Win32Exception();
+        int size = checked((int)SizeofResource(module, resource));
+        IntPtr data = LockResource(LoadResource(module, resource));
+        if (size == 0 || data == IntPtr.Zero) throw new Win32Exception();
+        byte[] bytes = new byte[size];
+        Marshal.Copy(data, bytes, 0, size);
+        return bytes;
+    }
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr BeginUpdateResource(string file, bool deleteResources);
@@ -30,7 +58,7 @@ internal static class ExecutableIcon
     {
         if (args.Length != 2)
         {
-            Console.Error.WriteLine("Usage: ExecutableIcon.exe <staged Electron exe> <ico>");
+            Console.Error.WriteLine("Expected a staged Electron executable and a Windows icon.");
             return 2;
         }
 
@@ -83,6 +111,7 @@ internal static class ExecutableIcon
                     target.Write(id);
                 }
                 Put(update, IconGroup, ElectronIcon, group.ToArray());
+                Put(update, VersionInfo, 1, ApplicationVersion());
             }
             catch
             {

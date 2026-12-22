@@ -54,6 +54,9 @@ impl NativeClient {
     pub(crate) fn selected(&self) -> bool {
         self.inner.selected.load(Ordering::SeqCst)
     }
+    pub(in crate::qq_bridge) fn generation(&self) -> u64 {
+        self.inner.generation.load(Ordering::SeqCst)
+    }
     pub(crate) fn matches_generation(&self, generation: u64) -> bool {
         self.inner.generation.load(Ordering::SeqCst) == generation
     }
@@ -137,7 +140,7 @@ impl NativeClient {
         }
         Ok(())
     }
-    pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value> {
+    pub(crate) async fn call(&self, method: &str, mut params: Value) -> Result<Value> {
         let (input, generation) = {
             let state = self.inner.state.lock().await;
             (
@@ -164,6 +167,16 @@ impl NativeClient {
         if !self.matches_generation(generation) {
             return Err(Fault::upstream("原生 QQ 连接已切换"));
         }
+        // Keep short requests responsive. Allow extra time for a slow upload
+        // or download (256 KiB/s), with a separate guard for a stalled SDK.
+        let timeout = if matches!(method, "send_file" | "send_image" | "download") {
+            let bytes = params["expected_bytes"].as_u64().unwrap_or_default();
+            let transfer_secs = (120 + bytes.div_ceil(256 * 1024)).min(1800);
+            params["timeout_ms"] = (transfer_secs * 1000).into();
+            transfer_secs + 30
+        } else {
+            35
+        };
         let mut request = serde_json::to_vec(&json!({"id":id,"method":method,"params":params}))?;
         if request.len() >= protocol::MAX_FRAME {
             return Err(Fault::invalid("原生 QQ 请求超过大小限制"));
@@ -179,11 +192,6 @@ impl NativeClient {
                 .await
                 .map_err(|_| Fault::upstream("原生 QQ 连接器已断开"))?
                 .map_err(|error| Fault::upstream(format!("原生 QQ: {error}")))
-        };
-        let timeout = if matches!(method, "send_file" | "send_image" | "download") {
-            150
-        } else {
-            35
         };
         tokio::time::timeout(Duration::from_secs(timeout), operation)
             .await

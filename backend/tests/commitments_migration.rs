@@ -179,7 +179,7 @@ async fn check_v21(project_variant: bool) -> Result<()> {
     pool.close().await;
 
     let backend = Backend::start(&data, &home).await?;
-    assert_eq!(backend.get("/capabilities").await?["schema_version"], 25);
+    assert_eq!(backend.get("/capabilities").await?["schema_version"], 26);
     let visible = backend.get("/projects").await?;
     assert_eq!(array(&visible["projects"]).len(), 1);
     assert_eq!(visible["projects"][0]["id"], "live");
@@ -301,7 +301,7 @@ async fn v24_keeps_timer_receipts_delivery_cursor_memory_and_original_job_route(
     pool.close().await;
 
     let backend = Backend::start(&data, &home).await?;
-    assert_eq!(backend.get("/capabilities").await?["schema_version"], 25);
+    assert_eq!(backend.get("/capabilities").await?["schema_version"], 26);
     let job = &backend.get("/responsibilities").await?["items"][0];
     assert_eq!(job["id"], "job");
     assert_eq!(job["local_delivery"], "off");

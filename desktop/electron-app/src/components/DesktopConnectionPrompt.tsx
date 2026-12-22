@@ -82,16 +82,14 @@ export function DesktopConnectionPrompt({ active, revision, onChoose }: {
       <div className="cy-desktop-prompt-options">
         {apps.map(app => (
           <button type="button" className="cy-desktop-option" key={app.key} data-state={app.state}
-            title={t(app.state === "online" ? "cli.desktopLaunch" : "cli.directLaunch")}
+            title={t("cli.appLaunch")}
             onClick={() => {
-              // Keep offering other free chats after binding the first one.
-              if (app.state !== "online") dismiss([app]);
-              onChoose({ kind: app.kind, name: app.name, command: app.command });
+              dismiss([app]);
+              onChoose({ kind: app.kind, name: app.name });
             }}>
             <i aria-hidden="true" />
             <strong>{app.name}</strong>
-            <span>{app.availableChats > 1 ? t("cli.freeChats", { count: app.availableChats })
-              : t(app.state === "online" ? "cli.connectPeer" : app.state === "open" ? "cli.configureOpen" : "cli.configureInstalled")}</span>
+            <span>{t(app.state === "installed" ? "cli.configureInstalled" : "cli.configureOpen")}</span>
             <IconChevronRight size={12} />
           </button>
         ))}

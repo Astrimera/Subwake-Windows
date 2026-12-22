@@ -380,13 +380,12 @@ fn looks_like_windows_abs(value: &str) -> bool {
 }
 
 /// Validates that `source` is an existing regular file strictly under one of `allowed_roots`,
-/// checks size <= `max_bytes`, and freezes a copy into `spool_dir`.
+/// then freezes a complete copy into `spool_dir` before it is queued.
 pub(crate) fn freeze_outbound_file(
     source: &Path,
     kind: &str,
     allowed_roots: &[PathBuf],
     spool_dir: &Path,
-    max_bytes: u64,
 ) -> Result<SpoolItem> {
     if !source.is_absolute() {
         return Err(Fault::invalid("outbound QQ attachment must be an absolute path"));
@@ -399,13 +398,6 @@ pub(crate) fn freeze_outbound_file(
     }
     if meta.len() == 0 {
         return Err(Fault::invalid("outbound QQ attachment is empty"));
-    }
-    if meta.len() > max_bytes {
-        return Err(Fault::invalid(format!(
-            "outbound QQ attachment exceeds limit ({} bytes > {} bytes)",
-            meta.len(),
-            max_bytes
-        )));
     }
     let allowed = allowed_roots.iter().any(|root| {
         dunce::canonicalize(root)
@@ -435,7 +427,13 @@ pub(crate) fn freeze_outbound_file(
     );
     let spool_name = format!("{}_{}", &id()[..12], display_name);
     let spool_path = spool_dir.join(spool_name);
-    std::fs::copy(&resolved, &spool_path).map_err(Fault::internal)?;
+    let mut staged = tempfile::NamedTempFile::new_in(spool_dir).map_err(Fault::internal)?;
+    let mut source = std::fs::File::open(&resolved).map_err(Fault::internal)?;
+    let copied = std::io::copy(&mut source, staged.as_file_mut()).map_err(Fault::internal)?;
+    if copied != meta.len() {
+        return Err(Fault::conflict("QQ 附件大小在复制期间发生变化，请重新发送"));
+    }
+    staged.persist_noclobber(&spool_path).map_err(|e| Fault::internal(e.error))?;
 
     Ok(SpoolItem {
         kind: effective_kind,

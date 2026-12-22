@@ -282,21 +282,25 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
     return v1Detail.options.map((opt) => String(opt)).filter((opt) => opt.trim().length > 0);
   }, [isV1Question, v1Detail]);
 
-  const headerMethodBadge = isV1
+  const isUsagePause = v1Detail?.kind === "usage_pause";
+  const usage = isUsagePause ? v1Detail.usage : undefined;
+  const title = isUsagePause ? t("approval.usageTitle")
+    : v1QuestionTitle || (isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm"));
+  const headerMethodBadge = isUsagePause ? "" : isV1
     ? v1QuestionAbout || v1Detail?.tool || v1Detail?.action || ""
     : request.method || "";
 
   return (
     <section
       className={cn("cy-approval-card", isQuestionMode && "is-question")}
-      aria-label={v1QuestionTitle || (isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm"))}
+      aria-label={title}
     >
       <div className="cy-approval-header">
         <span className="cy-approval-icon" aria-hidden="true">
           {isQuestionMode ? <IconAlert size={15} /> : <IconShield size={15} />}
         </span>
         <span className="cy-approval-title">
-          {v1QuestionTitle || (isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm"))}
+          {title}
         </span>
         {v1Perm?.mcpLabel ? (
           <span className="cy-approval-mcp-badge cy-mono" title={v1Perm.mcpLabel}>
@@ -321,7 +325,24 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               {t("approval.extraReview", { round: v1Detail.review_override.round })}
             </p>
           )}
-          {v1Perm.summary || v1Perm.action ? (
+          {usage && v1Detail?.limit ? (
+            <>
+              <p className="cy-approval-reason">
+                {t(v1Detail.trigger === "missing" ? "approval.usageMissing"
+                  : v1Detail.trigger === "total" ? "approval.usageTotal" : "approval.usageFresh",
+                  { limit: v1Detail.limit.toLocaleString(locale) })}
+              </p>
+              <p className="cy-approval-reason">
+                {t("approval.usageStats", {
+                  steps: usage.steps,
+                  fresh: (usage.input - usage.cached).toLocaleString(locale),
+                  cached: usage.cached.toLocaleString(locale),
+                  output: usage.output.toLocaleString(locale),
+                })}
+              </p>
+              <p className="cy-approval-reason">{t("approval.usageHint")}</p>
+            </>
+          ) : v1Perm.summary || v1Perm.action ? (
             <p className="cy-approval-reason">
               {v1Perm.summary || v1Perm.action}
             </p>
@@ -369,7 +390,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               onClick={() => void handleV1Decision("approve")}
             >
               <IconCheck size={14} />
-              <span>{t(remember ? "approval.acceptRemember" : "approval.accept")}</span>
+              <span>{t(isUsagePause ? "approval.resumeTask" : remember ? "approval.acceptRemember" : "approval.accept")}</span>
             </button>
             <button
               type="button"
@@ -378,7 +399,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               onClick={() => void handleV1Decision("deny")}
             >
               <IconX size={14} />
-              <span>{t("approval.decline")}</span>
+              <span>{t(isUsagePause ? "approval.stopTask" : "approval.decline")}</span>
             </button>
           </div>
         </div>

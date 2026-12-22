@@ -319,7 +319,7 @@ fn render_tool_output(
         "the active model does not support image input".to_owned()
     } else {
         format!(
-            "active tool image limit ({} most recent images / 8 MB) was reached; do NOT repeatedly re-call view_image in a cycle—summarize or process visible pages first",
+            "outside the active batch (up to {} tool images / 8 MiB). Avoid repeatedly reopening images",
             crate::files::context::MAX_TOOL_CONTEXT_IMAGES
         )
     };
@@ -358,6 +358,110 @@ fn append_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>, responses
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn capture_batches_preserve_the_serialized_request_prefix() -> anyhow::Result<()> {
+        use crate::provider::registry::ModelAuth;
+        use crate::types::Call;
+        let dir = tempfile::tempdir()?;
+        let store = crate::store::Store::open(dunce::canonicalize(dir.path())?).await?;
+        let mut selected = RegistryReply {
+            model: store
+                .save_model(
+                    None,
+                    serde_json::from_value(json!({"spec":{
+                        "name":"Screens","model":"test","url":"http://127.0.0.1:9/v1",
+                        "wire":"responses", "image_input":true
+                    }}))?,
+                )
+                .await?,
+            secret: None,
+            chatgpt: None,
+        };
+        let mut history = vec![Item::User {
+            text: "inspect".into(),
+            files: vec![],
+            injected_prefix: None,
+        }];
+        let mut previous = [Vec::new(), Vec::new()];
+        let mut captures = 0;
+        let mut changes = vec![];
+        for step in 1..=35 {
+            let tool = if step % 2 == 0 {
+                crate::browser::TOOL
+            } else {
+                crate::computer::TOOL
+            };
+            let id = format!("call-{step}");
+            history.push(Item::Assistant {
+                text: String::new(),
+                calls: vec![Call {
+                    id: id.clone(),
+                    name: tool.into(),
+                    arguments: "{}".into(),
+                }],
+                provider_items: vec![],
+            });
+            let mut output = json!({"ok":true, "step":step});
+            let capture = step % 4 != 0;
+            if capture {
+                captures += 1;
+                let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90\x77\x53\xde".to_vec();
+                png.push(step);
+                let file = store
+                    .store_file("top", None, "shot.png".into(), None, png)
+                    .await?;
+                output["artifact_files"] = json!([file.id]);
+            }
+            history.push(Item::Tool {
+                call_id: id,
+                name: tool.into(),
+                output,
+            });
+            let files = store.context_files("top", &history, true).await?;
+            if capture && matches!(captures, 13 | 24) {
+                changes.push(captures);
+                assert_eq!(files.values().filter(|f| f.image.is_some()).count(), 2);
+            }
+            for (i, (wire, auth, field)) in [
+                (Wire::Responses, ModelAuth::Chatgpt, "input"),
+                (Wire::ChatCompletions, ModelAuth::Api, "messages"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                selected.model.spec.wire = wire;
+                selected.model.spec.auth = auth;
+                let body = request(
+                    &selected,
+                    "fixture",
+                    None,
+                    None,
+                    Some("stable"),
+                    "inspect",
+                    &history,
+                    &files,
+                    &[],
+                );
+                let input: Vec<_> = body[field]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(serde_json::to_vec)
+                    .collect::<serde_json::Result<_>>()?;
+                assert_eq!(
+                    input.starts_with(&previous[i]),
+                    !(capture && matches!(captures, 13 | 24)),
+                    "unexpected prefix at step {step}, {field}"
+                );
+                previous[i] = input;
+            }
+        }
+        assert_eq!(changes, [13, 24]);
+        let files = store.context_files("top", &history, false).await?;
+        assert!(files.values().all(|file| file.image.is_none()));
+        Ok(())
+    }
 
     #[test]
     fn system_context_update_is_classified_as_developer_system_notice() {

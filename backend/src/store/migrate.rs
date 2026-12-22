@@ -1,7 +1,7 @@
 use crate::error::{Fault, Result};
 use sqlx::SqliteConnection;
 
-pub const VERSION: i64 = 25;
+pub const VERSION: i64 = 26;
 
 // Two Windows releases assigned v21 to different changes on top of v20.
 // Normalize them inside the store's migration transaction before v22 reads
@@ -270,6 +270,11 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
         sqlx::query("PRAGMA user_version=25").execute(&mut *db).await?;
         version = 25;
     }
+    if version == 25 {
+        sqlx::raw_sql(include_str!("schema_v26.sql")).execute(&mut *db).await?;
+        sqlx::query("PRAGMA user_version=26").execute(&mut *db).await?;
+        version = 26;
+    }
     if version != VERSION {
         return Err(Fault::conflict(
             "database requires a different Subwake backend version",
@@ -285,6 +290,7 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
     )
     .execute(&mut *db)
     .await?;
+    sqlx::raw_sql(include_str!("qq_groups.sql")).execute(&mut *db).await?;
     sqlx::raw_sql(include_str!("read_indexes.sql")).execute(db).await?;
     Ok(())
 }

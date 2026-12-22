@@ -5,6 +5,31 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 impl NativeClient {
+    pub(in crate::qq_bridge) async fn send_group_text(
+        &self,
+        account: &str,
+        group: &str,
+        seq: i64,
+        text: &str,
+    ) -> Result<Value> {
+        let store = self.inner.state.lock().await.store.clone()
+            .ok_or_else(|| Fault::conflict("原生 QQ 未连接"))?;
+        let snapshot = self.snapshot().await;
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM qq_group_turns t
+             JOIN qq_group_agents a ON a.id=t.agent_id
+             JOIN qq_bridge_config c ON c.id=1 AND c.qq_account=a.account
+             WHERE t.seq=? AND t.state='sending' AND t.reply=? AND a.account=?
+                AND a.group_id=? AND c.enabled=1 AND a.enabled=1)"
+        ).bind(seq).bind(text).bind(account).bind(group).fetch_one(&store.pool).await?;
+        if !allowed || snapshot["phase"] != "logged_in" || snapshot["uin"] != account
+            || !store.prompt_injection_settings().await?.developer_mode
+        {
+            return Err(Fault::conflict("QQ 群分身已停用或账号已切换"));
+        }
+        self.call("send_group_text", json!({"account":account,"group_id":group,"text":text})).await
+    }
+
     pub(crate) async fn action(&self, action: &str, params: Value) -> Result<Value> {
         let store = self
             .inner
@@ -45,7 +70,7 @@ impl NativeClient {
                         .as_str()
                         .ok_or_else(|| Fault::invalid("缺少文件路径"))?;
                     return self
-                        .send_media(&store, &cfg, &uin, path, params["name"].as_str(), false)
+                        .send_media(&store, &uin, path, params["name"].as_str(), false)
                         .await;
                 }
                 let segments = params["message"]
@@ -71,7 +96,7 @@ impl NativeClient {
                             .ok()
                             .and_then(|url| url.to_file_path().ok())
                             .ok_or_else(|| Fault::invalid("原生 QQ 图片必须为本地文件"))?;
-                        self.send_media(&store, &cfg, &uin, &path.to_string_lossy(), None, true)
+                        self.send_media(&store, &uin, &path.to_string_lossy(), None, true)
                             .await
                     }
                     _ => Err(Fault::invalid("不支持的原生 QQ 消息类型")),
@@ -96,13 +121,6 @@ impl NativeClient {
                 {
                     return Err(Fault::conflict("QQ 附件所属账号或收件权限已变化"));
                 }
-                let max_bytes = cfg.max_attachment_mb.clamp(1, 200) as u64 * 1024 * 1024;
-                if reference["bytes"]
-                    .as_u64()
-                    .is_some_and(|bytes| bytes > max_bytes)
-                {
-                    return Err(Fault::invalid("QQ 附件超过设置的大小限制"));
-                }
                 let name = safe_filename(
                     reference["name"].as_str().unwrap_or("attachment.bin"),
                     "attachment.bin",
@@ -113,7 +131,7 @@ impl NativeClient {
                     .join(format!("{}_{}", &id[7..], name));
                 let mut response = self.call("download", json!({
                     "msg_id":reference["msg_id"],"element_id":reference["element_id"],"peer_uid":reference["peer_uid"],
-                    "path":path,"max_bytes":max_bytes,"expected_bytes":reference["bytes"],"online":reference["online"],
+                    "path":path,"expected_bytes":reference["bytes"],"online":reference["online"],
                 })).await?;
                 if response["file"].as_str() != path.to_str() {
                     return Err(Fault::upstream("QQ 下载目标不匹配"));
@@ -157,7 +175,6 @@ impl NativeClient {
     async fn send_media(
         &self,
         store: &crate::store::Store,
-        cfg: &config::QqBridgeConfig,
         uin: &str,
         raw: &str,
         name: Option<&str>,
@@ -169,8 +186,9 @@ impl NativeClient {
         if !path.starts_with(spool) || !path.is_file() {
             return Err(Fault::invalid("QQ 附件必须先进入已批准的发送缓存"));
         }
+        let bytes = path.metadata().map_err(Fault::internal)?.len();
         self.call(if image {"send_image"} else {"send_file"}, json!({
-            "uin":uin,"path":path,"name":name,"max_bytes":cfg.max_attachment_mb.clamp(1,200) as u64 * 1024 * 1024,
+            "uin":uin,"path":path,"name":name,"expected_bytes":bytes,
         })).await
     }
 }

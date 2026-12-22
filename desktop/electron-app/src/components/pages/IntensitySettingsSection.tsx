@@ -20,7 +20,7 @@ import {
   getTaskPrecisionMeta,
 } from "../../lib/intensity";
 import { cn } from "../../lib/format";
-import { isSettingsConflict, ruleBytes, ruleLimit, useSectionDraft, type DraftListener } from "./settingsDraft";
+import { isSettingsConflict, ruleBytes, useSectionDraft, type DraftListener } from "./settingsDraft";
 import { IntensitySliders } from "../IntensitySliders";
 import {
   IconCheck,
@@ -172,7 +172,6 @@ export function IntensitySettingsSection({
   const promptDraft = promptDrafts[draftKey] ?? basePrompt;
   const promptDirty = promptDraft.trim() !== basePrompt.trim();
   const byteCount = ruleBytes(promptDraft);
-  const tooLarge = byteCount > ruleLimit;
   const updatePrompt = (text?: string) => {
     setPromptDrafts((prev) => {
       const next = { ...prev };
@@ -208,7 +207,7 @@ export function IntensitySettingsSection({
   };
 
   const handleSavePrompt = async (reset = false) => {
-    if (!supported || stale || busy || (!reset && tooLarge)) return;
+    if (!supported || stale || busy) return;
     setSavingPrompt(true);
     setPromptNotice("");
     try {
@@ -462,16 +461,10 @@ export function IntensitySettingsSection({
             className="cy-intensity-prompt-textarea cy-mono"
             rows={5}
             aria-label={t("intensity.studio.promptEditorLabel")}
-            aria-invalid={tooLarge}
             disabled={!supported || busy || !catalog}
             value={promptDraft}
             onChange={(e) => updatePrompt(e.target.value)}
           />
-          {tooLarge && (
-            <div className="cy-settings-validation" role="alert">
-              {t("settings.invalidRule", { label: t("intensity.studio.promptEditorLabel"), count: byteCount, limit: ruleLimit })}
-            </div>
-          )}
 
           <div className="cy-models-card-footer">
             {promptDrafts[draftKey] != null && (
@@ -499,7 +492,7 @@ export function IntensitySettingsSection({
             <button
               type="button"
               className="cy-btn cy-btn-primary cy-btn-sm"
-              disabled={!supported || stale || busy || !promptDirty || tooLarge}
+              disabled={!supported || stale || busy || !promptDirty}
               onClick={() => void handleSavePrompt()}
             >
               <IconSave size={13} />

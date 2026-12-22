@@ -154,6 +154,9 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/events?after=42"],
       ["POST", "/admin/shutdown"],
       ["GET", "/projects"],
+      ["GET", "/project-goals"],
+      ["POST", "/project-goals"],
+      ["GET", "/project-goals/goal_1"],
       ["POST", "/projects"],
       ["DELETE", "/projects/proj_1"],
       ["GET", "/projects/proj_1/context?directory=src"],
@@ -264,6 +267,10 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/extensions/computer-use-ultra/windows"],
       ["POST", "/extensions/computer-use-ultra/preview"],
       ["GET", "/extensions/qq-bridge/status"],
+      ["GET", "/extensions/qq-bridge/groups"],
+      ["PUT", "/extensions/qq-bridge/groups"],
+      ["GET", "/extensions/qq-bridge/groups/0123456789abcdef0123456789abcdef"],
+      ["DELETE", "/extensions/qq-bridge/groups/0123456789abcdef0123456789abcdef"],
       ["PUT", "/extensions/qq-bridge/config"],
       ["POST", "/extensions/qq-bridge/control"],
       ["POST", "/extensions/qq-bridge/import"],
@@ -314,6 +321,9 @@ describe("v1 route allowlist validation", () => {
       ["DELETE", "/health"],
       ["POST", "/model-preferences"],
       ["DELETE", "/commitments/c1"],
+      ["DELETE", "/project-goals"],
+      ["POST", "/project-goals/goal_1"],
+      ["GET", "/project-goals/g1/private"],
       ["GET", "/commitments/c1/actions"],
       ["POST", "/commitment-deliveries"],
       ["POST", "/commitment-deliveries/c1/ack"],
@@ -544,6 +554,39 @@ it("reconnects v1 events when headers or stream data stall and resumes from the 
 });
 
 describe("v1 HTTP transport against mock loopback server", () => {
+  it("allows long injection text without exempting ordinary message or settings data", async () => {
+    const srv = await startLoopbackServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(Buffer.concat(chunks));
+    });
+    const endpoint = { basePath: "/api/v1", port: srv.port, token: "fixture" };
+    const send = (method, path, body) => client.v1Request(method, path, body, { endpoint });
+    const text = '文"\n'.repeat(320_000) + "完整末尾";
+    const settings = { prompt_injection: { content: text } };
+    const input = { text: "short", injected_prefix: text };
+    try {
+      for (const [method, path, body] of [
+        ["PUT", "/prompt-injection", { content: text }],
+        ["PUT", "/prompt-injection", { presets: [{ name: "test", content: text }] }],
+        ["PUT", "/intensity-settings", { model_prompt_overrides: { strong: text } }],
+        ["PUT", "/orchestration-settings", { role_rules: { lead: text } }],
+        ["POST", "/chats", { settings }],
+        ["PATCH", "/chats/c1", { settings }],
+        ["POST", "/chats/c1/runs", { input }],
+        ["POST", "/runs/r1/steer", { input }],
+      ]) {
+        assert.deepEqual(await send(method, path, body), body);
+      }
+      await assert.rejects(send("POST", "/chats/c1/runs", { input: { ...input, text } }), /maximum allowed size/);
+      await assert.rejects(send("PUT", "/prompt-injection", { presets: [{ name: text }] }), /maximum allowed size/);
+      await assert.rejects(send("POST", "/projects", { content: text }), /maximum allowed size/);
+    } finally {
+      await srv.close();
+    }
+  });
+
   it("sends Bearer auth, never sends Origin, parses structured errors, and fetches binary content", async () => {
     const expectedToken = "test-v1-token-abcdef";
     const binaryPayload = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);

@@ -49,7 +49,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     pool.close().await;
     assert!(!root.join("subwake.sqlite3").exists());
     let capabilities = backend.get("/capabilities").await?;
-    assert_eq!(capabilities["schema_version"], 25);
+    assert_eq!(capabilities["schema_version"], 26);
     assert_eq!(capabilities["api_version"], 1);
     assert_eq!(
         backend.get("/permissions").await?,
@@ -94,7 +94,7 @@ async fn upgrades_delivered_schema_v2_in_place_and_preserves_ids_messages_and_pe
     let version: i64 = sqlx::query_scalar("PRAGMA user_version")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(version, 25);
+    assert_eq!(version, 26);
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
         .fetch_one(&pool)
         .await?;

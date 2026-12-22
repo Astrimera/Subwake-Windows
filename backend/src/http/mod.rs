@@ -20,7 +20,7 @@ use crate::engine::Service;
 use crate::error::{Fault, Result};
 use axum::{
     Json, Router,
-    extract::{FromRequest, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, FromRequest, Path, Query, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{Next, from_fn_with_state},
     response::{
@@ -75,11 +75,11 @@ fn api_routes() -> Router<Arc<Service>> {
         )
         .route(
             "/intensity-settings",
-            get(intensity_settings).put(update_intensity_settings),
+            get(intensity_settings).put(update_intensity_settings).layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/orchestration-settings",
-            get(orchestration_settings).put(update_orchestration_settings),
+            get(orchestration_settings).put(update_orchestration_settings).layer(DefaultBodyLimit::disable()),
         )
         .route(
             "/coordinator-profile",
@@ -168,6 +168,7 @@ async fn capabilities() -> Json<Value> {
         "project_search",
         "coordinator_project_registration",
         "project_manager_chat",
+        "project_goals",
         "project_removal",
         "project_folder_picker",
         "project_restore",

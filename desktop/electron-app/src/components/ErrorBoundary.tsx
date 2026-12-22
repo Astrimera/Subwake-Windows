@@ -312,7 +312,7 @@ export class ErrorBoundary extends React.Component<ErrorBoundaryProps, ErrorBoun
 
 export type ToastTone = StatusTone | "info";
 
-export type ToastItem =
+export type ToastItem = { closing?: boolean } & (
   | {
       id: string;
       text: string;
@@ -328,7 +328,8 @@ export type ToastItem =
       tone?: ToastTone;
       actionLabel?: string;
       onAction?: () => void;
-    };
+    }
+);
 
 export interface ToastStackProps {
   toasts: ToastItem[];
@@ -423,6 +424,7 @@ export function ToastStack({ toasts, onDismiss, className }: ToastStackProps) {
           <div
             key={toast.id}
             className="cy-toast"
+            {...(toast.closing ? { "aria-hidden": true, inert: "" } : {})}
             data-tone={tone}
             role={tone === "error" ? "alert" : "status"}
             style={toastToneStyle(tone)}

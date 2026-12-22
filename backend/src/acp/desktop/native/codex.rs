@@ -45,6 +45,7 @@ fn session(t: &Value) -> Option<Value> {
         .unwrap_or_default();
     Some(json!({
         "title":compact_title(title), "command":key(GPT,id),
+        "project_id":t["projectId"].as_str(), "cwd":t["cwd"].as_str(),
         "updated":t["updatedAt"].as_i64().map(|n|n.saturating_mul(1000)),
         "model":t["model"].as_str(), "busy":check_idle(t).is_err(),
     }))
@@ -189,7 +190,7 @@ impl Server {
         let mut server = Self { pipe, seq: 0 };
         server.call("initialize",json!({
             "clientInfo":{"name":"subwake","title":"Subwake","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"experimentalApi":false}
+            "capabilities":{"experimentalApi":true}
         })).await?;
         server
             .pipe
@@ -270,6 +271,34 @@ impl Server {
         self.call("thread/list", p).await
     }
 
+    async fn projects(&mut self) -> Result<Vec<Value>> {
+        let mut projects = Vec::new();
+        let mut cursor = Value::Null;
+        loop {
+            let r = self
+                .call("project/list", json!({"limit":100, "cursor":cursor}))
+                .await?;
+            for project in r["data"].as_array().ok_or_else(unsupported)? {
+                let Some(id) = project["id"].as_str() else {
+                    continue;
+                };
+                projects.push(json!({
+                    "id":id, "name":project["name"].as_str(),
+                    "roots":project["roots"].as_array().into_iter().flatten()
+                       .filter_map(|r| r["path"].as_str()).collect::<Vec<_>>(),
+                }));
+            }
+            if r["nextCursor"].as_str().is_none_or(str::is_empty) {
+                break;
+            }
+            if cursor == r["nextCursor"] || projects.len() >= 10000 {
+                return Err(unsupported());
+            }
+            cursor = r["nextCursor"].clone();
+        }
+        Ok(projects)
+    }
+
     pub async fn list(&mut self, query: &Query) -> Result<Value> {
         let r = self.threads(query, None).await?;
         let items: Vec<_> = r["data"]
@@ -278,7 +307,12 @@ impl Server {
             .iter()
             .filter_map(session)
             .collect();
-        Ok(json!({"items":items,"next_cursor":r["nextCursor"].as_str()}))
+        let projects = if query.cursor.is_none() {
+            self.projects().await.unwrap_or_default()
+        } else {
+            vec![]
+        };
+        Ok(json!({"items":items,"next_cursor":r["nextCursor"].as_str(), "projects":projects}))
     }
 
     pub async fn lookup(&mut self, id: &str) -> Result<Value> {
@@ -323,6 +357,28 @@ impl Server {
         }
         items.reverse();
         Ok(history(items, state(&row) == "active", cursor))
+    }
+
+    pub async fn start(mut self, cwd: &std::path::Path) -> Result<(String, Turn)> {
+        let mut params = json!({"cwd":cwd,"ephemeral":false});
+        let projects = self.projects().await.unwrap_or_default();
+        if let Some(project) = projects.iter().find(|p| {
+            p["roots"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|s| super::same_root(cwd, s))
+        }) {
+            params["projectId"] = project["id"].clone();
+        }
+        let created = self.call("thread/start", params).await?;
+        let id = created["thread"]["id"]
+            .as_str()
+            .filter(|s| valid_id(s))
+            .ok_or_else(unsupported)?
+            .to_owned();
+        Ok((id.clone(), Turn { server: self, id }))
     }
 
     pub async fn prepare(mut self, id: &str) -> Result<Turn> {

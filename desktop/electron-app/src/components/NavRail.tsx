@@ -2,6 +2,7 @@ import React from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 import { desktopBridge } from "../lib/ipc";
+import { moveRailMarker } from "../lib/smoothMotion";
 import type {
   AppPageId,
   BuiltinBrowserStatus,
@@ -154,14 +155,17 @@ export const NavRail = React.memo(function NavRail({
 }: NavRailProps) {
   const { t } = useI18n();
   const activeButton = React.useRef<HTMLButtonElement>(null);
+  const previousButton = React.useRef<HTMLButtonElement | null>(null);
 
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     // At high zoom a shortcut can select a destination outside the visible rail.
     const button = activeButton.current;
     const list = button?.parentElement;
     if (list && list.scrollHeight > list.clientHeight) {
       button?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
+    moveRailMarker(previousButton.current, button);
+    previousButton.current = button;
   }, [activePage]);
 
   const nativeTone: "ready" | "starting" | "error" | "stopped" =
@@ -425,6 +429,7 @@ export const NavRail = React.memo(function NavRail({
         <button
           type="button"
           className={cn("cy-navrail-btn", activePage === "settings" && "is-active")}
+          ref={activePage === "settings" ? activeButton : undefined}
           data-accent="slate"
           aria-label={t("nav.settings")}
           aria-keyshortcuts="Control+,"

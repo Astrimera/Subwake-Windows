@@ -9,6 +9,7 @@ use serde_json::Value;
 
 #[derive(Default, Debug)]
 pub struct ParsedLine {
+    pub agent_active: bool,
     pub session_id: Option<String>,
     pub text_delta: Option<String>,
     pub reasoning_delta: Option<String>,
@@ -19,6 +20,8 @@ pub struct ParsedLine {
 
 #[derive(Default, Debug)]
 pub struct StreamFeed {
+    /// Antigravity's root agent has resumed or returned a terminal event.
+    pub agent_active: bool,
     pub text_delta: Option<String>,
     pub reasoning_delta: Option<String>,
     pub activity: Option<String>,
@@ -99,6 +102,7 @@ impl StreamAccumulator {
                     }
                 }
                 return StreamFeed {
+                    agent_active: parsed.agent_active,
                     text_delta,
                     reasoning_delta,
                     activity,
@@ -124,6 +128,7 @@ impl StreamAccumulator {
                 self.last_activity = Some(preview.clone());
                 self.step_count += 1;
                 return StreamFeed {
+                    agent_active: false,
                     text_delta: Some(chunk),
                     reasoning_delta: None,
                     activity: Some(preview),
@@ -315,6 +320,7 @@ fn parse_json_event(v: &Value) -> ParsedLine {
     let agy_error_status = v["status"].as_str() == Some("ERROR")
         || v["result"]["status"].as_str() == Some("ERROR");
     if ev_type == "error" || v["is_error"].as_bool() == Some(true) || agy_error_status {
+        out.agent_active = true;
         if let Some(msg) = v["error"]
             .as_str()
             .or_else(|| v["error"]["message"].as_str())
@@ -341,6 +347,7 @@ fn parse_json_event(v: &Value) -> ParsedLine {
         "step_update" => {
             let su = v.get("step_update").filter(|x| x.is_object()).unwrap_or(v);
             let step_type = su["step_type"].as_str().unwrap_or("");
+            out.agent_active |= matches!(step_type, "thinking" | "agent_response");
             let state = su["state"].as_str().unwrap_or("");
             if step_type == "tool" {
                 let tool_name = su["tool_name"]
@@ -369,7 +376,7 @@ fn parse_json_event(v: &Value) -> ParsedLine {
                     _ => format_tool_activity("调用工具", tool_name, params),
                 };
                 out.activity = Some(act);
-            } else if step_type == "thinking" {
+            } else if matches!(step_type, "thinking" | "reasoning" | "thought") {
                 out.activity = Some("正在深度思考…".into());
             }
             if let Some(delta) = su["text_delta"]
@@ -381,7 +388,11 @@ fn parse_json_event(v: &Value) -> ParsedLine {
                         .flatten()
                 })
             {
-                out.text_delta = Some(delta.to_owned());
+                if matches!(step_type, "thinking" | "reasoning" | "thought") {
+                    out.reasoning_delta = Some(delta.to_owned());
+                } else {
+                    out.text_delta = Some(delta.to_owned());
+                }
                 if out.activity.is_none() && !delta.trim().is_empty() {
                     out.activity = Some("正在生成回复…".into());
                 }
@@ -439,6 +450,7 @@ fn parse_json_event(v: &Value) -> ParsedLine {
         }
         // Claude Code / Gemini / Antigravity / Qwen / Cursor final result event
         "result" | "completion" | "done" => {
+            out.agent_active = true;
             out.activity = Some("已完成执行".into());
             if let Some(res) = v["result"]
                 .as_str()
@@ -672,6 +684,11 @@ mod tests {
             r#"{"event":"step_update","step_update":{"step_type":"thinking","thinking_delta":"planning refactor"}}"#,
         );
         assert_eq!(r1.as_deref(), Some("planning refactor"));
+        let thought = acc.feed_line_rich(
+            r#"{"event":"step_update","step_update":{"step_type":"thinking","delta":"internal"}}"#,
+        );
+        assert!(thought.text_delta.is_none());
+        assert_eq!(thought.reasoning_delta.as_deref(), Some("internal"));
         let (d1, _) = acc.feed_line(
             r#"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Updated "}}"#,
         );

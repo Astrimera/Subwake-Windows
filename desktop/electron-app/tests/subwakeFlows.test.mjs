@@ -613,7 +613,7 @@ it("does not revive an old step or closed run after a late submit, approval or c
   assert.deepEqual(mergeV1RunUpdates(terminal, [complete]), [complete, other]);
 });
 const { apiProviderName, composerModelCatalog, modelLabel, withModelProviders } = await load("lib/modelSelection");
-const { qqRebindWarning } = await load("lib/qqBridge");
+const { qqGroupDraft, qqGroupMemberList, qqRebindWarning } = await load("lib/qqBridge");
 const { formatRunError } = await load("lib/format");
 
 it("localizes Subwake context and continuation errors without rewriting vendor errors", () => {
@@ -1001,6 +1001,35 @@ it("model view retains the context window and obeys explicit capability override
   assert.equal(entry.imageInput, false);
   model.spec.image_input = false;
   assert.equal(mapV1ModelsToNativeList([model], {m:{checks:{vision:{status:"verified"}}}})[0].imageInput,true);
+});
+
+it("QQ group access round-trips independently of requiring a mention", () => {
+  const bot = "100000001";
+  const fresh = qqGroupDraft(bot);
+  assert.equal(fresh.trigger_mode, "mention");
+  assert.equal(fresh.members.all, true);
+  assert.deepEqual(qqGroupMemberList(fresh), []);
+  const saved = { ...fresh, id: "agent", revision: 3, trigger_mode: "all", members: ["200000002"] };
+  const edit = qqGroupDraft(bot, saved);
+  assert.equal(edit.members.all, false);
+  edit.members.all = true;
+  assert.deepEqual(qqGroupMemberList(edit), []);
+  assert.equal(edit.trigger_mode, "all");
+  edit.members.all = false;
+  assert.deepEqual(qqGroupMemberList(edit), saved.members);
+  assert.equal(qqGroupDraft(bot, { ...saved, members: [] }).members.all, true);
+});
+
+it("clearing or mistyping the QQ member list cannot grant access to everyone", () => {
+  const draft = qqGroupDraft("100000001");
+  const list = (text) => qqGroupMemberList({ ...draft, members: { all: false, text } });
+  for (const bad of ["", " ，；", "00001", draft.account, "200000002,bad", "1234", "12345678901234567"]) {
+    assert.equal(list(bad), null);
+  }
+  assert.deepEqual(list("200000002，200000003、200000002"), ["200000002", "200000003"]);
+  const ids = Array.from({ length: 100 }, (_, i) => String(200000010 + i));
+  assert.deepEqual(list(ids.join(" ")), ids);
+  assert.equal(list([...ids, "200000004"].join(",")), null);
 });
 
 it("a QQ move identifies both chats even for equal titles and explains inherited settings", () => {

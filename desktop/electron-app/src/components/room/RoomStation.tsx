@@ -20,7 +20,8 @@ export function RoomStation({ page, selected, className = "", children, disabled
   const { t } = useI18n();
   const surface = useRef<HTMLDivElement>(null);
   const working = !!studio && studio.page === page && studio.settled === page;
-  const locked = !!studio && !working;
+  // During a crossfade the old pane remains painted briefly, never interactive.
+  const locked = studio ? !working : !selected;
   useLayoutEffect(() => {
     if (surface.current) surface.current.inert = locked;
   }, [locked]);

@@ -34,31 +34,15 @@
   }
 }
 
-/* Live User Message Send Launch (bottom-right spring trajectory from composer) */
-@keyframes cy-msg-send-in {
-  0% {
+/* A short settle keeps text at its final size and horizontal position. */
+@keyframes cy-msg-in {
+  from {
     opacity: 0;
-    transform: translate3d(12px, 22px, 0) scale(0.92);
+    transform: translate3d(0, 6px, 0);
   }
-  65% {
+  to {
     opacity: 1;
-    transform: translate3d(-1px, -2px, 0) scale(1.012);
-  }
-  100% {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-}
-
-/* Live Assistant Message Receive Float (bottom-left gentle glide) */
-@keyframes cy-msg-receive-in {
-  0% {
-    opacity: 0;
-    transform: translate3d(-10px, 14px, 0) scale(0.965);
-  }
-  100% {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: none;
   }
 }
 
@@ -84,46 +68,9 @@
   }
 }
 
-/* Message Receipt Pill Micro-Entrance */
 @keyframes cy-receipt-in {
-  from {
-    opacity: 0;
-    transform: translateY(-4px) scale(0.95);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-}
-
-/* Composer Send Arrow Launch Recoil */
-@keyframes cy-send-arrow-launch {
-  0% {
-    transform: translateY(0) scale(1);
-    opacity: 1;
-  }
-  38% {
-    transform: translateY(-7px) scale(0.86);
-    opacity: 0;
-  }
-  42% {
-    transform: translateY(7px) scale(0.82);
-    opacity: 0;
-  }
-  100% {
-    transform: translateY(0) scale(1);
-    opacity: 1;
-  }
-}
-
-/* Composer Border/Glow Send Wave */
-@keyframes cy-composer-send-wave {
-  0% {
-    box-shadow: 0 0 0 0 rgba(99, 117, 255, 0.36);
-  }
-  100% {
-    box-shadow: 0 0 0 8px rgba(99, 117, 255, 0);
-  }
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 
 /* Crisp Pop-In for Badges, Icons, Chips & Checkmarks */

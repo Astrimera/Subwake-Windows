@@ -64,6 +64,66 @@
   box-shadow: var(--shadow-lg);
 }
 .cy-desktop-messages::backdrop { background: var(--bg-backdrop); }
+.cy-harness-legacy { color: var(--fg-secondary); font-size: 12px; }
+.cy-harness-legacy summary { width: fit-content; cursor: pointer; }
+.cy-harness-legacy[open] summary { margin-bottom: 8px; }
+.cy-harness-library[open] {
+  display: flex;
+  flex-direction: column;
+  width: min(840px, 94vw);
+  height: min(610px, 84vh);
+}
+.cy-library-heading { display: flex; flex: 1; min-width: 0; align-items: center; gap: 10px; }
+.cy-harness-library .cy-library-heading .cy-modal-title { flex: 0 1 auto; }
+.cy-library-connected {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  color: color-mix(in srgb, var(--tone-active) 60%, var(--fg-primary));
+  background: var(--accent-soft);
+  border-radius: var(--radius-sm);
+  padding: 3px 8px;
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 600;
+}
+.cy-library-body { display: grid; grid-template-columns: minmax(150px, 29%) minmax(0, 1fr); min-height: 0; flex: 1; }
+.cy-library-body nav, .cy-library-threads { min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.cy-library-body nav { padding: 10px 8px; background: var(--bg-sidebar); border-right: 1px solid var(--border-hairline); }
+.cy-library-body nav button {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  background: transparent;
+  border: 0;
+  color: var(--fg-secondary);
+  padding: 9px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: 13px;
+  width: 100%;
+}
+.cy-library-body nav button span, .cy-library-body section > p {
+  text-align: left;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cy-library-body nav button span { flex: 1; }
+.cy-library-body nav button[aria-pressed=true], .cy-library-body nav button:hover,
+.cy-library-threads .cy-harness-item:hover:not(:disabled) { background: var(--accent-soft); color: var(--tone-active); }
+.cy-library-body section { display: flex; flex-direction: column; min-height: 0; padding: 14px; gap: 10px; }
+.cy-library-body section > p { margin: 0; flex: none; }
+.cy-library-threads > p { text-align: center; padding: 18px; font-size: 13px; color: var(--fg-secondary); }
+@media (max-width: 610px) {
+  .cy-library-heading { flex-direction: column; align-items: flex-start; gap: 4px; }
+  .cy-library-heading .cy-modal-title { max-width: 100%; }
+  .cy-harness-library .cy-modal-header { gap: 6px; padding: 12px; }
+  .cy-library-body { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .cy-library-body nav { display: flex; border-right: none; }
+  .cy-library-body nav button { width: auto; max-width: 200px; flex: none; }
+}
 .cy-desktop-messages .cy-modal-title {
   flex: 1;
   min-width: 0;

@@ -1,7 +1,39 @@
-import type { DesktopHarnessSession, V1AcpWorker, V1ChatSettings, V1DetectedCliAgent } from "../types/protocol";
+import type { DesktopHarnessProject, DesktopHarnessSession, V1AcpWorker, V1ChatSettings, V1DetectedCliAgent } from "../types/protocol";
 
 export function isDesktopWorker(worker?: V1AcpWorker | null) {
   return worker?.protocol === "desktop";
+}
+
+// Prefer a native project id. Older Codex and Code transcripts often only
+// have a cwd, so merge that directory with a known project where possible.
+function rootKey(root: string) {
+  const path = root.replace(/^\\\\\?\\/, "").replace(/\\/g, "/").replace(/\/+$/, "");
+  return /^[a-z]:/i.test(path) ? path.toLowerCase() : path;
+}
+
+export function desktopLibrary(projects: DesktopHarnessProject[], sessions: DesktopHarnessSession[]) {
+  const groups = new Map<string, { name: string; roots: string[]; count: number }>();
+  const byPath = new Map<string, string>();
+  for (const project of projects) {
+    const key = "project:" + project.id;
+    const roots = project.roots.filter(Boolean);
+    groups.set(key, { name: project.name || roots[0] || project.id, roots, count: 0 });
+    for (const root of roots) if (!byPath.has(rootKey(root))) byPath.set(rootKey(root), key);
+  }
+  const rows = sessions.map(session => {
+    const id = "project:" + session.project_id;
+    const path = session.cwd && rootKey(session.cwd);
+    const key = session.project_id && groups.has(id) ? id : path ? byPath.get(path) || "root:" + path : "other";
+    if (!groups.has(key)) {
+      const root = session.cwd;
+      const name = root?.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || root || "";
+      groups.set(key, { name, roots: root ? [root] : [], count: 0 });
+    }
+    const group = groups.get(key)!;
+    group.count++;
+    return { session, key, group };
+  });
+  return { groups, rows };
 }
 
 export function desktopProduct(kind: string) {
@@ -21,8 +53,13 @@ export function harnessTarget(kind: string, command: string) {
     && ids.every(id => uuid.test(id) && /[1-9a-f]/.test(id));
 }
 
+export function isHarnessApp(worker?: V1AcpWorker | null) {
+  return !!worker && isDesktopWorker(worker) && /^(chatgpt|antigravity|claude)-desktop$/.test(worker.kind)
+    && worker.command === `harness:${worker.kind}:app`;
+}
+
 export function isHarnessWorker(worker?: V1AcpWorker | null) {
-  return !!worker && isDesktopWorker(worker) && harnessTarget(worker.kind, worker.command);
+  return !!worker && isDesktopWorker(worker) && (isHarnessApp(worker) || harnessTarget(worker.kind, worker.command));
 }
 
 // Desktop can replace a Code listing without replacing the underlying transcript.
@@ -69,7 +106,8 @@ export function desktopSuggestions(
   for (const app of detected) {
     if (app.default_protocol !== "desktop") continue;
     const peers = desktopPeers(app, workers);
-    if (!peers.length && (workers.some(w => w.kind === app.kind) || (!app.available && !app.installed))) continue;
+    if (workers.some(w => w.kind === app.kind && isHarnessApp(w))) continue;
+    if (!peers.length && !app.available && !app.installed) continue;
     const state = peers.length ? "online" : app.available ? "open" : "installed";
     const key = app.kind + ":" + state;
     if (!dismissed.has(key)) {

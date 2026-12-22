@@ -2,7 +2,6 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 import {
-  MAX_PROMPT_INJECTION_BYTES,
   PROMPT_INJECTION_LAYERS,
   estimatePromptMetrics,
   isPresetActiveForChat,
@@ -84,8 +83,6 @@ export function ComposerPromptInjectionPopover({
   const customDirty = customDraft !== chatNorm.content;
   const customMetrics = useMemo(() => estimatePromptMetrics(customDraft), [customDraft]);
   const oneShotMetrics = useMemo(() => estimatePromptMetrics(oneShotPrefix), [oneShotPrefix]);
-  const customTooLarge = customMetrics.bytes > MAX_PROMPT_INJECTION_BYTES;
-  const oneShotTooLarge = oneShotMetrics.bytes > MAX_PROMPT_INJECTION_BYTES;
 
   const commitChat = async (next: V1ChatPromptInjection) => {
     if (!onSaveChatInjection || saving) return;
@@ -130,7 +127,6 @@ export function ComposerPromptInjectionPopover({
   };
 
   const handleSaveCustomText = () => {
-    if (customTooLarge) return;
     void commitChat({
       ...chatNorm,
       enabled: customDraft.trim().length > 0 ? true : chatNorm.enabled,
@@ -193,12 +189,7 @@ export function ComposerPromptInjectionPopover({
             <div className="cy-pi-pop-sec-right">
               {oneShotPrefix.trim().length > 0 ? (
                 <>
-                  <span
-                    className={cn(
-                      "cy-pi-metrics cy-tabular",
-                      oneShotTooLarge && "is-error"
-                    )}
-                  >
+                  <span className="cy-pi-metrics cy-tabular">
                     ~{oneShotMetrics.approxTokens} tok
                   </span>
                   <button
@@ -219,9 +210,6 @@ export function ComposerPromptInjectionPopover({
             value={oneShotPrefix}
             onChange={(e) => onChangeOneShotPrefix(e.target.value)}
           />
-          {oneShotTooLarge ? (
-            <div className="cy-pi-field-error">{t("promptInjection.contentTooLarge")}</div>
-          ) : null}
         </div>
 
         {canEditChatSettings ? (
@@ -353,9 +341,6 @@ export function ComposerPromptInjectionPopover({
                 value={customDraft}
                 onChange={(e) => setCustomDraft(e.target.value)}
               />
-              {customTooLarge ? (
-                <div className="cy-pi-field-error">{t("promptInjection.contentTooLarge")}</div>
-              ) : null}
 
               <div className="cy-pi-pop-custom-foot">
                 <span className="cy-pi-metrics cy-tabular">
@@ -367,7 +352,7 @@ export function ComposerPromptInjectionPopover({
                 <button
                   type="button"
                   className="cy-btn cy-btn-primary cy-btn-xs"
-                  disabled={!customDirty || saving || customTooLarge}
+                  disabled={!customDirty || saving}
                   onClick={handleSaveCustomText}
                 >
                   <IconSave size={11} />

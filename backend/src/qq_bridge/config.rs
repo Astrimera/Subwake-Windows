@@ -15,7 +15,9 @@ mod outgoing_tests;
 pub(crate) const DEFAULT_ONEBOT_URL: &str = "http://127.0.0.1:13001";
 pub(crate) const DEFAULT_LISTEN_PORT: u16 = 13002;
 pub(crate) const DEFAULT_MAX_ATTACHMENTS: i64 = 10;
-pub(crate) const DEFAULT_MAX_ATTACHMENT_MB: i64 = 50;
+// Kept on the v1 wire and in the legacy SQLite column for older clients.
+// Existing rows may still contain 50. File transfers no longer read it.
+const UNLIMITED_ATTACHMENT_MB: i64 = 0;
 
 #[derive(Clone, Debug)]
 pub(crate) struct QqBridgeConfig {
@@ -33,7 +35,6 @@ pub(crate) struct QqBridgeConfig {
     pub onebot_token: String,
     pub event_secret: String,
     pub max_attachments: i64,
-    pub max_attachment_mb: i64,
     pub updated_at: i64,
 }
 
@@ -54,7 +55,6 @@ impl Default for QqBridgeConfig {
             onebot_token: String::new(),
             event_secret: String::new(),
             max_attachments: DEFAULT_MAX_ATTACHMENTS,
-            max_attachment_mb: DEFAULT_MAX_ATTACHMENT_MB,
             updated_at: 0,
         }
     }
@@ -77,7 +77,7 @@ impl QqBridgeConfig {
             has_onebot_token: !self.onebot_token.is_empty(),
             has_event_secret: !self.event_secret.is_empty(),
             max_attachments: self.max_attachments,
-            max_attachment_mb: self.max_attachment_mb,
+            max_attachment_mb: UNLIMITED_ATTACHMENT_MB,
             updated_at: self.updated_at,
         }
     }
@@ -122,7 +122,8 @@ pub struct QqBridgeConfigPatch {
     #[serde(default)]
     pub regenerate_secrets: bool,
     pub max_attachments: Option<i64>,
-    pub max_attachment_mb: Option<i64>,
+    #[serde(rename = "max_attachment_mb")]
+    pub _legacy_attachment_limit: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -240,7 +241,6 @@ struct ConfigRow {
     onebot_token_blob: Option<Vec<u8>>,
     event_secret_blob: Option<Vec<u8>>,
     max_attachments: i64,
-    max_attachment_mb: i64,
     updated_at: i64,
 }
 
@@ -360,7 +360,6 @@ pub(crate) async fn load_config(store: &Store) -> Result<QqBridgeConfig> {
         onebot_token,
         event_secret,
         max_attachments: row.max_attachments.clamp(1, 20),
-        max_attachment_mb: row.max_attachment_mb.clamp(1, 200),
         updated_at: row.updated_at,
     })
 }
@@ -399,9 +398,18 @@ async fn write_config(store: &Store, cfg: &QqBridgeConfig) -> Result<QqBridgeCon
     };
     let ts = now();
     let max_attachments = cfg.max_attachments.clamp(1, 20);
-    let max_attachment_mb = cfg.max_attachment_mb.clamp(1, 200);
 
     let mut tx = store.write().await?;
+    let route_changed: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM qq_bridge_config WHERE id=1 AND (qq_account!=? OR onebot_url!=?))",
+    )
+    .bind(cfg.qq_account.trim())
+    .bind(&onebot_url)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !cfg.enabled || route_changed {
+        super::groups::cancel(&mut tx, None).await?;
+    }
     for user in &allowed_users {
         let conflict: Option<String> = sqlx::query_scalar(
             "SELECT c.title FROM qq_bridge_chat_bindings b
@@ -455,7 +463,7 @@ async fn write_config(store: &Store, cfg: &QqBridgeConfig) -> Result<QqBridgeCon
     .bind(onebot_blob)
     .bind(event_blob)
     .bind(max_attachments)
-    .bind(max_attachment_mb)
+    .bind(UNLIMITED_ATTACHMENT_MB)
     .bind(ts)
     .execute(&mut *tx)
     .await?;
@@ -478,7 +486,6 @@ async fn write_config(store: &Store, cfg: &QqBridgeConfig) -> Result<QqBridgeCon
         onebot_token: cfg.onebot_token.trim().to_owned(),
         event_secret: cfg.event_secret.trim().to_owned(),
         max_attachments,
-        max_attachment_mb,
         updated_at: ts,
     })
 }
@@ -524,9 +531,6 @@ pub(crate) async fn apply_patch(
     }
     if let Some(v) = patch.max_attachments {
         cfg.max_attachments = v;
-    }
-    if let Some(v) = patch.max_attachment_mb {
-        cfg.max_attachment_mb = v;
     }
     if patch.regenerate_secrets {
         cfg.onebot_token = generate_secret();
@@ -705,7 +709,7 @@ pub(crate) async fn has_any_recipients(store: &Store, cfg: &QqBridgeConfig) -> R
     if !cfg.allowed_users.is_empty() {
         return Ok(true);
     }
-    has_any_chat_bindings(store).await
+    Ok(has_any_chat_bindings(store).await? || super::groups::has_active(store, &cfg.qq_account).await?)
 }
 
 pub(crate) async fn is_authorized_qq_user(
@@ -932,7 +936,7 @@ pub(crate) async fn upsert_chat_binding(
         .bind(token_blob)
         .bind(secret_blob)
         .bind(cfg.max_attachments)
-        .bind(cfg.max_attachment_mb)
+        .bind(UNLIMITED_ATTACHMENT_MB)
         .bind(ts)
         .execute(&mut *tx)
         .await?;
@@ -1568,9 +1572,6 @@ fn import_from_bridge_json(base_dir: &Path, config_file: &Path) -> Result<Import
     }
     if let Some(max_a) = parsed.get("max_attachments").and_then(Value::as_i64) {
         cfg.max_attachments = max_a.clamp(1, 20);
-    }
-    if let Some(max_mb) = parsed.get("max_attachment_mb").and_then(Value::as_i64) {
-        cfg.max_attachment_mb = max_mb.clamp(1, 200);
     }
     let mut roots = Vec::new();
     if let Some(arr) = parsed.get("send_roots").and_then(Value::as_array) {

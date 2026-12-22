@@ -7,6 +7,84 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use std::collections::HashMap;
 
 pub(crate) const MAX_TOOL_CONTEXT_IMAGES: usize = 12;
+const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Plan the visible frames before reading any image bytes. Replaying a trailing
+/// window one frame at a time changes an old tool result on every new capture.
+/// Instead grow a batch by appending, keeping one comparison frame on rollover.
+/// The plan is derived from history, so a reconnect needs no in-memory cursor.
+#[derive(Default)]
+struct ToolImages {
+    frames: Vec<(usize, usize, bool)>,
+    bytes: usize,
+}
+
+impl ToolImages {
+    fn push(&mut self, index: usize, size: usize, capture: bool, budget: usize) {
+        if size > budget {
+            return;
+        }
+        if capture && (self.frames.len() == MAX_TOOL_CONTEXT_IMAGES || self.bytes + size > budget) {
+            let last = self.frames.iter().rposition(|&(_, _, screen)| screen);
+            if let Some(last) = last {
+                let keep = self.frames[last].0;
+                self.frames.retain(|&(i, _, screen)| !screen || i == keep);
+                self.bytes = self.frames.iter().map(|&(_, n, _)| n).sum();
+            }
+        }
+        while self.frames.len() >= MAX_TOOL_CONTEXT_IMAGES || self.bytes + size > budget {
+            self.bytes -= self.frames.remove(0).1;
+        }
+        self.frames.push((index, size, capture));
+        self.bytes += size;
+    }
+}
+
+fn is_capture(tool: &str) -> bool {
+    matches!(tool, crate::computer::TOOL | crate::browser::TOOL)
+}
+
+/// Candidates are newest first. Ordinary document inspection keeps the
+/// previous most-recent-first behavior, including the shared byte limit.
+fn select_images(images: &[(File, Option<&str>)]) -> Vec<usize> {
+    let batch = images.iter().any(|(_, tool)| tool.is_some_and(is_capture));
+    let mut selected = Vec::new();
+    let mut remaining = MAX_IMAGE_BYTES;
+    let mut tools_left = MAX_TOOL_CONTEXT_IMAGES;
+    let mut reserved = 0;
+    for (index, (file, tool)) in images.iter().enumerate() {
+        let size = file.bytes as usize;
+        if size > remaining {
+            continue;
+        }
+        if tool.is_some() {
+            if batch {
+                // Older uploads must not crowd out a newer screen, even if its
+                // size varies between frames. Budget for the largest eligible one.
+                reserved = reserved.max(size);
+                continue;
+            }
+            if tools_left == 0 {
+                continue;
+            }
+            tools_left -= 1;
+        }
+        if size <= remaining - reserved {
+            remaining -= size;
+            selected.push(index);
+        }
+    }
+    if batch {
+        let mut tools = ToolImages::default();
+        for (index, (file, tool)) in images.iter().enumerate().rev() {
+            if let Some(name) = tool {
+                tools.push(index, file.bytes as usize, is_capture(name), remaining);
+            }
+        }
+        selected.extend(tools.frames.iter().map(|f| f.0));
+    }
+    selected
+}
 
 impl Store {
     pub async fn context_files(
@@ -16,13 +94,12 @@ impl Store {
         attach_images: bool,
     ) -> Result<HashMap<String, ContextFile>> {
         let mut result = HashMap::new();
-        let mut bytes_left = 8 * 1024 * 1024;
-        let mut tool_images_left = MAX_TOOL_CONTEXT_IMAGES;
+        let mut images = Vec::new();
         for item in history.iter().rev() {
-            let (is_tool, files): (bool, Vec<&str>) = match item {
-                Item::User { files, .. } => (false, files.iter().map(String::as_str).collect()),
-                Item::Tool { output, .. } => (
-                    true,
+            let (tool, files): (Option<&str>, Vec<&str>) = match item {
+                Item::User { files, .. } => (None, files.iter().map(String::as_str).collect()),
+                Item::Tool { name, output, .. } => (
+                    Some(name),
                     output["artifact_files"]
                         .as_array()
                         .into_iter()
@@ -40,33 +117,30 @@ impl Store {
                 if file.chat_id != chat && !self.shared_task_artifact(chat, item, &file).await? {
                     continue;
                 }
-                let image = if attach_images
-                    && (!is_tool || tool_images_left > 0)
-                    && file.media_type.starts_with("image/")
-                    && file.media_type != "image/svg+xml"
-                    && file.bytes as usize <= bytes_left
-                {
-                    let content = self.file_bytes(&file).await?;
-                    bytes_left -= content.len();
-                    if is_tool {
-                        tool_images_left -= 1;
-                    }
-                    Some(format!(
-                        "data:{};base64,{}",
-                        file.media_type,
-                        STANDARD.encode(content)
-                    ))
-                } else {
-                    None
-                };
                 result.insert(
                     id.to_owned(),
                     ContextFile {
-                        name: file.name,
-                        media_type: file.media_type,
-                        image,
+                        name: file.name.clone(),
+                        media_type: file.media_type.clone(),
+                        image: None,
                     },
                 );
+                if attach_images
+                    && file.media_type.starts_with("image/")
+                    && file.media_type != "image/svg+xml"
+                    && file.bytes as usize <= MAX_IMAGE_BYTES
+                {
+                    images.push((file, tool));
+                }
+            }
+        }
+        for index in select_images(&images) {
+            let file = &images[index].0;
+            let content = self.file_bytes(file).await?;
+            if let Some(entry) = result.get_mut(&file.id) {
+                entry.image = Some(format!(
+                    "data:{};base64,{}", file.media_type, STANDARD.encode(content)
+                ));
             }
         }
         Ok(result)
@@ -94,6 +168,77 @@ impl Store {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn rolling_captures_only_replace_an_old_prefix_at_batch_boundaries() {
+        let mut plan = ToolImages::default();
+        let mut rotations = 0;
+        for i in 0..155 {
+            let old = plan.frames.clone();
+            plan.push(i, 250_000, true, MAX_IMAGE_BYTES);
+            assert!(plan.frames.len() <= MAX_TOOL_CONTEXT_IMAGES);
+            assert!(plan.bytes <= MAX_IMAGE_BYTES);
+            assert_eq!(plan.frames.last().unwrap().0, i);
+            if !plan.frames.starts_with(&old) {
+                rotations += 1;
+                assert_eq!(old.len(), MAX_TOOL_CONTEXT_IMAGES);
+                assert_eq!(plan.frames.len(), 2);
+                assert_eq!(plan.frames[0].0, i - 1);
+            }
+        }
+        assert_eq!(rotations, 13);
+    }
+
+    #[test]
+    fn capture_batch_respects_bytes_and_keeps_manual_images_when_possible() {
+        let mut plan = ToolImages::default();
+        plan.push(0, 2, false, 8);
+        plan.push(1, 3, true, 8);
+        plan.push(2, 3, true, 8);
+        assert_eq!(plan.bytes, 8);
+        plan.push(3, 1, true, 8);
+        assert_eq!(plan.frames, [(0, 2, false), (2, 3, true), (3, 1, true)]);
+        plan.push(4, 9, true, 8);
+        assert_eq!(plan.bytes, 6);
+        plan.push(5, 8, true, 8);
+        assert_eq!(plan.frames, [(5, 8, true)]);
+        assert_eq!(plan.bytes, 8);
+    }
+
+    #[test]
+    fn a_large_old_upload_cannot_hide_the_latest_screen() {
+        let file = |size| File {
+            id: String::new(),
+            chat_id: String::new(),
+            run_id: None,
+            name: String::new(),
+            media_type: "image/png".into(),
+            bytes: size as i64,
+            sha256: String::new(),
+            workspace_path: None,
+            created_at: 0,
+        };
+        let screen = Some(crate::computer::TOOL);
+        assert_eq!(
+            select_images(&[(file(200), screen), (file(MAX_IMAGE_BYTES), None)]),
+            [0]
+        );
+        assert_eq!(
+            select_images(&[(file(MAX_IMAGE_BYTES), None), (file(200), screen)]),
+            [0]
+        );
+        assert_eq!(
+            select_images(&[(file(200), screen), (file(MAX_IMAGE_BYTES - 200), None)]),
+            [1, 0]
+        );
+        assert_eq!(
+            select_images(&[
+                (file(200), Some("view_image")),
+                (file(MAX_IMAGE_BYTES), None)
+            ]),
+            [0]
+        );
+    }
 
     // Minimal valid 1x1 PNG signature bytes recognized by `raster_media`
     const PNG_BYTES: &[u8] = &[

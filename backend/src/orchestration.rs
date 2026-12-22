@@ -7,7 +7,6 @@ use sqlx::SqliteConnection;
 use std::collections::BTreeMap;
 
 const PREF_KEY: &str = "orchestration_settings";
-const MAX_RULE_LEN: usize = 4_000;
 const MAX_LIST_ITEMS: usize = 24;
 const MAX_ITEM_LEN: usize = 200;
 
@@ -372,12 +371,9 @@ fn sanitize_role_rules(raw: BTreeMap<String, String>) -> Result<BTreeMap<String,
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.len() > MAX_RULE_LEN || trimmed.contains('\0') {
-            return Err(Fault::invalid(format!(
-                "role rule for {} exceeds {MAX_RULE_LEN} bytes or contains NUL",
-                role.as_str()
-            )));
-        }
+        crate::store::prompt_injection::validate_prompt_text(
+            &format!("role rule for {}", role.as_str()), trimmed,
+        )?;
         clean.insert(role.as_str().to_owned(), trimmed.to_owned());
     }
     Ok(clean)
@@ -605,7 +601,9 @@ impl Store {
             current.ask_first_checklist = sanitize_string_list(list, "ask_first_checklist")?;
         }
         if let Some(rules) = update.global_rules {
-            current.global_rules = normalize_opt_str(Some(rules), MAX_RULE_LEN, "global_rules")?;
+            crate::store::prompt_injection::validate_prompt_text("global_rules", &rules)?;
+            let trimmed = rules.trim();
+            current.global_rules = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         }
         if let Some(role_rules) = update.role_rules {
             current.role_rules = sanitize_role_rules(role_rules)?;

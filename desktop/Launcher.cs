@@ -15,7 +15,7 @@ internal static class Launcher
         }
         try
         {
-            LaunchDesktop();
+            LaunchDesktop(arguments.Length == 1 && arguments[0] == "--new-chat");
         }
         catch (Exception error)
         {
@@ -23,7 +23,7 @@ internal static class Launcher
         }
     }
 
-    internal static int LaunchDesktop()
+    internal static int LaunchDesktop(bool newChat = false)
     {
         string root = AppDomain.CurrentDomain.BaseDirectory;
         string installedAppDir = Path.Combine(root, "app");
@@ -92,6 +92,7 @@ internal static class Launcher
             start.Arguments = "--user-data-dir=\"" + profile + "\"";
         }
 
+        if (newChat) start.Arguments += " --new-chat";
         start.EnvironmentVariables["SUBWAKE_DATA_DIR"] = v1DataDir;
         start.EnvironmentVariables["SUBWAKE_BACKEND_EXE"] = v1BackendExe;
         if (installCfg != null && !string.IsNullOrEmpty(installCfg.CoordinatorName)

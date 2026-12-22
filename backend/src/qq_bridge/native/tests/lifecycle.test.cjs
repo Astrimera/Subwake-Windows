@@ -132,3 +132,47 @@ test("the native driver keeps SDK stdout out of the protocol", { timeout: 10000 
   assert.deepEqual(await closed, [0, null]);
   assert.equal(stdout.join(""), noise);
 });
+
+test("group subscriptions filter inbound records and never resolve a group as a friend", async () => {
+  let listener;
+  const packets = [];
+  const kernel = new Kernel({}, os.tmpdir(), (event) => packets.push(event));
+  kernel.phase = "logged_in";
+  kernel.self = { uin: "100000001", uid: "u_me" };
+  kernel.resolveUin = () => assert.fail("group routed as a private peer");
+  const service = {
+    addKernelMsgListener: (value) => { listener = value; },
+    generateMsgUniqueId: (chatType) => { assert.equal(chatType, 2); return "1234567890123456790"; },
+    sendMsg: async (id, peer, elements) => {
+      assert.deepEqual(peer, { chatType: 2, peerUid: "600000001", guildId: "" });
+      assert.equal(elements[0].textElement.content, "[CQ:at,qq=all]");
+      assert.equal(elements[0].textElement.atType, 0);
+      listener.onMsgInfoListUpdate([{ msgId: id, sendStatus: 2 }]);
+      return { result: 0 };
+    },
+  };
+  kernel.session = { getMsgService: () => service, getMSFService: () => ({ getServerTime: () => 1 }) };
+  kernel.transfers = new Transfers(kernel);
+  const event = { chatType: 2, peerUid: "600000001", senderUin: "200000002", msgId: "1234", elements: [
+    { textElement: { atType: 2, atNtUid: "u_me", content: "@Me" } },
+    { fileElement: { fileName: "never-forward-this" } },
+    { textElement: { content: "Hi" } },
+  ] };
+  listener.onRecvMsg([event]);
+  assert.equal(packets.length, 0);
+  const account = kernel.self.uin;
+  const params = { account, group_id: event.peerUid, text: "[CQ:at,qq=all]" };
+  await assert.rejects(kernel.call("send_group_text", params), /group_disabled/);
+  await kernel.call("set_groups", { account, groups: [event.peerUid] });
+  listener.onRecvMsg([{ ...event, peerUid: "600000002" }, event]);
+  assert.equal(packets.length, 1);
+  assert.equal(packets[0].record.elements.length, 2);
+  assert.equal(packets[0].self_uid, "u_me");
+  assert.ok(!JSON.stringify(packets).includes("never-forward-this"));
+  await assert.rejects(kernel.call("send_group_text", { ...params, account: "100000002" }), /group_disabled/);
+  assert.equal((await kernel.call("send_group_text", params)).message_id, "1234567890123456790");
+  await kernel.call("set_groups", { account, groups: [] });
+  listener.onRecvMsg([event]);
+  assert.equal(packets.length, 1);
+  await assert.rejects(kernel.call("send_group_text", params), /group_disabled/);
+});

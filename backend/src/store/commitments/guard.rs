@@ -193,6 +193,9 @@ pub(in crate::store) async fn block_reason(
     name: &str,
     args: &Value,
 ) -> Result<Option<&'static str>> {
+    if let Some(reason) = crate::store::project_goals::block_reason(db, run, name, args).await? {
+        return Ok(Some(reason));
+    }
     if stale_reference(db, run, name, args).await? {
         return Ok(Some("stale_work_reference"));
     }

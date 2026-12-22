@@ -13,10 +13,11 @@ import type {
 } from "../../types/protocol";
 import { cn, formatCliElapsed } from "../../lib/format";
 import { formatCommandArgs, parseCommandArgs } from "../../lib/commandArgs";
-import { desktopBinding, desktopTextValid, desktopPeers, desktopWorkerName, harnessBinding, isDesktopWorker, isHarnessWorker } from "../../lib/desktopWorkers";
+import { desktopBinding, desktopTextValid, desktopPeers, desktopWorkerName, harnessBinding, isDesktopWorker, isHarnessApp, isHarnessWorker } from "../../lib/desktopWorkers";
 import type { DesktopPromptTarget } from "../../lib/desktopWorkers";
 import { DesktopMessages } from "../DesktopMessages";
-import { DesktopMode, DesktopSessionPicker, DirectConnectButton } from "../DesktopSessionPicker";
+import { DesktopHarnessBrowser } from "../DesktopHarnessBrowser";
+import { DesktopMode, DesktopSessionPicker } from "../DesktopSessionPicker";
 import { WorkerRemovalDialog } from "../WorkerRemovalDialog";
 import { parseCliEnvironment } from "../../lib/cliEnvironment";
 import { checkSelectedWorkers, currentCliChecks } from "../../lib/cliChecks";
@@ -50,6 +51,7 @@ import {
 export interface StartCliChatOptions {
   requestId?: string;
   workerId: string;
+  desktopCommand?: string;
   workerName?: string;
   projectId?: string | null;
   projectRoot?: string | null;
@@ -264,9 +266,9 @@ export function CliWorkersPanel({
 }: CliWorkersPanelProps) {
   const { t } = useI18n();
   const [workers, setWorkers] = useState<V1AcpWorker[]>([]);
-  const [previewId, setPreviewId] = useState<string | null>(null);
-  const previewWorker = workers.find(w => w.id === previewId);
-  const closePreview = useCallback(() => setPreviewId(null), []);
+  const [preview, setPreview] = useState<{ id: string; justConnected?: boolean } | null>(null);
+  const previewWorker = workers.find(w => w.id === preview?.id);
+  const closePreview = useCallback(() => setPreview(null), []);
   const [detected, setDetected] = useState<V1DetectedCliAgent[]>([]);
   const [serverActiveTurns, setServerActiveTurns] = useState<V1CliActiveTurn[]>([]);
   const [recentSessions, setRecentSessions] = useState<V1CliSessionOverview[]>([]);
@@ -450,7 +452,7 @@ export function CliWorkersPanel({
   ]), [detected, workers]);
   const enabledWorkers = useMemo(() => workers.filter((w) => w.enabled), [workers]);
   const launchWorkers = useMemo(() => enabledWorkers.filter((w) =>
-    !isDesktopWorker(w) || (peerLabels.has(w.command) && !latestSessionByWorker.has(w.id) && !activeTurnsByWorker.has(w.id))
+    !isDesktopWorker(w) || isHarnessApp(w) || (peerLabels.has(w.command) && !latestSessionByWorker.has(w.id) && !activeTurnsByWorker.has(w.id))
   ), [enabledWorkers, peerLabels, latestSessionByWorker, activeTurnsByWorker]);
   const readyIds = useMemo(() => new Set(enabledWorkers.filter((w) =>
     probeResults[w.id]?.ok === true && (!isDesktopWorker(w) || peerLabels.has(w.command))
@@ -586,7 +588,7 @@ export function CliWorkersPanel({
         await workApi.resetAcpSession(session.task_id);
         setRecentSessions((prev) => prev.filter((s) => s.task_id !== session.task_id));
         const worker = workers.find((w) => w.id === session.worker_id);
-        onNotify?.(t(isDesktopWorker(worker) ? "cli.peerReleased" : "cli.resetDone"), "success");
+        onNotify?.(t(isDesktopWorker(worker) && !isHarnessApp(worker) ? "cli.peerReleased" : "cli.resetDone"), "success");
       } catch (err) {
         onNotify?.(err instanceof Error ? err.message : String(err), "error");
       } finally {
@@ -616,7 +618,7 @@ export function CliWorkersPanel({
     async (worker: V1AcpWorker) => {
       if (!onStartCliChat || launching) return;
       setLaunching(true);
-      const project = isDesktopWorker(worker) ? undefined : projects[0];
+      const project = isDesktopWorker(worker) && !isHarnessApp(worker) ? undefined : projects[0];
       try {
         await onStartCliChat({
           workerId: worker.id,
@@ -709,6 +711,7 @@ export function CliWorkersPanel({
 
   const selectedWorker = launchWorkers.find((w) => w.id === launchForm?.workerId);
   const desktopLaunch = isDesktopWorker(selectedWorker);
+  const fixedDesktop = desktopLaunch && !isHarnessApp(selectedWorker);
   const invalidDesktopPrompt = desktopLaunch && !desktopTextValid(launchForm?.prompt || "");
 
   const handleSubmitLaunch = useCallback(
@@ -726,10 +729,10 @@ export function CliWorkersPanel({
       setLaunching(true);
       try {
         const chosenProj =
-          !desktopLaunch && launchForm.projectMode === "project"
+          !fixedDesktop && launchForm.projectMode === "project"
             ? projects.find((p) => p.id === launchForm.projectId)
             : null;
-        if (!desktopLaunch && launchForm.projectMode === "project" && !chosenProj) {
+        if (!fixedDesktop && launchForm.projectMode === "project" && !chosenProj) {
           throw new Error(t("chat.draftProjectMissing"));
         }
         await onStartCliChat({
@@ -738,11 +741,11 @@ export function CliWorkersPanel({
           workerName: worker.name,
           projectId: chosenProj?.id ?? null,
           projectRoot:
-            !desktopLaunch && launchForm.projectMode === "custom"
+            !fixedDesktop && launchForm.projectMode === "custom"
               ? launchForm.customRoot.trim() || null
               : chosenProj?.cwd ?? null,
           projectLabel:
-            !desktopLaunch && launchForm.projectMode === "custom"
+            !fixedDesktop && launchForm.projectMode === "custom"
               ? launchForm.customLabel.trim() || null
               : chosenProj?.label ?? null,
           title: launchForm.title.trim() || undefined,
@@ -757,7 +760,7 @@ export function CliWorkersPanel({
         setLaunching(false);
       }
     },
-    [launchForm, launching, onNotify, onStartCliChat, projects, selectedWorker, desktopLaunch, invalidDesktopPrompt, t]
+    [launchForm, launching, onNotify, onStartCliChat, projects, selectedWorker, desktopLaunch, fixedDesktop, invalidDesktopPrompt, t]
   );
 
   const openCreateForm = useCallback(() => {
@@ -789,6 +792,28 @@ export function CliWorkersPanel({
     if (!target) void loadAll();
   }, [loadAll, workers]);
 
+  const connectApp = useCallback(async (app: V1DetectedCliAgent) => {
+    const current = workers.find(w => isHarnessApp(w) && w.kind === app.kind);
+    setConnectingKind(app.kind);
+    setBindingError(null);
+    try {
+      const saved = current
+        ? current.enabled ? current : await workApi.updateAcpWorker(current.id, { enabled: true, expected_updated_at: current.updated_at })
+        : await workApi.createAcpWorker({
+          name: desktopWorkerName(app.name, undefined, workers), kind: app.kind, command: `harness:${app.kind}:app`,
+          protocol: "desktop", args: [], env: {}, enabled: true,
+        });
+      await loadAll();
+      setPreview({ id: saved.id, justConnected: !current?.enabled });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setBindingError(message);
+      onNotify?.(message, "error");
+    } finally {
+      setConnectingKind(null);
+    }
+  }, [workers, loadAll, onNotify]);
+
   const scannedTarget = useRef(desktopTarget);
   const handledTarget = useRef<DesktopPromptTarget | null>(null);
   useEffect(() => {
@@ -802,9 +827,9 @@ export function CliWorkersPanel({
     const app = detected.find(d => d.default_protocol === "desktop" && d.kind === desktopTarget.kind);
     if (!app) return;
     handledTarget.current = desktopTarget;
-    openDesktopForm(app, desktopTarget, !desktopTarget.command && !desktopPeers(app, workers).length);
+    void connectApp(app);
     onDesktopTargetHandled?.();
-  }, [desktopTarget, detected, loading, loadAll, openDesktopForm, onDesktopTargetHandled, workers]);
+  }, [desktopTarget, detected, loading, loadAll, connectApp, onDesktopTargetHandled]);
 
   const openEditForm = useCallback((w: V1AcpWorker) => {
     if (isDesktopWorker(w)) {
@@ -1071,7 +1096,10 @@ export function CliWorkersPanel({
           }}
         />
       )}
-      {previewWorker && isDesktopWorker(previewWorker) && (
+      {previewWorker && isHarnessApp(previewWorker) ? (
+        <DesktopHarnessBrowser key={previewWorker.id} worker={previewWorker}
+          justConnected={preview?.justConnected} onClose={closePreview} />
+      ) : previewWorker && isDesktopWorker(previewWorker) && (
         <DesktopMessages key={previewWorker.id + previewWorker.command} worker={previewWorker} onClose={closePreview} />
       )}
       {/* Top Action Banner */}
@@ -1292,9 +1320,7 @@ export function CliWorkersPanel({
           {!desktopForm && bindingError && <p className="cy-alert cy-alert-error">{bindingError}</p>}
           <div className="cy-cli-grid cy-harness-grid">
             {desktopApps.map((app) => {
-              const directCount = workers.filter(w => isHarnessWorker(w) && w.kind === app.kind).length;
-              const count = desktopPeers(app).length;
-              const free = desktopPeers(app, workers).length;
+              const connected = workers.find(w => isHarnessApp(w) && w.kind === app.kind);
               return (
                 <div key={app.kind} className="cy-cli-item-card">
                   <div className="cy-cli-item-head">
@@ -1304,27 +1330,31 @@ export function CliWorkersPanel({
                     </div>
                   </div>
                   <div className="cy-cli-tags-row">
-                    <span className="cy-tag" data-tone={count ? "done" : "accent"}>
-                      {count ? t("cli.peerCount", { n: count }) : t(app.available ? "cli.appOpen" : app.installed ? "cli.appInstalled" : "cli.notDetected")}
+                    <span className="cy-tag" data-tone={connected?.enabled ? "mint" : "accent"}>
+                      {t(connected?.enabled ? "cli.appConnected" : app.available ? "cli.appOpen" : app.installed ? "cli.appInstalled" : "cli.notDetected")}
                     </span>
-                    {count > 0 && !free && <span className="cy-tag">{t("cli.allBound")}</span>}
-                    {directCount > 0 && <span className="cy-tag" data-tone="mint">
-                      {t("cli.directCount", { count: directCount })}
-                    </span>}
                   </div>
                   <div className="cy-cli-item-footer cy-harness-actions">
-                    <DirectConnectButton disabled={loading} onConnect={() => openDesktopForm(app, undefined, true)} />
-                    <button
-                      type="button"
-                      className="cy-btn cy-btn-sm"
-                      disabled={loading}
-                      onClick={() => openDesktopForm(app)}
-                    >
-                      <span>MCP · </span>
-                      <span>{t(!free ? "cli.setupPeer" : connectedKinds.has(app.kind) ? "cli.bindAnother" : "cli.bindPeer")}</span>
+                    {connected?.enabled ? <>
+                      <button type="button" className="cy-btn cy-btn-sm cy-btn-mint" onClick={() => openLaunchModal(connected)}>
+                        <IconChat size={12} />{t("cli.appNew")}
+                      </button>
+                      <button type="button" className="cy-btn cy-btn-sm" onClick={() => setPreview({ id: connected.id })}>
+                        <IconFolderOpen size={13} />{t("cli.appLibrary")}
+                      </button>
+                    </> : <button type="button" className="cy-btn cy-btn-sm cy-btn-mint"
+                      disabled={loading || !!connectingKind} onClick={() => void connectApp(app)}>
+                      {connectingKind === app.kind ? <IconRefresh size={12} className="cy-spin" /> : <IconMonitor size={12} />}
+                      {t("cli.appConnect")}
+                    </button>}
+                  </div>
+                  <details className="cy-harness-legacy">
+                    <summary>{t("cli.appLegacy")}</summary>
+                    <button type="button" className="cy-btn cy-btn-sm" disabled={loading} onClick={() => openDesktopForm(app)}>
+                      {t(desktopPeers(app, workers).length ? "cli.bindPeer" : "cli.setupPeer")}
                     </button>
                     <DesktopConfig app={app} />
-                  </div>
+                  </details>
                 </div>
               );
             })}
@@ -1359,7 +1389,7 @@ export function CliWorkersPanel({
                         {t("cli.newChat")}
                       </h3>
                       <p className="cy-modal-subtitle">
-                        {t(isHarnessWorker(selectedWorker) ? "cli.directLaunch" : desktopLaunch ? "cli.desktopLaunch" : "cli.startHelp")}
+                        {t(isHarnessApp(selectedWorker) ? "cli.appLaunch" : isHarnessWorker(selectedWorker) ? "cli.directLaunch" : desktopLaunch ? "cli.desktopLaunch" : "cli.startHelp")}
                       </p>
                     </div>
                   </div>
@@ -1397,7 +1427,7 @@ export function CliWorkersPanel({
 
                       {desktopLaunch && selectedWorker ? (
                         <div className="cy-field">
-                          <span className="cy-field-label">{t("cli.peer")}</span>
+                          <span className="cy-field-label">{t(fixedDesktop ? "cli.peer" : "cli.desktopApps")}</span>
                           <span className="cy-cli-cmd-pill" title={peerLabels.get(selectedWorker.command)}>
                             {peerLabels.get(selectedWorker.command)}
                           </span>
@@ -1428,7 +1458,8 @@ export function CliWorkersPanel({
                       </div>}
                     </div>
 
-                    {desktopLaunch ? <p className="cy-cli-item-desc">{t("cli.desktopLimits")}</p> : <div className="cy-field">
+                    {desktopLaunch && <p className="cy-cli-item-desc">{t("cli.desktopLimits")}</p>}
+                    {!fixedDesktop && <div className="cy-field">
                       <span className="cy-field-label">{t("cli.directory")}</span>
                       <div className="cy-cli-cmd-input-row">
                         <CustomSelect
@@ -1930,6 +1961,7 @@ export function CliWorkersPanel({
           <div className="cy-cli-grid">
             {filteredWorkers.map((w) => {
               const desktop = isDesktopWorker(w);
+              const app = isHarnessApp(w);
               const missingPeer = desktop && !peerLabels.has(w.command);
               const targetLabel = desktop ? peerLabels.get(w.command) || t("cli.peerMissing") : w.command;
               const probe = missingPeer ? undefined : probeResults[w.id];
@@ -1982,7 +2014,7 @@ export function CliWorkersPanel({
                   </div>
 
                   <div className={cn("cy-cli-cmd-pill", !desktop && "cy-mono")} title={targetLabel}>
-                    {isHarnessWorker(w) ? t("cli.directBound", { id: w.command.split(":")[2].slice(-6) })
+                    {app ? t("cli.appLaunch") : isHarnessWorker(w) ? t("cli.directBound", { id: w.command.split(":")[2].slice(-6) })
                       : desktop && !missingPeer ? t("cli.peerLabel", { name: targetLabel }) : targetLabel}
                   </div>
 
@@ -2036,7 +2068,7 @@ export function CliWorkersPanel({
                           {t("cli.open")}
                         </button>
                       ) : null}
-                      {desktop && !lastSess.active ? (
+                      {desktop && !app && !lastSess.active ? (
                         <button
                           type="button"
                           className="cy-cli-link-btn"
@@ -2053,10 +2085,10 @@ export function CliWorkersPanel({
                   <div className="cy-cli-item-footer cy-cli-item-footer-split">
                     {desktop && (
                       <button type="button" className="cy-btn cy-btn-sm" disabled={!w.enabled}
-                        title={t("cli.previewHelp")}
-                        onClick={() => setPreviewId(w.id)}>
+                        title={t(app ? "cli.appLibrary" : "cli.previewHelp")}
+                        onClick={() => setPreview({ id: w.id })}>
                         <IconChat size={12} />
-                        {t("cli.previewMessages")}
+                        {t(app ? "cli.appLibrary" : "cli.previewMessages")}
                       </button>
                     )}
                     {w.enabled && onStartCliChat && (!desktop || launchWorkers.includes(w)) ? (
@@ -2066,7 +2098,7 @@ export function CliWorkersPanel({
                           className="cy-btn cy-btn-mint cy-btn-sm"
                           disabled={launching}
                           onClick={() => {
-                            if (!desktop && projects.length > 1) openLaunchModal(w);
+                            if (app || (!desktop && projects.length > 1)) openLaunchModal(w);
                             else void handleQuickChat(w);
                           }}
                         >
@@ -2098,7 +2130,7 @@ export function CliWorkersPanel({
                         )}
                         <span>{t("cli.check")}</span>
                       </button>
-                      <button
+                      {!app && <button
                         type="button"
                         className="cy-btn cy-btn-sm"
                         disabled={desktop && Boolean(liveTurn)}
@@ -2106,7 +2138,7 @@ export function CliWorkersPanel({
                       >
                         <IconEdit size={11} />
                         <span>{t(desktop ? "cli.rebind" : "cli.configure")}</span>
-                      </button>
+                      </button>}
                       <button
                         type="button"
                         className="cy-btn cy-btn-sm"
@@ -2118,8 +2150,8 @@ export function CliWorkersPanel({
                         type="button"
                         className="cy-btn cy-btn-icon cy-cli-delete-btn"
                         disabled={deletingId === w.id || Boolean(liveTurn)}
-                        title={t(desktop ? "cli.unbind" : "cli.remove")}
-                        aria-label={t(desktop ? "cli.unbind" : "cli.remove")}
+                        title={t(desktop && !app ? "cli.unbind" : "cli.remove")}
+                        aria-label={t(desktop && !app ? "cli.unbind" : "cli.remove")}
                         onClick={() => setDeletingId(w.id)}
                       >
                         <IconTrash size={12} />
@@ -2153,7 +2185,8 @@ export function CliWorkersPanel({
           <div className="cy-cli-sessions-list">
             {visibleSessions.map((sess) => {
               const badge = describeSessionState(t, sess);
-              const desktop = isDesktopWorker(workers.find((w) => w.id === sess.worker_id));
+              const related = workers.find((w) => w.id === sess.worker_id);
+              const desktop = isDesktopWorker(related) && !isHarnessApp(related);
               return (
                 <div key={sess.task_id} className="cy-cli-session-row">
                   <div className="cy-cli-session-main">

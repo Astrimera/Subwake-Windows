@@ -127,6 +127,113 @@ pub(crate) async fn probe_bound(worker: &AcpWorker) -> CliProbeResult {
 }
 
 impl crate::store::Store {
+    pub(crate) async fn desktop_history(
+        &self,
+        id: &str,
+        command: &str,
+        cursor: Option<String>,
+    ) -> Result<Value> {
+        let worker = self.enabled_acp_worker(id).await?;
+        if worker.protocol != "desktop" || !native::is_app(&worker.kind, &worker.command) {
+            return Err(Fault::invalid("请选择已接入的桌面应用。"));
+        }
+        native::messages(
+            &worker.kind,
+            command,
+            native::Query {
+                cursor,
+                search: None,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn open_desktop_chat(
+        &self,
+        id: &str,
+        command: &str,
+        title: &str,
+    ) -> Result<crate::types::Chat> {
+        use crate::store::{NewChat, insert_chat, insert_message, require_chat};
+        use crate::types::{ChatSettings, Item, now};
+        let _lifetime = self
+            .cli_runtime
+            .worker_lifetime(id)?
+            .try_read_owned()
+            .map_err(|_| Fault::conflict("该应用的连接正在更改。"))?;
+        let _lease = self.desktop_channel_lease(command).await?;
+        let history = self.desktop_history(id, command, None).await?;
+        let mut tx = self.write().await?;
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT c.id FROM chats c JOIN acp_sessions s ON s.task_id='chat:'||c.id
+             WHERE s.worker_id=? AND s.external_session_id=? AND c.archived=0
+             AND json_extract(c.settings,'$.acp_worker_id')=? LIMIT 1",
+        )
+        .bind(id)
+        .bind(command)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(chat_id) = existing {
+            return require_chat(&mut tx, &chat_id).await;
+        }
+        let cleaned = crate::store::secret_history::scrub_inline_secrets(title);
+        let title = cleaned.as_deref().unwrap_or(title).trim();
+        let mut chat = insert_chat(
+            &mut tx,
+            NewChat {
+                title: (!title.is_empty())
+                    .then(|| title[..title.floor_char_boundary(256)].to_owned()),
+                settings: ChatSettings {
+                    agent_mode: Some("subwake".into()),
+                    acp_worker_id: Some(id.into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO acp_sessions(task_id,worker_id,external_session_id,project_id,updated_at)
+                     VALUES(?,?,?,'__global__',?)",
+        )
+        .bind(format!("chat:{}", chat.id))
+        .bind(id)
+        .bind(command)
+        .bind(now())
+        .execute(&mut *tx)
+        .await?;
+        // Only copy the latest public page on explicit open. The native engine
+        // resumes its own context, never a replay of this display snapshot.
+        for row in history["messages"].as_array().into_iter().flatten() {
+            let Some(text) = row["text"].as_str() else {
+                continue;
+            };
+            let item = match row["role"].as_str() {
+                Some("user") => Item::User {
+                    text: text.into(),
+                    files: vec![],
+                    injected_prefix: None,
+                },
+                Some("assistant") => Item::Assistant {
+                    text: text.into(),
+                    calls: vec![],
+                    provider_items: vec![],
+                },
+                _ => continue,
+            };
+            chat.read_seq = insert_message(&mut tx, &chat.id, None, &item, now()).await?;
+        }
+        sqlx::query("UPDATE chats SET read_seq=? WHERE id=?")
+            .bind(chat.read_seq)
+            .bind(&chat.id)
+            .execute(&mut *tx)
+            .await?;
+        self.commit(tx).await?;
+        Ok(chat)
+    }
+
     pub(crate) async fn desktop_messages(&self, id: &str, query: native::Query) -> Result<Value> {
         let worker = self.enabled_acp_worker(id).await?;
         if worker.protocol != "desktop" {

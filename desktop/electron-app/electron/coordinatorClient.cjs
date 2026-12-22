@@ -61,6 +61,8 @@ const V1_ROUTE_RULES = [
 
   { pattern: /^\/projects\/[^/]+\/root$/, methods: new Set(["PUT"]) },
   { pattern: /^\/projects$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/project-goals$/, methods: new Set(["GET", "POST"]) },
+  { pattern: /^\/project-goals\/[a-zA-Z0-9_-]+$/, methods: new Set(["GET"]) },
   { pattern: /^\/projects\/[^/]+$/, methods: new Set(["DELETE"]) },
   { pattern: /^\/projects\/[^/]+\/context$/, methods: new Set(["GET"]) },
   { pattern: /^\/projects\/[^/]+\/file-matches$/, methods: new Set(["GET"]) },
@@ -146,6 +148,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/acp-workers\/desktop-status$/, methods: new Set(["GET"]) },
   { pattern: /^\/acp-workers\/desktop-sessions\/(chatgpt|claude|antigravity)-desktop$/, methods: new Set(["GET"]) },
   { pattern: /^\/acp-workers\/[^/]+\/desktop-messages$/, methods: new Set(["GET"]) },
+  { pattern: /^\/acp-workers\/[^/]+\/desktop-(?:history|chat)$/, methods: new Set(["POST"]) },
   { pattern: /^\/acp-workers\/[^/]+\/usage$/, methods: new Set(["GET"]) },
   { pattern: /^\/acp-workers\/sync-detected$/, methods: new Set(["POST"]) },
   { pattern: /^\/acp-workers\/probe-all$/, methods: new Set(["POST"]) },
@@ -169,6 +172,8 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/extensions\/computer-use-ultra\/windows$/, methods: new Set(["GET"]) },
   { pattern: /^\/extensions\/computer-use-ultra\/preview$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/qq-bridge\/status$/, methods: new Set(["GET"]) },
+  { pattern: /^\/extensions\/qq-bridge\/groups$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/extensions\/qq-bridge\/groups\/[a-f0-9]{32}$/, methods: new Set(["GET", "DELETE"]) },
   { pattern: /^\/extensions\/qq-bridge\/config$/, methods: new Set(["PUT"]) },
   { pattern: /^\/extensions\/qq-bridge\/control$/, methods: new Set(["POST"]) },
   { pattern: /^\/extensions\/qq-bridge\/import$/, methods: new Set(["POST"]) },
@@ -836,6 +841,34 @@ function getV1BodyLimit(pathname) {
   return V1_DEFAULT_BODY_LIMIT;
 }
 
+// Only subtract prompt strings from the JSON budget. A prefix must not
+// exempt the message itself, attachment IDs, or unrelated settings.
+function promptBytes(pathname, payload) {
+  const size = text => typeof text === "string" ? Buffer.byteLength(JSON.stringify(text)) - 2 : 0;
+  const sum = values => Object.values(values || {}).reduce((n, text) => n + size(text), 0);
+  if (pathname === "/prompt-injection") {
+    return size(payload?.content) + (Array.isArray(payload?.presets)
+      ? payload.presets.reduce((n, preset) => n + size(preset?.content), 0) : 0);
+  }
+  if (pathname === "/intensity-settings") {
+    return sum(payload?.model_prompt_overrides) + sum(payload?.precision_prompt_overrides);
+  }
+  if (pathname === "/orchestration-settings") {
+    return size(payload?.global_rules) + sum(payload?.role_rules);
+  }
+  if (/^\/chats(?:\/[^/]+)?$/.test(pathname)) return size(payload?.settings?.prompt_injection?.content);
+  if (/^\/(?:chats\/[^/]+\/runs|runs\/[^/]+\/steer)$/.test(pathname)) {
+    return size(payload?.input?.injected_prefix);
+  }
+  return 0;
+}
+
+// These JSON responses can contain the full saved prompts, including
+// multiple presets or prior prefixes. Keep the cap for unrelated routes.
+function returnsPrompts(pathname) {
+  return /^\/(?:state|developer-mode|prompt-injection(?:\/import-codex-agents)?|intensity-settings|orchestration-settings|chats(?:\/[^/]+(?:\/(?:messages|inputs))?)?)$/.test(pathname);
+}
+
 function extractV1Error(statusCode, rawText) {
   let parsed = null;
   if (typeof rawText === "string" && rawText.trim().length > 0) {
@@ -881,6 +914,7 @@ async function resolveV1Endpoint(options = {}) {
 }
 
 function sendV1HttpJson(endpoint, method, fullPath, body, options = {}) {
+  const allowLargePrompts = returnsPrompts(fullPath.slice(endpoint.basePath.length).split("?")[0]);
   const { requestId, timeout = DEFAULT_TIMEOUT_MS } = options;
   const effectiveTimeout =
     typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
@@ -928,7 +962,7 @@ function sendV1HttpJson(endpoint, method, fullPath, body, options = {}) {
 
         response.on("data", (chunk) => {
           totalSize += chunk.length;
-          if (totalSize > MAX_RESPONSE_BYTES) {
+          if (totalSize > MAX_RESPONSE_BYTES && !allowLargePrompts) {
             req.destroy(new Error("Subwake v1 response is too large"));
             return;
           }
@@ -998,7 +1032,8 @@ async function v1Request(method, routePath, payload, options = {}) {
   );
   const body = payload === undefined ? undefined : JSON.stringify(payload);
   const limit = getV1BodyLimit(pathname);
-  if (body !== undefined && Buffer.byteLength(body, "utf8") > limit) {
+  const length = body === undefined ? 0 : Buffer.byteLength(body, "utf8");
+  if (length > limit && length - promptBytes(pathname, payload) > limit) {
     throw new Error("Subwake v1 request body exceeds maximum allowed size");
   }
 

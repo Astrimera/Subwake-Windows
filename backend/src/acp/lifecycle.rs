@@ -22,6 +22,31 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_CLI_MAX_TOTAL_SECS: u64 = 3600;
 const HEARTBEAT_INTERVAL_SECS: u64 = 10;
 
+// agy prints this state only to stderr, then may be silent for the entire
+// lifetime of a delegated job. Never infer it from a tool name or user text.
+fn agy_background_tasks(line: &str) -> Option<u32> {
+    let clean = strip_ansi(line);
+    let (count, suffix) = clean.trim()
+        .strip_prefix("root agent idle; waiting for ")?
+        .split_once(' ')?;
+    if !matches!(suffix, "background task(s) to finish" | "background task to finish" | "background tasks to finish") {
+        return None;
+    }
+    count.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+// read_until appends bytes before it yields. A heartbeat or the other pipe
+// winning select! must not discard that prefix, even on a final line at EOF.
+async fn read_cli_line(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    buf: &mut Vec<u8>,
+    limit: usize,
+) -> std::io::Result<usize> {
+    let remaining = (limit + 1).saturating_sub(buf.len());
+    reader.take(remaining as u64).read_until(b'\n', buf).await?;
+    Ok(buf.len())
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CliTurnOptions {
     pub read_only: bool,
@@ -62,6 +87,7 @@ pub(super) fn emit_cli_status_event(
         "step_count": turn.step_count,
         "output_chars": turn.output_chars,
         "recent_steps": turn.recent_steps,
+        "background_tasks": turn.background_tasks,
         "error": error,
     });
     if let Some(r) = run {
@@ -114,6 +140,8 @@ impl ActiveCliTurnGuard {
             step_count: 0,
             output_chars: 0,
             recent_steps: vec![initial_activity],
+            background_tasks: None,
+            reply_tail: String::new(),
         };
         store.cli_runtime.start_turn(turn.clone());
         emit_cli_status_event(store, run, &turn, "running", None);
@@ -236,7 +264,8 @@ impl Store {
             .try_lock_owned()
             .map_err(|_| Fault::conflict("an external CLI turn for this task is already running"))?;
         let mut worker = self.enabled_acp_worker(worker_id).await?;
-        let _desktop_lease = if super::desktop::is_kind(&worker.kind) {
+        let app = super::desktop::native::is_app(&worker.kind, &worker.command);
+        let _desktop_lease = if super::desktop::is_kind(&worker.kind) && !app {
             let guard = self.operation_lock(&format!("desktop-worker:{worker_id}"))
                 .await.try_lock_owned()
                 .map_err(|_| Fault::conflict("该桌面通道正在收发消息，请等待当前轮次结束。"))?;
@@ -254,7 +283,7 @@ impl Store {
             if prompt.contains('\0') {
                 return Err(Fault::invalid("桌面消息不能包含空字符。"));
             }
-            let taken: bool = sqlx::query_scalar(
+            let taken: bool = !app && sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM acp_sessions WHERE worker_id=? AND task_id<>?)")
                 .bind(&worker.id).bind(task_id).fetch_one(&self.pool).await?;
             if taken {
@@ -275,7 +304,7 @@ impl Store {
                 verify_scope(session, &worker, project_id)?;
                 if let Some(pending) = &session.pending_prompt_hash {
                     if proto == EffectiveProtocol::Desktop {
-                        return Err(Fault::conflict("上一次桌面消息的发送结果不确定。请检查原会话并重新绑定，未自动重发。"));
+                        return Err(Fault::conflict("上一次桌面消息的发送结果不确定。请核对原会话后重置此对话的外部会话，未自动重发。"));
                     }
                     // For strict ACP JSON-RPC sessions, guard against accidental double-replay unless
                     // explicitly resumed. For native CLIs, clear stale interruption flags cleanly on
@@ -312,7 +341,7 @@ impl Store {
             EffectiveProtocol::Desktop => {
                 let guard = ActiveCliTurnGuard::start(self, run, &worker, "desktop", task_id,
                     project_id, existing.as_ref().map(|s| s.external_session_id.as_str()), idle_timeout, max_timeout);
-                let attempt = self.desktop_turn(run, &worker, existing.as_ref(), project_id, task_id,
+                let attempt = self.desktop_turn(run, &worker, existing.as_ref(), project_id, root, task_id,
                     prompt, &prompt_hash, idle_timeout);
                 let result = tokio::time::timeout(max_timeout, attempt).await
                     .unwrap_or_else(|_| Err(Fault::conflict("等待桌面回复超时。请检查原会话，未自动重发。")));
@@ -421,7 +450,7 @@ impl Store {
         let exec = async {
             if let Some(snap) = self
                 .cli_runtime
-                .update_turn(task_id, Some("正在握手 ACP 协议…"), None, 0)
+                .update_turn(task_id, Some("正在握手 ACP 协议…"), None, "")
             {
                 emit_cli_status_event(self, run, &snap, "running", None);
             }
@@ -484,7 +513,7 @@ impl Store {
                 task_id,
                 Some("已建立 ACP 会话，等待代理执行…"),
                 Some(&session_id),
-                0,
+                "",
             ) {
                 emit_cli_status_event(self, run, &snap, "running", None);
             }
@@ -744,7 +773,7 @@ impl Store {
             task_id,
             Some(&format!("已启动 {}，等待首条输出…", worker.name)),
             resumable_sid,
-            0,
+            "",
         ) {
             emit_cli_status_event(self, run, &snap, "running", None);
         }
@@ -765,6 +794,8 @@ impl Store {
         let mut stderr_captured = Vec::new();
         let mut acc = StreamAccumulator::new(invocation.output_mode);
         let mut last_mirrored_activity: Option<String> = None;
+        let is_agy = worker.kind == "antigravity";
+        let mut waiting_for_background = false;
 
         let started_instant = tokio::time::Instant::now();
         let max_deadline = started_instant + max_timeout;
@@ -787,16 +818,8 @@ impl Store {
             if !stdout_open && !stderr_open {
                 break LoopStop::Eof;
             }
-            stdout_buf.clear();
-            stderr_buf.clear();
-
             tokio::select! {
-                res = async {
-                    (&mut stdout_reader)
-                        .take((MAX_LINE_BYTES + 1) as u64)
-                        .read_until(b'\n', &mut stdout_buf)
-                        .await
-                }, if stdout_open => {
+                res = read_cli_line(&mut stdout_reader, &mut stdout_buf, MAX_LINE_BYTES), if stdout_open => {
                     match res {
                         Ok(0) => {
                             stdout_open = false;
@@ -806,6 +829,13 @@ impl Store {
                             idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
                             let line = String::from_utf8_lossy(&stdout_buf);
                             let feed = acc.feed_line_rich(&line);
+                            stdout_buf.clear();
+                            // Tool events can arrive out of order across the two
+                            // pipes. Only root-agent output ends an explicit wait.
+                            if waiting_for_background && feed.agent_active {
+                                waiting_for_background = false;
+                                self.cli_runtime.set_background_wait(task_id, None, idle_timeout.as_secs());
+                            }
 
                             // Immediately persist real external session ID once discovered
                             if let Some(ref discovered_sid) = feed.session_id_discovered
@@ -821,12 +851,11 @@ impl Store {
                                 .await;
                             }
 
-                            let added_chars = feed.text_delta.as_ref().map_or(0, String::len);
                             let updated_snap = self.cli_runtime.update_turn(
                                 task_id,
-                                feed.activity.as_deref(),
+                                feed.activity.as_deref().filter(|_| !waiting_for_background),
                                 feed.session_id_discovered.as_deref(),
-                                added_chars,
+                                feed.text_delta.as_deref().unwrap_or_default(),
                             );
 
                             if let Some(ref snap) = updated_snap {
@@ -876,10 +905,7 @@ impl Store {
                 }
                 res = async {
                     if let Some(reader) = stderr_reader.as_mut() {
-                        reader
-                            .take((MAX_STDERR_CAPTURE + 1) as u64)
-                            .read_until(b'\n', &mut stderr_buf)
-                            .await
+                        read_cli_line(reader, &mut stderr_buf, MAX_STDERR_CAPTURE).await
                     } else {
                         Ok(0)
                     }
@@ -890,12 +916,25 @@ impl Store {
                         }
                         Ok(_) => {
                             idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                            if stderr_captured.len() < MAX_STDERR_CAPTURE {
-                                let remaining = MAX_STDERR_CAPTURE - stderr_captured.len();
-                                let take = remaining.min(stderr_buf.len());
-                                stderr_captured.extend_from_slice(&stderr_buf[..take]);
+                            let pending = if is_agy {
+                                agy_background_tasks(&String::from_utf8_lossy(&stderr_buf))
+                            } else { None };
+                            if let Some(count) = pending {
+                                waiting_for_background = true;
+                                self.cli_runtime.set_background_wait(task_id, Some(count), idle_timeout.as_secs());
+                                let activity = format!("正在等待 {count} 个后台任务完成（仍受总时限约束）");
+                                if let Some(snap) = self.cli_runtime.update_turn(task_id, Some(&activity), None, "") {
+                                    emit_cli_status_event(self, run, &snap, "running", None);
+                                }
+                            } else {
+                                if stderr_captured.len() < MAX_STDERR_CAPTURE {
+                                    let remaining = MAX_STDERR_CAPTURE - stderr_captured.len();
+                                    let take = remaining.min(stderr_buf.len());
+                                    stderr_captured.extend_from_slice(&stderr_buf[..take]);
+                                }
+                                let _ = self.cli_runtime.update_turn(task_id, None, None, "");
                             }
-                            let _ = self.cli_runtime.update_turn(task_id, None, None, 0);
+                            stderr_buf.clear();
                         }
                     }
                 }
@@ -904,7 +943,7 @@ impl Store {
                         emit_cli_status_event(self, run, &snap, "running", None);
                     }
                 }
-                _ = &mut idle_sleep => {
+                _ = &mut idle_sleep, if !waiting_for_background => {
                     break LoopStop::IdleTimeout;
                 }
                 _ = &mut max_sleep => {
@@ -957,7 +996,8 @@ impl Store {
                 let had_streamed_text = !acc.streamed_text.trim().is_empty();
                 let output_text = acc.into_final_text();
 
-                if !status.success() {
+                let incomplete = waiting_for_background && output_text.trim().is_empty();
+                if !status.success() || incomplete {
                     let detail = stream_err
                         .filter(|s| !s.trim().is_empty())
                         .or_else(|| (!stderr_diag.is_empty()).then_some(stderr_diag))
@@ -965,7 +1005,9 @@ impl Store {
                             (!output_text.trim().is_empty())
                                 .then(|| output_text.chars().take(600).collect())
                         })
-                        .unwrap_or_else(|| format!("exit status {status}"));
+                        .unwrap_or_else(|| if incomplete && status.success() {
+                            "后台任务尚未回传结果，CLI 已退出。请核对原会话。".to_owned()
+                        } else { format!("exit status {status}") });
 
                     // Auto-heal stale external session when resuming produced zero output
                     if resumable_sid.is_some()
@@ -1035,17 +1077,22 @@ impl Store {
                     .unwrap_or("等待 CLI 输出");
                 let partial = (!acc.streamed_text.trim().is_empty()).then(|| acc.streamed_text.clone());
 
+                let name = worker.name.trim_end_matches(" CLI");
                 let base = match stop_reason {
                     LoopStop::IdleTimeout => format!(
                         "{} CLI 连续 {}s 无任何输出已超时（总耗时 {}s，最后状态：{}）",
-                        worker.name,
+                        name,
                         idle_timeout.as_secs(),
                         elapsed_secs,
                         last_act
                     ),
+                    LoopStop::MaxTimeout if waiting_for_background => format!(
+                        "{name} CLI 等待后台任务时达到总时限 {}s。请核对原会话，后台工作可能仍在运行。",
+                        max_timeout.as_secs()
+                    ),
                     _ => format!(
                         "{} CLI 总耗时达到上限 {}s（最后状态：{}）",
-                        worker.name,
+                        name,
                         max_timeout.as_secs(),
                         last_act
                     ),
@@ -1206,4 +1253,47 @@ fn uncertain(task_id: &str) -> Fault {
             "ACP task {task_id} has an interrupted prompt which may have run. To inspect the original session, send a new follow-up prompt with resume_after_interruption=true."
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_positive_automatic_wait_notice_can_suspend_idle() {
+        let line = "root agent idle; waiting for 1 background task(s) to finish";
+        assert_eq!(agy_background_tasks(line), Some(1));
+        assert_eq!(
+            agy_background_tasks("\x1b[32mroot agent idle; waiting for 3 background tasks to finish\x1b[0m\r\n"),
+            Some(3)
+        );
+        assert_eq!(agy_background_tasks(&line.replace('1', "0")), None);
+        assert_eq!(agy_background_tasks(&format!("error: {line}")), None);
+        assert_eq!(agy_background_tasks("root agent idle"), None);
+    }
+
+    #[tokio::test]
+    async fn interrupted_pipe_read_retains_bytes_and_enforces_line_limit() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut reader = BufReader::new(reader);
+        let mut buf = vec![];
+        writer.write_all(b"first").await.unwrap();
+        tokio::select! {
+            biased;
+            _ = read_cli_line(&mut reader, &mut buf, 8) => panic!("incomplete line"),
+            _ = std::future::ready(()) => {}
+        }
+        writer.write_all(b" part\nend").await.unwrap();
+        writer.shutdown().await.unwrap();
+        assert_eq!(read_cli_line(&mut reader, &mut buf, 8).await.unwrap(), 9);
+        assert_eq!(buf, b"first par");
+        buf.clear();
+        assert_eq!(read_cli_line(&mut reader, &mut buf, 8).await.unwrap(), 2);
+        assert_eq!(buf, b"t\n");
+        buf.clear();
+        assert_eq!(read_cli_line(&mut reader, &mut buf, 8).await.unwrap(), 3);
+        assert_eq!(buf, b"end");
+        buf.clear();
+        assert_eq!(read_cli_line(&mut reader, &mut buf, 8).await.unwrap(), 0);
+    }
 }

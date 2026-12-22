@@ -46,6 +46,14 @@ pub fn routes() -> Router<Arc<Service>> {
             "/extensions/computer-use-ultra/preview",
             post(computer_preview),
         )
+        .route(
+            "/extensions/qq-bridge/groups",
+            get(qq_groups).put(qq_group_upsert),
+        )
+        .route(
+            "/extensions/qq-bridge/groups/{id}",
+            get(qq_group_detail).delete(qq_group_delete),
+        )
         .route("/extensions/qq-bridge/status", get(qq_bridge_status))
         .route("/extensions/qq-bridge/config", put(qq_bridge_config))
         .route("/extensions/qq-bridge/control", post(qq_bridge_control))
@@ -217,6 +225,31 @@ async fn computer_preview(
     Body(input): Body<DesktopPreview>,
 ) -> Result<Json<Value>> {
     Ok(Json(s.computer.preview_host_window(input.window_id).await?))
+}
+
+async fn qq_groups(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
+    Ok(Json(crate::qq_bridge::groups::list(&s.store).await?))
+}
+
+async fn qq_group_upsert(
+    State(s): State<Arc<Service>>,
+    Body(input): Body<crate::qq_bridge::groups::Edit>,
+) -> Result<Json<Value>> {
+    Ok(Json(crate::qq_bridge::groups::upsert(&s.store, input).await?))
+}
+
+async fn qq_group_detail(
+    State(s): State<Arc<Service>>,
+    Path(key): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(crate::qq_bridge::groups::detail(&s.store, &key).await?))
+}
+
+async fn qq_group_delete(
+    State(s): State<Arc<Service>>,
+    Path(key): Path<String>,
+) -> Result<Json<Value>> {
+    Ok(Json(crate::qq_bridge::groups::remove(&s.store, &key).await?))
 }
 
 async fn qq_bridge_status(State(s): State<Arc<Service>>) -> Result<Json<Value>> {

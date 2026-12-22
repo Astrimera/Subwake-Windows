@@ -24,10 +24,90 @@ async function loadTsModule(relativePath) {
 }
 
 const v1Adapters = await loadTsModule("src/lib/v1Adapters.ts");
+const { createTailFollower } = await loadTsModule("src/lib/chatMotion.ts");
 
 function readSource(relPath) {
   return fs.readFileSync(path.resolve(APP_ROOT, relPath), "utf8");
 }
+
+describe("chat tail motion", () => {
+  function fixture() {
+    let time = 0, id = 0;
+    const callbacks = new Map();
+    const el = { clientHeight: 600, scrollHeight: 1720, scrollTop: 1000 };
+    const clock = {
+      performance: { now: () => time },
+      requestAnimationFrame(fn) { callbacks.set(++id, fn); return id; },
+      cancelAnimationFrame(key) { callbacks.delete(key); },
+    };
+    const frame = (ms = 16) => {
+      time += ms;
+      assert.ok(callbacks.size <= 1, "at most one pending frame");
+      for (const [key, fn] of [...callbacks]) {
+        callbacks.delete(key);
+        fn(time);
+      }
+    };
+    const options = { enabled: true, reduce: false };
+    const follower = createTailFollower(() => options.enabled ? el : null, () => options.reduce, clock);
+    return { el, follower, frame, options, callbacks };
+  }
+
+  it("tracks changing line heights without restarting, reversing or overshooting", () => {
+    for (const hz of [60, 120, 144]) {
+      const { el, follower, frame, callbacks } = fixture();
+      for (let i = 0; i < hz; i++) {
+        const prev = el.scrollTop;
+        if (i < hz / 2) {
+          if (i % 5 === 0) el.scrollHeight += 24;
+          follower.follow();
+          follower.follow();
+        }
+        frame(1000 / hz);
+        assert.ok(el.scrollTop >= prev && el.scrollTop <= el.scrollHeight - el.clientHeight);
+        if (!i) assert.ok(el.scrollTop > prev && el.scrollTop < el.scrollHeight - el.clientHeight);
+        assert.ok(follower.owns(el.scrollTop));
+      }
+      assert.equal(el.scrollTop, el.scrollHeight - el.clientHeight);
+      assert.equal(callbacks.size, 0);
+    }
+  });
+
+  it("gives control back immediately when reading history or switching chats", () => {
+    const { el, follower, frame, options } = fixture();
+    follower.follow();
+    frame();
+    follower.cancel();
+    el.scrollTop -= 40;
+    const pausedAt = el.scrollTop;
+    assert.equal(follower.owns(pausedAt), false);
+    frame();
+    assert.equal(el.scrollTop, pausedAt);
+    follower.follow();
+    options.enabled = false;
+    frame();
+    assert.equal(el.scrollTop, pausedAt);
+    options.enabled = true;
+    follower.follow(true);
+    follower.follow();
+    frame();
+    assert.equal(el.scrollTop, 1120);
+  });
+
+  it("snaps on reduced motion and long history jumps", () => {
+    const { el, follower, frame, options, callbacks } = fixture();
+    options.reduce = true;
+    follower.follow();
+    frame();
+    assert.equal(el.scrollTop, 1120);
+    options.reduce = false;
+    el.scrollHeight += 5000;
+    follower.follow();
+    frame();
+    assert.equal(el.scrollTop, 6120);
+    assert.equal(callbacks.size, 0);
+  });
+});
 
 describe("Streaming-to-persisted identity & animation regressions", () => {
   it("preserves identical stable_key across streaming -> settled -> persisted -> pruned so React never remounts or replays fly-in", () => {
@@ -229,7 +309,7 @@ describe("Streaming-to-persisted identity & animation regressions", () => {
     assert.match(chatWorkspaceSrc, /block\.message\.stable_key/);
     assert.match(chatWorkspaceSrc, /maxSeenSeqByStreamRef/);
     assert.match(chatWorkspaceSrc, /new ResizeObserver/);
-    assert.match(chatWorkspaceSrc, /programmaticScrollRef/);
+    assert.match(chatWorkspaceSrc, /tailFollower\.owns\(el\.scrollTop\)/);
     assert.match(chatWorkspaceSrc, /streamSwitching && "is-switching"/);
 
     // CSS animations are gated to transient classes rather than permanently attached

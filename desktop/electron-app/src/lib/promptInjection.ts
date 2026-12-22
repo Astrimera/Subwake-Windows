@@ -11,7 +11,6 @@ export const PROMPT_INJECTION_LAYERS: readonly V1PromptInjectionLayer[] = [
   "user_prefix",
 ];
 
-export const MAX_PROMPT_INJECTION_BYTES = 64 * 1024;
 export const MAX_PROMPT_INJECTION_PRESETS = 32;
 
 export const DEFAULT_PROMPT_INJECTION_SETTINGS: V1PromptInjectionSettings = {

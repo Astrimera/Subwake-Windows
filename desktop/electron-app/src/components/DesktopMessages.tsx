@@ -4,23 +4,14 @@ import { useI18n } from "../i18n";
 import { workApi } from "../lib/responsibilities";
 import { isHarnessWorker } from "../lib/desktopWorkers";
 import type { V1AcpWorker } from "../types/protocol";
-import { IconChat, IconRefresh, IconX } from "./Icons";
+import { IconRefresh, IconX } from "./Icons";
 
 type Preview = Awaited<ReturnType<typeof workApi.desktopMessages>>;
 
-export function DesktopHistoryButton({ worker, compact = false }: { worker: V1AcpWorker; compact?: boolean }) {
-  const { t } = useI18n();
-  const [open, setOpen] = useState(false);
-  return <>
-    <button type="button" className={compact ? "cy-desktop-history is-compact" : "cy-composer-trigger cy-desktop-history"}
-      aria-haspopup="dialog" aria-label={t("cli.previewMessages")} title={t("cli.previewMessages")} onClick={() => setOpen(true)}>
-      <IconChat size={compact ? 15 : 13} />{!compact && <span>{t("cli.directHistory")}</span>}
-    </button>
-    {open && <DesktopMessages worker={worker} onClose={() => setOpen(false)} />}
-  </>;
-}
-
-export function DesktopMessages({ worker, onClose }: { worker: V1AcpWorker; onClose: () => void }) {
+export function DesktopMessages({ worker, onClose, command, title, onContinue }: {
+  worker: V1AcpWorker; onClose: () => void; command?: string; title?: string; onContinue?: () => Promise<void>;
+}) {
+  const [opening, setOpening] = useState(false);
   const { t } = useI18n();
   const dialog = useRef<HTMLDialogElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -50,7 +41,9 @@ export function DesktopMessages({ worker, onClose }: { worker: V1AcpWorker; onCl
       setRefreshing(true);
       let delay = 4500;
       try {
-        const result = await workApi.desktopMessages(worker.id, controller.signal, older);
+        const result = command
+          ? await workApi.desktopHistory(worker.id, command, controller.signal, older)
+          : await workApi.desktopMessages(worker.id, controller.signal, older);
         if (controller.signal.aborted) return;
         const node = list.current;
         beforeHeight.current = older && node ? node.scrollHeight - node.scrollTop : null;
@@ -81,7 +74,7 @@ export function DesktopMessages({ worker, onClose }: { worker: V1AcpWorker; onCl
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", read);
     };
-  }, [worker.id, worker.command, version, direct, older]);
+  }, [worker.id, worker.command, command, version, direct, older]);
 
   useLayoutEffect(() => {
     if (!preview || !list.current) return;
@@ -95,7 +88,13 @@ export function DesktopMessages({ worker, onClose }: { worker: V1AcpWorker; onCl
     <dialog ref={dialog} className="cy-desktop-messages" aria-labelledby="cy-message-preview-title"
       onCancel={onClose} onClick={e => { if (e.target === e.currentTarget) onClose(); }}>
       <div className="cy-modal-header">
-        <h3 id="cy-message-preview-title" className="cy-modal-title">{worker.name}</h3>
+        <h3 id="cy-message-preview-title" className="cy-modal-title">{title || worker.name}</h3>
+        {onContinue && <button type="button" className="cy-btn cy-btn-sm cy-btn-mint" disabled={!preview || preview.busy || opening}
+          onClick={async () => {
+            setOpening(true);
+            try { await onContinue(); }
+            catch (err) { setError(err instanceof Error ? err.message : String(err)); setOpening(false); }
+          }}>{t("cli.appResume")}</button>}
         <button type="button" className="cy-btn cy-btn-sm" disabled={loading || refreshing}
           onClick={() => { setOlder(undefined); setVersion(v => v + 1); }}>
           <IconRefresh size={13} className={loading || refreshing ? "cy-spin" : ""} />
@@ -106,7 +105,7 @@ export function DesktopMessages({ worker, onClose }: { worker: V1AcpWorker; onCl
         </button>
       </div>
       <div className="cy-desktop-preview-status" role="status">
-        <p>{t(direct ? "cli.directPreview" : "cli.previewHelp")}</p>
+        <p>{t(command ? "cli.appResumeHelp" : direct ? "cli.directPreview" : "cli.previewHelp")}</p>
         {direct && preview?.next_cursor && <button className="cy-btn cy-btn-sm" type="button" disabled={refreshing}
           onClick={() => { setOlder(preview.next_cursor || undefined); setVersion(v => v + 1); }}>
           {t("cli.directOlder")}

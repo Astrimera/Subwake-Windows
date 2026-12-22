@@ -1,5 +1,6 @@
 import type { SettingsSectionId, SettingsTarget } from "../../lib/settingsSearch";
 import { measureChatTitle } from "../../lib/composerDraft";
+import { revealSection } from "../../lib/smoothMotion";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AccountsState,
@@ -155,6 +156,8 @@ export interface SettingsPageProps extends SnowControlProps {
   onChangeAccentColor?: (hex: string) => void;
   ui3dMode?: boolean;
   onToggleUi3dMode?: (next?: boolean) => void;
+  superSmooth: boolean;
+  onToggleSuperSmooth: (enabled: boolean) => void;
   christmasMode: boolean;
   onToggleChristmasMode: (enabled: boolean) => void;
   prismSettings?: PrismSettings;
@@ -669,6 +672,8 @@ export function SettingsPage({
   onChangeAccentColor,
   ui3dMode = false,
   onToggleUi3dMode,
+  superSmooth,
+  onToggleSuperSmooth,
   christmasMode,
   onToggleChristmasMode,
   snowPlayEnabled,
@@ -781,6 +786,12 @@ export function SettingsPage({
   }, [requestedSection]);
 
   const paneRef = useRef<HTMLElement>(null);
+  const previousSection = useRef(section);
+  React.useLayoutEffect(() => {
+    if (section === previousSection.current) return;
+    previousSection.current = section;
+    return revealSection(paneRef.current);
+  }, [section]);
   useEffect(() => {
     const pane = paneRef.current;
     if (!pane) return;
@@ -5349,6 +5360,26 @@ export function SettingsPage({
           <div className="cy-setting-list cy-christmas-card">
             <div className="cy-setting-row">
               <div className="cy-setting-info">
+                <span data-setting="smooth" className="cy-setting-label">{t("settings.superSmoothLabel")}</span>
+                <span className="cy-setting-desc" id="cy-smooth-desc">
+                  {t("settings.superSmoothDesc")}
+                  {superSmooth && <span className="cy-smooth-reduced"> {t("settings.superSmoothReduced")}</span>}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="cy-switch"
+                role="switch"
+                aria-label={t("settings.superSmoothLabel")}
+                aria-describedby="cy-smooth-desc"
+                aria-checked={superSmooth}
+                onClick={() => onToggleSuperSmooth(!superSmooth)}
+              >
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
                 <span data-setting="snow" className="cy-setting-label">{t("settings.christmasModeLabel")}</span>
                 <span className="cy-setting-desc" id="cy-christmas-desc">
                   {t("settings.christmasModeDesc")}
@@ -7354,6 +7385,7 @@ export function SettingsPage({
     </>
   );
 
+  const navIndex = navItems.findIndex(item => item.id === section);
   return (
     <div className="cy-settings-page">
       {/* Left Navigation Rail (210px) */}
@@ -7367,6 +7399,10 @@ export function SettingsPage({
 
         <nav className="cy-settings-nav" role="tablist" aria-orientation="vertical">
           <div className="cy-settings-nav-group">
+            {superSmooth && navIndex >= 0 && (
+              <span className="cy-settings-selection" aria-hidden="true"
+                style={{ transform: `translateY(${navIndex * 100}%)` }} />
+            )}
             {navItems.map((item) => {
               const active = section === item.id;
               return (

@@ -1,6 +1,68 @@
 use super::*;
 
 #[tokio::test]
+async fn large_attachments_survive_spooling_and_receipt_without_inlining() -> anyhow::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let tmp = tempfile::tempdir()?;
+    let store = Store::open(tmp.path().to_owned()).await?;
+    let downloads = store.root.join("qq-bridge/onebot/downloads");
+    let inbox = store.root.join("inbox");
+    let spool = store.root.join("spool");
+    std::fs::create_dir_all(&downloads)?;
+    let source = downloads.join("large.bin");
+    let mut file = std::fs::File::create(&source)?;
+    const SIZE: u64 = 201 * 1024 * 1024;
+    file.seek(SeekFrom::Start(SIZE - 3))?;
+    file.write_all(b"END")?;
+    drop(file);
+    let check_copy = |path: &Path| -> anyhow::Result<()> {
+        let mut file = std::fs::File::open(path)?;
+        assert_eq!(file.metadata()?.len(), SIZE);
+        file.seek(SeekFrom::End(-3))?;
+        let mut tail = [0; 3];
+        file.read_exact(&mut tail)?;
+        assert_eq!(&tail, b"END");
+        Ok(())
+    };
+    assert!(freeze_outbound_file(&source, "file", &[], &spool).is_err());
+    let frozen = freeze_outbound_file(&source, "file", std::slice::from_ref(&downloads), &spool)?;
+    check_copy(&frozen.spool_path)?;
+
+    let response = json!({"status":"ok","retcode":0,"data":{"file":source,"file_name":"large.bin"}});
+    let app = Router::new().route("/get_file", post(move || {
+        let response = response.clone();
+        async move { Json(response) }
+    }));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let patch = serde_json::from_value(json!({
+        "onebot_url":format!("http://{}", listener.local_addr()?),
+        "max_attachment_mb":1
+    }))?;
+    apply_patch(&store, patch).await?;
+    let cfg = load_config(&store).await?;
+    assert_eq!(cfg.view().max_attachment_mb, 0);
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = OneBotClient::new()?;
+    client.native.use_legacy().await;
+    let item = crate::qq_bridge::media::IncomingSegmentMedia {
+        kind: "file".into(), file: "fixture".into(), url: None, name: None,
+    };
+    let saved = receive_attachment(
+        &store, &client, &cfg, &item, &inbox, "test_0", ATTACH_STORE_BUDGET,
+    ).await?;
+    assert!(saved.inline.is_none());
+    check_copy(&saved.disk_path)?;
+    std::fs::remove_file(&source)?;
+    assert!(receive_attachment(
+        &store, &client, &cfg, &item, &inbox, "test_1", ATTACH_STORE_BUDGET,
+    ).await.is_err());
+    mock.abort();
+    assert_eq!(std::fs::read_dir(&inbox)?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn auto_port_survives_settings_updates_and_recovers_when_taken() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let store = Store::open(directory.path().to_owned()).await?;

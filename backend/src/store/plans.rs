@@ -72,6 +72,33 @@ pub(super) async fn invalidate_rewound_plan(
     Ok(())
 }
 
+pub(crate) fn validate_items(items: &[PlanItem]) -> Result<()> {
+    if items.is_empty() || items.len() > 30 {
+        return Err(Fault::invalid("plan must contain between 1 and 30 items"));
+    }
+    let mut in_progress = 0usize;
+    for item in items {
+        nonempty(&item.step, 400, "plan step")?;
+        if !matches!(
+            item.status.as_str(),
+            "pending" | "in_progress" | "completed"
+        ) {
+            return Err(Fault::invalid(
+                "plan item status must be pending, in_progress, or completed",
+            ));
+        }
+        if item.status == "in_progress" {
+            in_progress += 1;
+        }
+    }
+    if in_progress > 1 {
+        return Err(Fault::invalid(
+            "at most one plan item may be in_progress at a time",
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     pub async fn save_plan(
         &self,
@@ -79,29 +106,7 @@ impl Store {
         explanation: Option<String>,
         items: Vec<PlanItem>,
     ) -> Result<ChatPlan> {
-        if items.is_empty() || items.len() > 30 {
-            return Err(Fault::invalid("plan must contain between 1 and 30 items"));
-        }
-        let mut in_progress = 0usize;
-        for item in &items {
-            nonempty(&item.step, 400, "plan step")?;
-            if !matches!(
-                item.status.as_str(),
-                "pending" | "in_progress" | "completed"
-            ) {
-                return Err(Fault::invalid(
-                    "plan item status must be pending, in_progress, or completed",
-                ));
-            }
-            if item.status == "in_progress" {
-                in_progress += 1;
-            }
-        }
-        if in_progress > 1 {
-            return Err(Fault::invalid(
-                "at most one plan item may be in_progress at a time",
-            ));
-        }
+        validate_items(&items)?;
         let explanation = explanation
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())

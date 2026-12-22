@@ -359,6 +359,7 @@ async fn switches_and_compacts_with_selected_provider_after_old_provider_disappe
                 ))
             } else {
                 assert!(messages.to_string().contains("confirm the nonce"));
+                assert!(messages.to_string().contains("Retain historical-nonce-X39 for the user's follow-up."));
                 chat_sse(Answer::Text("historical-nonce-X39 retained"))
             }
         }),
@@ -371,9 +372,13 @@ async fn switches_and_compacts_with_selected_provider_after_old_provider_disappe
         json!({"model_id":null,"automatic":false}),
     )
     .await?;
-    let old_id = b
-        .add_model(&old.url, "previous", "chat_completions")
-        .await?;
+    // The initial provider must fit the uncompressed transcript plus the
+    // coordinator's tool catalog. Only the replacement should force compaction.
+    let previous = b.post("/models", json!({"spec":{
+        "name":"previous","model":"previous","wire":"chat_completions",
+        "url":format!("{}/v1", old.url),"context_tokens":131072
+    }})).await?;
+    let old_id = id(&previous);
     let new_id = b
         .post(
             "/models",
@@ -385,7 +390,7 @@ async fn switches_and_compacts_with_selected_provider_after_old_provider_disappe
         "text":format!("historical-nonce-X39. {}", "Text from the earlier work. ".repeat(850))
     }})).await?;
     let first = b.poll(&format!("/runs/{}", id(&first)), finished).await?;
-    assert_eq!(first["state"], "succeeded");
+    assert_eq!(first["state"], "succeeded", "{first}");
     drop(old);
     let second = b
         .post(

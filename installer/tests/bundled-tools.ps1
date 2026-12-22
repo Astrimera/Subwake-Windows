@@ -22,7 +22,7 @@ try {
     $engine = [Reflection.Assembly]::LoadFrom($setup).GetType('InstallEngine', $true)
     $flags = [Reflection.BindingFlags]'Static,NonPublic'
     $progress = [Action[int,string]]{ param($pct,$step) }
-    $zip = $engine.GetMethod('ExtractEmbeddedPayloadToTemp', $flags).Invoke($null, [object[]]@([string]$setup, $progress))
+    $zip = $engine.GetMethod('OpenEmbeddedPayload', $flags).Invoke($null, $null)
     $extract = $engine.GetMethod('ExtractZipSafely', $flags)
     $install = Join-Path $root 'Install with spaces'
     $dir = Join-Path $install 'backend\tools\ripgrep'
@@ -31,7 +31,7 @@ try {
     [IO.File]::WriteAllText($sentinel, 'preserve')
     $exe = Join-Path $dir 'rg.exe'
     [IO.File]::WriteAllText($exe, 'old tool')
-    [void]$extract.Invoke($null, [object[]]@([string]$zip, [string]$install, $progress))
+    [void]$extract.Invoke($null, [object[]]@($zip, [string]$install, $progress))
 
     if ([IO.File]::ReadAllText($sentinel) -ne 'preserve') { throw 'Unowned file altered.' }
     foreach ($file in 'COPYING','LICENSE-MIT','UNLICENSE') {
@@ -44,13 +44,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or $result -ne '1:preserve') { throw 'Installed rg failed to search fixture.' }
     Write-Output 'PASS invalid archive rejection, embedded payload upgrade, tool digest, licenses and search'
 } finally {
-    if ($zip -and (Test-Path -LiteralPath $zip)) {
-        $archive = Get-Item -LiteralPath $zip -Force
-        if ($archive.DirectoryName -ne $base -or $archive.Name -notmatch '^subwake-setup-[a-f0-9]{32}\.zip$') {
-            throw 'Unexpected embedded payload path'
-        }
-        Remove-Item -LiteralPath $archive.FullName -Force
-    }
+    if ($zip) { $zip.Dispose() }
     $created = Get-Item -LiteralPath $root -Force
     if ($created.Parent.FullName -ne $base -or $created.Name -ne $name -or
         ($created.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected test path' }

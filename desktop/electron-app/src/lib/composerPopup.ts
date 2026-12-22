@@ -28,6 +28,7 @@ export function positionComposerPopup(shell: HTMLElement, selector: string) {
     panel.style.setProperty("--popup-width", (right - left) + "px");
     const width = panel.offsetWidth;
     const x = Math.max(left, Math.min(alignEnd ? button.right - width : button.left, right - width));
+    panel.style.setProperty("--popup-origin", Math.round(button.left + button.width / 2 - x) + "px");
     const y = Math.max(top, button.top - 8 - panel.offsetHeight);
     panel.style.inset = (y - button.top - anchor.clientTop) + "px auto auto " +
       (x - button.left - anchor.clientLeft) + "px";

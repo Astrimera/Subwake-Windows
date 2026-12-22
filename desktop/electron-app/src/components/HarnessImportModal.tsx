@@ -1,3 +1,4 @@
+import { useSmoothPresence } from "../lib/useRoomDisclosure";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   LocalProject,
@@ -409,7 +410,8 @@ export function HarnessImportModal({
     }
   }, [mcpFormat, runMcpImport, supportsMcpImport, t]);
 
-  if (!open) return null;
+  const { shown, closingProps } = useSmoothPresence(open || null);
+  if (!shown) return null;
 
   const canCommitChats =
     supportsChatImport &&
@@ -441,6 +443,7 @@ export function HarnessImportModal({
   return (
     <div
       className="cy-modal-backdrop"
+      {...closingProps}
       role="dialog"
       aria-modal="true"
       aria-label={t("v1.harnessImportTitle")}

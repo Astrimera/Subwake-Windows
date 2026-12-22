@@ -8,10 +8,38 @@ use serde_json::{Value, json};
 pub(super) async fn ingest(service: &Service, frame: Value) -> Result<()> {
     let cfg = config::load_config(&service.store).await?;
     let self_uin = frame["self_uin"].as_str().unwrap_or("");
-    if let Some(event) = normalize(&service.store, &cfg, self_uin, &frame["record"]).await? {
+    let event = if frame["record"]["chatType"] == 2 {
+        group_message(self_uin, frame["self_uid"].as_str(), &frame["record"])
+    } else {
+        normalize(&service.store, &cfg, self_uin, &frame["record"]).await?
+    };
+    if let Some(event) = event {
         super::super::runtime::ingest_onebot_event(service, &cfg, event).await?;
     }
     Ok(())
+}
+
+fn group_message(self_uin: &str, self_uid: Option<&str>, record: &Value) -> Option<Value> {
+    let group = string_id(&record["peerUin"]);
+    let peer = string_id(&record["peerUid"]);
+    if group != peer && config::validate_qq_id(&peer, "group").is_ok() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for element in record["elements"].as_array()?.iter().take(128) {
+        let text = &element["textElement"];
+        let at = string_id(&text["atType"]);
+        if at == "2" && (string_id(&text["atUid"]) == self_uin
+            || self_uid.is_some_and(|uid| !uid.is_empty() && (text["atNtUid"] == uid || text["atUid"] == uid)))
+        {
+            segments.push(json!({"type":"at","data":{"qq":self_uin}}));
+        } else if let Some(content) = text["content"].as_str() {
+            segments.push(json!({"type":"text","data":{"text":content}}));
+        }
+    }
+    Some(json!({"post_type":"message","message_type":"group","self_id":self_uin,
+        "group_id":group,"user_id":string_id(&record["senderUin"]),"message_id":string_id(&record["msgId"]),
+        "message":segments,"sender":{"nickname":record["sendNickName"],"card":record["sendMemberName"]}}))
 }
 
 pub(super) async fn normalize(
@@ -102,6 +130,29 @@ fn string_id(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_group_mentions_require_a_matching_target_and_group_peer() {
+        let mut record = json!({
+            "peerUin": "600000001", "peerUid": "600000001", "senderUin": "200000002",
+            "msgId": "1234567890123456790", "elements": [
+                {"textElement":{"content":"@bot","atType":2,"atNtUid":"u_me"}},
+                {"textElement":{"content":"Hi"}},
+                {"fileElement":{"fileName":"ignored"}}
+            ]
+        });
+        let convert = |record: &Value| group_message("100000001", Some("u_me"), record);
+        let event = convert(&record).unwrap();
+        assert_eq!(event["message_type"], "group");
+        assert_eq!(event["message"][0]["data"]["qq"], "100000001");
+        assert_eq!(event["message"].as_array().unwrap().len(), 2);
+        record["elements"][0]["textElement"] = json!({"atType":2,"atUid":100000001});
+        assert_eq!(convert(&record).unwrap()["message"][0]["type"], "at");
+        record["elements"][0]["textElement"] = json!({"atType":1,"content":"@all","atNtUid":"u_me"});
+        assert_eq!(convert(&record).unwrap()["message"][0]["type"], "text");
+        record["peerUid"] = json!("600000002");
+        assert!(convert(&record).is_none());
+    }
+
     #[tokio::test]
     async fn whitelist_and_account_checks_precede_attachment_registration() {
         let directory = tempfile::tempdir().unwrap();

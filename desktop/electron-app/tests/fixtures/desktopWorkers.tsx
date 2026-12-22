@@ -32,9 +32,11 @@ Object.defineProperty(navigator, "clipboard", { value: { writeText: async value 
 let occupied = false;
 let failOnce = true;
 let previews = 0;
+let failLibrary = false;
 window.subwake = {
   async v1Request(method, path, body, options) {
     calls.push({ method, path, body });
+    if (failLibrary && path.includes("/desktop-sessions/")) throw Error("Library unavailable");
     if (path === "/acp-workers/desktop-sessions/claude-desktop" && method === "GET") return {
       items: [1, 2].map(n => ({
         command: "harness:claude-desktop:00000000-0000-4000-abcd-00000000000" + n +
@@ -70,7 +72,7 @@ window.subwake = {
       }] : [],
     };
     if (path === "/acp-workers") {
-      if (failOnce) {
+      if (failOnce && body.command.startsWith("peer:")) {
         failOnce = false;
         throw Error("The selected conversation is busy");
       }
@@ -134,7 +136,7 @@ const click = async (sel, label) => {
 window.result = (async () => {
   const card = name => find(".cy-cli-item-card", name);
   const prompt = await wait(() => find(".cy-desktop-prompt"), "home prompt");
-  if (!find('.cy-desktop-option[data-state="online"]', "2 个可连接会话")
+  if (!find('.cy-desktop-option[data-state="online"]', "已打开")
     || !find('.cy-desktop-option[data-state="open"]', "已打开")
     || !find('.cy-desktop-option[data-state="installed"]', "已安装")) throw Error("Status actions missing");
   for (const button of prompt.querySelectorAll("button")) {
@@ -146,11 +148,37 @@ window.result = (async () => {
   }
   if (calls.some(c => c.path !== "/acp-workers/desktop-status")) throw Error("Heavy scan on prompt load");
   await click(".cy-desktop-option", "Claude");
-  await wait(() => find(".cy-harness-item", "#000002"), "local session picker");
-  if (!find("[role=dialog] button[type=submit]").disabled) throw Error("Direct session auto-selected");
-  await click(".cy-harness-item", "#000002");
-  await wait(() => !find("[role=dialog] button[type=submit]").disabled, "selected");
-  await click(".cy-harness-mode button", "MCP 卡片");
+  await wait(() => find(".cy-harness-library", "Same title"), "application library");
+  const connected = () => find(".cy-harness-library[open] [role=status]", "连接成功");
+  if (!connected()) throw Error("Missing success in the open dialog");
+  await click(".cy-harness-library button[aria-label=刷新]");
+  await wait(() => !document.querySelector(".cy-library-threads[aria-busy=true]"), "library refreshed");
+  if (connected()) throw Error("Refresh repeated connection success");
+  if (items.length !== 1 || items[0].command !== "harness:claude-desktop:app") throw Error("Home did not connect the application");
+  if (document.querySelectorAll(".cy-library-threads .cy-harness-item").length !== 2) throw Error("Lost duplicate titles");
+  await click(".cy-harness-library button[aria-label=关闭]");
+  await wait(() => !find(".cy-harness-library"), "library closed");
+  await click(".cy-harness-actions button", "项目与对话");
+  await wait(() => find(".cy-harness-library", "Same title"), "application library reopened");
+  if (connected()) throw Error("Browsing history repeated connection success");
+  await click(".cy-harness-library button[aria-label=关闭]");
+  await wait(() => !find(".cy-harness-library"), "reopened library closed");
+  if (find("button", "重新绑定") || find("button", "释放占用")) throw Error("App offered single-chat controls");
+  await click(".cy-cli-delete-btn");
+  await click("dialog.cy-worker-removal .cy-btn-danger");
+  await wait(() => !items.length && !find("dialog.cy-worker-removal"), "disconnect application");
+  failLibrary = true;
+  await click('.cy-cli-item-card:has(.cy-cli-item-name[title="Claude Desktop"]) .cy-harness-actions button', "接入应用");
+  await wait(() => find(".cy-harness-library", "Library unavailable"), "library error");
+  if (connected()) throw Error("Failed connection reported success");
+  await click(".cy-harness-library button[aria-label=关闭]");
+  await wait(() => !find(".cy-harness-library"), "failed library closed");
+  failLibrary = false;
+  await click(".cy-cli-delete-btn");
+  await click("dialog.cy-worker-removal .cy-btn-danger");
+  await wait(() => !items.length && !find("dialog.cy-worker-removal"), "disconnect failed application");
+  card("Claude").querySelector("summary").click();
+  card("Claude").querySelector(".cy-harness-legacy > button").click();
   await wait(() => find("[role=dialog]", "等待卡片上线"), "setup hint");
   for (const required of ["JSON", "subwake_connect", "ui/message", "subwake_reply"]) {
     if (!find("[role=dialog]", required)) throw Error("Missing step " + required);
@@ -159,19 +187,12 @@ window.result = (async () => {
   await click("[role=dialog] button", "复制接入配置");
   if (copied !== apps[1].desktop_config) throw Error("JSON configuration not copied");
   await click("[role=dialog] button", "取消");
-  apps[2].desktop_channels.push({ command: "peer:2-1", title: "Antigravity chat 1" });
-  window.goHome();
-  await wait(() => find(".cy-desktop-prompt"), "return to home");
-  if (find(".cy-desktop-option", "Claude")) throw Error("Repeated prompt");
-  await click(".cy-desktop-option", "Antigravity");
-  await wait(() => find("[role=dialog] [role=combobox]", "Antigravity chat 1"), "preselected sole peer");
-  if (items.length) throw Error("Unexpected automatic binding");
-  await click("[role=dialog] button", "取消");
+  card("ChatGPT").querySelector("summary").click();
   await wait(() => card("Claude"), "desktop catalog");
   if (find("button", "一键接入")) throw Error("Desktop apps included in automatic CLI registration");
   card("ChatGPT").querySelector(".cy-desktop-config button").click();
   if (copied !== apps[0].desktop_config) throw Error("TOML configuration not copied");
-  card("ChatGPT").querySelector(".cy-harness-actions > button:not(.cy-harness-connect)").click();
+  card("ChatGPT").querySelector(".cy-harness-legacy > button").click();
   await wait(() => find('[role=dialog]'), "bind dialog");
   if (!find('[role=dialog] button[type=submit]').disabled) throw Error("Implicit peer selection");
   if (find("#cy-cli-command-input")) throw Error("Unexpected command field");
@@ -192,7 +213,7 @@ window.result = (async () => {
   await click("dialog button", "刷新");
   await wait(() => find("dialog", "暂无收发记录"), "empty preview");
   await click("dialog button[aria-label=关闭]");
-  await click("button", "添加会话");
+  card("ChatGPT").querySelector(".cy-harness-legacy > button").click();
   await wait(() => find("[role=dialog] input")?.value === "ChatGPT Desktop", "distinct binding name");
   await click("[role=dialog] [role=combobox]");
   await wait(() => find("[role=option]", "ChatGPT chat 1"), "available channel");

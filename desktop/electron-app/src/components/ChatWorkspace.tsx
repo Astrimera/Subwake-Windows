@@ -1,7 +1,9 @@
 import { useChatSearch } from "./useChatSearch";
+import { createTailFollower } from "../lib/chatMotion";
+import { useSmoothPresence } from "../lib/useRoomDisclosure";
 import type { ChatModelDefault, ComposerModel } from "../lib/modelSelection";
 import { ReminderCard, type ReminderControls } from "./ReminderCards";
-import { isDesktopWorker, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
+import { isDesktopWorker, isHarnessApp, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
 import { HistoryBar, RangeRow, useHistoryRange } from "./HistoryRange";
 import type { HistoryChange } from "../lib/historyRange";
 import React, {
@@ -198,6 +200,7 @@ export interface ChatWorkspaceProps {
   onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
   onOpenImportChats?: () => void;
   headerActions?: React.ReactNode;
+  renderGoalReceipt?: (messageSeq:number)=>React.ReactNode;
   workConversation?: {
     actions?: React.ReactNode;
     reminders?: ReminderControls;
@@ -362,14 +365,20 @@ function DelegatedApprovalDisclosure({
 }
 
 const MessageReceiptRow = React.memo(function MessageReceiptRow({
-  inputState,
+  inputState: receipt,
+  status,
   isNew,
-  label,
 }: {
   inputState: "pending" | "applied" | "closed";
+  status: CoordinatorMessage["status"];
   isNew: boolean;
-  label: string;
 }) {
+  const { t } = useI18n();
+  const inputState = status === "failed" || status === "error" ? "closed" : receipt;
+  const sending = status === "queued" || status === "dispatching" || status === "uncertain";
+  const label = inputState === "applied" ? t("v1.inputApplied")
+    : inputState === "closed" ? t("v1.inputClosed")
+    : sending ? t("chat.pendingStatus") : t("v1.inputAccepted");
   const [entering, setEntering] = useState(isNew);
 
   useEffect(() => {
@@ -479,6 +488,7 @@ export function ChatWorkspace({
   qqBridgeRefreshNonce = 0,
   workConversation,
   headerActions,
+  renderGoalReceipt,
   onSendMessage,
 }: ChatWorkspaceProps) {
   const { locale, t } = useI18n();
@@ -512,6 +522,7 @@ export function ChatWorkspace({
   );
   const [exporting, setExporting] = useState(false);
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
+  const moreMenu = useSmoothPresence(headerMoreOpen || null);
   const headerMoreRef = useRef<HTMLDivElement>(null);
   const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({});
   const [cancellingRun, setCancellingRun] = useState(false);
@@ -562,10 +573,6 @@ export function ChatWorkspace({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
-  const pendingSnapRef = useRef<number | null>(null);
-  const programmaticScrollRef = useRef(false);
-  const programmaticScrollRafRef = useRef<number | null>(null);
-  const smoothScrollTargetRef = useRef(false);
   const loadingOlderRef = useRef(Boolean(loadingOlderMessages));
   loadingOlderRef.current = Boolean(loadingOlderMessages);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -779,7 +786,7 @@ export function ChatWorkspace({
     setResettingCliSession(true);
     try {
       await workApi.resetAcpSession(targetTaskId);
-      onToast?.(t(isDesktopWorker(boundCliWorker) ? "cli.peerReleased" : "cli.resetDone"), "done");
+      onToast?.(t(isDesktopWorker(boundCliWorker) && !isHarnessApp(boundCliWorker) ? "cli.peerReleased" : "cli.resetDone"), "done");
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -999,18 +1006,15 @@ export function ChatWorkspace({
     setSearchIndex(0);
   }, [trimmedSearch]);
 
-  const cancelAutoScrollGuard = useCallback(() => {
-    smoothScrollTargetRef.current = false;
-    programmaticScrollRef.current = false;
-    if (pendingSnapRef.current !== null) {
-      window.cancelAnimationFrame(pendingSnapRef.current);
-      pendingSnapRef.current = null;
-    }
-    if (programmaticScrollRafRef.current !== null) {
-      window.cancelAnimationFrame(programmaticScrollRafRef.current);
-      programmaticScrollRafRef.current = null;
-    }
-  }, []);
+  const [tailFollower] = useState(() => createTailFollower(
+    () => {
+      const el = scrollRef.current;
+      if (!el || el.classList.contains("is-empty") || !stickToBottomRef.current || loadingOlderRef.current) return null;
+      return el;
+    },
+    () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  ));
+  const cancelAutoScrollGuard = tailFollower.cancel;
 
   useEffect(() => cancelAutoScrollGuard, [cancelAutoScrollGuard]);
 
@@ -1113,89 +1117,34 @@ export function ChatWorkspace({
     if (showingWelcome && scrollRef.current) scrollRef.current.scrollTop = 0;
   }, [showingWelcome, selectedSessionId]);
 
-  // Coalesce React commits and resize callbacks. A synchronous scrollTop write
-  // can stall the renderer until the next frame when a window is occluded.
-  const snapScrollToBottom = useCallback(() => {
-    if (pendingSnapRef.current !== null) return;
-    pendingSnapRef.current = window.requestAnimationFrame(() => {
-      pendingSnapRef.current = null;
-      const el = scrollRef.current;
-      if (!el || el.classList.contains("is-empty") || !stickToBottomRef.current ||
-          loadingOlderRef.current || !el.clientHeight) return;
-      const height = el.scrollHeight;
-      if (height - el.scrollTop - el.clientHeight <= 1) return;
-      programmaticScrollRef.current = true;
-      el.scrollTop = height;
-      if (programmaticScrollRafRef.current !== null) {
-        window.cancelAnimationFrame(programmaticScrollRafRef.current);
-      }
-      programmaticScrollRafRef.current = window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false;
-        programmaticScrollRafRef.current = null;
-      });
-    });
-  }, []);
-
   const scrollToBottom = useCallback((smooth = true) => {
-    const el = scrollRef.current;
-    if (!el) return;
     stickToBottomRef.current = true;
     setShowScrollBtn(false);
     setHasNewBelow(false);
-    cancelAutoScrollGuard();
-    if (smooth && el.scrollHeight - el.scrollTop < el.clientHeight * 3 &&
-        !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      smoothScrollTargetRef.current = true;
-      el.scrollTo({
-        top: el.scrollHeight,
-        behavior: "smooth",
-      });
-    } else {
-      smoothScrollTargetRef.current = false;
-      snapScrollToBottom();
-    }
-  }, [cancelAutoScrollGuard, snapScrollToBottom]);
+    tailFollower.follow(!smooth);
+  }, [tailFollower]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
-    if (!el || el.classList.contains("is-empty")) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const nearBottom = distanceFromBottom < 96;
-    if (programmaticScrollRef.current) {
-      if (nearBottom) {
-        stickToBottomRef.current = true;
-        setHasNewBelow(false);
-        setShowScrollBtn(false);
-      }
-      return;
-    }
-    if (smoothScrollTargetRef.current) {
-      if (distanceFromBottom < 24) {
-        smoothScrollTargetRef.current = false;
-        stickToBottomRef.current = true;
-        setHasNewBelow(false);
-        setShowScrollBtn(false);
-      }
-      return;
-    }
+    if (!el || el.classList.contains("is-empty") || tailFollower.owns(el.scrollTop)) return;
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    // A small deliberate upward scroll must also suspend following.
+    const nearBottom = distance <= 8;
+    if (!nearBottom) cancelAutoScrollGuard();
     stickToBottomRef.current = nearBottom;
-    if (nearBottom) {
-      setHasNewBelow(false);
-    }
-    setShowScrollBtn(!nearBottom && el.scrollHeight > el.clientHeight + 120);
-  }, []);
+    if (nearBottom) setHasNewBelow(false);
+    setShowScrollBtn(!nearBottom && distance > 96);
+  }, [cancelAutoScrollGuard, tailFollower]);
 
-  // Snap to bottom & reset search/unread state when switching sessions
-  useEffect(() => {
-    stickToBottomRef.current = true;
-    smoothScrollTargetRef.current = false;
-    setShowScrollBtn(false);
-    setHasNewBelow(false);
+  // Never animate through old history, including when a chat finishes loading.
+  useLayoutEffect(() => {
+    cancelAutoScrollGuard();
+    scrollToBottom(false);
     setSearchOpen(false);
     setSearchQuery("");
     setSearchIndex(0);
-    snapScrollToBottom();
-  }, [selectedSessionId, isDraftingNew, snapScrollToBottom]);
+  }, [selectedSessionId, isDraftingNew, cancelAutoScrollGuard, scrollToBottom]);
+
 
   // Stick to bottom as messages stream or arrive, and flag new replies when scrolled up
   const lastMsg = state?.messages?.[state.messages.length - 1];
@@ -1205,8 +1154,6 @@ export function ChatWorkspace({
       ? `user-req:${lastMsg.request_id}`
       : lastMsg?.id || "");
   const replySignature = `${state?.messages?.length || 0}:${lastMsgStableId}:${lastMsg?.text?.length || 0}`;
-  const streamSignature = `${conversationBlocks.length}:${lastMsgStableId}:${lastMsg?.text?.length || 0}:${pendingRequests.length}:${showWaitingBubble ? 1 : 0}`;
-
   const lastSessionForNewRef = useRef<string | null>(selectedSessionId);
   const prevReplySigRef = useRef<string>(replySignature);
 
@@ -1227,24 +1174,21 @@ export function ChatWorkspace({
     }
   }, [isDraftingNew, replySignature, selectedSessionId]);
 
+  // React, Markdown, attachments and composer resizing can all move the bottom.
+  // Observe actual geometry, not every text delta. The first page always snaps.
   useLayoutEffect(() => {
-    if (!stickToBottomRef.current || loadingOlderRef.current) return;
-    snapScrollToBottom();
-  }, [streamSignature, snapScrollToBottom]);
-
-  // Observe asynchronous height growth inside the stream (streaming chunks, code blocks,
-  // auto-detected file cards, loaded images) so scrollTop stays glued to bottom without
-  // momentarily triggering the floating scroll-to-bottom button.
-  useEffect(() => {
     const node = streamRef.current;
-    if (!node || typeof ResizeObserver === "undefined") return;
+    const viewport = scrollRef.current;
+    if (!node || !viewport || showingWelcome) return;
+    tailFollower.follow(true);
     const observer = new ResizeObserver(() => {
-      if (!stickToBottomRef.current || loadingOlderRef.current) return;
-      snapScrollToBottom();
+      if (stickToBottomRef.current && !loadingOlderRef.current) tailFollower.follow();
     });
     observer.observe(node);
+    observer.observe(viewport);
     return () => observer.disconnect();
-  }, [streamKey, isEmptyView, snapScrollToBottom]);
+  }, [streamKey, showingWelcome, tailFollower]);
+
 
   const jumpedNonce = useRef(0);
   function jumpToLatest() {
@@ -1429,8 +1373,7 @@ export function ChatWorkspace({
         throw new Error(msg);
       }
       setLocalError("");
-      stickToBottomRef.current = true;
-      setHasNewBelow(false);
+      scrollToBottom();
       lastUserSubmitAtRef.current = Date.now();
       primedStreamsRef.current.add(streamKey);
       try {
@@ -1455,6 +1398,7 @@ export function ChatWorkspace({
       newTarget,
       onSendMessage,
       permissions,
+      scrollToBottom,
       selectedEffort,
       selectedModel,
       streamKey,
@@ -2036,8 +1980,8 @@ export function ChatWorkspace({
                 >
                   <IconMore size={16} />
                 </button>
-                {headerMoreOpen && (
-                  <div className="cy-chat-more-menu" role="menu">
+                {moreMenu.shown && (
+                  <div className="cy-chat-more-menu" role="menu" {...moreMenu.closingProps}>
                     <button
                       type="button"
                       className="cy-chat-more-item"
@@ -2195,10 +2139,10 @@ export function ChatWorkspace({
                   className="cy-btn cy-btn-sm"
                   disabled={resettingCliSession}
                   onClick={() => void handleResetBoundCliSession()}
-                  title={t(isDesktopWorker(boundCliWorker) ? "cli.releaseHelp" : "cli.resetHint")}
+                  title={t(isDesktopWorker(boundCliWorker) && !isHarnessApp(boundCliWorker) ? "cli.releaseHelp" : "cli.resetHint")}
                 >
                   <IconRefresh size={12} className={cn(resettingCliSession && "cy-spin")} />
-                  <span>{t(isDesktopWorker(boundCliWorker) ? "cli.releasePeer" : "cli.resetSession")}</span>
+                  <span>{t(isDesktopWorker(boundCliWorker) && !isHarnessApp(boundCliWorker) ? "cli.releasePeer" : "cli.resetSession")}</span>
                 </button>
               ) : onRetryModel && activeRun?.state === "failed" && activeRun.chat_id === session.id ? (
                 <ModelRetryButton
@@ -2313,7 +2257,11 @@ export function ChatWorkspace({
           ref={scrollRef}
           className={cn("cy-chat-scroll", showingWelcome && "is-empty")}
           onScroll={handleScroll}
-          onWheel={cancelAutoScrollGuard}
+          onWheel={(event) => {
+            if (!event.deltaY || event.ctrlKey) return;
+            cancelAutoScrollGuard();
+            if (event.deltaY < 0 && event.currentTarget.scrollTop > 0) stickToBottomRef.current = false;
+          }}
           onTouchStart={cancelAutoScrollGuard}
           onPointerDown={cancelAutoScrollGuard}
         >
@@ -2379,7 +2327,7 @@ export function ChatWorkspace({
                           className={cn("cy-empty-cli-pill", selected && "is-selected")}
                           disabled={blocked}
                           title={blocked ? t("cli.desktopReadOnly") : isDesktopWorker(worker)
-                            ? t(isHarnessWorker(worker) ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
+                            ? t(isHarnessApp(worker) ? "cli.appLaunch" : isHarnessWorker(worker) ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
                           onClick={() => {
                             if (onChangeV1Settings && v1ChatSettings) {
                               void onChangeV1Settings({
@@ -2569,16 +2517,13 @@ export function ChatWorkspace({
                       {block.message.role === "user" && block.message.input_state ? (
                         <MessageReceiptRow
                           inputState={block.message.input_state}
+                          status={block.message.status}
                           isNew={enterAnim === "send"}
-                          label={
-                            block.message.input_state === "applied"
-                              ? t("v1.inputApplied")
-                              : block.message.input_state === "closed"
-                                ? t("v1.inputClosed")
-                                : t("v1.inputAccepted")
-                          }
                         />
                       ) : null}
+                      {block.message.role === "user" && typeof block.message.seq === "number"
+                        ? renderGoalReceipt?.(block.message.seq)
+                        : null}
                     </>
                   );
                   return (
@@ -2637,7 +2582,7 @@ export function ChatWorkspace({
                 />
               ) : <ApprovalCard key={req.id} request={req} onReply={onReplyRequest} />)}
 
-              {showWaitingBubble && replyActivity ? (
+              {rawShowWaitingBubble && showWaitingBubble && replyActivity ? (
                 <WaitingBubble label={replyActivity} />
               ) : null}
             </div>

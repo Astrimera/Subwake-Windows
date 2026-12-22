@@ -149,6 +149,10 @@ impl Store {
         let request_key = request.request_id.clone();
         let mut tx = self.write().await?;
         let mut task = require_task(&mut tx, task_id).await?;
+        if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM project_goal_turns WHERE task_id=?)")
+            .bind(task_id).fetch_one(&mut *tx).await? {
+            return Err(Fault::conflict("请在项目跟进中处理此任务，避免重复派工"));
+        }
         let full_access = super::permissions::full_access(&mut tx).await?;
         if let Some(actor) = actor && !full_access {
             if task.source_chat_id != actor.chat_id {
@@ -473,6 +477,7 @@ impl Store {
             return Err(Fault::invalid("provide chat_id or project_id"));
         };
 
+        super::project_goals::before_forward(&mut tx, actor, &target).await?;
         let origin: Option<(i64, String)> = if source.kind == "top" {
             sqlx::query_as(
                 "SELECT m.seq,json_extract(m.item,'$.text') FROM messages m
@@ -504,7 +509,8 @@ impl Store {
         let request_key = format!("chat-followup:{call_id}");
         let live_run_id: Option<String> = sqlx::query_scalar(
             "SELECT id FROM runs
-             WHERE chat_id=? AND state NOT IN ('succeeded','failed','cancelled')
+             WHERE NOT EXISTS(SELECT 1 FROM project_goal_turns d WHERE d.run_id=runs.id OR d.worker_run=runs.id)
+             AND chat_id=? AND state NOT IN ('succeeded','failed','cancelled')
              ORDER BY seq DESC LIMIT 1",
         )
         .bind(&target.id)

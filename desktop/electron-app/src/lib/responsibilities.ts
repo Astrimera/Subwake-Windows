@@ -1,6 +1,8 @@
 import { v1Call } from "./v1Client";
 import type {
   DesktopHarnessSession,
+  DesktopHarnessProject,
+  V1Chat,
   V1AcpWorker,
   V1AcpWorkersResponse,
   V1AgentNotice,
@@ -357,13 +359,17 @@ export const workApi = {
     const params = new URLSearchParams();
     if (search.trim()) params.set("search", search.trim());
     if (cursor) params.set("cursor", cursor);
-    return v1Call<{ items: DesktopHarnessSession[]; next_cursor?: string | null }>(
+    return v1Call<{ items: DesktopHarnessSession[]; projects?: DesktopHarnessProject[]; next_cursor?: string | null }>(
       "GET", `/acp-workers/desktop-sessions/${encodeURIComponent(kind)}${params.size ? "?" + params : ""}`,
       undefined, { signal, timeout: 22000 }
     );
   },
-  // Direct desktop calls are scoped to one bound worker. Omitting project_id
-  // also prevents the backend from starting a CLI if the worker has changed.
+  openDesktopChat: (workerId: string, command: string, title: string) =>
+    v1Call<V1Chat>("POST", `/acp-workers/${encodeURIComponent(workerId)}/desktop-chat`, { command, title }, { timeout: 24000 }),
+  desktopHistory: (workerId: string, command: string, signal?: AbortSignal, cursor?: string) =>
+    v1Call<{ messages: Array<{ role: "user" | "assistant"; text: string; truncated?: boolean }>;
+      busy?: boolean; next_cursor?: string | null; online?: boolean }>(
+      "POST", `/acp-workers/${encodeURIComponent(workerId)}/desktop-history`, { command, cursor }, { signal, timeout: 22000 }),
   sendDesktopMessage: async (workerId: string, prompt: string, timeoutSeconds = 600) => {
     if (!Number.isInteger(timeoutSeconds) || timeoutSeconds < 5 || timeoutSeconds > 3600) {
       throw new RangeError("timeoutSeconds must be an integer between 5 and 3600");

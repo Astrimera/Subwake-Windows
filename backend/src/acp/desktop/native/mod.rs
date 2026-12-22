@@ -60,6 +60,12 @@ pub(crate) fn is_target(command: &str) -> bool {
     command.starts_with("harness:")
 }
 
+/// The application is the worker. Individual conversations belong to its
+/// tasks, and can never be used as process arguments or executable paths.
+pub(crate) fn is_app(kind: &str, command: &str) -> bool {
+    matches!(kind, GPT | AG | CLAUDE) && command == key(kind, "app")
+}
+
 // Two Desktop listing entries can point to the same Code transcript. Keep
 // both identifiers for validation, but lease the underlying conversation.
 pub(crate) fn channel_identity(command: &str) -> &str {
@@ -82,6 +88,23 @@ fn key(kind: &str, id: &str) -> String {
     format!("harness:{kind}:{id}")
 }
 
+fn same_root(cwd: &std::path::Path, root: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let normalize = |s: &str| {
+            s.trim_start_matches(r"\\?\")
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+        };
+        normalize(&cwd.to_string_lossy()) == normalize(root)
+    }
+    #[cfg(not(windows))]
+    {
+        cwd == std::path::Path::new(root)
+    }
+}
+
 fn session_id<'a>(kind: &str, command: &'a str) -> Result<&'a str> {
     let bad = || Fault::invalid("请选择与此应用匹配的本机会话。");
     let id = command.strip_prefix(&key(kind, "")).ok_or_else(bad)?;
@@ -96,7 +119,14 @@ fn session_id<'a>(kind: &str, command: &'a str) -> Result<&'a str> {
 }
 
 fn compact_title(s: &str) -> String {
-    let title: String = s.chars().filter(|c| !c.is_control()).take(160).collect();
+    let safe = crate::store::secret_history::scrub_inline_secrets(s);
+    let title: String = safe
+        .as_deref()
+        .unwrap_or(s)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(160)
+        .collect();
     let title = title.trim();
     if title.is_empty() {
         "未命名会话".into()
@@ -183,6 +213,9 @@ pub(crate) async fn messages(kind: &str, command: &str, query: Query) -> Result<
 }
 
 pub(crate) async fn validate(kind: &str, command: &str) -> Result<()> {
+    if is_app(kind, command) {
+        return sessions(kind, Query::default()).await.map(|_| ());
+    }
     let id = session_id(kind, command)?;
     bounded(async {
         match kind {
@@ -208,6 +241,33 @@ pub(crate) enum Ready {
 }
 
 impl Ready {
+    pub(crate) async fn start(kind: &str, cwd: &std::path::Path) -> Result<(String, Self)> {
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err(Fault::invalid("项目目录不存在，无法新建桌面对话。"));
+        }
+        bounded(async {
+            let (id, turn) = match kind {
+                GPT => {
+                    let (id, turn) = codex::Server::connect().await?.start(cwd).await?;
+                    (id, Self::Codex(turn))
+                }
+                CLAUDE => {
+                    let (id, turn) = claude::start(cwd).await?;
+                    (id, Self::Claude(turn))
+                }
+                AG => {
+                    let (id, turn) = antigravity::Hub::connect().await?.start(cwd).await?;
+                    (id, Self::Antigravity(turn))
+                }
+                _ => return Err(unsupported()),
+            };
+            let command = key(kind, &id);
+            session_id(kind, &command)?;
+            Ok((command, turn))
+        })
+        .await
+    }
+
     pub(crate) async fn open(kind: &str, command: &str) -> Result<Self> {
         let id = session_id(kind, command)?;
         bounded(async {
@@ -241,6 +301,19 @@ impl Ready {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn app_workers_are_not_conversation_ids() {
+        for kind in [GPT, CLAUDE, AG] {
+            let app = key(kind, "app");
+            assert!(is_app(kind, &app));
+            assert!(session_id(kind, &app).is_err());
+            assert!(!is_app(kind, &key(kind, &uuid::Uuid::new_v4().to_string())));
+            assert!(!is_app(kind, "peer:app"));
+        }
+        assert!(!is_app(GPT, &key(AG, "app")));
+        assert!(!is_app("custom", &key("custom", "app")));
+    }
+
     #[test]
     fn typed_bindings_reject_cross_app_targets_and_paths() {
         let uid = "01234567-89ab-4cde-89ab-0123456789ab".to_owned();

@@ -214,6 +214,7 @@ pub fn supports_parallel_tool_calls(name: &str, mcp: &CodexMcpManager) -> bool {
         | "read_mcp_resource"
         | "search_chats"
         | "read_chat"
+        | "cli_progress"
         | "present_files" => true,
         "apply_patch"
         | "subwake_browser"
