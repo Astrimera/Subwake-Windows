@@ -252,6 +252,13 @@ impl Service {
                 )));
             }
 
+            if current_run.model_id != prep.selected.model.id { cached_prep = None; continue; }
+            if current_run.effort.is_some() || prep.selected.model.spec.default_reasoning_level.is_some() {
+                let profile = self.store.capabilities(&current_run.model_id).await?;
+                if self.store.apply_known_effort(&current_run, &prep.selected.model, &profile).await? {
+                    continue;
+                }
+            }
             let wire_tools = self.sync_codex_window(&current_run, &chat, prep, &session_arc).await?;
 
             // Sample next model turn with stream preemption support
@@ -560,7 +567,9 @@ impl Service {
         );
 
         let (_, available) = compaction_limits(&prep.selected.model.spec, prep.cfg.model_auto_compact_token_limit);
-        check_fit(request_tokens(&request), available)?;
+        let estimate = request_tokens(&request);
+        check_fit(estimate, available)?;
+        let _reservation = self.store.reserve_usage(run, estimate, false).await?;
         let step = run.steps + 1;
         if !self.store.begin_model(run).await? {
             return Ok(());
@@ -592,7 +601,7 @@ impl Service {
         .await {
             Ok(reply) => reply,
             Err(error) => {
-                if self.store.retry_rejected_effort(run, &prep.selected.model, &error).await? {
+                if self.store.retry_rejected_effort(run, &prep.selected, &error).await? {
                     return Ok(());
                 }
                 return Err(error);
@@ -1163,7 +1172,7 @@ impl Service {
                     let mcp_tool = prepared.tool.clone();
                     let (output_val, ok, tools_changed) = prep
                         .mcp_request(prepared.execute(
-                            args,
+                            &self.store, run, &call.id, args,
                             prep.selected.model.spec.image_input,
                             prep.truncation,
                         ))
@@ -1394,7 +1403,7 @@ impl Service {
                     + framed_tokens(&world.render_initial_context_items()) + 96;
                 let budget = HistoryBudget { tokens: usable.saturating_sub(fixed) / 2, protected: 0 };
                 let replaced = build_recovered_history(&ctx.items, ctx.portable_summary.as_deref(), &world, budget)?;
-                ctx.commit_window(&self.store, run, &prep.checkpoint_key, "codex_history", replaced, &world).await?;
+                ctx.commit_window(&self.store, run, chat.history_revision, &prep.checkpoint_key, "codex_history", replaced, &world).await?;
                 self.store.emit_ephemeral(run, "context.restoring", json!({
                     "checkpoint":"history", "through_seq":cursor, "window":ctx.window_number,
                 }));
@@ -1434,6 +1443,7 @@ impl Service {
         let started = tokio::time::Instant::now();
         let bytes = serde_json::to_vec(&request)?.len();
         let estimated = request_tokens(&request);
+        let _reservation = self.store.reserve_usage(run, estimated, false).await?;
         self.store.emit_ephemeral(run, "context.compacting", json!({
             "attempt":attempt,"mode":mode,"bytes":bytes,"estimated_tokens":estimated
         }));
@@ -1467,8 +1477,11 @@ impl Service {
         let (_, usable) = compaction_limits(model, prep.cfg.model_auto_compact_token_limit);
         let history_key = chat.history_cache_key();
         let mut temp_ctx = session_arc.lock().await.context.clone();
-        let protected: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM messages WHERE chat_id=? AND run_id=? AND seq<=? AND json_extract(item,'$.type')='user'"
+        let (protected, unsampled): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE seq > COALESCE((
+                SELECT MAX(seq) FROM messages WHERE chat_id=?1 AND run_id=?2 AND seq<=?3
+                AND json_extract(item,'$.type')='assistant'),0))
+             FROM messages WHERE chat_id=?1 AND run_id=?2 AND seq<=?3 AND json_extract(item,'$.type')='user'"
         )
         .bind(&chat.id)
         .bind(&run.id)
@@ -1510,11 +1523,13 @@ impl Service {
                     .and_then(|u| u.host_str().map(str::to_owned))
                     .is_some_and(|h| h == "api.openai.com" || h.ends_with(".openai.azure.com")));
 
+        let profile = self.store.capabilities(&run.model_id).await?;
         let effort = ["low", "minimal", "medium", "none"].into_iter()
-            .find(|level| model.efforts.iter().any(|e| e == level));
+            .find(|level| model.efforts.iter().any(|e| e == level)
+                && profile.permits_effort(level) && profile.rejection(level).is_none());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(150);
         let mut attempts = 0;
-        let pending = budget.hold_latest_exchange(&mut temp_ctx.items);
+        let pending = budget.hold_pending(&mut temp_ctx.items, unsampled as usize)?;
         let prefix_len = temp_ctx.items.len();
         // Remote compaction can preserve provider-native state on compatible endpoints.
         if supports_remote_v2 {
@@ -1530,7 +1545,7 @@ impl Service {
                 attempts += 1;
                 match self.request_compaction(run, prep, &history_key, req, attempts, "remote", deadline).await {
                     Ok(reply) => Some(reply),
-                    Err(err) if err.is_rate_limited() || err.retry_after_ms().is_some()
+                    Err(err) if err.code == "usage_paused" || err.is_rate_limited() || err.retry_after_ms().is_some()
                         || err.code == "conflict" || err.message.contains("401")
                         || err.message.contains("403") => return Err(err),
                     Err(_) => None,
@@ -1551,7 +1566,7 @@ impl Service {
                     replaced.extend(pending);
                     let mut sess = session_arc.lock().await;
                     sess.context.commit_window(
-                        &self.store, run, &prep.checkpoint_key, "codex_remote_v2", replaced, world,
+                            &self.store, run, chat.history_revision, &prep.checkpoint_key, "codex_remote_v2", replaced, world,
                     ).await?;
                     let _ = self
                         .store
@@ -1628,7 +1643,7 @@ impl Service {
         };
         replaced.extend(pending);
         sess.context.commit_window(
-            &self.store, run, &key, mode, replaced, world,
+            &self.store, run, chat.history_revision, &key, mode, replaced, world,
         ).await?;
         drop(sess);
         let _ = self

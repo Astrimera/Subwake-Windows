@@ -10,6 +10,7 @@ pub mod registry;
 mod requests;
 mod responses;
 mod responses_ws;
+pub(crate) mod diagnostics;
 pub mod secret;
 pub mod services;
 pub mod stream;
@@ -587,11 +588,19 @@ fn effort_fallback(err: &Value, message: &str) -> Option<(&'static str, &'static
     supports_max.then_some(("ultra", "max"))
 }
 
+fn rejected_effort_parameter(err: &Value) -> bool {
+    matches!(err["param"].as_str(), Some("reasoning.effort" | "reasoning_effort"))
+        && matches!(err["code"].as_str(), Some("unsupported_value" | "invalid_enum_value" | "unsupported_parameter"))
+        && err["type"].as_str().is_none_or(|kind| matches!(kind,
+            "invalid_request_error" | "invalid_enum_value" | "unsupported_value" | "error"))
+}
+
 #[derive(Default)]
 struct ProviderErrorDetail {
     message: Option<String>,
     code: Option<String>,
     effort_fallback: Option<(&'static str, &'static str)>,
+    effort_rejected: bool,
 }
 
 fn extract_error_detail_and_code(body: &str) -> ProviderErrorDetail {
@@ -618,6 +627,7 @@ fn extract_error_detail_and_code(body: &str) -> ProviderErrorDetail {
             message: msg,
             code,
             effort_fallback,
+            effort_rejected: rejected_effort_parameter(err),
         };
     }
     ProviderErrorDetail {
@@ -756,13 +766,9 @@ where
     let is_chatgpt = selected.is_chatgpt();
     let binding = model_binding(selected)?;
     let use_ws = !compact && responses_ws::should_use(selected, &endpoint);
-    let diagnostics = prompt.cache_key.filter(|key| {
-        !key.is_empty() && !compact && tracing::enabled!(tracing::Level::INFO)
-    });
+    let diagnostics = prompt.cache_key.filter(|key| !key.is_empty() && !compact);
+    let options = diagnostics.map(|_| diagnostics::options(&request)).unwrap_or_default();
     let request = encoded::Encoded::new(request, use_ws || diagnostics.is_some())?;
-    if let Some(key) = diagnostics {
-        observe_request_prefix(&format!("{binding}:{key}"), key, &request.prefix);
-    }
     {
         let mut active_chatgpt = selected.chatgpt.clone();
         let mut tried_chatgpt_accounts: HashSet<String> = HashSet::new();
@@ -835,7 +841,9 @@ where
                     need_ui_reset = true;
                 }
                 match ws_result {
-                    Ok(responses_ws::WsAttempt::Completed(reply)) => {
+                    Ok(responses_ws::WsAttempt::Completed(mut reply, transport, bytes)) => {
+                        diagnostics::finish(&mut reply, diagnostics, &binding, &options, &request.prefix,
+                            transport, bytes, u32::from(transport == "ws_reconnect"));
                         return Ok(reply);
                     }
                     Ok(responses_ws::WsAttempt::FallbackToHttp {
@@ -1116,7 +1124,10 @@ where
                         need_ui_reset = true;
                     }
                     match result {
-                        Ok(reply) => {
+                        Ok(mut reply) => {
+                            let transport = if use_ws { "http_fallback" } else { "http" };
+                            diagnostics::finish(&mut reply, diagnostics, &binding, &options, &request.prefix,
+                                transport, request.body.len(), retry_num);
                             return Ok(reply);
                         }
                         Err(error) if error.is_transient_transport() => {
@@ -1288,6 +1299,7 @@ where
                             && parse_retry_after_ms(&headers).is_none()
                         {
                             error.effort_fallback = detail.effort_fallback;
+                            error.effort_rejected = detail.effort_rejected || detail.effort_fallback.is_some();
                         }
                         if is_chatgpt
                             && !upgraded_from_free
@@ -1701,41 +1713,4 @@ fn parse_retry_after_from_body(body: &str) -> Option<i64> {
         }
     }
     None
-}
-
-fn observe_request_prefix(scope_key: &str, cache_key: &str, prefix: &encoded::Prefix) {
-    use std::sync::{Mutex, OnceLock};
-    static PREV: OnceLock<Mutex<HashMap<String, encoded::Prefix>>> = OnceLock::new();
-    let items = &prefix.items;
-    let map = PREV.get_or_init(Default::default);
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(prev) = guard.get(scope_key) {
-        if prev.instructions != prefix.instructions {
-            tracing::info!(chat = %cache_key, "Subwake prompt prefix diverged at instructions");
-        } else if prev.tools != prefix.tools {
-            tracing::info!(chat = %cache_key, "Subwake prompt prefix diverged at tools");
-        } else {
-            let shared = prev.items.len().min(items.len());
-            if let Some(idx) = (0..shared).find(|&i| prev.items[i] != items[i]) {
-                tracing::info!(
-                    chat = %cache_key,
-                    diverged_index = idx,
-                    prev_items = prev.items.len(),
-                    curr_items = items.len(),
-                    "Subwake prompt prefix diverged at history item"
-                );
-            } else if items.len() < prev.items.len() {
-                tracing::info!(
-                    chat = %cache_key,
-                    prev_items = prev.items.len(),
-                    curr_items = items.len(),
-                    "Subwake prompt prefix shrank (compaction/reset)"
-                );
-            }
-        }
-    }
-    if guard.len() >= 256 && !guard.contains_key(scope_key) {
-        guard.clear();
-    }
-    guard.insert(scope_key.to_owned(), prefix.clone());
 }

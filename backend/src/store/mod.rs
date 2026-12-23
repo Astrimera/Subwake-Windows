@@ -30,6 +30,19 @@ mod recovery;
 mod restart;
 #[cfg(test)]
 mod regressions;
+
+#[cfg(test)]
+pub(crate) async fn desktop_steer_fixture()
+    -> anyhow::Result<(tempfile::TempDir, Store, crate::types::Run)>
+{
+    let (dir, store) = regressions::fresh().await?;
+    store.submit("top", regressions::prompt("open", "original")).await?;
+    let run = regressions::claim(&store).await?;
+    store.apply_inputs(&run).await?;
+    store.steer(&run.id, "edit", regressions::prompt("extra", "follow").input).await?;
+    Ok((dir, store, run))
+}
+
 #[cfg(test)]
 mod simulation;
 mod requests;
@@ -47,6 +60,7 @@ mod task_followup;
 mod task_review;
 mod tasks;
 mod usage_guard;
+mod usage_budget;
 pub(crate) mod work_memory;
 
 use crate::error::{Fault, Result};
@@ -97,6 +111,7 @@ pub struct Store {
     pub(crate) cli_runtime: Arc<crate::acp::CliRuntimeTracker>,
     review_client: Arc<tokio::sync::OnceCell<reqwest::Client>>,
     operation_locks: Arc<Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
+    usage_slots: usage_budget::Slots,
 }
 
 impl Store {
@@ -138,6 +153,7 @@ impl Store {
             cli_runtime: Arc::default(),
             review_client: Arc::default(),
             operation_locks: Arc::new(Mutex::new(HashMap::new())),
+            usage_slots: Default::default(),
         };
         snapshots::repair_legacy_forks(&store).await?;
         let _ = store.prune_old_events(50_000).await;

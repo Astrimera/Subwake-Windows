@@ -1,3 +1,4 @@
+import { AgentFolders } from "./ConnectedChats";
 import React, {
   useCallback,
   useEffect,
@@ -42,6 +43,7 @@ import {
   IconFolder,
   IconFolderOpen,
   IconFolderPlus,
+  IconSidebarLeft,
   IconGlobe,
   IconHistory,
   IconMore,
@@ -66,6 +68,7 @@ export interface SidebarProps {
   onOpenGoals?: (projectId: string) => void;
   onGoalChat?: (projectId: string) => void;
   open: boolean;
+  onToggleSidebar?: () => void;
   sessions: SessionSummary[];
   projects: LocalProject[];
   looseRoots: string[];
@@ -100,7 +103,6 @@ export interface SidebarProps {
 
 const COLLAPSED_STORAGE_KEY = "subwake-sidebar-collapsed";
 const PROJECT_CHAT_LIMIT = 5;
-const LOOSE_CHAT_LIMIT = 8;
 
 type CollapsedMap = Record<string, boolean>;
 type StatusFilter = "all" | "running" | "unread" | "error";
@@ -690,6 +692,7 @@ function ProjectContextMenu({
 
 export function Sidebar({
   open,
+  onToggleSidebar,
   sessions,
   projects,
   looseRoots,
@@ -1075,7 +1078,6 @@ export function Sidebar({
   const pinnedOpen = isFiltering || !collapsed["section:pinned"];
   const projectsOpen = isFiltering || !collapsed["section:projects"];
   const cliOpen = isFiltering || !collapsed["section:cli"];
-  const looseOpen = isFiltering || !collapsed["section:loose"];
 
   const enabledCliCount = (cliWorkers || []).filter((w) => w.enabled).length;
   const showCliSection = cliSessions.length > 0 || (enabledCliCount > 0 && !isFiltering);
@@ -1205,6 +1207,10 @@ export function Sidebar({
     >
       <div className="cy-sidebar-inner">
         <div className="cy-sb-actions">
+          <button type="button" className="cy-sb-action-btn cy-inline-fold" title={t("titlebar.toggleSidebar")}
+            aria-label={t("titlebar.toggleSidebar")} aria-expanded={open} onClick={onToggleSidebar}>
+            <IconSidebarLeft size={16} />
+          </button>
           <button
             type="button"
             className={cn(
@@ -1876,8 +1882,7 @@ export function Sidebar({
             </section>
           )}
 
-          {/* Dedicated External CLI Chats & Tasks Section */}
-          {showCliSection && (
+          {(showCliSection || showLooseSection) && (
             <section className="cy-sb-section">
               <div className="cy-sb-section-header-row">
                 <button
@@ -1891,15 +1896,15 @@ export function Sidebar({
                     className={cn("cy-sb-chevron", cliOpen && "is-open")}
                   />
                   <IconTerminal size={11} className="cy-sb-section-icon" />
-                  <span className="cy-sb-section-title">{t("cli.external")}</span>
+                  <span className="cy-sb-section-title">{t("navHost.chats")}</span>
                   {activeCliCount > 0 ? (
                     <span className="cy-sb-cli-running-badge" title={t("cli.activeWorkers", { n: activeCliCount })}>
                       <span className="cy-status-dot is-breathing" data-tone="done" aria-hidden="true" />
                       <span>{activeCliCount}</span>
                     </span>
-                  ) : cliSessions.length > 0 ? (
+                  ) : (cliSessions.length + groups.loose.length) > 0 ? (
                     <span className="cy-sb-section-count cy-tabular">
-                      {cliSessions.length}
+                      {(cliSessions.length + groups.loose.length)}
                     </span>
                   ) : null}
                 </button>
@@ -1919,86 +1924,15 @@ export function Sidebar({
               <div className="cy-accordion-body" data-open={cliOpen}>
                 <div className="cy-accordion-inner">
                   <div className="cy-sb-list">
-                    {cliSessions.length === 0 && onOpenCliWorkers ? (
-                      <button
-                        type="button"
-                        className="cy-sb-project-empty"
-                        onClick={onOpenCliWorkers}
-                      >
-                        {t("cli.startChat")}
-                      </button>
-                    ) : (
-                      (isFiltering || expandedLists["cli"]
-                        ? cliSessions
-                        : cliSessions.slice(0, LOOSE_CHAT_LIMIT)
-                      ).map((s) => renderSessionRow(s, false))
-                    )}
-                    {!isFiltering && cliSessions.length > LOOSE_CHAT_LIMIT && (
-                      <button
-                        type="button"
-                        className="cy-sb-show-more"
-                        onClick={() => toggleListLimit("cli")}
-                      >
-                        {expandedLists["cli"]
-                          ? t("sidebar.showLess")
-                          : t("sidebar.showMore", {
-                              count: cliSessions.length - LOOSE_CHAT_LIMIT,
-                            })}
-                      </button>
-                    )}
+                  <AgentFolders sessions={cliSessions} loose={groups.loose} query={filterQuery}
+                    render={s => renderSessionRow(s, false)} selected={selectedSessionId}
+                    draft={newTarget?.kind === "loose" ? renderDraftRow(false) : null} />
                   </div>
                 </div>
               </div>
             </section>
           )}
 
-          {/* Loose Chats Section (shown if non-empty or drafting loose chat) */}
-          {showLooseSection && (
-            <section className="cy-sb-section">
-              <button
-                type="button"
-                className="cy-sb-section-header"
-                onClick={() => toggleCollapsed("section:loose")}
-                aria-expanded={looseOpen}
-              >
-                <IconChevronRight
-                  size={12}
-                  className={cn("cy-sb-chevron", looseOpen && "is-open")}
-                />
-                <span className="cy-sb-section-title">{t("sidebar.loose")}</span>
-                {groups.loose.length > 0 && (
-                  <span className="cy-sb-section-count cy-tabular">
-                    {groups.loose.length}
-                  </span>
-                )}
-              </button>
-
-              <div className="cy-accordion-body" data-open={looseOpen}>
-                <div className="cy-accordion-inner">
-                  <div className="cy-sb-list">
-                    {newTarget?.kind === "loose" && renderDraftRow(false)}
-                    {(isFiltering || expandedLists["loose"]
-                      ? groups.loose
-                      : groups.loose.slice(0, LOOSE_CHAT_LIMIT)
-                    ).map((s) => renderSessionRow(s, false))}
-                    {!isFiltering && groups.loose.length > LOOSE_CHAT_LIMIT && (
-                      <button
-                        type="button"
-                        className="cy-sb-show-more"
-                        onClick={() => toggleListLimit("loose")}
-                      >
-                        {expandedLists["loose"]
-                          ? t("sidebar.showLess")
-                          : t("sidebar.showMore", {
-                              count: groups.loose.length - LOOSE_CHAT_LIMIT,
-                            })}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </section>
-          )}
         </div>
 
         {/* Footer: Models & Connections Card */}

@@ -51,6 +51,7 @@ async fn read_cli_line(
 pub(crate) struct CliTurnOptions {
     pub read_only: bool,
     pub model_override: Option<String>,
+    pub effort_override: Option<String>,
     pub resume_after_interruption: bool,
     pub idle_timeout: Option<Duration>,
     pub max_total_timeout: Option<Duration>,
@@ -203,6 +204,7 @@ impl Store {
             CliTurnOptions {
                 read_only: false,
                 model_override: None,
+                effort_override: None,
                 resume_after_interruption,
                 idle_timeout: None,
                 max_total_timeout: None,
@@ -234,6 +236,7 @@ impl Store {
             CliTurnOptions {
                 read_only: false,
                 model_override: None,
+                effort_override: None,
                 resume_after_interruption,
                 idle_timeout: None,
                 max_total_timeout: None,
@@ -275,8 +278,13 @@ impl Store {
         let mut existing = self.acp_session(task_id).await?;
         let prompt_hash = format!("{:x}", Sha256::digest(prompt.as_bytes()));
         let proto = effective_protocol(&worker.kind, &worker.protocol);
+        super::choices::validate(&worker.kind, opts.model_override.as_deref(), opts.effort_override.as_deref())?;
+        if proto == EffectiveProtocol::Acp && (opts.model_override.is_some() || opts.effort_override.is_some()) {
+            return Err(Fault::invalid("此 ACP 连接没有开放模型选择。"));
+        }
         if proto == EffectiveProtocol::Desktop {
-            if opts.read_only || opts.model_override.is_some() {
+            if opts.read_only || (!app && !super::desktop::native::is_target(&worker.command)
+                && (opts.model_override.is_some() || opts.effort_override.is_some())) {
                 return Err(Fault::invalid("桌面应用沿用自身的模型与权限，无法强制只读或指定模型。"));
             }
             nonempty(prompt, 16 * 1024, "desktop prompt")?;
@@ -342,7 +350,7 @@ impl Store {
                 let guard = ActiveCliTurnGuard::start(self, run, &worker, "desktop", task_id,
                     project_id, existing.as_ref().map(|s| s.external_session_id.as_str()), idle_timeout, max_timeout);
                 let attempt = self.desktop_turn(run, &worker, existing.as_ref(), project_id, root, task_id,
-                    prompt, &prompt_hash, idle_timeout);
+                    prompt, &prompt_hash, &opts, idle_timeout);
                 let result = tokio::time::timeout(max_timeout, attempt).await
                     .unwrap_or_else(|_| Err(Fault::conflict("等待桌面回复超时。请检查原会话，未自动重发。")));
                 match &result {
@@ -626,6 +634,10 @@ impl Store {
         {
             NativeAttemptOutcome::Success(outcome) => Ok(outcome),
             NativeAttemptOutcome::StaleSessionNotFound(detail) => {
+                if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM cli_session_origins WHERE task_id=?)")
+                    .bind(task_id).fetch_one(&self.pool).await? {
+                    return Err(Fault::conflict("无法恢复所选 CLI 会话。请刷新会话目录，消息没有自动重发。"));
+                }
                 tracing::warn!(
                     worker = %worker.name,
                     task_id = %task_id,
@@ -688,7 +700,7 @@ impl Store {
         max_timeout: Duration,
     ) -> Result<NativeAttemptOutcome> {
         let full_access = self.global_permissions().await?.full_access;
-        let user_args = worker.parsed_args();
+        let user_args = super::choices::cli_args(worker, opts)?;
         let model = opts
             .model_override
             .as_deref()

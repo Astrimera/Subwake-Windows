@@ -9,6 +9,8 @@
 
 pub mod adapters;
 pub(crate) mod desktop;
+pub(crate) mod choices;
+pub(crate) mod library;
 mod installed;
 mod lifecycle;
 mod protocol;

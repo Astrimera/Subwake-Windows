@@ -845,6 +845,7 @@ async fn summarize(
         files: vec![],
         injected_prefix: None,
     }];
+    let _reservation = store.reserve_helper_usage(run, &history).await?;
     let reply = tokio::time::timeout(
         ANCHOR_TIMEOUT,
         provider::generate_with_store(

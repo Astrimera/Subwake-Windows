@@ -5,7 +5,9 @@ mod claude;
 mod codex;
 mod transport;
 
+use crate::acp::CliTurnOptions;
 use crate::error::{Fault, Result};
+use crate::{store::Store, types::Run};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -180,6 +182,17 @@ async fn bounded<T>(result: impl std::future::Future<Output = Result<T>>) -> Res
         .map_err(|_| Fault::conflict("连接桌面后端超时。请检查应用和登录状态后刷新。"))?
 }
 
+pub(crate) async fn models(kind: &str) -> Result<Vec<Value>> {
+    bounded(async {
+        match kind {
+            AG => antigravity::Hub::connect().await?.models().await,
+            GPT => codex::Server::connect().await?.models().await,
+            _ => Err(unsupported()),
+        }
+    })
+    .await
+}
+
 pub(crate) async fn sessions(kind: &str, query: Query) -> Result<Value> {
     query.check()?;
     bounded(async {
@@ -241,7 +254,11 @@ pub(crate) enum Ready {
 }
 
 impl Ready {
-    pub(crate) async fn start(kind: &str, cwd: &std::path::Path) -> Result<(String, Self)> {
+    pub(crate) async fn start(
+        kind: &str,
+        cwd: &std::path::Path,
+        opts: &CliTurnOptions,
+    ) -> Result<(String, Self)> {
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(Fault::invalid("项目目录不存在，无法新建桌面对话。"));
         }
@@ -252,11 +269,11 @@ impl Ready {
                     (id, Self::Codex(turn))
                 }
                 CLAUDE => {
-                    let (id, turn) = claude::start(cwd).await?;
+                    let (id, turn) = claude::start(cwd, opts).await?;
                     (id, Self::Claude(turn))
                 }
                 AG => {
-                    let (id, turn) = antigravity::Hub::connect().await?.start(cwd).await?;
+                    let (id, turn) = antigravity::Hub::connect().await?.start(cwd, opts).await?;
                     (id, Self::Antigravity(turn))
                 }
                 _ => return Err(unsupported()),
@@ -268,13 +285,13 @@ impl Ready {
         .await
     }
 
-    pub(crate) async fn open(kind: &str, command: &str) -> Result<Self> {
+    pub(crate) async fn open(kind: &str, command: &str, opts: &CliTurnOptions) -> Result<Self> {
         let id = session_id(kind, command)?;
         bounded(async {
             match kind {
                 AG => antigravity::Hub::connect()
                     .await?
-                    .prepare(id)
+                    .prepare(id, opts)
                     .await
                     .map(Self::Antigravity),
                 GPT => codex::Server::connect()
@@ -282,17 +299,23 @@ impl Ready {
                     .prepare(id)
                     .await
                     .map(Self::Codex),
-                CLAUDE => claude::prepare(id).await.map(Self::Claude),
+                CLAUDE => claude::prepare(id, opts).await.map(Self::Claude),
                 _ => Err(unsupported()),
             }
         })
         .await
     }
 
-    pub(crate) async fn send(self, text: &str) -> Result<String> {
+    pub(crate) async fn send(
+        self,
+        text: &str,
+        opts: &CliTurnOptions,
+        store: &Store,
+        run: Option<&Run>,
+    ) -> Result<String> {
         match self {
             Self::Antigravity(turn) => turn.send(text).await,
-            Self::Codex(turn) => turn.send(text).await,
+            Self::Codex(turn) => turn.send(text, opts, store, run).await,
             Self::Claude(turn) => turn.send(text).await,
         }
     }

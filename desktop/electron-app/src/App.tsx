@@ -51,6 +51,7 @@ import type {
   V1ChatListRow,
   V1ChatSettings,
   V1CliStatusSnapshot,
+  V1CliSessionOverview,
   V1CoordinatorProfile,
   V1Event,
   V1ExtensionsCatalog,
@@ -130,7 +131,9 @@ import { NavRail, navRailPageForKey } from "./components/NavRail";
 import { DesktopConnectionPrompt } from "./components/DesktopConnectionPrompt";
 import type { DesktopPromptTarget } from "./lib/desktopWorkers";
 import { GoalReceipt, ProjectGoalsDialog, useProjectGoals } from "./components/ProjectGoals";
+import type { LiveToolProgress } from "./types/protocol";
 import { Sidebar, type ProjectSidebarActivity } from "./components/Sidebar";
+import { ConnectedChatsProvider } from "./components/ConnectedChats";
 import { QuickChatSidebar } from "./components/QuickChatSidebar";
 import { ChatWorkspace } from "./components/ChatWorkspace";
 import { createWorkDrafts, WorkPanel, type WorkPanelTab } from "./components/pages/WorkPanel";
@@ -256,7 +259,7 @@ function readStorage<T>(key: string, fallback: T): T {
 
 const draftPreferences = [
   "model_id", "effort", "service_tier", "task_intensity", "model_intensity",
-  "task_precision", "agent_mode", "acp_worker_id", "collaboration_mode",
+  "task_precision", "agent_mode", "acp_worker_id", "acp_model", "acp_effort", "collaboration_mode",
 ] as const;
 
 function draftSettingsKey(quick: boolean, target: NewChatTarget | null) {
@@ -843,6 +846,7 @@ export function App() {
   const [v1Extensions, setV1Extensions] = useState<V1ExtensionsCatalog | null>(null);
   const [v1Roles, setV1Roles] = useState<V1Role[]>([]);
   const [v1CliWorkers, setV1CliWorkers] = useState<V1AcpWorker[]>([]);
+  const [cliLinks, setCliLinks] = useState<V1CliSessionOverview[]>([]);
   const [desktopRevision, setDesktopRevision] = useState(0);
   const [liveCliTurns, setLiveCliTurns] = useState<Record<string, V1CliStatusSnapshot>>({});
 
@@ -852,6 +856,7 @@ export function App() {
       const res = await workApi.acpWorkers();
       if (Array.isArray(res?.items)) {
         setV1CliWorkers(res.items);
+        setCliLinks(res.recent_sessions || []);
       }
       if (Array.isArray(res?.active_turns)) {
         setLiveCliTurns((prev) => {
@@ -894,6 +899,7 @@ export function App() {
   const [messageJump, setMessageJump] = useState<ChatMessageJump | null>(null);
   const messageJumpNonce = useRef(0);
   const [modelStartedByRun, setModelStartedByRun] = useState<Record<string, number>>({});
+  const [toolProgress, setToolProgress] = useState<LiveToolProgress[]>([]);
   const [modelRetryingByRun, setModelRetryingByRun] = useState<
     Record<string, {
       attempt: number; maxAttempts?: number; waitMs?: number; reason?: string;
@@ -2102,6 +2108,7 @@ export function App() {
         updateStreamingDeltas(() => ({}));
         setModelStartedByRun({});
         setModelRetryingByRun({});
+        setToolProgress([]);
         void refreshV1Snapshot({ startStream: false }).then(() => {
           if (activeChatIdRef.current) {
             void loadChatDetails(activeChatIdRef.current);
@@ -2124,6 +2131,26 @@ export function App() {
         lastSeqRef.current = ev.seq;
       }
 
+      if (ev.kind === "tool.progress" && ev.run_id && typeof ev.data?.call_id === "string") {
+        const d = ev.data;
+        const change: LiveToolProgress = {
+          id: String(d.call_id), runId: ev.run_id,
+          name: typeof d.name === "string" ? d.name : "MCP",
+          phase: String(d.phase ?? "working"),
+          message: typeof d.message === "string" ? d.message : "",
+          progress: typeof d.progress === "number" ? d.progress : undefined,
+          total: typeof d.total === "number" ? d.total : undefined,
+        };
+        setToolProgress((prev) => [...prev.filter((v) => v.id !== change.id), change].slice(-128));
+        return;
+      }
+      if (ev.kind === "tool.completed" || ev.kind === "model.started" ||
+          (ev.kind === "run.state" && ev.data?.state !== "running")) {
+        setToolProgress((prev) => {
+          const next = prev.filter((v) => ev.kind === "tool.completed" ? v.id !== ev.data?.call_id : v.runId !== ev.run_id);
+          return next.length === prev.length ? prev : next;
+        });
+      }
       recordContextEvent(ev);
       // Track recent timeline events (skip high-frequency ephemeral streaming chunks)
       const isEphemeral =
@@ -2133,6 +2160,7 @@ export function App() {
         ev.kind === "model.retrying" ||
         ev.kind === "turn.diff" ||
         ev.kind === "model.preempted" ||
+        ev.kind === "tool.progress" ||
         ev.kind === "cli.status";
       if (!isEphemeral) {
         setRecentEvents((prev) => [
@@ -2926,7 +2954,7 @@ export function App() {
   const sessions = useMemo<SessionSummary[]>(
     () =>
       allSessions.filter((s) =>
-        (s.mode || "workspace") !== "quick" && !s.archived &&
+        ((s.mode || "workspace") !== "quick" || Boolean(s.acp_worker_id)) && !s.archived &&
         chatsById.get(s.id)?.kind !== "agent" &&
         !chatsById.get(s.id)?.is_responsibility &&
         !s.is_responsibility &&
@@ -2942,7 +2970,7 @@ export function App() {
   const quickSessions = useMemo<SessionSummary[]>(
     () =>
       allSessions.filter(
-        (s) => s.mode === "quick" && s.chat_kind !== "agent" && !s.is_responsibility
+        (s) => (s.mode === "quick" || Boolean(s.acp_worker_id)) && s.chat_kind !== "agent" && !s.is_responsibility
       ),
     [allSessions]
   );
@@ -3197,6 +3225,7 @@ export function App() {
               id: activeChatRun.id,
               status: activeChatRun.state,
               activity: activeChatRun.state,
+              tool_progress: toolProgress.filter((p) => p.runId === activeChatRun.id),
               context_stage: modelRetryingByRun[activeChatRun.id]?.stage,
               retrying: Boolean(modelRetryingByRun[activeChatRun.id] && !modelRetryingByRun[activeChatRun.id].stage),
               retries: modelRetryingByRun[activeChatRun.id]?.attempt,
@@ -3228,6 +3257,7 @@ export function App() {
     singleProjectManager,
     modelStartedByRun,
     modelRetryingByRun,
+    toolProgress,
     streamingDeltasByRun,
     messagesByChat,
     inputsByChat,
@@ -4008,7 +4038,7 @@ export function App() {
         title: defaultTitle,
         project_id: projectId,
         settings,
-        mode: "workspace",
+        mode: isQuickView ? "quick" : "workspace",
       });
 
       mergeV1ChatRows([
@@ -4052,10 +4082,17 @@ export function App() {
           if (!receipts?.inputs.some((entry) => entry.request_id === reqId)) throw err;
         }
       }
+      opts.onOpened?.(savedChat.id);
       if (currentSendView.current === sendView) {
-        setIsNewDraft(false);
-        setSelectedSessionId(savedChat.id);
-        setActivePage("subwake");
+        if (isQuickView) {
+          setIsNewQuickDraft(false);
+          setSelectedQuickChatId(savedChat.id);
+          setActivePage("quick");
+        } else {
+          setIsNewDraft(false);
+          setSelectedSessionId(savedChat.id);
+          setActivePage("subwake");
+        }
       }
       void loadChatDetails(savedChat.id);
       pushToast(
@@ -4070,6 +4107,7 @@ export function App() {
       projectsById,
       pushToast,
       sendView,
+      isQuickView,
       t,
       v1CliWorkers,
       v1IntensitySettings,
@@ -4195,6 +4233,8 @@ export function App() {
       if (typeof patch.model === "string") {
         // Changing the destination is one write, including the default model.
         next.acp_worker_id = null;
+        next.acp_model = null;
+        next.acp_effort = null;
         next.model_id = patch.model || null;
         const targetId = next.model_id || modelDefault.id;
         const targetModel = targetId ? resolveV1ModelReference(v1Models, targetId) : v1Models[0];
@@ -4450,7 +4490,7 @@ export function App() {
       const resolvedModel = !changedSelection && (retrying || targetRun)
         ? undefined
         : boundCliWorkerId
-          ? await resolveSendModel(payload.model).catch(() => undefined)
+          ? undefined
           : await resolveSendModel(payload.model);
       const resolvedEffort =
         resolvedModel && filterModelEffortsByCapabilities(
@@ -4661,7 +4701,7 @@ export function App() {
             // Transport errors must retry the original steer, never create a second turn.
             if (!(error instanceof Error) || !error.message.endsWith("submit a new turn for a finished run")) throw error;
             const model = boundCliWorkerId
-              ? await resolveSendModel(payload.model).catch(() => undefined)
+              ? undefined
               : await resolveSendModel(payload.model);
             pending.model = model?.id ?? null;
             pending.effort = model && filterModelEffortsByCapabilities(
@@ -4957,7 +4997,9 @@ export function App() {
 
   return (
     <DesktopLaunchContext.Provider value={handleStartCliChat}>
-    <div className="cy-app-root">
+    <ConnectedChatsProvider workers={v1CliWorkers} links={cliLinks} visible={backendReady && (activePage === "subwake" || isQuickView)}>
+    <div className="cy-app-root" data-workspace-page={activePage}
+      data-sidebar-visible={visibleSidebar ? "yes" : "no"} data-browser-split={splitChat ? "yes" : "no"}>
       {isPrismTheme && !ui3dMode ? (
         <PrismAtmosphere
           tone={prismSettings.tone}
@@ -4966,6 +5008,16 @@ export function App() {
         />
       ) : null}
       <TitleBar
+        desktopPrompt={
+          <DesktopConnectionPrompt
+            active={backendReady && (activePage === "subwake" || activePage === "quick" || (ui3dMode && !roomFocus))}
+            revision={desktopRevision}
+            onChoose={(desktop) => {
+              setSettingsSectionRequest({ section: "cli", nonce: Date.now(), desktop });
+              setActivePage("settings");
+            }}
+          />
+        }
         {...snowControls}
         sidebarOpen={(isQuickView || activePage === "subwake") && visibleSidebar}
         onToggleSidebar={handleToggleSidebar}
@@ -5008,15 +5060,6 @@ export function App() {
         onWindowAction={handleWindowAction}
         backendStatus={backendStatus}
         syncRetry={streamRecovery.showRetry ? streamRecovery : undefined}
-      />
-
-      <DesktopConnectionPrompt
-        active={backendReady && (activePage === "subwake" || activePage === "quick" || (ui3dMode && !roomFocus))}
-        revision={desktopRevision}
-        onChoose={(desktop) => {
-          setSettingsSectionRequest({ section: "cli", nonce: Date.now(), desktop });
-          setActivePage("settings");
-        }}
       />
 
       <div className="cy-spatial-viewport">
@@ -5103,6 +5146,7 @@ export function App() {
           <RoomStation page="subwake" selected={activePage === "subwake"}>
             <ErrorBoundary label="Sidebar">
               <Sidebar
+                onToggleSidebar={handleToggleSidebar}
                 draftButton={draftButton}
                 open={activePage === "subwake" ? visibleSidebar : sidebarOpen}
                 sessions={sessions}
@@ -5364,6 +5408,7 @@ export function App() {
             <RoomStation page="quick" selected={activePage === "quick"} className={cn("cy-quick-shell", !(isQuickView ? visibleSidebar : quickSidebarOpen) && "is-sidebar-closed")}>
               <ErrorBoundary label="QuickChatSidebar">
                 <QuickChatSidebar
+                  onToggleSidebar={handleToggleSidebar}
                   draftButton={draftButton}
                   sessions={quickSearchQuery.trim()
                     ? (quickMatches.key === quickQueryKey
@@ -5397,7 +5442,15 @@ export function App() {
                       void fetchQuickChats({ cursor: quickNextCursor, append: true });
                     }
                   }}
-                  onSelectSession={handleSelectSession}
+                  onSelectSession={(id) => {
+                    const chat = chatsById.get(id);
+                    if (chat?.settings.acp_worker_id) {
+                      navigationVersion.current++;
+                      setIsNewQuickDraft(false);
+                      setSelectedQuickChatId(id);
+                      void loadChatDetails(id);
+                    } else handleSelectSession(id);
+                  }}
                   onNewQuickChat={() => {
                     handleStartNewQuickChat({ kind: "loose" });
                   }}
@@ -6030,6 +6083,7 @@ export function App() {
         className={activePage === "quick" ? "in-quick" : activePage === "subwake" ? "in-thread" : undefined}
       />
     </div>
+    </ConnectedChatsProvider>
     </DesktopLaunchContext.Provider>
   );
 }

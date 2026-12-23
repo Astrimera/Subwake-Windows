@@ -52,6 +52,7 @@ export interface StartCliChatOptions {
   requestId?: string;
   workerId: string;
   desktopCommand?: string;
+  onOpened?: (id: string) => void;
   workerName?: string;
   projectId?: string | null;
   projectRoot?: string | null;

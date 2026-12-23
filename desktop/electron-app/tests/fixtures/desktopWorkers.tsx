@@ -135,7 +135,10 @@ const click = async (sel, label) => {
 
 window.result = (async () => {
   const card = name => find(".cy-cli-item-card", name);
-  const prompt = await wait(() => find(".cy-desktop-prompt"), "home prompt");
+  const reveal = await wait(() => find(".cy-discovery summary"), "desktop connections");
+  if (!reveal.getAttribute("aria-label") || !reveal.getBoundingClientRect().width) throw Error("No desktop discovery control");
+  await click(".cy-discovery summary");
+  const prompt = await wait(() => find(".cy-discovery[open] .cy-desktop-prompt"), "home prompt");
   if (!find('.cy-desktop-option[data-state="online"]', "已打开")
     || !find('.cy-desktop-option[data-state="open"]', "已打开")
     || !find('.cy-desktop-option[data-state="installed"]', "已安装")) throw Error("Status actions missing");

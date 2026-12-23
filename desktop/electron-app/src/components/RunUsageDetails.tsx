@@ -71,6 +71,21 @@ export function RunUsageDetails({ chatId }: { chatId: string }) {
   const workers = active === "workers" ? workerOptions(usage) : [];
   const selected = workers.find((w) => w.seq === workerSeq);
   const counts = selected?.counts ?? usage[active];
+  const trace = counts.transport;
+  const budget = active === "total" ? usage.task_budget : undefined;
+  const prefixLabels: Record<string, [string, string]> = {
+    first: ["首次观察", "First observation"], append: ["历史末尾追加", "History appended"],
+    same: ["历史未变", "Unchanged history"], edited: ["历史已编辑或撤回", "History revised"],
+    compacted: ["上下文已压缩", "Context compacted"], model: ["模型或连接变更", "Model or connection changed"],
+    instructions: ["系统指令变更", "Instructions changed"], tools: ["工具列表变更", "Tools changed"],
+    settings: ["请求设置变更", "Settings changed"], shorter: ["历史缩短", "Shorter history"],
+    history: ["历史中段变更", "History changed"],
+  };
+  const wireLabels: Record<string, [string, string]> = {
+    ws_delta: ["WebSocket 增量", "WebSocket delta"], ws_full: ["WebSocket 全量", "WebSocket full"],
+    ws_reconnect: ["WebSocket 重连后全量", "WebSocket reconnect · full"],
+    http: ["HTTP 全量", "HTTP full"], http_fallback: ["回退到 HTTP", "HTTP fallback"],
+  };
   const { cached, uncached, unknown, rate, partial } = cacheBreakdown(counts);
   const format = (n: number) => n.toLocaleString(locale);
   const labels = zh
@@ -140,6 +155,30 @@ export function RunUsageDetails({ chatId }: { chatId: string }) {
         </>
       )}
       {rate === null && counts.input > 0 && <p>{zh ? "服务未返回缓存统计。" : "Cache data unavailable."}</p>}
+      {trace && (
+        <details className="cy-usage-diagnostics">
+          <summary>{zh ? "最近请求" : "Latest request"} · {prefixLabels[trace.prefix]?.[zh ? 0 : 1] ?? "—"}</summary>
+          <div className="cy-usage-line">
+            <span>{wireLabels[trace.transport]?.[zh ? 0 : 1] ?? "—"}</span>
+            <span>{format(Math.ceil(trace.bytes / 1024))} KiB</span>
+          </div>
+          <div className="cy-usage-line">
+            <span>{zh ? "增量请求" : "Deltas"} {format(counts.delta_requests ?? 0)}</span>
+            <span>{zh ? "重连或回退" : "Reconnects / fallbacks"} {format(counts.reconnects ?? 0)}</span>
+          </div>
+          {!!trace.retries && <p>{zh ? "最近请求重试" : "Last request retries"} · {format(trace.retries)}</p>}
+          <p>{zh ? "以上为客户端观察。缓存命中只按服务端回执统计。" : "Client observations. Cache hits use provider data only."}</p>
+        </details>
+      )}
+      {budget && (
+        <details className="cy-usage-diagnostics">
+          <summary>{zh ? "任务用量保护" : "Task usage guard"} · {format(budget.fresh)} / {format(budget.fresh_limit)}</summary>
+          <p>{zh ? `本段包含 ${budget.members} 个运行。未缓存输入与输出合计，未知缓存按未命中计入。`
+            : `${budget.members} runs in this segment. Uncached input and output include unknown cache usage.`}</p>
+          <div className="cy-usage-line"><span>{zh ? "含缓存总量" : "Including cached"}</span><span>{format(budget.total)} / {format(budget.total_limit)}</span></div>
+          <div className="cy-usage-line"><span>{zh ? "用量缺失" : "Missing usage"}</span><span>{format(budget.missing)} / {format(budget.missing_limit)}</span></div>
+        </details>
+      )}
       {rate !== null && <p>{zh
         ? `缓存统计覆盖 ${format(counts.input - unknown)} / ${format(counts.input)} 个输入 token。`
         : `Cache data covers ${format(counts.input - unknown)} of ${format(counts.input)} input tokens.`}</p>}

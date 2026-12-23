@@ -48,6 +48,8 @@ pub fn routes() -> Router<Arc<Service>> {
             put(update_acp_worker).delete(delete_acp_worker),
         )
         .route("/acp-workers/{id}/probe", post(probe_acp_worker))
+        .route("/acp-workers/{id}/models", get(external_models))
+        .route("/acp-workers/{id}/cli-sessions", get(cli_sessions))
         .route("/acp-workers/{id}/desktop-messages", get(desktop_messages))
         .route("/acp-workers/{id}/desktop-history", post(desktop_history))
         .route("/acp-workers/{id}/desktop-chat", post(open_desktop_chat))
@@ -159,6 +161,20 @@ async fn desktop_sessions(
     Query(query): Query<crate::acp::desktop::native::Query>,
 ) -> Result<Json<Value>> {
     Ok(Json(crate::acp::desktop::native::sessions(&kind, query).await?))
+}
+
+async fn cli_sessions(
+    State(s): State<Arc<Service>>, Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let worker = s.store.enabled_acp_worker(&id).await?;
+    Ok(Json(crate::acp::library::list(&worker).await?))
+}
+
+async fn external_models(
+    State(s): State<Arc<Service>>, Path(id): Path<String>,
+) -> Result<Json<Value>> {
+    let worker = s.store.enabled_acp_worker(&id).await?;
+    Ok(Json(crate::acp::choices::catalog(&worker).await?))
 }
 
 async fn desktop_messages(
@@ -322,6 +338,8 @@ struct AcpRunRequest {
     #[serde(default)]
     read_only: bool,
     model_override: Option<String>,
+    #[serde(default)]
+    effort_override: Option<String>,
 }
 
 async fn run_acp_worker(
@@ -362,6 +380,7 @@ async fn run_acp_worker(
             CliTurnOptions {
                 read_only: input.read_only,
                 model_override: input.model_override,
+                effort_override: input.effort_override,
                 resume_after_interruption: input.resume_after_interruption,
                 idle_timeout: Some(Duration::from_secs(idle_secs)),
                 max_total_timeout: Some(Duration::from_secs(max_secs)),

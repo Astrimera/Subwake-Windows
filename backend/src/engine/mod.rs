@@ -8,6 +8,7 @@ mod responsibilities;
 pub(crate) mod restart;
 mod summary;
 mod tool_sessions;
+mod quota;
 mod turn;
 
 pub use crate::store::SummarySettings;
@@ -96,6 +97,7 @@ impl Service {
                 }
             }
         });
+        let quota = tokio::spawn(self.clone().quota_refresh());
         let summaries = tokio::spawn(self.clone().summaries());
         let dream = tokio::spawn(self.clone().dream_loop());
         let responsibilities = tokio::spawn(self.clone().schedule_responsibilities());
@@ -144,6 +146,7 @@ impl Service {
         self.codex.shutdown_all().await;
         self.computer.shutdown().await;
         self.qq_bridge.shutdown().await;
+        quota.await?;
         summaries.await?;
         dream.await?;
         responsibilities.await?;
@@ -218,6 +221,7 @@ impl Service {
         };
         let mut reported = Ok(());
         if let Err(error) = outcome
+            && error.code != "usage_paused"
             && !self.shutdown.is_cancelled()
         {
             reported = self.store.fail_run_from_error(&id, &error).await;

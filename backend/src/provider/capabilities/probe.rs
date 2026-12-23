@@ -34,6 +34,12 @@ impl Store {
                 let result =
                     tokio::time::timeout(Duration::from_secs(22), run(client, selected, &key))
                         .await;
+                let rejection = result.as_ref().ok().and_then(|r| r.as_ref().err())
+                    .filter(|e| key.starts_with("effort:") && e.effort_rejected);
+                let rejected = rejection.is_some();
+                let fallback_to = rejection.and_then(|e| e.effort_fallback)
+                    .filter(|(from, _)| key.strip_prefix("effort:") == Some(*from))
+                    .map(|(_, to)| to.to_owned());
                 let (status, detail) = match result {
                     Ok(Ok(detail)) => ("verified", detail.into()),
                     Ok(Err(error)) => ("failed", error.message),
@@ -45,6 +51,8 @@ impl Store {
                         status: status.into(),
                         detail,
                         checked_at: now(),
+                        rejected,
+                        fallback_to,
                     },
                 )
             }
@@ -53,7 +61,7 @@ impl Store {
         .collect::<Vec<_>>()
         .await;
         self.record_probes(
-            &selected.model,
+            &selected,
             results.into_iter().collect::<BTreeMap<_, _>>(),
         )
         .await

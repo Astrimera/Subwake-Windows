@@ -292,6 +292,18 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
     .await?;
     sqlx::raw_sql(include_str!("qq_groups.sql")).execute(&mut *db).await?;
     super::run_usage::ensure(db).await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS cli_session_origins (
+            task_id TEXT PRIMARY KEY REFERENCES acp_sessions(task_id) ON DELETE CASCADE,
+            external_id TEXT NOT NULL, cwd TEXT NOT NULL
+         )",
+    ).execute(&mut *db).await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS mcp_task_receipts (
+            call_id TEXT PRIMARY KEY REFERENCES calls(id) ON DELETE CASCADE,
+            binding TEXT NOT NULL, remote_id TEXT NOT NULL, deadline_ms INTEGER NOT NULL
+         )",
+    ).execute(&mut *db).await?;
     sqlx::raw_sql(include_str!("read_indexes.sql")).execute(db).await?;
     Ok(())
 }

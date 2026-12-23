@@ -33,13 +33,13 @@ async fn rejected_effort_retries_only_the_current_run_on_the_same_model() -> Res
                 if body["reasoning"]["effort"] != "ultra" {
                     return support::responses_sse(Answer::Text("ok"));
                 }
-                if n == 6 {
+                if n == 7 {
                     ready.notify_one();
                     gate.notified().await;
                 }
                 let message =
                     "Invalid value: 'ultra'. Supported values are: 'low', 'high', and 'max'.";
-                if n == 3 {
+                if n == 4 {
                     return stream(
                         vec![json!({"type":"response.failed","response":{"error":{
                             "code":"invalid_enum_value","param":"reasoning.effort","message":message
@@ -76,10 +76,12 @@ async fn rejected_effort_retries_only_the_current_run_on_the_same_model() -> Res
             )
             .await?;
         let path = format!("/chats/{}", id(&chat));
-        if index >= 2 {
+        if index >= 1 {
+            // Explicit override exercises a fresh provider rejection, including
+            // the SSE error and concurrent model-switch paths below.
             b.put(
                 &format!("/models/{}/capabilities", id(&model)),
-                json!({"overrides":{"effort:max":index == 3}}),
+                json!({"overrides":{"effort:ultra":true, "effort:max":index != 2}}),
             )
             .await?;
         }
@@ -122,8 +124,16 @@ async fn rejected_effort_retries_only_the_current_run_on_the_same_model() -> Res
                 .count(),
             usize::from(index != 3)
         );
+        if index == 0 {
+            let again = b.post(&format!("{path}/runs"),json!({
+                "request_id":"second-without-reprobe","input":{"text":"follow up"},"step_budget":1
+            })).await?;
+            let next = b.poll(&format!("/runs/{}",id(&again)), |r|r["state"]=="succeeded").await?;
+            assert_eq!(next["effort"], "max");
+            assert_eq!(b.get(&path).await?["settings"]["effort"], "ultra");
+        }
     }
-    let expected = ["ultra", "max", "ultra", "max", "ultra", "ultra", "high"]
+    let expected = ["ultra", "max", "max", "ultra", "max", "ultra", "ultra", "high"]
         .map(|level| (json!("fixture"), json!(level)));
     assert_eq!(*seen.lock().unwrap(), expected);
     b.stop().await

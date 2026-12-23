@@ -41,6 +41,7 @@ import { composerModelCatalog, inheritedModelEffort, type ChatModelDefault, type
 import { workApi } from "../lib/responsibilities";
 import { v1Api } from "../lib/v1Client";
 import { detectMentionAtCursor, insertFileMention, matchedPathIndices, type MentionTrigger } from "../lib/projectMentions";
+import { ExternalModelControls } from "./ExternalModelControls";
 import { desktopPeers, desktopTextValid, isDesktopWorker, isHarnessApp, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
 import { DesktopHistoryButton } from "./DesktopHarnessBrowser";
 import { CustomSelect } from "./CustomSelect";
@@ -178,6 +179,7 @@ export interface ComposerProps {
 }
 
 type PopoverKind =
+  | "harness"
   | "model"
   | "effort"
   | "speed"
@@ -1029,7 +1031,7 @@ function DraftComposer({
   }, [loadCliWorkers, v1ChatSettings?.acp_worker_id]);
 
   useEffect(() => {
-    if (openMenu === "model" && !isTopCoordinator) {
+    if (openMenu === "harness" && !isTopCoordinator) {
       loadCliWorkers();
     }
   }, [isTopCoordinator, loadCliWorkers, openMenu]);
@@ -1046,19 +1048,13 @@ function DraftComposer({
   const [highlightedModel, setHighlightedModel] = useState<string>();
   const modelListId = React.useId();
   const modelListRef = useRef<HTMLDivElement>(null);
-  const modelCount = modelOptions.length + (showChatRuntimeControls ? cliWorkers.length : 0);
+  const modelCount = modelOptions.length;
   const showModelFilter = modelCount >= 5 || Boolean(modelQuery);
   const filteringModels = Boolean(modelQuery.trim());
   const matchesModel = catalogSearch(modelQuery);
   const shownModels = filteringModels
     ? modelOptions.filter((option) => matchesModel(modelTitle(option)))
     : modelOptions;
-  const shownWorkers = !showChatRuntimeControls ? [] : filteringModels
-    ? cliWorkers.filter((worker) => matchesModel(
-        worker.name, worker.kind, worker.protocol, worker.model,
-        isDesktopWorker(worker) ? "Desktop" : "CLI",
-      ))
-    : cliWorkers;
 
   const filterModels = (query: string) => {
     setModelQuery(query);
@@ -2239,53 +2235,27 @@ function DraftComposer({
             </>
           ) : null}
 
-          {/* Model selector (includes per-chat Agent Architecture & External CLI for non-top chats) */}
-          <div className="cy-popover-anchor" data-cy-popover="model">
-            <button
-              type="button"
-              className={cn(
-                "cy-composer-trigger",
-                "cy-model-trigger",
-                openMenu === "model" && "is-open",
-                Boolean(boundCliId) && "is-accent"
-              )}
-              disabled={disabled || historyCli}
-              aria-haspopup="listbox"
-              aria-expanded={openMenu === "model"}
-              onClick={() => toggleMenu("model")}
-              title={selectionTitle}
-            >
-              {desktopBound ? <IconMonitor size={13} /> : boundCliId ? <IconTerminal size={13} /> : <IconCpu size={13} />}
-              <span className="cy-composer-trigger-label">
-                {boundCliId ? activeCliWorker?.name || boundCliId : activeModelLabel}
-              </span>
-              {!boundCliId && activeModelOption ? (
-                <span className="cy-model-source">{sourceLabel(activeModelOption)}</span>
-              ) : null}
-              {explicitArchBadge ? (
-                <span className="cy-composer-mode-badge">{explicitArchBadge}</span>
-              ) : null}
-              <IconChevronDown size={12} className="cy-composer-trigger-caret" />
-            </button>
-
-            {paintedMenu === "model" ? (
-              <div
-                {...closingProps}
-                className="cy-popover-menu cy-popover-models"
-              >
-                {showModelFilter && (
-                  <ModelFilter
-                    query={modelQuery}
-                    onQuery={filterModels}
-                    count={shownModels.length + shownWorkers.length}
-                    total={modelCount}
-                    picker={showChatRuntimeControls}
-                    listId={modelListId}
-                    activeId={highlightedModel}
-                    onKeyDown={onModelKey}
-                  />
-                )}
-                {!filteringModels && showChatRuntimeControls && v1ChatSettings ? (
+          {showChatRuntimeControls && (
+            <div className="cy-popover-anchor" data-cy-popover="harness">
+              <button type="button" className={cn("cy-composer-trigger cy-harness-trigger", openMenu === "harness" && "is-open")}
+                disabled={disabled || historyCli || isRunning} onClick={() => toggleMenu("harness")}
+                title={t("cli.harness")} aria-label={t("cli.harness")} aria-haspopup="listbox" aria-expanded={openMenu === "harness"}>
+                {desktopBound ? <IconMonitor size={13} /> : <IconTerminal size={13} />}
+                <span className="cy-composer-trigger-label">{boundCliId ? activeCliWorker?.name || "Harness" : explicitArchBadge || "Subwake"}</span>
+                <IconChevronDown size={12} />
+              </button>
+              {paintedMenu === "harness" && (
+                <div {...closingProps} className="cy-popover-menu cy-popover-models cy-harness-menu">
+                  <div className="cy-popover-section-label">Harness</div>
+                  <button type="button" className={cn("cy-popover-item", !boundCliId && "is-selected")}
+                    onClick={() => {
+                      emitV1Settings((prev) => ({...prev, acp_worker_id: null, acp_model: null, acp_effort: null, agent_mode: "subwake"}));
+                      setOpenMenu(null);
+                    }}>
+                    <IconCpu size={13} /> <span className="cy-popover-item-title">Subwake</span>
+                    {!boundCliId && <IconCheck size={13} className="cy-popover-check" />}
+                  </button>
+                {showChatRuntimeControls && v1ChatSettings ? (
                   <>
                     <div className="cy-model-arch-box">
                       <div className="cy-model-arch-head">
@@ -2323,6 +2293,9 @@ function DraftComposer({
                                 emitV1Settings((prev) => {
                                   const next: V1ChatSettings = { ...prev };
                                   delete next.acp_worker_id;
+                                  delete next.acp_model;
+                                  delete next.acp_effort;
+                                  setOpenMenu(null);
                                   if (opt.value) {
                                     next.agent_mode = opt.value;
                                   } else {
@@ -2341,6 +2314,147 @@ function DraftComposer({
                     <div className="cy-popover-divider" />
                   </>
                 ) : null}
+                  <div role="listbox" aria-label={t("cli.harness")}>
+                  {showChatRuntimeControls ? (
+                    <>
+                      <div className="cy-popover-divider" />
+                      <div className="cy-popover-section-label">
+                        {t("cli.workers", { n: cliWorkers.length })}
+                      </div>
+                      {cliWorkers.length === 0 ? (
+                        <div className="cy-model-cli-empty">
+                          {detectedCliCount > 0
+                            ? t("cli.found", { n: detectedCliCount })
+                            : t("cli.none")}
+                        </div>
+                      ) : (
+                        cliWorkers.map((worker) => {
+                          const isSelected = boundCliId === worker.id;
+                          const desktop = isDesktopWorker(worker);
+                          const direct = isHarnessWorker(worker);
+                          const owner = peerOwners.get(worker.id);
+                          const blocked = !desktop ? "" : requiresReadOnly(v1ChatSettings)
+                            ? t("cli.desktopReadOnly") : !direct && !desktopTargets.has(worker.command)
+                              ? t("cli.peerMissing") : !isHarnessApp(worker) && owner && owner !== `chat:${contextChatId}` && !isSelected
+                                ? t("cli.peerInUse") : "";
+                          const protoTag = (worker.protocol || "cli").toUpperCase();
+                          const descParts = [worker.kind, protoTag];
+                          if (worker.model) descParts.push(worker.model);
+                          return (
+                            <button
+                              key={worker.id}
+                              id={modelListId + "-cli-" + worker.id}
+                              data-highlighted={highlightedModel === modelListId + "-cli-" + worker.id || undefined}
+                              type="button"
+                              role="option"
+                              aria-selected={isSelected}
+                              disabled={Boolean(blocked)}
+                              title={desktop ? blocked || t(isHarnessApp(worker) ? "cli.appLaunch" : direct ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
+                              className={cn("cy-popover-item", isSelected && "is-selected")}
+                              onClick={() => {
+                                emitV1Settings((prev) => {
+                                  const next: V1ChatSettings = { ...prev };
+                                  if (prev.acp_worker_id !== worker.id) {
+                                    next.acp_model = null;
+                                    next.acp_effort = null;
+                                  }
+                                  next.acp_worker_id = worker.id;
+                                  next.agent_mode = "subwake";
+                                  return next;
+                                });
+                                setOpenMenu(null);
+                              }}
+                            >
+                              <div className="cy-popover-item-main">
+                                <span className="cy-popover-item-title cy-model-cli-title">
+                                  {desktop ? <IconMonitor size={12} /> : <IconTerminal size={12} />}
+                                  <span>{worker.name}</span>
+                                </span>
+                                <span className="cy-popover-item-desc">
+                                  {desktop ? blocked || (isHarnessApp(worker) ? t("cli.appConnected") : direct
+                                    ? t("cli.directBound", { id: worker.command.split(":")[2].slice(-6) })
+                                    : desktopTargets.get(worker.command)) : descParts.join(" · ")}
+                                </span>
+                              </div>
+                              {isSelected ? (
+                                <IconCheck size={13} className="cy-popover-check" />
+                              ) : null}
+                            </button>
+                          );
+                        })
+                      )}
+                    </>
+                  ) : null}
+                  </div>
+                    {showChatRuntimeControls && onOpenCliWorkers ? (
+                      <button
+                        type="button"
+                        className="cy-popover-item cy-popover-footer-action"
+                        onClick={() => {
+                          setOpenMenu(null);
+                          onOpenCliWorkers();
+                        }}
+                      >
+                        <IconTerminal size={13} />
+                        <span>
+                          {detectedCliCount > cliWorkers.length
+                            ? t("cli.manageDetected", { n: detectedCliCount })
+                            : t("cli.manage")}
+                        </span>
+                      </button>
+                    ) : null}
+                </div>
+              )}
+            </div>
+          )}
+          {boundCliId && v1ChatSettings ? (
+            <ExternalModelControls key={boundCliId} workerId={boundCliId} worker={activeCliWorker}
+              settings={v1ChatSettings} disabled={disabled || historyCli}
+              open={openMenu} onToggle={(key) => key ? toggleMenu(key) : setOpenMenu(null)}
+              onChange={(patch) => emitV1Settings((prev) => ({ ...prev, ...patch }))} />
+          ) : (
+          <div className="cy-popover-anchor" data-cy-popover="model">
+            <button
+              type="button"
+              className={cn(
+                "cy-composer-trigger",
+                "cy-model-trigger",
+                openMenu === "model" && "is-open",
+                Boolean(boundCliId) && "is-accent"
+              )}
+              disabled={disabled || historyCli}
+              aria-haspopup="listbox"
+              aria-expanded={openMenu === "model"}
+              onClick={() => toggleMenu("model")}
+              title={selectionTitle}
+            >
+              <IconCpu size={13} />
+              <span className="cy-composer-trigger-label">
+                {activeModelLabel}
+              </span>
+              {!boundCliId && activeModelOption ? (
+                <span className="cy-model-source">{sourceLabel(activeModelOption)}</span>
+              ) : null}
+              <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+            </button>
+
+            {paintedMenu === "model" ? (
+              <div
+                {...closingProps}
+                className="cy-popover-menu cy-popover-models"
+              >
+                {showModelFilter && (
+                  <ModelFilter
+                    query={modelQuery}
+                    onQuery={filterModels}
+                    count={shownModels.length}
+                    total={modelCount}
+                    picker={showChatRuntimeControls}
+                    listId={modelListId}
+                    activeId={highlightedModel}
+                    onKeyDown={onModelKey}
+                  />
+                )}
 
 
                 <div ref={modelListRef} id={modelListId} role="listbox" aria-label={t("inspector.modelLabel")}>
@@ -2430,76 +2544,9 @@ function DraftComposer({
                     );
                   })}
 
-                  {showChatRuntimeControls && (!filteringModels || shownWorkers.length > 0) ? (
-                    <>
-                      <div className="cy-popover-divider" />
-                      <div className="cy-popover-section-label">
-                        {t("cli.workers", { n: shownWorkers.length })}
-                      </div>
-                      {shownWorkers.length === 0 ? (
-                        <div className="cy-model-cli-empty">
-                          {detectedCliCount > 0
-                            ? t("cli.found", { n: detectedCliCount })
-                            : t("cli.none")}
-                        </div>
-                      ) : (
-                        shownWorkers.map((worker) => {
-                          const isSelected = boundCliId === worker.id;
-                          const desktop = isDesktopWorker(worker);
-                          const direct = isHarnessWorker(worker);
-                          const owner = peerOwners.get(worker.id);
-                          const blocked = !desktop ? "" : requiresReadOnly(v1ChatSettings)
-                            ? t("cli.desktopReadOnly") : !direct && !desktopTargets.has(worker.command)
-                              ? t("cli.peerMissing") : !isHarnessApp(worker) && owner && owner !== `chat:${contextChatId}` && !isSelected
-                                ? t("cli.peerInUse") : "";
-                          const protoTag = (worker.protocol || "cli").toUpperCase();
-                          const descParts = [worker.kind, protoTag];
-                          if (worker.model) descParts.push(worker.model);
-                          return (
-                            <button
-                              key={worker.id}
-                              id={modelListId + "-cli-" + worker.id}
-                              data-highlighted={highlightedModel === modelListId + "-cli-" + worker.id || undefined}
-                              type="button"
-                              role="option"
-                              aria-selected={isSelected}
-                              disabled={Boolean(blocked)}
-                              title={desktop ? blocked || t(isHarnessApp(worker) ? "cli.appLaunch" : direct ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
-                              className={cn("cy-popover-item", isSelected && "is-selected")}
-                              onClick={() => {
-                                emitV1Settings((prev) => {
-                                  const next: V1ChatSettings = { ...prev };
-                                  next.acp_worker_id = worker.id;
-                                  next.agent_mode = "subwake";
-                                  return next;
-                                });
-                                setOpenMenu(null);
-                              }}
-                            >
-                              <div className="cy-popover-item-main">
-                                <span className="cy-popover-item-title cy-model-cli-title">
-                                  {desktop ? <IconMonitor size={12} /> : <IconTerminal size={12} />}
-                                  <span>{worker.name}</span>
-                                </span>
-                                <span className="cy-popover-item-desc">
-                                  {desktop ? blocked || (isHarnessApp(worker) ? t("cli.appConnected") : direct
-                                    ? t("cli.directBound", { id: worker.command.split(":")[2].slice(-6) })
-                                    : desktopTargets.get(worker.command)) : descParts.join(" · ")}
-                                </span>
-                              </div>
-                              {isSelected ? (
-                                <IconCheck size={13} className="cy-popover-check" />
-                              ) : null}
-                            </button>
-                          );
-                        })
-                      )}
-                    </>
-                  ) : null}
                 </div>
 
-                {(mode === "coordinator" && onOpenModels) ||
-                (showChatRuntimeControls && onOpenCliWorkers) ? (
+              {mode === "coordinator" && onOpenModels ? (
                   <>
                     <div className="cy-popover-divider" />
                     {mode === "coordinator" && onOpenModels ? (
@@ -2515,28 +2562,12 @@ function DraftComposer({
                         <span>{t("chat.configureModels")}</span>
                       </button>
                     ) : null}
-                    {showChatRuntimeControls && onOpenCliWorkers ? (
-                      <button
-                        type="button"
-                        className="cy-popover-item cy-popover-footer-action"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          onOpenCliWorkers();
-                        }}
-                      >
-                        <IconTerminal size={13} />
-                        <span>
-                          {detectedCliCount > cliWorkers.length
-                            ? t("cli.manageDetected", { n: detectedCliCount })
-                            : t("cli.manage")}
-                        </span>
-                      </button>
-                    ) : null}
                   </>
                 ) : null}
               </div>
             ) : null}
           </div>
+          )}
 
           {desktopBound && activeCliWorker ? (
             isDot ? <span className="cy-composer-workspace-pill" title={t("cli.desktopLimits")}>
@@ -2544,6 +2575,7 @@ function DraftComposer({
             </span> : <DesktopHistoryButton worker={activeCliWorker}
               key={activeCliWorker.id + ":" + activeCliWorker.command + ":" + contextChatId} />
           ) : <>
+          {!boundCliId && <>
           {/* Reasoning effort selector */}
           <div className="cy-popover-anchor" data-cy-popover="effort">
             <button
@@ -2810,6 +2842,7 @@ function DraftComposer({
             </div>
           ) : null}
 
+          </>}
           {/* Permissions & execution options popover (coordinator & codex modes) */}
           {mode !== "history" ? (
             <div className="cy-popover-anchor" data-cy-popover="permissions">

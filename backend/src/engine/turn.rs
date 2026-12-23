@@ -167,6 +167,9 @@ impl Service {
             .resolve_model(&self.client, &run.model_id)
             .await?;
         let profile = self.store.model_profile(&selected.model).await?;
+        if self.store.apply_known_effort(run, &selected.model, &profile).await? {
+            return Ok(());
+        }
         if run.effort.as_ref().is_some_and(|level| {
             !selected.model.spec.efforts.contains(level) || !profile.permits_effort(level)
         }) {
@@ -540,6 +543,8 @@ impl Service {
             self.world_state.reset_chat(&chat.id).await;
             return Ok(());
         }
+        let estimated = (payload_bytes as f64 / bpt as f64).ceil() as usize + images * 1844;
+        let _reservation = self.store.reserve_usage(run, estimated, false).await?;
         if !self.store.begin_model(run).await? {
             return Ok(());
         }
@@ -624,7 +629,7 @@ impl Service {
         {
             Ok(reply) => reply,
             Err(err) => {
-                if self.store.retry_rejected_effort(run, &selected.model, &err).await? {
+                if self.store.retry_rejected_effort(run, &selected, &err).await? {
                     return Ok(());
                 }
                 if err.is_rate_limited() {
@@ -714,6 +719,7 @@ impl Service {
             injected_prefix: None,
         }];
         let empty_files = std::collections::HashMap::new();
+        let _reservation = self.store.reserve_helper_usage(run, &history).await?;
         let reply = provider::generate_with_store(
             &self.client,
             Some(&self.store),
@@ -1117,8 +1123,24 @@ impl Service {
             .project_id
             .as_deref()
             .unwrap_or("__global__");
+        let origin:Option<String>=sqlx::query_scalar(
+            "SELECT o.cwd FROM cli_session_origins o JOIN acp_sessions s ON o.task_id=s.task_id
+             WHERE s.task_id=? AND s.worker_id=? AND o.external_id=s.external_session_id")
+            .bind(&session_key).bind(&worker_id).fetch_optional(&self.store.pool).await?;
         let root = if chat.project_id.is_some() {
             self.store.workspace(chat).await?
+        } else if let Some(cwd) = origin {
+            if cwd.is_empty() {
+                let folder=self.store.root.join("cli-workspaces").join(&worker_id);
+                tokio::fs::create_dir_all(&folder).await.map_err(Fault::internal)?;
+                folder
+            } else {
+                let folder=std::path::PathBuf::from(cwd);
+                if !folder.is_absolute() || !folder.is_dir() {
+                    return Err(Fault::conflict("原 CLI 项目目录已不可用。"));
+                }
+                folder
+            }
         } else {
             std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
         };
@@ -1154,7 +1176,8 @@ impl Service {
                 &latest_user,
                 crate::acp::CliTurnOptions {
                     read_only,
-                    model_override: None,
+                    model_override: run.model_id.strip_prefix("cli:").and_then(|s| s.split_once(':')).map(|(_,m)| m.to_owned()),
+                    effort_override: run.model_id.starts_with("cli:").then(||run.effort.clone()).flatten(),
                     resume_after_interruption: true,
                     idle_timeout: Some(std::time::Duration::from_secs(600)),
                     max_total_timeout: Some(std::time::Duration::from_secs(3600)),

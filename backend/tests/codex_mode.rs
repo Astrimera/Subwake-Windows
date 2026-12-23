@@ -393,6 +393,95 @@ async fn codex_mode_full_wire_protocol_skills_agents_md_apply_patch_and_exec_com
 }
 
 #[tokio::test]
+async fn accepted_task_survives_disconnect_and_restart_without_replaying_the_tool() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("home");
+    let data = tmp.path().join("data");
+    std::fs::create_dir(&home)?;
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let recorded = calls.clone();
+    let resume = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready = resume.clone();
+    let first = Arc::new(AtomicUsize::new(0));
+    let service = Server::start(Router::new().route("/mcp", post(move |Json(req): Json<Value>| {
+        let method = req["method"].as_str().unwrap_or_default();
+        recorded.lock().unwrap().push(method.to_owned());
+        let mut status = axum::http::StatusCode::OK;
+        let result = match method {
+            "initialize" => json!({"protocolVersion":"2025-11-25",
+                "capabilities":{"tools":{},"tasks":{"requests":{"tools":{"call":{}}}}},
+                "serverInfo":{"name":"docs","version":"1"}}),
+            "tools/list" => json!({"tools":[{"name":"lookup","execution":{"taskSupport":"optional"},
+                "inputSchema":{"type":"object","properties":{}}}]}),
+            "tools/call" => {
+                assert!(req["params"]["task"].is_object());
+                assert!(req["params"]["_meta"]["progressToken"].is_string());
+                json!({"task":{"taskId":"fixture-unique","status":"working","pollInterval":100}})
+            }
+            "tasks/get" => {
+                assert_eq!(req["params"]["taskId"],"fixture-unique");
+                if first.fetch_add(1,Ordering::SeqCst)==0 {
+                    status = axum::http::StatusCode::SERVICE_UNAVAILABLE;
+                }
+                let phase=if ready.load(Ordering::SeqCst) {"completed"} else {"working"};
+                json!({"taskId":"fixture-unique","status":phase,"statusMessage":"fixture-progress-only","pollInterval":100})
+            }
+            "tasks/result" => {
+                assert_eq!(req["params"]["taskId"],"fixture-unique");
+                json!({"content":[{"type":"text","text":"fixture-finished"}]})
+            }
+            _ => json!({}),
+        };
+        async move { (status,Json(json!({"jsonrpc":"2.0","id":req["id"],"result":result}))) }
+    }))).await?;
+    std::fs::write(home.join("config.toml"),format!(
+        "[mcp_servers.docs]\nurl = \"{}/mcp\"\nrequired = true\n",service.url))?;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let sent = requests.clone();
+    let model = Server::start(Router::new().route("/v1/responses", post(move |Json(req):Json<Value>| {
+        let mut log=sent.lock().unwrap();
+        log.push(req.to_string());
+        let first = log.len()==1;
+        async move {
+            if first {
+                custom_responses_sse(vec![json!({"type":"function_call","namespace":"mcp__docs",
+                    "name":"lookup","call_id":"read_docs","arguments":"{}"})])
+            } else { responses_sse(Answer::Text("Done")) }
+        }
+    }))).await?;
+    let backend = Backend::start(&data, &home).await?;
+    let model_id = backend.add_model(&model.url, "gpt-5.5", "responses").await?;
+    backend.put("/summary-settings",json!({"automatic":false})).await?;
+    backend.patch("/permissions",json!({"mcp":"ask"})).await?;
+    let chat = backend.post("/chats",json!({"mode":"quick","settings":{"agent_mode":"codex","model_id":model_id}})).await?;
+    let run = backend.post(&format!("/chats/{}/runs",id(&chat)),json!({
+        "request_id":fresh_id(),"input":{"text":"Look up the fixture"}
+    })).await?;
+    let cards=backend.poll("/approvals?pending_only=true",|v| v["approvals"][0]["id"].is_string()).await?;
+    backend.post(&format!("/approvals/{}/resolve",id(&cards["approvals"][0])),json!({"decision":"approve"})).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(8),async {
+        while calls.lock().unwrap().iter().filter(|s|*s=="tasks/get").count()<2 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }).await?;
+    assert_eq!(requests.lock().unwrap().len(),1);
+    backend.stop().await?;
+    resume.store(true,Ordering::SeqCst);
+    let next=Backend::start(&data,&home).await?;
+    let result=next.poll(&format!("/runs/{}",id(&run)),|r|r["state"]!="running" && r["state"]!="queued").await?;
+    assert_eq!(result["state"],"succeeded","{result}");
+    next.stop().await?;
+    let log=calls.lock().unwrap();
+    assert_eq!(log.iter().filter(|s|*s=="tools/call").count(),1);
+    assert_eq!(log.iter().filter(|s|*s=="tasks/result").count(),1);
+    let sent=requests.lock().unwrap();
+    assert_eq!(sent.len(),2);
+    assert!(sent[1].contains("fixture-finished"));
+    assert!(!sent[1].contains("fixture-progress-only"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn mcp_tool_approval_tracks_the_destination_across_resume() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path().join("home");
@@ -1307,7 +1396,9 @@ async fn cold_history_reaches_current_input_before_a_bounded_smaller_retry() -> 
     backend.poll(&format!("/runs/{}", id(&run)), |r| r["state"] == "succeeded").await?;
     let seen = requests.lock().unwrap().clone();
     assert_eq!(seen.len(), 3);
-    assert!(seen[0]["input"].to_string().contains("current question"));
+    for summary in &seen[..2] {
+        assert!(!summary["input"].to_string().contains("current question"));
+    }
     assert!(seen[0]["input"].to_string().contains("Partial history"));
     assert!(seen[1]["input"].to_string().contains("Partial history"));
     assert!(seen[1].to_string().len() < seen[0].to_string().len());

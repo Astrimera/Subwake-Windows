@@ -149,6 +149,31 @@ pub(super) struct HistoryBudget {
 }
 
 impl HistoryBudget {
+    /// Reserve the whole unsampled tail, including attachments and injected skills.
+    /// Only detach messages identified both by the durable run boundary and by
+    /// local provenance. Never split a tool exchange or guess from message text.
+    pub fn hold_pending(&mut self, items: &mut Vec<Value>, count: usize) -> crate::error::Result<Vec<Value>> {
+        let mut held = Vec::new();
+        if count > 0 && count <= self.protected
+            && let Some(start) = items.iter().enumerate().rev()
+                .filter(|(_, item)| item["_subwake_user"] == true)
+                .nth(count - 1).map(|(i, _)| i)
+            && items[start..].iter().all(|item| matches!(
+                item["role"].as_str(), Some("user" | "developer" | "system")
+            ))
+        {
+            let cost = framed_tokens(&items[start..]);
+            check_fit(cost, self.tokens)?;
+            self.tokens -= cost;
+            self.protected -= count;
+            held = items.split_off(start);
+            check_fit(self.required(items), self.tokens)?;
+        }
+        let mut exchange = self.hold_latest_exchange(items);
+        exchange.extend(held);
+        Ok(exchange)
+    }
+
     /// Keep a complete, just-finished exchange outside the summarizer. Its
     /// results have not been seen by the acting model yet. Never split a
     /// parallel group or separate a reasoning record from its calls.
@@ -462,6 +487,35 @@ pub fn remote_compaction_trigger_item() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_inputs_stay_in_order_outside_the_summary() -> anyhow::Result<()> {
+        let mut items = vec![
+            json!({"role":"user","_subwake_user":true,"content":"sampled"}),
+            json!({"role":"assistant","content":"answer"}),
+            json!({"type":"function_call","call_id":"c"}),
+            json!({"type":"function_call_output","call_id":"c","output":"reply"}),
+            json!({"role":"user","_subwake_user":true,"content":[{"type":"input_image","image_url":"test-image"}]}),
+            json!({"role":"user","_subwake_user":false,"content":"notice"}),
+            json!({"role":"user","_subwake_user":true,"content":"correction"}),
+            json!({"role":"user","content":"<skill>fixture</skill>"}),
+        ];
+        let original = items.clone();
+        let mut budget = HistoryBudget { tokens: 16000, protected: 3 };
+        let held = budget.hold_pending(&mut items, 2)?;
+        assert_eq!(items, original[..1]);
+        assert_eq!(held, original[1..]);
+        assert_eq!(budget.protected, 1);
+        assert_eq!(budget.tokens + framed_tokens(&held), 16000);
+        let mut too_small = HistoryBudget { tokens: 30, protected: 2 };
+        let mut scratch = original.clone();
+        assert!(too_small.hold_pending(&mut scratch, 2).is_err());
+        assert_eq!(scratch, original);
+        let mut sampled = original.clone();
+        sampled.push(json!({"role":"assistant","content":"already seen"}));
+        assert!(budget.hold_pending(&mut sampled, 1)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn pending_parallel_exchange_is_held_verbatim_or_not_at_all() {

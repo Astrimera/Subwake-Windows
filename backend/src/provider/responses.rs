@@ -115,6 +115,7 @@ impl ResponseEvents {
                 );
                 if self.started_output {
                     fault.effort_fallback = None;
+                    fault.effort_rejected = false;
                 }
                 return Err(fault);
             }
@@ -262,10 +263,12 @@ pub(super) fn classify_stream_error(err_obj: Option<&Value>, fallback_message: &
         || msg_lower.contains("invalid 'input[");
 
     let fallback = super::effort_fallback(err, &message);
-    if is_terminal_code || is_terminal_msg || fallback.is_some() {
+    let rejected = super::rejected_effort_parameter(err) || fallback.is_some();
+    if is_terminal_code || is_terminal_msg || rejected {
         let mut fault = Fault::upstream(message);
-        if fallback.is_some() && parse_inband_retry_after_ms(err, &fault.message).is_none() {
+        if rejected && parse_inband_retry_after_ms(err, &fault.message).is_none() {
             fault.effort_fallback = fallback;
+            fault.effort_rejected = true;
         }
         return fault;
     }

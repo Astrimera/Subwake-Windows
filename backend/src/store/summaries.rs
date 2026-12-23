@@ -95,6 +95,7 @@ impl Store {
     pub(crate) async fn save_codex_window(
         &self,
         run: &crate::types::Run,
+        history_revision: i64,
         key: &str,
         through: i64,
         encoded: &str,
@@ -104,7 +105,9 @@ impl Store {
         let changed = sqlx::query(
             "INSERT INTO summaries(chat_id,kind,through_seq,through_offset,attempted_seq,text,model_id,error,updated_at)
              SELECT ?,?,?,0,?,?,?,NULL,? WHERE EXISTS (
-                 SELECT 1 FROM runs WHERE id=? AND chat_id=? AND model_id=? AND state='running' AND cancel_requested=0
+                 SELECT 1 FROM runs r JOIN chats c ON c.id=r.chat_id
+                 WHERE r.id=? AND r.chat_id=? AND r.model_id=? AND r.state='running'
+                   AND r.cancel_requested=0 AND c.history_revision=?
              )
              ON CONFLICT(chat_id,kind) DO UPDATE SET
                through_seq=excluded.through_seq,attempted_seq=excluded.attempted_seq,
@@ -112,6 +115,7 @@ impl Store {
         )
         .bind(&run.chat_id).bind(key).bind(through).bind(through).bind(encoded)
         .bind(&run.model_id).bind(now()).bind(&run.id).bind(&run.chat_id).bind(&run.model_id)
+        .bind(history_revision)
         .execute(&mut *tx).await?;
         if changed.rows_affected() != 1 {
             return Err(crate::error::Fault::conflict(

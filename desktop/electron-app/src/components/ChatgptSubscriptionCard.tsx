@@ -801,7 +801,8 @@ export function ChatgptSubscriptionCard({
                 type="button"
                 className="cy-btn cy-btn-sm"
                 disabled={busy}
-                onClick={() => void handleRefreshQuota()}
+                title={bi("自动刷新额度，当前账号每 5 分钟，其他账号每 15 分钟。", "Quota refreshes every 5 minutes for the active account and every 15 minutes for others.")}
+            onClick={() => void handleRefreshQuota()}
               >
                 <IconRefresh
                   size={12}

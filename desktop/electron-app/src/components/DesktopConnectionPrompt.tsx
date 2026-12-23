@@ -74,6 +74,14 @@ export function DesktopConnectionPrompt({ active, revision, onChoose }: {
   }
 
   return (
+    <details className="cy-discovery" onBlur={e => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
+    }} onKeyDown={e => {
+      if (e.key === "Escape") { e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); }
+    }}>
+      <summary className="cy-tb-icon-btn" title={t("cli.discovered")} aria-label={t("cli.discovered")}>
+        <IconMonitor size={14} /><i aria-hidden="true" />
+      </summary>
     <aside className="cy-desktop-prompt" aria-label={t("cli.discovered")} aria-live="polite">
       <div className="cy-desktop-prompt-heading">
         <IconMonitor size={15} />
@@ -99,5 +107,6 @@ export function DesktopConnectionPrompt({ active, revision, onChoose }: {
         <IconX size={14} />
       </button>
     </aside>
+    </details>
   );
 }

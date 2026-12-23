@@ -14,6 +14,12 @@ use std::collections::HashMap;
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Totals {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transport: Option<Trace>,
+    #[serde(skip_serializing_if = "is_zero")]
+    delta_requests: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    reconnects: u64,
     requests: u64,
     input: u64,
     output: u64,
@@ -28,12 +34,28 @@ struct Totals {
     partial: bool,
 }
 
+fn is_zero(v: &u64) -> bool { *v == 0 }
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Trace {
+    prefix: String,
+    transport: String,
+    bytes: u64,
+    retries: u32,
+    time: i64,
+}
+
 impl Totals {
     fn sample(usage: &Value) -> Self {
         let metrics = UsageMetrics::extract(usage);
         let input = metrics.input_tokens.unwrap_or_default();
         let cached = metrics.cached_tokens.filter(|&value| value <= input);
+        let transport: Option<Trace> = usage.get("subwake_transport")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
         Self {
+            delta_requests: u64::from(transport.as_ref().is_some_and(|v| v.transport == "ws_delta")),
+            reconnects: u64::from(transport.as_ref().is_some_and(|v| matches!(v.transport.as_str(), "http_fallback" | "ws_reconnect"))),
+            transport,
             requests: 1,
             input,
             output: metrics.output_tokens.unwrap_or_default(),
@@ -48,6 +70,13 @@ impl Totals {
     }
 
     fn merge(&mut self, other: &Self) {
+        if let Some(trace) = &other.transport
+            && self.transport.as_ref().is_none_or(|last| last.time <= trace.time)
+        {
+            self.transport = Some(trace.clone());
+        }
+        self.delta_requests = self.delta_requests.saturating_add(other.delta_requests);
+        self.reconnects = self.reconnects.saturating_add(other.reconnects);
         self.requests = self.requests.saturating_add(other.requests);
         self.input = self.input.saturating_add(other.input);
         self.output = self.output.saturating_add(other.output);
@@ -101,7 +130,7 @@ impl Counters {
         // makes the usage tree acyclic even for legacy task assignments.
         sqlx::query(
             "INSERT INTO run_usage(run_id,chat_id,parent_run_id,last_event_seq,last_message_seq,history_revision,counters)
-             SELECT r.id,r.chat_id,p.id,?2,?3,c.history_revision,?4
+             SELECT r.id,r.chat_id,COALESCE((SELECT parent_id FROM usage_members WHERE run_id=r.id),p.id),?2,?3,c.history_revision,?4
              FROM runs r JOIN chats c ON c.id=r.chat_id
              LEFT JOIN tasks t ON t.id=r.task_id AND t.target_chat_id=r.chat_id
              LEFT JOIN runs p ON p.id=t.supervisor_run_id AND p.chat_id=t.source_chat_id AND p.seq<r.seq
@@ -200,6 +229,7 @@ pub(super) async fn record(
 ) -> Result<bool> {
     // Compaction can return before the first acting step.
     let mut counters = Counters::load(db, &run.id).await?.unwrap_or_default();
+    super::usage_budget::charge(db, run, usage, false).await?;
     counters.advance(run.steps + 1, usage);
     counters.visual = usage_guard::account(counters.visual.take(), usage, calls);
     let mut completed = json!({"message_seq":message, "step":run.steps+1,
@@ -234,6 +264,7 @@ impl Store {
     async fn record_helper(&self, run: &Run, source: &str, usage: &Value) -> Result<()> {
         let mut tx = self.write().await?;
         let existing = Counters::load(&mut tx, &run.id).await?;
+        super::usage_budget::charge(&mut tx, run, usage, source != "receipt").await?;
         let new = existing.is_none();
         let mut counters = existing.unwrap_or_default();
         let mut charge = Totals::sample(usage);
@@ -269,7 +300,7 @@ impl Store {
     /// Follow the recorded dispatch edges, never an entire project or all runs
     /// sharing the same chat. A history edit invalidates the displayed root.
     pub(crate) async fn latest_run_usage(&self, chat: &str) -> Result<Value> {
-        let mut rows = sqlx::query_as::<_, (bool, String, i64, Option<String>, bool)>(
+        let mut rows = sqlx::query_as::<_, (bool, String, i64, Option<String>, bool, String)>(
             "WITH RECURSIVE root(id, previous) AS (
                 SELECT u.run_id, EXISTS(
                     SELECT 1 FROM messages m2 JOIN runs r2 ON r2.id=m2.run_id AND r2.silent=0
@@ -287,7 +318,7 @@ impl Store {
              )
              SELECT t.id=root.id, u.counters, r.seq,
                     CASE WHEN t.id<>root.id AND r.silent=0 AND json_valid(a.spec)
-                         THEN json_extract(a.spec,'$.title') END, root.previous
+                         THEN json_extract(a.spec,'$.title') END, root.previous, t.id
              FROM tree t JOIN run_usage u ON t.id=u.run_id
              JOIN runs r ON r.id=t.id LEFT JOIN tasks a ON a.id=r.task_id CROSS JOIN root",
         )
@@ -296,10 +327,10 @@ impl Store {
         let mut direct = None;
         let mut workers = Totals::default();
         let mut details = Vec::new();
-        while let Some((root, data, seq, title, previous)) = rows.try_next().await? {
+        while let Some((root, data, seq, title, previous, id)) = rows.try_next().await? {
             let counters: Counters = serde_json::from_str(&data)?;
             if root {
-                direct = Some((counters, previous));
+                direct = Some((counters, previous, id));
             } else {
                 workers.merge(&counters.totals);
                 // Titles are resolved on demand, never duplicated in the
@@ -311,13 +342,16 @@ impl Store {
                 details.push(json!({"seq":seq,"title":label,"counts":counters.totals}));
             }
         }
-        let Some((direct, previous)) = direct else {
+        drop(rows);
+        let Some((direct, previous, id)) = direct else {
             return Ok(Value::Null);
         };
         let mut total = Totals::default();
         total.merge(&direct.totals);
         total.merge(&workers);
+        let segment = self.segment_usage(&id).await?;
         Ok(json!({
+            "task_budget":segment,
             "direct":direct.totals, "workers":workers, "worker_runs":details.len(),
             "worker_details":details, "previous":previous,
             "total":total, "last":direct.last, "visual":direct.visual

@@ -1078,11 +1078,11 @@ export function ModelsModal({
   );
 
   const handleProbeCapabilities = useCallback(
-    async (modelId: string) => {
+    async (modelId: string, feature?: string) => {
       setProbingCapsId(modelId);
       setError("");
       try {
-        const updated = await v1Api.probeModelCapabilities(modelId);
+        const updated = await v1Api.probeModelCapabilities(modelId, feature ? [feature] : undefined);
         setCapsByModelId((prev) => ({ ...prev, [modelId]: updated }));
         onToast(t("v1.probeModelOk"), "done");
       } catch (err) {
@@ -2739,7 +2739,7 @@ export function ModelsModal({
                                         <span>
                                           {isProbingCaps
                                             ? t("v1.capProbing")
-                                            : t("v1.capProbeAll")}
+                                            : t("v1.capProbeAll", { count: 5 + (model.spec.efforts?.length ?? 0) })}
                                         </span>
                                       </button>
                                     </div>
@@ -2772,7 +2772,9 @@ export function ModelsModal({
                                             statusLabel = t("v1.capStatusVerified");
                                           } else if (check?.status === "failed") {
                                             stateKey = "failed";
-                                            statusLabel = t("v1.capStatusFailed");
+                                            statusLabel = check.rejected
+                                                ? (check.fallback_to ? t("v1.capAlternative", { level: check.fallback_to }) : t("v1.capRejected"))
+                                                : t("v1.capStatusFailed");
                                           }
 
                                           const isSavingThis =
@@ -2797,6 +2799,12 @@ export function ModelsModal({
                                               </div>
 
                                               <div className="cy-cap-controls">
+                                                <button type="button" className="cy-cap-ctrl-btn"
+                                                  title={t("v1.capSingle")} aria-label={t("v1.capSingle") + " · " + feat}
+                                                  disabled={isProbingCaps || isLoadingCaps}
+                                                  onClick={() => void handleProbeCapabilities(model.id, feat)}>
+                                                  <IconRefresh size={11} />
+                                                </button>
                                                 <button
                                                   type="button"
                                                   className={cn(

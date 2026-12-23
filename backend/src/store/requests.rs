@@ -88,6 +88,12 @@ pub(super) async fn validate_settings_for_chat(
             return Err(Fault::invalid("unsupported collaboration_mode (use default or plan)"));
         }
     }
+    if settings.acp_model.is_some() || settings.acp_effort.is_some() {
+        let wid = settings.acp_worker_id.as_deref().ok_or_else(|| Fault::invalid("请选择外部代理。"))?;
+        let kind: String = sqlx::query_scalar("SELECT kind FROM acp_workers WHERE id=? AND enabled=1")
+            .bind(wid).fetch_optional(&mut *db).await?.ok_or_else(|| Fault::missing("enabled ACP worker"))?;
+        crate::acp::choices::validate(&kind, settings.acp_model.as_deref(), settings.acp_effort.as_deref())?;
+    }
     if let Some(worker_id) = settings.acp_worker_id.as_deref() {
         let trimmed = worker_id.trim();
         if !trimmed.is_empty() {
@@ -105,7 +111,7 @@ pub(super) async fn validate_settings_for_chat(
     if let Some(prompt_injection) = settings.prompt_injection.as_ref() {
         super::prompt_injection::validate_chat_prompt_injection(prompt_injection)?;
     }
-    if settings.model_id.is_some() || settings.effort.is_some() {
+    if settings.acp_worker_id.is_none() && (settings.model_id.is_some() || settings.effort.is_some()) {
         let lead = lead_binding(db, top).await?;
         let base_model = settings
             .model_id
@@ -297,31 +303,24 @@ async fn insert_run(
     {
         cli_worker_id = task.spec.acp_worker_id;
     }
-    let (chosen_model_id, effort) = match choose_run_model(
+    let (chosen_model_id, effort) = if let Some(wid) = cli_worker_id {
+        let kind: String = sqlx::query_scalar("SELECT kind FROM acp_workers WHERE id=? AND enabled=1")
+            .bind(&wid).fetch_optional(&mut *db).await?.ok_or_else(|| Fault::missing("enabled ACP worker"))?;
+        let same = chat.settings.acp_worker_id.as_deref() == Some(&wid);
+        let model = same.then_some(chat.settings.acp_model.as_deref()).flatten();
+        let effort = same.then_some(chat.settings.acp_effort.clone()).flatten();
+        crate::acp::choices::validate(&kind, model, effort.as_deref())?;
+        (model.map_or_else(||format!("cli:{kind}"), |m|format!("cli:{kind}:{m}")), effort)
+    } else {
+        let (chosen, eff) = choose_run_model(
         db,
         chat,
         task_id,
         request.model_id.as_deref(),
         request.effort.as_deref(),
     )
-    .await
-    {
-        Ok((chosen, eff)) => (chosen.id, eff),
-        Err(err) => {
-            if let Some(wid) = cli_worker_id {
-                let kind: Option<String> =
-                    sqlx::query_scalar("SELECT kind FROM acp_workers WHERE id=?")
-                        .bind(&wid)
-                        .fetch_optional(&mut *db)
-                        .await?;
-                (
-                    format!("cli:{}", kind.unwrap_or(wid)),
-                    request.effort.clone(),
-                )
-            } else {
-                return Err(err);
-            }
-        }
+        .await?;
+        (chosen.id, eff)
     };
     let identifier = id();
     let enforced_steps = request
@@ -438,23 +437,59 @@ impl Store {
         self.run(run_id).await
     }
 
+    /// Apply a known rejection before another model call, including after restart.
+    pub(crate) async fn apply_known_effort(
+        &self, run: &Run, model: &Model, profile: &crate::provider::capabilities::Capabilities,
+    ) -> Result<bool> {
+        let Some(level) = run.effort.as_deref().or(model.spec.default_reasoning_level.as_deref()) else {
+            return Ok(false);
+        };
+        if !profile.permits_effort(level) {
+            return Err(Fault::invalid("selected reasoning effort is disabled"));
+        }
+        let Some(rejection) = profile.rejection(level) else { return Ok(false) };
+        if let Some(to) = rejection.fallback_to.as_deref()
+            && self.switch_rejected_effort(run, model, level, to).await?
+        {
+            return Ok(true);
+        }
+        Err(Fault::invalid(format!(
+            "当前模型接口已明确拒绝推理档位 {level}。请更换档位，或在模型能力中重新检测。"
+        )))
+    }
+
     /// Retry this run once at a level explicitly accepted by the same endpoint.
     /// Leave chat defaults, capability overrides and explicit task requirements intact.
     pub(crate) async fn retry_rejected_effort(
         &self,
         run: &Run,
-        attempted: &Model,
+        selected: &crate::provider::RegistryReply,
         error: &Fault,
     ) -> Result<bool> {
-        let Some((from, to)) = error.effort_fallback else {
-            return Ok(false);
-        };
+        let attempted = &selected.model;
         let level = run
             .effort
             .as_deref()
             .or(attempted.spec.default_reasoning_level.as_deref());
+        let Some(level) = level.filter(|_| error.effort_rejected) else { return Ok(false) };
+        let fallback = error.effort_fallback.filter(|(from, _)| *from == level);
+        let observation = crate::provider::capabilities::Observation {
+            checked_at: now(), status: "failed".into(), rejected: true,
+            detail: "The model endpoint rejected this reasoning effort.".into(),
+            fallback_to: fallback.map(|(_, to)| to.to_owned()),
+        };
+        self.record_probes(selected, [(format!("effort:{level}"), observation)].into()).await?;
+        let Some((from, to)) = fallback else { return Ok(false) };
+        self.switch_rejected_effort(run, attempted, from, to).await
+    }
+
+    async fn switch_rejected_effort(
+        &self, run: &Run, attempted: &Model, from: &str, to: &str,
+    ) -> Result<bool> {
+        let level = run.effort.as_deref().or(attempted.spec.default_reasoning_level.as_deref());
         if attempted.id != run.model_id
             || attempted.spec.wire != crate::provider::registry::Wire::Responses
+            || (from, to) != ("ultra", "max")
             || level != Some(from)
             || !attempted.spec.efforts.iter().any(|e| e == to)
         {
@@ -484,7 +519,8 @@ impl Store {
                 Err(err) if matches!(err.code, "invalid_request" | "conflict") => return Ok(false),
                 Err(err) => return Err(err),
             };
-        if model.key_epoch != attempted.key_epoch
+        if crate::provider::capabilities::read(&mut tx, &model).await?.rejection(to).is_some()
+            || model.key_epoch != attempted.key_epoch
             || model.spec.wire != attempted.spec.wire
             || model.spec.model != attempted.spec.model
             || model.spec.url != attempted.spec.url

@@ -2334,6 +2334,7 @@ export function ChatWorkspace({
                                 ...v1ChatSettings,
                                 agent_mode: "subwake",
                                 acp_worker_id: selected ? null : worker.id,
+                                acp_model: null, acp_effort: null,
                               });
                             } else if (onStartCliChat) {
                               void onStartCliChat({
@@ -2616,6 +2617,28 @@ export function ChatWorkspace({
             <ToolRecoveryCard key={activeRun.id} runId={activeRun.id} onRun={onRecoveredRun} />
           )}
 
+          {state?.activity?.tool_progress?.length ? (
+            <div className="cy-live-tools" role="status" aria-live="polite">
+              {state.activity.tool_progress.map((item) => {
+                const phase = item.phase === "reconnecting" ? t("activity.toolReconnecting")
+                  : item.phase === "input_required" ? t("activity.toolInput")
+                  : item.phase === "timeout" ? t("activity.toolTimeout")
+                  : t("cli.executing");
+                const reading = item.progress !== undefined && item.total && item.total > 0
+                  ? Math.round(Math.max(0, Math.min(1, item.progress / item.total)) * 100) : null;
+                return (
+                  <div className="cy-chat-cli-live-bar" key={item.id}>
+                    <span className="cy-status-dot is-breathing" data-tone={item.phase === "input_required" ? "warn" : "active"} />
+                    <strong className="cy-chat-cli-live-name" title={item.name}>{item.name}</strong>
+                    <span className="cy-chat-cli-live-step" title={item.message}>
+                      {phase}{item.message ? ` · ${item.message}` : ""}
+                    </span>
+                    {reading !== null && <span>{reading}%</span>}
+                  </div>
+                );
+              })}
+            </div>
+          ) : null}
           {activeCliTurn && activeCliTurn.state === "running" ? (
             <div className="cy-chat-cli-live-bar" role="status" aria-live="polite">
               <span className="cy-status-dot is-breathing" data-tone="done" aria-hidden="true" />

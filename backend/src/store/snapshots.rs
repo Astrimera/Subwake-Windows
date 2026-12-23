@@ -521,7 +521,8 @@ impl Store {
 
         if !copy_history {
             if let Some(request) = submission {
-                super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
+                let child = super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
+                super::usage_budget::link_fork(&mut tx, &child, source_chat_id).await?;
             }
             self.commit(tx).await?;
             return Ok(forked);
@@ -590,7 +591,8 @@ impl Store {
         )
         .await?;
         if let Some(request) = submission {
-            super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
+            let child = super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
+            super::usage_budget::link_fork(&mut tx, &child, source_chat_id).await?;
         }
         self.commit(tx).await?;
         files.commit();

@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
-const FRESH_LIMIT: u64 = 1_000_000;
-const TOTAL_LIMIT: u64 = 10_000_000;
-const MISSING_LIMIT: u64 = 100;
+pub(super) const FRESH_LIMIT: u64 = 1_000_000;
+pub(super) const TOTAL_LIMIT: u64 = 10_000_000;
+pub(super) const MISSING_LIMIT: u64 = 100;
 pub(super) const KIND: &str = "usage_pause";
 
 #[derive(Default, Deserialize, Serialize)]
@@ -172,6 +172,9 @@ pub(super) async fn resolve(
     .await?;
     if !resume {
         return request_cancel_in(db, run).await;
+    }
+    if super::usage_budget::resume(db, run, approval).await? {
+        return Ok(());
     }
     let changed = sqlx::query(
         "UPDATE calls SET state='pending',approved=0 WHERE id=? AND run_id=? AND state='approval'",

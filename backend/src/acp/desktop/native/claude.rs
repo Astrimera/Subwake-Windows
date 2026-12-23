@@ -348,7 +348,7 @@ pub(super) async fn messages(id: &str, query: Query) -> Result<Value> {
     .await
 }
 
-pub(super) async fn prepare(id: &str) -> Result<Turn> {
+pub(super) async fn prepare(id: &str, opts:&super::CliTurnOptions) -> Result<Turn> {
     let id = id.to_owned();
     let (exe, row) = blocking(move |p| {
         let t = p.lookup(&id)?;
@@ -363,7 +363,8 @@ pub(super) async fn prepare(id: &str) -> Result<Turn> {
         exe,
         &row.cwd,
         row.cli_session_id,
-        row.model.as_deref(),
+        opts.model_override.as_deref().or(row.model.as_deref()),
+        opts.effort_override.as_deref(),
         None,
     )
     .await
@@ -371,7 +372,7 @@ pub(super) async fn prepare(id: &str) -> Result<Turn> {
 
 // Keep our listing separate from Claude's account-specific metadata. Only
 // the bundled Code engine creates and writes the actual transcript.
-pub(super) async fn start(cwd: &Path) -> Result<(String, Turn)> {
+pub(super) async fn start(cwd: &Path, opts:&super::CliTurnOptions) -> Result<(String, Turn)> {
     let (exe, dir) = blocking(|p| {
         let dir = p.config.join("subwake-desktop-sessions");
         fs::create_dir_all(&dir).map_err(Fault::internal)?;
@@ -385,7 +386,8 @@ pub(super) async fn start(cwd: &Path) -> Result<(String, Turn)> {
         exe,
         cwd,
         id,
-        None,
+        opts.model_override.as_deref(),
+        opts.effort_override.as_deref(),
         Some((dir, cwd.to_owned(), format!("local_{listing}"))),
     )
     .await?;
@@ -397,6 +399,7 @@ async fn launch(
     cwd: &Path,
     id: String,
     model: Option<&str>,
+    effort: Option<&str>,
     new_listing: Option<(PathBuf, PathBuf, String)>,
 ) -> Result<Turn> {
     let mut args = vec![
@@ -420,11 +423,11 @@ async fn launch(
         !s.is_empty()
             && !s.starts_with('-')
             && s.len() < 180
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || "-_./:[]".contains(c))
+            && crate::acp::choices::valid_model(s)
     }) {
         args.extend(["--model", model]);
     }
+    if let Some(level) = effort { args.extend(["--effort", level]); }
     let mut pipe = Pipe::spawn(&exe, cwd, &args)?;
     let rid = uuid::Uuid::new_v4().to_string();
     pipe.write(json!({"type":"control_request","request_id":rid,"request":{"subtype":"initialize","hooks":{}}})).await?;

@@ -285,7 +285,18 @@ export interface NativeModel {
   supported_reasoning_efforts?: (NativeModelEffort | string)[];
 }
 
+export interface LiveToolProgress {
+  id: string;
+  runId: string;
+  name: string;
+  phase: string;
+  message: string;
+  progress?: number;
+  total?: number;
+}
+
 export interface LiveThreadActivity {
+  tool_progress?: LiveToolProgress[];
   context_stage?: "restoring" | "compacting";
   id?: string;
   status?: string;
@@ -1509,6 +1520,8 @@ export interface V1ChatSettings {
   task_precision?: TaskPrecision | null;
   agent_mode?: "default" | "subwake" | "codex" | null;
   acp_worker_id?: string | null;
+  acp_model?: string | null;
+  acp_effort?: string | null;
   sandbox_mode?: string | null;
   collaboration_mode?: "default" | "plan" | null;
   web_search_enabled?: boolean;
@@ -1861,6 +1874,14 @@ export interface V1TaskDetail {
 }
 
 export interface V1ApprovalDetail {
+  task_budget?: boolean;
+  budget?: TaskBudgetSegment;
+  in_flight?: number;
+  next_fresh?: number;
+  next_total?: number;
+  reserved_fresh?: number;
+  reserved_total?: number;
+  top_run?: number;
   usage?: { steps: number; input: number; cached: number; unknown_cache?: number; output: number; missing: number };
   trigger?: "missing" | "fresh" | "total";
   limit?: number;
@@ -2112,6 +2133,9 @@ export interface V1ServiceTierOption {
 
 export type ContextSelection = { mode: "default" } | { mode: "maximum" } | { mode: "custom"; tokens: number };
 export interface RunTokenCounts {
+  transport?: { prefix: string; transport: string; bytes: number; retries: number; time: number };
+  delta_requests?: number;
+  reconnects?: number;
   requests: number;
   input: number;
   output: number;
@@ -2124,7 +2148,17 @@ export interface RunTokenCounts {
   partial: boolean;
 }
 
+export interface TaskBudgetSegment {
+  members: number;
+  fresh: number;
+  total: number;
+  missing: number;
+  context_tokens: number;
+  segment: number;
+}
+
 export interface RunUsage {
+  task_budget?: (TaskBudgetSegment & { fresh_limit: number; total_limit: number; missing_limit: number }) | null;
   direct: RunTokenCounts;
   total: RunTokenCounts;
   workers: RunTokenCounts;
@@ -2287,6 +2321,8 @@ export interface V1ServiceDiscoverResponse {
 }
 
 export interface V1CapabilityObservation {
+  rejected?: boolean;
+  fallback_to?: string | null;
   status: "verified" | "failed" | string;
   detail: string;
   checked_at: number;

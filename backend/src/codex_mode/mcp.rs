@@ -15,6 +15,8 @@
 //! - Exact MCP result mapping (`structuredContent` precedence, modality stripping,
 //!   `Wall time: {:.4} seconds\nOutput:` header, Codex truncation)
 
+mod tasks;
+
 use super::config::{CodexConfig, CodexMcpServerConfig, CodexMcpTransport};
 use super::truncate::{TruncationPolicy, truncate_text};
 use crate::error::{Fault, Result};
@@ -386,6 +388,9 @@ struct LiveMcpServer {
     config_fingerprint: String,
     tool_timeout_sec: f64,
     tools_list_changed: bool,
+    tasks_supported: bool,
+    task_cancellation: bool,
+    task_modes: HashMap<String, tasks::Mode>,
 }
 
 impl LiveMcpServer {
@@ -430,6 +435,9 @@ impl LiveMcpServer {
             config_fingerprint: fingerprint,
             tool_timeout_sec: cfg.tool_timeout_sec,
             tools_list_changed: false,
+            tasks_supported: false,
+            task_cancellation: false,
+            task_modes: HashMap::new(),
         };
         server.initialize().await?;
         Ok(server)
@@ -450,6 +458,9 @@ impl LiveMcpServer {
                 30.0,
             )
             .await?;
+        let caps = &init["capabilities"]["tasks"];
+        self.tasks_supported = caps["requests"]["tools"]["call"].is_object();
+        self.task_cancellation = caps["cancel"].is_object();
         if let Some(proto) = init["protocolVersion"].as_str()
             && let TransportPeer::Http(http) = &mut self.peer
         {
@@ -478,21 +489,29 @@ impl LiveMcpServer {
     }
 
     async fn request(&mut self, method: &str, params: Value, timeout_sec: f64) -> Result<Value> {
+        self.tracked_request(method, params, timeout_sec, None).await
+    }
+
+    async fn tracked_request(
+        &mut self, method: &str, params: Value, timeout_sec: f64,
+        progress: Option<&mut tasks::Progress<'_>>,
+    ) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let dur = Duration::from_secs_f64(timeout_sec.clamp(1.0, 3600.0));
-        tokio::time::timeout(dur, self.exchange(id, &msg))
+        tokio::time::timeout(dur, self.exchange(id, &msg, progress))
             .await
             .map_err(|_| Fault::upstream(format!("MCP `{method}` timed out after {timeout_sec}s")))?
     }
 
-    async fn exchange(&mut self, id: u64, msg: &Value) -> Result<Value> {
+    async fn exchange(&mut self, id: u64, msg: &Value, mut progress: Option<&mut tasks::Progress<'_>>) -> Result<Value> {
         match &mut self.peer {
             TransportPeer::Stdio(p) => {
                 p.send(msg).await?;
                 loop {
                     let reply = p.receive().await?;
+                    if let Some(p) = progress.as_deref_mut() { p.observe(&reply); }
                     if reply["id"] == id && reply["method"].is_null() {
                         return extract_rpc_result(reply);
                     }
@@ -519,11 +538,15 @@ impl LiveMcpServer {
                     .is_some_and(|s| s.starts_with("text/event-stream"));
                 if !is_sse {
                     let reply = stream::json_response(resp).await?;
+                    if reply["id"] != id || !reply["method"].is_null() {
+                        return Err(Fault::upstream("Unexpected MCP response id"));
+                    }
                     return extract_rpc_result(reply);
                 }
                 let mut frames = Box::pin(stream::frames(resp));
                 while let Some(frame) = frames.next().await {
                     if let stream::Frame::Data(item) = frame? {
+                        if let Some(p) = progress.as_deref_mut() { p.observe(&item); }
                         if item["method"].as_str() == Some("notifications/tools/list_changed") {
                             self.tools_list_changed = true;
                             continue;
@@ -569,11 +592,15 @@ pub struct PreparedMcpCall {
 impl PreparedMcpCall {
     pub async fn execute(
         self,
+        store: &crate::store::Store,
+        run: &crate::types::Run,
+        call_id: &str,
         arguments: Value,
         supports_images: bool,
         truncation: TruncationPolicy,
     ) -> Result<(Value, bool, bool)> {
-        execute_mcp_tool_call(&self.handle, &self.tool, arguments, supports_images, truncation).await
+        let progress = tasks::Progress::new(store, run, call_id, &self.tool.raw_tool_name);
+        execute_mcp_tool_call(&self.handle, &self.tool, arguments, supports_images, truncation, progress).await
     }
 }
 
@@ -1570,6 +1597,7 @@ async fn discover_server_tools(
     let mut raw_entries = Vec::new();
     let mut srv = handle.lock().await;
     let instr = srv.server_instructions.clone();
+    srv.task_modes.clear();
     let mut budget = CatalogBudget(MAX_SERVER_CATALOG_BYTES - instr.as_ref().map_or(0, |v| v.len()));
     let mut cursor: Option<String> = None;
     let mut pages = 0usize;
@@ -1605,6 +1633,9 @@ async fn discover_server_tools(
                 compact_large_tool_schema(&mut schema, scfg.tool_input_schema_max_bytes);
 
                 let read_only = tool["annotations"]["readOnlyHint"].as_bool() == Some(true);
+                if let Some(mode) = tasks::Mode::parse(&tool["execution"]["taskSupport"]) {
+                    srv.task_modes.insert(tname.to_owned(), mode);
+                }
                 raw_entries.push(RawDiscoveredTool {
                     server_name: name.to_owned(),
                     raw_tool_name: tname.to_owned(),
@@ -1641,24 +1672,11 @@ async fn execute_mcp_tool_call(
     arguments: Value,
     supports_images: bool,
     truncation: TruncationPolicy,
+    mut progress: tasks::Progress<'_>,
 ) -> Result<(Value, bool, bool)> {
     let started = Instant::now();
-    let (raw, tools_changed) = {
-        let mut srv = handle.lock().await;
-        let timeout = tool.tool_timeout_sec.max(srv.tool_timeout_sec);
-        let res = srv
-            .request(
-                "tools/call",
-                json!({
-                    "name": tool.raw_tool_name,
-                    "arguments": arguments,
-                }),
-                timeout,
-            )
-            .await?;
-        let changed = std::mem::take(&mut srv.tools_list_changed);
-        (res, changed)
-    };
+    let raw = tasks::invoke(handle, tool, arguments, &mut progress).await?;
+    let tools_changed = std::mem::take(&mut handle.lock().await.tools_list_changed);
     let elapsed = started.elapsed().as_secs_f64();
     let is_error = raw["isError"].as_bool() == Some(true);
     let header = format!("Wall time: {elapsed:.4} seconds\nOutput:");

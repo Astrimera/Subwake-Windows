@@ -26,7 +26,70 @@ pub struct InputReceipt {
 impl Store {
     /// A committed assistant message is the delivery boundary for an external
     /// CLI turn. Multiple steers can be applied together between two replies.
-    pub(crate) async fn cli_prompt(&self, run: &Run, fallback: String, desktop: bool) -> Result<String> {
+    /// Only explicit user text can be steered onto an active desktop turn.
+    /// Queued system notices and attachments retain their normal ordering.
+    pub(crate) async fn pending_desktop_text(&self, run: &Run) -> Result<Option<(i64, String)>> {
+        let row: Option<(i64, String, bool)> = sqlx::query_as(
+            "SELECT seq,item,user_authored FROM inputs WHERE run_id=? AND rewound=0
+           AND message_seq IS NULL ORDER BY seq LIMIT 1",
+        )
+        .bind(&run.id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((seq, item, true)) = row else {
+            return Ok(None);
+        };
+        let Item::User {
+            text,
+            files,
+            injected_prefix,
+        } = serde_json::from_str(&item)?
+        else {
+            return Ok(None);
+        };
+        let prompt =
+            super::prompt_injection::combine_user_prompt(injected_prefix.as_deref(), &text);
+        Ok((files.is_empty()
+            && !prompt.contains('\0')
+            && prompt.len() <= 16 * 1024
+            && !prompt.trim().is_empty())
+        .then_some((seq, prompt)))
+    }
+    pub(crate) async fn accept_desktop_text(&self, run: &Run, seq: i64) -> Result<()> {
+        let mut tx = self.write().await?;
+        let item:Option<String>=sqlx::query_scalar(
+            "SELECT item FROM inputs WHERE seq=? AND run_id=? AND user_authored=1 AND rewound=0 AND message_seq IS NULL")
+            .bind(seq).bind(&run.id).fetch_optional(&mut *tx).await?;
+        let item =
+            item.ok_or_else(|| crate::error::Fault::conflict("追问状态已变更，请检查外部会话。"))?;
+        let message = append(
+            &mut tx,
+            &run.chat_id,
+            Some(run),
+            &serde_json::from_str(&item)?,
+        )
+        .await?;
+        sqlx::query("UPDATE inputs SET message_seq=? WHERE seq=?")
+            .bind(message)
+            .bind(seq)
+            .execute(&mut *tx)
+            .await?;
+        run_event(
+            &mut tx,
+            run,
+            "input.applied",
+            json!({"input_seq":seq,"message_seq":message,"delivery":"turn/steer"}),
+        )
+        .await?;
+        self.commit(tx).await
+    }
+
+    pub(crate) async fn cli_prompt(
+        &self,
+        run: &Run,
+        fallback: String,
+        desktop: bool,
+    ) -> Result<String> {
         let items: Vec<String> = sqlx::query_scalar(
             "SELECT item FROM messages WHERE chat_id=? AND run_id=?
              AND seq>COALESCE((SELECT MAX(seq) FROM messages WHERE run_id=?
@@ -65,7 +128,8 @@ impl Store {
                     "file_id": file.id, "name": file.name, "media_type": file.media_type,
                     "path": self.attachment_path(&file), "bytes": file.bytes,
                 });
-                if preview_remaining > 0 && !bytes.contains(&0)
+                if preview_remaining > 0
+                    && !bytes.contains(&0)
                     && let Ok(body) = std::str::from_utf8(&bytes)
                 {
                     let end = body.floor_char_boundary(preview_remaining.min(body.len()));
@@ -80,7 +144,11 @@ impl Store {
                 prompts.push(text);
             }
         }
-        Ok(if prompts.is_empty() { fallback } else { prompts.join("\n\n") })
+        Ok(if prompts.is_empty() {
+            fallback
+        } else {
+            prompts.join("\n\n")
+        })
     }
 
     /// A deleted or restored transcript must not resume a stale external CLI

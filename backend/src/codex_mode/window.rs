@@ -267,10 +267,12 @@ impl CodexContextState {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn commit_window(
         &mut self,
         store: &Store,
         run: &Run,
+        history_revision: i64,
         key: &str,
         mode: &str,
         mut replaced: Vec<Value>,
@@ -300,6 +302,7 @@ impl CodexContextState {
         store
             .save_codex_window(
                 run,
+                history_revision,
                 key,
                 self.synced_through_seq,
                 &encoded,
@@ -309,6 +312,7 @@ impl CodexContextState {
                 }),
             )
             .await?;
+        crate::provider::diagnostics::compacted(&run.chat_id);
         self.portable_summary = next.portable;
         self.items = items;
         self.baseline = Some(world.clone());

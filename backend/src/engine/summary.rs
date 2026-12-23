@@ -139,6 +139,10 @@ impl Service {
             files: vec![],
             injected_prefix: None,
         }];
+        let _reservation = match owner {
+            Some(run) => Some(self.store.reserve_helper_usage(run, &history).await?),
+            None => None,
+        };
         let reply = tokio::time::timeout(
             Duration::from_secs(25),
             provider::generate_with_store(

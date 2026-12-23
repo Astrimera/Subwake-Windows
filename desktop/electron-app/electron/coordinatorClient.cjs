@@ -147,6 +147,8 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/acp-workers$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/acp-workers\/desktop-status$/, methods: new Set(["GET"]) },
   { pattern: /^\/acp-workers\/desktop-sessions\/(chatgpt|claude|antigravity)-desktop$/, methods: new Set(["GET"]) },
+  { pattern: /^\/acp-workers\/[^/]+\/models$/, methods: new Set(["GET"]) },
+  { pattern: /^\/acp-workers\/[^/]+\/cli-sessions$/, methods: new Set(["GET"]) },
   { pattern: /^\/acp-workers\/[^/]+\/desktop-messages$/, methods: new Set(["GET"]) },
   { pattern: /^\/acp-workers\/[^/]+\/desktop-(?:history|chat)$/, methods: new Set(["POST"]) },
   { pattern: /^\/acp-workers\/[^/]+\/usage$/, methods: new Set(["GET"]) },

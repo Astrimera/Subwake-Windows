@@ -284,6 +284,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
 
   const isUsagePause = v1Detail?.kind === "usage_pause";
   const usage = isUsagePause ? v1Detail.usage : undefined;
+  const taskBudget = isUsagePause && v1Detail.task_budget ? v1Detail.budget : undefined;
   const title = isUsagePause ? t("approval.usageTitle")
     : v1QuestionTitle || (isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm"));
   const headerMethodBadge = isUsagePause ? "" : isV1
@@ -325,7 +326,15 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               {t("approval.extraReview", { round: v1Detail.review_override.round })}
             </p>
           )}
-          {usage && v1Detail?.limit ? (
+          {taskBudget && v1Detail ? (
+            <>
+              <p className="cy-approval-reason">{locale.startsWith("zh") ? v1Detail.summary :
+                `Task usage paused across ${taskBudget.members} runs. ${taskBudget.fresh.toLocaleString(locale)} uncached input and output tokens including unknown cache usage. ${taskBudget.context_tokens.toLocaleString(locale)} tokens for context requests. Largest consumer #${v1Detail.top_run}. ${v1Detail.in_flight ?? 0} in flight.`}</p>
+              <p className="cy-approval-reason">{locale.startsWith("zh")
+                ? `在途预留 ${(v1Detail.reserved_fresh ?? 0).toLocaleString(locale)}，下次预计 ${(v1Detail.next_fresh ?? 0).toLocaleString(locale)} token。`
+                : "Continue resets this segment for the task. Tool permissions remain separate. Stop ends only this run."}</p>
+            </>
+          ) : usage && v1Detail?.limit ? (
             <>
               <p className="cy-approval-reason">
                 {t(v1Detail.trigger === "missing" ? "approval.usageMissing"

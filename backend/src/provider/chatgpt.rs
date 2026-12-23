@@ -2265,6 +2265,21 @@ impl Store {
         client: &Client,
         target_row_id: Option<&str>,
     ) -> Result<ChatgptQuota> {
+        let row: String = match target_row_id {
+            Some(id) => id.to_owned(),
+            None => sqlx::query_scalar("SELECT id FROM chatgpt_accounts WHERE is_active=1 LIMIT 1")
+                .fetch_optional(&self.pool).await?.ok_or_else(|| Fault::conflict("请先连接 ChatGPT 账号。"))?,
+        };
+        let start = now();
+        let lock = self.operation_lock(&format!("account-quota:{row}")).await;
+        let _guard = lock.lock().await;
+        if let Some(value) = sqlx::query_scalar::<_, String>(
+            "SELECT quota FROM chatgpt_accounts WHERE id=? AND quota IS NOT NULL AND quota_updated_at>=?")
+            .bind(&row).bind(start).fetch_optional(&self.pool).await?
+            && let Ok(quota) = serde_json::from_str::<ChatgptQuota>(&value) {
+            return Ok(quota);
+        }
+        let target_row_id = Some(row.as_str());
         let usage_url = format!("{}/wham/usage", api_base().trim_end_matches('/'));
         let mut access = self
             .chatgpt_access_token_for(client, target_row_id, None)

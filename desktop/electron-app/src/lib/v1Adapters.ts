@@ -449,8 +449,11 @@ export function filterModelEffortsByCapabilities(
   caps?: V1ModelCapabilities | null
 ): string[] {
   const base = Array.isArray(model.spec.efforts) ? model.spec.efforts : [];
-  if (!caps?.overrides) return base;
-  return base.filter((level) => caps.overrides[`effort:${level}`] !== false);
+  if (!caps) return base;
+  return base.filter((level) => {
+    const key = `effort:${level}`;
+    return caps.overrides?.[key] ?? !caps.checks?.[key]?.rejected;
+  });
 }
 
 export function mapV1ModelsToConnections(

@@ -52,7 +52,7 @@ static WS_COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 /// Outcome of attempting a Responses WebSocket turn.
 pub(super) enum WsAttempt {
-    Completed(Reply),
+    Completed(Reply, &'static str, usize),
     /// Handshake or pre-output transport failed cleanly; caller should fall back to HTTP SSE.
     FallbackToHttp {
         reason: String,
@@ -347,6 +347,8 @@ where
         },
     };
 
+    let mut wire_bytes = payload.len();
+    let mut retried_stale_socket = false;
     if let Err(err) = write_ws_frame(&mut stream, 0x1, payload).await {
         let reason = format!("WebSocket write failed: {err}");
         if reused_connection {
@@ -354,6 +356,8 @@ where
             match connect_ws(endpoint, selected, access, prompt).await {
                 Ok(mut fresh) => {
                     let (full_payload, _) = request.create(None)?;
+                    wire_bytes = full_payload.len();
+                    retried_stale_socket = true;
                     if let Err(err2) =
                         write_ws_frame(&mut fresh, 0x1, full_payload).await
                     {
@@ -388,7 +392,6 @@ where
     let mut received_text = 0usize;
     let mut emitted_any_text = false;
     let mut saw_any_frame = false;
-    let mut retried_stale_socket = false;
     let mut last_flush = tokio::time::Instant::now();
     let mut last_reasoning_flush = tokio::time::Instant::now();
     let mut last_progress = tokio::time::Instant::now();
@@ -461,6 +464,7 @@ where
                     retried_stale_socket = true;
                     if let Ok(mut fresh) = connect_ws(endpoint, selected, access, prompt).await {
                         let (full_payload, _) = request.create(None)?;
+                        wire_bytes = full_payload.len();
                         if write_ws_frame(&mut fresh, 0x1, full_payload)
                             .await
                             .is_ok()
@@ -484,6 +488,7 @@ where
                     retried_stale_socket = true;
                     if let Ok(mut fresh) = connect_ws(endpoint, selected, access, prompt).await {
                         let (full_payload, _) = request.create(None)?;
+                        wire_bytes = full_payload.len();
                         if write_ws_frame(&mut fresh, 0x1, full_payload)
                             .await
                             .is_ok()
@@ -662,7 +667,9 @@ where
         response_id = ?reply.response_id,
         "Subwake completed Responses turn over WebSocket"
     );
-    Ok(WsAttempt::Completed(reply))
+    let transport = if retried_stale_socket { "ws_reconnect" }
+        else if incremental { "ws_delta" } else { "ws_full" };
+    Ok(WsAttempt::Completed(reply, transport, wire_bytes))
 }
 
 /* ============================================================================
@@ -1043,7 +1050,7 @@ mod tests {
         )
         .await?;
         let reply1 = match res1 {
-            WsAttempt::Completed(r) => r,
+            WsAttempt::Completed(r, ..) => r,
             WsAttempt::FallbackToHttp { reason: msg, .. } => {
                 panic!("unexpected fallback on step 1: {msg}")
             }
@@ -1085,7 +1092,7 @@ mod tests {
         )
         .await?;
         let reply2 = match res2 {
-            WsAttempt::Completed(r) => r,
+            WsAttempt::Completed(r, ..) => r,
             WsAttempt::FallbackToHttp { reason: msg, .. } => {
                 panic!("unexpected fallback on step 2: {msg}")
             }

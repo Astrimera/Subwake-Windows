@@ -16,6 +16,7 @@ impl Store {
         task_id: &str,
         prompt: &str,
         prompt_hash: &str,
+        options: &super::CliTurnOptions,
         idle: Duration,
     ) -> Result<AcpTurnOutcome> {
         let app = desktop::native::is_app(&worker.kind, &worker.command);
@@ -30,7 +31,8 @@ impl Store {
                         .await
                         .map_err(Fault::internal)?;
                 }
-                let (sid, ready) = desktop::native::Ready::start(&worker.kind, &cwd).await?;
+                let (sid, ready) =
+                    desktop::native::Ready::start(&worker.kind, &cwd, options).await?;
                 (sid, Some(ready))
             }
         } else {
@@ -54,7 +56,7 @@ impl Store {
             Some(ready)
         } else if desktop::native::is_target(&sid) {
             status("正在连接桌面后端并核对会话…", "");
-            Some(desktop::native::Ready::open(&worker.kind, &sid).await?)
+            Some(desktop::native::Ready::open(&worker.kind, &sid, options).await?)
         } else {
             desktop::validate(&worker.kind, &sid).await?;
             None
@@ -65,7 +67,7 @@ impl Store {
         let outcome = tokio::time::timeout(idle, async {
             if let Some(target) = direct {
                 status("已连接桌面后端，等待原会话回复…", "");
-                target.send(prompt).await
+                target.send(prompt, options, self, run).await
             } else {
                 let delivery = desktop::enqueue(worker, prompt).map_err(|error| {
                     Fault::new(

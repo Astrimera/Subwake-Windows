@@ -346,6 +346,32 @@ impl Hub {
             .collect())
     }
 
+    pub(super) async fn models(&self) -> Result<Vec<Value>> {
+        let v = self.call("GetCascadeModelConfigData", json!({})).await?;
+        Ok(catalog_rows(&v))
+    }
+
+    async fn choose_model(&self, opts: &super::CliTurnOptions) -> Result<String> {
+        if let Some(requested) = opts.model_override.as_deref() {
+            let rows = self.models().await?;
+            let row = rows
+                .iter()
+                .find(|r| r["id"] == requested)
+                .ok_or_else(|| Fault::conflict("该桌面模型已不可用，请刷新模型列表。"))?;
+            if let Some(e) = opts.effort_override.as_deref() {
+                return row["variants"][e]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| Fault::invalid("该桌面模型不提供所选推理强度。"));
+            }
+            return Ok(requested.to_owned());
+        }
+        if opts.effort_override.is_some() {
+            return Err(Fault::invalid("请先选择桌面模型。"));
+        }
+        self.default_model().await
+    }
+
     async fn default_model(&self) -> Result<String> {
         let configs = self.call("GetCascadeModelConfigData", json!({})).await?;
         let model = configs["defaultOverrideModelConfig"]["modelOrAlias"]["model"]
@@ -355,9 +381,9 @@ impl Hub {
         Ok(model.to_owned())
     }
 
-    pub async fn start(self, cwd: &Path) -> Result<(String, Turn)> {
+    pub async fn start(self, cwd: &Path, opts: &super::CliTurnOptions) -> Result<(String, Turn)> {
         let uri = reqwest::Url::from_directory_path(cwd).map_err(|_| unsupported())?;
-        let model = self.default_model().await?;
+        let model = self.choose_model(opts).await?;
         let result = self.call("StartCascade", start_request(&uri)).await?;
         let id = result["cascadeId"]
             .as_str()
@@ -436,14 +462,14 @@ impl Hub {
         ))
     }
 
-    pub async fn prepare(self, id: &str) -> Result<Turn> {
+    pub async fn prepare(self, id: &str, opts: &super::CliTurnOptions) -> Result<Turn> {
         let t = self.lookup(id).await?;
         if !idle(&t) {
             return Err(busy());
         }
         let offset = count(&t)?;
         if offset == 0 {
-            let model = self.default_model().await?;
+            let model = self.choose_model(opts).await?;
             return Ok(Turn {
                 hub: self,
                 id: id.into(),
@@ -457,11 +483,19 @@ impl Hub {
             .filter(|&i| i < offset);
         let start = user_index.unwrap_or_else(|| offset.saturating_sub(100));
         let steps = self.steps(id, start, offset, offset).await?;
-        let model = steps.iter().rev().find_map(selected_model).ok_or_else(|| {
-            Fault::conflict(
-                "无法确认 Antigravity 原会话的模型。请先在原应用选择模型并发送一条消息。",
-            )
-        })?;
+        let override_model = if opts.model_override.is_some() || opts.effort_override.is_some() {
+            Some(self.choose_model(opts).await?)
+        } else {
+            None
+        };
+        let model = override_model
+            .as_deref()
+            .or_else(|| steps.iter().rev().find_map(selected_model))
+            .ok_or_else(|| {
+                Fault::conflict(
+                    "无法确认 Antigravity 原会话的模型。请先在原应用选择模型并发送一条消息。",
+                )
+            })?;
         Ok(Turn {
             hub: self,
             id: id.into(),
@@ -469,6 +503,70 @@ impl Hub {
             model: model.to_owned(),
         })
     }
+}
+
+// Use only plan model identifiers returned by the connected desktop.
+fn catalog_rows(value: &Value) -> Vec<Value> {
+    fn collect(v: &Value, out: &mut Vec<(String, String)>, depth: u8) {
+        if depth > 7 || out.len() >= 256 || v["disabled"] == true || v["isDisabled"] == true {
+            return;
+        }
+        if let Some(id) = v["modelOrAlias"]["model"]
+            .as_str()
+            .or_else(|| v["model"].as_str())
+            .filter(|s| s.starts_with("MODEL_") && crate::acp::choices::valid_model(s))
+        {
+            let label = v["label"]
+                .as_str()
+                .or_else(|| v["displayName"].as_str())
+                .unwrap_or(id);
+            if !out.iter().any(|(i, _)| i == id) {
+                out.push((id.into(), label.chars().take(128).collect()));
+            }
+            return;
+        }
+        if let Some(rows) = v.as_array() {
+            for x in rows {
+                collect(x, out, depth + 1);
+            }
+        }
+        if let Some(map) = v.as_object() {
+            for x in map.values() {
+                collect(x, out, depth + 1);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(value, &mut found, 0);
+    let mut rows: Vec<Value> = Vec::new();
+    for (id, label) in found {
+        let clean = label.trim_end_matches(')').trim();
+        let lower = clean.to_ascii_lowercase();
+        let level = ["xhigh", "medium", "high", "low", "max"]
+            .into_iter()
+            .find(|s| {
+                lower
+                    .strip_suffix(s)
+                    .is_some_and(|p| p.ends_with([' ', '-', '_', '(']))
+            });
+        let stem = level
+            .map(|e| clean[..clean.len() - e.len()].trim_end_matches([' ', '-', '_', '(']))
+            .unwrap_or(&label);
+        if let Some(e) = level {
+            if let Some(prev) = rows
+                .iter_mut()
+                .find(|r| r["label"] == stem && r["variants"].is_object())
+            {
+                prev["variants"][e] = json!(id);
+                prev["efforts"].as_array_mut().unwrap().push(json!(e));
+            } else {
+                rows.push(json!({"label":stem,"id":id,"default_effort":e,"efforts":[e],"variants":{(e):id}}));
+            }
+        } else {
+            rows.push(json!({"id":id,"label":label,"efforts":[]}));
+        }
+    }
+    rows
 }
 
 fn local_path(value: &str) -> Option<std::path::PathBuf> {

@@ -13,6 +13,7 @@ pub struct Fault {
     retry_after_ms: Option<i64>,
     /// Only set on an explicit provider rejection of reasoning.effort.
     pub(crate) effort_fallback: Option<(&'static str, &'static str)>,
+    pub(crate) effort_rejected: bool,
     pub code: &'static str,
     pub message: String,
 }
@@ -26,6 +27,7 @@ impl Fault {
             transient_transport: false,
             retry_after_ms: None,
             effort_fallback: None,
+            effort_rejected: false,
             code,
             message: message.into(),
         }
@@ -68,6 +70,7 @@ impl Fault {
             transient_transport: false,
             retry_after_ms,
             effort_fallback: None,
+            effort_rejected: false,
             code: "rate_limited",
             message: message.into(),
         }

@@ -97,6 +97,11 @@ pub struct ChatSettings {
     /// Optional registered external CLI / ACP worker ID executing turns in this chat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_worker_id: Option<String>,
+    /// Per-conversation choices in the external application's own namespace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acp_effort: Option<String>,
     /// Shell execution sandbox mode: `host` (default), `workspace_write`, or `read_only`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_mode: Option<String>,

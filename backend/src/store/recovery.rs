@@ -59,6 +59,12 @@ impl Store {
         // before classifying interrupted external effects.
         self.complete_app_restart(db, run).await?;
         super::commitments::dispatch::recover_chat_dispatches(db, run).await?;
+        // A receipt means discovery may resume ONLY the read side of an accepted
+        // task. Calls interrupted before acceptance remain uncertain.
+        sqlx::query(
+            "UPDATE calls SET state='pending' WHERE run_id=? AND state='running'
+             AND id IN (SELECT call_id FROM mcp_task_receipts)",
+        ).bind(&run.id).execute(&mut *db).await?;
         // These operations are safe to retry after an interruption.
         sqlx::query(
             "UPDATE calls SET state='pending' WHERE run_id=? AND state='running' AND work_link IS NULL

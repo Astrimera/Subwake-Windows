@@ -355,6 +355,14 @@ export const workApi = {
     v1Call<V1AcpWorkersResponse>("GET", "/acp-workers"),
   desktopStatus: (signal?: AbortSignal) =>
     v1Call<Pick<V1AcpWorkersResponse, "items" | "detected">>("GET", "/acp-workers/desktop-status", undefined, { signal, timeout: 8000 }),
+  cliSessions: (workerId: string, signal?: AbortSignal) =>
+    v1Call<{ items: DesktopHarnessSession[]; projects?: DesktopHarnessProject[]; next_cursor?: string | null }>(
+      "GET", `/acp-workers/${encodeURIComponent(workerId)}/cli-sessions`, undefined, { signal, timeout: 15000 }),
+  externalModels: (workerId: string, signal?: AbortSignal) =>
+    v1Call<{
+      items: { id: string; label: string; efforts: string[]; default_effort?: string }[];
+      source: string; supported: boolean; custom: boolean; default_model?: string | null; efforts: string[];
+    }>("GET", `/acp-workers/${encodeURIComponent(workerId)}/models`, undefined, { signal, timeout: 22000 }),
   desktopSessions: (kind: string, search: string, cursor?: string, signal?: AbortSignal) => {
     const params = new URLSearchParams();
     if (search.trim()) params.set("search", search.trim());

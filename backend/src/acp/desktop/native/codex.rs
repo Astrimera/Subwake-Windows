@@ -299,6 +299,25 @@ impl Server {
         Ok(projects)
     }
 
+    pub(super) async fn models(&mut self) -> Result<Vec<Value>> {
+        let mut cursor = Value::Null;
+        let mut rows = Vec::new();
+        for _ in 0..6 {
+            let r = self
+                .call(
+                    "model/list",
+                    json!({"limit":100,"cursor":cursor,"includeHidden":false}),
+                )
+                .await?;
+            rows.extend(crate::acp::choices::codex_rows(&r["data"]));
+            if !r["nextCursor"].is_string() || r["nextCursor"] == cursor {
+                break;
+            }
+            cursor = r["nextCursor"].clone();
+        }
+        Ok(rows)
+    }
+
     pub async fn list(&mut self, query: &Query) -> Result<Value> {
         let r = self.threads(query, None).await?;
         let items: Vec<_> = r["data"]
@@ -400,22 +419,93 @@ impl Server {
     }
 }
 
+fn turn_input(thread: &str, run: Option<&Run>, seq: Option<i64>, text: &str) -> Value {
+    let key = run
+        .map(|r| {
+            let hash = crate::types::digest(format!("{}:{}:{seq:?}", r.id, r.steps).as_bytes());
+            uuid::Uuid::parse_str(&hash[..32]).expect("SHA256 hex")
+        })
+        .unwrap_or_else(uuid::Uuid::new_v4);
+    json!({"threadId":thread,"clientUserMessageId":key.to_string(),"input":[{"type":"text","text":text}]})
+}
+
 impl Turn {
-    pub async fn send(mut self, text: &str) -> Result<String> {
-        let r = self
-            .server
-            .call(
-                "turn/start",
-                json!({
-                    "threadId":self.id,"clientUserMessageId":uuid::Uuid::new_v4().to_string(),
-                    "input":[{"type":"text","text":text}]
-                }),
-            )
-            .await?;
-        let id = r["turn"]["id"].as_str().ok_or_else(uncertain)?;
+    pub async fn send(
+        mut self,
+        text: &str,
+        opts: &CliTurnOptions,
+        store: &Store,
+        run: Option<&Run>,
+    ) -> Result<String> {
+        let mut params = turn_input(&self.id, run, None, text);
+        if let Some(model) = &opts.model_override {
+            params["model"] = json!(model);
+        }
+        if let Some(effort) = &opts.effort_override {
+            params["effort"] = json!(effort);
+        }
+        let r = self.server.call("turn/start", params).await?;
+        let id = r["turn"]["id"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .ok_or_else(uncertain)?;
         let mut final_text = String::new();
+        let mut pending: Option<(u64, i64)> = None;
+        let mut done = false;
+        let mut steer = run.is_some();
+        let mut tick = tokio::time::interval(Duration::from_millis(450));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            let event = self.server.read().await?;
+            let event = tokio::select! {
+                msg=self.server.pipe.read()=>msg?,
+                _=tick.tick(), if steer && pending.is_none() && !done=>{
+                    if let Some(run)=run && let Some((seq,text))=store.pending_desktop_text(run).await? {
+                        let mut params=turn_input(&self.id,Some(run),Some(seq),&text);
+                        params["expectedTurnId"]=json!(id);
+                        self.server.seq+=1;
+                        pending=Some((self.server.seq,seq));
+                        self.server.pipe.write(json!({"method":"turn/steer","id":self.server.seq,"params":params})).await?;
+                    }
+                    continue;
+                }
+            };
+            if let (Some(key), Some(_)) = (event.get("id"), event.get("method")) {
+                self.server.pipe.write(json!({"id":key,"error":{"code":-32601,"message":"Interactive requests are unavailable."}})).await?;
+                continue;
+            }
+            if let Some((rpc, seq)) = pending
+                && event["id"] == rpc
+            {
+                if !event["error"].is_null() {
+                    // Only definitive non-delivery is safe to retry on the next turn.
+                    // An internal error could arrive after the host accepted the input.
+                    let error = &event["error"];
+                    let reason = error["message"].as_str().unwrap_or_default();
+                    if !matches!(error["code"].as_i64(), Some(-32601 | -32602))
+                        && !reason.starts_with("expected active turn id ")
+                        && !matches!(
+                            reason,
+                            "no active turn to steer"
+                                | "cannot steer a review turn"
+                                | "cannot steer a compact turn"
+                        )
+                    {
+                        return Err(uncertain());
+                    }
+                    steer = false;
+                } else if event["result"]["turnId"] == id {
+                    store
+                        .accept_desktop_text(run.ok_or_else(uncertain)?, seq)
+                        .await?;
+                } else {
+                    return Err(uncertain());
+                }
+                pending = None;
+                if done {
+                    break;
+                }
+                continue;
+            }
             let data = &event["params"];
             if data["threadId"] != self.id {
                 continue;
@@ -437,7 +527,10 @@ impl Turn {
                             "ChatGPT 已接收消息，但本轮未完成。请查看原会话。",
                         ));
                     }
-                    break;
+                    done = true;
+                    if pending.is_none() {
+                        break;
+                    }
                 }
                 _ => {}
             }
@@ -459,6 +552,69 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn steering_ack_after_completion_is_bound_to_the_exact_turn() -> anyhow::Result<()> {
+        let Some(node) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .map(|p| p.join(if cfg!(windows) { "node.exe" } else { "node" }))
+            .find(|p| p.is_absolute() && p.is_file())
+        else {
+            // The desktop test runner ships Node. Rust-only builds may not have it.
+            return Ok(());
+        };
+        let script = r#"
+          const emit = obj => console.log(JSON.stringify(obj));
+          let first;
+          require("node:readline").createInterface({input:process.stdin}).on("line", line=>{
+            const {id,method,params:p}=JSON.parse(line);
+            if(method==="turn/start"){
+              if(p.model!=="fixture" || p.effort!=="high" || !p.clientUserMessageId) process.exit(1);
+              first=p.clientUserMessageId;
+              emit({id,result:{turn:{id:"active"}}});
+            } else if(method==="turn/steer"){
+              if(!first || p.expectedTurnId!=="active" || p.input[0].text!=="follow" ||
+                 !p.clientUserMessageId || first===p.clientUserMessageId) process.exit(2);
+              emit({method:"item/completed",params:{threadId:"thread",turnId:"active",
+                    item:{type:"agentMessage",text:"complete"}}});
+              emit({method:"turn/completed",params:{threadId:"thread",turn:{id:"active",status:"completed"}}});
+              switch(process.argv[1]){
+                case "closed": process.exit(0);
+                case "rejected": return emit({id,error:{code:-32602,message:"no active turn to steer"}});
+                case "unknown": return emit({id,error:{code:-32603,message:"internal error"}});
+                default: emit({id,result:{turnId:process.argv[1]}});
+              }
+            } else if(method==="thread/unsubscribe") emit({id,result:{}});
+          });
+        "#;
+        for outcome in ["active", "other", "rejected", "unknown", "closed"] {
+            let (dir, store, run) = crate::store::desktop_steer_fixture().await?;
+            let pipe = Pipe::spawn(&node, dir.path(), &["-e", script, outcome])?;
+            let turn = Turn {
+                server: Server { pipe, seq: 0 },
+                id: "thread".into(),
+            };
+            let options = CliTurnOptions {
+                model_override: Some("fixture".into()),
+                effort_override: Some("high".into()),
+                ..Default::default()
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(8),
+                turn.send("original", &options, &store, Some(&run)),
+            )
+            .await?;
+            assert_eq!(
+                result.is_ok(),
+                matches!(outcome, "active" | "rejected"),
+                "{outcome}: {result:?}"
+            );
+            assert_eq!(
+                store.pending_desktop_text(&run).await?.is_none(),
+                outcome == "active"
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn public_transcript_only() {
         let id = uuid::Uuid::new_v4().to_string();

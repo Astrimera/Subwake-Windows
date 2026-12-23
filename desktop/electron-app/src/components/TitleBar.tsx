@@ -49,6 +49,7 @@ import { SnowControls, type SnowControlProps } from "./SnowControls";
 import "../styles/christmas-controls.css";
 
 export interface TitleBarProps extends SnowControlProps {
+  desktopPrompt?: React.ReactNode;
   sidebarOpen: boolean;
   onToggleSidebar: () => void;
   onOpenCommandPalette: () => void;
@@ -128,6 +129,7 @@ function resolveBackendDot(
 
 export function TitleBar({
   sidebarOpen,
+  desktopPrompt,
   onToggleSidebar,
   onOpenCommandPalette,
   onOpenMonitor,
@@ -294,20 +296,20 @@ export function TitleBar({
 
   return (
     <header className="cy-titlebar" role="banner">
-      {/* Left: Sidebar toggle + Subwake mark & live backend status */}
+      {/* The open sidebar owns its collapse control. Keep an accessible way back when folded. */}
       <div className="cy-tb-left">
-        <button
+        {!sidebarOpen && <button
           type="button"
-          className={cn("cy-tb-icon-btn", sidebarOpen && "is-active")}
+          className="cy-tb-icon-btn cy-reopen-sidebar"
           onClick={onToggleSidebar}
           title={t("titlebar.toggleSidebar")}
           aria-label={t("titlebar.toggleSidebar")}
           aria-pressed={sidebarOpen}
         >
           <IconSidebarLeft size={15} />
-        </button>
+        </button>}
 
-        <div className="cy-tb-brand">
+        <div className={cn("cy-tb-brand", syncRetry && "has-retry")}>
           <SubwakeMarkSmall size={17} className="cy-tb-brand-mark" />
           {christmasMode && (
             <svg aria-hidden="true" className="cy-tb-winter-hat" viewBox="0 0 25 17">
@@ -352,6 +354,8 @@ export function TitleBar({
 
       {/* Right: Models status, Monitor, Language, Theme, Window controls */}
       <div className="cy-tb-right">
+        <div className="cy-tb-actions">
+        {desktopPrompt}
         <button
           type="button"
           className={cn(
@@ -900,7 +904,7 @@ export function TitleBar({
           </div>
         </div>
 
-        <span className="cy-tb-divider" aria-hidden="true" />
+        </div>
 
         <div className="cy-tb-win-controls">
           <button

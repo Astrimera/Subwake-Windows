@@ -162,7 +162,13 @@ impl crate::store::Store {
             .try_read_owned()
             .map_err(|_| Fault::conflict("该应用的连接正在更改。"))?;
         let _lease = self.desktop_channel_lease(command).await?;
-        let history = self.desktop_history(id, command, None).await?;
+        let worker = self.enabled_acp_worker(id).await?;
+        let (origin,history) = if worker.protocol=="desktop" {
+            (None,self.desktop_history(id, command, None).await?)
+        } else {
+            let (cwd,snapshot) = super::library::open(&worker,command).await?;
+            (Some(cwd),snapshot)
+        };
         let mut tx = self.write().await?;
         let existing: Option<String> = sqlx::query_scalar(
             "SELECT c.id FROM chats c JOIN acp_sessions s ON s.task_id='chat:'||c.id
@@ -177,11 +183,16 @@ impl crate::store::Store {
         if let Some(chat_id) = existing {
             return require_chat(&mut tx, &chat_id).await;
         }
+        let project_id:Option<String>=if let Some(cwd)=origin.as_deref().filter(|s|!s.is_empty()){
+            sqlx::query_scalar("SELECT id FROM projects WHERE root=? COLLATE NOCASE LIMIT 1")
+                .bind(cwd).fetch_optional(&mut *tx).await?
+        }else{None};
         let cleaned = crate::store::secret_history::scrub_inline_secrets(title);
         let title = cleaned.as_deref().unwrap_or(title).trim();
         let mut chat = insert_chat(
             &mut tx,
             NewChat {
+                project_id: project_id.clone(),
                 title: (!title.is_empty())
                     .then(|| title[..title.floor_char_boundary(256)].to_owned()),
                 settings: ChatSettings {
@@ -196,14 +207,19 @@ impl crate::store::Store {
         .await?;
         sqlx::query(
             "INSERT INTO acp_sessions(task_id,worker_id,external_session_id,project_id,updated_at)
-                     VALUES(?,?,?,'__global__',?)",
+                     VALUES(?,?,?,?,?)",
         )
         .bind(format!("chat:{}", chat.id))
         .bind(id)
         .bind(command)
+        .bind(project_id.as_deref().unwrap_or("__global__"))
         .bind(now())
         .execute(&mut *tx)
         .await?;
+        if let Some(cwd) = origin {
+            sqlx::query("INSERT INTO cli_session_origins(task_id,external_id,cwd) VALUES(?,?,?)")
+                .bind(format!("chat:{}",chat.id)).bind(command).bind(cwd).execute(&mut *tx).await?;
+        }
         // Only copy the latest public page on explicit open. The native engine
         // resumes its own context, never a replay of this display snapshot.
         for row in history["messages"].as_array().into_iter().flatten() {

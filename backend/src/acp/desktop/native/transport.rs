@@ -14,6 +14,7 @@ pub(super) struct Pipe {
     _tree: ProcessTree,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    partial: Vec<u8>,
 }
 
 impl Pipe {
@@ -63,6 +64,7 @@ impl Pipe {
             _tree: tree,
             stdin,
             stdout,
+            partial: Vec::new(),
         })
     }
 
@@ -74,18 +76,18 @@ impl Pipe {
     }
 
     pub async fn read(&mut self) -> Result<Value> {
-        let mut line = Vec::new();
         loop {
-            line.clear();
+            // A steer can interrupt the read in the middle of a UTF-8 frame.
             let size = (&mut self.stdout)
-                .take(FRAME + 1)
-                .read_until(b'\n', &mut line)
+                .take((FRAME + 1).saturating_sub(self.partial.len() as u64))
+                .read_until(b'\n', &mut self.partial)
                 .await
                 .map_err(|_| closed())?;
             if size == 0 {
                 return Err(closed());
             }
-            if size as u64 > FRAME {
+            let line = std::mem::take(&mut self.partial);
+            if line.len() as u64 > FRAME {
                 return Err(Fault::conflict(
                     "桌面后端返回的单条记录过大，请缩小历史范围。",
                 ));
