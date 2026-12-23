@@ -37,7 +37,9 @@ struct RuntimeEndpoint {
 
 pub(crate) struct BrowserExecution {
     pub value: Value,
-    pub screenshot_data_url: Option<String>,
+    /// The last screenshot corresponds to the last entry in artifact_files.
+    /// Its bytes are already stored in the scoped attachment store.
+    pub last_capture_bytes: Option<i64>,
 }
 
 fn tool_description() -> &'static str {
@@ -275,7 +277,7 @@ async fn persist_image_field(
     run: &Run,
     obj: &mut serde_json::Map<String, Value>,
     artifacts: &mut Vec<String>,
-    last_data_url: &mut Option<String>,
+    last_capture_bytes: &mut Option<i64>,
 ) -> Result<()> {
     let Some(image_obj) = obj.get_mut("image").and_then(Value::as_object_mut) else {
         return Ok(());
@@ -306,7 +308,7 @@ async fn persist_image_field(
     image_obj.insert("file_id".into(), json!(file.id));
     image_obj.insert("media_type".into(), json!(mime));
     image_obj.insert("bytes".into(), json!(file.bytes));
-    *last_data_url = Some(format!("data:{mime};base64,{raw_b64}"));
+    *last_capture_bytes = Some(file.bytes);
     artifacts.push(file.id);
     Ok(())
 }
@@ -381,10 +383,10 @@ pub(crate) async fn execute_with_media(
     }
 
     let mut artifacts = Vec::new();
-    let mut screenshot_data_url = None;
+    let mut last_capture_bytes = None;
 
     if let Some(obj) = payload.as_object_mut() {
-        persist_image_field(store, run, obj, &mut artifacts, &mut screenshot_data_url).await?;
+        persist_image_field(store, run, obj, &mut artifacts, &mut last_capture_bytes).await?;
 
         // Current desktop batches wrap each result inside steps[].result.
         // Store every image in order, preserving only references in tool text.
@@ -398,7 +400,7 @@ pub(crate) async fn execute_with_media(
                         run,
                         result,
                         &mut artifacts,
-                        &mut screenshot_data_url,
+                        &mut last_capture_bytes,
                     )
                     .await?;
                 }
@@ -414,7 +416,7 @@ pub(crate) async fn execute_with_media(
                         run,
                         item_obj,
                         &mut artifacts,
-                        &mut screenshot_data_url,
+                        &mut last_capture_bytes,
                     )
                     .await?;
                 }
@@ -428,7 +430,7 @@ pub(crate) async fn execute_with_media(
 
     Ok(BrowserExecution {
         value: payload,
-        screenshot_data_url,
+        last_capture_bytes,
     })
 }
 
@@ -590,7 +592,7 @@ mod tests {
         assert_eq!(res["echo_action"], json!("move"));
         assert_eq!(res["echo_chat_id"], json!(chat.id));
 
-        // 4. Screenshot action strips raw base64, persists artifact into Store, returns data URL
+        // 4. A single scoped blob is sufficient to reconstruct the wire image.
         let shot = execute_with_media(&store, &run, json!({"action": "screenshot"}))
             .await
             .unwrap();
@@ -601,11 +603,11 @@ mod tests {
             .expect("screenshot file_id saved")
             .to_owned();
         assert_eq!(shot.value["artifact_files"], json!([file_id]));
-        assert!(
-            shot.screenshot_data_url
-                .as_deref()
-                .unwrap_or("")
-                .starts_with("data:image/png;base64,")
+        let file = store.file(&file_id).await.unwrap();
+        assert_eq!(shot.last_capture_bytes, Some(file.bytes));
+        assert_eq!(
+            store.image_data_url(&file).await.unwrap(),
+            format!("data:image/png;base64,{TINY_PNG_B64}")
         );
 
         let batch = execute_with_media(
@@ -631,7 +633,9 @@ mod tests {
         );
         assert_eq!(batch.value["steps"][1]["result"]["text"], "page text");
         assert!(!batch.value.to_string().contains("base64"));
-        assert!(batch.screenshot_data_url.unwrap().ends_with(TINY_PNG_B64));
+        let last = store.file(ids[1].as_str().unwrap()).await.unwrap();
+        assert_eq!(batch.last_capture_bytes, Some(last.bytes));
+        assert!(store.image_data_url(&last).await.unwrap().ends_with(TINY_PNG_B64));
 
         // 5. Wrong token fails cleanly
         std::fs::write(

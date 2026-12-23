@@ -52,6 +52,7 @@ export function OrchestrationSettingsSection({
 }: OrchestrationSettingsSectionProps) {
   const { t } = useI18n();
   const supported = hasV1Feature(v1Capabilities, "multi_model_orchestration");
+  const canSetWakeups = hasV1Feature(v1Capabilities, "progress_wakeups");
 
   const [saved, setSaved] = useState<V1OrchestrationSettings>(() =>
     normalizeOrchestrationSettings(orchestrationSettings)
@@ -158,6 +159,7 @@ export function OrchestrationSettingsSection({
   const dirty = useMemo(() => {
     const strip = (s: V1OrchestrationSettings) => ({
       enabled: s.enabled,
+      progress_wakeups: s.progress_wakeups,
       roles: s.roles,
       review_gate: s.review_gate,
       ask_first_checklist: s.ask_first_checklist,
@@ -269,6 +271,7 @@ export function OrchestrationSettingsSection({
       const res = await v1Api.updateOrchestrationSettings({
         expected_revision: hasV1Feature(v1Capabilities, "settings_revision_guard") ? saved.revision : undefined,
         enabled: effectiveDraft.enabled,
+        progress_wakeups: canSetWakeups ? effectiveDraft.progress_wakeups : undefined,
         roles: effectiveDraft.roles,
         review_gate: effectiveDraft.review_gate,
         ask_first_checklist: effectiveDraft.ask_first_checklist,
@@ -359,6 +362,37 @@ export function OrchestrationSettingsSection({
             </span>
           </label>
         </div>
+
+        {canSetWakeups && (
+          <div className="cy-setting-row">
+            <div className="cy-setting-info">
+              <span className="cy-setting-label">{t("orchestration.wakeupsLabel")}</span>
+              <span className="cy-setting-desc" id="progress-wakeups-hint">
+                {draft.progress_wakeups === "all" ? t("orchestration.wakeupsAllHint")
+                  : draft.progress_wakeups === "manual_only" ? t("orchestration.wakeupsManualHint")
+                  : t("orchestration.wakeupsAdaptiveHint")} {t("orchestration.wakeupsAlways")}
+              </span>
+            </div>
+            <div className="cy-setting-control">
+              <CustomSelect
+                ariaLabel={t("orchestration.wakeupsLabel")}
+                ariaDescribedBy="progress-wakeups-hint"
+                value={draft.progress_wakeups ?? "adaptive"}
+                options={[
+                  { value: "adaptive", label: t("orchestration.wakeupsAdaptive") },
+                  { value: "all", label: t("orchestration.wakeupsAll") },
+                  { value: "manual_only", label: t("orchestration.wakeupsManual") },
+                ]}
+                disabled={!supported || busy}
+                onChange={(value) => {
+                  if (value !== "all" && value !== "manual_only" && value !== "adaptive") return;
+                  setDraft((prev) => ({ ...prev, progress_wakeups: value }));
+                  setSavedBadge(false);
+                }}
+              />
+            </div>
+          </div>
+        )}
 
         <div className="cy-orch-role-list">
           {ORCHESTRATION_ROLES.map((role) => {

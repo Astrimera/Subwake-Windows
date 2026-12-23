@@ -187,6 +187,8 @@ async fn capabilities() -> Json<Value> {
         "coordinator_profile",
         "three_tier_delegation",
         "delegation_wakeups",
+        "progress_wakeups",
+        "run_usage",
         "legacy_import",
         "mcp_config_import",
         "quick_chat",

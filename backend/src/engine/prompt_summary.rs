@@ -82,7 +82,7 @@ impl Service {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         for _ in 0..24 {
             let work =
-                self.advance_summary(&mut draft, initial.target_seq.saturating_add(1), &model);
+                self.advance_summary(&mut draft, initial.target_seq.saturating_add(1), &model, None);
             match tokio::time::timeout_at(deadline, work).await {
                 Ok(Ok(true)) => {}
                 Ok(Ok(false)) => break,

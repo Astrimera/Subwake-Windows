@@ -541,8 +541,9 @@ impl Service {
         consecutive_continuations: &mut usize,
     ) -> Result<()> {
         let history_key = chat.history_cache_key();
-        let wire_input = session_arc.lock().await.context
+        let mut wire_input = session_arc.lock().await.context
             .build_wire_input(prep.selected.model.spec.image_input);
+        super::media::resolve(&self.store, &chat.id, &mut wire_input).await?;
 
         let effective_effort = run
             .effort
@@ -1016,31 +1017,14 @@ impl Service {
                 let raw_json = serde_json::to_string(&res.value)
                     .unwrap_or_else(|_| "{\"ok\":true}".to_owned());
                 let (compact_text, _) = formatted_truncate_text(&raw_json, prep.truncation);
-                let wire_output = if let Some(data_url) = res.screenshot_data_url
-                    && prep.selected.model.spec.image_input
-                {
-                    json!([
-                        {
-                            "type": "input_text",
-                            "text": compact_text,
-                        },
-                        {
-                            "type": "input_image",
-                            "image_url": data_url,
-                            "detail": "auto",
-                        }
-                    ])
-                } else {
-                    Value::String(compact_text)
-                };
-                let wire_item = json!({
-                    "type": "function_call_output",
-                    "call_id": call.call.id,
-                    "output": wire_output,
-                });
                 let mut store_val = res.value;
                 if let Some(obj) = store_val.as_object_mut() {
-                    obj.insert("__codex_wire_item".into(), wire_item);
+                    obj.insert("__codex_text".into(), Value::String(compact_text));
+                    if let Some(size) = res.last_capture_bytes
+                        && prep.selected.model.spec.image_input
+                    {
+                        obj.insert("__codex_capture_bytes".into(), json!(size));
+                    }
                 }
                 Ok(CodexToolOutcome {
                     store_value: store_val,
@@ -1260,6 +1244,7 @@ impl Service {
                 sess.context = ctx;
                 sess.binding = Some(prep.checkpoint_key.clone());
             }
+            sess.context.set_image_support(model.image_input);
             sess.context.record_world_state(world.clone());
             let responses = model.wire == Wire::Responses;
             let mut tools = build_codex_wire_tools(
@@ -1306,7 +1291,12 @@ impl Service {
                 .message_range_asc(&chat.id, cursor, i64::MAX, PAGE + 1)
                 .await?;
             let page = &batch[..batch.len().min(PAGE as usize)];
-            let items: Vec<_> = page.iter().map(|m| m.item.clone()).collect();
+            // Tool images are resolved from the final, normalized history, not
+            // each SQL page (page boundaries change across restart/compaction).
+            let items: Vec<_> = page.iter()
+                .filter(|m| matches!(m.item, Item::User { .. }))
+                .map(|m| m.item.clone())
+                .collect();
             let files = self
                 .store
                 .context_files(&chat.id, &items, model.image_input)
@@ -1316,6 +1306,7 @@ impl Service {
                 let ctx = &mut sess.context;
                 let mut estimate = ctx.estimated_total_tokens();
                 let mut more = false;
+                let page_start = ctx.items.len();
                 for (index, msg) in page.iter().enumerate() {
                     let before = ctx.items.len();
                     let at_reply = ctx
@@ -1341,9 +1332,7 @@ impl Service {
                     estimate = if at_reply {
                         ctx.estimated_total_tokens()
                     } else {
-                        estimate.saturating_add(super::truncate::estimate_wire_items_tokens(
-                            &ctx.items[before..],
-                        ))
+                        estimate.saturating_add(ctx.estimate_items(&ctx.items[before..]))
                     };
                     more = index + 1 < batch.len();
                     if msg.seq <= archive_through && estimate >= archive_limit
@@ -1353,6 +1342,11 @@ impl Service {
                     {
                         break;
                     }
+                }
+                if ctx.items[page_start..].iter().any(|item| item["output"].is_array()) {
+                    let sampled = ctx.last_server_item_count;
+                    let released = super::media::limit_tool_images(&mut ctx.items, sampled);
+                    ctx.release_sampled_images(released);
                 }
                 cursor = ctx.synced_through_seq;
                 if !more
@@ -1369,12 +1363,28 @@ impl Service {
                         .iter()
                         .find(|msg| msg.seq > cursor)
                         .is_some_and(|next| matches!(next.item, Item::Tool { .. }));
-                let used = ctx.estimated_total_tokens();
+                let needs_compact = |ctx: &CodexContextState| {
+                    ctx.estimated_total_tokens() >= trigger
+                        || framed_tokens(&ctx.build_wire_input(model.image_input))
+                            + ctx.tool_definition_tokens + 16 > usable
+                };
+                let mut compact = !more && needs_compact(ctx);
+                let sampled = ctx.last_server_item_count;
+                if compact && model.image_input && sampled > 0 {
+                    let estimated = ctx.estimated_total_tokens();
+                    let released = super::media::release_older_captures(
+                        &mut ctx.items, sampled, estimated,
+                    );
+                    ctx.release_sampled_images(released);
+                    if released > 0 {
+                        compact = needs_compact(ctx);
+                    }
+                }
                 (
                     more,
-                    more && !inside_batch && cursor <= archive_through && used >= archive_limit,
-                    !more && (used >= trigger || framed_tokens(&ctx.build_wire_input(model.image_input))
-                        + ctx.tool_definition_tokens + 16 > usable),
+                    more && !inside_batch && cursor <= archive_through
+                        && ctx.estimated_total_tokens() >= archive_limit,
+                    compact,
                 )
             };
             if archive {
@@ -1432,6 +1442,9 @@ impl Service {
             provider::generate_compaction(&self.client, &self.store, &prep.selected, cache_key, &run.id, request),
         ).await.unwrap_or_else(|_| Err(Fault::upstream_transport("context compaction deadline exceeded")));
         let usage = result.as_ref().ok().map(|reply| &reply.usage);
+        if let Some(usage) = usage {
+            self.store.account_helper(run, "codex_compaction", usage).await;
+        }
         tracing::info!(
             mode, attempt, bytes, estimated, elapsed_ms = started.elapsed().as_millis() as u64,
             input_tokens = usage.and_then(|v| v["input_tokens"].as_u64().or_else(|| v["prompt_tokens"].as_u64())),
@@ -1465,7 +1478,7 @@ impl Service {
         let initial = world.render_initial_context_items();
         let fixed = (temp_ctx.frozen_base_instructions.len() + 1).div_ceil(4)
             + temp_ctx.tool_definition_tokens + framed_tokens(&initial) + 96;
-        let budget = HistoryBudget { tokens: usable.saturating_sub(fixed), protected: protected as usize };
+        let mut budget = HistoryBudget { tokens: usable.saturating_sub(fixed), protected: protected as usize };
         let required = budget.required(&temp_ctx.items);
         check_fit(fixed + required, usable)?;
         // With only the user's current input there is no history to compress.
@@ -1501,10 +1514,13 @@ impl Service {
             .find(|level| model.efforts.iter().any(|e| e == level));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(150);
         let mut attempts = 0;
+        let pending = budget.hold_latest_exchange(&mut temp_ctx.items);
+        let prefix_len = temp_ctx.items.len();
         // Remote compaction can preserve provider-native state on compatible endpoints.
         if supports_remote_v2 {
             let mut compact_input = temp_ctx.build_wire_input(model.image_input);
             trim_trailing_outputs_for_remote_compact(&mut compact_input, usable.saturating_sub(temp_ctx.tool_definition_tokens));
+            super::media::resolve(&self.store, &chat.id, &mut compact_input).await?;
             compact_input.push(remote_compaction_trigger_item());
             let req = build_codex_request_json(
                 &prep.selected, effort, chat.settings.service_tier.as_deref(),
@@ -1530,8 +1546,9 @@ impl Service {
                     }).cloned()
                 });
                 if let Some(comp_item) = compaction_item
-                    && let Ok(replaced) = build_v2_compacted_history(&temp_ctx.items, comp_item, world, budget)
+                    && let Ok(mut replaced) = build_v2_compacted_history(&temp_ctx.items, comp_item, world, budget)
                 {
+                    replaced.extend(pending);
                     let mut sess = session_arc.lock().await;
                     sess.context.commit_window(
                         &self.store, run, &prep.checkpoint_key, "codex_remote_v2", replaced, world,
@@ -1552,6 +1569,10 @@ impl Service {
 
         // Only the summarizer's scratch copy is reduced. Do not mutate the
         // live context, protected user inputs or cursor on failure.
+        super::prompts::prepare_local_summary_base(
+            &mut temp_ctx.frozen_base_instructions, &prep.cfg, &model.model,
+            model.base_instructions.as_deref(),
+        );
         for item in &mut temp_ctx.items {
             super::history::shorten_output(item, 512, None);
         }
@@ -1593,17 +1614,19 @@ impl Service {
 
         let mut sess = session_arc.lock().await;
         let ctx = &sess.context;
-        let (mode, key, replaced) = if let Some(summary) = summary_text {
+        let prior = &ctx.items[..prefix_len];
+        let (mode, key, mut replaced) = if let Some(summary) = summary_text {
             ("codex_local", prep.checkpoint_key.clone(),
-             build_local_compacted_history(&ctx.items, &summary, world, budget)?)
+             build_local_compacted_history(prior, &summary, world, budget)?)
         } else {
             // The retry input may have lost entire exchanges. Recover only from
             // the intact window, and keep the last model checkpoint alongside it.
             tracing::warn!(attempts, checkpoint = ctx.window_number, through_seq = ctx.synced_through_seq,
                 "Using local history after interrupted Codex compaction");
             ("codex_recovery", format!("{}:recovery", prep.checkpoint_key),
-             build_recovered_history(&ctx.items, ctx.portable_summary.as_deref(), world, budget)?)
+             build_recovered_history(prior, ctx.portable_summary.as_deref(), world, budget)?)
         };
+        replaced.extend(pending);
         sess.context.commit_window(
             &self.store, run, &key, mode, replaced, world,
         ).await?;
@@ -1743,15 +1766,17 @@ pub fn build_codex_request_json(
     } else {
         // Faithful Chat Completions conversion for non-Responses custom/local models.
         let mut messages = Vec::new();
+        let mut tool_images = super::chat_media::ToolImages::default();
         let mut pending: Option<Value> = None;
         let flush_calls = |messages: &mut Vec<Value>, pending: &mut Option<Value>| {
             if let Some(message) = pending.take() {
                 messages.push(message);
             }
         };
-        for item in wire_input {
+        for mut item in wire_input {
             match item["type"].as_str() {
                 Some("function_call" | "custom_tool_call") => {
+                    tool_images.flush(&mut messages);
                     let assistant = pending.get_or_insert_with(|| {
                         let text = item["_subwake_chat_text"].as_str().unwrap_or_default();
                         let mut message = json!({"role":"assistant","content":text,"tool_calls":[]});
@@ -1776,42 +1801,28 @@ pub fn build_codex_request_json(
                 }
                 Some("function_call_output" | "custom_tool_call_output") => {
                     flush_calls(&mut messages, &mut pending);
-                    let content = if let Some(s) = item["output"].as_str() {
-                        s.to_owned()
-                    } else {
-                        item["output"].to_string()
-                    };
-                    messages.push(json!({
-                        "role": "tool",
-                        "tool_call_id": item["call_id"],
-                        "content": content,
-                    }));
+                    let output = item["output"].take();
+                    let content = tool_images.output(&item["call_id"], output, model.image_input);
+                    let mut msg = json!({"role":"tool", "tool_call_id":item["call_id"]});
+                    msg["content"] = Value::String(content);
+                    messages.push(msg);
                 }
                 _ if item.get("role").is_some() => {
                     flush_calls(&mut messages, &mut pending);
+                    tool_images.flush(&mut messages);
                     let role = match item["role"].as_str() {
                         Some("developer") => "system",
                         Some(other) => other,
                         None => "user",
                     };
-                    if role == "user" && let Some(parts) = item["content"].as_array()
-                        && parts.iter().any(|part| matches!(part["type"].as_str(), Some("input_image" | "image_url")))
+                    if role == "user"
+                        && item["content"].as_array().is_some_and(|p| p.iter().any(super::chat_media::is_image))
                     {
-                        let content: Vec<_> = parts.iter().filter_map(|part| {
-                            if let Some(text) = part["text"].as_str() {
-                                return Some(json!({"type":"text", "text":text}));
-                            }
-                            if !model.image_input {
-                                return Some(json!({"type":"text", "text":"[Image omitted: model does not accept images]"}));
-                            }
-                            let url = part["image_url"].as_str().or_else(|| part["image_url"]["url"].as_str())?;
-                            let mut image = json!({"url":url});
-                            if let Some(detail @ ("low" | "high" | "auto")) = part["detail"].as_str() {
-                                image["detail"] = json!(detail);
-                            }
-                            Some(json!({"type":"image_url", "image_url":image}))
-                        }).collect();
-                        messages.push(json!({"role":role, "content":content}));
+                        if let Value::Array(parts) = item["content"].take() {
+                            let mut message = json!({"role":"user"});
+                            message["content"] = Value::Array(super::chat_media::user_parts(parts, model.image_input));
+                            messages.push(message);
+                        }
                         continue;
                     }
                     let text = if let Some(s) = item["content"].as_str() {
@@ -1834,6 +1845,7 @@ pub fn build_codex_request_json(
             }
         }
         flush_calls(&mut messages, &mut pending);
+        tool_images.flush(&mut messages);
 
         let cc_tools: Vec<Value> = wire_tools
             .into_iter()
@@ -1852,8 +1864,8 @@ pub fn build_codex_request_json(
         let mut body = json!({
             "model": model.model,
             "stream": stream_flag,
-            "messages": messages,
         });
+        body["messages"] = Value::Array(messages);
         if !cc_tools.is_empty() {
             body["tools"] = Value::Array(cc_tools);
         }
@@ -1892,6 +1904,10 @@ mod tests {
     }
 
     fn request(items: Vec<Value>, wire: Wire) -> Value {
+        request_with_images(items, wire, false)
+    }
+
+    fn request_with_images(items: Vec<Value>, wire: Wire, images: bool) -> Value {
         let selected = RegistryReply {
             model: provider::registry::Model {
                 id: "fixture".into(),
@@ -1899,13 +1915,45 @@ mod tests {
                 encrypted_key: false,
                 service_id: None,
                 spec: serde_json::from_value(json!({
-                    "name":"test", "model":"fixture","url":"https://example.test/v1","wire":wire
+                    "name":"test", "model":"fixture","url":"https://example.test/v1","wire":wire,
+                    "image_input":images
                 })).unwrap(),
             },
             secret: None,
             chatgpt: None,
         };
         build_codex_request_json(&selected, None, None, None, items, vec![], false)
+    }
+
+    #[test]
+    fn chat_completions_keeps_media_out_of_text_and_after_parallel_results() {
+        let items = vec![
+            json!({"type":"function_call","name":"read","call_id":"c","arguments":"{}"}),
+            json!({"type":"function_call","name":"read","call_id":"d","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"c","output":[
+                {"type":"input_text","text":"captured"},
+                {"type":"input_image","image_url":"data:image/png;base64,AA==","detail":"low"}
+            ]}),
+            json!({"type":"function_call_output","call_id":"d","output":[
+                {"type":"image_url","image_url":{"url":"data:image/png;base64,AQ==","detail":"high"}}
+            ]}),
+            json!({"type":"message","role":"user","content":"continue"}),
+        ];
+        let body = request_with_images(items.clone(), Wire::ChatCompletions, true);
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
+        assert_eq!(messages[1]["content"], "captured");
+        assert_eq!(messages[2]["tool_call_id"], "d");
+        assert!(!messages[2].to_string().contains("base64"));
+        assert_eq!(messages[3]["role"], "user");
+        assert_eq!(messages[3]["content"][1]["image_url"]["detail"], "low");
+        assert_eq!(messages[3]["content"][3]["image_url"]["detail"], "high");
+        assert_eq!(messages[4]["content"], "continue");
+        assert_eq!(body.to_string().matches("base64").count(), 2);
+        let plain = request(items, Wire::ChatCompletions);
+        assert!(!plain.to_string().contains("base64"));
+        assert_eq!(plain["messages"].as_array().unwrap().len(), 4);
     }
 
     #[test]

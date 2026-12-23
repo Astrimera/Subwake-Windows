@@ -10,10 +10,12 @@ use super::{
     chatgpt_affinity, responses, validate_reply,
 };
 use crate::error::{Fault, Result};
-use crate::types::digest;
+use super::encoded::{Encoded, Prefix};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{StatusCode, Url, Version, header};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Mutex, OnceLock};
@@ -40,9 +42,7 @@ struct PoolKey {
 struct PooledWs {
     stream: reqwest::Upgraded,
     last_response_id: Option<String>,
-    instructions_hash: String,
-    tools_hash: String,
-    expected_prefix_hashes: Vec<String>,
+    expected: Prefix,
     last_used: Instant,
 }
 
@@ -211,52 +211,6 @@ fn put_pooled(key: PoolKey, conn: PooledWs) {
     guard.insert(key, conn);
 }
 
-fn hash_str(value: &str) -> String {
-    digest(value.as_bytes())
-}
-
-fn hash_items(items: &[Value]) -> Vec<String> {
-    items
-        .iter()
-        .map(|entry| digest(entry.to_string().as_bytes()))
-        .collect()
-}
-
-/// Build the `response.create` WebSocket frame, using `previous_response_id` +
-/// incremental delta inputs when the pooled connection's prefix matches exactly.
-fn build_create_payload(
-    request: &Value,
-    pooled: Option<&PooledWs>,
-    instructions_hash: &str,
-    tools_hash: &str,
-    input_hashes: &[String],
-) -> (Value, bool) {
-    let mut payload = request.clone();
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert("type".into(), json!("response.create"));
-        obj.remove("stream");
-    }
-
-    if let Some(conn) = pooled
-        && let Some(prev_id) = conn.last_response_id.as_deref()
-        && conn.instructions_hash == instructions_hash
-        && conn.tools_hash == tools_hash
-        && !conn.expected_prefix_hashes.is_empty()
-        && input_hashes.len() > conn.expected_prefix_hashes.len()
-        && input_hashes[..conn.expected_prefix_hashes.len()] == conn.expected_prefix_hashes[..]
-        && let Some(full_input) = request.get("input").and_then(Value::as_array)
-    {
-        let delta_input = full_input[conn.expected_prefix_hashes.len()..].to_vec();
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("previous_response_id".into(), json!(prev_id));
-            obj.insert("input".into(), Value::Array(delta_input));
-        }
-        return (payload, true);
-    }
-
-    (payload, false)
-}
-
 async fn connect_ws(
     endpoint: &Url,
     selected: &RegistryReply,
@@ -348,7 +302,7 @@ pub(super) async fn execute<F, Fut, R, RFut>(
     access: Option<&chatgpt::ChatgptAccess>,
     binding: &str,
     prompt: &Prompt<'_>,
-    request: &Value,
+    request: &Encoded,
     text: &mut F,
     reasoning: &mut R,
 ) -> Result<WsAttempt>
@@ -358,25 +312,6 @@ where
     R: FnMut(String) -> RFut,
     RFut: Future<Output = Result<()>>,
 {
-    let instructions_hash = hash_str(
-        request
-            .get("instructions")
-            .and_then(Value::as_str)
-            .unwrap_or_default(),
-    );
-    let tools_hash = hash_str(
-        &request
-            .get("tools")
-            .map(Value::to_string)
-            .unwrap_or_default(),
-    );
-    let full_input = request
-        .get("input")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let input_hashes = hash_items(full_input);
-
     let pool_key = prompt
         .cache_key
         .filter(|s| !s.is_empty())
@@ -393,26 +328,12 @@ where
     let reused_connection = pooled.is_some();
     let (mut stream, payload, incremental) = match pooled {
         Some(conn) => {
-            let (payload, inc) = build_create_payload(
-                request,
-                Some(&conn),
-                &instructions_hash,
-                &tools_hash,
-                &input_hashes,
-            );
+            let previous = conn.last_response_id.as_deref().map(|id| (id, &conn.expected));
+            let (payload, inc) = request.create(previous)?;
             (conn.stream, payload, inc)
         }
         None => match connect_ws(endpoint, selected, access, prompt).await {
-            Ok(stream) => {
-                let (payload, _) = build_create_payload(
-                    request,
-                    None,
-                    &instructions_hash,
-                    &tools_hash,
-                    &input_hashes,
-                );
-                (stream, payload, false)
-            }
+            Ok(stream) => (stream, request.create(None)?.0, false),
             Err((reason, unsupported)) => {
                 if unsupported {
                     mark_cooldown(endpoint);
@@ -426,22 +347,15 @@ where
         },
     };
 
-    let wire_text = payload.to_string();
-    if let Err(err) = write_ws_frame(&mut stream, 0x1, wire_text.as_bytes()).await {
+    if let Err(err) = write_ws_frame(&mut stream, 0x1, payload).await {
         let reason = format!("WebSocket write failed: {err}");
         if reused_connection {
             // Stale pooled socket: reconnect once cleanly before falling back to HTTP.
             match connect_ws(endpoint, selected, access, prompt).await {
                 Ok(mut fresh) => {
-                    let (full_payload, _) = build_create_payload(
-                        request,
-                        None,
-                        &instructions_hash,
-                        &tools_hash,
-                        &input_hashes,
-                    );
+                    let (full_payload, _) = request.create(None)?;
                     if let Err(err2) =
-                        write_ws_frame(&mut fresh, 0x1, full_payload.to_string().as_bytes()).await
+                        write_ws_frame(&mut fresh, 0x1, full_payload).await
                     {
                         return Ok(WsAttempt::FallbackToHttp {
                             reason: format!("WebSocket fresh write failed: {err2}"),
@@ -546,14 +460,8 @@ where
                 if reused_connection && !saw_any_frame && !retried_stale_socket && !emitted_any_text {
                     retried_stale_socket = true;
                     if let Ok(mut fresh) = connect_ws(endpoint, selected, access, prompt).await {
-                        let (full_payload, _) = build_create_payload(
-                            request,
-                            None,
-                            &instructions_hash,
-                            &tools_hash,
-                            &input_hashes,
-                        );
-                        if write_ws_frame(&mut fresh, 0x1, full_payload.to_string().as_bytes())
+                        let (full_payload, _) = request.create(None)?;
+                        if write_ws_frame(&mut fresh, 0x1, full_payload)
                             .await
                             .is_ok()
                         {
@@ -575,14 +483,8 @@ where
                 if reused_connection && !saw_any_frame && !retried_stale_socket && !emitted_any_text {
                     retried_stale_socket = true;
                     if let Ok(mut fresh) = connect_ws(endpoint, selected, access, prompt).await {
-                        let (full_payload, _) = build_create_payload(
-                            request,
-                            None,
-                            &instructions_hash,
-                            &tools_hash,
-                            &input_hashes,
-                        );
-                        if write_ws_frame(&mut fresh, 0x1, full_payload.to_string().as_bytes())
+                        let (full_payload, _) = request.create(None)?;
+                        if write_ws_frame(&mut fresh, 0x1, full_payload)
                             .await
                             .is_ok()
                         {
@@ -732,23 +634,24 @@ where
 
     // Save the live connection & exact next-step prefix hashes for `previous_response_id` reuse.
     if let Some(key) = pool_key {
-        let mut next_prefix = input_hashes;
-        if let Some(items) = reply
+        // A missing replay envelope gives us no way to prove that the next
+        // locally reconstructed assistant turn matches the server's output.
+        let replay = reply
             .provider_items
             .iter()
             .find(|entry| entry["wire"] == "responses" && entry["binding"] == binding)
             .and_then(|entry| entry["items"].as_array())
-        {
-            next_prefix.extend(hash_items(items));
-        }
+            .filter(|items| !items.is_empty());
+        let expected = match replay {
+            Some(items) => request.prefix.with_output(items)?,
+            None => Prefix::default(),
+        };
         put_pooled(
             key,
             PooledWs {
                 stream,
                 last_response_id: reply.response_id.clone(),
-                instructions_hash,
-                tools_hash,
-                expected_prefix_hashes: next_prefix,
+                expected,
                 last_used: Instant::now(),
             },
         );
@@ -769,7 +672,7 @@ where
 async fn write_ws_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     opcode: u8,
-    payload: &[u8],
+    mut payload: Vec<u8>,
 ) -> std::io::Result<()> {
     let mut header = Vec::with_capacity(14);
     header.push(0x80 | (opcode & 0x0F));
@@ -786,11 +689,10 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     let mask = Uuid::new_v4().as_bytes()[..4].to_vec();
     header.extend_from_slice(&mask);
     writer.write_all(&header).await?;
-    let mut masked = payload.to_vec();
-    for (idx, byte) in masked.iter_mut().enumerate() {
+    for (idx, byte) in payload.iter_mut().enumerate() {
         *byte ^= mask[idx & 3];
     }
-    writer.write_all(&masked).await?;
+    writer.write_all(&payload).await?;
     writer.flush().await
 }
 
@@ -851,14 +753,14 @@ async fn read_ws_message<S: AsyncRead + AsyncWrite + Unpin>(
         match opcode {
             0x9 => {
                 // Control frame: Ping -> reply Pong immediately.
-                let _ = write_ws_frame(stream, 0xA, &payload).await;
+                let _ = write_ws_frame(stream, 0xA, payload).await;
             }
             0xA => {
                 // Control frame: Pong -> ignore.
             }
             0x8 => {
                 // Close frame -> acknowledge and terminate stream cleanly.
-                let _ = write_ws_frame(stream, 0x8, &[]).await;
+                let _ = write_ws_frame(stream, 0x8, Vec::new()).await;
                 return Ok(None);
             }
             0x1 => {
@@ -1000,7 +902,7 @@ mod tests {
             Ok::<_, std::io::Error>(())
         });
 
-        write_ws_frame(&mut client, 0x1, b"hello-codex-ws").await?;
+        write_ws_frame(&mut client, 0x1, b"hello-codex-ws".to_vec()).await?;
         let reply = read_ws_message(&mut client).await?.expect("server reply");
         assert_eq!(reply, "part1-part2");
         srv.await.unwrap()?;
@@ -1129,7 +1031,7 @@ mod tests {
             None,
             binding,
             &prompt,
-            &req1,
+            &Encoded::new(req1.clone(), true)?,
             &mut |d| {
                 texts1.push(d);
                 std::future::ready(Ok(()))
@@ -1174,7 +1076,7 @@ mod tests {
             None,
             binding,
             &prompt,
-            &req2,
+            &Encoded::new(req2.clone(), true)?,
             &mut |d| {
                 texts2.push(d);
                 std::future::ready(Ok(()))

@@ -74,6 +74,15 @@ pub(super) fn shorten_output(item: &mut Value, tokens: usize, source: Option<(i6
     if raw.as_str().is_some_and(|s| s.len() <= tokens * 4) {
         return;
     }
+    // Keep the small attachment handle through cold-start paging. Dropping
+    // a few old handles at the 48-row archive edge shifts every later batch.
+    // Summary requests still receive text only.
+    let capture = source.and_then(|_| {
+        raw.as_array()?.iter().find(|p| super::media::is_reference(p)).cloned()
+    });
+    if capture.is_some() && output_text(raw).len() <= tokens * 4 {
+        return;
+    }
     let text = truncate_text(&output_text(raw), TruncationPolicy::Tokens(tokens));
     let label = if let Some((seq, ok)) = source {
         let status = match ok {
@@ -87,7 +96,11 @@ pub(super) fn shorten_output(item: &mut Value, tokens: usize, source: Option<(i6
     } else {
         "[Excerpt for summarization]".to_owned()
     };
-    item["output"] = json!(format!("{label}\n{text}"));
+    let excerpt = format!("{label}\n{text}");
+    item["output"] = match capture {
+        Some(image) => json!([{"type":"input_text","text":excerpt}, image]),
+        None => Value::String(excerpt),
+    };
 }
 
 /// Stored tool outputs can keep their original wire type even if the

@@ -6,6 +6,7 @@
 
 use crate::store::commitments::focus::Focus;
 use crate::types::digest;
+use crate::types::{Chat, Run};
 use std::collections::{HashMap, HashSet};
 use tokio::sync::Mutex;
 
@@ -46,9 +47,44 @@ pub(crate) struct WorldStateRegistry {
     chats: Mutex<HashMap<String, FrozenChatState>>,
     turn_recalls: Mutex<HashMap<String, (RecallKey, String)>>,
     turn_quotes: Mutex<HashMap<String, (String, i64, Focus)>>,
+    // Only the personal coordinator uses this cursor. It never contains text,
+    // attachments or cached policy decisions. Rebuild on every scope change.
+    trace_cut: Mutex<Option<TraceCut>>,
+}
+
+struct TraceCut {
+    chat_id: String,
+    run_id: String,
+    model_id: String,
+    revision: i64,
+    through: i64,
 }
 
 impl WorldStateRegistry {
+    pub(super) async fn trace_cut(&self, chat: &Chat, run: &Run) -> Option<i64> {
+        self.trace_cut
+            .lock()
+            .await
+            .as_ref()
+            .filter(|cut| {
+                cut.chat_id == chat.id
+                    && cut.run_id == run.id
+                    && cut.model_id == run.model_id
+                    && cut.revision == chat.history_revision
+            })
+            .map(|cut| cut.through)
+    }
+
+    pub(super) async fn keep_trace_cut(&self, chat: &Chat, run: &Run, through: i64) {
+        *self.trace_cut.lock().await = Some(TraceCut {
+            chat_id: chat.id.clone(),
+            run_id: run.id.clone(),
+            model_id: run.model_id.clone(),
+            revision: chat.history_revision,
+            through,
+        });
+    }
+
     /// Keep a quote at the same place and version within one tool chain.
     /// This is reused only after the store has checked that every intervening
     /// update was a verification or scheduled recheck by the same input.
@@ -210,6 +246,7 @@ impl WorldStateRegistry {
             .retain(|key, _| key != chat_id && !key.starts_with(&prefix));
         self.turn_recalls.lock().await.remove(chat_id);
         self.turn_quotes.lock().await.remove(chat_id);
+        self.trace_cut.lock().await.take_if(|cut| cut.chat_id == chat_id);
     }
 
     /// Promote `live` into the frozen baseline if any dynamic section drifted from

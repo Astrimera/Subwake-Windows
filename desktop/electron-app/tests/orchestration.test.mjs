@@ -34,6 +34,15 @@ function lookupKey(dict, dottedKey) {
 }
 
 describe("multi-model orchestration settings, preview & task mapping", () => {
+  it("preserves worker wake policies and defaults older settings to bounded wakeups", () => {
+    for (const progress_wakeups of ["all", "manual_only", "adaptive"]) {
+      assert.equal(orchMod.normalizeOrchestrationSettings({ progress_wakeups }).progress_wakeups, progress_wakeups);
+    }
+    for (const saved of [null, {}, { progress_wakeups: "unknown" }]) {
+      assert.equal(orchMod.normalizeOrchestrationSettings(saved).progress_wakeups, "adaptive");
+    }
+  });
+
   it("exposes 5 specialist roles and 2-round review cap defaults", () => {
     assert.equal(orchMod.ORCHESTRATION_ROLES.length, 5);
     assert.equal(orchMod.DEFAULT_ORCHESTRATION_SETTINGS.enabled, true);

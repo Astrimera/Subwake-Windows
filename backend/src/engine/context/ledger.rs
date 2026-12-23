@@ -23,7 +23,7 @@ use crate::error::{Fault, Result};
 use crate::provider::{self, Prompt, RegistryReply};
 use crate::store::agent_architecture::AgentArchitectureSettings;
 use crate::store::{Store, Summary};
-use crate::types::{Chat, Item, Message, now};
+use crate::types::{Chat, Item, Message, Run, now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -654,6 +654,7 @@ impl Service {
     pub(super) async fn ledger_history(
         &self,
         chat: &Chat,
+        run: &Run,
         budget: usize,
         selected: &RegistryReply,
         settings: AgentArchitectureSettings,
@@ -726,7 +727,7 @@ impl Service {
                 && !waiting
                 && let Some(boundary) = groups.get(start).map(|group| group.first)
             {
-                self.spawn_anchor(&chat.id, state.through_seq, boundary, selected, settings);
+                self.spawn_anchor(run, state.through_seq, boundary, selected, settings);
             }
         }
         into_history(groups, &card, &state, limited, limits)
@@ -734,24 +735,24 @@ impl Service {
 
     fn spawn_anchor(
         &self,
-        chat: &str,
+        run: &Run,
         from: i64,
         before: i64,
         selected: &RegistryReply,
         settings: AgentArchitectureSettings,
     ) {
-        let Some(guard) = jobs::begin(format!("ledger:{chat}")) else {
+        let Some(guard) = jobs::begin(format!("ledger:{}", run.chat_id)) else {
             return;
         };
         let store = self.store.clone();
         let client = self.client.clone();
         let selected = selected.clone();
-        let chat = chat.to_owned();
+        let run = run.clone();
         tokio::spawn(async move {
             let _guard = guard;
-            if let Err(error) = anchor(&store, &client, &chat, from, before, &selected, settings).await
+            if let Err(error) = anchor(&store, &client, &run, from, before, &selected, settings).await
             {
-                tracing::warn!(chat = %chat, code = error.code, "Subwake ledger anchoring failed");
+                tracing::warn!(chat = %run.chat_id, code = error.code, "Subwake ledger anchoring failed");
             }
         });
     }
@@ -760,7 +761,7 @@ impl Service {
 async fn anchor(
     store: &Store,
     client: &reqwest::Client,
-    chat: &str,
+    run: &Run,
     from: i64,
     before: i64,
     selected: &RegistryReply,
@@ -769,6 +770,7 @@ async fn anchor(
     if store.agent_architecture().await? != settings {
         return Ok(());
     }
+    let chat = run.chat_id.as_str();
     let history_revision = store.chat(chat).await?.history_revision;
     let current = store.summary(chat, KIND).await?;
     if current.as_ref().map_or(0, |summary| summary.through_seq) != from {
@@ -776,20 +778,22 @@ async fn anchor(
     }
     // Fold chronologically from `from` so long backlogs never skip early
     // user requests or file modifications.
-    let mut older = store
+    let older = store
         .message_range_asc(chat, from, before, HISTORY_PAGE + 1)
         .await?;
-    if older.len() > HISTORY_PAGE as usize {
-        older.truncate(HISTORY_PAGE as usize);
-    }
-    let Some(through) = older.last().map(|message| message.seq) else {
+    let window = tokens_to_bytes(selected.model.spec.context_tokens, bytes_per_token(chat, &selected.model.id));
+    let available = window.saturating_sub(window / 5 + ANCHOR_INSTRUCTIONS.len() + 512);
+    let reference_bytes = REFERENCE_BYTES.min(available / 4);
+    let source_bytes = MAX_SOURCE_BYTES.min(available.saturating_sub(reference_bytes));
+    let Some(page) = transcript::page(&older, source_bytes)? else {
         return Ok(());
     };
+    let through = page.through;
     let mut card = Card::parse(&current.map(|summary| summary.text).unwrap_or_default());
-    card.absorb(&older);
-    let reference = fit_sections(model_sections(&card), REFERENCE_BYTES);
-    let records = transcript::render(older, MAX_SOURCE_BYTES, false)?;
-    let result = summarize(store, client, selected, &reference, &records).await;
+    card.absorb(&older[..page.count]);
+    drop(older);
+    let reference = fit_sections(model_sections(&card), reference_bytes);
+    let result = summarize(store, client, run, selected, &reference, &page.text).await;
 
     // Merge into the latest row. Masking may have advanced it meanwhile.
     let latest = store.summary(chat, KIND).await?;
@@ -829,6 +833,7 @@ async fn anchor(
 async fn summarize(
     store: &Store,
     client: &reqwest::Client,
+    run: &Run,
     selected: &RegistryReply,
     reference: &str,
     records: &str,
@@ -861,6 +866,7 @@ async fn summarize(
     )
     .await
     .map_err(|_| Fault::upstream("ledger anchoring timed out"))??;
+    store.account_helper(run, "ledger", &reply.usage).await;
     if !reply.calls.is_empty() {
         return Err(Fault::upstream("ledger anchoring returned tool calls"));
     }

@@ -188,6 +188,8 @@ struct ChatDetail {
     #[serde(default)]
     include_context: bool,
     #[serde(default)]
+    include_usage: bool,
+    #[serde(default)]
     include_workspace: bool,
     context_model: Option<String>,
 }
@@ -199,6 +201,9 @@ async fn chat(
 ) -> Result<Json<Value>> {
     let stored = s.store.chat(&id).await?;
     let mut chat = json!(stored);
+    if query.include_usage {
+        chat["run_usage"] = s.store.latest_run_usage(&id).await?;
+    }
     if query.include_workspace && stored.kind == "agent" && stored.project_id.is_some() {
         chat["workspace"] = s.store.agent_workspace(&id).await?;
     }

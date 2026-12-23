@@ -6,6 +6,39 @@ use anyhow::Result;
 use serde_json::json;
 
 #[tokio::test]
+async fn idle_and_healthy_supervisors_do_not_compete_for_the_writer() -> Result<()> {
+    let (_temp, store) = fresh().await?;
+    let check = || async {
+        let writer = store.write().await?;
+        // A second BEGIN IMMEDIATE would wait for five seconds here.
+        let work = tokio::time::timeout(std::time::Duration::from_secs(1), store.prepare_dispatch())
+            .await??;
+        writer.rollback().await?;
+        assert!(!work);
+        Ok::<(), anyhow::Error>(())
+    };
+    check().await?;
+    store.submit("top", prompt("start", "Process a fixture")).await?;
+    assert!(store.prepare_dispatch().await?);
+    let top = claim(&store).await?;
+    store.apply_inputs(&top).await?;
+    let mut spec = task_spec("child fixture", "");
+    spec.target_chat_id = None;
+    store.delegate("top", Some(&top), spec).await?;
+    assert!(store.prepare_dispatch().await?);
+    let worker = claim(&store).await?;
+    store.apply_inputs(&worker).await?;
+    assistant(&store, &top, None).await?;
+    assert!(store.finish_answer(&top).await?);
+    assert_eq!(store.run(&top.id).await?.state, "waiting_workers");
+    check().await?;
+    store.fail_run(&worker.id, "fixture failed").await?;
+    assert!(store.prepare_dispatch().await?);
+    assert_eq!(claim(&store).await?.id, top.id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn visible_reply_summaries_keep_the_final_reply_after_more_than_32_updates() -> Result<()> {
     let (_temp, store) = fresh().await?;
     let run = store
@@ -295,6 +328,105 @@ async fn recovers_a_committed_worker_report_without_repeating_delivery() -> Resu
     );
     store.deliver_pending_reports().await?;
     assert_eq!(store.inputs("top", None, 20).await?.len(), 1);
+    Ok(())
+}
+
+async fn automatic(
+    store: &crate::store::Store,
+    worker: &crate::types::Run,
+    seq: i64,
+) -> Result<()> {
+    let mut tx = store.write().await?;
+    super::report(
+        &mut tx,
+        worker,
+        super::Report {
+            key: &format!("auto-progress:{seq}"),
+            kind: super::ReportKind::Progress,
+            text: &format!("milestone {seq}"),
+            message_seq: Some(seq),
+            approval_id: None,
+        },
+    )
+    .await?;
+    store.commit(tx).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn automatic_wake_budget_is_shared_by_siblings_and_expires() -> Result<()> {
+    let (_temp, store) = fresh().await?;
+    let top = store.submit("top", prompt("start", "Coordinate")).await?;
+    assert_eq!(claim(&store).await?.id, top.id);
+    store.apply_inputs(&top).await?;
+    let mut workers = vec![];
+    for title in ["first worker", "second worker", "third worker"] {
+        let mut spec = task_spec(title, "");
+        spec.target_chat_id = None;
+        store.delegate("top", Some(&top), spec).await?;
+        let worker = claim(&store).await?;
+        store.apply_inputs(&worker).await?;
+        workers.push(worker);
+    }
+    let mut current = top.clone();
+    for (index, worker) in workers.iter().enumerate() {
+        assistant(&store, &current, None).await?;
+        assert!(store.finish_answer(&current).await?);
+        automatic(&store, worker, 10 + index as i64).await?;
+        if index < 2 {
+            current = claim(&store).await?;
+            assert_eq!(current.id, top.id);
+            store.apply_inputs(&current).await?;
+        }
+    }
+    let worker = &workers[2];
+    automatic(&store, worker, 12).await?;
+    store.deliver_pending_reports().await?;
+    assert_eq!(store.run(&top.id).await?.state, "waiting_workers");
+    let task = worker.task_id.as_deref().unwrap();
+    let (visible, _) = store.task_reports(task, None, 10).await?;
+    assert_eq!(visible.len(), 1);
+    assert!(!visible[0].pending && visible[0].detail.contains("milestone 12"));
+    sqlx::query("UPDATE delegation_reports SET delivered_at=delivered_at-901000")
+        .execute(&store.pool)
+        .await?;
+    automatic(&store, worker, 13).await?;
+    assert_eq!(store.run(&top.id).await?.state, "queued");
+    Ok(())
+}
+
+#[tokio::test]
+async fn record_only_does_not_silence_blockers_or_final_results() -> Result<()> {
+    use crate::orchestration::{OrchestrationSettingsUpdate, ProgressWakeups};
+    let (_temp, store) = fresh().await?;
+    store
+        .update_orchestration_settings(OrchestrationSettingsUpdate {
+            progress_wakeups: Some(ProgressWakeups::ManualOnly),
+            ..Default::default()
+        })
+        .await?;
+    let mut spec = task_spec("independent assignment", "");
+    spec.target_chat_id = None;
+    let task = store.delegate("top", None, spec).await?;
+    let worker = claim(&store).await?;
+    store.apply_inputs(&worker).await?;
+    automatic(&store, &worker, 2).await?;
+    store.deliver_pending_reports().await?;
+    assert!(store.runs(Some("top"), None, 10).await?.is_empty());
+    store
+        .report_to_parent(&worker, "need", "blocked", "Need review")
+        .await?;
+    store.deliver_pending_reports().await?;
+    let parent = claim(&store).await?;
+    assert_eq!(parent.chat_id, "top");
+    store.apply_inputs(&parent).await?;
+    assistant(&store, &parent, None).await?;
+    store.finish_answer(&parent).await?;
+    assistant(&store, &worker, None).await?;
+    store.finish_answer(&worker).await?;
+    store.deliver_pending_reports().await?;
+    assert_eq!(claim(&store).await?.chat_id, "top");
+    assert_eq!(store.task_reports(&task.id, None, 10).await?.0.len(), 3);
     Ok(())
 }
 

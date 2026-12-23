@@ -35,6 +35,7 @@ mod simulation;
 mod requests;
 pub(crate) mod responsibilities;
 mod runs;
+mod run_usage;
 mod secret_backfill;
 pub(crate) mod secret_history;
 mod shutdown;

@@ -7,7 +7,7 @@ use crate::error::{Fault, Result};
 use crate::provider::{self, Prompt, RegistryReply};
 use crate::store::Summary;
 use crate::store::agent_architecture::AgentArchitectureSettings;
-use crate::types::{Chat, Item, now};
+use crate::types::{Chat, Item, Run, now};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -103,6 +103,7 @@ impl Service {
     pub(super) async fn checkpoint_history(
         &self,
         chat: &Chat,
+        run: &Run,
         budget: usize,
         selected: &RegistryReply,
         settings: AgentArchitectureSettings,
@@ -128,16 +129,13 @@ impl Service {
 
         // Fold chronologically from `through_seq` so long backlogs do not skip
         // early user messages when more than HISTORY_PAGE messages accumulated.
-        let mut older = self
+        let older = self
             .store
             .message_range_asc(&chat.id, checkpoint.through_seq, before, HISTORY_PAGE + 1)
             .await?;
-        if older.len() > HISTORY_PAGE as usize {
-            older.truncate(HISTORY_PAGE as usize);
-        }
-        let Some(through) = older.last().map(|message| message.seq) else {
+        if older.is_empty() {
             return window.into_history(&checkpoint, limits);
-        };
+        }
         // Pass the raw checkpoint body without the outer header, so repeated
         // compactions do not echo nested "Subwake context checkpoint..." headers.
         let previous = if checkpoint.text.is_empty()
@@ -151,7 +149,12 @@ impl Service {
         let source_budget = budget
             .saturating_sub(previous.len() + 512)
             .min(MAX_SOURCE_BYTES);
-        let text = transcript::render(older, source_budget, false)?;
+        let Some(page) = transcript::page(&older, source_budget)? else {
+            return window.into_history(&checkpoint, limits);
+        };
+        drop(older);
+        let through = page.through;
+        let text = page.text;
         let workdir = if chat.project_id.is_some() {
             Some(self.store.workspace(chat).await?)
         } else {
@@ -167,7 +170,7 @@ impl Service {
             )
             .await;
         let result = self
-            .summarize_checkpoint(previous, text, limits.note, selected)
+            .summarize_checkpoint(run, previous, text, limits.note, selected)
             .await;
         let mut next = checkpoint.clone();
         next.updated_at = now().max(checkpoint.updated_at + 1);
@@ -236,6 +239,7 @@ impl Service {
 
     async fn summarize_checkpoint(
         &self,
+        run: &Run,
         previous: String,
         records: String,
         limit: usize,
@@ -272,6 +276,7 @@ impl Service {
         )
         .await
         .map_err(|_| Fault::upstream("context compaction timed out"))??;
+        self.store.account_helper(run, "checkpoint", &reply.usage).await;
         let text = reply.text.trim();
         if text.is_empty() || !reply.calls.is_empty() {
             return Err(Fault::upstream(
@@ -280,7 +285,8 @@ impl Service {
         }
         tracing::info!(
             model = %selected.model.id,
-            usage = %reply.usage,
+            input = ?reply.usage["input_tokens"].as_u64(),
+            output = ?reply.usage["output_tokens"].as_u64(),
             "Subwake checkpoint model completed"
         );
         Ok((clip_note(text, limit), reply.usage))

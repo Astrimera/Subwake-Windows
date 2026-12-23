@@ -8000,8 +8000,9 @@
 .cy-context-details {
   position: fixed;
   z-index: 1800;
-  width: min(288px, calc(100vw - 16px));
+  width: min(344px, calc(100vw - 16px));
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 14px 16px;
   border: 1px solid var(--border-subtle);
   border-radius: 16px;
@@ -8016,6 +8017,91 @@
 .cy-context-details .cy-context-checkpoint { padding-top: 9px; border-top: 1px solid var(--border-subtle); }
 .cy-context-details > div > span { text-align: right; overflow-wrap: anywhere; }
 .cy-context-details strong { font-size: 14px; color: var(--fg-primary); }
+.cy-context-details:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cy-run-usage {
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 12px;
+  padding-top: 12px;
+}
+.cy-run-usage + .cy-context-checkpoint { margin-top: 12px; }
+.cy-usage-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cy-usage-switch {
+  display: flex;
+  padding: 3px;
+  gap: 2px;
+  margin-top: 10px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--fg-primary) 7%, transparent);
+}
+.cy-usage-switch button {
+  flex: 1;
+  padding: 5px 4px;
+  min-height: 29px;
+  border: 0;
+  background: transparent;
+  color: var(--fg-secondary);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 7px;
+}
+.cy-usage-switch button:hover { color: var(--fg-primary); }
+.cy-usage-switch button[aria-pressed="true"] {
+  color: var(--fg-primary);
+  background: var(--bg-elevated);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 15%);
+  font-weight: 650;
+}
+.cy-usage-switch button:focus-visible { outline: 2px solid var(--accent); }
+.cy-usage-worker, .cy-usage-task {
+  display: block;
+  width: 100%;
+  margin-top: 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cy-usage-worker {
+  box-sizing: border-box;
+  min-height: 32px;
+  padding: 4px 8px;
+  font: inherit;
+  color: var(--fg-primary);
+  background-color: var(--bg-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  cursor: pointer;
+}
+.cy-usage-worker:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.cy-usage-counts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0;
+}
+.cy-usage-counts dd {
+  color: var(--fg-primary);
+  margin: 3px 0 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+.cy-usage-bar {
+  height: 6px;
+  margin: 7px 0;
+  background: color-mix(in srgb, var(--fg-primary) 14%, transparent);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.cy-usage-bar span { display: block; height: 100%; background: var(--accent); }
+.cy-run-usage p { color: var(--fg-secondary); margin: 8px 0 0; line-height: 1.5; }
 .cy-composer-input-row.is-dot-row { container-type: inline-size; }
 @container (max-width: 430px) {
   .cy-context-meter { padding: 0 4px; }

@@ -123,10 +123,16 @@ pub(super) async fn report(
     if !can_receive && task.supervisor_run_id.is_none() {
         // Work saved by earlier releases can have a worker as its task source.
         delivery::show_only(db, &source.id, seq, report_text).await?;
-    } else if !source.archived
-        && let Some(parent) = delivery::active_supervisor(db, &task).await?
-    {
-        delivery::deliver(db, &parent, seq, &report_text).await?;
+    } else if !source.archived {
+        let parent = delivery::active_supervisor(db, &task).await?;
+        if matches!(update.kind, ReportKind::Progress)
+            && update.key.starts_with("auto-progress:")
+            && delivery::passive_progress(db, parent.as_ref(), &run.id, seq).await?
+        {
+            delivery::show_only(db, &source.id, seq, report_text).await?;
+        } else if let Some(parent) = parent {
+            delivery::deliver(db, &parent, seq, &report_text).await?;
+        }
     }
     Ok(Some(seq))
 }
@@ -480,6 +486,34 @@ impl Store {
 
     pub async fn deliver_pending_reports(&self) -> Result<()> {
         delivery::pending(self).await
+    }
+
+    /// One read-only pass for the common idle case. No reservations are made
+    /// here. Each indicated operation rechecks eligibility under its write
+    /// transaction, including claims and report delivery.
+    pub(crate) async fn prepare_dispatch(&self) -> Result<bool> {
+        let (queued, waiting, ready, reports): (bool, bool, bool, bool) = sqlx::query_as(
+            "SELECT
+                EXISTS(SELECT 1 FROM runs WHERE state='queued' AND cancel_requested=0),
+                EXISTS(SELECT 1 FROM runs WHERE state='waiting_workers' AND cancel_requested=0),
+                EXISTS(SELECT 1 FROM calls c JOIN runs r ON r.id=c.run_id
+                       JOIN tasks t ON t.id=c.wait_task
+                       WHERE c.state='waiting' AND r.state='waiting_workers' AND t.state<>'open'),
+                EXISTS(SELECT 1 FROM delegation_reports r JOIN tasks t ON t.id=r.task_id
+                       JOIN chats c ON c.id=t.source_chat_id
+                       WHERE r.delivered_at IS NULL AND r.retry_at<=? AND c.archived=0)",
+        )
+        .bind(now())
+        .fetch_one(&self.pool)
+        .await?;
+        if reports {
+            self.deliver_pending_reports().await?;
+        }
+        if ready {
+            self.wake_waiters().await?;
+        }
+        let resumed = waiting && self.reconcile_stalled_supervisors().await?;
+        Ok(queued || resumed || ready || reports)
     }
 }
 

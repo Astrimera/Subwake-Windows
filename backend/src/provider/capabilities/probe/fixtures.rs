@@ -38,6 +38,8 @@ pub(super) async fn vision(client: &reqwest::Client, selected: &RegistryReply) -
                     name: format!("{id}.png"),
                     media_type: "image/png".into(),
                     image: Some(format!("data:image/png;base64,{data}")),
+                    source_task: None,
+                    same_image_as: None,
                 },
             )
         })

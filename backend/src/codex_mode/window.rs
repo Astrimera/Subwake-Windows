@@ -296,7 +296,7 @@ impl CodexContextState {
         let items = insert_initial_context_before_last_real_user_or_summary(next.items, initial);
         let used_after = super::truncate::approx_token_count(&self.frozen_base_instructions)
             + self.tool_definition_tokens
-            + super::truncate::estimate_wire_items_tokens(&items);
+            + self.estimate_items(&items);
         store
             .save_codex_window(
                 run,

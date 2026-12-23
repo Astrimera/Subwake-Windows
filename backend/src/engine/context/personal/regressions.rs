@@ -11,6 +11,45 @@ fn user(text: &str) -> Item {
     }
 }
 #[test]
+fn worker_resume_keeps_an_append_only_prefix_and_paired_calls() -> Result<()> {
+    let update = |s: &str| Item::Notice { text: s.into() };
+    let mut messages = vec![
+        row(1, "other", user("prior conversation")),
+        row(2, "a", user("supervise")),
+        row(3, "a", invocation("c")),
+        row(4, "a", update("unrelated notice")),
+        row(5, "a", update("first result")),
+        row(6, "a", result("c", 30)),
+    ];
+    let assemble = |messages: &[Message], reports: &[i64], correction: i64| {
+        let last = reports.last().copied();
+        let mut cleaned = build_clean_recent_window(messages, "a", 4096, 4096, last, vec![], &mut None)?;
+        insert_resume_hint(
+            &mut cleaned,
+            &reports.iter().copied().collect(),
+            correction,
+            advisory("resume"),
+        )?;
+        assemble_personal_history(cleaned, vec![], None, false)
+    };
+    let first = assemble(&messages, &[5], 2)?;
+    assert!(matches!(first[0], Item::User { .. }));
+    assert!(matches!(first[2], Item::Assistant { .. }));
+    assert!(matches!(first[3], Item::Tool { .. }));
+    assert!(matches!(&first[5], Item::Notice { text } if text.contains("resume")));
+    messages.push(row(7, "a", answer("noted")));
+    messages.push(row(8, "a", update("second result")));
+    let second = assemble(&messages, &[5, 8], 2)?;
+    assert_eq!(json!(first), json!(&second[..first.len()]));
+    messages.push(row(9, "a", user("new restriction")));
+    messages.push(row(10, "a", update("third result")));
+    let third = assemble(&messages, &[5, 8, 10], 9)?;
+    assert!(matches!(&third[third.len()-2], Item::Notice { text } if text.contains("resume")));
+    assert!(matches!(&third[third.len()-1], Item::Notice { text } if text == "third result"));
+    Ok(())
+}
+
+#[test]
 fn native_recall_only_targets_the_original_visible_input() {
     let history = [user("OrbitMap"), answer("ok"), user("继续"), user("Unrelated")];
     assert_eq!(
@@ -81,7 +120,7 @@ fn report_recalls_own_task_but_respects_later_cross_run_corrections() {
             text: "report".into(),
         },
     ));
-    let items = build_clean_recent_window(&m, "a", 24576, 8192, Some(36), vec![]).unwrap();
+    let items = build_clean_recent_window(&m, "a", 24576, 8192, Some(36), vec![], &mut None).unwrap();
     assert_eq!(user_order(&items), [1, 3, 35]);
     assert!(matches!(items.last(), Some((36, Item::Notice { .. }))));
     assert_eq!(recall_query(&m, "a"), Some((1, "publish A".into())));
@@ -99,14 +138,14 @@ fn huge_last_result_and_interleaved_input_do_not_split_exchange_or_discard_edits
         row(4, "b", user("newer restriction")),
         row(5, "a", result("c", 64000)),
     ];
-    let items = build_clean_recent_window(&m, "a", 2048, 1024, None, vec![]).unwrap();
+    let items = build_clean_recent_window(&m, "a", 2048, 1024, None, vec![], &mut None).unwrap();
     assert_eq!(user_order(&items), [1, 2, 4]);
     let idx = items.iter().position(|(s, _)| *s == 3).unwrap();
     assert!(
         matches!(&items[idx+1],(5,Item::Tool{call_id,output,..}) if call_id=="c" && output["truncated"]==true && output["message_seq"]==5)
     );
     assert!(group_bytes(&items) <= 3072);
-    assert!(build_clean_recent_window(&m, "a", 2048, 25, None, vec![]).is_err());
+    assert!(build_clean_recent_window(&m, "a", 2048, 25, None, vec![], &mut None).is_err());
 }
 
 #[test]
@@ -117,7 +156,7 @@ fn quoted_steer_inside_an_exchange_follows_its_complete_results() {
         row(3, "a", user("change A")),
         row(4, "a", result("c", 64000)),
     ];
-    let grouped = build_clean_recent_window(&m, "a", 0, 2048, None, vec![]).unwrap();
+    let grouped = build_clean_recent_window(&m, "a", 0, 2048, None, vec![], &mut None).unwrap();
     assert_eq!(
         grouped.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
         [1, 2, 4, 3]
@@ -154,7 +193,7 @@ fn latest_exchange_has_priority_over_optional_history_and_recall() {
     let mandatory = item_content_bytes(&messages[1].item) + item_content_bytes(&messages[4].item);
     let prior = dialogue_budget(8192, 8192, mandatory, 0, exchange);
     let window =
-        build_clean_recent_window(&messages, "a", prior, 8192 - prior, Some(5), vec![]).unwrap();
+        build_clean_recent_window(&messages, "a", prior, 8192 - prior, Some(5), vec![], &mut None).unwrap();
     assert!(
         matches!(&window[2], (4, Item::Tool { output, .. }) if output["text"].as_str().unwrap().len() == 7200)
     );
@@ -184,14 +223,46 @@ fn newer_user_input_can_borrow_space_from_optional_history() {
     let exchange = latest_exchange_bytes(&m, "a", Some(5));
     let prior = dialogue_budget(65536, 65536, 100, latest, exchange);
     assert_eq!(prior, latest);
-    let items = build_clean_recent_window(&m, "a", prior, 65536 - prior, Some(5), vec![]).unwrap();
+    let items = build_clean_recent_window(&m, "a", prior, 65536 - prior, Some(5), vec![], &mut None).unwrap();
     assert_eq!(user_order(&items), [1, 4]);
     assert!(items.iter().any(|(s, item)| *s == 4
         && matches!(item, Item::User {text,..} if text.ends_with("do not publish"))));
     assert_eq!(items.last().unwrap().0, 5);
     assert!(group_bytes(&items) <= 65536);
     let prior = dialogue_budget(8192, 8192, 100, latest, exchange);
-    assert!(build_clean_recent_window(&m, "a", prior, 8192 - prior, Some(5), vec![]).is_err());
+    assert!(build_clean_recent_window(&m, "a", prior, 8192 - prior, Some(5), vec![], &mut None).is_err());
+}
+
+#[test]
+fn trace_pressure_advances_in_batches_without_losing_corrections() -> Result<()> {
+    let mut trace = vec![row(1, "a", user("initial task"))];
+    let mut cut = None;
+    let mut previous = Vec::new();
+    let mut changes = 0;
+    for i in 1..=90 {
+        let id = i.to_string();
+        trace.push(row(3 * i, "a", invocation(&id)));
+        trace.push(row(3 * i + 1, "a", result(&id, 1100)));
+        if i == 30 {
+            trace.push(row(3 * i + 2, "a", user("do not publish")));
+        }
+        trace.retain(|m| matches!(m.item, Item::User { .. }) || Some(m.seq) > cut);
+        let before = cut;
+        let budget = 32_000 + (i % 3) as usize * 251;
+        let items = build_clean_recent_window(&trace, "a", 0, budget, None, vec![], &mut cut)?;
+        assert!(group_bytes(&items) <= budget);
+        assert!(items.iter().any(|(s, _)| *s == 3 * i + 1));
+        assert_eq!(user_order(&items), if i < 30 { vec![1] } else { vec![1, 92] });
+        if cut == before {
+            assert_eq!(json!(previous), json!(&items[..previous.len()]));
+        } else {
+            assert!(cut > before);
+            changes += 1;
+        }
+        previous = items;
+    }
+    assert!((1..=16).contains(&changes), "cut advanced {changes} times");
+    Ok(())
 }
 
 #[test]
@@ -205,7 +276,7 @@ fn user_revisions_survive_cumulative_tool_pressure() {
         m.push(row(4 + 2 * i, "a", invocation(&i.to_string())));
         m.push(row(5 + 2 * i, "a", result(&i.to_string(), 32768)));
     }
-    let items = build_clean_recent_window(&m, "a", 24576, 620000, None, vec![]).unwrap();
+    let items = build_clean_recent_window(&m, "a", 24576, 620000, None, vec![], &mut None).unwrap();
     assert_eq!(user_order(&items), [1, 2, 3]);
     assert!(items.iter().any(|(s, _)| *s == 51));
     assert!(!items.iter().any(|(s, _)| *s == 4));
@@ -227,7 +298,7 @@ fn prior_pair_is_retained_and_confirmed_answer_is_not_duplicated() {
         row(41, "a", result("q", 10)),
     ]);
     let refs = vec![(41, advisory("do not duplicate"))];
-    let items = build_clean_recent_window(&m, "a", 24576, 8192, None, refs).unwrap();
+    let items = build_clean_recent_window(&m, "a", 24576, 8192, None, refs, &mut None).unwrap();
     assert_eq!(user_order(&items), [1, 39]);
     assert_eq!(items[1].0, 2);
     assert_eq!(items.iter().filter(|(s, _)| *s == 41).count(), 1);
@@ -277,19 +348,46 @@ async fn independent_pages_survive_300_rows_and_exclude_pending_input() -> anyho
         insert_message(&mut db, "top", Some(&a.id), &result(&c, 12), 11 + i * 2).await?;
     }
     db.commit().await?;
-    let snap = source::load(&store, &a, 620000).await?;
+    let snap = source::load(&store, &a, 620000, None).await?;
     assert!(snap.cut.is_some());
     let texts: Vec<_> = snap.messages.iter().filter_map(user_text).collect();
     assert_eq!(texts, ["old user", "A task", "A correction"]);
-    let items = build_clean_recent_window(&snap.messages, &a.id, 24576, 620000, None, vec![])?;
-    assert!(matches!(&items[1].1,Item::Assistant{text,..} if text=="old answer"));
+    let mut cut = snap.cut;
+    let items = build_clean_recent_window(&snap.messages, &a.id, 24576, 620000, None, vec![], &mut cut)?;
+    assert!(matches!(&items[2].1,Item::Assistant{text,..} if text=="old answer"));
     assert_eq!(user_order(&items).len(), 3);
     assert_eq!(
         items
             .iter()
             .filter(|(_, i)| matches!(i, Item::Tool { .. }))
             .count(),
-        150
+        120
     );
+    // The following 30 exchanges fill the freed page without shifting its start.
+    let mut db = store.pool.begin().await?;
+    for i in 151..181 {
+        let c = i.to_string();
+        insert_message(&mut db, "top", Some(&a.id), &invocation(&c), 10 + i * 2).await?;
+        insert_message(&mut db, "top", Some(&a.id), &result(&c, 12), 11 + i * 2).await?;
+    }
+    db.commit().await?;
+    let more = source::load(&store, &a, 620000, cut).await?;
+    assert_eq!(more.cut, cut);
+    let after = build_clean_recent_window(&more.messages, &a.id, 24576, 620000, None, vec![], &mut cut)?;
+    assert_eq!(json!(items), json!(&after[..items.len()]));
+    assert_eq!(after.iter().filter(|(_, i)| matches!(i, Item::Tool { .. })).count(), 150);
+    let world = super::super::world_state::WorldStateRegistry::default();
+    let mut chat = store.chat("top").await?;
+    world.keep_trace_cut(&chat, &a, cut.unwrap()).await;
+    assert_eq!(world.trace_cut(&chat, &a).await, cut);
+    assert_eq!(world.trace_cut(&chat, &old).await, None);
+    let mut switched = a.clone();
+    switched.model_id.push_str("-other");
+    assert_eq!(world.trace_cut(&chat, &switched).await, None);
+    chat.history_revision += 1;
+    assert_eq!(world.trace_cut(&chat, &a).await, None);
+    world.reset_chat("top").await;
+    chat.history_revision -= 1;
+    assert_eq!(world.trace_cut(&chat, &a).await, None);
     Ok(())
 }

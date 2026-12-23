@@ -1,15 +1,17 @@
 use super::Service;
 use crate::error::Result;
 use crate::provider::RegistryReply;
+use crate::types::Run;
 use std::time::Duration;
 
 impl Service {
     pub(super) async fn context_summary(
         &self,
-        chat: &str,
+        run: &Run,
         before: i64,
         model: &RegistryReply,
     ) -> Result<Option<String>> {
+        let chat = run.chat_id.as_str();
         let target: Option<i64> =
             sqlx::query_scalar("SELECT MAX(seq) FROM messages WHERE chat_id=? AND seq<?")
                 .bind(chat)
@@ -23,7 +25,7 @@ impl Service {
         let compact = async {
             for _ in 0..3 {
                 let Some(summary) = self
-                    .update_summary(chat, "context", before, Some(model))
+                    .update_summary(chat, "context", before, Some((model, run)))
                     .await?
                 else {
                     break;

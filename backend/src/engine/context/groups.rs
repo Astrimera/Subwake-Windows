@@ -75,15 +75,31 @@ pub(crate) fn item_content_bytes(item: &Item) -> usize {
         Item::Assistant { text, calls, .. } => {
             let call_bytes: usize = calls
                 .iter()
-                .map(|call| call.id.len() + call.name.len() + call.arguments.len() + 32)
+                .map(|call| call.id.len() + call.name.len() + call.arguments.len() + 64)
                 .sum();
-            text.len() + call_bytes + 32
+            // Text and tool calls are separate Responses input items.
+            text.len() + call_bytes + if text.is_empty() { 16 } else { 96 }
         }
         Item::Tool {
             call_id,
             name,
             output,
-        } => call_id.len() + name.len() + output.to_string().len() + 32,
+        } => {
+            // Structured output is a JSON string inside the wire envelope.
+            // Captures also carry an attachment message or an omission note.
+            // Charge the same framing cost either way, so an image rotation
+            // cannot move the text-history boundary by itself.
+            let json = output.to_string();
+            let escapes = json.bytes().filter(|ch| matches!(ch, b'"' | b'\\')).count();
+            let media = if crate::files::context::is_capture(name)
+                && output["artifact_files"].as_array().is_some_and(|ids| !ids.is_empty())
+            {
+                164
+            } else {
+                0
+            };
+            call_id.len() + name.len() + json.len() + escapes + 56 + media
+        }
         Item::Notice { text } => text.len() + 48,
     }
 }

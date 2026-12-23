@@ -9,6 +9,7 @@ use super::super::{
 };
 use crate::agents::Tier;
 use crate::error::{Fault, Result};
+use crate::orchestration::{ProgressWakeups, read_global};
 use crate::provider::capabilities::selection;
 use crate::types::{Input, Item, Run, id, now};
 use serde_json::json;
@@ -19,6 +20,44 @@ struct Pending {
     seq: i64,
     task_id: String,
     detail: String,
+    child_run_id: String,
+    automatic: bool,
+}
+
+// Keep the first two updates responsive. A burst across many children then
+// shares this budget, even if the supervisor has just restarted.
+const AUTO_WAKE_WINDOW_MS: i64 = 15 * 60_000;
+
+pub(super) async fn passive_progress(
+    db: &mut SqliteConnection,
+    parent: Option<&Run>,
+    child_run_id: &str,
+    seq: i64,
+) -> Result<bool> {
+    match read_global(db).await?.progress_wakeups {
+        ProgressWakeups::All => return Ok(false),
+        ProgressWakeups::ManualOnly => return Ok(true),
+        ProgressWakeups::Adaptive => {}
+    }
+    // On unarchive/retry a later report may already supersede this one.
+    // Count only routed auto updates. A visible-only notice cannot consume
+    // budget or continually postpone the next update. Also count this child
+    // across standalone follow-up runs without coupling unrelated chats.
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM delegation_reports WHERE child_run_id=?1 AND seq>?2)
+             OR EXISTS(
+               SELECT 1 FROM delegation_reports WHERE wake_run_id IS NOT NULL
+                 AND (wake_run_id=?3 OR child_run_id=?1)
+                 AND kind='progress' AND report_key GLOB 'auto-progress:*'
+                 AND delivered_at>?4 LIMIT 1 OFFSET 1
+             )",
+    )
+    .bind(child_run_id)
+    .bind(seq)
+    .bind(parent.map(|r| r.id.as_str()))
+    .bind(now() - AUTO_WAKE_WINDOW_MS)
+    .fetch_one(db)
+    .await?)
 }
 
 pub(super) async fn active_supervisor(
@@ -118,7 +157,9 @@ pub(super) async fn pending(store: &Store) -> Result<()> {
     };
     let mut tx = store.write().await?;
     let records: Vec<Pending> = sqlx::query_as(
-        "SELECT r.seq,r.task_id,r.detail FROM delegation_reports r
+        "SELECT r.seq,r.task_id,r.detail,r.child_run_id,
+                (r.kind='progress' AND r.report_key GLOB 'auto-progress:*') AS automatic
+         FROM delegation_reports r
          JOIN tasks t ON t.id=r.task_id JOIN chats c ON c.id=t.source_chat_id
          WHERE r.delivered_at IS NULL AND r.retry_at<=? AND r.seq>=? AND c.archived=0
          ORDER BY r.seq LIMIT 24",
@@ -132,7 +173,14 @@ pub(super) async fn pending(store: &Store) -> Result<()> {
             continue;
         }
         let task = require_task(&mut tx, &record.task_id).await?;
-        if let Some(parent) = active_supervisor(&mut tx, &task).await? {
+        let parent = active_supervisor(&mut tx, &task).await?;
+        if record.automatic
+            && passive_progress(&mut tx, parent.as_ref(), &record.child_run_id, record.seq).await?
+        {
+            show_only(&mut tx, &task.source_chat_id, record.seq, record.detail).await?;
+            continue;
+        }
+        if let Some(parent) = parent {
             deliver(&mut tx, &parent, record.seq, &record.detail).await?;
             continue;
         }

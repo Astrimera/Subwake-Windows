@@ -21,6 +21,8 @@ pub(super) struct Window {
     steps: u64,
     input: u64,
     cached: u64,
+    #[serde(default)]
+    unknown_cache: u64,
     output: u64,
     missing: u64,
     paused: bool,
@@ -34,16 +36,25 @@ impl Window {
     fn add(&mut self, usage: &Value) {
         let metrics = UsageMetrics::extract(usage);
         let input = metrics.input_tokens.unwrap_or(0);
-        let cached = metrics
-            .cached_tokens
-            .or_else(|| usage["cached_tokens"].as_u64());
-        self.steps += 1;
-        self.missing += u64::from(input == 0);
+        let cached = metrics.cached_tokens.filter(|&value| value <= input);
+        if cached.is_none() {
+            self.unknown_cache = self.unknown_cache.saturating_add(input);
+        }
+        self.steps = self.steps.saturating_add(1);
+        self.missing = self.missing.saturating_add(u64::from(input == 0));
         self.input = self.input.saturating_add(input);
         self.cached = self.cached.saturating_add(cached.unwrap_or(0).min(input));
         self.output = self
             .output
             .saturating_add(metrics.output_tokens.unwrap_or(0));
+    }
+
+    pub(super) fn account_helper(&mut self, usage: &Value) {
+        // A background response must not resume a paused segment or race the
+        // real tool call. Check the threshold at the next acting completion.
+        if !self.paused {
+            self.add(usage);
+        }
     }
 
     fn excessive(&self) -> bool {
@@ -72,8 +83,16 @@ impl Window {
                 format!("含缓存的总用量已达 {} 万 token", TOTAL_LIMIT / 10_000),
             )
         };
+        let unknown = if self.unknown_cache > 0 {
+            format!(
+                "其中 {} 个输入 token 未返回缓存统计，保护阈值按未命中计算。",
+                self.unknown_cache
+            )
+        } else {
+            String::new()
+        };
         let text = format!(
-            "电脑或浏览器操作已暂停。{reason}。本段共 {} 轮，未缓存输入 {}，缓存输入 {}，输出 {}。继续将重新计数，工具权限仍单独检查。拒绝将停止本次任务。",
+            "电脑或浏览器操作已暂停。{reason}。本段共 {} 轮，按未缓存计入的输入 {}，缓存输入 {}，输出 {}。{unknown}继续将重新计数，工具权限仍单独检查。拒绝将停止本次任务。",
             self.steps,
             self.fresh(),
             self.cached,
@@ -84,27 +103,9 @@ impl Window {
     }
 }
 
-/// Keep the running totals in the same durable event as the provider usage.
-/// Only look up the last sample, never rescan the transcript on every step.
-pub(super) async fn account(
-    db: &mut SqliteConnection,
-    run: &Run,
-    usage: &Value,
-    calls: &[Call],
-) -> Result<Option<Window>> {
-    let previous: Option<String> = if run.steps == 0 {
-        None
-    } else {
-        sqlx::query_scalar(
-            "SELECT json_extract(data,'$.visual_usage') FROM events
-             WHERE chat_id=? AND kind='model.completed' AND run_id=? ORDER BY seq DESC LIMIT 1",
-        )
-        .bind(&run.chat_id)
-        .bind(&run.id)
-        .fetch_optional(&mut *db)
-        .await?
-        .flatten()
-    };
+/// Advance only the current visual segment. The lifetime run counters in
+/// run_usage survive an explicit resume and are never reset by this guard.
+pub(super) fn account(previous: Option<Window>, usage: &Value, calls: &[Call]) -> Option<Window> {
     let visual_call = calls.iter().any(|c| {
         matches!(
             c.name.as_str(),
@@ -112,9 +113,9 @@ pub(super) async fn account(
         )
     });
     let mut window = match previous {
-        Some(raw) => serde_json::from_str::<Window>(&raw)?,
+        Some(window) => window,
         None if visual_call => Window::default(),
-        None => return Ok(None),
+        None => return None,
     };
     // A paused run cannot sample again until the user explicitly resumes it.
     if window.paused {
@@ -124,7 +125,7 @@ pub(super) async fn account(
     // A final answer needs no extra approval. Hold the first real pending
     // call; no synthetic tool result is inserted into the prompt.
     window.paused = !calls.is_empty() && window.excessive();
-    Ok(Some(window))
+    Some(window)
 }
 
 pub(super) async fn pause_if_needed(
@@ -226,7 +227,7 @@ mod tests {
     #[test]
     fn limits_include_cached_traffic_and_missing_usage() {
         let mut window = Window::default();
-        window.add(&json!({"input_tokens":TOTAL_LIMIT-1,"input_tokens_details":{"cached_tokens":TOTAL_LIMIT}}));
+        window.add(&json!({"input_tokens":TOTAL_LIMIT-1,"input_tokens_details":{"cached_tokens":TOTAL_LIMIT-1}}));
         assert_eq!(window.fresh(), 0);
         assert!(!window.excessive());
         window.add(&json!({"input_tokens":1,"cached_tokens":1}));
@@ -239,6 +240,44 @@ mod tests {
         }
         assert!(missing.excessive());
         assert_eq!(missing.detail()["trigger"], "missing");
+        let mut invalid = Window::default();
+        invalid.add(&json!({"input_tokens": 15, "cached_tokens": 16}));
+        assert_eq!(invalid.fresh(), 15);
+        assert_eq!(invalid.unknown_cache, 15);
+    }
+
+    #[tokio::test]
+    async fn compaction_counts_toward_visual_protection_without_manufacturing_approvals()
+    -> Result<()> {
+        let (_dir, store) = fresh().await?;
+        store.submit("top", prompt("usage", "inspect")).await?;
+        let run = claim(&store).await?;
+        store.apply_inputs(&run).await?;
+        reply(
+            &store,
+            &run,
+            &[crate::browser::TOOL],
+            json!({"input_tokens":900_000}),
+        )
+        .await?;
+        let first = store.next_call(&run).await?.unwrap();
+        store.finish_call(&run, &first, &json!({"ok":true})).await?;
+        store
+            .account_helper(&run, "ledger", &json!({"input_tokens":100_000}))
+            .await;
+        assert!(store.approvals(true).await?.is_empty());
+        reply(&store, &run, &["list_files"], json!({"input_tokens":40})).await?;
+        let cards = store.approvals(true).await?;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["detail"]["usage"]["input"], 1_000_040);
+        store
+            .account_helper(&run, "ledger", &json!({"input_tokens":70}))
+            .await;
+        let current = store.latest_run_usage("top").await?;
+        assert_eq!(current["visual"]["paused"], true);
+        assert_eq!(current["visual"]["input"], 1_000_040);
+        assert_eq!(current["total"]["input"], 1_000_110);
+        Ok(())
     }
 
     #[tokio::test]
@@ -259,6 +298,24 @@ mod tests {
         assert!(store.approvals(true).await?.is_empty());
         let first = store.next_call(&run).await?.unwrap();
         store.finish_call(&run, &first, &json!({"ok":true})).await?;
+        // A dormant visual worker can lose its last SSE event when a busy
+        // sibling fills the log before restart. The guard must not lose usage.
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<1001)
+             INSERT INTO events(kind,data,created_at) SELECT 'other.chat','{}',i FROM n",
+        )
+        .execute(&store.pool)
+        .await?;
+        assert!(store.prune_old_events(1000).await? > 0);
+        assert_eq!(store.latest_context_usage("top").await?["used"], 1_200_000);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM events WHERE kind='model.completed'"
+            )
+            .fetch_one(&store.pool)
+            .await?,
+            0
+        );
         reply(&store, &run, &["run_command", "list_files"], json!({
             "prompt_tokens":600_000,"prompt_tokens_details":{"cached_tokens":100_010},"completion_tokens":10
         })).await?;
@@ -327,6 +384,14 @@ mod tests {
             store.approvals(true).await?[0]["detail"]["usage"]["input"],
             FRESH_LIMIT
         );
+        let usage = store.latest_run_usage("top").await?;
+        assert_eq!(usage["direct"]["requests"], 4);
+        assert_eq!(usage["direct"]["input"], 2_800_000);
+        assert_eq!(usage["direct"]["measured_input"], 1_800_000);
+        assert_eq!(usage["direct"]["cached"], 800_010);
+        assert_eq!(usage["direct"]["output"], 10);
+        assert_eq!(usage["visual"]["unknown_cache"], FRESH_LIMIT);
+        assert_eq!(usage["visual"]["steps"], 2);
         Ok(())
     }
 

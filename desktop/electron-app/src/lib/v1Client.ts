@@ -233,6 +233,10 @@ export const v1Api = {
     v1Call<{ context_usage?: import("../types/protocol").ContextUsage | null }>(
       "GET", '/chats/' + enc(chatId) + '?include_context=true' + (modelId ? '&context_model=' + enc(modelId) : '')
     ),
+  chatRunUsage: (chatId: string, signal?: AbortSignal) =>
+    v1Call<{ run_usage?: import("../types/protocol").RunUsage | null }>(
+      "GET", `/chats/${enc(chatId)}?include_usage=true`, undefined, { signal }
+    ),
   getChat: (chatId: string) => v1Call<V1Chat>("GET", `/chats/${enc(chatId)}`),
   branchChat: (id: string, at_message_seq: number, title: string, expected_history_revision: number) =>
     v1Call<V1Chat>("POST", `/chats/${enc(id)}/fork`,

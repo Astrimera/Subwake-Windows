@@ -104,6 +104,9 @@ impl Service {
         let mut failed_dispatches = 0;
         let mut failure: anyhow::Result<()> = Ok(());
         while !self.shutdown.is_cancelled() {
+            // Subscribe before reading the queues. A commit between a negative
+            // preflight and select must wake us immediately, not one tick later.
+            let changed = self.store.changed.notified();
             if let Err(error) = self.dispatch(&mut running).await {
                 tracing::error!(%error,"Subwake could not claim work");
                 failed_dispatches += 1;
@@ -120,7 +123,7 @@ impl Service {
             }
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
-                _ = self.store.changed.notified() => {},
+                _ = changed => {},
                 result = running.join_next(), if !running.is_empty() => {
                     match result {
                         Some(Ok(Err(error))) => { failure = Err(error.into()); break; }
@@ -149,9 +152,9 @@ impl Service {
     }
 
     async fn dispatch(self: &Arc<Self>, running: &mut JoinSet<Result<()>>) -> Result<()> {
-        self.store.deliver_pending_reports().await?;
-        self.store.wake_waiters().await?;
-        self.store.reconcile_stalled_supervisors().await?;
+        if !self.store.prepare_dispatch().await? {
+            return Ok(());
+        }
         let slots = [
             (RunLane::Coordinator, 1),
             (RunLane::Manager, self.workers.min(4)),

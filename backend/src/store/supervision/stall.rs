@@ -393,10 +393,17 @@ pub(crate) async fn evaluate_before_suspend(
 }
 
 impl Store {
-    pub async fn reconcile_stalled_supervisors(&self) -> Result<()> {
+    pub(crate) async fn reconcile_stalled_supervisors(&self) -> Result<bool> {
         let waiting_ids: Vec<String> = sqlx::query_scalar(
             "SELECT r.id FROM runs r
              WHERE r.state='waiting_workers' AND r.cancel_requested=0
+               AND NOT EXISTS(
+                 SELECT 1 FROM tasks t JOIN runs child ON child.id=t.active_run_id
+                 WHERE t.supervisor_run_id=r.id
+                   AND child.state IN ('running','waiting_approval','waiting_workers','needs_recovery')
+                   AND NOT EXISTS(SELECT 1 FROM commitment_links l
+                       WHERE l.target_run_id=child.id AND l.role='dispatch')
+               )
                AND NOT EXISTS(
                  SELECT 1 FROM calls c WHERE c.run_id=r.id AND c.state='waiting'
                )
@@ -412,7 +419,7 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         if waiting_ids.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let mut tx = self.write().await?;
         let mut mutated = false;
@@ -464,6 +471,6 @@ impl Store {
         if mutated {
             self.commit(tx).await?;
         }
-        Ok(())
+        Ok(mutated)
     }
 }

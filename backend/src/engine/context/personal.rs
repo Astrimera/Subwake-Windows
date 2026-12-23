@@ -201,12 +201,14 @@ impl Service {
         budget: usize,
         focus: Option<Focus>,
     ) -> Result<Vec<Item>> {
+        let previous_cut = self.world_state.trace_cut(chat, active_run).await;
         let source::Snapshot {
             messages,
             through,
-            report,
-            cut,
-        } = source::load(&self.store, active_run, budget).await?;
+            reports,
+            mut cut,
+        } = source::load(&self.store, active_run, budget, previous_cut).await?;
+        let report = reports.last().copied();
         let id = active_run.id.as_str();
         // Explicit cards and worker events select their own context. A bare
         // "continue" on a card cannot inherit a different task's topic.
@@ -278,12 +280,10 @@ impl Service {
         if interleaved {
             context.push_str("Concurrent tasks share this chat. The marked inputs belong to the resumed task. Other turns are chronological context. Respect later corrections, and do not act on unrelated requests again.\n");
         }
-        if report.is_some_and(|r| last_own_user.is_none_or(|u| r > u.seq)) {
-            context.push_str("This task resumed on a worker report. Use the reported outcome. Do not redispatch the original request or repeat completed actions.\n");
-        }
-        if let Some(end) = cut {
-            context.push_str(&format!("Older execution details through message #{end} were omitted. Earlier user inputs are retained separately. Use read_chat with a message sequence for details.\n"));
-        }
+        let last_user_seq = last_own_user.map_or(0, |u| u.seq);
+        let resume = report.filter(|seq| *seq > last_user_seq).map(|_| {
+            advisory("This task resumed on a worker report. Use the reported outcome. Do not redispatch the original request or repeat completed actions.\n")
+        });
         if !context.is_empty() {
             // Before the trigger, never after the final tool or worker result.
             refs.push((0, advisory(&context)));
@@ -303,7 +303,7 @@ impl Service {
                 cost
             })
             .sum();
-        let ref_cost = group_bytes(&refs);
+        let ref_cost = group_bytes(&refs) + resume.as_ref().map_or(0, item_content_bytes);
         // Optional hints yield to user edits and the latest complete exchange.
         let latest_bytes = latest_intervening.map_or(0, |m| item_content_bytes(&m.item));
         let exchange = latest_exchange_bytes(&messages, id, report);
@@ -336,20 +336,27 @@ impl Service {
         }
         let available = budget.saturating_sub(reserved + ref_cost);
         let prior = dialogue_budget(budget, available, mandatory, latest_bytes, exchange);
-        let cleaned = build_clean_recent_window(
+        let mut cleaned = build_clean_recent_window(
             &messages,
             id,
             prior,
             available.saturating_sub(prior),
             report,
             refs,
+            &mut cut,
         )?;
+        if let Some(hint) = resume {
+            insert_resume_hint(&mut cleaned, &reports, last_user_seq, hint)?;
+        }
         let history = assemble_personal_history(cleaned, material, splice, required)?;
         let used: usize = history.iter().map(item_content_bytes).sum();
         if used > budget {
             return Err(Fault::invalid(
                 "Coordinator inputs and required evidence exceed the context window. Choose a larger context model.",
             ));
+        }
+        if let Some(through) = cut.filter(|c| Some(*c) != previous_cut) {
+            self.world_state.keep_trace_cut(chat, active_run, through).await;
         }
         tracing::debug!(run=%id, through, interleaved, report, cut, used, budget, "compiled coordinator timeline");
         Ok(history)
@@ -409,6 +416,27 @@ fn advisory(text: &str) -> Item {
             "<reference_context_update authority=\"advisory_only\">\n{text}\n</reference_context_update>"
         ),
     }
+}
+
+/// Anchor the reminder once, at the first *visible* report after the last user
+/// correction. Prepending it to the transcript discards the whole input cache.
+/// Moving it to each new report would also keep rewriting previous exchanges.
+fn insert_resume_hint(
+    cleaned: &mut Vec<(i64, Item)>,
+    reports: &BTreeSet<i64>,
+    last_user: i64,
+    hint: Item,
+) -> Result<()> {
+    let index = cleaned
+        .iter()
+        .position(|(seq, item)| {
+            *seq > last_user && reports.contains(seq) && matches!(item, Item::Notice { .. })
+        })
+        .ok_or_else(|| Fault::conflict("Missing coordinator report in the current window"))?;
+    // Grouping has already moved interleaved notices past all call outputs.
+    // The trigger itself remains the last item with this sequence number.
+    cleaned.insert(index, (cleaned[index].0, hint));
+    Ok(())
 }
 
 /// Attach current references at an atomic boundary before the trigger.
@@ -545,6 +573,7 @@ fn build_clean_recent_window(
     active_budget: usize,
     report: Option<i64>,
     refs: Vec<(i64, Item)>,
+    cut: &mut Option<i64>,
 ) -> Result<Vec<(i64, Item)>> {
     let first = messages
         .iter()
@@ -698,7 +727,13 @@ fn build_clean_recent_window(
     let latest_exchange = groups
         .iter()
         .rposition(|g| matches!(g[0].1, Item::Assistant { .. }));
-    let mut gap = None;
+    // A sliding byte suffix invalidates the entire prompt after every tool.
+    // Advance a monotone cursor only on overflow. A quarter of the *optional*
+    // trace is headroom, never a reason to drop a user or the latest exchange.
+    let reserve = remaining / 4;
+    let minimum = latest_exchange.unwrap_or(group_count.saturating_sub(1));
+    let mut optional = Vec::<(usize, usize, i64)>::new();
+    let hint_cost = cut.map_or(0, |seq| item_content_bytes(&trace_hint(seq)));
     for (i, g) in groups.iter_mut().enumerate().rev() {
         if keep.contains(&i) {
             continue;
@@ -721,17 +756,26 @@ fn build_clean_recent_window(
                 ));
             }
         }
-        if bytes > remaining {
-            gap = Some(g.last().unwrap().0);
+        if bytes > remaining || (i < minimum && bytes + hint_cost > remaining) {
+            let mut last = g.last().unwrap().0;
+            while remaining < reserve
+                && let Some(&(j, size, seq)) = optional.last()
+                && j < minimum
+            {
+                optional.pop();
+                keep.remove(&j);
+                remaining += size;
+                last = last.max(seq);
+            }
+            *cut = Some(last.max(cut.unwrap_or_default()));
             break;
         }
         remaining -= bytes;
         keep.insert(i);
+        optional.push((i, bytes, g.last().unwrap().0));
     }
-    if let Some(seq) = gap {
-        let notice = advisory(&format!(
-            "Earlier execution details were trimmed near #{seq}. User inputs were retained. Read exact tool results using read_chat by message sequence."
-        ));
+    if let Some(seq) = *cut {
+        let notice = trace_hint(seq);
         if item_content_bytes(&notice) <= remaining {
             timeline.push(vec![(0, notice)]);
         }
@@ -748,6 +792,12 @@ fn build_clean_recent_window(
     }
     timeline.sort_by_key(|g| g[0].0);
     Ok(timeline.into_iter().flatten().collect())
+}
+
+fn trace_hint(seq: i64) -> Item {
+    advisory(&format!(
+        "Earlier execution details were trimmed near #{seq}. User inputs were retained. Read exact tool results using read_chat by message sequence."
+    ))
 }
 
 #[cfg(test)]
@@ -859,7 +909,7 @@ mod tests {
         ];
 
         let cleaned =
-            build_clean_recent_window(&messages, "active-run", 24 * 1024, 64 * 1024, None, vec![])
+            build_clean_recent_window(&messages, "active-run", 24 * 1024, 64 * 1024, None, vec![], &mut None)
                 .unwrap();
         let seqs: Vec<i64> = cleaned.iter().map(|(s, _)| *s).collect();
         assert_eq!(seqs, vec![4, 5, 7, 8, 9]);
@@ -958,7 +1008,7 @@ mod tests {
         // Tight active_budget (1200 bytes) forces Exchange 1 (4KB) to be trimmed,
         // while keeping prior completed turns (1, 2), origin user (10), and Exchange 2 (14, 15).
         let cleaned =
-            build_clean_recent_window(&messages, "long-run", 8 * 1024, 1200, None, vec![]).unwrap();
+            build_clean_recent_window(&messages, "long-run", 8 * 1024, 1200, None, vec![], &mut None).unwrap();
         // Orphan tool output (seq 11) must NEVER appear
         assert!(!cleaned.iter().any(|(_, item)| matches!(
             item,

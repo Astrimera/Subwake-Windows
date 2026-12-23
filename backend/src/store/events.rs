@@ -5,6 +5,69 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
+macro_rules! context_events {
+    () => {
+        "kind IN ('model.completed','context.compacted','chat.rewound','chat.messages_deleted','chat.messages_restored')
+         AND NOT (kind='chat.rewound' AND COALESCE(json_extract(data,'$.mode'),'')='files')
+         AND COALESCE(json_extract(data,'$.silent'),0)=0"
+    };
+}
+
+fn context_measurement(kind: &str, raw: &str) -> Result<Value> {
+    let data: Value = serde_json::from_str(raw)?;
+    let usage = &data["usage"];
+    let used = data["tokens_after"]
+        .as_u64()
+        .or_else(|| usage["total_tokens"].as_u64())
+        .or_else(|| {
+            let input = usage["input_tokens"]
+                .as_u64()
+                .or_else(|| usage["prompt_tokens"].as_u64())?;
+            let output = usage["output_tokens"]
+                .as_u64()
+                .or_else(|| usage["completion_tokens"].as_u64())
+                .unwrap_or_default();
+            Some(input.saturating_add(output))
+        });
+    if used.is_none() && (kind != "model.completed" || !data["model_id"].is_string()) {
+        return Ok(Value::Null);
+    }
+    let mut value = json!({"model_id":data["model_id"].as_str(), "used":used, "estimated":kind!="model.completed"});
+    if matches!(kind, "chat.messages_deleted" | "chat.messages_restored") {
+        value["history_only"] = json!(true);
+    }
+    Ok(value)
+}
+
+// Keep one sanitized measurement per chat affected by this trim. This is
+// deliberately off the per-turn path. A rewind supersedes the older value
+// even if it has no replacement estimate yet.
+async fn archive_context_windows(db: &mut SqliteConnection, cutoff: i64) -> Result<()> {
+    let rows = sqlx::query_as::<_, (String, String, String)>(concat!(
+        "SELECT chat_id,kind,data FROM events WHERE seq IN (
+             SELECT MAX(seq) FROM events WHERE seq<=? AND chat_id IS NOT NULL AND ",
+        context_events!(),
+        " GROUP BY chat_id)"
+    ))
+    .bind(cutoff)
+    .fetch_all(&mut *db)
+    .await?;
+    for (chat, kind, raw) in rows {
+        let value = context_measurement(&kind, &raw)?;
+        sqlx::query(
+            "INSERT INTO archived_context_windows(chat_id,history_revision,measurement)
+             SELECT id,history_revision,? FROM chats WHERE id=?
+             ON CONFLICT(chat_id) DO UPDATE SET history_revision=excluded.history_revision,
+               measurement=excluded.measurement",
+        )
+        .bind(value.to_string())
+        .bind(chat)
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
 /// High-frequency streaming event dispatched directly over an in-memory
 /// broadcast channel to connected SSE clients without opening a SQLite
 /// write transaction per chunk. Intentionally omits `seq` so durable SSE
@@ -211,6 +274,7 @@ impl Store {
             return Ok(0);
         }
         let mut tx = self.write().await?;
+        archive_context_windows(&mut tx, cutoff).await?;
         let deleted = sqlx::query("DELETE FROM events WHERE seq <= ?")
             .bind(cutoff)
             .execute(&mut *tx)
@@ -231,41 +295,25 @@ impl Store {
     /// Return only counters for the latest window, never cumulative billing
     /// usage or the private contents of a compaction checkpoint.
     pub(crate) async fn latest_context_usage(&self, chat: &str) -> Result<Value> {
-        let row: Option<(String, String)> = sqlx::query_as(
-            "SELECT kind,data FROM events WHERE chat_id=?
-             AND kind IN ('model.completed','context.compacted','chat.rewound','chat.messages_deleted','chat.messages_restored')
-             AND NOT (kind='chat.rewound' AND COALESCE(json_extract(data,'$.mode'),'')='files')
-             AND COALESCE(json_extract(data,'$.silent'),0)=0 ORDER BY seq DESC LIMIT 1",
+        let row: Option<(String, String)> = sqlx::query_as(concat!(
+            "SELECT kind,data FROM events WHERE chat_id=? AND ",
+            context_events!(),
+            " ORDER BY seq DESC LIMIT 1"
+        ))
+        .bind(chat)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((kind, data)) = row {
+            return context_measurement(&kind, &data);
+        }
+        let archived: Option<String> = sqlx::query_scalar(
+            "SELECT measurement FROM archived_context_windows w JOIN chats c
+             ON c.id=w.chat_id AND c.history_revision=w.history_revision WHERE c.id=?",
         )
         .bind(chat)
         .fetch_optional(&self.pool)
         .await?;
-        let Some((kind, data)) = row else {
-            return Ok(Value::Null);
-        };
-        let data: Value = serde_json::from_str(&data)?;
-        let usage = &data["usage"];
-        let used = data["tokens_after"]
-            .as_u64()
-            .or_else(|| usage["total_tokens"].as_u64())
-            .or_else(|| {
-                Some(
-                    usage["input_tokens"]
-                        .as_u64()
-                        .or_else(|| usage["prompt_tokens"].as_u64())?
-                        .saturating_add(usage["output_tokens"].as_u64()
-                            .or_else(|| usage["completion_tokens"].as_u64())
-                            .unwrap_or_default()),
-                )
-            });
-        let Some(tokens) = used else {
-            return Ok(Value::Null);
-        };
-        let mut value = json!({"model_id":data["model_id"],"used":tokens,"estimated":kind!="model.completed"});
-        if matches!(kind.as_str(), "chat.messages_deleted" | "chat.messages_restored") {
-            value["history_only"] = json!(true);
-        }
-        Ok(value)
+        Ok(archived.as_deref().map(serde_json::from_str).transpose()?.unwrap_or(Value::Null))
     }
 
     pub async fn messages(

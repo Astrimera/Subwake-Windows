@@ -30,6 +30,9 @@ it("shows usage separately from permission and offers resume or stop", () => {
   };
   const card = render(detail);
   assert.match(card, /未缓存输入 999,000，缓存输入 141,000，输出 1,000/);
+  const partial = render({ ...detail, usage: { ...detail.usage, unknown_cache: 90_000 } });
+  assert.match(partial, /未缓存输入 909,000/);
+  assert.match(partial, /90,000 个输入 token 未返回缓存统计/);
   assert.match(card, /继续任务/);
   assert.match(card, /停止任务/);
   assert.doesNotMatch(card, /批准本次|批准并保存规则|checkbox|commandExecution/);

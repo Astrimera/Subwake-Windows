@@ -470,7 +470,8 @@ impl Service {
             }
         }
         let definitions = serde_json::to_vec(tools_for_model)?.len();
-        let bpt = super::context::calibration::bytes_per_token(&chat.id, &selected.model.id);
+        let calibration = super::context::calibration::profile(&chat.id, &selected.model.id);
+        let bpt = calibration.bytes_per_token();
         let window = super::context::calibration::tokens_to_bytes(
             selected.model.spec.context_tokens,
             bpt,
@@ -499,11 +500,20 @@ impl Service {
             }
             history.insert(slot, Item::Notice { text: run_plan });
         }
-        let history_bytes: usize = history
-            .iter()
-            .map(super::context::groups::item_content_bytes)
-            .sum();
-        let payload_bytes = instructions.len() + definitions + history_bytes;
+        let mut payload_bytes = instructions.len() + definitions;
+        let mut at_capture = std::collections::HashMap::new();
+        for item in &history {
+            payload_bytes += super::context::groups::item_content_bytes(item);
+            if selected.model.spec.image_input
+                && let Item::Tool { name, output, .. } = item
+                && crate::files::context::is_capture(name)
+                && let Some(ids) = output["artifact_files"].as_array()
+            {
+                let slots = calibration.image_slots(selected.model.spec.context_tokens, payload_bytes);
+                at_capture.extend(ids.iter().filter_map(Value::as_str).map(|id| (id, slots)));
+            }
+        }
+        let history_bytes = payload_bytes - instructions.len() - definitions;
         let prefix = prefix_fingerprint(&instructions, tools_for_model);
         tracing::debug!(
             run = %run.id,
@@ -516,10 +526,15 @@ impl Service {
             bytes_per_token = bpt,
             "Subwake compiled model context"
         );
+        let image_slots = calibration.image_slots(selected.model.spec.context_tokens, payload_bytes);
         let files = self
             .store
-            .context_files(&chat.id, &history, selected.model.spec.image_input)
+            .context_files_with_limit(
+                &chat.id, &history, selected.model.spec.image_input,
+                crate::files::context::ImageBudget { slots: image_slots, at_capture },
+            )
             .await?;
+        let images = files.values().filter(|file| file.image.is_some()).count();
         let step = run.steps + 1;
         if context_stamp != self.coordinator_stamp(chat, run).await? {
             self.world_state.reset_chat(&chat.id).await;
@@ -627,6 +642,7 @@ impl Service {
             &chat.id,
             &selected.model.id,
             payload_bytes,
+            images,
             &response.usage,
         );
         tracing::debug!(
@@ -635,6 +651,8 @@ impl Service {
             step,
             prefix = %prefix,
             payload_bytes,
+            images,
+            image_slots,
             input_tokens = ?usage_metrics.input_tokens,
             cached_tokens = ?usage_metrics.cached_tokens,
             cache_hit_ratio = ?usage_metrics.cache_hit_ratio(),
@@ -717,6 +735,7 @@ impl Service {
             |_delta| async { Ok(()) },
         )
         .await?;
+        self.store.account_helper(run, "receipt", &reply.usage).await;
         Ok(reply.text)
     }
 

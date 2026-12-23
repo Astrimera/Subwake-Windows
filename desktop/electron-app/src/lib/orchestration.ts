@@ -103,6 +103,7 @@ export const DEFAULT_REVIEW_GATE: V1ReviewGateConfig = {
 
 export const DEFAULT_ORCHESTRATION_SETTINGS: V1OrchestrationSettings = {
   enabled: true,
+  progress_wakeups: "adaptive",
   roles: {
     lead: {},
     advisor: {},
@@ -151,6 +152,9 @@ export function normalizeOrchestrationSettings(
       : 2;
   return {
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : true,
+    progress_wakeups: raw.progress_wakeups === "all" || raw.progress_wakeups === "manual_only"
+      ? raw.progress_wakeups
+      : "adaptive",
     roles: {
       lead: { ...(roles.lead || {}) },
       advisor: { ...(roles.advisor || {}) },

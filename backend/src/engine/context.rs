@@ -152,14 +152,14 @@ impl Service {
             };
             let mut history = match effective {
                 AgentArchitecture::Checkpoint => {
-                    self.checkpoint_history(chat, window_budget, selected, settings)
+                    self.checkpoint_history(chat, run, window_budget, selected, settings)
                         .await?
                 }
                 AgentArchitecture::RollingHistory => {
-                    self.rolling_history(chat, window_budget, selected).await?
+                    self.rolling_history(chat, run, window_budget, selected).await?
                 }
                 AgentArchitecture::Ledger | AgentArchitecture::Codex => {
-                    self.ledger_history(chat, window_budget, selected, settings)
+                    self.ledger_history(chat, run, window_budget, selected, settings)
                         .await?
                 }
             };
@@ -186,6 +186,7 @@ impl Service {
     async fn rolling_history(
         &self,
         chat: &Chat,
+        run: &Run,
         budget: usize,
         selected: &RegistryReply,
     ) -> Result<Vec<Item>> {
@@ -195,7 +196,7 @@ impl Service {
         let mut history = vec![];
         if let Some(first) = groups.get(start)
             && let Some(summary) = self
-                .context_summary(&chat.id, first.first, selected)
+                .context_summary(run, first.first, selected)
                 .await?
             && !summary.is_empty()
         {

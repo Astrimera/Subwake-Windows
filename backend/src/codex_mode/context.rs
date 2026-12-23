@@ -25,7 +25,7 @@ use super::prompts::{
     render_collaboration_mode, render_collaboration_mode_with_override, render_model_switch,
     render_permissions_instructions,
 };
-use super::truncate::{TruncationPolicy, estimate_wire_items_tokens, truncate_text};
+use super::truncate::{TruncationPolicy, estimate_model_tokens, truncate_text};
 use crate::types::{Chat, Item};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -302,12 +302,13 @@ pub struct CodexContextState {
     pub synced_through_seq: i64,
     /// Portable companion to an opaque compaction. Never sent alongside it.
     pub(super) portable_summary: Option<String>,
-    /// Last server-reported total token usage from `response.completed`.
+    /// Last server total, adjusted for already-sampled images since released.
     pub last_server_total_tokens: Option<usize>,
     /// Length of `items` at the time `last_server_total_tokens` was recorded.
     pub last_server_item_count: usize,
     /// Schema cost is not in the message stream but is part of the prompt.
     pub tool_definition_tokens: usize,
+    supports_images: bool,
     /// Reply counted by the server, identified by its durable message boundary.
     pub pending_usage: Option<(i64, Value)>,
     /// Context window generation counter (incremented on compaction).
@@ -328,6 +329,7 @@ impl CodexContextState {
             last_server_total_tokens: None,
             last_server_item_count: 0,
             tool_definition_tokens: 0,
+            supports_images: true,
             pending_usage: None,
             window_number: 0,
             last_injected_user_seq: 0,
@@ -369,20 +371,51 @@ impl CodexContextState {
         self.items.push(item);
     }
 
+    /// Keep the original media available across a change in model capabilities.
+    pub(super) fn set_image_support(&mut self, supports_images: bool) {
+        if self.supports_images != supports_images {
+            self.supports_images = supports_images;
+            // A capabilities override can change even on the same connection.
+            self.last_server_total_tokens = None;
+            self.last_server_item_count = 0;
+            self.pending_usage = None;
+        }
+    }
+
+    pub(super) fn estimate_items(&self, items: &[Value]) -> usize {
+        estimate_model_tokens(items, self.supports_images)
+    }
+
     /// Hybrid active context token usage matching `ContextManager::get_total_token_usage`.
     pub fn estimated_total_tokens(&self) -> usize {
         let base_tokens = super::truncate::approx_token_count(&self.frozen_base_instructions);
         if let Some(last_tokens) = self.last_server_total_tokens {
             let unreported = if self.last_server_item_count < self.items.len() {
-                estimate_wire_items_tokens(&self.items[self.last_server_item_count..])
+                self.estimate_items(&self.items[self.last_server_item_count..])
             } else {
                 0
             };
             last_tokens.saturating_add(unreported)
         } else {
             base_tokens.saturating_add(self.tool_definition_tokens)
-                .saturating_add(estimate_wire_items_tokens(&self.items))
+                .saturating_add(self.estimate_items(&self.items))
         }
+    }
+
+    /// Retain the measured text cost when old images rotate out. A blanket
+    /// reset to the four-byte estimate undercounts code and multilingual text.
+    pub(super) fn release_sampled_images(&mut self, removed: usize) {
+        let Some(measured) = self.last_server_total_tokens.filter(|_| self.supports_images && removed != 0) else {
+            return;
+        };
+        let cost = super::truncate::approx_tokens_from_bytes(
+            super::truncate::RESIZED_IMAGE_BYTES_ESTIMATE,
+        ).saturating_sub(32);
+        let saved = removed.saturating_mul(cost).min(measured / 2);
+        let prefix = &self.items[..self.last_server_item_count.min(self.items.len())];
+        let local = self.frozen_base_instructions.len().div_ceil(4)
+            + self.tool_definition_tokens + self.estimate_items(prefix);
+        self.last_server_total_tokens = Some(local.max(measured - saved));
     }
 
     pub fn record_server_usage(&mut self, usage: &Value) {
@@ -449,7 +482,7 @@ impl CodexContextState {
                         parts.push(json!({"type": "input_text", "text": combined_text}));
                     }
                     for fid in fids {
-                        let Some(file) = files.get(fid) else {
+                        let Some(file) = files.get(fid).filter(|file| file.source_task.is_none()) else {
                             parts.push(json!({"type":"input_text","text":format!("Attachment unavailable (file_id {fid})")}));
                             continue;
                         };
@@ -585,6 +618,9 @@ impl CodexContextState {
                             "output": output.to_string(),
                         })
                     };
+                    if name == crate::browser::TOOL {
+                        super::media::add_capture_reference(&mut item, output);
+                    }
                     if let Some(lines) = output["hook_context"].as_array() {
                         let context = lines
                             .iter()
@@ -760,10 +796,13 @@ pub fn normalize_history_for_prompt(
         }
     }
     out.extend(aborted);
+    if supports_images {
+        super::media::limit_tool_images(&mut out, 0);
+    }
     out
 }
 
-fn extract_image_url(part: &Value) -> Option<&str> {
+pub(super) fn extract_image_url(part: &Value) -> Option<&str> {
     if let Some(url) = part["image_url"].as_str() {
         return Some(url);
     }
@@ -809,14 +848,16 @@ pub(crate) fn is_valid_image_url(url: &str) -> bool {
         .is_ok()
 }
 
-fn sanitize_media_parts(arr: &mut [Value], supports_images: bool) {
+fn sanitize_media_parts(arr: &mut [Value], supports_images: bool, tool_output: bool) {
     for part in arr.iter_mut() {
         if matches!(part["type"].as_str(), Some("input_image" | "image_url")) {
             if !supports_images {
                 *part = json!({
                     "type": "input_text",
-                    "text": "<image content omitted because this model does not support image input>",
+                    "text": super::truncate::NO_IMAGE_TEXT,
                 });
+            } else if tool_output && super::media::is_reference(part) {
+                // Only retained references are loaded, just before sending.
             } else if !extract_image_url(part).is_some_and(is_valid_image_url) {
                 *part = json!({
                     "type": "input_text",
@@ -834,10 +875,10 @@ fn sanitize_item_media(item: &Value, supports_images: bool) -> Value {
         fields.remove("_subwake_result_ok");
     }
     if let Some(arr) = cloned.get_mut("content").and_then(Value::as_array_mut) {
-        sanitize_media_parts(arr, supports_images);
+        sanitize_media_parts(arr, supports_images, false);
     }
     if let Some(arr) = cloned.get_mut("output").and_then(Value::as_array_mut) {
-        sanitize_media_parts(arr, supports_images);
+        sanitize_media_parts(arr, supports_images, true);
     }
     cloned
 }
@@ -923,6 +964,34 @@ pub fn resolve_approval_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_only_estimate_matches_sanitized_history_and_keeps_original_images() {
+        let mut state = CodexContextState::new("thread".into(), String::new());
+        state.items = vec![
+            json!({"type":"message","role":"user","content":[
+                {"type":"input_image","image_url":"data:image/png;base64,AA=="}
+            ]}),
+            json!({"type":"function_call","call_id":"c","name":"subwake_browser","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"c","output":[
+                {"type":"input_image","_subwake_capture":{"file":"i","bytes":128}}
+            ]}),
+        ];
+        let initial = state.items.clone();
+        let vision = state.estimated_total_tokens();
+        assert!(vision > 3600);
+        state.record_server_usage(&json!({"input_tokens":8000}));
+        state.set_image_support(false);
+        let text = state.build_wire_input(false);
+        assert_eq!(state.estimated_total_tokens(), super::super::truncate::estimate_wire_items_tokens(&text));
+        assert!(state.estimated_total_tokens() < 100);
+        state.record_server_usage(&json!({"input_tokens":550}));
+        state.release_sampled_images(2);
+        assert_eq!(state.estimated_total_tokens(), 550);
+        state.set_image_support(true);
+        assert_eq!(state.estimated_total_tokens(), vision);
+        assert_eq!(state.items, initial);
+    }
 
     #[test]
     fn chat_completions_reasoning_is_mirrored_into_wire_items() {

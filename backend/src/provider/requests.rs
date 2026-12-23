@@ -4,7 +4,7 @@ use super::{
 };
 use crate::types::Item;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[allow(clippy::too_many_arguments)]
 pub fn request(
@@ -78,15 +78,21 @@ pub fn request(
         }
     }
     let mut tool_images = Vec::new();
+    // The byte/count plan is per immutable attachment, not per mention.
+    let mut inlined = HashSet::new();
     for item in items {
-        if let Item::Tool { output, .. } = item {
+        if let Item::Tool { name, output, .. } = item {
             for id in output["artifact_files"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                if let Some(data) = files.get(id).and_then(|file| file.image.as_deref()) {
+                if model.image_input
+                    && let Some(data) = files.get(id).filter(|f| f.available_to(name, output))
+                        .and_then(|file| file.image.as_deref())
+                    && inlined.insert(id)
+                {
                     tool_images.push(image(data, is_responses));
                 }
             }
@@ -105,12 +111,14 @@ pub fn request(
                 );
                 let mut images = Vec::new();
                 for id in attachments {
-                    if let Some(file) = files.get(id) {
+                    if let Some(file) = files.get(id).filter(|file| file.source_task.is_none()) {
                         text.push_str(&format!("\n[附件 {}，文件 ID {}]", file.name, id));
                         if model.image_input
                             && let Some(data) = &file.image
                         {
-                            images.push(image(data, is_responses));
+                            if inlined.insert(id.as_str()) {
+                                images.push(image(data, is_responses));
+                            }
                         } else if file.media_type.starts_with("image/") {
                             text.push_str(
                                 " [Image bytes omitted: model capability, format, or image budget]",
@@ -129,9 +137,9 @@ pub fn request(
                 } else {
                     let kind = if is_responses { "input_text" } else { "text" };
                     images.insert(0, json!({"type":kind,"text":text}));
-                    json!(images)
+                    Value::Array(images)
                 };
-                input.push(json!({"role":"user","content":content}));
+                append_user_content(&mut input, content);
             }
             Item::Notice { text } => {
                 if text.starts_with("<reference_context_update") {
@@ -221,18 +229,18 @@ pub fn request(
                 }
                 input.push(message);
             }
-            Item::Tool {
-                call_id, output, ..
-            } if is_responses => input.push(json!({
-                "type":"function_call_output","call_id":call_id,"output":render_tool_output(output, files, model.image_input)})),
-            Item::Tool {
-                call_id, output, ..
-            } => input
-                .push(json!({"role":"tool","tool_call_id":call_id,"content":render_tool_output(output, files, model.image_input)})),
+            Item::Tool { call_id, name, output } => {
+                let result = render_tool_output(name, output, files, model.image_input);
+                input.push(if is_responses {
+                    json!({"type":"function_call_output","call_id":call_id,"output":result})
+                } else {
+                    json!({"role":"tool","tool_call_id":call_id,"content":result})
+                });
+            }
         }
     }
     append_tool_images(&mut input, &mut tool_images, is_responses);
-    body[if is_responses { "input" } else { "messages" }] = json!(input);
+    body[if is_responses { "input" } else { "messages" }] = Value::Array(input);
     if !tools.is_empty() {
         let mut rendered_tools = Vec::with_capacity(tools.len());
         for definition in tools {
@@ -255,7 +263,7 @@ pub fn request(
             }
         }
         if !rendered_tools.is_empty() {
-            body["tools"] = json!(rendered_tools);
+            body["tools"] = Value::Array(rendered_tools);
         } else if is_chatgpt && is_responses {
             body["tools"] = json!([]);
         }
@@ -293,12 +301,22 @@ fn is_developer_system_notice(text: &str) -> bool {
     !ADVISORY_SECTIONS.iter().any(|marker| text.contains(marker))
 }
 
+impl ContextFile {
+    fn available_to(&self, name: &str, output: &Value) -> bool {
+        self.source_task.as_deref().is_none_or(|task| {
+            name == "read_task_artifact" && output["task_id"].as_str() == Some(task)
+        })
+    }
+}
+
 fn render_tool_output(
+    name: &str,
     output: &Value,
     files: &HashMap<String, ContextFile>,
     model_image_input: bool,
 ) -> String {
     let mut omitted = Vec::new();
+    let mut identical = serde_json::Map::new();
     for id in output["artifact_files"]
         .as_array()
         .into_iter()
@@ -306,14 +324,26 @@ fn render_tool_output(
         .filter_map(Value::as_str)
     {
         if let Some(file) = files.get(id)
+            && file.available_to(name, output)
             && file.media_type.starts_with("image/")
             && file.image.is_none()
         {
-            omitted.push(file.name.as_str());
+            if let Some(source) = file.same_image_as.as_deref().filter(|_| model_image_input) {
+                identical.insert(id.to_owned(), Value::String(source.to_owned()));
+            } else {
+                omitted.push(file.name.as_str());
+            }
         }
     }
-    if omitted.is_empty() {
+    if omitted.is_empty() && identical.is_empty() {
         return output.to_string();
+    }
+    let mut annotated = output.clone();
+    if !identical.is_empty() {
+        annotated["_identical_to_attached_image"] = Value::Object(identical);
+    }
+    if omitted.is_empty() {
+        return annotated.to_string();
     }
     let reason = if !model_image_input {
         "the active model does not support image input".to_owned()
@@ -327,13 +357,8 @@ fn render_tool_output(
         "Image bytes omitted for [{}]: {reason}.",
         omitted.join(", ")
     );
-    let mut annotated = output.clone();
-    if let Some(obj) = annotated.as_object_mut() {
-        obj.insert("_image_omitted_notice".into(), Value::String(notice));
-        annotated.to_string()
-    } else {
-        format!("{}\n[{notice}]", output)
-    }
+    annotated["_image_omitted_notice"] = Value::String(notice);
+    annotated.to_string()
 }
 
 fn image(data: &str, responses: bool) -> Value {
@@ -344,6 +369,14 @@ fn image(data: &str, responses: bool) -> Value {
     }
 }
 
+fn append_user_content(input: &mut Vec<Value>, content: Value) {
+    // Move the potentially multi-megabyte data URLs instead of serializing
+    // the whole image list into another identical Value.
+    let mut message = json!({"role":"user"});
+    message["content"] = content;
+    input.push(message);
+}
+
 fn append_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>, responses: bool) {
     if !images.is_empty() {
         let kind = if responses { "input_text" } else { "text" };
@@ -351,13 +384,27 @@ fn append_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>, responses
             0,
             json!({"type":kind,"text":"Image attachments returned by the preceding tools (data)."}),
         );
-        input.push(json!({"role":"user","content":std::mem::take(images)}));
+        append_user_content(input, Value::Array(std::mem::take(images)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_attachment_metadata_cannot_move_to_an_unrelated_tool() {
+        let files = HashMap::from([("f".into(), ContextFile {
+            name: "task-image.png".into(), media_type: "image/png".into(),
+            image: None, source_task: Some("delegated".into()), same_image_as: None,
+        })]);
+        let mut output = json!({"artifact_files":["f"],"task_id":"delegated"});
+        let read = "read_task_artifact";
+        assert!(render_tool_output(read, &output, &files, true).contains("task-image"));
+        assert!(!render_tool_output("view_image", &output, &files, true).contains("task-image"));
+        output["task_id"] = json!("other");
+        assert!(!render_tool_output(read, &output, &files, true).contains("task-image"));
+    }
 
     #[tokio::test]
     async fn capture_batches_preserve_the_serialized_request_prefix() -> anyhow::Result<()> {
@@ -411,7 +458,8 @@ mod tests {
                 let file = store
                     .store_file("top", None, "shot.png".into(), None, png)
                     .await?;
-                output["artifact_files"] = json!([file.id]);
+                // Duplicate mentions must not multiply the selected image on the wire.
+                output["artifact_files"] = json!([file.id, file.id, file.id]);
             }
             history.push(Item::Tool {
                 call_id: id,
@@ -449,6 +497,10 @@ mod tests {
                     .iter()
                     .map(serde_json::to_vec)
                     .collect::<serde_json::Result<_>>()?;
+                assert_eq!(
+                    body[field].to_string().matches("data:image/").count(),
+                    files.values().filter(|file| file.image.is_some()).count()
+                );
                 assert_eq!(
                     input.starts_with(&previous[i]),
                     !(capture && matches!(captures, 13 | 24)),

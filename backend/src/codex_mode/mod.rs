@@ -11,11 +11,13 @@
 
 pub mod agents_md;
 pub mod apply_patch;
+mod chat_media;
 pub mod compact;
 pub mod config;
 pub mod context;
 mod directives;
 mod history;
+mod media;
 pub mod environment;
 pub mod mcp;
 mod mcp_consent;

@@ -149,6 +149,49 @@ pub(super) struct HistoryBudget {
 }
 
 impl HistoryBudget {
+    /// Keep a complete, just-finished exchange outside the summarizer. Its
+    /// results have not been seen by the acting model yet. Never split a
+    /// parallel group or separate a reasoning record from its calls.
+    pub fn hold_latest_exchange(&mut self, items: &mut Vec<Value>) -> Vec<Value> {
+        use std::collections::HashSet;
+        let mut outputs = HashSet::new();
+        let mut start = items.len();
+        while let Some(item) = items.get(start.wrapping_sub(1)) {
+            if !matches!(item["type"].as_str(), Some("function_call_output" | "custom_tool_call_output" | "tool_search_output")) {
+                break;
+            }
+            let Some(id) = item["call_id"].as_str() else { return Vec::new() };
+            if !outputs.insert(id) {
+                return Vec::new();
+            }
+            start -= 1;
+        }
+        if outputs.is_empty() {
+            return Vec::new();
+        }
+        while let Some(item) = items.get(start.wrapping_sub(1)) {
+            if matches!(item["type"].as_str(), Some("function_call" | "custom_tool_call" | "tool_search_call")) {
+                if !item["call_id"].as_str().is_some_and(|id| outputs.remove(id)) {
+                    return Vec::new();
+                }
+            } else if item["type"] != "reasoning" && item["role"] != "assistant" {
+                break;
+            }
+            start -= 1;
+        }
+        if !outputs.is_empty() {
+            return Vec::new();
+        }
+        let spare = self.tokens.saturating_sub(self.required(items));
+        let cost = framed_tokens(&items[start..]);
+        // Prioritize current user input, reserving room for a useful summary.
+        if cost > (spare / 2).min(16_384) || spare.saturating_sub(cost) < 512 {
+            return Vec::new();
+        }
+        self.tokens -= cost;
+        items.split_off(start)
+    }
+
     fn is_input(item: &Value) -> bool {
         // Older checkpoints have no explicit provenance, so retain the legacy
         // text classification for those only. A newer notice must never displace a steer.
@@ -419,6 +462,45 @@ pub fn remote_compaction_trigger_item() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_parallel_exchange_is_held_verbatim_or_not_at_all() {
+        let prior = vec![
+            json!({"role":"user","_subwake_user":true,"content":[{"type":"input_text","text":"keep me"}]}),
+            json!({"type":"reasoning","encrypted_content":"opaque"}),
+            json!({"type":"message","role":"assistant","content":[]}),
+            json!({"type":"function_call","call_id":"c1","name":"read","arguments":"{}"}),
+            json!({"type":"function_call","call_id":"c2","name":"inspect","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"c2","output":"ok"}),
+            json!({"type":"function_call_output","call_id":"c1","output":[
+                {"type":"input_image","_subwake_capture":{"file":"local","bytes":123}}
+            ]}),
+        ];
+        let mut budget = HistoryBudget {tokens:8192, protected:1};
+        let mut items = prior.clone();
+        let held = budget.hold_latest_exchange(&mut items);
+        assert_eq!(items, prior[..1]);
+        assert_eq!(held, prior[1..]);
+        assert_eq!(budget.tokens + framed_tokens(&held), 8192);
+        assert_eq!(budget.protected, 1);
+        for scenario in ["large", "missing", "orphan", "newer_user", "duplicate"] {
+            let mut budget = HistoryBudget {tokens:8192, protected:1};
+            let mut items = prior.clone();
+            match scenario {
+                "large" => budget.tokens = 2048,
+                "missing" => { items.pop(); },
+                "orphan" => items[4]["call_id"] = json!("c3"),
+                "newer_user" => items.push(prior[0].clone()),
+                "duplicate" => items.push(prior.last().unwrap().clone()),
+                _ => unreachable!(),
+            }
+            let unchanged = items.clone();
+            let tokens = budget.tokens;
+            assert!(budget.hold_latest_exchange(&mut items).is_empty(), "{scenario}");
+            assert_eq!(items, unchanged);
+            assert_eq!(budget.tokens, tokens);
+        }
+    }
     use crate::codex_mode::agents_md::DiscoveredAgentsMd;
     use crate::codex_mode::config::{CodexApprovalPolicy, CodexConfig, CodexSandboxMode};
     use crate::codex_mode::environment::DetectedShell;

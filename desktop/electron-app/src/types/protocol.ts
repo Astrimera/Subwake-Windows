@@ -1721,6 +1721,7 @@ export interface V1ReviewGateConfig {
 
 export interface V1OrchestrationSettings {
   enabled: boolean;
+  progress_wakeups?: "adaptive" | "all" | "manual_only";
   roles: V1RoleModelBindings;
   review_gate: V1ReviewGateConfig;
   ask_first_checklist: string[];
@@ -1732,6 +1733,7 @@ export interface V1OrchestrationSettings {
 export interface V1OrchestrationSettingsUpdate {
   expected_revision?: number;
   enabled?: boolean;
+  progress_wakeups?: V1OrchestrationSettings["progress_wakeups"];
   roles?: V1RoleModelBindings;
   review_gate?: V1ReviewGateConfig;
   ask_first_checklist?: string[];
@@ -1859,7 +1861,7 @@ export interface V1TaskDetail {
 }
 
 export interface V1ApprovalDetail {
-  usage?: { steps: number; input: number; cached: number; output: number; missing: number };
+  usage?: { steps: number; input: number; cached: number; unknown_cache?: number; output: number; missing: number };
   trigger?: "missing" | "fresh" | "total";
   limit?: number;
   shell_argument?: "cmd" | "command";
@@ -2109,12 +2111,37 @@ export interface V1ServiceTierOption {
 }
 
 export type ContextSelection = { mode: "default" } | { mode: "maximum" } | { mode: "custom"; tokens: number };
+export interface RunTokenCounts {
+  requests: number;
+  input: number;
+  output: number;
+  context_requests?: number;
+  context_tokens?: number;
+  measured_input: number;
+  cached: number;
+  missing_input: number;
+  missing_output: number;
+  partial: boolean;
+}
+
+export interface RunUsage {
+  direct: RunTokenCounts;
+  total: RunTokenCounts;
+  workers: RunTokenCounts;
+  last: RunTokenCounts;
+  worker_runs: number;
+  previous?: boolean;
+  worker_details?: Array<{ seq: number; title: string | null; counts: RunTokenCounts }>;
+  visual?: V1ApprovalDetail["usage"] | null;
+}
+
 export interface ContextUsage {
   history_only?: boolean;
   model_id: string;
   window_model_id?: string;
   trigger_ceiling?: number;
-  used: number;
+  /** Null if the latest provider response supplied no window token count. */
+  used: number | null;
   estimated: boolean;
   trigger?: number;
   window?: number;

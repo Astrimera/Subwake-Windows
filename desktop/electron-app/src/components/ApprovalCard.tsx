@@ -335,11 +335,16 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               <p className="cy-approval-reason">
                 {t("approval.usageStats", {
                   steps: usage.steps,
-                  fresh: (usage.input - usage.cached).toLocaleString(locale),
+                  fresh: Math.max(0, usage.input - usage.cached - (usage.unknown_cache ?? 0)).toLocaleString(locale),
                   cached: usage.cached.toLocaleString(locale),
                   output: usage.output.toLocaleString(locale),
                 })}
               </p>
+              {!!usage.unknown_cache && (
+                <p className="cy-approval-reason">{t("approval.usageUnknown", {
+                  count: usage.unknown_cache.toLocaleString(locale),
+                })}</p>
+              )}
               <p className="cy-approval-reason">{t("approval.usageHint")}</p>
             </>
           ) : v1Perm.summary || v1Perm.action ? (

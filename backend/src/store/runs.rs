@@ -424,14 +424,7 @@ impl Store {
                 json!({"step": run.steps + 1, "summary": summary}),
             )
             .await?;
-            run_event(
-                &mut tx,
-                run,
-                "model.completed",
-                json!({"message_seq": Value::Null, "silent": true, "step": run.steps + 1,
-                "model_id": run.model_id, "effort": run.effort, "usage": stored_usage}),
-            )
-            .await?;
+            super::run_usage::record(&mut tx, &current, &stored_usage, calls, None).await?;
             self.commit(tx).await?;
             return Ok(None);
         }
@@ -459,14 +452,7 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        let window = super::usage_guard::account(&mut tx, &current, &stored_usage, calls).await?;
-        let mut completed = json!({"message_seq":seq,"step":run.steps+1,
-            "model_id":run.model_id,"effort":run.effort,"usage":stored_usage});
-        if let Some(window) = &window {
-            completed["visual_usage"] = json!(window);
-        }
-        run_event(&mut tx, run, "model.completed", completed).await?;
-        let paused = super::usage_guard::pause_if_needed(&mut tx, &current, window.as_ref()).await?;
+        let paused = super::run_usage::record(&mut tx, &current, &stored_usage, calls, Some(seq)).await?;
         if !paused && !calls.is_empty() && current.task_id.is_some() {
             maybe_report_midrun_progress(&mut tx, &current).await?;
         }

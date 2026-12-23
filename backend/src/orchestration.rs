@@ -273,11 +273,23 @@ fn default_true() -> bool {
     true
 }
 
+/// Applies only to automatic mid-run commentary. Explicit reports, requests
+/// for help, approvals and terminal results always use the normal delivery path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressWakeups {
+    #[default]
+    Adaptive,
+    All,
+    ManualOnly,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct OrchestrationSettings {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    pub progress_wakeups: ProgressWakeups,
     pub roles: RoleModelBindings,
     pub review_gate: ReviewGateConfig,
     pub ask_first_checklist: Vec<String>,
@@ -292,6 +304,7 @@ impl Default for OrchestrationSettings {
     fn default() -> Self {
         Self {
             enabled: true,
+            progress_wakeups: ProgressWakeups::default(),
             roles: RoleModelBindings::default(),
             review_gate: ReviewGateConfig::default(),
             ask_first_checklist: default_ask_first_checklist(),
@@ -307,6 +320,7 @@ impl Default for OrchestrationSettings {
 pub struct OrchestrationSettingsUpdate {
     pub expected_revision: Option<i64>,
     pub enabled: Option<bool>,
+    pub progress_wakeups: Option<ProgressWakeups>,
     pub roles: Option<RoleModelBindings>,
     pub review_gate: Option<ReviewGateConfig>,
     pub ask_first_checklist: Option<Vec<String>>,
@@ -579,6 +593,9 @@ impl Store {
         let before = current.clone();
         if let Some(enabled) = update.enabled {
             current.enabled = enabled;
+        }
+        if let Some(wakeups) = update.progress_wakeups {
+            current.progress_wakeups = wakeups;
         }
         if let Some(mut roles) = update.roles {
             validate_binding(&mut tx, &mut roles.lead, "roles.lead").await?;

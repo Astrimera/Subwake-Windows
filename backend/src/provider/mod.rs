@@ -3,6 +3,7 @@ mod chat;
 pub(crate) mod connection_probe;
 pub mod chatgpt;
 pub(crate) mod chatgpt_affinity;
+mod encoded;
 mod model_config;
 pub mod preferences;
 pub mod registry;
@@ -91,6 +92,11 @@ pub struct ContextFile {
     pub name: String,
     pub media_type: String,
     pub image: Option<String>,
+    /// Cross-chat evidence belongs to a verified task read, never to an
+    /// unrelated user entry or a tool mentioning the same attachment ID.
+    pub(crate) source_task: Option<String>,
+    /// Points only to an identical image still attached to this very request.
+    pub(crate) same_image_as: Option<String>,
 }
 
 #[derive(Clone)]
@@ -749,11 +755,13 @@ where
     let wire = selected.model.spec.wire;
     let is_chatgpt = selected.is_chatgpt();
     let binding = model_binding(selected)?;
-    if let Some(key) = prompt.cache_key.filter(|k| !k.is_empty()) {
-        observe_request_prefix(&format!("{binding}:{key}"), key, &request);
-    }
-    if serde_json::to_vec(&request)?.len() > 28 * 1024 * 1024 {
-        return Err(Fault::invalid("model input exceeds Subwake transport limit"));
+    let use_ws = !compact && responses_ws::should_use(selected, &endpoint);
+    let diagnostics = prompt.cache_key.filter(|key| {
+        !key.is_empty() && !compact && tracing::enabled!(tracing::Level::INFO)
+    });
+    let request = encoded::Encoded::new(request, use_ws || diagnostics.is_some())?;
+    if let Some(key) = diagnostics {
+        observe_request_prefix(&format!("{binding}:{key}"), key, &request.prefix);
     }
     {
         let mut active_chatgpt = selected.chatgpt.clone();
@@ -778,7 +786,7 @@ where
                 );
             }
         };
-        if !compact && responses_ws::should_use(selected, &endpoint) {
+        if use_ws {
             let ws_access = if is_chatgpt {
                 active_chatgpt.as_ref()
             } else {
@@ -1003,7 +1011,10 @@ where
                 None
             };
             let active_client = fresh_client.as_ref().unwrap_or(client);
-            let mut call = active_client.post(endpoint.clone()).json(&request);
+            let mut call = active_client
+                .post(endpoint.clone())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(request.body.clone());
             if is_chatgpt {
                 let access = active_chatgpt.as_ref().ok_or_else(|| {
                     Fault::invalid(
@@ -1692,47 +1703,16 @@ fn parse_retry_after_from_body(body: &str) -> Option<i64> {
     None
 }
 
-struct PrefixFingerprint {
-    instructions: String,
-    tools: String,
-    items: Vec<String>,
-}
-
-fn observe_request_prefix(scope_key: &str, cache_key: &str, request: &Value) {
+fn observe_request_prefix(scope_key: &str, cache_key: &str, prefix: &encoded::Prefix) {
     use std::sync::{Mutex, OnceLock};
-    static PREV: OnceLock<Mutex<HashMap<String, PrefixFingerprint>>> = OnceLock::new();
-
-    let instructions = digest(
-        request
-            .get("instructions")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .as_bytes(),
-    );
-    let tools = digest(
-        request
-            .get("tools")
-            .map(Value::to_string)
-            .unwrap_or_default()
-            .as_bytes(),
-    );
-    let items: Vec<String> = request
-        .get("input")
-        .or_else(|| request.get("messages"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|entry| digest(entry.to_string().as_bytes()))
-                .collect()
-        })
-        .unwrap_or_default();
-
+    static PREV: OnceLock<Mutex<HashMap<String, encoded::Prefix>>> = OnceLock::new();
+    let items = &prefix.items;
     let map = PREV.get_or_init(Default::default);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(prev) = guard.get(scope_key) {
-        if prev.instructions != instructions {
+        if prev.instructions != prefix.instructions {
             tracing::info!(chat = %cache_key, "Subwake prompt prefix diverged at instructions");
-        } else if prev.tools != tools {
+        } else if prev.tools != prefix.tools {
             tracing::info!(chat = %cache_key, "Subwake prompt prefix diverged at tools");
         } else {
             let shared = prev.items.len().min(items.len());
@@ -1757,12 +1737,5 @@ fn observe_request_prefix(scope_key: &str, cache_key: &str, request: &Value) {
     if guard.len() >= 256 && !guard.contains_key(scope_key) {
         guard.clear();
     }
-    guard.insert(
-        scope_key.to_owned(),
-        PrefixFingerprint {
-            instructions,
-            tools,
-            items,
-        },
-    );
+    guard.insert(scope_key.to_owned(), prefix.clone());
 }

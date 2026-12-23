@@ -877,6 +877,39 @@ async fn followup_receipt_remains_idempotent_after_worker_finishes() -> Result<(
 }
 
 #[tokio::test]
+async fn delegated_images_bind_to_the_task_that_published_them() -> Result<()> {
+    let (_temp, store) = fresh().await?;
+    store.submit("top", prompt("start", "Inspect a delegated artifact")).await?;
+    let parent = claim(&store).await?;
+    store.apply_inputs(&parent).await?;
+    let mut spec = task_spec("child fixture", "");
+    spec.target_chat_id = None;
+    let task = store.delegate("top", Some(&parent), spec).await?;
+    let child = claim(&store).await?;
+    store.apply_inputs(&child).await?;
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x01\0\0\0\x01\x08\x02\0\0\0\x90\x77\x53\xde";
+    let file = store.store_file(
+        &child.chat_id, Some(&child.id), "image.png".into(), None, png.to_vec(),
+    ).await?;
+    let artifact = |id: &str| Item::Tool {
+        name: "read_task_artifact".into(),
+        call_id: id.into(),
+        output: json!({"task_id":id, "artifact_files":[file.id, "missing"]}),
+    };
+    let mut history = vec![artifact("unrelated")];
+    assert!(store.context_files("top", &history, true).await?.is_empty());
+    history.insert(0, artifact(&task.id));
+    assert!(store.context_files("outsider", &history, true).await?.is_empty());
+    let files = store.context_files("top", &history, true).await?;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[&file.id].source_task.as_ref(), Some(&task.id));
+    assert!(files[&file.id].image.is_some());
+    assert!(store.shared_task_artifact("top", &history[0], &file).await?);
+    assert!(!store.shared_task_artifact("top", &history[1], &file).await?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn unshipped_schema_version_fails_before_readiness() -> Result<()> {
     let (temp, store) = fresh().await?;
     sqlx::query("PRAGMA user_version=1")
