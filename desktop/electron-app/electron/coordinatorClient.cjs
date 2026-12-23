@@ -87,6 +87,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/runs\/[^/]+\/steer$/, methods: new Set(["POST"]) },
   { pattern: /^\/runs\/[^/]+\/model$/, methods: new Set(["PATCH"]) },
   { pattern: /^\/runs\/[^/]+\/cancel$/, methods: new Set(["POST"]) },
+  { pattern: /^\/runs\/[^/]+\/wake$/, methods: new Set(["POST"]) },
   { pattern: /^\/runs\/[^/]+\/recovery$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/runs\/[^/]+\/retry$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/runs\/[^/]+\/diff$/, methods: new Set(["GET"]) },

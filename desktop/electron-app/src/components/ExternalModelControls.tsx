@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { workApi } from "../lib/responsibilities";
+import { PersistentToggle } from "./PersistentMode";
 import type { V1AcpWorker, V1ChatSettings } from "../types/protocol";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
@@ -8,7 +9,8 @@ import { IconCpu, IconChevronDown, IconRefresh, IconCheck } from "./Icons";
 type Catalog = Awaited<ReturnType<typeof workApi.externalModels>>;
 type Menu = "model" | "effort";
 
-export function ExternalModelControls({ workerId, worker, settings, disabled, open, onToggle, onChange }: {
+export function ExternalModelControls({ workerId, worker, chatId, settings, disabled, open, onToggle, onChange }: {
+  chatId?: string;
   workerId: string;
   worker: V1AcpWorker | null;
   settings: V1ChatSettings;
@@ -50,7 +52,10 @@ export function ExternalModelControls({ workerId, worker, settings, disabled, op
   const model = settings.acp_model || "";
   const effort = settings.acp_effort || "";
   const selected = catalog?.items.find((option) => option.id === (model || catalog.default_model));
-  const levels = selected?.efforts ?? catalog?.efforts ?? [];
+  const allLevels = selected?.efforts ?? catalog?.efforts ?? [];
+  const levels = allLevels.filter(level => level !== "persistent");
+  // Only surface the long-running mode when the active model advertises it.
+  const offered = selected?.efforts ?? [];
   const fallback = t("cli.harnessDefault");
   const label = selected?.label || model || worker?.model || fallback;
   const choose = (id: string) => {
@@ -104,7 +109,7 @@ export function ExternalModelControls({ workerId, worker, settings, disabled, op
         </div>}
       </div>}
     </div>
-    <div className="cy-popover-anchor" data-cy-popover="effort">
+    {effort !== "persistent" && <div className="cy-popover-anchor" data-cy-popover="effort">
       <button type="button" className={cn("cy-composer-trigger", open === "effort" && "is-open")}
         disabled={disabled || (!levels.length && !effort)} aria-expanded={open === "effort"} aria-haspopup="listbox"
         title={t("chat.effortLabel")} onClick={() => onToggle("effort")}>
@@ -117,6 +122,11 @@ export function ExternalModelControls({ workerId, worker, settings, disabled, op
           onChange({ acp_effort: level || null }); onToggle(null);
         }))}
       </div>}
-    </div>
+    </div>}
+    <PersistentToggle identity={(chatId || "draft") + "|" + workerId + "|" + (model || catalog?.default_model || "")}
+      selected={effort} levels={offered} disabled={disabled} onSelect={level => {
+        onChange({ acp_effort: level || null });
+        onToggle(null);
+      }} />
   </>;
 }

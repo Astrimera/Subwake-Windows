@@ -331,6 +331,8 @@ export const v1Api = {
       model_id,
       effort: effort ?? null,
     }),
+  wakeRun: (runId: string, rest_until?: number | null) =>
+    v1Call<V1Run>("POST", `/runs/${enc(runId)}/wake`, { rest_until }),
   cancelRun: (runId: string) =>
     v1Call<V1Run>("POST", `/runs/${enc(runId)}/cancel`),
   getRunRecovery: (runId: string, signal?: AbortSignal) =>

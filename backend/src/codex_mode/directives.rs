@@ -6,7 +6,7 @@ use crate::intensity::{
     EffectiveIntensity, GlobalIntensitySettings, ModelIntensity, TaskPrecision,
 };
 use crate::orchestration::{OrchestrationRole, OrchestrationSettings, TaskKind};
-use crate::provider::registry::{Model, ModelSpec};
+use crate::provider::registry::Model;
 use crate::store::Store;
 use crate::types::{Chat, Run};
 
@@ -15,7 +15,6 @@ pub(super) async fn append(
     store: &Store,
     chat: &Chat,
     run: &Run,
-    model: &ModelSpec,
     may_delegate: bool,
 ) -> Result<()> {
     let task = match &run.task_id {
@@ -31,20 +30,6 @@ pub(super) async fn append(
         &chat.settings,
     );
     append_intensity(parts, &global, effective);
-    if matches!(
-        effective.precision,
-        TaskPrecision::Proactive | TaskPrecision::Obsessive
-    ) {
-        parts.push(
-            model
-                .persistent_instructions
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(super::prompts::DEFAULT_PERSISTENT_INSTRUCTIONS)
-                .to_owned(),
-        );
-    }
     let settings = store.orchestration_settings().await?;
     let tier = Tier::of(chat);
     let kind = task.and_then(|spec| spec.task_kind);

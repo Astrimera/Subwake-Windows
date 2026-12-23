@@ -21,6 +21,7 @@ pub(crate) mod model_retry;
 pub(crate) mod private_windows;
 pub(crate) mod paging;
 mod permissions;
+pub(crate) mod persistent;
 pub(crate) mod plans;
 pub(crate) mod probe_approval;
 pub mod prompt_injection;

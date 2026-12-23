@@ -144,6 +144,7 @@ const REASONING_EFFORTS: readonly ReasoningEffort[] = [
   "xhigh",
   "max",
   "ultra",
+  "persistent",
 ];
 
 function errorMessage(error: unknown): string {
@@ -1537,6 +1538,7 @@ export function ModelsModal({
                 <div className="cy-effort-chips">
                   {REASONING_EFFORTS.map((level) => {
                     const checked = draft.efforts.includes(level);
+                    if (level === "persistent" && draft.wire !== "responses" && !checked) return null;
                     return (
                       <label
                         key={level}

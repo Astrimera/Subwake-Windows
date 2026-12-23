@@ -60,7 +60,7 @@ pub fn request(
         }
         let effective_effort = effort.or(model.default_reasoning_level.as_deref());
         if let Some(level) = effective_effort {
-            let mut reasoning = json!({"effort":level});
+            let mut reasoning = json!({"effort":crate::store::persistent::responses_effort(level)});
             if (is_chatgpt || is_official_openai) && !matches!(level, "none" | "minimal") {
                 reasoning["summary"] = json!("auto");
             }

@@ -567,7 +567,8 @@ mod tests {
           require("node:readline").createInterface({input:process.stdin}).on("line", line=>{
             const {id,method,params:p}=JSON.parse(line);
             if(method==="turn/start"){
-              if(p.model!=="fixture" || p.effort!=="high" || !p.clientUserMessageId) process.exit(1);
+              const expectedEffort = process.argv[1] === "active" ? "persistent" : "high";
+              if(p.model!=="fixture" || p.effort!==expectedEffort || !p.clientUserMessageId) process.exit(1);
               first=p.clientUserMessageId;
               emit({id,result:{turn:{id:"active"}}});
             } else if(method==="turn/steer"){
@@ -594,7 +595,7 @@ mod tests {
             };
             let options = CliTurnOptions {
                 model_override: Some("fixture".into()),
-                effort_override: Some("high".into()),
+                effort_override: Some(if outcome == "active" { "persistent" } else { "high" }.into()),
                 ..Default::default()
             };
             let result = tokio::time::timeout(

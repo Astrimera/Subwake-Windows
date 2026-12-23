@@ -39,7 +39,8 @@ export type ReasoningEffort =
   | "high"
   | "xhigh"
   | "max"
-  | "ultra";
+  | "ultra"
+  | "persistent";
 
 export type StatusTone = "active" | "done" | "warn" | "error" | "idle";
 
@@ -1663,6 +1664,9 @@ export interface V1Run {
   task_id: string | null;
   state: V1RunState;
   awaiting_reports?: boolean;
+  rest_until?: number | null;
+  up_next?: string | null;
+  result_ready?: boolean;
   model_id: string;
   effort: string | null;
   steps: number;

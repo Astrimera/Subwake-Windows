@@ -200,6 +200,11 @@ impl Service {
                 parameters: json!({}),
             });
         }
+        if crate::store::persistent::active(run) && profile.overrides.get("tools") != Some(&false) {
+            let (_, scope) = self.store.execution_policy(run).await?;
+            owned_tools_for_model.extend(crate::store::persistent::controls().into_iter()
+                .filter(|tool| scope.allows(&tool.name, None, None)));
+        }
         if self.store.is_goal_worker(run).await? {
             owned_tools_for_model.retain(|d| crate::store::project_goals::worker_tool(&d.name));
         }
@@ -471,6 +476,11 @@ impl Service {
                      ignore one-turn exceptions and confirm changes only on success.",
                 );
             }
+        }
+        if crate::store::persistent::active(run) {
+            instructions.push_str("\n\n");
+            instructions.push_str(&crate::store::persistent::instructions(
+                &selected.model.spec, tools_for_model.iter().any(|d| d.name == "sleep")));
         }
         let definitions = serde_json::to_vec(tools_for_model)?.len();
         let calibration = super::context::calibration::profile(&chat.id, &selected.model.id);
@@ -886,7 +896,11 @@ impl Service {
         doom_loop: &mut super::context::world_state::DoomLoopGuard,
     ) -> Result<bool> {
         let name = call.call.name.as_str();
-        if !tools.allowed(&call) {
+        let control = crate::store::persistent::is_control(name)
+            && crate::store::persistent::active(run)
+            && !self.store.is_goal_worker(run).await?
+            && self.store.capabilities(&run.model_id).await?.overrides.get("tools") != Some(&false);
+        if !tools.allowed(&call) && !control {
             let (_, roles) = self.store.execution_policy(run).await?;
             if tools.full_access != roles.full_access {
                 return Ok(false);
@@ -979,6 +993,12 @@ impl Service {
             CallStart::Supervised => true,
         };
         let output = match name {
+            _ if control => match self.store.persistent_control(run, &call, &args).await {
+                Ok(None) => return Ok(true),
+                Ok(Some(output)) => Ok(output),
+                Err(error) if error.code == "invalid_request" => Err(error),
+                Err(error) => return Err(error),
+            },
             "ask_user" => return self.handle_ask_user(run, &call, &args).await,
             "restart_subwake" => match self.restart_desktop(run, chat, &call, args).await {
                 Ok(()) => return Ok(true),

@@ -275,6 +275,9 @@ pub(super) async fn enqueue(
     .bind(now())
     .execute(&mut *db)
     .await?;
+    if run.rest_until.is_some() {
+        super::persistent::wake(db, run, "input").await?;
+    }
     if user_authored {
         super::project_goals::on_input(db, run, result.last_insert_rowid(), item).await?;
     }

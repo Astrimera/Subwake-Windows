@@ -42,6 +42,8 @@ import { workApi } from "../lib/responsibilities";
 import { v1Api } from "../lib/v1Client";
 import { detectMentionAtCursor, insertFileMention, matchedPathIndices, type MentionTrigger } from "../lib/projectMentions";
 import { ExternalModelControls } from "./ExternalModelControls";
+import { InfinityMark, PersistentToggle } from "./PersistentMode";
+import { persistentCommand, previousEffort, rememberEffort } from "../lib/persistentMode";
 import { desktopPeers, desktopTextValid, isDesktopWorker, isHarnessApp, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
 import { DesktopHistoryButton } from "./DesktopHarnessBrowser";
 import { CustomSelect } from "./CustomSelect";
@@ -175,6 +177,7 @@ export interface ComposerProps {
     attachments: ComposerAttachment[];
     input: Array<Record<string, unknown>>;
     injectedPrefix?: string;
+    effortOverride?: string;
   }) => Promise<void>;
 }
 
@@ -845,6 +848,9 @@ function DraftComposer({
   const activeModelOption = modelReference ? catalog.resolve(modelReference) : defaultModelOption;
   const inheritedEffort = inheritedModelEffort(modelDefault, activeModelOption?.id, activeModelOption?.efforts ?? []);
   const displayedEffort = selectedEffort || inheritedEffort;
+  const persistentMode = displayedEffort === "persistent";
+  const persistentLevels = activeModelOption?.efforts ?? [];
+  const persistentKey = (contextChatId || draftKey) + "|native|" + activeModelOption?.id;
   const sourceLabel = (option: ComposerModel) => option.isChatgpt
     ? t("models.sourceChatgpt")
     : [t("models.sourceApi"), option.providerName].filter(Boolean).join(" · ");
@@ -866,6 +872,7 @@ function DraftComposer({
   const supportedEfforts = useMemo(() => {
     const raw = new Set<string>(activeModelOption?.efforts || []);
     if (selectedEffort) raw.add(selectedEffort);
+    raw.delete("persistent");
     const ordered: string[] = [];
     for (const level of CANONICAL_EFFORTS) {
       if (raw.has(level)) {
@@ -1044,6 +1051,7 @@ function DraftComposer({
   const desktopBound = isDesktopWorker(activeCliWorker);
   const showChatRuntimeControls = !isTopCoordinator && isV1PermMode;
   const boundCliId = showChatRuntimeControls || historyCli ? v1ChatSettings?.acp_worker_id || null : null;
+  const persistentSelected = boundCliId ? v1ChatSettings?.acp_effort === "persistent" : persistentMode;
   const [modelQuery, setModelQuery] = useState("");
   const [highlightedModel, setHighlightedModel] = useState<string>();
   const modelListId = React.useId();
@@ -1396,7 +1404,20 @@ function DraftComposer({
       if (!window.confirm(t("chat.imageAsFilePrompt"))) return;
     }
 
-    const trimmed = text.trim();
+    const command = mode === "coordinator" && !v1ChatSettings?.acp_worker_id ? persistentCommand(text) : null;
+    if (command) {
+      if (command.enabled && !persistentLevels.includes("persistent")) {
+        flashDropHint(t("chat.persistentUnsupported"));
+        return;
+      }
+      if (command.enabled !== persistentMode) {
+        if (command.enabled) rememberEffort(persistentKey, selectedEffort);
+        onChangeEffort(command.enabled ? "persistent" : previousEffort(persistentKey, persistentLevels, inheritedEffort));
+      }
+      // A mode-only command never sends a message or consumes a draft attachment.
+      if (!command.task) { setText(""); return; }
+    }
+    const trimmed = command?.task ?? text.trim();
     const effectiveText =
       trimmed || attachments.map((att) => att.name).join(", ");
     if (!effectiveText) return;
@@ -1441,6 +1462,7 @@ function DraftComposer({
         attachments: currentAttachments,
         input,
         injectedPrefix: activeOneShot || undefined,
+        effortOverride: command?.enabled ? "persistent" : undefined,
       });
       store.finishSend(content, true, devModeEnabled ? oneShotPrefix : undefined);
     } catch {
@@ -1448,6 +1470,7 @@ function DraftComposer({
     }
   }, [activeCliWorker, attachments, canSend, content, contextModel?.imageInput, devModeEnabled, flashDropHint,
     desktopBound, disabled, isBusy, isUnconfigured, loadCliWorkers, mentions, onOpenModels,
+    mode, onChangeEffort, persistentKey, persistentLevels, persistentMode, inheritedEffort, selectedEffort, setText,
     onSubmit, oneShotPrefix, stopVoice, store, t, text, v1ChatSettings]);
 
   const handleKeyDown = useCallback(
@@ -2086,7 +2109,7 @@ function DraftComposer({
               type="button"
               className={cn(
                 "cy-composer-dot-tune",
-                (dotToolsOpen || Boolean(openMenu && openMenu !== "promptInjection")) && "is-active"
+                (dotToolsOpen || persistentSelected || Boolean(openMenu && openMenu !== "promptInjection")) && "is-active"
               )}
               disabled={disabled}
               aria-expanded={dotToolsOpen}
@@ -2096,10 +2119,10 @@ function DraftComposer({
                   return !prev;
                 });
               }}
-              title={`${selectionTitle}${!boundCliId && displayedEffort ? ` · ${displayedEffort}` : ""} · ${activeSandboxLabel}`}
+              title={`${selectionTitle}${persistentSelected ? " · " + t("chat.persistentMode") : !boundCliId && displayedEffort ? ` · ${displayedEffort}` : ""} · ${activeSandboxLabel}`}
               aria-label={`${selectionTitle} · ${activeSandboxLabel}`}
             >
-              <IconSliders size={15} />
+              {persistentSelected && !dotToolsOpen ? <InfinityMark /> : <IconSliders size={15} />}
             </button>
 
             <button
@@ -2409,6 +2432,7 @@ function DraftComposer({
           )}
           {boundCliId && v1ChatSettings ? (
             <ExternalModelControls key={boundCliId} workerId={boundCliId} worker={activeCliWorker}
+              chatId={contextChatId || draftKey}
               settings={v1ChatSettings} disabled={disabled || historyCli}
               open={openMenu} onToggle={(key) => key ? toggleMenu(key) : setOpenMenu(null)}
               onChange={(patch) => emitV1Settings((prev) => ({ ...prev, ...patch }))} />
@@ -2576,8 +2600,8 @@ function DraftComposer({
               key={activeCliWorker.id + ":" + activeCliWorker.command + ":" + contextChatId} />
           ) : <>
           {!boundCliId && <>
-          {/* Reasoning effort selector */}
-          <div className="cy-popover-anchor" data-cy-popover="effort">
+          {/* Persistent fixes effort until the user exits the mode. */}
+          {!persistentMode && <div className="cy-popover-anchor" data-cy-popover="effort">
             <button
               type="button"
               className={cn("cy-composer-trigger", openMenu === "effort" && "is-open")}
@@ -2647,7 +2671,10 @@ function DraftComposer({
                 })}
               </div>
             ) : null}
-          </div>
+          </div>}
+          <PersistentToggle identity={persistentKey}
+            selected={selectedEffort} inherited={inheritedEffort} levels={persistentLevels}
+            disabled={disabled || historyCli} onSelect={level => { setOpenMenu(null); onChangeEffort(level); }} />
 
           {/* ChatGPT speed tier selector — shown & active ONLY when a ChatGPT model is selected */}
           {isChatgptModelActive ? (

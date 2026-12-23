@@ -18,6 +18,7 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/runs/{id}/steer", post(steer).layer(DefaultBodyLimit::disable()))
         .route("/runs/{id}/model", patch(set_model))
         .route("/runs/{id}/cancel", post(cancel))
+        .route("/runs/{id}/wake", post(wake))
         .route("/runs/{id}/recovery", get(recovery).post(resolve))
         .route("/runs/{id}/retry", get(retry_ticket).post(retry_model))
         .route("/runs/{id}/diff", get(run_diff))
@@ -122,6 +123,17 @@ async fn set_model(
             .set_model(&id, &body.model_id, body.effort.as_deref())
             .await?
     )))
+}
+#[derive(Deserialize)]
+struct Wake {
+    rest_until: Option<i64>,
+}
+async fn wake(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(body): Body<Wake>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(s.store.wake_persistent(&id, body.rest_until).await?)))
 }
 async fn cancel(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
     Ok(Json(json!(s.cancel(&id).await?)))

@@ -257,6 +257,11 @@ pub(super) async fn choose_run_model(
     {
         effort = Some(hint);
     }
+    if effort.is_none() && model.spec.default_reasoning_level.as_deref() == Some(super::persistent::MODE)
+        && model.spec.efforts.iter().any(|e| e == super::persistent::MODE)
+    {
+        effort = Some(super::persistent::MODE);
+    }
     Ok((model, effort.map(str::to_owned)))
 }
 
@@ -444,6 +449,9 @@ impl Store {
         let Some(level) = run.effort.as_deref().or(model.spec.default_reasoning_level.as_deref()) else {
             return Ok(false);
         };
+        if level == super::persistent::MODE && !model.spec.efforts.iter().any(|e| e == level) {
+            return Err(Fault::invalid("当前模型未声明支持 Persistent，请刷新模型列表或切换推理档位。"));
+        }
         if !profile.permits_effort(level) {
             return Err(Fault::invalid("selected reasoning effort is disabled"));
         }
@@ -640,6 +648,13 @@ async fn record_model_selection(
     effort: Option<&str>,
     fallback_from: Option<&str>,
 ) -> Result<()> {
+    if run.rest_until.is_some() {
+        super::persistent::wake(db, run, "model_changed").await?;
+    }
+    if effort != Some(super::persistent::MODE) && (run.up_next.is_some() || run.result_ready) {
+        sqlx::query("UPDATE runs SET up_next=NULL,result_ready=0 WHERE id=?")
+            .bind(&run.id).execute(&mut *db).await?;
+    }
     sqlx::query("UPDATE runs SET model_id=?,effort=?,updated_at=? WHERE id=?")
         .bind(model_id)
         .bind(effort)

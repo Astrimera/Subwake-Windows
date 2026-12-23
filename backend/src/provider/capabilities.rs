@@ -28,6 +28,7 @@ pub struct Observation {
 struct Probed {
     binding: String,
     account: Option<String>,
+    persistent_wire: Option<String>,
     checks: BTreeMap<String, Observation>,
 }
 
@@ -102,7 +103,14 @@ pub async fn read(db: &mut SqliteConnection, model: &Model) -> Result<Capabiliti
     let Some((probe, overrides)) = saved else {
         return Ok(Capabilities::default());
     };
-    let probe: Probed = serde_json::from_str(&probe)?;
+    let mut probe: Probed = serde_json::from_str(&probe)?;
+    // Older builds probed the public mode name as a raw Responses effort.
+    // Keep unrelated observations and explicit overrides intact.
+    if model.spec.wire == super::Wire::Responses
+        && probe.persistent_wire.as_deref() != Some(crate::store::persistent::responses_effort("persistent"))
+    {
+        probe.checks.remove("effort:persistent");
+    }
     let mut overrides: BTreeMap<String, bool> = serde_json::from_str(&overrides)?;
     overrides.retain(|feature, _| {
         feature
@@ -202,6 +210,7 @@ impl Store {
         let probed = Probed {
             binding,
             account,
+            persistent_wire: Some(crate::store::persistent::responses_effort("persistent").into()),
             checks: previous,
         };
         sqlx::query(

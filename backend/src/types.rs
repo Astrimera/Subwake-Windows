@@ -268,6 +268,15 @@ pub struct Run {
     pub awaiting_reports: bool,
     #[serde(skip)]
     pub turn_start_step: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub rest_until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub up_next: Option<String>,
+    #[serde(default)]
+    #[sqlx(default)]
+    pub result_ready: bool,
     pub answer_ready: bool,
     pub error: Option<String>,
     pub cancel_requested: bool,

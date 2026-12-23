@@ -39,6 +39,7 @@ import {
   resolveChatIntensityPair,
 } from "../lib/intensity";
 import { loadChatExport, v1Api } from "../lib/v1Client";
+import { PersistentStatus } from "./PersistentMode";
 import type { LightboxImage } from "../types/protocol";
 import { SaveAttachmentButton } from "./SaveAttachmentButton";
 import { readWorkProposal, workApi, type WorkProposal } from "../lib/responsibilities";
@@ -810,6 +811,7 @@ export function ChatWorkspace({
       ) {
         return null;
       }
+      if (activeRun.rest_until) return null;
       if (activeRun.state === "queued") {
         return t("activity.waitingReply");
       }
@@ -1366,6 +1368,7 @@ export function ChatWorkspace({
       attachments: ComposerAttachment[];
       input: Array<Record<string, unknown>>;
       injectedPrefix?: string;
+      effortOverride?: string;
     }) => {
       if (isDraftingNew && !newTarget && !workspacePath) {
         const msg = t("chat.noWorkspaceError");
@@ -1380,7 +1383,7 @@ export function ChatWorkspace({
         await onSendMessage({
           ...payload,
           model: selectedModel,
-          effort: selectedEffort,
+          effort: payload.effortOverride ?? selectedEffort,
           taskIntensity,
           modelIntensity: modelIntensity || DEFAULT_MODEL_INTENSITY,
           taskPrecision: taskPrecision || DEFAULT_TASK_PRECISION,
@@ -1478,6 +1481,7 @@ export function ChatWorkspace({
     if (isDraftingNew || !session) return null;
     if (waitingForReports) return t("delegation.waiting");
     if (activeRun) {
+      if (activeRun.rest_until && isV1RunActive(activeRun.state)) return t("chat.persistentResting");
       if (activeRun.state === "needs_recovery") return t("v1.recoveryTitle");
       if (activeRun.state === "waiting_approval") return t("status.waiting_user");
       if (activeRun.state === "succeeded") return t("status.completed");
@@ -2686,6 +2690,8 @@ export function ChatWorkspace({
             </div>
           ) : null}
 
+          {!isDraftingNew && isV1Active && activeRun && activeRun.chat_id === session?.id &&
+            !activeRun.cancel_requested && <PersistentStatus key={activeRun.id} run={activeRun} onError={setLocalError} />}
           {workConversation?.replyBanner}
           {session?.archived && !isDraftingNew ? (
             <div className="cy-composer-gate">

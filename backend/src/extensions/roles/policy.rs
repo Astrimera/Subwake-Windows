@@ -81,7 +81,7 @@ impl RoleScope {
             "list_models" | "set_model" | "search_projects" | "search_chats" | "read_chat"
             | "read_project_instructions" | "list_files" | "read_file" | "grep_files"
             | "find_files" | "view_image" | "web_fetch" | "update_plan" | "read_attachment" | "read_history"
-            | "read_task_artifact" | "read_skill" | "list_tasks" | "task_status" | "cli_progress"
+            | "current_time" | "sleep" | "update_up_next" | "read_task_artifact" | "read_skill" | "list_tasks" | "task_status" | "cli_progress"
             | "wait_for_task" | "ask_user" | "report_to_parent" | "delegate_task" | "spawn_agent"
             | "follow_up_task" | "review_task"
         ) {

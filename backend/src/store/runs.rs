@@ -72,6 +72,9 @@ pub(crate) async fn change_state(
             .await?;
     }
     if matches!(state, "succeeded" | "failed" | "cancelled") {
+        sqlx::query("UPDATE runs SET rest_until=NULL, rest_started_at=NULL, up_next=NULL, result_ready=0
+                     WHERE id=? AND (rest_until IS NOT NULL OR up_next IS NOT NULL OR result_ready<>0)")
+            .bind(&run.id).execute(&mut *db).await?;
         sqlx::query("UPDATE calls SET protected_arguments=NULL WHERE run_id=? AND protected_arguments IS NOT NULL")
             .bind(&run.id)
             .execute(&mut *db)
@@ -277,6 +280,7 @@ impl Store {
                 FROM runs r JOIN chats c ON c.id=r.chat_id
              )
              SELECT r.* FROM candidates r WHERE r.state='queued' AND r.cancel_requested=0
+             AND (r.rest_until IS NULL OR r.rest_until<=?)
              AND r.lane IN (SELECT value FROM json_each(?))
              AND r.id NOT IN (SELECT value FROM json_each(?))
              AND NOT EXISTS(SELECT 1 FROM runs a WHERE a.chat_id=r.chat_id AND a.id<>r.id
@@ -292,6 +296,7 @@ impl Store {
                  WHERE d.task_id=r.task_id AND t.state<>'completed')
              ORDER BY EXISTS(SELECT 1 FROM project_goal_turns d WHERE d.run_id=r.id AND r.started_at IS NULL),r.seq LIMIT 1",
         )
+        .bind(now())
         .bind(serde_json::to_string(lanes)?)
         .bind(serde_json::to_string(&busy)?)
         .fetch_optional(&mut *tx)
@@ -299,6 +304,11 @@ impl Store {
         let Some(ClaimedRun { mut run, lane }) = selected else {
             return Ok(None);
         };
+        if run.rest_until.is_some() {
+            super::persistent::wake(&mut tx, &run, "timer").await?;
+            run.rest_until = None;
+            run.up_next = None;
+        }
         if run.started_at.is_none() || run.awaiting_reports {
             let started_at = run.started_at.unwrap_or_else(now);
             if run.awaiting_reports {

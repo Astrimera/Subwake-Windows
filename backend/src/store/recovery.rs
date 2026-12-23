@@ -70,7 +70,7 @@ impl Store {
             "UPDATE calls SET state='pending' WHERE run_id=? AND state='running' AND work_link IS NULL
              AND json_extract(call,'$.name') IN
                ('delegate_task','spawn_agent','start_manager','follow_up_task','report_to_parent','review_task',
-                'find_project_folders','create_project')",
+                'find_project_folders','create_project','sleep','update_up_next','current_time')",
         )
         .bind(&run.id)
         .execute(&mut *db)

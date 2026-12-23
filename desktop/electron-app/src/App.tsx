@@ -6,6 +6,7 @@ import {
 } from "./lib/composerDraft";
 import { extensionDraftKeys, restoreExtensionChoices } from "./lib/chatExtensions";
 import { checkAttachmentsBeforeSend } from "./lib/droppedFiles";
+import { moveDraftEfforts } from "./lib/persistentMode";
 import { trackWindowMotion } from "./lib/windowMotion";
 import {
   applyThemeChange, canSmoothMotion, enableSmoothMotion, EXIT_HOLD_MS,
@@ -2369,6 +2370,9 @@ export function App() {
           break;
         }
 
+        case "run.up_next":
+        case "run.resting":
+        case "run.woke":
         case "run.queued":
         case "run.steered":
         case "run.state":
@@ -4565,6 +4569,7 @@ export function App() {
             })
         ).catch(handleModelRejection);
         chatId = savedChat.id;
+        if (draftKey) moveDraftEfforts(draftKey, chatId);
         const extras = {
           service_tier: resolvedTier,
           task_intensity: initialSettings.task_intensity,

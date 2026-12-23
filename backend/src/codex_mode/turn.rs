@@ -86,6 +86,7 @@ struct PreparedTurnContext {
     selected: RegistryReply,
     binding: String,
     qq_bridge_enabled: bool,
+    persistent_controls: bool,
     project_chat_tools: Vec<crate::provider::Definition>,
 }
 
@@ -432,7 +433,6 @@ impl Service {
             &self.store,
             chat,
             run,
-            &selected.model.spec,
             scopes.codex_role_tool(chat, "spawn_agent")
                 .is_some_and(|tool| scopes.allows(tool, None, None)),
         )
@@ -534,6 +534,7 @@ impl Service {
             selected,
             binding,
             qq_bridge_enabled,
+            persistent_controls: profile.overrides.get("tools") != Some(&false),
             project_chat_tools,
         })
     }
@@ -552,6 +553,15 @@ impl Service {
             .build_wire_input(prep.selected.model.spec.image_input);
         super::media::resolve(&self.store, &chat.id, &mut wire_input).await?;
 
+        // Project mode instructions onto this request only. They are never
+        // replayed as old chat messages or copied into a compacted checkpoint.
+        if crate::store::persistent::active(run) {
+            let can_sleep = wire_tools.iter().any(|t| t["name"] == "sleep");
+            let text = crate::store::persistent::instructions(&prep.selected.model.spec, can_sleep);
+            let at = usize::from(wire_input.first().is_some_and(|item| item["role"] == "developer"));
+            wire_input.insert(at, json!({"type":"message","role":"developer",
+                "content":[{"type":"input_text","text":text}]}));
+        }
         let effective_effort = run
             .effort
             .as_deref()
@@ -774,6 +784,13 @@ impl Service {
         let server_id = |name: &str| prep.cfg.mcp_servers.get(name)
             .and_then(|cfg| cfg.subwake_server_id.clone()).unwrap_or_else(|| name.to_owned());
         let access = match name {
+            name if crate::store::persistent::is_control(name) => {
+                if !prep.persistent_controls || !crate::store::persistent::active(run) || self.store.is_goal_worker(run).await? {
+                    return Ok(GateOutcome::Immediate(CodexToolOutcome::wire_text(
+                        call, "Persistent mode is not active for this run".into(), false)));
+                }
+                ToolAccess::Ordinary
+            }
             "connect_project_mcp" => {
                 let name = args["server"].as_str().unwrap_or_default();
                 let Some(binding) = prep.cfg.pending_project_mcp.get(name) else {
@@ -833,6 +850,16 @@ impl Service {
             .start_codex_call(run, call, access, &args, &prep.sandbox, &prep.approval)
             .await?
         {
+            CallStart::Started | CallStart::Supervised if crate::store::persistent::is_control(name) => {
+                match self.store.persistent_control(run, call, &args).await? {
+                    None => Ok(GateOutcome::Parked),
+                    Some(output) => {
+                        let mut outcome = CodexToolOutcome::wire_text(call, output.to_string(), true);
+                        self.store.post_tool_hook(run, call, prep.cwd.as_deref(), &args, &mut outcome.store_value, true).await;
+                        Ok(GateOutcome::Immediate(outcome))
+                    }
+                }
+            }
             CallStart::Started | CallStart::Supervised => Ok(GateOutcome::Ready(args)),
             CallStart::NeedsApproval => Ok(GateOutcome::Parked),
             CallStart::Denied | CallStart::Reload => {
@@ -1270,11 +1297,23 @@ impl Service {
                 &prep.project_chat_tools,
                 |name| prep.allows_builtin(chat, name) && (!goal_worker || crate::store::project_goals::worker_tool(name)),
             );
+            if prep.persistent_controls && crate::store::persistent::active(run) && !goal_worker {
+                for control in crate::store::persistent::controls() {
+                    if prep.allows_builtin(chat, &control.name) {
+                        tools.push(json!({"type":"function","name":control.name,
+                            "description":control.description,"parameters":control.parameters,"strict":false}));
+                    }
+                }
+            }
             if model.context_tokens <= 32_768 {
                 super::compact::shorten_tool_help(&mut tools);
             }
             sess.context.tool_definition_tokens =
                 super::truncate::approx_tokens_from_bytes(serde_json::to_vec(&tools)?.len());
+            if crate::store::persistent::active(run) {
+                let mode_bytes = crate::store::persistent::instructions(model, true).len();
+                sess.context.tool_definition_tokens += super::truncate::approx_tokens_from_bytes(mode_bytes + 100);
+            }
             (sess.context.synced_through_seq, tools)
         };
 
@@ -1758,7 +1797,7 @@ pub fn build_codex_request_json(
                 .as_deref()
                 == Some("api.openai.com");
         if let Some(level) = effort {
-            let mut reasoning = json!({"effort": level});
+            let mut reasoning = json!({"effort": crate::store::persistent::responses_effort(level)});
             if (is_chatgpt || is_official_openai) && !matches!(level, "none" | "minimal") {
                 reasoning["summary"] = json!("auto");
             }

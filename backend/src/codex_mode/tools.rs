@@ -1243,7 +1243,9 @@ pub async fn execute_codex_multi_agent(
             };
             settings.effort = args["reasoning_effort"].as_str().map(str::trim)
                 .filter(|s| !s.is_empty()).map(str::to_owned)
-                .or_else(|| if model == parent_run.model_id { parent_run.effort.clone() } else { None });
+                .or_else(|| if model == parent_run.model_id && !crate::store::persistent::active(parent_run) {
+                    parent_run.effort.clone()
+                } else { None });
             settings.model_id = Some(model);
             let title = nickname.clone().unwrap_or_else(|| {
                 if let Some((_, ref kind)) = bound_cli {

@@ -494,14 +494,15 @@ impl Store {
     pub(crate) async fn prepare_dispatch(&self) -> Result<bool> {
         let (queued, waiting, ready, reports): (bool, bool, bool, bool) = sqlx::query_as(
             "SELECT
-                EXISTS(SELECT 1 FROM runs WHERE state='queued' AND cancel_requested=0),
+                EXISTS(SELECT 1 FROM runs WHERE state='queued' AND cancel_requested=0
+                       AND (rest_until IS NULL OR rest_until<=?1)),
                 EXISTS(SELECT 1 FROM runs WHERE state='waiting_workers' AND cancel_requested=0),
                 EXISTS(SELECT 1 FROM calls c JOIN runs r ON r.id=c.run_id
                        JOIN tasks t ON t.id=c.wait_task
                        WHERE c.state='waiting' AND r.state='waiting_workers' AND t.state<>'open'),
                 EXISTS(SELECT 1 FROM delegation_reports r JOIN tasks t ON t.id=r.task_id
                        JOIN chats c ON c.id=t.source_chat_id
-                       WHERE r.delivered_at IS NULL AND r.retry_at<=? AND c.archived=0)",
+                       WHERE r.delivered_at IS NULL AND r.retry_at<=?1 AND c.archived=0)",
         )
         .bind(now())
         .fetch_one(&self.pool)

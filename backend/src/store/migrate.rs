@@ -292,6 +292,7 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
     .await?;
     sqlx::raw_sql(include_str!("qq_groups.sql")).execute(&mut *db).await?;
     super::run_usage::ensure(db).await?;
+    super::persistent::ensure(db).await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS cli_session_origins (
             task_id TEXT PRIMARY KEY REFERENCES acp_sessions(task_id) ON DELETE CASCADE,
