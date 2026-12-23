@@ -1222,6 +1222,17 @@ export function App() {
     });
   }, [activePage, compactSplit, setActivePage]);
 
+  const handleStartNewQuickChat = useCallback((target?: NewChatTarget) => {
+    setOperationError("");
+    setIsNewQuickDraft(true);
+    setSelectedQuickChatId(null);
+    setQuickNewTarget(target || { kind: "loose" });
+    setQuickDraftSettings(restoreDraftSettings(true, target ?? null));
+    setActivePage("quick");
+    setDrawerOpen(false);
+    focusDraft(newDraftKey(true, target));
+  }, [setActivePage]);
+
   const openStandalone = useCallback(() => {
     setActivePage("subwake");
     setOperationError("");
@@ -3348,7 +3359,10 @@ export function App() {
         const editor = document.activeElement;
         if (!editor?.matches("input,textarea,[contenteditable=true]") || editor.matches(".cy-composer-textarea")) {
           e.preventDefault();
-          if (!e.repeat) openStandalone();
+          if (!e.repeat) {
+            if (isQuickView) handleStartNewQuickChat();
+            else openStandalone();
+          }
         }
       } else if (key === "j" || (key === "e" && e.shiftKey)) {
         e.preventDefault();
@@ -3360,7 +3374,7 @@ export function App() {
   }, [
     toggleInspector,
     handleToggleSidebar,
-    openStandalone,
+    openStandalone, handleStartNewQuickChat, isQuickView,
     selectRailPage,
     commandOpen,
     titlebarPopoverOpen,
@@ -3546,15 +3560,6 @@ export function App() {
         {locale === "zh-CN" ? "让负责人跟进" : "Assign in chat"}
       </button>
     ) : null;
-
-  const handleStartNewQuickChat = useCallback((target?: NewChatTarget) => {
-    setOperationError("");
-    setIsNewQuickDraft(true);
-    setSelectedQuickChatId(null);
-    setQuickNewTarget(target || { kind: "loose" });
-    setQuickDraftSettings(restoreDraftSettings(true, target ?? null));
-    setActivePage("quick");
-  }, []);
 
   const resumeDraft = (draft: DraftLocation) => {
     setDrawerOpen(false);
@@ -5278,7 +5283,6 @@ export function App() {
                   qqBridgeRefreshNonce={qqBridgeRefreshNonce}
                   cliWorkers={v1CliWorkers}
                   liveCliTurns={liveCliTurns}
-                  onStartCliChat={handleStartCliChat}
                   onOpenSvg={setSvgDocument}
                   onOpenArtifactPreview={setArtifactPreview}
                   onRetryMessage={async () => {
@@ -5456,9 +5460,9 @@ export function App() {
                       void loadChatDetails(id);
                     } else handleSelectSession(id);
                   }}
-                  onNewQuickChat={() => {
-                    handleStartNewQuickChat({ kind: "loose" });
-                  }}
+                  onNewQuickChat={(project) => handleStartNewQuickChat(project
+                    ? { kind: "project", projectId: project.id, cwd: project.cwd, label: project.label || basename(project.cwd) }
+                    : { kind: "loose" })}
                   onOpenImportChats={() => handleOpenHarnessImport("chats")}
                   onPinSession={handleQuickPin}
                   onArchiveSession={handleQuickArchive}
@@ -5521,7 +5525,6 @@ export function App() {
                     onShowAside={() => handleChangeQuickAsideMode("normal")}
                     onToggleAside={toggleInspector}
                     onOpenSummary={handleOpenSummary}
-                    onOpenImportChats={() => handleOpenHarnessImport("chats")}
                     onChangeNewChatTarget={(target) => handleStartNewQuickChat(target)}
                     onPickNewChatProject={() => void handleCreateProject("quick")}
                     onOpenModels={() => {
@@ -5537,7 +5540,6 @@ export function App() {
                   qqBridgeRefreshNonce={qqBridgeRefreshNonce}
                     cliWorkers={v1CliWorkers}
                     liveCliTurns={liveCliTurns}
-                    onStartCliChat={handleStartCliChat}
                     onOpenSvg={setSvgDocument}
                     onOpenArtifactPreview={setArtifactPreview}
                     onRetryMessage={async () => {

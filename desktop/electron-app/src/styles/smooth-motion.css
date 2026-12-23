@@ -126,17 +126,16 @@
   /* Preserve the portal's placement. Both entry and exit can reverse
      mid-transition without restarting from a hard-coded first frame. */
   :root[data-super-smooth] :is(.cy-select-menu[data-placement], .cy-popover-menu, .cy-target-popover,
-    .cy-tb-popover, .cy-chat-more-menu, .cy-qq-chat-popover, .cy-composer-toolbar.is-dot-tray, .cy-mention-popover) {
+    .cy-tb-popover, .cy-chat-more-menu, .cy-qq-chat-popover, .cy-mention-popover) {
     animation: none;
     transform-origin: var(--popup-origin, left) bottom;
     transition: opacity var(--smooth-menu) var(--ease-out), transform var(--smooth-menu) var(--ease-out);
   }
   :root[data-super-smooth] .cy-select-menu[data-placement="down"] { transform-origin: left top; }
   :root[data-super-smooth] :is(.cy-tb-popover, .cy-chat-more-menu, .cy-qq-chat-popover) { transform-origin: right top; }
-  :root[data-super-smooth] .cy-composer-toolbar.is-dot-tray { transform-origin: right bottom; }
   @starting-style {
     :root[data-super-smooth] :is(.cy-select-menu[data-placement], .cy-popover-menu, .cy-target-popover,
-      .cy-tb-popover, .cy-chat-more-menu, .cy-qq-chat-popover, .cy-composer-toolbar.is-dot-tray, .cy-mention-popover) {
+      .cy-tb-popover, .cy-chat-more-menu, .cy-qq-chat-popover, .cy-mention-popover) {
       opacity: 0;
       transform: scale(.97);
     }
@@ -220,7 +219,7 @@
   :root[data-super-smooth][data-smooth-keyboard] :is(.cy-keepalive-pane, .cy-sidebar, .cy-quick-sb,
     .cy-inspector, .cy-select-menu, .cy-tb-popover, .cy-popover-menu, .cy-target-popover, .cy-chat-more-menu,
     .cy-modal-backdrop, .cy-modal, .cy-lightbox-backdrop, .cy-lightbox-dialog, .cy-usage-dialog,
-    .cy-settings-selection, .cy-switch-thumb, .cy-mention-popover, .cy-composer-toolbar.is-dot-tray),
+    .cy-settings-selection, .cy-switch-thumb, .cy-mention-popover),
   :root[data-super-smooth] body.cy-is-resizing :is(.cy-sidebar, .cy-quick-sb, .cy-inspector) {
     transition-duration: 0s !important;
   }

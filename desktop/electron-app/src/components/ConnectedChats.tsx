@@ -1,3 +1,4 @@
+import type { ConnectedRow } from "../lib/quickChatIndex";
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { workApi } from "../lib/responsibilities";
@@ -11,10 +12,6 @@ function canBrowse(worker: V1AcpWorker) {
   return isHarnessApp(worker) || (worker.protocol !== "acp" && /^(codex|claude|antigravity)$/.test(worker.kind));
 }
 type Page = { items: DesktopHarnessSession[]; projects: DesktopHarnessProject[]; cursor?: string; error?: boolean; loading?: boolean };
-export type ConnectedRow = {
-  key: string; worker: V1AcpWorker; session: DesktopHarnessSession;
-  project: string; projectName: string; root: string; updated: number; local?: string;
-};
 type Host = { worker: V1AcpWorker; page: Page; rows: ConnectedRow[]; projects: ReturnType<typeof desktopLibrary>["groups"] };
 type ConnectedIndex = {
   hosts: Host[];
@@ -26,7 +23,6 @@ type ConnectedIndex = {
 export const ConnectedChats = React.createContext<ConnectedIndex>({
   hosts: [], open: () => {}, load: () => {}, busy: "", error: ""
 });
-export const pathKey = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 export function useStoredFlags(key: string) {
   const [values, set] = useState<Record<string, boolean>>(() => {
     try { return JSON.parse(localStorage.getItem(key) || "{}") || {}; } catch { return {}; }

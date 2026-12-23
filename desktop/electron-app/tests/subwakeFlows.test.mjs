@@ -391,7 +391,16 @@ it("keeps the original chat and run on ambiguous receipts, and starts a turn onl
   await deliverChatInput(route, input, {}, api);
   assert.equal(submissions, 1);
 });
-const { chatModelDefault, inheritedModelEffort } = await load("lib/modelSelection");
+const { chatModelDefault, effortLabel, inheritedModelEffort } = await load("lib/modelSelection");
+
+it("effort labels translate only known values and preserve provider-specific levels", () => {
+  const t = (key) => ({ "chat.effortHigh": "高", "chat.effortXHigh": "极高" })[key];
+  assert.equal(effortLabel(t, "high"), "高");
+  assert.equal(effortLabel(t, "xhigh"), "极高");
+  assert.equal(effortLabel(t, "Deep Review"), "Deep Review");
+  assert.equal(effortLabel(t, "constructor"), "constructor");
+  assert.equal(effortLabel(t, null), "");
+});
 
 it("applies a portable role effort only where supported and keeps a lead effort tied to its model", () => {
   const roles = [{ id: "portable", effort: "high" }];

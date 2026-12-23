@@ -1,3 +1,4 @@
+import { ChatActionMenu } from "./ChatActionMenu";
 import { AgentFolders } from "./ConnectedChats";
 import React, {
   useCallback,
@@ -240,89 +241,6 @@ function SessionContextMenu({
   onCancelSessionRun,
 }: SessionContextMenuProps) {
   const { t } = useI18n();
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [coords, setCoords] = useState<{ left: number; top: number; ready: boolean }>({
-    left: x,
-    top: y,
-    ready: false,
-  });
-
-  useLayoutEffect(() => {
-    const el = menuRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const pad = 8;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-
-    let left = alignRight ? x - rect.width : x;
-    if (left + rect.width > vw - pad) {
-      left = vw - rect.width - pad;
-    }
-    if (left < pad) left = pad;
-
-    let top = y;
-    if (top + rect.height > vh - pad) {
-      top = Math.max(pad, y - rect.height - 4);
-    }
-    if (top < pad) top = pad;
-
-    setCoords({ left, top, ready: true });
-  }, [x, y, alignRight, session.id]);
-
-  useEffect(() => {
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
-      }
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        const items = menuRef.current?.querySelectorAll<HTMLButtonElement>(
-          '[role="menuitem"]'
-        );
-        if (!items || items.length === 0) return;
-        e.preventDefault();
-        const list = Array.from(items);
-        const current = list.indexOf(document.activeElement as HTMLButtonElement);
-        const delta = e.key === "ArrowDown" ? 1 : -1;
-        const nextIdx =
-          current === -1
-            ? delta > 0
-              ? 0
-              : list.length - 1
-            : (current + delta + list.length) % list.length;
-        list[nextIdx]?.focus();
-      }
-    };
-    const onResize = () => onClose();
-    const onBlur = () => onClose();
-    const onScroll = (e: Event) => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
-        return;
-      }
-      onClose();
-    };
-
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onResize);
-    window.addEventListener("blur", onBlur);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("blur", onBlur);
-    };
-  }, [onClose]);
-
   const canPin = session.scope !== "global";
 
   const actions = [
@@ -357,36 +275,7 @@ function SessionContextMenu({
     }] : []),
   ];
 
-  return createPortal(
-    <div
-      ref={menuRef}
-      className={cn("cy-ctx-menu cy-context-menu", coords.ready && "is-ready")}
-      style={{ left: `${coords.left}px`, top: `${coords.top}px` }}
-      role="menu"
-      aria-label={t("sidebar.chatActions")}
-    >
-      {actions.map((action) => (
-        <React.Fragment key={action.id}>
-          {action.dividerBefore && <div className="cy-ctx-divider" role="separator" />}
-          <button
-            type="button"
-            role="menuitem"
-            className="cy-ctx-item"
-            onClick={() => {
-              onClose();
-              action.run();
-            }}
-          >
-            <span className="cy-ctx-icon" aria-hidden="true">
-              {action.icon}
-            </span>
-            <span className="cy-ctx-label">{action.label}</span>
-          </button>
-        </React.Fragment>
-      ))}
-    </div>,
-    document.body
-  );
+  return <ChatActionMenu x={x} y={y} alignRight={alignRight} onClose={onClose} actions={actions} />;
 }
 
 interface ProjectContextMenuProps {

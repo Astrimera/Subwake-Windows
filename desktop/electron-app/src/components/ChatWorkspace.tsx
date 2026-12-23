@@ -43,7 +43,6 @@ import { PersistentStatus } from "./PersistentMode";
 import type { LightboxImage } from "../types/protocol";
 import { SaveAttachmentButton } from "./SaveAttachmentButton";
 import { readWorkProposal, workApi, type WorkProposal } from "../lib/responsibilities";
-import type { StartCliChatOptions } from "./pages/CliWorkersPanel";
 import { normalizePresentedPathKey, readPresentedChatFiles } from "../lib/chatFiles";
 import {
   attachDroppedFiles,
@@ -91,7 +90,6 @@ import { Composer } from "./Composer";
 import { ModelRetryButton } from "./ModelRetryButton";
 import { ToolRecoveryCard } from "./ToolRecoveryCard";
 import {
-  SubwakeMarkLarge,
   SubwakeMarkSmall,
   IconAlert,
   IconArrowDown,
@@ -103,14 +101,11 @@ import {
   IconChevronUp,
   IconClock,
   IconCpu,
-  IconDownload,
   IconExternalLink,
   IconFolder,
   IconFolderOpen,
   IconGlobe,
-  IconLayers,
   IconMore,
-  IconPlay,
   IconRefresh,
   IconSearch,
   IconShare,
@@ -168,7 +163,6 @@ export interface ChatWorkspaceProps {
   qqBridgeRefreshNonce?: number;
   cliWorkers?: V1AcpWorker[];
   liveCliTurns?: Record<string, V1CliStatusSnapshot>;
-  onStartCliChat?: (opts: StartCliChatOptions) => Promise<void> | void;
   onOpenSvg: (doc: SvgDocumentRef) => void;
   onOpenArtifactPreview: (preview: MediaPreview) => void;
   onRetryMessage: (sessionId: string, messageId: string) => Promise<void>;
@@ -199,7 +193,6 @@ export interface ChatWorkspaceProps {
   showTaskIntensity?: boolean;
   hierarchyNav?: ChatHierarchyNav | null;
   onOpenChat?: (chatId: string, scrollToSeq?: number) => void;
-  onOpenImportChats?: () => void;
   headerActions?: React.ReactNode;
   renderGoalReceipt?: (messageSeq:number)=>React.ReactNode;
   workConversation?: {
@@ -453,7 +446,6 @@ export function ChatWorkspace({
   onOpenCliWorkers,
   cliWorkers,
   liveCliTurns,
-  onStartCliChat,
   onOpenSvg,
   onOpenArtifactPreview,
   onRetryMessage,
@@ -484,7 +476,6 @@ export function ChatWorkspace({
   showTaskIntensity,
   hierarchyNav,
   onOpenChat,
-  onOpenImportChats,
   onOpenQqBridgeSettings,
   qqBridgeRefreshNonce = 0,
   workConversation,
@@ -752,11 +743,6 @@ export function ChatWorkspace({
   );
   const hasOwnApproval = pendingRequests.some((request) => !request.delegated_task_title);
   const modelStartedAt = state?.activity?.started_at;
-
-  const enabledCliWorkers = useMemo(
-    () => (cliWorkers || []).filter((w) => w.enabled),
-    [cliWorkers]
-  );
 
   const boundCliWorker = useMemo(() => {
     const wid = v1ChatSettings?.acp_worker_id;
@@ -1440,7 +1426,7 @@ export function ChatWorkspace({
   const headerTitle = useMemo(() => {
     if (isDraftingNew) {
       if (newTarget?.kind === "project") return newTarget.label;
-      return t(chatMode === "quick" ? "v1.quickTitle" : "chat.defaultTitle");
+      return t(chatMode === "quick" ? "v1.quickNewLabel" : "chat.defaultTitle");
     }
     if (session?.scope === "global") {
       return coordinatorName?.trim() || session.title || t("sidebar.globalSubwake");
@@ -1835,6 +1821,7 @@ export function ChatWorkspace({
         "cy-chat-bubbles",
         "has-codex-header",
         paneDragging && "is-file-dragging",
+        showingWelcome && !session?.archived && "is-starting-chat",
         workConversation && "cy-coordinator-conversation"
       )}
       onDragEnter={session?.archived || history.active ? undefined : handlePaneDragEnter}
@@ -1885,7 +1872,7 @@ export function ChatWorkspace({
                 : t("delegation.roleManager")}
             </span>
           ) : null}
-          {boundCliWorker || activeCliTurn ? (
+          {!isDraftingNew && (boundCliWorker || activeCliTurn) ? (
             <button
               type="button"
               className={cn(
@@ -2269,132 +2256,7 @@ export function ChatWorkspace({
           onTouchStart={cancelAutoScrollGuard}
           onPointerDown={cancelAutoScrollGuard}
         >
-          {showingWelcome ? (
-            workConversation ? (
-              <section className="cy-coordinator-welcome">
-                <h2>
-                  {coordinatorName?.trim()
-                    ? t("chat.emptyTitleNamed", { name: coordinatorName.trim() })
-                    : t("workChat.welcome")}
-                </h2>
-                <div className="cy-coordinator-actions">
-                  {!projects?.length && onPickNewChatProject && (
-                    <button type="button" className="cy-btn cy-btn-sm" onClick={onPickNewChatProject}>
-                      <IconFolder size={14} />{t("chat.addProject")}
-                    </button>
-                  )}
-                  {workConversation.onPlanInChat && (
-                    <button type="button" className="cy-btn cy-btn-sm" onClick={workConversation.onPlanInChat}>
-                      <IconCalendar size={14} />{t("workChat.begin")}
-                    </button>
-                  )}
-                </div>
-              </section>
-            ) : <section
-              className="cy-empty-state"
-              aria-label={
-                chatMode === "quick"
-                  ? t("v1.quickEmptyHeroTitle")
-                  : session?.scope === "global" && coordinatorName?.trim()
-                    ? t("chat.emptyTitleNamed", { name: coordinatorName.trim() })
-                    : t("chat.emptyTitle")
-              }
-            >
-              <div className="cy-empty-emblem">
-                <div className="cy-empty-halo" aria-hidden="true" />
-                <SubwakeMarkLarge size={54} className="cy-empty-mark" />
-              </div>
-              <h2 className="cy-empty-title">
-                {chatMode === "quick"
-                  ? t("v1.quickEmptyHeroTitle")
-                  : session?.scope === "global" && coordinatorName?.trim()
-                    ? t("chat.emptyTitleNamed", { name: coordinatorName.trim() })
-                    : t("chat.emptyTitle")}
-              </h2>
-              <p className="cy-empty-subtitle">
-                {chatMode === "quick" ? t("v1.quickEmptyHeroSubtitle") : t("chat.emptySubtitle")}
-              </p>
-              {isDraftingNew && enabledCliWorkers.length > 0 && (onChangeV1Settings || onStartCliChat) ? (
-                <div className="cy-empty-cli-bar">
-                  <span className="cy-empty-cli-label">
-                    <IconTerminal size={12} />
-                    <span>{t("cli.quickStart")}</span>
-                  </span>
-                  <div className="cy-empty-cli-pills">
-                    {enabledCliWorkers.slice(0, 6).map((worker) => {
-                      const selected = v1ChatSettings?.acp_worker_id === worker.id;
-                      const blocked = isDesktopWorker(worker) && !selected && requiresReadOnly(v1ChatSettings);
-                      return (
-                        <button
-                          key={worker.id}
-                          type="button"
-                          className={cn("cy-empty-cli-pill", selected && "is-selected")}
-                          disabled={blocked}
-                          title={blocked ? t("cli.desktopReadOnly") : isDesktopWorker(worker)
-                            ? t(isHarnessApp(worker) ? "cli.appLaunch" : isHarnessWorker(worker) ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
-                          onClick={() => {
-                            if (onChangeV1Settings && v1ChatSettings) {
-                              void onChangeV1Settings({
-                                ...v1ChatSettings,
-                                agent_mode: "subwake",
-                                acp_worker_id: selected ? null : worker.id,
-                                acp_model: null, acp_effort: null,
-                              });
-                            } else if (onStartCliChat) {
-                              void onStartCliChat({
-                                workerId: worker.id,
-                                workerName: worker.name,
-                                projectId: newTarget?.kind === "project" ? newTarget.projectId ?? null : null,
-                                projectRoot: newTarget?.kind === "project" ? newTarget.cwd ?? null : null,
-                                projectLabel: newTarget?.kind === "project" ? newTarget.label ?? null : null,
-                              });
-                            }
-                          }}
-                        >
-                          <IconPlay size={10} />
-                          <span>{worker.name}</span>
-                        </button>
-                      );
-                    })}
-                    {onOpenCliWorkers ? (
-                      <button
-                        type="button"
-                        className="cy-empty-cli-pill is-manage"
-                        onClick={onOpenCliWorkers}
-                      >
-                        <span>{t("cli.manageTasks")}</span>
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
-              ) : null}
-              <div className="cy-empty-tips">
-                <button type="button" className="cy-empty-tip-card" onClick={onOpenModels}>
-                  <span className="cy-empty-tip-icon" aria-hidden="true"><IconCpu size={16} /></span>
-                  <span className="cy-empty-tip-title">{t("chat.emptyTip1Title")}</span>
-                  <span className="cy-empty-tip-desc">{t("chat.emptyTip1Desc")}</span>
-                </button>
-                {onOpenCliWorkers && <button type="button" className="cy-empty-tip-card" onClick={onOpenCliWorkers}>
-                  <span className="cy-empty-tip-icon" aria-hidden="true"><IconTerminal size={16} /></span>
-                  <span className="cy-empty-tip-title">{t("chat.emptyTip2Title")}</span>
-                  <span className="cy-empty-tip-desc">{t("chat.emptyTip2Desc")}</span>
-                </button>}
-                {chatMode === "quick" && onOpenImportChats ? (
-                  <button type="button" className="cy-empty-tip-card" onClick={onOpenImportChats}>
-                    <span className="cy-empty-tip-icon is-mint" aria-hidden="true"><IconDownload size={16} /></span>
-                    <span className="cy-empty-tip-title">{t("v1.harnessTabChats")}</span>
-                    <span className="cy-empty-tip-desc">{t("chat.importFromDisk")}</span>
-                  </button>
-                ) : (
-                  <button type="button" className="cy-empty-tip-card" onClick={onShowAside}>
-                    <span className="cy-empty-tip-icon is-mint" aria-hidden="true"><IconLayers size={16} /></span>
-                    <span className="cy-empty-tip-title">{t("chat.emptyTip3Title")}</span>
-                    <span className="cy-empty-tip-desc">{t("chat.emptyTip3Desc")}</span>
-                  </button>
-                )}
-              </div>
-            </section>
-          ) : (
+          {showingWelcome ? null : (
             <div
               key={streamKey}
               ref={streamRef}
@@ -2616,6 +2478,14 @@ export function ChatWorkspace({
 
       <div className="cy-composer-dock">
         <div className={cn("cy-composer-dock-inner", history.active && "is-selecting-history")}>
+          {showingWelcome && !session?.archived && (
+            <h2 className="cy-draft-heading">
+              {chatMode === "quick" || isDraftingNew ? t("v1.quickHello")
+                : session?.scope === "global" && coordinatorName?.trim()
+                ? t("chat.emptyTitleNamed", { name: coordinatorName.trim() })
+                : workConversation ? t("workChat.welcome") : t("chat.emptyTitle")}
+            </h2>
+          )}
           <HistoryBar control={history} />
           {showRecoveryCard && (
             <ToolRecoveryCard key={activeRun.id} runId={activeRun.id} onRun={onRecoveredRun} />
@@ -2776,6 +2646,20 @@ export function ChatWorkspace({
             onOpenCliWorkers={onOpenCliWorkers}
             onSubmit={handleSubmit}
           />}
+          {showingWelcome && workConversation && !session?.archived && (
+                <div className="cy-draft-actions">
+                  {!projects?.length && onPickNewChatProject && (
+                    <button type="button" className="cy-draft-action" onClick={onPickNewChatProject}>
+                      <IconFolder size={14} />{t("chat.addProject")}
+                    </button>
+                  )}
+                  {workConversation.onPlanInChat && (
+                    <button type="button" className="cy-draft-action" onClick={workConversation.onPlanInChat}>
+                      <IconCalendar size={14} />{t("workChat.begin")}
+                    </button>
+                  )}
+                </div>
+          )}
         </div>
       </div>
 

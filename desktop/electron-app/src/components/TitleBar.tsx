@@ -31,6 +31,7 @@ import {
   IconActivity,
   IconBox3d,
   IconCheck,
+  IconChevronRight,
   IconCpu,
   IconGlobe,
   IconLanguages,
@@ -82,7 +83,7 @@ export interface TitleBarProps extends SnowControlProps {
   syncRetry?: { retry: () => Promise<void>; retrying: boolean };
 }
 
-type PopoverKind = "lang" | "theme" | null;
+type PopoverKind = "tools" | "lang" | "theme" | null;
 
 function SnowflakeIcon() {
   return (
@@ -165,8 +166,30 @@ export function TitleBar({
   const [openPopover, setOpenPopover] = useState<PopoverKind>(null);
   const { shown: paintedPopover, closingProps } = useRoomDisclosure(openPopover);
   const popoverHostRef = useRef<HTMLDivElement>(null);
-  const languageButtonRef = useRef<HTMLButtonElement>(null);
-  const themeButtonRef = useRef<HTMLButtonElement>(null);
+  const toolsButtonRef = useRef<HTMLButtonElement>(null);
+  const controlsRef = useRef<HTMLDivElement>(null);
+
+  // The host discovery control can appear after startup. Reserve only the width
+  // actually used by the floating controls, including at non-default zoom.
+  React.useLayoutEffect(() => {
+    const controls = controlsRef.current;
+    const root = controls?.closest<HTMLElement>(".cy-app-root");
+    if (!controls || !root) return;
+    const measure = () => root.style.setProperty("--window-tools-w", Math.ceil(controls.offsetWidth + 18) + "px");
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(controls);
+    // Discovery mounts asynchronously between the search and browser controls.
+    // Re-measure before painting, even when the window was in the background.
+    const discovery = new MutationObserver(measure);
+    const tools = controls.querySelector(".cy-tb-actions");
+    if (tools) discovery.observe(tools, { childList: true });
+    return () => {
+      discovery.disconnect();
+      observer.disconnect();
+      root.style.removeProperty("--window-tools-w");
+    };
+  }, []);
   const colorInputActivatedAtRef = useRef<number>(0);
 
   useEffect(() => {
@@ -175,10 +198,17 @@ export function TitleBar({
 
   useEffect(() => {
     if (!openPopover) return;
-    const opener = openPopover === "lang" ? languageButtonRef : themeButtonRef;
+    const opener = toolsButtonRef;
     const choices = () => Array.from(
-      opener.current?.parentElement?.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]:enabled') ?? []
+      popoverHostRef.current?.querySelectorAll<HTMLButtonElement>(
+        '.cy-tb-popover :is([role="menuitemradio"], [role="menuitem"], [role="menuitemcheckbox"]):enabled'
+      ) ?? []
     );
+    const focusInitial = requestAnimationFrame(() => {
+      const items = choices();
+      const target = items.find(item => item.getAttribute("aria-checked") === "true") || items[0];
+      if (target && document.hasFocus()) target.focus({ preventScroll: true });
+    });
     const onPointerDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (popoverHostRef.current?.contains(target)) {
@@ -225,6 +255,7 @@ export function TitleBar({
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("blur", onBlur);
     return () => {
+      cancelAnimationFrame(focusInitial);
       window.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("blur", onBlur);
@@ -337,48 +368,21 @@ export function TitleBar({
         </div>
       </div>
 
-      {/* Center: Command palette trigger pill */}
-      <div className="cy-tb-center">
-        <button
-          type="button"
-          className="cy-tb-cmd-pill"
-          onClick={onOpenCommandPalette}
-          title={commandPaletteFullLabel}
-          aria-label={commandPaletteFullLabel}
-        >
-          <IconSearch size={13} className="cy-tb-cmd-icon" />
-          <span className="cy-tb-cmd-label">{t("app.searchPlaceholder")}</span>
-          <kbd className="cy-kbd cy-tb-cmd-kbd">{t("app.shortcutHint")}</kbd>
-        </button>
-      </div>
 
-      {/* Right: Models status, Monitor, Language, Theme, Window controls */}
-      <div className="cy-tb-right">
+      <div className="cy-tb-right" ref={controlsRef}>
         <div className="cy-tb-actions">
+          <button
+            type="button"
+            className="cy-tb-cmd-pill"
+            onClick={onOpenCommandPalette}
+            title={commandPaletteFullLabel}
+            aria-label={commandPaletteFullLabel}
+          >
+            <IconSearch size={16} className="cy-tb-cmd-icon" />
+            <span className="cy-tb-cmd-label">{t("app.searchPlaceholder")}</span>
+            <kbd className="cy-kbd cy-tb-cmd-kbd">{t("app.shortcutHint")}</kbd>
+          </button>
         {desktopPrompt}
-        <button
-          type="button"
-          className={cn(
-            "cy-tb-model-pill",
-            modelStatus.state === "connected" && "is-connected",
-            modelStatus.state === "unconfigured" && "is-unconfigured"
-          )}
-          onClick={onOpenModels}
-          title={modelStatus.detail || t("sidebar.modelsAndConnections")}
-          aria-label={`${t("sidebar.modelsAndConnections")}: ${modelStatus.label}`}
-        >
-          {modelStatus.state === "loading" ? (
-            <IconCpu size={13} className="cy-tb-model-icon" />
-          ) : (
-            <span
-              className="cy-tb-model-dot"
-              data-tone={modelStatus.state === "connected" ? "done" : "warn"}
-              aria-hidden="true"
-            />
-          )}
-          <span className="cy-tb-model-text cy-tabular">{modelStatus.label}</span>
-        </button>
-
         {onToggleBrowserDock ? (
           <button
             type="button"
@@ -388,61 +392,73 @@ export function TitleBar({
             aria-label={t("titlebar.toggleBrowserDock")}
             aria-pressed={browserDockActive}
           >
-            <IconGlobe size={15} />
+            <IconGlobe size={16} />
           </button>
         ) : null}
-
-        <button
-          type="button"
-          className="cy-tb-icon-btn"
-          onClick={onOpenMonitor}
-          title={t("titlebar.agentsMonitor")}
-          aria-label={t("titlebar.agentsMonitor")}
-        >
-          <IconActivity size={15} />
-        </button>
-
-        {onToggleUi3dMode ? (
-          <button
-            type="button"
-            className={cn("cy-tb-3d-btn", ui3dMode && "is-active")}
-            onClick={() => onToggleUi3dMode(!ui3dMode)}
-            title={t("titlebar.toggle3dMode")}
-            aria-label={t("titlebar.toggle3dMode")}
-            aria-pressed={ui3dMode}
-          >
-            <IconBox3d size={13} />
-            <span>3D</span>
-          </button>
-        ) : null}
-
-        {christmasMode && (
-          <button
-            type="button"
-            className="cy-tb-icon-btn cy-tb-snow-play"
-            onClick={onToggleSnowPlay}
-            title={snowPlayEnabled ? t("snowPlay.hint") + " " + t("snowPlay.playOff") : t("snowPlay.playOn")}
-            aria-label={t("snowPlay.playLabel")}
-            aria-pressed={snowPlayEnabled}
-          >
-            <SnowflakeIcon />
-          </button>
-        )}
-
         <div className="cy-tb-popover-host" ref={popoverHostRef}>
           <div className="cy-tb-popover-wrap">
-            <button
-              type="button"
-              className={cn("cy-tb-icon-btn", openPopover === "lang" && "is-active")}
-              ref={languageButtonRef}
-              onClick={() => setOpenPopover((prev) => (prev === "lang" ? null : "lang"))}
-              title={t("titlebar.switchLanguage")}
-              aria-label={t("titlebar.switchLanguage")}
-              aria-haspopup="menu"
-              aria-expanded={openPopover === "lang"}
-            >
-              <IconLanguages size={15} />
+
+            <button type="button" ref={toolsButtonRef}
+              className={cn("cy-tb-icon-btn cy-tb-tools-trigger", openPopover && "is-active")}
+              aria-expanded={Boolean(openPopover)} aria-haspopup="menu" aria-label={t("v1.quickOptions")}
+              title={t("v1.quickOptions")} onClick={() => setOpenPopover((prev) => prev ? null : "tools")}>
+              <IconSliders size={16} />
             </button>
+            {paintedPopover === "tools" && (
+              <div {...closingProps} className="cy-tb-popover cy-tb-tools-menu" role="menu" aria-label={t("v1.quickOptions")}>
+                <button type="button" role="menuitem" className="cy-tb-popover-item"
+                  title={modelStatus.detail || t("sidebar.modelsAndConnections")}
+                  onClick={() => { setOpenPopover(null); onOpenModels(); }}>
+                  <IconCpu size={15} />
+                  <span className="cy-tb-popover-label">{t("sidebar.modelsAndConnections")}</span>
+                  <small>{modelStatus.label}</small>
+                </button>
+                <button type="button" role="menuitem" className="cy-tb-popover-item"
+                  onClick={() => { setOpenPopover(null); onOpenMonitor(); }}>
+                  <IconActivity size={15} />
+                  <span className="cy-tb-popover-label">{t("titlebar.agentsMonitor")}</span>
+                </button>
+                <div className="cy-popover-divider" />
+                <button type="button" role="menuitem" className="cy-tb-popover-item" aria-haspopup="menu"
+                  onClick={() => setOpenPopover("theme")}>
+                  {resolvedTheme === "prism" ? (
+                    <IconSparkles size={15} className="cy-prism-accent-icon" />
+                  ) : resolvedTheme === "prism-light" ? (
+                    <IconSparkles size={15} className="cy-prism-light-accent-icon" />
+                  ) : resolvedTheme === "dark" ? (
+                    <IconMoon size={15} />
+                  ) : (
+                    <IconSun size={15} />
+                  )}
+                  <span className="cy-tb-popover-label">{t("titlebar.switchTheme")}</span>
+                  <small>{themeOptions.find(opt => opt.value === themePref)?.label}</small>
+                  <IconChevronRight size={13} />
+                </button>
+                <button type="button" role="menuitem" className="cy-tb-popover-item" aria-haspopup="menu"
+                  onClick={() => setOpenPopover("lang")}>
+                  <IconLanguages size={15} />
+                  <span className="cy-tb-popover-label">{t("app.language")}</span>
+                  <IconChevronRight size={13} />
+                </button>
+                {onToggleUi3dMode && (
+                  <button type="button" role="menuitemcheckbox" className="cy-tb-popover-item"
+                    aria-checked={ui3dMode} onClick={() => { setOpenPopover(null); onToggleUi3dMode(!ui3dMode); }}>
+                    <IconBox3d size={15} />
+                    <span className="cy-tb-popover-label">{t("titlebar.toggle3dMode")}</span>
+                    {ui3dMode && <IconCheck size={14} />}
+                  </button>
+                )}
+                {christmasMode && (
+                  <button type="button" role="menuitemcheckbox" className="cy-tb-popover-item"
+                    aria-checked={snowPlayEnabled} onClick={onToggleSnowPlay}
+                    title={snowPlayEnabled ? t("snowPlay.hint") + " " + t("snowPlay.playOff") : t("snowPlay.playOn")}>
+                    <SnowflakeIcon />
+                    <span className="cy-tb-popover-label">{t("snowPlay.playLabel")}</span>
+                    {snowPlayEnabled && <IconCheck size={14} />}
+                  </button>
+                )}
+              </div>
+            )}
             {paintedPopover === "lang" && (
               <div
                 {...closingProps}
@@ -463,7 +479,7 @@ export function TitleBar({
                       onClick={() => {
                         setLocalePref(opt.value);
                         setOpenPopover(null);
-                        languageButtonRef.current?.focus({ preventScroll: true });
+                        toolsButtonRef.current?.focus({ preventScroll: true });
                       }}
                     >
                       <span className="cy-tb-popover-label">{opt.label}</span>
@@ -473,29 +489,6 @@ export function TitleBar({
                 })}
               </div>
             )}
-          </div>
-
-          <div className="cy-tb-popover-wrap">
-            <button
-              type="button"
-              className={cn("cy-tb-icon-btn", openPopover === "theme" && "is-active")}
-              ref={themeButtonRef}
-              onClick={() => setOpenPopover((prev) => (prev === "theme" ? null : "theme"))}
-              title={t("titlebar.switchTheme")}
-              aria-label={t("titlebar.switchTheme")}
-              aria-haspopup="menu"
-              aria-expanded={openPopover === "theme"}
-            >
-              {resolvedTheme === "prism" ? (
-                <IconSparkles size={15} className="cy-prism-accent-icon" />
-              ) : resolvedTheme === "prism-light" ? (
-                <IconSparkles size={15} className="cy-prism-light-accent-icon" />
-              ) : resolvedTheme === "dark" ? (
-                <IconMoon size={15} />
-              ) : (
-                <IconSun size={15} />
-              )}
-            </button>
             {paintedPopover === "theme" && (
               <div
                 {...closingProps}

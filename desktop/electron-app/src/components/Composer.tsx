@@ -1,4 +1,4 @@
-import { useRoomDisclosure, useSmoothPresence } from "../lib/useRoomDisclosure";
+import { useRoomDisclosure } from "../lib/useRoomDisclosure";
 import { useDictation } from "../lib/useDictation";
 import React, {
   useCallback,
@@ -37,12 +37,12 @@ import {
 import { normalizeChatgptServiceTier } from "../lib/v1Adapters";
 import { ModelFilter } from "./ModelFilter";
 import { catalogSearch } from "../lib/catalogSearch";
-import { composerModelCatalog, inheritedModelEffort, type ChatModelDefault, type ComposerModel } from "../lib/modelSelection";
+import { composerModelCatalog, effortLabel, inheritedModelEffort, type ChatModelDefault, type ComposerModel } from "../lib/modelSelection";
 import { workApi } from "../lib/responsibilities";
 import { v1Api } from "../lib/v1Client";
 import { detectMentionAtCursor, insertFileMention, matchedPathIndices, type MentionTrigger } from "../lib/projectMentions";
 import { ExternalModelControls } from "./ExternalModelControls";
-import { InfinityMark, PersistentToggle } from "./PersistentMode";
+import { PersistentToggle } from "./PersistentMode";
 import { persistentCommand, previousEffort, rememberEffort } from "../lib/persistentMode";
 import { desktopPeers, desktopTextValid, isDesktopWorker, isHarnessApp, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
 import { DesktopHistoryButton } from "./DesktopHarnessBrowser";
@@ -182,6 +182,7 @@ export interface ComposerProps {
 }
 
 type PopoverKind =
+  | "options"
   | "harness"
   | "model"
   | "effort"
@@ -447,8 +448,6 @@ function DraftComposer({
   const [openMenu, setOpenMenu] = useState<PopoverKind>(null);
   const { shown: paintedMenu, closingProps } = useRoomDisclosure(openMenu);
   const isDot = variant === "dot";
-  const [dotToolsOpen, setDotToolsOpen] = useState(false);
-  const dotTools = useSmoothPresence(isDot && dotToolsOpen ? true : null);
   const [targetSearch, setTargetSearch] = useState("");
   const [focused, setFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -621,7 +620,7 @@ function DraftComposer({
   }, [text, draftKey, isDot]);
 
   useEffect(() => {
-    setDotToolsOpen(false);
+    setOpenMenu(null);
   }, [draftKey]);
 
   // Deduplicate & sort registered projects for target project switcher
@@ -686,10 +685,9 @@ function DraftComposer({
 
   // Close popovers, dot tools tray & mention menu on outside click, Escape, or window blur
   useEffect(() => {
-    if (!openMenu && !showMentionPopover && !dotToolsOpen) return;
+    if (!openMenu && !showMentionPopover) return;
     if (!interactionActive) {
       setOpenMenu(null);
-      setDotToolsOpen(false);
       if (showMentionPopover && mentionKey) setMentionDismissedKey(mentionKey);
       return;
     }
@@ -701,11 +699,6 @@ function DraftComposer({
         if (!insideActive) {
           setOpenMenu(null);
         }
-      } else if (dotToolsOpen) {
-        const insidePopover = Boolean(el?.closest("[data-cy-popover]"));
-        if (!insidePopover && shellRef.current && target && !shellRef.current.contains(target)) {
-          setDotToolsOpen(false);
-        }
       }
       if (showMentionPopover && mentionKey) {
         if (shellRef.current && target && !shellRef.current.contains(target)) {
@@ -714,8 +707,27 @@ function DraftComposer({
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (composingRef.current || event.isComposing || event.defaultPrevented || event.keyCode === 229) return;
+      if (openMenu && ["harness", "model", "effort", "speed", "options", "target"].includes(openMenu)
+          && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+          ["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+        const host = shellRef.current?.querySelector<HTMLElement>(`[data-cy-popover="${openMenu}"]`);
+        // Search fields keep their own cursor and filtered-list behavior.
+        const target = event.target;
+        if (!host || !(target instanceof HTMLButtonElement) || !host.contains(target)) return;
+        const options = Array.from(host.querySelectorAll<HTMLButtonElement>(
+          "button[role=option]:enabled, button.cy-popover-item:enabled, button.cy-target-footer-btn:enabled"
+        ));
+        if (!options.length) return;
+        event.preventDefault();
+        const index = options.indexOf(target);
+        const next = event.key === "Home" ? 0 : event.key === "End" ? options.length - 1
+          : event.key === "ArrowUp" ? (index <= 0 ? options.length - 1 : index - 1) : (index + 1) % options.length;
+        options[next].focus({ preventScroll: true });
+        options[next].scrollIntoView({ block: "nearest", behavior: "instant" });
+        return;
+      }
       if (event.key === "Escape") {
-        if (composingRef.current || event.isComposing || event.defaultPrevented || event.keyCode === 229) return;
         event.preventDefault();
         event.stopPropagation();
         if (showMentionPopover && mentionKey) {
@@ -725,9 +737,6 @@ function DraftComposer({
             `[data-cy-popover="${openMenu}"] > button`
           )?.focus({ preventScroll: true });
           setOpenMenu(null);
-        } else if (dotToolsOpen) {
-          shellRef.current?.querySelector<HTMLButtonElement>(".cy-composer-dot-tune")?.focus({ preventScroll: true });
-          setDotToolsOpen(false);
         }
       }
     };
@@ -742,7 +751,7 @@ function DraftComposer({
       document.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("blur", handleWindowBlur);
     };
-  }, [dotToolsOpen, interactionActive, mentionKey, openMenu, showMentionPopover]);
+  }, [interactionActive, mentionKey, openMenu, showMentionPopover]);
 
   // A stale response must never select a path for a different cursor or workspace.
   useEffect(() => {
@@ -848,6 +857,8 @@ function DraftComposer({
   const activeModelOption = modelReference ? catalog.resolve(modelReference) : defaultModelOption;
   const inheritedEffort = inheritedModelEffort(modelDefault, activeModelOption?.id, activeModelOption?.efforts ?? []);
   const displayedEffort = selectedEffort || inheritedEffort;
+  const defaultEffortLabel = effortLabel(t, inheritedEffort || activeModelOption?.defaultEffort);
+  const effortText = effortLabel(t, selectedEffort) || defaultEffortLabel || t("chat.effortDefault");
   const persistentMode = displayedEffort === "persistent";
   const persistentLevels = activeModelOption?.efforts ?? [];
   const persistentKey = (contextChatId || draftKey) + "|native|" + activeModelOption?.id;
@@ -1051,7 +1062,25 @@ function DraftComposer({
   const desktopBound = isDesktopWorker(activeCliWorker);
   const showChatRuntimeControls = !isTopCoordinator && isV1PermMode;
   const boundCliId = showChatRuntimeControls || historyCli ? v1ChatSettings?.acp_worker_id || null : null;
-  const persistentSelected = boundCliId ? v1ChatSettings?.acp_effort === "persistent" : persistentMode;
+  // A chat without an override inherits the actual runtime from Settings.
+  const [globalHarness, setGlobalHarness] = useState<"Codex" | "Subwake" | null>(null);
+  useEffect(() => {
+    if (!showChatRuntimeControls || !hasDesktopBridge()) return;
+    let controller: AbortController | undefined;
+    const load = () => {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      void v1Api.getAgentArchitecture(signal).then((value) => {
+        if (!signal.aborted) setGlobalHarness(value.architecture === "codex" ? "Codex" : "Subwake");
+      }).catch(() => { if (!signal.aborted) setGlobalHarness(null); });
+    };
+    load();
+    const off = desktopBridge.onV1Event(event => {
+      if (event.kind === "agent_architecture.changed") load();
+    });
+    return () => { controller?.abort(); off(); };
+  }, [showChatRuntimeControls]);
   const [modelQuery, setModelQuery] = useState("");
   const [highlightedModel, setHighlightedModel] = useState<string>();
   const modelListId = React.useId();
@@ -1571,13 +1600,932 @@ function DraftComposer({
     ? t("v1.steerPending")
     : mode === "coordinator" ? t("v1.steerHint") : t("codex.steerHint");
 
+  const harnessLabel = boundCliId ? activeCliWorker?.name || t("cli.harness") : explicitArchBadge || globalHarness || t("cli.auto");
+  const harnessTitle = [t("cli.harness"), harnessLabel,
+    !boundCliId && !explicitArchBadge && t("cli.followDefault")].filter(Boolean).join(" · ");
+  const canSetSpeed = !boundCliId && isChatgptModelActive;
+  const canSetIntensity = !boundCliId && mode === "coordinator" && showTaskIntensity;
+  const morePanel = paintedMenu === "speed" || paintedMenu === "intensity" || paintedMenu === "promptInjection"
+    ? paintedMenu : "options";
+  const showMore = !desktopBound && (canSetSpeed || canSetIntensity || devModeEnabled || (!boundCliId && onOpenModels));
+
+  const harnessControl = showChatRuntimeControls && (
+    <div className="cy-popover-anchor" data-cy-popover="harness">
+      <button type="button" className={cn("cy-composer-trigger cy-harness-trigger", openMenu === "harness" && "is-open")}
+        disabled={disabled || historyCli || isRunning} onClick={() => toggleMenu("harness")}
+        title={harnessTitle} aria-label={harnessTitle} aria-haspopup="listbox" aria-expanded={openMenu === "harness"}>
+        {!boundCliId ? <IconCpu size={15} /> : desktopBound ? <IconMonitor size={15} /> : <IconTerminal size={15} />}
+        <span className="cy-composer-trigger-label">{harnessLabel}</span>
+        <IconChevronDown size={12} />
+      </button>
+      {paintedMenu === "harness" && (
+        <div {...closingProps} className="cy-popover-menu cy-popover-models cy-harness-menu"
+          role="listbox" aria-label={t("cli.harness")}>
+          <div className="cy-popover-section-label">{t("cli.architecture")}</div>
+          {([
+            { value: "subwake", label: "Subwake" },
+            { value: "codex", label: "Codex" },
+            { value: null, label: [t("cli.followDefault"), globalHarness].filter(Boolean).join(" · ") },
+          ] as const).map(({ value, label }) => {
+            const selected = !boundCliId && (v1ChatSettings?.agent_mode === "default" ? null : v1ChatSettings?.agent_mode || null) === value;
+            return (
+              <button key={value || "auto"} type="button" role="option" aria-selected={selected}
+                className={cn("cy-popover-item", selected && "is-selected")}
+                onClick={() => {
+                  emitV1Settings((prev) => ({
+                    ...prev, agent_mode: value, acp_worker_id: null, acp_model: null, acp_effort: null,
+                  }));
+                  setOpenMenu(null);
+                }}>
+                {value ? <IconCpu size={14} /> : <IconSliders size={14} />}
+                <span className="cy-popover-item-title">{label}</span>
+                {selected && <IconCheck size={14} className="cy-popover-check" />}
+              </button>
+            );
+          })}
+          <div className="cy-popover-divider" />
+          <div className="cy-popover-section-label">
+            {t("cli.workers", { n: cliWorkers.length })}
+          </div>
+          {cliWorkers.length === 0 ? (
+            <div className="cy-model-cli-empty">
+              {detectedCliCount > 0
+                ? t("cli.found", { n: detectedCliCount })
+                : t("cli.none")}
+            </div>
+          ) : (
+            cliWorkers.map((worker) => {
+              const isSelected = boundCliId === worker.id;
+              const desktop = isDesktopWorker(worker);
+              const direct = isHarnessWorker(worker);
+              const owner = peerOwners.get(worker.id);
+              const blocked = !desktop ? "" : requiresReadOnly(v1ChatSettings)
+                ? t("cli.desktopReadOnly") : !direct && !desktopTargets.has(worker.command)
+                  ? t("cli.peerMissing") : !isHarnessApp(worker) && owner && owner !== `chat:${contextChatId}` && !isSelected
+                    ? t("cli.peerInUse") : "";
+              const protoTag = (worker.protocol || "cli").toUpperCase();
+              const descParts = [worker.kind, protoTag];
+              if (worker.model) descParts.push(worker.model);
+              return (
+                <button
+                  key={worker.id}
+                  id={modelListId + "-cli-" + worker.id}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  disabled={Boolean(blocked)}
+                  title={desktop ? blocked || t(isHarnessApp(worker) ? "cli.appLaunch" : direct ? "cli.directLaunch" : "cli.desktopLaunch") : descParts.join(" · ")}
+                  className={cn("cy-popover-item", isSelected && "is-selected")}
+                  onClick={() => {
+                    emitV1Settings((prev) => {
+                      const next: V1ChatSettings = { ...prev };
+                      if (prev.acp_worker_id !== worker.id) {
+                        next.acp_model = null;
+                        next.acp_effort = null;
+                      }
+                      next.acp_worker_id = worker.id;
+                      next.agent_mode = "subwake";
+                      return next;
+                    });
+                    setOpenMenu(null);
+                  }}
+                >
+                  <div className="cy-popover-item-main">
+                    <span className="cy-popover-item-title cy-model-cli-title">
+                      {desktop ? <IconMonitor size={12} /> : <IconTerminal size={12} />}
+                      <span>{worker.name}</span>
+                    </span>
+                    {blocked && <span className="cy-popover-item-desc">{blocked}</span>}
+                  </div>
+                  {isSelected ? (
+                    <IconCheck size={13} className="cy-popover-check" />
+                  ) : null}
+                </button>
+              );
+            })
+          )}
+          {onOpenCliWorkers ? (
+            <button
+              type="button"
+              className="cy-popover-item cy-popover-footer-action"
+              onClick={() => {
+                setOpenMenu(null);
+                onOpenCliWorkers();
+              }}
+            >
+              <IconTerminal size={13} />
+              <span>
+                {detectedCliCount > cliWorkers.length
+                  ? t("cli.manageDetected", { n: detectedCliCount })
+                  : t("cli.manage")}
+              </span>
+            </button>
+          ) : null}
+      </div>
+      )}
+    </div>
+  );
+
+  const modelControl = boundCliId && v1ChatSettings ? (
+    <ExternalModelControls key={boundCliId} workerId={boundCliId} worker={activeCliWorker}
+      chatId={contextChatId || draftKey}
+      settings={v1ChatSettings} disabled={disabled || historyCli}
+      open={openMenu} onToggle={(key) => key ? toggleMenu(key) : setOpenMenu(null)}
+      onChange={(patch) => emitV1Settings((prev) => ({ ...prev, ...patch }))} />
+  ) : (
+    <div className="cy-popover-anchor" data-cy-popover="model">
+      <button
+        type="button"
+        className={cn(
+          "cy-composer-trigger",
+          "cy-model-trigger",
+          openMenu === "model" && "is-open",
+          Boolean(boundCliId) && "is-accent"
+        )}
+        disabled={disabled || historyCli}
+        aria-haspopup="listbox"
+        aria-expanded={openMenu === "model"}
+        onClick={() => toggleMenu("model")}
+        title={selectionTitle}
+      >
+        <IconCpu size={13} />
+        <span className="cy-composer-trigger-label">
+          {isDot && activeModelOption ? activeModelOption.label : activeModelLabel}
+        </span>
+        {!isDot && activeModelOption ? (
+          <span className="cy-model-source">{sourceLabel(activeModelOption)}</span>
+        ) : null}
+        <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+      </button>
+
+      {paintedMenu === "model" ? (
+        <div
+          {...closingProps}
+          className="cy-popover-menu cy-popover-models"
+        >
+          {showModelFilter && (
+            <ModelFilter
+              query={modelQuery}
+              onQuery={filterModels}
+              count={shownModels.length}
+              total={modelCount}
+              picker={showChatRuntimeControls}
+              listId={modelListId}
+              activeId={highlightedModel}
+              onKeyDown={onModelKey}
+            />
+          )}
+
+
+          <div ref={modelListRef} id={modelListId} role="listbox" aria-label={t("inspector.modelLabel")}>
+            {!filteringModels && (
+              <>
+                <div className="cy-popover-section-label">{t("inspector.modelLabel")}</div>
+                <button
+                  type="button"
+                  role="option"
+                  id={modelListId + "-default"}
+                  data-highlighted={highlightedModel === modelListId + "-default" || undefined}
+                  aria-selected={!boundCliId && !modelReference}
+                  disabled={!!modelDefault?.unresolved}
+                  title={defaultModelOption ? modelTitle(defaultModelOption) : undefined}
+                  className={cn(
+                    "cy-popover-item",
+                    !boundCliId && !modelReference && "is-selected"
+                  )}
+                  onClick={() => {
+                    onChangeModel("", defaultModelOption);
+                    setOpenMenu(null);
+                  }}
+                >
+                  <div className="cy-popover-item-main">
+                    <span className="cy-popover-item-title">{defaultSource}</span>
+                    {defaultModelOption ? (
+                      <span className="cy-popover-item-desc cy-model-detail">
+                        {defaultModelOption.label} · {sourceLabel(defaultModelOption)}
+                      </span>
+                    ) : null}
+                  </div>
+                  {!boundCliId && !modelReference ? (
+                    <IconCheck size={13} className="cy-popover-check" />
+                  ) : null}
+                </button>
+
+                {modelOptions.length > 0 ? (
+                  <div className="cy-popover-divider" />
+                ) : (
+                  <div className="cy-popover-empty">
+                    {mode === "coordinator" && !connections
+                      ? t("chat.loadingConnections")
+                      : t("chat.noOtherModels")}
+                  </div>
+                )}
+              </>
+            )}
+            {shownModels.map((opt) => {
+              const isSelected = Boolean(
+                !boundCliId && modelReference && activeModelOption?.id === opt.id
+              );
+              return (
+                <button
+                  key={opt.id}
+                  id={modelListId + "-model-" + opt.id}
+                  data-highlighted={highlightedModel === modelListId + "-model-" + opt.id || undefined}
+                  type="button"
+                  role="option"
+                  title={modelTitle(opt)}
+                  aria-selected={isSelected}
+                  className={cn("cy-popover-item", isSelected && "is-selected")}
+                  onClick={() => {
+                    onChangeModel(opt.id, opt);
+                    setOpenMenu(null);
+                  }}
+                >
+                  <div className="cy-popover-item-main">
+                    <div className="cy-popover-item-head">
+                      <span className="cy-popover-item-title">{opt.label}</span>
+                      <span
+                        className={cn(
+                          "cy-source-pill",
+                          opt.isChatgpt ? "is-openai" : "is-api"
+                        )}
+                      >
+                        {sourceLabel(opt)}
+                      </span>
+                    </div>
+                    {opt.model && opt.model !== opt.label ? (
+                      <span className="cy-popover-item-desc cy-model-detail cy-mono">{opt.model}</span>
+                    ) : null}
+                  </div>
+                  {isSelected ? (
+                    <IconCheck size={13} className="cy-popover-check" />
+                  ) : null}
+                </button>
+              );
+            })}
+
+          </div>
+
+        {mode === "coordinator" && onOpenModels ? (
+            <>
+              <div className="cy-popover-divider" />
+              {mode === "coordinator" && onOpenModels ? (
+                <button
+                  type="button"
+                  className="cy-popover-item cy-popover-footer-action"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onOpenModels();
+                  }}
+                >
+                  <IconSparkles size={13} />
+                  <span>{t("chat.configureModels")}</span>
+                </button>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+
+  const effortControl = !boundCliId && (
+    <>
+      {/* Persistent fixes effort until the user exits the mode. */}
+      {!persistentMode && <div className="cy-popover-anchor" data-cy-popover="effort">
+        <button
+          type="button"
+          className={cn("cy-composer-trigger", openMenu === "effort" && "is-open")}
+          disabled={disabled}
+          aria-haspopup="listbox"
+          aria-expanded={openMenu === "effort"}
+          onClick={() => toggleMenu("effort")}
+          title={t("chat.effortLabel")} aria-label={t("chat.effortLabel") + " · " + effortText}
+        >
+          <IconSparkles size={13} />
+          <span className="cy-composer-trigger-label">
+            {effortText}
+          </span>
+          <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+        </button>
+
+        {paintedMenu === "effort" ? (
+          <div
+            {...closingProps}
+            className="cy-popover-menu cy-popover-compact"
+            role="listbox"
+            aria-label={t("chat.effortLabel")}
+          >
+            <div className="cy-popover-section-label">{t("chat.effortLabel")}</div>
+            <button
+              type="button"
+              role="option"
+              aria-selected={!selectedEffort}
+              className={cn("cy-popover-item", !selectedEffort && "is-selected")}
+              onClick={() => {
+                onChangeEffort("");
+                setOpenMenu(null);
+              }}
+            >
+              <div className="cy-popover-item-main">
+                <span className="cy-popover-item-title">
+                  {t("chat.effortDefault")}
+                  {defaultEffortLabel && ` · ${defaultEffortLabel}`}
+                </span>
+              </div>
+              {!selectedEffort ? (
+                <IconCheck size={13} className="cy-popover-check" />
+              ) : null}
+            </button>
+            {supportedEfforts.map((effort) => {
+              const isSelected = selectedEffort === effort;
+              return (
+                <button
+                  key={effort}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  className={cn("cy-popover-item", isSelected && "is-selected")}
+                  onClick={() => {
+                    onChangeEffort(effort);
+                    setOpenMenu(null);
+                  }}
+                >
+                  <div className="cy-popover-item-main">
+                    <span className="cy-popover-item-title" title={effort}>{effortLabel(t, effort)}</span>
+                  </div>
+                  {isSelected ? <IconCheck size={13} className="cy-popover-check" /> : null}
+                </button>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>}
+      <PersistentToggle identity={persistentKey}
+        selected={selectedEffort} inherited={inheritedEffort} levels={persistentLevels}
+        disabled={disabled || historyCli} onSelect={level => { setOpenMenu(null); onChangeEffort(level); }} />
+    </>
+  );
+
+  const permissionControl = mode !== "history" ? (
+    <div className="cy-popover-anchor" data-cy-popover="permissions">
+      <button
+        type="button"
+        className={cn(
+          "cy-composer-trigger",
+          openMenu === "permissions" && "is-open",
+          (!isV1PermMode && permissions.sandboxMode === "dangerFullAccess") ||
+            (isV1PermMode && !supervisorId && (fullAccess ||
+              (v1Permissions?.write === "allow" && v1Permissions?.shell === "allow")))
+            ? "is-warn"
+            : false,
+          hasPermBadges && "has-perm-badges"
+        )}
+        disabled={disabled}
+        aria-haspopup="menu"
+        aria-expanded={openMenu === "permissions"}
+        onClick={() => toggleMenu("permissions")}
+        title={permTriggerTooltip}
+      >
+        <IconShield size={13} />
+        <span className="cy-composer-trigger-label">{activeSandboxLabel}</span>
+        {isV1PermMode && activeV1Role ? (
+          <span
+            className="cy-perm-mini-badge is-guardian"
+            title={`${t("v1.chatRoleLabel")}: ${activeV1Role.name}`}
+            aria-label={activeV1Role.name}
+          >
+            <IconBot size={10} />
+          </span>
+        ) : null}
+        {isV1PermMode && v1ExtCount > 0 ? (
+          <span
+            className="cy-perm-mini-badge is-plugins cy-tabular"
+            title={`${t("v1.extPinned")} (${v1ExtCount})`}
+            aria-label={`${t("v1.extPinned")} (${v1ExtCount})`}
+          >
+            <IconPuzzle size={10} />
+          </span>
+        ) : null}
+        {isGuardianActive ? (
+          <span
+            className="cy-perm-mini-badge is-guardian"
+            title={t("chat.reviewerGuardian")}
+            aria-label={t("chat.reviewerGuardian")}
+          >
+            <IconBot size={10} />
+          </span>
+        ) : null}
+        {isFastTierActive ? (
+          <span
+            className="cy-perm-mini-badge is-fast"
+            title={t("chat.serviceTierFast")}
+            aria-label={t("chat.serviceTierFast")}
+          >
+            <IconZap size={10} />
+          </span>
+        ) : null}
+        {!isV1PermMode && activeDisabledPluginCount > 0 ? (
+          <span
+            className="cy-perm-mini-badge is-plugins cy-tabular"
+            title={t("chat.pluginsDisabledCount", {
+              count: activeDisabledPluginCount,
+            })}
+            aria-label={t("chat.pluginsDisabledCount", {
+              count: activeDisabledPluginCount,
+            })}
+          >
+            <IconPuzzle size={10} />
+          </span>
+        ) : null}
+        <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+      </button>
+
+      {paintedMenu === "permissions" ? (
+        <div
+          {...closingProps}
+          className="cy-popover-menu cy-popover-permissions cy-perm-popover"
+          role="menu"
+          aria-label={permissionLabel}
+        >
+          {isV1PermMode && v1ChatSettings && v1Permissions ? (
+            <div className="cy-v1-perm-matrix">
+              <div className="cy-popover-section-label">
+                {permissionLabel}
+              </div>
+              <PermissionMatrix
+                permissions={v1Permissions}
+                supervisorModelId={supervisorId}
+                onSupervisorChange={onChangeGlobalPermissions && ((supervisor_model_id) => onChangeGlobalPermissions({ supervisor_model_id }))}
+                supervisorOptions={modelOptions.map((option) => ({
+                  value: option.id, label: option.label, description: sourceLabel(option),
+                  disabled: option.id === activeModelOption?.id ||
+                    (!!option.model && option.model.toLowerCase() === activeModelOption?.model?.toLowerCase()),
+                }))}
+                inComposer
+                fullAccess={fullAccess}
+                onFullAccessChange={onChangeGlobalPermissions && ((full_access) => onChangeGlobalPermissions({ full_access }))}
+                disabled={disabled}
+                onChange={(patch) => {
+                  if (globalPermissions && onChangeGlobalPermissions) {
+                    onChangeGlobalPermissions(patch);
+                  } else {
+                    emitV1Settings((current) => ({
+                      ...current,
+                      permissions: { ...current.permissions, ...patch },
+                    }));
+                  }
+                }}
+              />
+
+              {mentionProjectId && supportsProjectHooks && !boundCliId && (
+                <ProjectHookPermission key={mentionProjectId} projectId={mentionProjectId} />
+              )}
+
+              {v1Roles && (v1Roles.length > 0 || v1ChatSettings.role_id) ? (
+                <>
+                  <div className="cy-popover-divider" />
+                  <div className="cy-v1-role-section">
+                    <label
+                      className="cy-popover-section-label"
+                      htmlFor="cy-v1-chat-role-select"
+                    >
+                      {t("v1.chatRoleLabel")}
+                    </label>
+                    <CustomSelect
+                      id="cy-v1-chat-role-select"
+                      className="cy-v1-role-select"
+                      popoverOwner="permissions"
+                      ariaLabel={t("v1.chatRoleLabel")}
+                      value={v1ChatSettings.role_id || ""}
+                      options={[
+                        { value: "", label: t("v1.chatRoleNone") },
+                        ...(v1ChatSettings.role_id && !activeV1Role ? [
+                          { value: v1ChatSettings.role_id, label: t("v1.extMissingRole"), disabled: true },
+                        ] : []),
+                        ...v1Roles.map((role) => ({
+                          value: role.id,
+                          label: role.name,
+                        })),
+                      ]}
+                      onChange={(val) => {
+                        const nextRoleId = val || null;
+                        emitV1Settings((curr) => ({
+                          ...curr,
+                          role_id: nextRoleId,
+                          ...(v1Extensions?.manual_selection && curr.role_id && {
+                            manual_skills: curr.manual_skills || !activeV1Role || !!activeV1Role.skills?.length,
+                            manual_mcp_servers: curr.manual_mcp_servers || !activeV1Role || !!activeV1Role.mcp_servers?.length,
+                          }),
+                        }));
+                      }}
+                    />
+                  </div>
+                </>
+              ) : null}
+
+              {v1Extensions &&
+              (v1ExtCount > 0 || v1Extensions.skills.length > 0 ||
+                v1Extensions.mcp_servers.length > 0 ||
+                v1Extensions.plugins.length > 0) ? (
+                <>
+                  <div className="cy-popover-divider" />
+                  <ChatExtensions
+                    catalog={v1Extensions}
+                    settings={v1ChatSettings}
+                    role={activeV1Role}
+                    coordinator={globalCoordinator}
+                    onChange={emitV1Settings}
+                  />
+                </>
+              ) : null}
+            </div>
+          ) : (
+            <>
+              <div className="cy-popover-section-label">
+                {t("chat.permissionsLabel")}
+              </div>
+              {SANDBOX_MODES.map((item) => {
+                const isSelected = permissions.sandboxMode === item.value;
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isSelected}
+                    className={cn("cy-popover-item", isSelected && "is-selected")}
+                    onClick={() => {
+                      onChangePermissions?.({
+                        ...permissions,
+                        sandboxMode: item.value,
+                      });
+                    }}
+                  >
+                    <div className="cy-popover-item-main">
+                      <span className="cy-popover-item-title">{t(item.labelKey)}</span>
+                    </div>
+                    {isSelected ? (
+                      <IconCheck size={13} className="cy-popover-check" />
+                    ) : null}
+                  </button>
+                );
+              })}
+
+              <div className="cy-popover-divider" />
+
+              {APPROVAL_POLICIES.map((item) => {
+                const isSelected = permissions.approvalPolicy === item.value;
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    role="menuitemradio"
+                    aria-checked={isSelected}
+                    className={cn("cy-popover-item", isSelected && "is-selected")}
+                    onClick={() => {
+                      onChangePermissions?.({
+                        ...permissions,
+                        approvalPolicy: item.value,
+                      });
+                    }}
+                  >
+                    <div className="cy-popover-item-main">
+                      <span className="cy-popover-item-title">{t(item.labelKey)}</span>
+                    </div>
+                    {isSelected ? (
+                      <IconCheck size={13} className="cy-popover-check" />
+                    ) : null}
+                  </button>
+                );
+              })}
+
+              <div className="cy-popover-divider" />
+
+              {/* Approval Reviewer segmented control */}
+              <div className="cy-perm-seg-section">
+                <div className="cy-popover-section-label">{t("chat.reviewerLabel")}</div>
+                <div
+                  className="cy-perm-seg-group"
+                  role="radiogroup"
+                  aria-label={t("chat.reviewerLabel")}
+                >
+                  {APPROVAL_REVIEWERS.map((opt) => {
+                    const isActive = activeReviewer === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={isActive}
+                        className={cn(
+                          "cy-perm-seg-btn",
+                          isActive && "is-active",
+                          opt.value === "guardian_subagent" && isActive && "is-mint"
+                        )}
+                        title={t(opt.labelKey)}
+                        onClick={() => {
+                          onChangePermissions?.({
+                            ...permissions,
+                            approvalsReviewer: opt.value,
+                          });
+                        }}
+                      >
+                        <span>{t(opt.labelKey)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Service Tier segmented control */}
+              <div className="cy-perm-seg-section">
+                <div className="cy-popover-section-label">
+                  {t("chat.serviceTierLabel")}
+                </div>
+                <div
+                  className="cy-perm-seg-group"
+                  role="radiogroup"
+                  aria-label={t("chat.serviceTierLabel")}
+                >
+                  {SERVICE_TIERS.map((opt) => {
+                    const isActive = activeServiceTier === opt.value;
+                    return (
+                      <button
+                        key={opt.value || "default"}
+                        type="button"
+                        role="radio"
+                        aria-checked={isActive}
+                        className={cn(
+                          "cy-perm-seg-btn",
+                          isActive && "is-active",
+                          opt.value === "fast" && isActive && "is-mint"
+                        )}
+                        title={t(opt.labelKey)}
+                        onClick={() => {
+                          onChangePermissions?.({
+                            ...permissions,
+                            serviceTier: opt.value || null,
+                          });
+                        }}
+                      >
+                        <span>{t(opt.labelKey)}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Optional per-turn plugin toggles */}
+              {installedPlugins && installedPlugins.length > 0 ? (
+                <>
+                  <div className="cy-popover-divider" />
+                  <div className="cy-perm-plugins-section">
+                    <div className="cy-perm-plugins-header">
+                      <span className="cy-popover-section-label">
+                        {t("chat.pluginsScopeLabel")}
+                      </span>
+                      <span className="cy-perm-plugins-meta cy-tabular">
+                        {activeDisabledPluginCount === 0
+                          ? t("chat.pluginsAllEnabled")
+                          : t("chat.pluginsDisabledCount", {
+                              count: activeDisabledPluginCount,
+                            })}
+                      </span>
+                    </div>
+                    <div className="cy-perm-plugins-list">
+                      {installedPlugins.map((plugin) => {
+                        const isEnabled = !disabledPluginSet.has(plugin.id);
+                        const label = plugin.displayName || plugin.name;
+                        return (
+                          <button
+                            key={plugin.id}
+                            type="button"
+                            role="switch"
+                            aria-checked={isEnabled}
+                            className={cn(
+                              "cy-perm-plugin-row",
+                              !isEnabled && "is-off"
+                            )}
+                            onClick={() => handleTogglePluginForTurn(plugin.id)}
+                            title={label}
+                          >
+                            <span className="cy-perm-plugin-name">{label}</span>
+                            <span
+                              className={cn("cy-perm-switch", isEnabled && "is-on")}
+                              aria-hidden="true"
+                            >
+                              <span className="cy-perm-switch-thumb" />
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </>
+              ) : null}
+            </>
+          )}
+        </div>
+      ) : null}
+    </div>
+  ) : null;
+
+  const speedPanel = paintedMenu === "speed" ? (
+    <div
+      {...closingProps}
+      className="cy-popover-menu cy-popover-speed"
+      role="listbox"
+      aria-label={t("chat.speedTierLabel")}
+    >
+      <div className="cy-popover-section-label">{t("chat.speedTierLabel")}</div>
+      <button
+        type="button"
+        role="option"
+        aria-selected={!activeChatgptSpeedTier}
+        className={cn("cy-popover-item", !activeChatgptSpeedTier && "is-selected")}
+        onClick={() => handleSelectChatgptSpeedTier(null)}
+      >
+        <div className="cy-popover-item-main">
+          <span className="cy-popover-item-title">{t("chat.speedTierStandard")}</span>
+          <span className="cy-popover-item-desc">
+            {t("chat.speedTierStandardDesc")}
+          </span>
+        </div>
+        {!activeChatgptSpeedTier ? (
+          <IconCheck size={13} className="cy-popover-check" />
+        ) : null}
+      </button>
+      {chatgptSpeedTiers.map((tier) => {
+        const isSelected = activeChatgptSpeedTier === tier.id;
+        const lower = tier.id.toLowerCase();
+        const tierLabel =
+          lower === "priority" || lower === "fast"
+            ? t("chat.serviceTierFast")
+            : lower === "ultrafast"
+              ? t("chat.serviceTierUltrafast")
+              : tier.name || tier.id;
+        return (
+          <button
+            key={tier.id}
+            type="button"
+            role="option"
+            aria-selected={isSelected}
+            className={cn("cy-popover-item", isSelected && "is-selected")}
+            onClick={() => handleSelectChatgptSpeedTier(tier.id)}
+          >
+            <div className="cy-popover-item-main">
+              <span className="cy-popover-item-title">{tierLabel}</span>
+              {tier.description ? (
+                <span className="cy-popover-item-desc">{tier.description}</span>
+              ) : null}
+            </div>
+            {isSelected ? (
+              <IconCheck size={13} className="cy-popover-check" />
+            ) : null}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
+  const intensityPanel = paintedMenu === "intensity" ? (
+    <div
+      {...closingProps}
+      className="cy-popover-menu cy-popover-intensity cy-popover-intensity-dual"
+      role="dialog"
+      aria-label={t("intensity.popoverTitle")}
+    >
+      <div className="cy-intensity-pop-head">
+        <span className="cy-intensity-pop-title">{t("intensity.popoverTitle")}</span>
+        {onOpenIntensitySettings ? (
+          <button
+            type="button"
+            className="cy-intensity-pop-settings-btn"
+            onClick={() => {
+              setOpenMenu(null);
+              onOpenIntensitySettings();
+            }}
+          >
+            <IconSliders size={11} />
+            <span>{t("intensity.customizePrompts")}</span>
+          </button>
+        ) : null}
+      </div>
+
+      {/* Quick combination presets */}
+      {v1ChatSettings && onChangeV1Settings && (
+        <button
+          type="button"
+          className="cy-intensity-pop-settings-btn cy-intensity-inherit"
+          disabled={disabled || !(v1ChatSettings.model_intensity || v1ChatSettings.task_precision || v1ChatSettings.task_intensity)}
+          onClick={() => emitV1Settings((prev) => ({
+            ...prev, task_intensity: null, task_precision: null, model_intensity: null,
+          }))}
+        >
+          {v1ChatSettings.model_intensity || v1ChatSettings.task_precision || v1ChatSettings.task_intensity
+            ? t("intensity.resetToDefaults") : t("intensity.followDefaults")}
+        </button>
+      )}
+      <div
+        className="cy-intensity-pop-presets"
+        role="group"
+        aria-label={t("intensity.presetsLabel")}
+      >
+        {INTENSITY_PRESETS.map((preset) => {
+          const isActive =
+            activeModelIntensity === preset.modelIntensity &&
+            activeTaskPrecision === preset.taskPrecision;
+          return (
+            <button
+              key={preset.id}
+              type="button"
+              className={cn("cy-intensity-preset-pill", isActive && "is-selected")}
+              title={t(preset.descKey)}
+              onClick={() =>
+                handleSelectIntensityPreset(preset.modelIntensity, preset.taskPrecision)
+              }
+            >
+              {t(preset.labelKey)}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Two discrete 7-step sliders with active level & description above each bar */}
+      <IntensitySliders
+        compact
+        disabled={disabled}
+        modelIntensity={activeModelIntensity}
+        taskPrecision={activeTaskPrecision}
+        onChangeModelIntensity={handleSelectModelIntensity}
+        onChangeTaskPrecision={handleSelectTaskPrecision}
+      />
+    </div>
+  ) : null;
+
+  const injectionPanel = paintedMenu === "promptInjection" ? (
+    <ComposerPromptInjectionPopover
+      globalSettings={promptInjectionSettings}
+      chatInjection={v1ChatSettings?.prompt_injection}
+      canEditChatSettings={Boolean(v1ChatSettings && onChangeV1Settings)}
+      oneShotPrefix={oneShotPrefix}
+      onChangeOneShotPrefix={setOneShotPrefix}
+      onSaveChatInjection={handleSaveChatPromptInjection}
+      onOpenSettings={onOpenPromptInjectionSettings}
+      onClose={() => setOpenMenu(null)}
+      closingProps={closingProps}
+    />
+  ) : null;
+
+  const moreControl = showMore && (
+    <div className="cy-popover-anchor" data-cy-popover={morePanel}>
+      <button type="button" className={cn("cy-composer-dot-tune", (openMenu === morePanel) && "is-active")}
+        title={[t("v1.quickMenu"), canSetSpeed && activeSpeedTierLabel, canSetIntensity && t(activeModelIntensityMeta.labelKey),
+          devModeEnabled && injectionSummary.activeCount > 0 && t("promptInjection.activeCount", { count: injectionSummary.activeCount })].filter(Boolean).join(" · ")}
+        disabled={disabled} onClick={() => toggleMenu("options")}
+        aria-haspopup="dialog" aria-expanded={openMenu === morePanel} aria-label={t("v1.quickMenu")}>
+        {canSetSpeed && activeChatgptSpeedTier ? <IconZap size={16} /> : <IconSliders size={16} />}
+        {devModeEnabled && injectionSummary.activeCount > 0 && <span className="cy-options-indicator" />}
+      </button>
+      {paintedMenu === "options" && (
+        <div {...closingProps} className="cy-popover-menu cy-composer-options" role="dialog" aria-label={t("v1.quickMenu")}>
+          {canSetSpeed && (
+            <button type="button" className="cy-popover-item" onClick={() => toggleMenu("speed")}>
+              <IconZap size={15} /> {t("chat.speedTierLabel")} <span>{activeSpeedTierLabel}</span>
+            </button>
+          )}
+          {canSetIntensity && (
+            <button type="button" className="cy-popover-item" onClick={() => toggleMenu("intensity")}>
+              <IconGauge size={15} /> {t("intensity.popoverTitle")}
+              <span>{t(activeModelIntensityMeta.labelKey)} · {t(activeTaskPrecisionMeta.labelKey)}</span>
+            </button>
+          )}
+          {devModeEnabled && (
+            <button type="button" className="cy-popover-item" onClick={() => toggleMenu("promptInjection")}>
+              <IconSparkles size={15} /> {t("promptInjection.triggerLabel")}
+              {injectionSummary.activeCount > 0 && <span>{t("promptInjection.activeCount", { count: injectionSummary.activeCount })}</span>}
+            </button>
+          )}
+          {!boundCliId && onOpenModels && (
+            <button type="button" className="cy-popover-item" onClick={() => { setOpenMenu(null); onOpenModels(); }}>
+              <IconCpu size={15} /> {t("sidebar.modelsAndConnections")}
+            </button>
+          )}
+        </div>
+      )}
+      {canSetSpeed && speedPanel}
+      {canSetIntensity && intensityPanel}
+      {devModeEnabled && injectionPanel}
+    </div>
+  );
+
   return (
     <div
       ref={shellRef}
       className={cn(
         "cy-composer-shell",
         isDot && "is-dot",
-        isDot && dotToolsOpen && "is-dot-tools-open",
+        isDot && showNewChatBanner && newChatTarget && "has-draft-target",
         focused && "is-focused",
         dragging && "is-dragging",
         disabled && "is-disabled",
@@ -1724,37 +2672,14 @@ function DraftComposer({
               onClick={() => toggleMenu("target")}
               aria-haspopup="listbox"
               aria-expanded={openMenu === "target"}
-              title={t("chat.changeTargetProject")}
+              title={newChatTarget.kind === "project" ? newChatTarget.cwd : t("chat.changeTargetProject")}
             >
-              <span className="cy-composer-banner-main">
-                {newChatTarget.kind === "project" ? (
-                  <>
-                    <IconFolder size={13} className="cy-composer-banner-icon" />
-                    <span className="cy-composer-banner-label" title={newChatTarget.label}>
-                      {t("chat.newChatProjectBanner", { label: newChatTarget.label })}
-                    </span>
-                    <span
-                      className="cy-composer-banner-path cy-mono"
-                      title={newChatTarget.cwd}
-                    >
-                      {newChatTarget.cwd}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <IconChat size={13} className="cy-composer-banner-icon" />
-                    <span className="cy-composer-banner-label">
-                      {t("chat.newChatLooseBanner")}
-                    </span>
-                  </>
-                )}
+
+              <IconFolder size={15} className="cy-composer-banner-icon" />
+              <span className="cy-composer-banner-label">
+                {newChatTarget.kind === "project" ? newChatTarget.label : t("v1.quickInProject")}
               </span>
-              <span className="cy-composer-banner-right">
-                <span className="cy-composer-banner-hint">
-                  {t("chat.changeTargetProject")}
-                </span>
-                <IconChevronDown size={13} className="cy-composer-banner-chevron" />
-              </span>
+              <IconChevronDown size={12} className="cy-composer-banner-chevron" />
             </button>
 
             {paintedMenu === "target" ? (
@@ -1998,19 +2923,6 @@ function DraftComposer({
         </div>
       )}
       <div className={cn("cy-composer-input-row", isDot && "is-dot-row")}>
-        {isDot ? (
-          <button
-            type="button"
-            className="cy-composer-dot-plus"
-            disabled={disabled || isBusy}
-            onClick={() => void handlePickFiles()}
-            title={t("chat.attachFiles")}
-            aria-label={t("chat.attachFiles")}
-          >
-            <IconPlus size={19} strokeWidth={1.85} />
-          </button>
-        ) : null}
-
         <textarea
           ref={textareaRef}
           data-draft-key={draftKey}
@@ -2053,139 +2965,6 @@ function DraftComposer({
             syncMentionFromElement(e.currentTarget.value, e.currentTarget.selectionStart);
           }}
         />
-
-        {isDot ? (
-          <div className="cy-composer-dot-actions">
-            {contextMeter}
-            {desktopBound && activeCliWorker && (
-              <DesktopHistoryButton compact worker={activeCliWorker}
-                key={activeCliWorker.id + ":" + activeCliWorker.command + ":" + contextChatId} />
-            )}
-            {devModeEnabled ? (
-              <div className="cy-popover-anchor" data-cy-popover="promptInjection">
-                <button
-                  type="button"
-                  className={cn(
-                    "cy-composer-dot-tune cy-composer-dot-pi",
-                    (openMenu === "promptInjection" || injectionSummary.activeCount > 0) &&
-                      "is-active"
-                  )}
-                  disabled={disabled}
-                  aria-haspopup="dialog"
-                  aria-expanded={openMenu === "promptInjection"}
-                  onClick={() => toggleMenu("promptInjection")}
-                  title={
-                    injectionSummary.activeCount > 0
-                      ? `${t("promptInjection.popoverTitle")} (${t("promptInjection.activeCount", {
-                          count: injectionSummary.activeCount,
-                        })})`
-                      : t("promptInjection.popoverTitle")
-                  }
-                  aria-label={t("promptInjection.popoverTitle")}
-                >
-                  <IconSparkles size={15} />
-                  {injectionSummary.activeCount > 0 ? (
-                    <span className="cy-composer-pi-dot-badge cy-tabular">
-                      {injectionSummary.activeCount}
-                    </span>
-                  ) : null}
-                </button>
-                {paintedMenu === "promptInjection" ? (
-                  <ComposerPromptInjectionPopover
-                    globalSettings={promptInjectionSettings}
-                    chatInjection={v1ChatSettings?.prompt_injection}
-                    canEditChatSettings={Boolean(v1ChatSettings && onChangeV1Settings)}
-                    oneShotPrefix={oneShotPrefix}
-                    onChangeOneShotPrefix={setOneShotPrefix}
-                    onSaveChatInjection={handleSaveChatPromptInjection}
-                    onOpenSettings={onOpenPromptInjectionSettings}
-                    onClose={() => setOpenMenu(null)}
-                    closingProps={closingProps}
-                  />
-                ) : null}
-              </div>
-            ) : null}
-            <button
-              type="button"
-              className={cn(
-                "cy-composer-dot-tune",
-                (dotToolsOpen || persistentSelected || Boolean(openMenu && openMenu !== "promptInjection")) && "is-active"
-              )}
-              disabled={disabled}
-              aria-expanded={dotToolsOpen}
-              onClick={() => {
-                setDotToolsOpen((prev) => {
-                  if (prev) setOpenMenu(null);
-                  return !prev;
-                });
-              }}
-              title={`${selectionTitle}${persistentSelected ? " · " + t("chat.persistentMode") : !boundCliId && displayedEffort ? ` · ${displayedEffort}` : ""} · ${activeSandboxLabel}`}
-              aria-label={`${selectionTitle} · ${activeSandboxLabel}`}
-            >
-              {persistentSelected && !dotToolsOpen ? <InfinityMark /> : <IconSliders size={15} />}
-            </button>
-
-            <button
-              type="button"
-              className={cn(
-                "cy-composer-dot-mic",
-                isListening && "is-listening",
-                !voiceSupported && "is-unsupported"
-              )}
-              disabled={disabled || isBusy}
-              aria-pressed={isListening}
-              onClick={handleToggleVoice}
-              title={
-                !voiceSupported
-                  ? t("chat.voiceUnsupported")
-                  : isListening
-                    ? t("chat.voiceStop")
-                    : t("chat.voiceStart")
-              }
-              aria-label={
-                !voiceSupported
-                  ? t("chat.voiceUnsupported")
-                  : isListening
-                    ? t("chat.voiceStop")
-                    : t("chat.voiceStart")
-              }
-            >
-              {voiceSupported ? <IconMic size={17} /> : <IconMicOff size={17} />}
-            </button>
-
-            {isRunning && onInterrupt ? (
-              <button
-                type="button"
-                className="cy-composer-dot-stop"
-                disabled={disabled}
-                onClick={onInterrupt}
-                title={stopLabel}
-                aria-label={stopLabel}
-              >
-                <IconStop size={11} />
-              </button>
-            ) : null}
-
-            <button
-              type="button"
-              className={cn(
-                "cy-composer-send cy-composer-dot-send",
-                canSend && "is-ready"
-              )}
-              disabled={!canSend}
-              onClick={() => void doSubmit()}
-              title={sendHint ?? sendLabel}
-              aria-label={sendLabel}
-              aria-description={sendHint}
-            >
-              {isBusy ? (
-                <IconRefresh size={15} className="cy-spin" />
-              ) : (
-                <IconSend size={16} strokeWidth={2.05} />
-              )}
-            </button>
-          </div>
-        ) : null}
       </div>
 
       {isListening || voiceHint ? (
@@ -2210,9 +2989,21 @@ function DraftComposer({
         </div>
       ) : null}
 
-      {!isDot || dotTools.shown ? (
-      <div className={cn("cy-composer-toolbar", isDot && "is-dot-tray")} {...(isDot ? dotTools.closingProps : {})}>
+
+      <div className={cn("cy-composer-toolbar", isDot && "is-dot-controls")}>
         <div className="cy-composer-tools-left">
+          {isDot ? (
+            <button
+              type="button"
+              className="cy-composer-dot-plus"
+              disabled={disabled || isBusy}
+              onClick={() => void handlePickFiles()}
+              title={t("chat.attachFiles")}
+              aria-label={t("chat.attachFiles")}
+            >
+              <IconPlus size={19} strokeWidth={1.85} />
+            </button>
+          ) : null}
           {!isDot ? (
             <>
               <button
@@ -2258,1071 +3049,232 @@ function DraftComposer({
             </>
           ) : null}
 
-          {showChatRuntimeControls && (
-            <div className="cy-popover-anchor" data-cy-popover="harness">
-              <button type="button" className={cn("cy-composer-trigger cy-harness-trigger", openMenu === "harness" && "is-open")}
-                disabled={disabled || historyCli || isRunning} onClick={() => toggleMenu("harness")}
-                title={t("cli.harness")} aria-label={t("cli.harness")} aria-haspopup="listbox" aria-expanded={openMenu === "harness"}>
-                {desktopBound ? <IconMonitor size={13} /> : <IconTerminal size={13} />}
-                <span className="cy-composer-trigger-label">{boundCliId ? activeCliWorker?.name || "Harness" : explicitArchBadge || "Subwake"}</span>
-                <IconChevronDown size={12} />
-              </button>
-              {paintedMenu === "harness" && (
-                <div {...closingProps} className="cy-popover-menu cy-popover-models cy-harness-menu">
-                  <div className="cy-popover-section-label">Harness</div>
-                  <button type="button" className={cn("cy-popover-item", !boundCliId && "is-selected")}
-                    onClick={() => {
-                      emitV1Settings((prev) => ({...prev, acp_worker_id: null, acp_model: null, acp_effort: null, agent_mode: "subwake"}));
-                      setOpenMenu(null);
-                    }}>
-                    <IconCpu size={13} /> <span className="cy-popover-item-title">Subwake</span>
-                    {!boundCliId && <IconCheck size={13} className="cy-popover-check" />}
-                  </button>
-                {showChatRuntimeControls && v1ChatSettings ? (
-                  <>
-                    <div className="cy-model-arch-box">
-                      <div className="cy-model-arch-head">
-                        <span className="cy-popover-section-label cy-model-arch-label">
-                          {t("cli.architecture")}
-                        </span>
-                        <span className="cy-model-arch-hint">
-                          {v1ChatSettings.agent_mode === "codex"
-                            ? t("cli.codexRuntime")
-                            : v1ChatSettings.agent_mode === "subwake"
-                              ? t("cli.subwakeRuntime")
-                              : t("cli.followDefault")}
-                        </span>
-                      </div>
-                      <div className="cy-model-arch-seg" role="group" aria-label={t("cli.architecture")}>
-                        {(
-                          [
-                            { value: null, label: t("cli.auto") },
-                            { value: "codex" as const, label: "Codex" },
-                            { value: "subwake" as const, label: "Subwake" },
-                          ] as const
-                        ).map((opt) => {
-                          const currentArch = v1ChatSettings.agent_mode || null;
-                          const active = !boundCliId && currentArch === opt.value;
-                          return (
-                            <button
-                              key={opt.value ?? "auto"}
-                              type="button"
-                              aria-pressed={active}
-                              className={cn(
-                                "cy-model-arch-btn",
-                                active && "is-active"
-                              )}
-                              onClick={() => {
-                                emitV1Settings((prev) => {
-                                  const next: V1ChatSettings = { ...prev };
-                                  delete next.acp_worker_id;
-                                  delete next.acp_model;
-                                  delete next.acp_effort;
-                                  setOpenMenu(null);
-                                  if (opt.value) {
-                                    next.agent_mode = opt.value;
-                                  } else {
-                                    delete next.agent_mode;
-                                  }
-                                  return next;
-                                });
-                              }}
-                            >
-                              {opt.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                    <div className="cy-popover-divider" />
-                  </>
-                ) : null}
-                  <div role="listbox" aria-label={t("cli.harness")}>
-                  {showChatRuntimeControls ? (
-                    <>
-                      <div className="cy-popover-divider" />
-                      <div className="cy-popover-section-label">
-                        {t("cli.workers", { n: cliWorkers.length })}
-                      </div>
-                      {cliWorkers.length === 0 ? (
-                        <div className="cy-model-cli-empty">
-                          {detectedCliCount > 0
-                            ? t("cli.found", { n: detectedCliCount })
-                            : t("cli.none")}
-                        </div>
-                      ) : (
-                        cliWorkers.map((worker) => {
-                          const isSelected = boundCliId === worker.id;
-                          const desktop = isDesktopWorker(worker);
-                          const direct = isHarnessWorker(worker);
-                          const owner = peerOwners.get(worker.id);
-                          const blocked = !desktop ? "" : requiresReadOnly(v1ChatSettings)
-                            ? t("cli.desktopReadOnly") : !direct && !desktopTargets.has(worker.command)
-                              ? t("cli.peerMissing") : !isHarnessApp(worker) && owner && owner !== `chat:${contextChatId}` && !isSelected
-                                ? t("cli.peerInUse") : "";
-                          const protoTag = (worker.protocol || "cli").toUpperCase();
-                          const descParts = [worker.kind, protoTag];
-                          if (worker.model) descParts.push(worker.model);
-                          return (
-                            <button
-                              key={worker.id}
-                              id={modelListId + "-cli-" + worker.id}
-                              data-highlighted={highlightedModel === modelListId + "-cli-" + worker.id || undefined}
-                              type="button"
-                              role="option"
-                              aria-selected={isSelected}
-                              disabled={Boolean(blocked)}
-                              title={desktop ? blocked || t(isHarnessApp(worker) ? "cli.appLaunch" : direct ? "cli.directLaunch" : "cli.desktopLaunch") : undefined}
-                              className={cn("cy-popover-item", isSelected && "is-selected")}
-                              onClick={() => {
-                                emitV1Settings((prev) => {
-                                  const next: V1ChatSettings = { ...prev };
-                                  if (prev.acp_worker_id !== worker.id) {
-                                    next.acp_model = null;
-                                    next.acp_effort = null;
-                                  }
-                                  next.acp_worker_id = worker.id;
-                                  next.agent_mode = "subwake";
-                                  return next;
-                                });
-                                setOpenMenu(null);
-                              }}
-                            >
-                              <div className="cy-popover-item-main">
-                                <span className="cy-popover-item-title cy-model-cli-title">
-                                  {desktop ? <IconMonitor size={12} /> : <IconTerminal size={12} />}
-                                  <span>{worker.name}</span>
-                                </span>
-                                <span className="cy-popover-item-desc">
-                                  {desktop ? blocked || (isHarnessApp(worker) ? t("cli.appConnected") : direct
-                                    ? t("cli.directBound", { id: worker.command.split(":")[2].slice(-6) })
-                                    : desktopTargets.get(worker.command)) : descParts.join(" · ")}
-                                </span>
-                              </div>
-                              {isSelected ? (
-                                <IconCheck size={13} className="cy-popover-check" />
-                              ) : null}
-                            </button>
-                          );
-                        })
-                      )}
-                    </>
-                  ) : null}
-                  </div>
-                    {showChatRuntimeControls && onOpenCliWorkers ? (
+          {isDot && !desktopBound && permissionControl}
+          {harnessControl}
+          {isDot ? moreControl : (
+            <>
+              {modelControl}
+              {desktopBound && activeCliWorker ? (
+                <DesktopHistoryButton worker={activeCliWorker}
+                  key={activeCliWorker.id + ":" + activeCliWorker.command + ":" + contextChatId} />
+              ) : (
+                <>
+                  {effortControl}
+                  {isChatgptModelActive ? (
+                    <div className="cy-popover-anchor" data-cy-popover="speed">
                       <button
                         type="button"
-                        className="cy-popover-item cy-popover-footer-action"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          onOpenCliWorkers();
-                        }}
-                      >
-                        <IconTerminal size={13} />
-                        <span>
-                          {detectedCliCount > cliWorkers.length
-                            ? t("cli.manageDetected", { n: detectedCliCount })
-                            : t("cli.manage")}
-                        </span>
-                      </button>
-                    ) : null}
-                </div>
-              )}
-            </div>
-          )}
-          {boundCliId && v1ChatSettings ? (
-            <ExternalModelControls key={boundCliId} workerId={boundCliId} worker={activeCliWorker}
-              chatId={contextChatId || draftKey}
-              settings={v1ChatSettings} disabled={disabled || historyCli}
-              open={openMenu} onToggle={(key) => key ? toggleMenu(key) : setOpenMenu(null)}
-              onChange={(patch) => emitV1Settings((prev) => ({ ...prev, ...patch }))} />
-          ) : (
-          <div className="cy-popover-anchor" data-cy-popover="model">
-            <button
-              type="button"
-              className={cn(
-                "cy-composer-trigger",
-                "cy-model-trigger",
-                openMenu === "model" && "is-open",
-                Boolean(boundCliId) && "is-accent"
-              )}
-              disabled={disabled || historyCli}
-              aria-haspopup="listbox"
-              aria-expanded={openMenu === "model"}
-              onClick={() => toggleMenu("model")}
-              title={selectionTitle}
-            >
-              <IconCpu size={13} />
-              <span className="cy-composer-trigger-label">
-                {activeModelLabel}
-              </span>
-              {!boundCliId && activeModelOption ? (
-                <span className="cy-model-source">{sourceLabel(activeModelOption)}</span>
-              ) : null}
-              <IconChevronDown size={12} className="cy-composer-trigger-caret" />
-            </button>
-
-            {paintedMenu === "model" ? (
-              <div
-                {...closingProps}
-                className="cy-popover-menu cy-popover-models"
-              >
-                {showModelFilter && (
-                  <ModelFilter
-                    query={modelQuery}
-                    onQuery={filterModels}
-                    count={shownModels.length}
-                    total={modelCount}
-                    picker={showChatRuntimeControls}
-                    listId={modelListId}
-                    activeId={highlightedModel}
-                    onKeyDown={onModelKey}
-                  />
-                )}
-
-
-                <div ref={modelListRef} id={modelListId} role="listbox" aria-label={t("inspector.modelLabel")}>
-                  {!filteringModels && (
-                    <>
-                      <div className="cy-popover-section-label">{t("inspector.modelLabel")}</div>
-                      <button
-                        type="button"
-                        role="option"
-                        id={modelListId + "-default"}
-                        data-highlighted={highlightedModel === modelListId + "-default" || undefined}
-                        aria-selected={!boundCliId && !modelReference}
-                        disabled={!!modelDefault?.unresolved}
-                        title={defaultModelOption ? modelTitle(defaultModelOption) : undefined}
                         className={cn(
-                          "cy-popover-item",
-                          !boundCliId && !modelReference && "is-selected"
+                          "cy-composer-trigger",
+                          openMenu === "speed" && "is-open",
+                          activeChatgptSpeedTier && "is-accent"
                         )}
-                        onClick={() => {
-                          onChangeModel("", defaultModelOption);
-                          setOpenMenu(null);
-                        }}
+                        disabled={disabled}
+                        aria-haspopup="listbox"
+                        aria-expanded={openMenu === "speed"}
+                        onClick={() => toggleMenu("speed")}
+                        title={t("chat.speedTierLabel")}
                       >
-                        <div className="cy-popover-item-main">
-                          <span className="cy-popover-item-title">{defaultSource}</span>
-                          {defaultModelOption ? (
-                            <span className="cy-popover-item-desc cy-model-detail">
-                              {defaultModelOption.label} · {sourceLabel(defaultModelOption)}
-                            </span>
-                          ) : null}
-                        </div>
-                        {!boundCliId && !modelReference ? (
-                          <IconCheck size={13} className="cy-popover-check" />
-                        ) : null}
+                        <IconZap size={13} />
+                        <span className="cy-composer-trigger-label">{activeSpeedTierLabel}</span>
+                        <IconChevronDown size={12} className="cy-composer-trigger-caret" />
                       </button>
-
-                      {modelOptions.length > 0 ? (
-                        <div className="cy-popover-divider" />
-                      ) : (
-                        <div className="cy-popover-empty">
-                          {mode === "coordinator" && !connections
-                            ? t("chat.loadingConnections")
-                            : t("chat.noOtherModels")}
-                        </div>
-                      )}
-                    </>
-                  )}
-                  {shownModels.map((opt) => {
-                    const isSelected = Boolean(
-                      !boundCliId && modelReference && activeModelOption?.id === opt.id
-                    );
-                    return (
-                      <button
-                        key={opt.id}
-                        id={modelListId + "-model-" + opt.id}
-                        data-highlighted={highlightedModel === modelListId + "-model-" + opt.id || undefined}
-                        type="button"
-                        role="option"
-                        title={modelTitle(opt)}
-                        aria-selected={isSelected}
-                        className={cn("cy-popover-item", isSelected && "is-selected")}
-                        onClick={() => {
-                          onChangeModel(opt.id, opt);
-                          setOpenMenu(null);
-                        }}
-                      >
-                        <div className="cy-popover-item-main">
-                          <div className="cy-popover-item-head">
-                            <span className="cy-popover-item-title">{opt.label}</span>
-                            <span
-                              className={cn(
-                                "cy-source-pill",
-                                opt.isChatgpt ? "is-openai" : "is-api"
-                              )}
-                            >
-                              {sourceLabel(opt)}
-                            </span>
-                          </div>
-                          {opt.model && opt.model !== opt.label ? (
-                            <span className="cy-popover-item-desc cy-model-detail cy-mono">{opt.model}</span>
-                          ) : null}
-                        </div>
-                        {isSelected ? (
-                          <IconCheck size={13} className="cy-popover-check" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-
-                </div>
-
-              {mode === "coordinator" && onOpenModels ? (
-                  <>
-                    <div className="cy-popover-divider" />
-                    {mode === "coordinator" && onOpenModels ? (
+                        {speedPanel}
+                    </div>
+                  ) : null}
+                  {mode === "coordinator" && showTaskIntensity ? (
+                    <div className="cy-popover-anchor" data-cy-popover="intensity">
                       <button
                         type="button"
-                        className="cy-popover-item cy-popover-footer-action"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          onOpenModels();
-                        }}
+                        className={cn(
+                          "cy-composer-trigger cy-composer-intensity-trigger",
+                          openMenu === "intensity" && "is-open"
+                        )}
+                        disabled={disabled}
+                        aria-haspopup="dialog"
+                        aria-expanded={openMenu === "intensity"}
+                        onClick={() => toggleMenu("intensity")}
+                        title={t("intensity.triggerTitle", {
+                          model: t(activeModelIntensityMeta.labelKey),
+                          precision: t(activeTaskPrecisionMeta.labelKey),
+                        })}
+                      >
+                        <IconGauge size={13} />
+                        <span className="cy-composer-trigger-label">
+                          {t(activeModelIntensityMeta.labelKey)} · {t(activeTaskPrecisionMeta.labelKey)}
+                        </span>
+                        <span className="cy-composer-intensity-dots" aria-hidden="true">
+                          <span
+                            className="cy-intensity-dot is-model"
+                            style={{ opacity: 0.35 + (activeModelIntensityMeta.level / 7) * 0.65 }}
+                          />
+                          <span
+                            className="cy-intensity-dot is-precision"
+                            style={{ opacity: 0.35 + (activeTaskPrecisionMeta.level / 7) * 0.65 }}
+                          />
+                        </span>
+                        <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+                      </button>
+                        {intensityPanel}
+                    </div>
+                  ) : null}
+
+                  {permissionControl}
+                  {devModeEnabled ? (
+                    <div className="cy-popover-anchor" data-cy-popover="promptInjection">
+                      <button
+                        type="button"
+                        className={cn(
+                          "cy-composer-trigger",
+                          openMenu === "promptInjection" && "is-open",
+                          injectionSummary.activeCount > 0 && "is-accent"
+                        )}
+                        disabled={disabled}
+                        aria-haspopup="dialog"
+                        aria-expanded={openMenu === "promptInjection"}
+                        onClick={() => toggleMenu("promptInjection")}
+                        title={t("promptInjection.popoverTitle")}
                       >
                         <IconSparkles size={13} />
-                        <span>{t("chat.configureModels")}</span>
+                        <span className="cy-composer-trigger-label">
+                          {t("promptInjection.triggerLabel")}
+                        </span>
+                        {injectionSummary.activeCount > 0 ? (
+                          <span className="cy-composer-mode-badge cy-tabular">
+                            {injectionSummary.activeCount}
+                          </span>
+                        ) : null}
+                        <IconChevronDown size={12} className="cy-composer-trigger-caret" />
                       </button>
-                    ) : null}
-                  </>
-                ) : null}
-              </div>
-            ) : null}
-          </div>
+                        {injectionPanel}
+                    </div>
+                  ) : null}
+
+                </>
+              )}
+            </>
           )}
+        </div>
+        <div className="cy-composer-tools-right">
+          {contextMeter}
+          {isDot ? (
+            <>
+              {desktopBound && activeCliWorker && (
+                <DesktopHistoryButton compact worker={activeCliWorker}
+                  key={activeCliWorker.id + ":" + activeCliWorker.command + ":" + contextChatId} />
+              )}
 
-          {desktopBound && activeCliWorker ? (
-            isDot ? <span className="cy-composer-workspace-pill" title={t("cli.desktopLimits")}>
-              <span>{t("cli.desktopSettings")}</span>
-            </span> : <DesktopHistoryButton worker={activeCliWorker}
-              key={activeCliWorker.id + ":" + activeCliWorker.command + ":" + contextChatId} />
-          ) : <>
-          {!boundCliId && <>
-          {/* Persistent fixes effort until the user exits the mode. */}
-          {!persistentMode && <div className="cy-popover-anchor" data-cy-popover="effort">
-            <button
-              type="button"
-              className={cn("cy-composer-trigger", openMenu === "effort" && "is-open")}
-              disabled={disabled}
-              aria-haspopup="listbox"
-              aria-expanded={openMenu === "effort"}
-              onClick={() => toggleMenu("effort")}
-              title={t("chat.effortLabel")}
-            >
-              <IconSparkles size={13} />
-              <span className="cy-composer-trigger-label">
-                {displayedEffort || t("chat.effortDefault")}
-              </span>
-              <IconChevronDown size={12} className="cy-composer-trigger-caret" />
-            </button>
-
-            {paintedMenu === "effort" ? (
-              <div
-                {...closingProps}
-                className="cy-popover-menu cy-popover-compact"
-                role="listbox"
-                aria-label={t("chat.effortLabel")}
+              {modelControl}
+              {effortControl}
+              <button
+                type="button"
+                className={cn(
+                  "cy-composer-dot-mic",
+                  isListening && "is-listening",
+                  !voiceSupported && "is-unsupported"
+                )}
+                disabled={disabled || isBusy}
+                aria-pressed={isListening}
+                onClick={handleToggleVoice}
+                title={
+                  !voiceSupported
+                    ? t("chat.voiceUnsupported")
+                    : isListening
+                      ? t("chat.voiceStop")
+                      : t("chat.voiceStart")
+                }
+                aria-label={
+                  !voiceSupported
+                    ? t("chat.voiceUnsupported")
+                    : isListening
+                      ? t("chat.voiceStop")
+                      : t("chat.voiceStart")
+                }
               >
-                <div className="cy-popover-section-label">{t("chat.effortLabel")}</div>
+                {voiceSupported ? <IconMic size={17} /> : <IconMicOff size={17} />}
+              </button>
+
+              {isRunning && onInterrupt ? (
                 <button
                   type="button"
-                  role="option"
-                  aria-selected={!selectedEffort}
-                  className={cn("cy-popover-item", !selectedEffort && "is-selected")}
-                  onClick={() => {
-                    onChangeEffort("");
-                    setOpenMenu(null);
-                  }}
+                  className="cy-composer-dot-stop"
+                  disabled={disabled}
+                  onClick={onInterrupt}
+                  title={stopLabel}
+                  aria-label={stopLabel}
                 >
-                  <div className="cy-popover-item-main">
-                    <span className="cy-popover-item-title">
-                      {t("chat.effortDefault")}
-                      {inheritedEffort || activeModelOption?.defaultEffort
-                        ? ` · ${inheritedEffort || activeModelOption?.defaultEffort}`
-                        : ""}
-                    </span>
-                  </div>
-                  {!selectedEffort ? (
-                    <IconCheck size={13} className="cy-popover-check" />
-                  ) : null}
+                  <IconStop size={11} />
                 </button>
-                {supportedEfforts.map((effort) => {
-                  const isSelected = selectedEffort === effort;
-                  return (
-                    <button
-                      key={effort}
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      className={cn("cy-popover-item", isSelected && "is-selected")}
-                      onClick={() => {
-                        onChangeEffort(effort);
-                        setOpenMenu(null);
-                      }}
-                    >
-                      <div className="cy-popover-item-main">
-                        <span className="cy-popover-item-title">{effort}</span>
-                      </div>
-                      {isSelected ? <IconCheck size={13} className="cy-popover-check" /> : null}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>}
-          <PersistentToggle identity={persistentKey}
-            selected={selectedEffort} inherited={inheritedEffort} levels={persistentLevels}
-            disabled={disabled || historyCli} onSelect={level => { setOpenMenu(null); onChangeEffort(level); }} />
-
-          {/* ChatGPT speed tier selector — shown & active ONLY when a ChatGPT model is selected */}
-          {isChatgptModelActive ? (
-            <div className="cy-popover-anchor" data-cy-popover="speed">
-              <button
-                type="button"
-                className={cn(
-                  "cy-composer-trigger",
-                  openMenu === "speed" && "is-open",
-                  activeChatgptSpeedTier && "is-accent"
-                )}
-                disabled={disabled}
-                aria-haspopup="listbox"
-                aria-expanded={openMenu === "speed"}
-                onClick={() => toggleMenu("speed")}
-                title={t("chat.speedTierLabel")}
-              >
-                <IconZap size={13} />
-                <span className="cy-composer-trigger-label">{activeSpeedTierLabel}</span>
-                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
-              </button>
-
-              {paintedMenu === "speed" ? (
-                <div
-                  {...closingProps}
-                  className="cy-popover-menu cy-popover-speed"
-                  role="listbox"
-                  aria-label={t("chat.speedTierLabel")}
-                >
-                  <div className="cy-popover-section-label">{t("chat.speedTierLabel")}</div>
-                  <button
-                    type="button"
-                    role="option"
-                    aria-selected={!activeChatgptSpeedTier}
-                    className={cn("cy-popover-item", !activeChatgptSpeedTier && "is-selected")}
-                    onClick={() => handleSelectChatgptSpeedTier(null)}
-                  >
-                    <div className="cy-popover-item-main">
-                      <span className="cy-popover-item-title">{t("chat.speedTierStandard")}</span>
-                      <span className="cy-popover-item-desc">
-                        {t("chat.speedTierStandardDesc")}
-                      </span>
-                    </div>
-                    {!activeChatgptSpeedTier ? (
-                      <IconCheck size={13} className="cy-popover-check" />
-                    ) : null}
-                  </button>
-                  {chatgptSpeedTiers.map((tier) => {
-                    const isSelected = activeChatgptSpeedTier === tier.id;
-                    const lower = tier.id.toLowerCase();
-                    const tierLabel =
-                      lower === "priority" || lower === "fast"
-                        ? t("chat.serviceTierFast")
-                        : lower === "ultrafast"
-                          ? t("chat.serviceTierUltrafast")
-                          : tier.name || tier.id;
-                    return (
-                      <button
-                        key={tier.id}
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        className={cn("cy-popover-item", isSelected && "is-selected")}
-                        onClick={() => handleSelectChatgptSpeedTier(tier.id)}
-                      >
-                        <div className="cy-popover-item-main">
-                          <span className="cy-popover-item-title">{tierLabel}</span>
-                          {tier.description ? (
-                            <span className="cy-popover-item-desc">{tier.description}</span>
-                          ) : null}
-                        </div>
-                        {isSelected ? (
-                          <IconCheck size={13} className="cy-popover-check" />
-                        ) : null}
-                      </button>
-                    );
-                  })}
-                </div>
               ) : null}
-            </div>
-          ) : null}
 
-          {/* Dual-track prompt-driven task intensity selector */}
-          {mode === "coordinator" && showTaskIntensity ? (
-            <div className="cy-popover-anchor" data-cy-popover="intensity">
-              <button
-                type="button"
-                className={cn(
-                  "cy-composer-trigger cy-composer-intensity-trigger",
-                  openMenu === "intensity" && "is-open"
-                )}
-                disabled={disabled}
-                aria-haspopup="dialog"
-                aria-expanded={openMenu === "intensity"}
-                onClick={() => toggleMenu("intensity")}
-                title={t("intensity.triggerTitle", {
-                  model: t(activeModelIntensityMeta.labelKey),
-                  precision: t(activeTaskPrecisionMeta.labelKey),
-                })}
-              >
-                <IconGauge size={13} />
-                <span className="cy-composer-trigger-label">
-                  {t(activeModelIntensityMeta.labelKey)} · {t(activeTaskPrecisionMeta.labelKey)}
-                </span>
-                <span className="cy-composer-intensity-dots" aria-hidden="true">
-                  <span
-                    className="cy-intensity-dot is-model"
-                    style={{ opacity: 0.35 + (activeModelIntensityMeta.level / 7) * 0.65 }}
-                  />
-                  <span
-                    className="cy-intensity-dot is-precision"
-                    style={{ opacity: 0.35 + (activeTaskPrecisionMeta.level / 7) * 0.65 }}
-                  />
-                </span>
-                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
-              </button>
-
-              {paintedMenu === "intensity" ? (
-                <div
-                  {...closingProps}
-                  className="cy-popover-menu cy-popover-intensity cy-popover-intensity-dual"
-                  role="dialog"
-                  aria-label={t("intensity.popoverTitle")}
-                >
-                  <div className="cy-intensity-pop-head">
-                    <span className="cy-intensity-pop-title">{t("intensity.popoverTitle")}</span>
-                    {onOpenIntensitySettings ? (
-                      <button
-                        type="button"
-                        className="cy-intensity-pop-settings-btn"
-                        onClick={() => {
-                          setOpenMenu(null);
-                          onOpenIntensitySettings();
-                        }}
-                      >
-                        <IconSliders size={11} />
-                        <span>{t("intensity.customizePrompts")}</span>
-                      </button>
-                    ) : null}
-                  </div>
-
-                  {/* Quick combination presets */}
-                  {v1ChatSettings && onChangeV1Settings && (
-                    <button
-                      type="button"
-                      className="cy-intensity-pop-settings-btn cy-intensity-inherit"
-                      disabled={disabled || !(v1ChatSettings.model_intensity || v1ChatSettings.task_precision || v1ChatSettings.task_intensity)}
-                      onClick={() => emitV1Settings((prev) => ({
-                        ...prev, task_intensity: null, task_precision: null, model_intensity: null,
-                      }))}
-                    >
-                      {v1ChatSettings.model_intensity || v1ChatSettings.task_precision || v1ChatSettings.task_intensity
-                        ? t("intensity.resetToDefaults") : t("intensity.followDefaults")}
-                    </button>
+              {(!isRunning || !onInterrupt || canSend) && (
+                <button
+                  type="button"
+                  className={cn(
+                    "cy-composer-send cy-composer-dot-send",
+                    canSend && "is-ready"
                   )}
-                  <div
-                    className="cy-intensity-pop-presets"
-                    role="group"
-                    aria-label={t("intensity.presetsLabel")}
-                  >
-                    {INTENSITY_PRESETS.map((preset) => {
-                      const isActive =
-                        activeModelIntensity === preset.modelIntensity &&
-                        activeTaskPrecision === preset.taskPrecision;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          className={cn("cy-intensity-preset-pill", isActive && "is-selected")}
-                          title={t(preset.descKey)}
-                          onClick={() =>
-                            handleSelectIntensityPreset(preset.modelIntensity, preset.taskPrecision)
-                          }
-                        >
-                          {t(preset.labelKey)}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {/* Two discrete 7-step sliders with active level & description above each bar */}
-                  <IntensitySliders
-                    compact
-                    disabled={disabled}
-                    modelIntensity={activeModelIntensity}
-                    taskPrecision={activeTaskPrecision}
-                    onChangeModelIntensity={handleSelectModelIntensity}
-                    onChangeTaskPrecision={handleSelectTaskPrecision}
-                  />
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          </>}
-          {/* Permissions & execution options popover (coordinator & codex modes) */}
-          {mode !== "history" ? (
-            <div className="cy-popover-anchor" data-cy-popover="permissions">
-              <button
-                type="button"
-                className={cn(
-                  "cy-composer-trigger",
-                  openMenu === "permissions" && "is-open",
-                  (!isV1PermMode && permissions.sandboxMode === "dangerFullAccess") ||
-                    (isV1PermMode && !supervisorId && (fullAccess ||
-                      (v1Permissions?.write === "allow" && v1Permissions?.shell === "allow")))
-                    ? "is-warn"
-                    : false,
-                  hasPermBadges && "has-perm-badges"
-                )}
-                disabled={disabled}
-                aria-haspopup="menu"
-                aria-expanded={openMenu === "permissions"}
-                onClick={() => toggleMenu("permissions")}
-                title={permTriggerTooltip}
-              >
-                <IconShield size={13} />
-                <span className="cy-composer-trigger-label">{activeSandboxLabel}</span>
-                {isV1PermMode && activeV1Role ? (
-                  <span
-                    className="cy-perm-mini-badge is-guardian"
-                    title={`${t("v1.chatRoleLabel")}: ${activeV1Role.name}`}
-                    aria-label={activeV1Role.name}
-                  >
-                    <IconBot size={10} />
-                  </span>
-                ) : null}
-                {isV1PermMode && v1ExtCount > 0 ? (
-                  <span
-                    className="cy-perm-mini-badge is-plugins cy-tabular"
-                    title={`${t("v1.extPinned")} (${v1ExtCount})`}
-                    aria-label={`${t("v1.extPinned")} (${v1ExtCount})`}
-                  >
-                    <IconPuzzle size={10} />
-                  </span>
-                ) : null}
-                {isGuardianActive ? (
-                  <span
-                    className="cy-perm-mini-badge is-guardian"
-                    title={t("chat.reviewerGuardian")}
-                    aria-label={t("chat.reviewerGuardian")}
-                  >
-                    <IconBot size={10} />
-                  </span>
-                ) : null}
-                {isFastTierActive ? (
-                  <span
-                    className="cy-perm-mini-badge is-fast"
-                    title={t("chat.serviceTierFast")}
-                    aria-label={t("chat.serviceTierFast")}
-                  >
-                    <IconZap size={10} />
-                  </span>
-                ) : null}
-                {!isV1PermMode && activeDisabledPluginCount > 0 ? (
-                  <span
-                    className="cy-perm-mini-badge is-plugins cy-tabular"
-                    title={t("chat.pluginsDisabledCount", {
-                      count: activeDisabledPluginCount,
-                    })}
-                    aria-label={t("chat.pluginsDisabledCount", {
-                      count: activeDisabledPluginCount,
-                    })}
-                  >
-                    <IconPuzzle size={10} />
-                  </span>
-                ) : null}
-                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
-              </button>
-
-              {paintedMenu === "permissions" ? (
-                <div
-                  {...closingProps}
-                  className="cy-popover-menu cy-popover-permissions cy-perm-popover"
-                  role="menu"
-                  aria-label={permissionLabel}
+                  disabled={!canSend}
+                  onClick={() => void doSubmit()}
+                  title={sendHint ?? sendLabel}
+                  aria-label={sendLabel}
+                  aria-description={sendHint}
                 >
-                  {isV1PermMode && v1ChatSettings && v1Permissions ? (
-                    <div className="cy-v1-perm-matrix">
-                      <div className="cy-popover-section-label">
-                        {permissionLabel}
-                      </div>
-                      <PermissionMatrix
-                        permissions={v1Permissions}
-                        supervisorModelId={supervisorId}
-                        onSupervisorChange={onChangeGlobalPermissions && ((supervisor_model_id) => onChangeGlobalPermissions({ supervisor_model_id }))}
-                        supervisorOptions={modelOptions.map((option) => ({
-                          value: option.id, label: option.label, description: sourceLabel(option),
-                          disabled: option.id === activeModelOption?.id ||
-                            (!!option.model && option.model.toLowerCase() === activeModelOption?.model?.toLowerCase()),
-                        }))}
-                        inComposer
-                        fullAccess={fullAccess}
-                        onFullAccessChange={onChangeGlobalPermissions && ((full_access) => onChangeGlobalPermissions({ full_access }))}
-                        disabled={disabled}
-                        onChange={(patch) => {
-                          if (globalPermissions && onChangeGlobalPermissions) {
-                            onChangeGlobalPermissions(patch);
-                          } else {
-                            emitV1Settings((current) => ({
-                              ...current,
-                              permissions: { ...current.permissions, ...patch },
-                            }));
-                          }
-                        }}
-                      />
-
-                      {mentionProjectId && supportsProjectHooks && !boundCliId && (
-                        <ProjectHookPermission key={mentionProjectId} projectId={mentionProjectId} />
-                      )}
-
-                      {v1Roles && (v1Roles.length > 0 || v1ChatSettings.role_id) ? (
-                        <>
-                          <div className="cy-popover-divider" />
-                          <div className="cy-v1-role-section">
-                            <label
-                              className="cy-popover-section-label"
-                              htmlFor="cy-v1-chat-role-select"
-                            >
-                              {t("v1.chatRoleLabel")}
-                            </label>
-                            <CustomSelect
-                              id="cy-v1-chat-role-select"
-                              className="cy-v1-role-select"
-                              popoverOwner="permissions"
-                              ariaLabel={t("v1.chatRoleLabel")}
-                              value={v1ChatSettings.role_id || ""}
-                              options={[
-                                { value: "", label: t("v1.chatRoleNone") },
-                                ...(v1ChatSettings.role_id && !activeV1Role ? [
-                                  { value: v1ChatSettings.role_id, label: t("v1.extMissingRole"), disabled: true },
-                                ] : []),
-                                ...v1Roles.map((role) => ({
-                                  value: role.id,
-                                  label: role.name,
-                                })),
-                              ]}
-                              onChange={(val) => {
-                                const nextRoleId = val || null;
-                                emitV1Settings((curr) => ({
-                                  ...curr,
-                                  role_id: nextRoleId,
-                                  ...(v1Extensions?.manual_selection && curr.role_id && {
-                                    manual_skills: curr.manual_skills || !activeV1Role || !!activeV1Role.skills?.length,
-                                    manual_mcp_servers: curr.manual_mcp_servers || !activeV1Role || !!activeV1Role.mcp_servers?.length,
-                                  }),
-                                }));
-                              }}
-                            />
-                          </div>
-                        </>
-                      ) : null}
-
-                      {v1Extensions &&
-                      (v1ExtCount > 0 || v1Extensions.skills.length > 0 ||
-                        v1Extensions.mcp_servers.length > 0 ||
-                        v1Extensions.plugins.length > 0) ? (
-                        <>
-                          <div className="cy-popover-divider" />
-                          <ChatExtensions
-                            catalog={v1Extensions}
-                            settings={v1ChatSettings}
-                            role={activeV1Role}
-                            coordinator={globalCoordinator}
-                            onChange={emitV1Settings}
-                          />
-                        </>
-                      ) : null}
-                    </div>
+                  {isBusy ? (
+                    <IconRefresh size={15} className="cy-spin" />
                   ) : (
-                    <>
-                      <div className="cy-popover-section-label">
-                        {t("chat.permissionsLabel")}
-                      </div>
-                      {SANDBOX_MODES.map((item) => {
-                        const isSelected = permissions.sandboxMode === item.value;
-                        return (
-                          <button
-                            key={item.value}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={isSelected}
-                            className={cn("cy-popover-item", isSelected && "is-selected")}
-                            onClick={() => {
-                              onChangePermissions?.({
-                                ...permissions,
-                                sandboxMode: item.value,
-                              });
-                            }}
-                          >
-                            <div className="cy-popover-item-main">
-                              <span className="cy-popover-item-title">{t(item.labelKey)}</span>
-                            </div>
-                            {isSelected ? (
-                              <IconCheck size={13} className="cy-popover-check" />
-                            ) : null}
-                          </button>
-                        );
-                      })}
-
-                      <div className="cy-popover-divider" />
-
-                      {APPROVAL_POLICIES.map((item) => {
-                        const isSelected = permissions.approvalPolicy === item.value;
-                        return (
-                          <button
-                            key={item.value}
-                            type="button"
-                            role="menuitemradio"
-                            aria-checked={isSelected}
-                            className={cn("cy-popover-item", isSelected && "is-selected")}
-                            onClick={() => {
-                              onChangePermissions?.({
-                                ...permissions,
-                                approvalPolicy: item.value,
-                              });
-                            }}
-                          >
-                            <div className="cy-popover-item-main">
-                              <span className="cy-popover-item-title">{t(item.labelKey)}</span>
-                            </div>
-                            {isSelected ? (
-                              <IconCheck size={13} className="cy-popover-check" />
-                            ) : null}
-                          </button>
-                        );
-                      })}
-
-                      <div className="cy-popover-divider" />
-
-                      {/* Approval Reviewer segmented control */}
-                      <div className="cy-perm-seg-section">
-                        <div className="cy-popover-section-label">{t("chat.reviewerLabel")}</div>
-                        <div
-                          className="cy-perm-seg-group"
-                          role="radiogroup"
-                          aria-label={t("chat.reviewerLabel")}
-                        >
-                          {APPROVAL_REVIEWERS.map((opt) => {
-                            const isActive = activeReviewer === opt.value;
-                            return (
-                              <button
-                                key={opt.value}
-                                type="button"
-                                role="radio"
-                                aria-checked={isActive}
-                                className={cn(
-                                  "cy-perm-seg-btn",
-                                  isActive && "is-active",
-                                  opt.value === "guardian_subagent" && isActive && "is-mint"
-                                )}
-                                title={t(opt.labelKey)}
-                                onClick={() => {
-                                  onChangePermissions?.({
-                                    ...permissions,
-                                    approvalsReviewer: opt.value,
-                                  });
-                                }}
-                              >
-                                <span>{t(opt.labelKey)}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {/* Service Tier segmented control */}
-                      <div className="cy-perm-seg-section">
-                        <div className="cy-popover-section-label">
-                          {t("chat.serviceTierLabel")}
-                        </div>
-                        <div
-                          className="cy-perm-seg-group"
-                          role="radiogroup"
-                          aria-label={t("chat.serviceTierLabel")}
-                        >
-                          {SERVICE_TIERS.map((opt) => {
-                            const isActive = activeServiceTier === opt.value;
-                            return (
-                              <button
-                                key={opt.value || "default"}
-                                type="button"
-                                role="radio"
-                                aria-checked={isActive}
-                                className={cn(
-                                  "cy-perm-seg-btn",
-                                  isActive && "is-active",
-                                  opt.value === "fast" && isActive && "is-mint"
-                                )}
-                                title={t(opt.labelKey)}
-                                onClick={() => {
-                                  onChangePermissions?.({
-                                    ...permissions,
-                                    serviceTier: opt.value || null,
-                                  });
-                                }}
-                              >
-                                <span>{t(opt.labelKey)}</span>
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {/* Optional per-turn plugin toggles */}
-                      {installedPlugins && installedPlugins.length > 0 ? (
-                        <>
-                          <div className="cy-popover-divider" />
-                          <div className="cy-perm-plugins-section">
-                            <div className="cy-perm-plugins-header">
-                              <span className="cy-popover-section-label">
-                                {t("chat.pluginsScopeLabel")}
-                              </span>
-                              <span className="cy-perm-plugins-meta cy-tabular">
-                                {activeDisabledPluginCount === 0
-                                  ? t("chat.pluginsAllEnabled")
-                                  : t("chat.pluginsDisabledCount", {
-                                      count: activeDisabledPluginCount,
-                                    })}
-                              </span>
-                            </div>
-                            <div className="cy-perm-plugins-list">
-                              {installedPlugins.map((plugin) => {
-                                const isEnabled = !disabledPluginSet.has(plugin.id);
-                                const label = plugin.displayName || plugin.name;
-                                return (
-                                  <button
-                                    key={plugin.id}
-                                    type="button"
-                                    role="switch"
-                                    aria-checked={isEnabled}
-                                    className={cn(
-                                      "cy-perm-plugin-row",
-                                      !isEnabled && "is-off"
-                                    )}
-                                    onClick={() => handleTogglePluginForTurn(plugin.id)}
-                                    title={label}
-                                  >
-                                    <span className="cy-perm-plugin-name">{label}</span>
-                                    <span
-                                      className={cn("cy-perm-switch", isEnabled && "is-on")}
-                                      aria-hidden="true"
-                                    >
-                                      <span className="cy-perm-switch-thumb" />
-                                    </span>
-                                  </button>
-                                );
-                              })}
-                            </div>
-                          </div>
-                        </>
-                      ) : null}
-                    </>
+                    <IconSend size={16} strokeWidth={2.05} />
                   )}
-                </div>
+                </button>
+
+              )}
+            </>
+          ) : (
+            <>
+              {workspaceLabel && !showNewChatBanner ? (
+                <span className="cy-composer-workspace-pill" title={workspaceLabel}>
+                  <IconFolder size={11} />
+                  <span>{workspaceLabel}</span>
+                </span>
               ) : null}
-            </div>
-          ) : null}
-          {!isDot && devModeEnabled ? (
-            <div className="cy-popover-anchor" data-cy-popover="promptInjection">
+
+              {isRunning && onInterrupt ? (
+                <button
+                  type="button"
+                  className="cy-composer-interrupt-btn"
+                  disabled={disabled}
+                  onClick={onInterrupt}
+                  title={stopLabel}
+                  aria-label={stopLabel}
+                >
+                  <IconStop size={12} />
+                  <span>{stopLabel}</span>
+                </button>
+              ) : null}
+
               <button
                 type="button"
                 className={cn(
-                  "cy-composer-trigger",
-                  openMenu === "promptInjection" && "is-open",
-                  injectionSummary.activeCount > 0 && "is-accent"
+                  "cy-composer-send",
+                  canSend && "is-ready"
                 )}
-                disabled={disabled}
-                aria-haspopup="dialog"
-                aria-expanded={openMenu === "promptInjection"}
-                onClick={() => toggleMenu("promptInjection")}
-                title={t("promptInjection.popoverTitle")}
+                disabled={!canSend}
+                onClick={() => void doSubmit()}
+                title={sendHint ?? sendLabel}
+                aria-label={sendLabel}
+                aria-description={sendHint}
               >
-                <IconSparkles size={13} />
-                <span className="cy-composer-trigger-label">
-                  {t("promptInjection.triggerLabel")}
-                </span>
-                {injectionSummary.activeCount > 0 ? (
-                  <span className="cy-composer-mode-badge cy-tabular">
-                    {injectionSummary.activeCount}
-                  </span>
-                ) : null}
-                <IconChevronDown size={12} className="cy-composer-trigger-caret" />
+                {isBusy ? (
+                  <IconRefresh size={15} className="cy-spin" />
+                ) : (
+                  <IconSend size={15} />
+                )}
               </button>
-              {paintedMenu === "promptInjection" ? (
-                <ComposerPromptInjectionPopover
-                  globalSettings={promptInjectionSettings}
-                  chatInjection={v1ChatSettings?.prompt_injection}
-                  canEditChatSettings={Boolean(v1ChatSettings && onChangeV1Settings)}
-                  oneShotPrefix={oneShotPrefix}
-                  onChangeOneShotPrefix={setOneShotPrefix}
-                  onSaveChatInjection={handleSaveChatPromptInjection}
-                  onOpenSettings={onOpenPromptInjectionSettings}
-                  onClose={() => setOpenMenu(null)}
-                  closingProps={closingProps}
-                />
-              ) : null}
-            </div>
-          ) : null}
-          </>}
-        </div>
 
-        <div className="cy-composer-tools-right">
-          {!isDot && contextMeter}
-          {workspaceLabel && !showNewChatBanner ? (
-            <span className="cy-composer-workspace-pill" title={workspaceLabel}>
-              <IconFolder size={11} />
-              <span>{workspaceLabel}</span>
-            </span>
-          ) : null}
-
-          {!isDot && isRunning && onInterrupt ? (
-            <button
-              type="button"
-              className="cy-composer-interrupt-btn"
-              disabled={disabled}
-              onClick={onInterrupt}
-              title={stopLabel}
-              aria-label={stopLabel}
-            >
-              <IconStop size={12} />
-              <span>{stopLabel}</span>
-            </button>
-          ) : null}
-
-          {!isDot ? (
-            <button
-              type="button"
-              className={cn(
-                "cy-composer-send",
-                canSend && "is-ready"
-              )}
-              disabled={!canSend}
-              onClick={() => void doSubmit()}
-              title={sendHint ?? sendLabel}
-              aria-label={sendLabel}
-              aria-description={sendHint}
-            >
-              {isBusy ? (
-                <IconRefresh size={15} className="cy-spin" />
-              ) : (
-                <IconSend size={15} />
-              )}
-            </button>
-          ) : null}
+            </>
+          )}
         </div>
       </div>
-      ) : null}
     </div>
   );
 }

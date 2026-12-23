@@ -1193,44 +1193,6 @@
   border-bottom-color: rgba(124, 58, 237, 0.1);
 }
 
-.cy-quick-item {
-  border-radius: 10px;
-  border: 0;
-  background: transparent;
-}
-
-.cy-quick-item:hover {
-  background: rgba(255, 255, 255, 0.075);
-}
-
-[data-theme="light"] .cy-quick-item:hover {
-  background: rgba(15, 23, 42, 0.05);
-}
-
-[data-theme="prism-light"] .cy-quick-item:hover {
-  background: rgba(124, 58, 237, 0.07);
-}
-
-.cy-quick-item.is-selected {
-  background: rgba(255, 255, 255, 0.11);
-  box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.13),
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.14);
-}
-
-[data-theme="light"] .cy-quick-item.is-selected {
-  background: #ffffff;
-  box-shadow: 0 0 0 0.5px rgba(15, 23, 42, 0.075),
-    inset 0 0.5px 0 #ffffff,
-    0 2px 8px -3px rgba(15, 23, 42, 0.09);
-}
-
-[data-theme="prism-light"] .cy-quick-item.is-selected {
-  background: rgba(255, 255, 255, 0.9);
-  box-shadow: 0 0 0 0.5px rgba(124, 58, 237, 0.16),
-    inset 0 0.5px 0 #ffffff,
-    0 2px 10px -4px rgba(88, 62, 168, 0.16);
-}
-
 /* Built-in Browser: blend tabstrip, toolbar, and start stage into Chat canvas */
 .cy-browser-tabstrip {
   background: rgba(15, 18, 26, 0.84);

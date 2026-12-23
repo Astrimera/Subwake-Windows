@@ -187,8 +187,13 @@ describe("Workspace layout & performance regressions", () => {
     assert.match(readAppFile("src/i18n/en-US.ts"), /Running CLI tasks/);
     assert.match(chatWs, /cy-chat-cli-live-bar/);
     assert.match(chatWs, /cy-chat-cli-pill/);
-    assert.match(chatWs, /cy-empty-cli-bar/);
-    assert.match(composer, /cy-model-arch-seg/);
+    assert.doesNotMatch(chatWs, /cy-empty-cli-bar|cy-empty-tip-card/);
+    assert.match(composer, /data-cy-popover="harness"/);
+    assert.match(composer, /cliWorkers\.map\(\(worker\)/);
+    assert.match(composer, /value: "subwake", label: "Subwake"/);
+    assert.match(composer, /value: "codex", label: "Codex"/);
+    assert.match(composer, /v1Api\.getAgentArchitecture\(/);
+    assert.match(composer, /agent_architecture\.changed/);
     assert.doesNotMatch(composer, /data-cy-popover="agentMode"/);
     assert.match(composer, /!isTopCoordinator/);
     assert.match(sidebar, /section:cli/);

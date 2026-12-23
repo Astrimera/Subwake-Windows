@@ -40,6 +40,24 @@ export function inheritedModelEffort(
   return choice.id === id ? choice.effort ?? null : null;
 }
 
+const effortKeys = new Map([
+  ["none", "chat.effortNone"],
+  ["minimal", "chat.effortMinimal"],
+  ["low", "chat.effortLow"],
+  ["medium", "chat.effortMedium"],
+  ["high", "chat.effortHigh"],
+  ["xhigh", "chat.effortXHigh"],
+  ["max", "chat.effortMax"],
+  ["ultra", "chat.effortUltra"],
+  ["persistent", "chat.persistentMode"],
+]);
+
+// External providers may use arbitrary level names. Only translate known wire values for display.
+export function effortLabel(t: (key: string) => string, level?: string | null) {
+  const key = level && effortKeys.get(level);
+  return key ? t(key) : level || "";
+}
+
 export interface ComposerModel {
   id: string;
   model?: string;

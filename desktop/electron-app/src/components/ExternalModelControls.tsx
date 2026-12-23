@@ -4,6 +4,7 @@ import { PersistentToggle } from "./PersistentMode";
 import type { V1AcpWorker, V1ChatSettings } from "../types/protocol";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
+import { effortLabel } from "../lib/modelSelection";
 import { IconCpu, IconChevronDown, IconRefresh, IconCheck } from "./Icons";
 
 type Catalog = Awaited<ReturnType<typeof workApi.externalModels>>;
@@ -57,6 +58,8 @@ export function ExternalModelControls({ workerId, worker, chatId, settings, disa
   // Only surface the long-running mode when the active model advertises it.
   const offered = selected?.efforts ?? [];
   const fallback = t("cli.harnessDefault");
+  const effortText = effortLabel(t, effort || selected?.default_effort)
+    || t(levels.length ? "chat.effortDefault" : "cli.effortManaged");
   const label = selected?.label || model || worker?.model || fallback;
   const choose = (id: string) => {
     const row = catalog?.items.find((m) => m.id === id);
@@ -112,13 +115,13 @@ export function ExternalModelControls({ workerId, worker, chatId, settings, disa
     {effort !== "persistent" && <div className="cy-popover-anchor" data-cy-popover="effort">
       <button type="button" className={cn("cy-composer-trigger", open === "effort" && "is-open")}
         disabled={disabled || (!levels.length && !effort)} aria-expanded={open === "effort"} aria-haspopup="listbox"
-        title={t("chat.effortLabel")} onClick={() => onToggle("effort")}>
-        <span className="cy-composer-trigger-label">{effort || selected?.default_effort || t(levels.length ? "chat.effortDefault" : "cli.effortManaged")}</span>
+        title={t("chat.effortLabel")} aria-label={t("chat.effortLabel") + " · " + effortText} onClick={() => onToggle("effort")}>
+        <span className="cy-composer-trigger-label">{effortText}</span>
         <IconChevronDown size={12} />
       </button>
       {open === "effort" && <div className="cy-popover-menu cy-popover-effort" role="listbox" aria-label={t("chat.effortLabel")}>
         <div className="cy-popover-section-label">{t("chat.effortLabel")}</div>
-        {["", ...levels].map(level => button(level || "default", level || fallback, effort === level, () => {
+        {["", ...levels].map(level => button(level || "default", effortLabel(t, level) || fallback, effort === level, () => {
           onChange({ acp_effort: level || null }); onToggle(null);
         }))}
       </div>}
